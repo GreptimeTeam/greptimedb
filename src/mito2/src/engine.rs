@@ -170,10 +170,10 @@ use crate::config::{MitoConfig, ScanMemoryMode};
 use crate::engine::index_snapshot::MitoIndexSnapshot;
 use crate::engine::puffin_index::{IndexEntryContext, collect_index_entries_from_puffin};
 use crate::error::{
-    EngineStoppedSnafu, IncrementalQueryStaleSnafu, InvalidRequestSnafu, ListNodeWalSnafu,
-    MitoManifestInfoSnafu, RecvSnafu, RegionNotFoundSnafu, RemoteWalUnsupportedSnafu, Result,
-    SequenceRangeUnsupportedSnafu, SerdeJsonSnafu, SerializeColumnMetadataSnafu,
-    SnapshotFenceStaleSnafu,
+    EngineStoppedSnafu, IncrementalQueryStaleSnafu, InvalidRequestSnafu, JoinSnafu,
+    ListNodeWalSnafu, MitoManifestInfoSnafu, RecvSnafu, RegionNotFoundSnafu,
+    RemoteWalUnsupportedSnafu, Result, SequenceRangeUnsupportedSnafu, SerdeJsonSnafu,
+    SerializeColumnMetadataSnafu, SnapshotFenceStaleSnafu,
 };
 #[cfg(feature = "enterprise")]
 use crate::extension::BoxedExtensionRangeProviderFactory;
@@ -631,6 +631,12 @@ impl MitoEngine {
                 return false;
             }
             MitoRegion::refresh_storage_stats(&region);
+            // Database-level options change without installing a region
+            // version, so re-resolve them while the sweep already visits every
+            // live region. Regions with local options return immediately.
+            if let Some(region) = region.upgrade() {
+                region.recheck_progress_policy_in_background();
+            }
         }
         running()
     }
@@ -1187,7 +1193,7 @@ impl MitoEngine {
         filters: &[Expr],
         batch_size: usize,
         _projection: Option<&[usize]>,
-    ) -> futures::stream::BoxStream<'static, Vec<CompactionProgressEntry>> {
+    ) -> futures::stream::BoxStream<'static, Result<Vec<CompactionProgressEntry>>> {
         let engine = self.clone();
         let filters = MetadataFilter::new(filters);
         Box::pin(async_stream::stream! {
@@ -1213,23 +1219,33 @@ impl MitoEngine {
                     continue;
                 }
                 let prepared = region.clone();
-                let entries = common_runtime::spawn_blocking_compact(move || {
+                let computed = common_runtime::spawn_blocking_compact(move || {
                     prepared.compaction_progress_entries(node_id)
                 })
                 .await
-                .unwrap_or_default();
+                .context(JoinSnafu);
+                let entries = match computed {
+                    Ok(Ok(entries)) => entries,
+                    Ok(Err(error)) | Err(error) => {
+                        yield Err(error);
+                        return;
+                    }
+                };
                 for entry in entries {
                     if !entry.matches(&filters) {
                         continue;
                     }
                     batch.push(entry);
                     if batch.len() == batch_size {
-                        yield std::mem::replace(&mut batch, Vec::with_capacity(batch_size));
+                        yield Ok(std::mem::replace(
+                            &mut batch,
+                            Vec::with_capacity(batch_size),
+                        ));
                     }
                 }
             }
             if !batch.is_empty() {
-                yield batch;
+                yield Ok(batch);
             }
         })
     }

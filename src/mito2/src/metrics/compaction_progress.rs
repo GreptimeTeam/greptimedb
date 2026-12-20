@@ -98,6 +98,15 @@ impl RegionCompactionProgressMetric {
                 .set(value);
             published.push(kind);
         }
+        // A series this sample no longer describes, such as the last series
+        // index of a region, must disappear instead of keeping a stale value.
+        let stale = std::mem::take(&mut state.published)
+            .into_iter()
+            .filter(|kind| !published.contains(kind))
+            .collect::<Vec<_>>();
+        for kind in stale {
+            let _ = REGION_COMPACTION_PROGRESS.remove_label_values(&[region_id.as_str(), kind]);
+        }
         state.published = published;
     }
 

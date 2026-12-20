@@ -24,15 +24,16 @@ use std::cell::OnceCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use common_base::hash::partition_expr_version;
+use common_meta::key::SchemaMetadataManagerRef;
 use common_recordbatch::adapter::RegionQueryStatCounters;
 use common_recordbatch::filter::MetadataFilter;
 use common_telemetry::{error, info, warn};
+use common_time::Timestamp;
 use common_time::timestamp::TimeUnit;
-use common_time::{TimeToLive, Timestamp};
 use crossbeam_utils::atomic::AtomicCell;
 use datafusion_common::ScalarValue;
 use futures::stream::{BoxStream, StreamExt};
@@ -368,6 +369,8 @@ pub struct MitoRegion {
     pub(crate) manifest_ctx: ManifestContextRef,
     /// SST file purger.
     pub(crate) file_purger: FilePurgerRef,
+    /// Resolves options the region inherits from its database.
+    schema_resolver: SchemaOptionsResolver,
     /// The provider of log store.
     pub(crate) provider: Provider,
     /// Last flush time in millis.
@@ -470,52 +473,29 @@ impl StorageStatsSnapshot {
 #[derive(Debug)]
 struct ResolvedProgressPolicy {
     /// Region options the resolution started from. A region option change makes
-    /// the resolution stale, so the region options win again until the next sweep.
+    /// the resolution stale.
     raw_options: RegionOptions,
     /// Effective options and time to live.
     policy: ProgressPolicy,
 }
 
-/// Latest published layout progress of the region's SSTs.
+/// Published layout progress and the state of its background refresh.
 #[derive(Debug, Default)]
 struct CompactionProgressCache {
-    /// SST version the snapshot describes. A new version invalidates it.
-    sst_version: Weak<SstVersion>,
-    /// Policy the snapshot was computed with.
-    policy: Option<ProgressPolicy>,
     /// Latest published sample.
     snapshot: Option<Arc<RegionProgress>>,
     /// Resolution that includes database-level options.
     resolved: Option<ResolvedProgressPolicy>,
+    /// Bumped by every change that can alter the layout or its policy.
+    generation: u64,
+    /// Generation of the published sample.
+    computed_generation: u64,
+    /// Whether a refresh task is queued or running for this instance.
+    scheduled: bool,
     /// Whether this instance may publish the gauge.
     active: bool,
     /// Gauge guard of this instance, created on the first publish.
     metric: Option<RegionCompactionProgressMetric>,
-}
-
-impl CompactionProgressCache {
-    /// Returns the published sample when it still describes `ssts` and `policy`.
-    fn current(
-        &self,
-        ssts: &Arc<SstVersion>,
-        policy: &ProgressPolicy,
-        now_millis: i64,
-    ) -> Option<Arc<RegionProgress>> {
-        let snapshot = self.snapshot.as_ref()?;
-        if !self.sst_version.ptr_eq(&Arc::downgrade(ssts)) {
-            return None;
-        }
-        if self.policy.as_ref() != Some(policy) {
-            return None;
-        }
-        if snapshot
-            .expires_at_millis
-            .is_some_and(|at| now_millis >= at)
-        {
-            return None;
-        }
-        Some(snapshot.clone())
-    }
 }
 
 /// Runtime statistics of a region.
@@ -557,6 +537,41 @@ impl RegionStats {
 }
 
 pub type MitoRegionRef = Arc<MitoRegion>;
+
+/// Resolves the options a region inherits from its database.
+///
+/// The manager keeps no `Debug` representation that belongs in a region dump.
+#[derive(Clone, Default)]
+struct SchemaOptionsResolver(Option<SchemaMetadataManagerRef>);
+
+impl std::fmt::Debug for SchemaOptionsResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SchemaOptionsResolver")
+    }
+}
+
+impl SchemaOptionsResolver {
+    fn new(manager: SchemaMetadataManagerRef) -> Self {
+        Self(Some(manager))
+    }
+}
+
+/// Upper bound on how long one expiry timer sleeps before it rechecks.
+const EXPIRY_WAKE_MAX_MILLIS: i64 = 60 * 60 * 1000;
+
+/// Limits concurrent progress refreshes across all regions so a burst of
+/// installs cannot occupy every compaction worker.
+static PROGRESS_REFRESH_LIMIT: LazyLock<tokio::sync::Semaphore> = LazyLock::new(|| {
+    let permits = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1)
+        .clamp(1, 4);
+    tokio::sync::Semaphore::new(permits)
+});
+
+fn progress_refresh_limit() -> &'static tokio::sync::Semaphore {
+    &PROGRESS_REFRESH_LIMIT
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct StagingPartitionInfo {
@@ -631,6 +646,7 @@ impl MitoRegion {
     pub(crate) fn deactivate_region_compaction_progress_metric(&self) {
         let mut cache = self.lock_compaction_progress();
         cache.active = false;
+        cache.scheduled = false;
         if let Some(metric) = cache.metric.take() {
             metric.deactivate();
         }
@@ -642,40 +658,300 @@ impl MitoRegion {
             .unwrap_or_else(|error| error.into_inner())
     }
 
-    /// Installs a policy resolved with database-level inheritance.
+    /// Whether this region takes part in the progress views.
     ///
-    /// The resolution is ignored once the region's own options change, so an
-    /// `ALTER TABLE` never waits for the next sweep to take effect.
-    pub(crate) fn install_resolved_progress_policy(
-        &self,
-        raw_options: &RegionOptions,
-        options: &RegionOptions,
-        ttl: TimeToLive,
-    ) {
-        let policy = ProgressPolicy {
-            options: options.clone(),
-            ttl,
-            persisted_window: None,
-        };
-        let mut cache = self.lock_compaction_progress();
-        if cache.resolved.as_ref().is_some_and(|resolved| {
-            resolved.raw_options == *raw_options
-                && resolved.policy.options == policy.options
-                && resolved.policy.ttl == policy.ttl
-        }) {
-            return;
-        }
-        cache.resolved = Some(ResolvedProgressPolicy {
-            raw_options: raw_options.clone(),
-            policy,
-        });
-        cache.snapshot = None;
+    /// Metric engine metadata regions store region bookkeeping rows rather than
+    /// samples, and inherit different options from their data region, so they
+    /// stay out of every observation path.
+    fn compaction_progress_enabled(&self) -> bool {
+        self.path_type() != PathType::Metadata
     }
 
-    /// Policy the layout verdicts use, preferring a database-aware resolution.
-    fn progress_policy(&self, version: &Version) -> ProgressPolicy {
-        let resolved = self.lock_compaction_progress();
-        if let Some(resolved) = resolved
+    /// Installs the hook that schedules a refresh after every version install.
+    ///
+    /// A region is created before this hook exists, so the caller installs it
+    /// once the shared instance is available.
+    pub(crate) fn install_compaction_progress_hook(self: &Arc<Self>) {
+        let region = Arc::downgrade(self);
+        let _ = self.version_control.set_install_hook(Arc::new(move || {
+            if let Some(region) = region.upgrade() {
+                region.schedule_compaction_progress_refresh();
+            }
+        }));
+    }
+
+    /// Marks the layout stale and schedules one background refresh.
+    ///
+    /// Only this call may schedule work: a change that lands while a task runs
+    /// bumps the generation, and the running task recomputes once more before
+    /// it exits. Nothing here blocks, so it is safe under a version or manifest
+    /// lock.
+    pub(crate) fn schedule_compaction_progress_refresh(self: &Arc<Self>) {
+        if !self.compaction_progress_enabled() {
+            return;
+        }
+        let queued = {
+            let mut cache = self.lock_compaction_progress();
+            cache.generation = cache.generation.wrapping_add(1);
+            if cache.scheduled {
+                false
+            } else {
+                cache.scheduled = true;
+                true
+            }
+        };
+        if !queued {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            // Without a runtime nothing can run in the background; the next
+            // event retries.
+            self.lock_compaction_progress().scheduled = false;
+            return;
+        }
+        let region = Arc::downgrade(self);
+        common_runtime::spawn_global(async move {
+            if let Some(region) = region.upgrade() {
+                region.run_compaction_progress_refresh().await;
+            }
+        });
+    }
+
+    /// Computes and publishes the layout progress until no newer change waits.
+    async fn run_compaction_progress_refresh(self: Arc<Self>) {
+        let _permit = progress_refresh_limit().acquire().await.ok();
+        loop {
+            let (generation, version) = {
+                let cache = self.lock_compaction_progress();
+                (cache.generation, self.version())
+            };
+            let policy = self.resolve_progress_policy(&version).await;
+            let region_id = self.region_id;
+            let ssts = version.ssts.clone();
+            let metadata = version.metadata.clone();
+            let computed = common_runtime::spawn_blocking_compact(move || {
+                progress::compute_progress(
+                    region_id,
+                    &ssts,
+                    &metadata,
+                    &policy,
+                    None,
+                    "",
+                    Timestamp::current_millis(),
+                    false,
+                )
+            })
+            .await;
+
+            let progress = match computed {
+                Ok(Ok(progress)) => Some(Arc::new(progress)),
+                Ok(Err(error)) => {
+                    warn!(error; "Failed to compute compaction progress for region {}", self.region_id);
+                    None
+                }
+                Err(error) => {
+                    warn!(error; "Compaction progress task failed for region {}", self.region_id);
+                    None
+                }
+            };
+
+            let (stale, installed_expiry) = {
+                let mut cache = self.lock_compaction_progress();
+                let current = generation == cache.generation;
+                if current {
+                    if let Some(progress) = &progress {
+                        cache.computed_generation = generation;
+                        cache.snapshot = Some(progress.clone());
+                        Self::publish_compaction_progress_locked(
+                            &mut cache,
+                            self.region_id,
+                            progress,
+                        );
+                    }
+                    cache.scheduled = false;
+                }
+                (
+                    !current,
+                    current
+                        .then(|| {
+                            cache
+                                .snapshot
+                                .as_ref()
+                                .and_then(|progress| progress.expires_at_millis)
+                        })
+                        .flatten(),
+                )
+            };
+            if stale {
+                continue;
+            }
+            self.schedule_progress_expiry(installed_expiry);
+            break;
+        }
+    }
+
+    /// Resolves the effective options, including the database they belong to,
+    /// and remembers the resolution while the region's own options stay put.
+    async fn resolve_progress_policy(&self, version: &Version) -> ProgressPolicy {
+        let raw_options = version.options.clone();
+        let Some(manager) = self.schema_resolver.0.as_ref() else {
+            return ProgressPolicy::from_options(&raw_options, version.compaction_time_window);
+        };
+        match crate::compaction::find_dynamic_options(self.region_id, &raw_options, manager).await {
+            Ok((compaction, ttl)) => {
+                let options = RegionOptions {
+                    compaction,
+                    ..raw_options.clone()
+                };
+                let policy = ProgressPolicy {
+                    options: options.clone(),
+                    ttl,
+                    persisted_window: version.compaction_time_window,
+                };
+                let mut cache = self.lock_compaction_progress();
+                let unchanged = cache.resolved.as_ref().is_some_and(|resolved| {
+                    resolved.raw_options == raw_options
+                        && resolved.policy.options == options
+                        && resolved.policy.ttl == ttl
+                });
+                if !unchanged {
+                    cache.resolved = Some(ResolvedProgressPolicy {
+                        raw_options,
+                        policy: policy.clone(),
+                    });
+                }
+                policy
+            }
+            Err(error) => {
+                warn!(error; "Failed to resolve compaction options for region {}", self.region_id);
+                ProgressPolicy::from_options(&raw_options, version.compaction_time_window)
+            }
+        }
+    }
+
+    /// Re-resolves an inherited policy and refreshes only when it changed.
+    ///
+    /// Database-level options are not part of the region version, so nothing
+    /// installs a new layout when they change. The caller is the heartbeat
+    /// storage sweep, which already visits every live region.
+    pub(crate) fn recheck_progress_policy_in_background(self: &Arc<Self>) {
+        if !self.compaction_progress_enabled() {
+            return;
+        }
+        if self.schema_resolver.0.is_none() {
+            return;
+        }
+        let options = self.version().options.clone();
+        if options.compaction_override && options.ttl.is_some() {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let region = Arc::downgrade(self);
+        common_runtime::spawn_global(async move {
+            let Some(region) = region.upgrade() else {
+                return;
+            };
+            let _permit = progress_refresh_limit().acquire().await;
+            let version = region.version();
+            let raw_options = version.options.clone();
+            let Some(manager) = region.schema_resolver.0.clone() else {
+                return;
+            };
+            let Ok((compaction, ttl)) =
+                crate::compaction::find_dynamic_options(region.region_id, &raw_options, &manager)
+                    .await
+            else {
+                return;
+            };
+            let options = RegionOptions {
+                compaction,
+                ..raw_options.clone()
+            };
+            let changed = {
+                let cache = region.lock_compaction_progress();
+                cache.resolved.as_ref().is_none_or(|resolved| {
+                    resolved.raw_options != raw_options
+                        || resolved.policy.options != options
+                        || resolved.policy.ttl != ttl
+                })
+            };
+            if changed {
+                region.schedule_compaction_progress_refresh();
+            }
+        });
+    }
+
+    /// Schedules one wake-up at the next instant a file may expire.
+    fn schedule_progress_expiry(self: &Arc<Self>, expires_at: Option<i64>) {
+        let Some(at) = expires_at else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let region = Arc::downgrade(self);
+        common_runtime::spawn_global(async move {
+            // A long TTL is rechecked at a bounded interval instead of holding
+            // one timer per region for years.
+            let now = common_time::util::current_time_millis();
+            let delay = Duration::from_millis((at - now).clamp(1, EXPIRY_WAKE_MAX_MILLIS) as u64);
+            tokio::time::sleep(delay).await;
+            let Some(region) = region.upgrade() else {
+                return;
+            };
+            let (due, still_current) = {
+                let cache = region.lock_compaction_progress();
+                let current = cache
+                    .snapshot
+                    .as_ref()
+                    .and_then(|progress| progress.expires_at_millis);
+                (
+                    current == Some(at) && common_time::util::current_time_millis() >= at,
+                    current == Some(at),
+                )
+            };
+            if due {
+                region.schedule_compaction_progress_refresh();
+            } else if still_current {
+                region.schedule_progress_expiry(Some(at));
+            }
+        });
+    }
+
+    /// Returns the layout progress of every window for inspection.
+    ///
+    /// Unlike the heartbeat sample this reads the compaction reservations, so a
+    /// window reports whether a plan currently holds one of its inputs. The
+    /// computation runs on the caller's thread and never installs a sample.
+    pub(crate) fn compaction_progress_entries(
+        &self,
+        node_id: Option<u64>,
+    ) -> Result<Vec<CompactionProgressEntry>> {
+        if !self.compaction_progress_enabled() {
+            return Ok(Vec::new());
+        }
+        let version = self.version();
+        let policy = self.cached_progress_policy(&version);
+        let region_role = self.region_role().to_string();
+        progress::compute_progress(
+            self.region_id,
+            &version.ssts,
+            &version.metadata,
+            &policy,
+            node_id,
+            &region_role,
+            Timestamp::current_millis(),
+            true,
+        )
+        .map(|progress| progress.windows)
+    }
+
+    /// Policy the layout verdicts use, preferring the last resolution.
+    fn cached_progress_policy(&self, version: &Version) -> ProgressPolicy {
+        let cache = self.lock_compaction_progress();
+        if let Some(resolved) = cache
             .resolved
             .as_ref()
             .filter(|resolved| resolved.raw_options == version.options)
@@ -685,83 +961,6 @@ impl MitoRegion {
             return policy;
         }
         ProgressPolicy::from_options(&version.options, version.compaction_time_window)
-    }
-
-    /// Refreshes and returns the layout progress reported by heartbeats.
-    ///
-    /// Recomputes only when the SST version, the effective policy or the next
-    /// expiration time changed, so repeated heartbeat samples read a cached value.
-    pub(crate) fn refresh_compaction_progress(&self) -> Option<Arc<RegionProgress>> {
-        let version = self.version();
-        let policy = self.progress_policy(&version);
-        let now = Timestamp::current_millis();
-        let now_millis = now
-            .convert_to(TimeUnit::Millisecond)
-            .map(|timestamp| timestamp.value())
-            .unwrap_or_default();
-        if let Some(snapshot) =
-            self.lock_compaction_progress()
-                .current(&version.ssts, &policy, now_millis)
-        {
-            return Some(snapshot);
-        }
-
-        let progress = match progress::compute_progress(
-            self.region_id,
-            &version.ssts,
-            &version.metadata,
-            &policy,
-            None,
-            "",
-            now,
-            false,
-        ) {
-            Ok(progress) => Arc::new(progress),
-            Err(error) => {
-                warn!(error; "Failed to compute compaction progress for region {}", self.region_id);
-                return None;
-            }
-        };
-
-        let mut cache = self.lock_compaction_progress();
-        // A concurrent refresh may have installed an equivalent sample meanwhile.
-        if let Some(current) = cache.current(&version.ssts, &policy, now_millis) {
-            return Some(current);
-        }
-        cache.sst_version = Arc::downgrade(&version.ssts);
-        cache.policy = Some(policy);
-        cache.snapshot = Some(progress.clone());
-        Self::publish_compaction_progress_locked(&mut cache, self.region_id, &progress);
-        Some(progress)
-    }
-
-    /// Returns the layout progress of every window for inspection.
-    ///
-    /// Unlike the heartbeat sample this reads the compaction reservations, so a
-    /// window reports whether a plan currently holds one of its inputs.
-    pub(crate) fn compaction_progress_entries(
-        &self,
-        node_id: Option<u64>,
-    ) -> Vec<CompactionProgressEntry> {
-        let version = self.version();
-        let policy = self.progress_policy(&version);
-        let region_role = self.region_role().to_string();
-        match progress::compute_progress(
-            self.region_id,
-            &version.ssts,
-            &version.metadata,
-            &policy,
-            node_id,
-            &region_role,
-            Timestamp::current_millis(),
-            true,
-        ) {
-            Ok(progress) => progress.windows,
-            Err(error) => {
-                warn!(error; "Failed to compute compaction progress for region {}", self.region_id);
-                Vec::new()
-            }
-        }
     }
 
     fn publish_compaction_progress_locked(
@@ -785,8 +984,16 @@ impl MitoRegion {
     }
 
     /// Share of the region's bytes already in the converged layout.
+    ///
+    /// Reads the last published sample so a heartbeat never computes, and
+    /// reports nothing until the first sample exists.
     fn compaction_progress_value(&self) -> Option<f64> {
-        self.refresh_compaction_progress()
+        if !self.compaction_progress_enabled() {
+            return None;
+        }
+        self.lock_compaction_progress()
+            .snapshot
+            .as_ref()
             .map(|progress| progress.overall)
     }
 
@@ -4343,6 +4550,7 @@ mod tests {
             storage_stats: Default::default(),
             region_stats: RegionStats::new(),
             compaction_progress: Default::default(),
+            schema_resolver: Default::default(),
             stats: ManifestStats::default(),
         }
     }
@@ -5826,6 +6034,7 @@ mod tests {
             storage_stats: Default::default(),
             region_stats: RegionStats::new(),
             compaction_progress: Default::default(),
+            schema_resolver: Default::default(),
             stats: ManifestStats::default(),
         };
 

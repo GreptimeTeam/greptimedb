@@ -198,6 +198,16 @@ impl RegionOptions {
             );
         }
         let CompactionOptions::Twcs(options) = &self.compaction;
+        // Window alignment only has second resolution, so a smaller window
+        // cannot be represented and must be rejected instead of rounded.
+        ensure!(
+            options
+                .time_window
+                .is_none_or(|window| window >= Duration::from_secs(1)),
+            InvalidRegionOptionsSnafu {
+                reason: "compaction.twcs.time_window must be at least 1s",
+            }
+        );
         ensure!(
             options.experimental_max_groups_per_window > 0,
             InvalidRegionOptionsSnafu {
@@ -1020,6 +1030,33 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(expect, options);
+    }
+
+    #[test]
+    fn test_twcs_time_window_below_one_second_is_rejected() {
+        // Window alignment has second resolution only, so a smaller window is
+        // rejected instead of being rounded to zero at runtime.
+        for window in ["0s", "500ms", "999ms"] {
+            let map = make_map(&[
+                ("compaction.type", "twcs"),
+                ("compaction.twcs.time_window", window),
+            ]);
+            let error = RegionOptions::try_from_options(RegionId::new(0, 0), &map).unwrap_err();
+            assert!(
+                matches!(error, crate::error::Error::InvalidRegionOptions { .. }),
+                "{window}: {error:?}"
+            );
+        }
+        for window in ["1s", "1h", "2d"] {
+            let map = make_map(&[
+                ("compaction.type", "twcs"),
+                ("compaction.twcs.time_window", window),
+            ]);
+            assert!(
+                RegionOptions::try_from_options(RegionId::new(0, 0), &map).is_ok(),
+                "{window}"
+            );
+        }
     }
 
     #[test]

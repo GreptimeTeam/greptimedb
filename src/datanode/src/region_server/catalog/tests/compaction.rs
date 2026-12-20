@@ -409,6 +409,9 @@ async fn test_compaction_progress_scan_and_pushdown() {
                 .collect::<Vec<_>>()
                 .await
                 .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .into_iter()
                 .flatten()
                 .collect::<Vec<CompactionProgressEntry>>()
         }

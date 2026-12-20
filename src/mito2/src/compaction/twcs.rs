@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Debug;
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use common_base::readable_size::ReadableSize;
 use common_telemetry::{debug, info};
@@ -1375,10 +1376,8 @@ impl TwcsPicker {
                     info!("Expired SSTs in region {}: {:?}", region_id, expired_ssts);
                 }
 
-                let compaction_time_window = compaction_region
-                    .current_version
-                    .compaction_time_window
-                    .map(|window| window.as_secs() as i64);
+                let compaction_time_window =
+                    window_seconds(compaction_region.current_version.compaction_time_window);
                 let time_window_size = compaction_time_window
                     .or(picker.time_window_seconds)
                     .unwrap_or_else(|| {
@@ -1503,19 +1502,28 @@ pub(crate) struct WindowProgress {
     pub(crate) is_compacting: bool,
 }
 
+/// Converts a configured window to whole seconds.
+///
+/// Window alignment only has second resolution, so a smaller window is treated
+/// as absent instead of being rounded to zero.
+pub(crate) fn window_seconds(window: Option<Duration>) -> Option<i64> {
+    let window = window?;
+    let seconds = window.as_secs();
+    (seconds >= 1)
+        .then(|| i64::try_from(seconds).ok())
+        .flatten()
+}
+
 /// Returns the layout progress of every sample window.
 ///
-/// The verdicts come from [`TwcsPicker::pick_window`] with fair discovery, so a
-/// window is pending exactly when the picker selects inputs for it. The layout
-/// view keeps in-flight inputs available and only excludes expired files: a
-/// reservation does not change how much of the window is compacted. Every
-/// non-exempt level-0 file counts as pending regardless of the trigger, since
-/// the layout converges only after those files are merged.
-#[allow(clippy::too_many_arguments)]
+/// The verdicts do not depend on scheduling: expired files, non-exempt
+/// level-0 files, geometrically overlapping level-1 files of an inactive
+/// window, and every level-1 file a reduction could merge all count as
+/// pending. A window is therefore pending for as long as its layout breaks a
+/// rule, even when the scheduler has no runnable work.
 pub(crate) fn sample_window_progress(
-    region_id: RegionId,
     region_options: &RegionOptions,
-    persisted_window: Option<std::time::Duration>,
+    persisted_window: Option<Duration>,
     levels: &[LevelMeta],
     mapper: &PrimaryKeyRangeMapper,
     ttl: TimeToLive,
@@ -1527,8 +1535,7 @@ pub(crate) fn sample_window_progress(
         .iter()
         .map(FileHandle::file_id)
         .collect::<HashSet<_>>();
-    let time_window_size = persisted_window
-        .map(|window| window.as_secs() as i64)
+    let time_window_size = window_seconds(persisted_window)
         .or(picker.time_window_seconds)
         .unwrap_or_else(|| infer_time_bucket(levels[0].files()));
     let windows = assign_to_windows_with(
@@ -1538,7 +1545,7 @@ pub(crate) fn sample_window_progress(
         &expired_ids,
         false,
     );
-    // Sequence and quiet-window decisions ignore expired peers, matching the picker.
+    // Sequence and quiet-window decisions ignore expired peers.
     let region_sequence = windows
         .values()
         .flat_map(Window::files)
@@ -1567,17 +1574,6 @@ pub(crate) fn sample_window_progress(
         } else {
             ProgressWindowState::Inactive
         };
-        let picks = picker.pick_window(
-            window,
-            &WindowPickContext {
-                all_candidates: true,
-                region_id,
-                active_window,
-                time_window_size: Some(time_window_size),
-                region_sequence,
-                mapper,
-            },
-        );
 
         let mut entry = WindowProgress {
             window: *window_start,
@@ -1622,33 +1618,289 @@ pub(crate) fn sample_window_progress(
                 entry.pending_bytes += file.size();
             }
         }
+
+        let visible = window.files().cloned().collect::<Vec<_>>();
+        let mergeable = visible
+            .iter()
+            .filter(|file| picker.fits_append_size_limit(file))
+            .cloned()
+            .collect::<Vec<_>>();
+
         // Every non-exempt level-0 file is pending, independent of the trigger.
-        for file in window.files().filter(|file| file.level() == 0) {
-            if !picker.fits_append_size_limit(file) {
-                continue;
-            }
+        for file in mergeable.iter().filter(|file| file.level() == 0) {
             entry.pending_l0 = true;
             if pending.insert(file.file_id()) {
                 entry.pending_files += 1;
                 entry.pending_bytes += file.size();
             }
         }
-        for pick in &picks {
-            match pick.class {
-                PickClass::FileReduction => entry.pending_reduction = true,
-                PickClass::OverlapResolution => entry.pending_overlap = true,
-                PickClass::L0Merge => continue,
-            }
-            for file in &pick.inputs {
+
+        // Overlaps are resolved once the window becomes inactive.
+        if state == ProgressWindowState::Inactive {
+            let conflicting = layout_conflicts(&mergeable, mapper);
+            for (file, conflicts) in mergeable.iter().zip(&conflicting) {
+                if !conflicts || file.level() != 1 {
+                    continue;
+                }
+                entry.pending_overlap = true;
                 if pending.insert(file.file_id()) {
                     entry.pending_files += 1;
                     entry.pending_bytes += file.size();
                 }
             }
         }
+
+        // File reduction reports every input a reduction could merge, not only
+        // the candidate the scheduler would pick first.
+        let reductions = layout_reduction_inputs(&picker, &visible, state, mapper, region_sequence);
+        for file in reductions {
+            entry.pending_reduction = true;
+            if pending.insert(file.file_id()) {
+                entry.pending_files += 1;
+                entry.pending_bytes += file.size();
+            }
+        }
+
         progress.push(entry);
     }
     progress
+}
+
+/// Returns every level-1 input a file reduction could merge in this window.
+///
+/// Candidates are consumed one at a time so the union reflects repeated
+/// merges: each round removes its inputs from the pool, exactly like a later
+/// compaction would.
+fn layout_reduction_inputs(
+    picker: &TwcsPicker,
+    visible: &[FileHandle],
+    state: ProgressWindowState,
+    mapper: &PrimaryKeyRangeMapper,
+    region_sequence: u64,
+) -> Vec<FileHandle> {
+    let active = state == ProgressWindowState::Active;
+    let settling = state == ProgressWindowState::Settling;
+    let trigger = if active {
+        picker.active_window_l1_merge_trigger
+    } else {
+        picker.inactive_window_l1_merge_trigger
+    };
+    let quiet = is_quiet_window(visible, region_sequence);
+
+    let mut inputs = Vec::new();
+    let mut seen = HashSet::new();
+    let mut remaining = visible.to_vec();
+    loop {
+        let l1_files = remaining
+            .iter()
+            .filter(|file| file.level() == 1 && picker.fits_append_size_limit(file))
+            .count();
+        if l1_files < trigger || l1_files < 2 {
+            break;
+        }
+        let pick = if active {
+            let available = remaining
+                .iter()
+                .filter(|file| file.level() == 1 && picker.fits_append_size_limit(file))
+                .cloned()
+                .collect::<Vec<_>>();
+            units::pick_active_l1(&available, mapper, picker.pick_limits())
+        } else {
+            let options = ClosedMergeOptions {
+                limits: picker.closed_merge_limits(),
+                allow_file_reduction: true,
+                allow_conflicts: !settling,
+                allow_unbalanced: quiet && !settling,
+            };
+            let [reduction, _] = units::pick_closed_merge_by_class(&remaining, mapper, options);
+            reduction.or_else(|| {
+                // Owned merges need conflict-free inputs, so the fallback stays
+                // available in every window state.
+                (picker.merge_mode != MergeMode::LastNonNull)
+                    .then(|| units::pick_small_l1(&remaining, mapper, picker.pick_limits()))
+                    .flatten()
+            })
+        };
+        let Some(pick) = pick else {
+            break;
+        };
+        if pick.inputs.is_empty() {
+            break;
+        }
+        let removed = pick
+            .inputs
+            .iter()
+            .map(FileHandle::file_id)
+            .collect::<HashSet<_>>();
+        for file in pick.inputs {
+            if seen.insert(file.file_id()) {
+                inputs.push(file);
+            }
+        }
+        remaining.retain(|file| !removed.contains(&file.file_id()));
+        if remaining.is_empty() {
+            break;
+        }
+    }
+    inputs
+}
+
+/// Primary key bound of a file, with unknown bounds ordered at the extremes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PkBound<'a> {
+    /// Unknown lower bound.
+    NegInf,
+    /// Known bound.
+    Key(&'a bytes::Bytes),
+    /// Unknown upper bound.
+    PosInf,
+}
+
+/// Counts prefix sums over discretized time endpoints.
+#[derive(Debug, Default)]
+struct EndpointCounts {
+    tree: Vec<u64>,
+}
+
+impl EndpointCounts {
+    fn new(len: usize) -> Self {
+        Self {
+            tree: vec![0; len.saturating_add(1)],
+        }
+    }
+
+    /// Adds one occurrence at `index`.
+    fn add(&mut self, index: usize) {
+        let mut i = index + 1;
+        while i < self.tree.len() {
+            self.tree[i] += 1;
+            i += i & i.wrapping_neg();
+        }
+    }
+
+    /// Returns the number of occurrences with an index not greater than `index`.
+    fn prefix(&self, index: usize) -> u64 {
+        let mut i = index
+            .saturating_add(1)
+            .min(self.tree.len().saturating_sub(1));
+        let mut sum = 0;
+        while i > 0 {
+            sum += self.tree[i];
+            i -= i & i.wrapping_neg();
+        }
+        sum
+    }
+}
+
+/// Returns, for each file, whether it overlaps another geometry-wise.
+///
+/// Time endpoints are discretized and two Fenwick trees count the files whose
+/// start precedes a range end and whose end does not follow a range start. A
+/// sweep over primary key bounds adds each file at most twice and queries each
+/// file twice, so detecting every conflicting file costs `O(k log k)` time and
+/// `O(k)` extra space regardless of how densely the files overlap.
+fn layout_conflicts(files: &[FileHandle], mapper: &PrimaryKeyRangeMapper) -> Vec<bool> {
+    let bounds = files
+        .iter()
+        .map(|file| file.primary_key_range(mapper))
+        .collect::<Vec<_>>();
+    let mut endpoints = Vec::with_capacity(files.len() * 2);
+    let mut slots = Vec::with_capacity(files.len());
+    for file in files {
+        let (start, end) = file.time_range();
+        if start >= end {
+            slots.push(None);
+            continue;
+        }
+        endpoints.push(start);
+        endpoints.push(end);
+        slots.push(Some((start, end)));
+    }
+    endpoints.sort_unstable();
+    endpoints.dedup();
+    let index_of = |timestamp: Timestamp| endpoints.binary_search(&timestamp).unwrap();
+    let slots = slots
+        .into_iter()
+        .map(|slot| slot.map(|(start, end)| (index_of(start), index_of(end))))
+        .collect::<Vec<_>>();
+    let valid = (0..files.len())
+        .filter(|&i| slots[i].is_some())
+        .collect::<Vec<_>>();
+    if valid.len() < 2 {
+        return vec![false; files.len()];
+    }
+
+    let lower = |i: usize| match &bounds[i] {
+        Some(_) => PkBound::Key(&bounds[i].as_ref().unwrap().0),
+        None => PkBound::NegInf,
+    };
+    let upper = |i: usize| match &bounds[i] {
+        Some(_) => PkBound::Key(&bounds[i].as_ref().unwrap().1),
+        None => PkBound::PosInf,
+    };
+
+    // First sweep: count every peer whose lower bound does not exceed this
+    // file's upper bound. The file itself is included.
+    let mut above = vec![0u64; files.len()];
+    let mut by_upper = valid.clone();
+    by_upper.sort_unstable_by(|&a, &b| upper(a).cmp(&upper(b)));
+    let mut start_tree = EndpointCounts::new(endpoints.len());
+    let mut end_tree = EndpointCounts::new(endpoints.len());
+    let mut inserted = 0;
+    for &i in &by_upper {
+        let hi = upper(i);
+        while inserted < by_upper.len() {
+            let j = by_upper[inserted];
+            let lo = lower(j);
+            let include = match hi {
+                PkBound::PosInf => true,
+                PkBound::Key(hi) => lo == PkBound::NegInf || lo <= PkBound::Key(hi),
+                PkBound::NegInf => false,
+            };
+            if !include {
+                break;
+            }
+            let (start, end) = slots[j].unwrap();
+            start_tree.add(start);
+            end_tree.add(end);
+            inserted += 1;
+        }
+        let (start, end) = slots[i].unwrap();
+        above[i] = start_tree.prefix(end.saturating_sub(1)) - end_tree.prefix(start);
+    }
+
+    // Second sweep: count peers entirely below this file's lower bound. They
+    // were counted above without sharing a key with this file.
+    let mut below = vec![0u64; files.len()];
+    let mut by_lower = valid.clone();
+    by_lower.sort_unstable_by(|&a, &b| lower(a).cmp(&lower(b)));
+    let mut start_below = EndpointCounts::new(endpoints.len());
+    let mut end_below = EndpointCounts::new(endpoints.len());
+    let mut inserted = 0;
+    for &i in &by_lower {
+        let lo = lower(i);
+        while inserted < by_lower.len() {
+            let j = by_lower[inserted];
+            let include = match (lo, upper(j)) {
+                (PkBound::NegInf, _) => false,
+                (PkBound::Key(lo), PkBound::Key(hi)) => hi < lo,
+                _ => false,
+            };
+            if !include {
+                break;
+            }
+            let (start, end) = slots[j].unwrap();
+            start_below.add(start);
+            end_below.add(end);
+            inserted += 1;
+        }
+        let (start, end) = slots[i].unwrap();
+        below[i] = start_below.prefix(end.saturating_sub(1)) - end_below.prefix(start);
+    }
+
+    (0..files.len())
+        .map(|i| slots[i].is_some() && above[i].saturating_sub(below[i]) > 1)
+        .collect()
 }
 
 #[derive(Clone)]
@@ -2271,6 +2523,161 @@ mod tests {
         assert!(picker.pick(&compaction_region).await.unwrap().is_none());
     }
 
+    fn progress_options(
+        inactive_trigger: usize,
+        l1_trigger: usize,
+        max_output_file_size: Option<u64>,
+    ) -> RegionOptions {
+        RegionOptions {
+            compaction: CompactionOptions::Twcs(crate::region::options::TwcsOptions {
+                active_window_trigger_file_num: 100,
+                active_window_l1_merge_trigger: l1_trigger,
+                inactive_window_trigger_file_num: inactive_trigger,
+                inactive_window_l1_merge_trigger: l1_trigger,
+                max_output_file_size: max_output_file_size.map(ReadableSize),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_progress_overlap_does_not_need_a_schedulable_pick() {
+        // Two overlapping level-1 files in an older window and a newer file
+        // that makes that window inactive. Their trigger is out of reach, so
+        // nothing is schedulable, yet the layout still has to resolve the
+        // overlap.
+        let region = compaction_region_with_ssts(
+            [
+                new_file_handle_with_size_sequence_and_primary_key_range(
+                    FileId::random(),
+                    0,
+                    100,
+                    1,
+                    1,
+                    100,
+                    pk_range(b"a", b"m"),
+                )
+                .meta_ref()
+                .clone(),
+                new_file_handle_with_size_sequence_and_primary_key_range(
+                    FileId::random(),
+                    50,
+                    150,
+                    1,
+                    2,
+                    100,
+                    pk_range(b"m", b"z"),
+                )
+                .meta_ref()
+                .clone(),
+                new_file_handle_with_size_and_sequence(FileId::random(), 5_000, 5_100, 0, 9, 10)
+                    .meta_ref()
+                    .clone(),
+            ],
+            Duration::from_secs(3600),
+        )
+        .await;
+        let options = progress_options(100, 100, Some(512));
+        let progress = sample_window_progress(
+            &options,
+            Some(Duration::from_secs(1)),
+            region.current_version.ssts.levels(),
+            &primary_key_mapper_for_test(),
+            TimeToLive::Forever,
+            Timestamp::new_millisecond(6_000),
+        );
+        assert_eq!(2, progress.len());
+        let window = progress
+            .iter()
+            .find(|window| window.state == ProgressWindowState::Inactive)
+            .expect("the older window");
+        assert!(window.pending_overlap);
+        assert_eq!(2, window.pending_files);
+        assert!(!window.pending_reduction);
+    }
+
+    #[tokio::test]
+    async fn test_progress_reduction_counts_every_mergeable_input() {
+        // Eight disjoint level-1 files: one reduction cannot take them all, so
+        // the layout view reports the union of repeated reductions.
+        let files = (0..8)
+            .map(|index| {
+                let start = index * 100;
+                new_file_handle_with_size_and_sequence(
+                    FileId::random(),
+                    start,
+                    start + 10,
+                    1,
+                    index as u64 + 1,
+                    20,
+                )
+                .meta_ref()
+                .clone()
+            })
+            .collect::<Vec<_>>();
+        let region = compaction_region_with_ssts(files, Duration::from_secs(3600)).await;
+        let options = progress_options(2, 8, Some(1024));
+        let progress = sample_window_progress(
+            &options,
+            Some(Duration::from_secs(1)),
+            region.current_version.ssts.levels(),
+            &primary_key_mapper_for_test(),
+            TimeToLive::Forever,
+            Timestamp::new_millisecond(1_000),
+        );
+        assert_eq!(1, progress.len());
+        let window = &progress[0];
+        assert!(window.pending_reduction);
+        assert_eq!(8, window.pending_files);
+        assert_eq!(160, window.pending_bytes);
+    }
+
+    #[tokio::test]
+    async fn test_progress_active_window_defers_overlap() {
+        // Active and settling windows keep their overlaps until they age out.
+        let region = compaction_region_with_ssts(
+            [
+                new_file_handle_with_size_sequence_and_primary_key_range(
+                    FileId::random(),
+                    0,
+                    100,
+                    1,
+                    10,
+                    100,
+                    pk_range(b"a", b"m"),
+                )
+                .meta_ref()
+                .clone(),
+                new_file_handle_with_size_sequence_and_primary_key_range(
+                    FileId::random(),
+                    50,
+                    150,
+                    1,
+                    9,
+                    100,
+                    pk_range(b"m", b"z"),
+                )
+                .meta_ref()
+                .clone(),
+            ],
+            Duration::from_secs(3600),
+        )
+        .await;
+        let options = progress_options(100, 100, Some(512));
+        let progress = sample_window_progress(
+            &options,
+            Some(Duration::from_secs(1)),
+            region.current_version.ssts.levels(),
+            &primary_key_mapper_for_test(),
+            TimeToLive::Forever,
+            Timestamp::new_millisecond(1_000),
+        );
+        assert_eq!(ProgressWindowState::Active, progress[0].state);
+        assert!(!progress[0].pending_overlap);
+        assert_eq!(0, progress[0].pending_files);
+    }
+
     #[tokio::test]
     async fn test_progress_single_l0_file_is_pending_below_trigger() {
         // One level-0 file waits for the active trigger of four, so the picker
@@ -2285,7 +2692,6 @@ mod tests {
         )
         .await;
         let progress = sample_window_progress(
-            region.region_id,
             &region.region_options,
             Some(Duration::from_secs(1)),
             region.current_version.ssts.levels(),
@@ -2320,7 +2726,6 @@ mod tests {
         )
         .await;
         let progress = sample_window_progress(
-            region.region_id,
             &region.region_options,
             Some(Duration::from_secs(1)),
             region.current_version.ssts.levels(),
@@ -2349,7 +2754,6 @@ mod tests {
         )
         .await;
         let progress = sample_window_progress(
-            region.region_id,
             &region.region_options,
             Some(Duration::from_secs(1)),
             region.current_version.ssts.levels(),

@@ -46,9 +46,29 @@ use crate::wal::EntryId;
 ///
 /// It manages metadata in a copy-on-write fashion. Any modification to a region's metadata
 /// will generate a new [Version].
+/// Hook woken after a layout-changing install.
+type InstallHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Hook storage that keeps region dumps free of closure internals.
+#[derive(Default)]
+struct InstallHookCell(std::sync::OnceLock<InstallHook>);
+
+impl std::fmt::Debug for InstallHookCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.get().is_some() {
+            "InstallHookCell(installed)"
+        } else {
+            "InstallHookCell(empty)"
+        })
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct VersionControl {
     data: RwLock<VersionControlData>,
+    /// Invoked after an install that can change the SST layout or its policy.
+    /// The hook must not block: it only schedules background work.
+    install_hook: InstallHookCell,
 }
 
 impl VersionControl {
@@ -65,6 +85,23 @@ impl VersionControl {
                 last_entry_id: flushed_entry_id,
                 is_dropped: false,
             }),
+            install_hook: InstallHookCell::default(),
+        }
+    }
+
+    /// Installs the hook invoked after a layout-changing install.
+    ///
+    /// Only the first hook wins; a region instance installs it once, right
+    /// after it becomes shared.
+    pub(crate) fn set_install_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.install_hook.0.set(hook);
+    }
+
+    /// Wakes the layout progress refresh. Callers must have dropped the data
+    /// lock; the hook only schedules work.
+    fn notify_install(&self) {
+        if let Some(hook) = self.install_hook.0.get() {
+            hook();
         }
     }
 
@@ -145,6 +182,8 @@ impl VersionControl {
         );
         let mut version_data = self.data.write().unwrap();
         version_data.version = new_version;
+        drop(version_data);
+        self.notify_install();
     }
 
     /// Apply edit to current version.
@@ -176,6 +215,8 @@ impl VersionControl {
             .last_sequence
             .max(version_data.committed_sequence);
         version_data.version = new_version;
+        drop(version_data);
+        self.notify_install();
     }
 
     /// Mark all opened files as deleted and set the delete marker in [VersionControlData]
@@ -192,6 +233,8 @@ impl VersionControl {
         let new_version =
             Arc::new(VersionBuilder::new(version.metadata.clone(), new_mutable).build());
         data.version = new_version;
+        drop(data);
+        self.notify_install();
     }
 
     /// Alter schema of the region.
@@ -214,6 +257,8 @@ impl VersionControl {
 
         let mut version_data = self.data.write().unwrap();
         version_data.version = new_version;
+        drop(version_data);
+        self.notify_install();
     }
 
     /// Alter metadata of the region without rebuilding memtables.
@@ -227,6 +272,8 @@ impl VersionControl {
 
         let mut version_data = self.data.write().unwrap();
         version_data.version = new_version;
+        drop(version_data);
+        self.notify_install();
     }
 
     /// Alter schema and format of the region.
@@ -255,6 +302,8 @@ impl VersionControl {
 
         let mut version_data = self.data.write().unwrap();
         version_data.version = new_version;
+        drop(version_data);
+        self.notify_install();
     }
 
     /// Truncate current version.
@@ -293,6 +342,7 @@ impl VersionControl {
                 self.data.write().unwrap().version = Arc::new(builder.build());
             }
         };
+        self.notify_install();
     }
 
     /// Discards all memtables while preserving persisted SST files.
@@ -322,6 +372,8 @@ impl VersionControl {
         let mut version_data = self.data.write().unwrap();
         version_data.last_sequence = version_data.last_sequence.max(version.flushed_sequence);
         version_data.version = version;
+        drop(version_data);
+        self.notify_install();
     }
 
     fn new_mutable_from_version(

@@ -49,6 +49,8 @@ use store_api::region_request::{PathType, RegionRequirements};
 use store_api::storage::{ColumnId, RegionId};
 use tokio::sync::Semaphore;
 
+use common_meta::key::SchemaMetadataManagerRef;
+
 use crate::access_layer::AccessLayer;
 use crate::cache::file_cache::{FileCache, FileType, IndexKey};
 use crate::cache::{CacheManagerRef, SstMetaPreparation, prepare_sst_meta};
@@ -67,6 +69,7 @@ use crate::memtable::bulk::part::BulkPart;
 use crate::memtable::time_partition::TimePartitions;
 use crate::memtable::{MemtableBuilderProvider, ensure_json2_uses_flat_format};
 use crate::metrics::{CACHE_FILL_DOWNLOADED_FILES, CACHE_FILL_PENDING_FILES};
+use crate::region::SchemaOptionsResolver;
 use crate::region::options::RegionOptions;
 use crate::region::version::{Version, VersionBuilder, VersionControl, VersionControlRef};
 use crate::region::{
@@ -175,6 +178,7 @@ pub(crate) struct RegionOpener {
     replay_checkpoint: Option<u64>,
     file_ref_manager: FileReferenceManagerRef,
     partition_expr_fetcher: PartitionExprFetcherRef,
+    schema_metadata_manager: SchemaMetadataManagerRef,
     hook: Option<RegionHookRef>,
 }
 
@@ -195,6 +199,7 @@ impl RegionOpener {
         time_provider: TimeProviderRef,
         file_ref_manager: FileReferenceManagerRef,
         partition_expr_fetcher: PartitionExprFetcherRef,
+        schema_metadata_manager: SchemaMetadataManagerRef,
     ) -> RegionOpener {
         RegionOpener {
             index_registry: None,
@@ -218,6 +223,7 @@ impl RegionOpener {
             replay_checkpoint: None,
             file_ref_manager,
             partition_expr_fetcher,
+            schema_metadata_manager,
             hook: None,
         }
     }
@@ -469,7 +475,7 @@ impl RegionOpener {
         ));
         let now = self.time_provider.current_time_millis();
 
-        Ok(Arc::new(MitoRegion {
+        let region = Arc::new(MitoRegion {
             region_id,
             compaction_state: Default::default(),
             version_control,
@@ -489,6 +495,7 @@ impl RegionOpener {
                 self.cache_manager,
                 self.file_ref_manager.clone(),
             ),
+            schema_resolver: SchemaOptionsResolver::new(self.schema_metadata_manager.clone()),
             provider,
             last_flush_millis: AtomicI64::new(now),
             last_schedule_compaction_millis: AtomicI64::new(now),
@@ -498,7 +505,9 @@ impl RegionOpener {
             region_stats: RegionStats::new(),
             compaction_progress: Default::default(),
             stats: self.stats,
-        }))
+        });
+        region.install_compaction_progress_hook();
+        Ok(region)
     }
 
     /// Opens an existing region in read only mode.
@@ -740,6 +749,7 @@ impl RegionOpener {
                 self.node_lease.clone(),
             )),
             file_purger,
+            schema_resolver: SchemaOptionsResolver::new(self.schema_metadata_manager.clone()),
             provider: provider.clone(),
             last_flush_millis: AtomicI64::new(now),
             last_schedule_compaction_millis: AtomicI64::new(now),
@@ -753,6 +763,7 @@ impl RegionOpener {
         };
 
         let region = Arc::new(region);
+        region.install_compaction_progress_hook();
 
         if !self.defer_cache_preload {
             maybe_preload_caches(&region, config, &self.cache_manager);

@@ -66,6 +66,71 @@ use crate::test_util::{
     raft_engine_log_store_factory, reopen_region, rows_schema,
 };
 
+/// Waits for the event-driven refresh to publish a sample.
+async fn wait_for_compaction_progress(engine: &MitoEngine, region_id: RegionId) -> Option<f64> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(progress) = engine
+            .get_region_statistic(region_id)
+            .and_then(|statistic| statistic.compaction_progress)
+        {
+            return Some(progress);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "compaction progress was never published for {region_id}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn test_compaction_progress_is_published_in_the_background() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(9, 1);
+    let create = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&create);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+
+    // The install schedules the refresh; an empty region is converged.
+    assert_eq!(
+        Some(1.0),
+        wait_for_compaction_progress(&engine, region_id).await
+    );
+
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: schema.clone(),
+            rows: build_rows_for_key("a", 0, 10, 0),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+
+    // One level-0 file stays below the merge trigger, so nothing is
+    // schedulable while the layout is still pending.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let progress = engine
+            .get_region_statistic(region_id)
+            .and_then(|statistic| statistic.compaction_progress);
+        if progress == Some(0.0) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "progress never dropped: {progress:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
 async fn test_engine_new_stop() {
     test_engine_new_stop_with_format(false).await;

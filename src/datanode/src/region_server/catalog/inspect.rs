@@ -233,7 +233,11 @@ impl InspectSource for CompactionProgressSource {
                 request.batch_size,
                 request.projection.as_deref(),
             )
-            .map(move |entries| builder.build(&entries).map_err(DataFusionError::from));
+            .map(move |entries| {
+                entries
+                    .map_err(|error| DataFusionError::External(Box::new(error)))
+                    .and_then(|entries| builder.build(&entries).map_err(DataFusionError::from))
+            });
         Box::pin(RecordBatchStreamAdapter::new(
             request.schema.clone(),
             stream,

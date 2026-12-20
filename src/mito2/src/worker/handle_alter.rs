@@ -16,6 +16,7 @@
 
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use common_base::readable_size::ReadableSize;
 use common_telemetry::tracing::warn;
@@ -677,6 +678,10 @@ fn set_twcs_options(
                         .map_err(|_| InvalidSetRegionOptionRequestSnafu { key, value }.build())?,
                 )
             };
+            ensure!(
+                window.is_none_or(|window| window >= Duration::from_secs(1)),
+                InvalidSetRegionOptionRequestSnafu { key, value }
+            );
             log_option_update(region_id, key, options.time_window, window);
             options.time_window = window;
         }

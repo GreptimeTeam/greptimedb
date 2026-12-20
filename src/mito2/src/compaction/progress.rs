@@ -118,7 +118,6 @@ pub(crate) fn compute_progress(
     let mapper = ssts.primary_key_mapper();
     let levels = ssts.levels();
     let sample_windows = crate::compaction::twcs::sample_window_progress(
-        region_id,
         &policy.options,
         policy.persisted_window,
         levels,
@@ -169,7 +168,16 @@ pub(crate) fn compute_progress(
             region_role: region_role.into(),
         });
     }
-    let expires_at_millis = next_sample_expiry(levels, policy.ttl, now);
+    // Either track can need a recompute when a file expires, and an index also
+    // becomes unprotected once the oldest sample advances, so the earliest
+    // instant of both tracks schedules the next refresh.
+    let expires_at_millis = match (
+        next_sample_expiry(levels, policy.ttl, now),
+        next_index_expiry(ssts, policy.ttl, now),
+    ) {
+        (Some(sample), Some(index)) => Some(sample.min(index)),
+        (sample, index) => sample.or(index),
+    };
 
     let mut index = TrackProgress::default();
     let mut has_series_index = false;
@@ -238,6 +246,26 @@ pub(crate) fn overall_progress(sample: &TrackProgress, index: &TrackProgress) ->
         (false, true) => index.progress(),
         (true, true) => 0.5 * sample.progress() + 0.5 * index.progress(),
     }
+}
+
+/// Earliest instant at which a visible series index may expire.
+fn next_index_expiry(ssts: &SstVersion, ttl: TimeToLive, now: Timestamp) -> Option<i64> {
+    let TimeToLive::Duration(duration) = ttl else {
+        return None;
+    };
+    let ttl_millis: i64 = duration.as_millis().try_into().ok()?;
+    let now_millis = now.convert_to(TimeUnit::Millisecond)?.value();
+    ssts.series_indexes()
+        .values()
+        .filter_map(|file| {
+            file.time_range()
+                .1
+                .convert_to(TimeUnit::Millisecond)
+                .map(|end| end.value())
+        })
+        .map(|end| end.saturating_add(ttl_millis).saturating_add(1))
+        .min()
+        .map(|next| next.max(now_millis))
 }
 
 /// Earliest instant at which a visible sample may expire.
