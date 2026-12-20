@@ -2207,6 +2207,27 @@ mod tests {
             .content()
     }
 
+    /// The regional `topk` candidates a plan holds: a ranking of a bare scan's evaluated
+    /// per-series prefix, not the global ranking over the merged candidate frame.
+    fn topk_candidates(plan: &LogicalPlan) -> Vec<&promql::extension_plan::FusedSeries> {
+        use promql::extension_plan::FusedOutputFormat;
+        use promql::native::plan::{BoundVectorOp, NativeExpr};
+
+        fused_series_nodes(plan)
+            .into_iter()
+            .filter(|fused| {
+                matches!(
+                    &fused.tree().root().expr,
+                    NativeExpr::Vector {
+                        input,
+                        op: BoundVectorOp::TopK { .. },
+                    } if !matches!(input.expr, NativeExpr::Input(_))
+                ) && matches!(fused.children(), [LogicalPlan::TableScan(_)])
+                    && fused.format() == FusedOutputFormat::SeriesFrame
+            })
+            .collect()
+    }
+
     /// A plan is shaped on the routes and table layout logical planning read. If
     /// physical planning reads a route layout that no longer matches, the plan is
     /// refused with `RequestOutdated` for native PromQL and ordinary SQL alike,
@@ -2285,6 +2306,12 @@ mod tests {
             .plan(&topk_stmt, query_ctx.clone())
             .await
             .unwrap();
+        assert_eq!(
+            1,
+            topk_candidates(&topk_plan).len(),
+            "{}",
+            topk_plan.display_indent()
+        );
         let sql_stmt = QueryLanguageParser::parse_sql(
             "SELECT tag_0, timestamp, field_0 FROM rerouted_metric",
             &query_ctx,
@@ -2365,6 +2392,64 @@ mod tests {
             assert!(
                 error.to_string().contains("Partition rule manager error"),
                 "{query}: {error}"
+            );
+        }
+    }
+
+    /// A single-source prefix ranks per region as a `topk` candidate, and the
+    /// matching global ranking consumes the candidate frame before `sum`; a route that splits a
+    /// series across regions ranks raw fragments with no candidate frame.
+    #[tokio::test]
+    async fn test_native_topk_candidate_placement_requires_proven_whole_series_routes() {
+        use promql::native::plan::NativeExpr;
+
+        let (engine, _, _) = create_routed_promql_test_engine(crate::options::QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .await;
+        let query_ctx = native_promql_query_ctx();
+        for (query, under_sum, candidates_expected, sourced) in [
+            ("sum(topk(1, abs(some_metric)))", true, true, false),
+            ("topk(2, rate(some_metric[5m]))", false, true, false),
+            ("sum(topk(1, abs(ts_routed_metric)))", true, false, true),
+            ("topk(2, rate(ts_routed_metric[5m]))", false, false, true),
+        ] {
+            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+            let display = plan.display_indent().to_string();
+            assert_eq!(
+                display.contains("RawSeriesSource"),
+                sourced,
+                "{query}: {display}"
+            );
+            let candidates = topk_candidates(&plan);
+            if !candidates_expected {
+                assert!(
+                    candidates.is_empty(),
+                    "{query}: a split series may not rank a candidate: {display}"
+                );
+                continue;
+            }
+            let [candidate] = candidates.as_slice() else {
+                panic!("{query}: the region runs one topk candidate: {display}");
+            };
+            let NativeExpr::Vector { op, .. } = &candidate.tree().root().expr else {
+                unreachable!("topk_candidates matched a ranking");
+            };
+            let fused = fused_series_nodes(&plan);
+            let root = fused[0].tree().root();
+            let global = match (&root.expr, under_sum) {
+                (NativeExpr::Aggregate { input, .. }, true) => &input.expr,
+                (expr, false) => expr,
+                _ => panic!("{query}: sum stays above the ranking: {display}"),
+            };
+            assert!(
+                matches!(
+                    global,
+                    NativeExpr::Vector { op: global_op, input }
+                        if global_op == op && matches!(input.expr, NativeExpr::Input(_))
+                ),
+                "{query}: the matching global ranking reads the candidate frame: {display}"
             );
         }
     }

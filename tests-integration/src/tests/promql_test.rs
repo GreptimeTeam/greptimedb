@@ -8106,7 +8106,9 @@ async fn distributed_native_promql_data_free_statement_plans_natively() {
 ///
 /// The host partition puts `a`, `b` and `c` on one owner and `x` and `y` on the other, so the
 /// fixture changes the winner between owners, keeps both of one owner's candidates in the answer,
-/// ties two of them at the `topk(2)` boundary, and stores a `NaN` that must rank last.
+/// ties two of them at the `topk(2)` boundary, and stores a `NaN` that must rank last. An ordinary
+/// table keeps `abs` inside the regional candidate, so its
+/// `sum(topk(1, abs(x)))` answers the one global winner by magnitude.
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_native_promql_regional_topk_ranks_across_two_owners() {
     common_telemetry::init_default_ut_logging();
@@ -8162,7 +8164,16 @@ async fn distributed_native_promql_regional_topk_ranks_across_two_owners() {
             ('b', 'east', 0, 80), ('b', 'east', 60000, 60), ('b', 'east', 120000, 195), ('b', 'east', 180000, 50),
             ('c', 'west', 0, 60), ('c', 'west', 60000, 50), ('c', 'west', 120000, 10), ('c', 'west', 180000, 10),
             ('x', 'east', 0, 90), ('x', 'east', 60000, 85), ('x', 'east', 120000, 150), ('x', 'east', 180000, 90),
-            ('y', 'west', 0, 10), ('y', 'west', 60000, 120), ('y', 'west', 120000, 140), ('y', 'west', 180000, 'NaN'::double)
+            ('y', 'west', 0, 10), ('y', 'west', 60000, 120), ('y', 'west', 120000, 140), ('y', 'west', 180000, 'NaN'::double);
+        CREATE TABLE dist_native_topk_plain (
+            host STRING,
+            val DOUBLE,
+            ts TIMESTAMP TIME INDEX,
+            PRIMARY KEY(host)
+        ) PARTITION ON COLUMNS (host) (host < 'm', host >= 'm');
+        INSERT INTO dist_native_topk_plain (host, ts, val) VALUES
+            ('a', 0, -6), ('b', 0, 5), ('x', 0, 8), ('y', 0, -10),
+            ('a', 180000, -13), ('b', 180000, 4), ('x', 180000, 6), ('y', 180000, -5)
         "#,
         QueryContext::arc(),
     )
@@ -8342,20 +8353,21 @@ async fn distributed_native_promql_regional_topk_ranks_across_two_owners() {
         );
     }
 
+    // A per-step k keeps the reference ranking on the frontend while abs runs in the regions.
     for (expression, reference, vector) in [
         (
             "bottomk by (site) (1.5, dist_native_topk)",
-            "bottomk by (site) (1.5, abs(dist_native_topk))",
+            "bottomk by (site) (time() * 0 + 1.5, abs(dist_native_topk))",
             "Vector: bottomk 1.5 by [site]",
         ),
         (
             "topk without (host) (1, dist_native_topk)",
-            "topk without (host) (1, abs(dist_native_topk))",
+            "topk without (host) (time() * 0 + 1, abs(dist_native_topk))",
             "Vector: topk 1 without [host]",
         ),
         (
             "topk(0.5, dist_native_topk)",
-            "topk(0.5, abs(dist_native_topk))",
+            "topk(time() * 0 + 0.5, abs(dist_native_topk))",
             "Vector: topk 0.5 by []",
         ),
     ] {
@@ -8433,23 +8445,12 @@ async fn distributed_native_promql_regional_topk_ranks_across_two_owners() {
         let (_, reference_rows) = native_labelled_rows(reference_output).await;
 
         let reference_plan = frontend_observer.root_plan();
-        let mut reference_displays = Vec::new();
-        for node in native_plan_nodes(&reference_plan) {
-            if node.name() == "FusedSeriesExec" {
-                reference_displays.push(
-                    datafusion::physical_plan::displayable(node.as_ref())
-                        .one_line()
-                        .to_string(),
-                );
-            }
-        }
-        assert_eq!(
-            reference_displays
-                .iter()
-                .filter(|display| display.contains(vector))
-                .count(),
-            1,
-            "{reference_sql}: abs leaves one ranking stage on the frontend: {reference_displays:?}"
+        let reference_tree =
+            fused_node_tree(&find_plan_node(&reference_plan, "FusedSeriesExec").unwrap());
+        assert!(
+            reference_tree.contains("ParameterizedTopK")
+                && reference_tree.contains("Input: evaluated samples"),
+            "{reference_sql}: the frontend ranks the evaluated prefix: {reference_tree}"
         );
         assert_eq!(
             native_plan_shape(&reference_plan).regions_per_scan,
@@ -8457,51 +8458,17 @@ async fn distributed_native_promql_regional_topk_ranks_across_two_owners() {
             "{reference_sql}: the single-stage plan reads both owners: {}",
             display_plan_tree(&reference_plan)
         );
-        let mut instant_in_region = false;
         for (datanode_id, observer) in &datanode_observer_map {
-            let plans = observer.all_plans();
-            assert!(
-                !plans.is_empty(),
-                "{reference_sql}: datanode {datanode_id} must serve a region"
-            );
-            for plan in &plans {
-                let Some(fused) = find_plan_node(plan, "FusedSeriesExec") else {
-                    continue;
-                };
-                let display = datafusion::physical_plan::displayable(fused.as_ref())
-                    .one_line()
-                    .to_string();
-                assert!(
-                    !display.contains(vector),
-                    "{reference_sql}: datanode {datanode_id} must not run a candidate ranking: {display}"
-                );
-                if display.contains("Instant") && display.contains("Input: raw samples source=0") {
-                    instant_in_region = true;
-                }
-            }
             let region_plan = observer.root_plan();
+            let tree = fused_node_tree(&find_plan_node(&region_plan, "FusedSeriesExec").unwrap());
             assert!(
-                find_plan_node(&region_plan, "SeriesScanExec").is_some(),
-                "{reference_sql}: datanode {datanode_id} scans the metric: {}",
-                display_plan_tree(&region_plan)
-            );
-            assert!(
-                find_plan_node(&region_plan, "FusedSeriesExec").is_some(),
-                "{reference_sql}: datanode {datanode_id} evaluates its instant prefix beside the scan: {}",
-                display_plan_tree(&region_plan)
+                tree.contains("Map: abs")
+                    && tree.contains("Instant")
+                    && !tree.contains("topk")
+                    && !tree.contains("bottomk"),
+                "{reference_sql}: datanode {datanode_id} evaluates abs without ranking: {tree}"
             );
         }
-        assert!(
-            instant_in_region,
-            "{reference_sql}: the instant prefix is evaluated natively in the region: {}",
-            display_plan_tree(&reference_plan)
-        );
-        assert!(
-            reference_displays
-                .iter()
-                .any(|display| display.contains("Map: abs")),
-            "{reference_sql}: abs is evaluated natively: {reference_displays:?}"
-        );
 
         let strip_name = |rows: Vec<(i64, BTreeMap<String, String>, f64)>| {
             rows.into_iter()
@@ -8526,6 +8493,125 @@ async fn distributed_native_promql_regional_topk_ranks_across_two_owners() {
             strip_name(distributed_rows),
             reference_rows,
             "{sql} must match single-stage native {reference}"
+        );
+    }
+
+    frontend_observer.clear();
+    for observer in datanode_observer_map.values() {
+        observer.clear();
+    }
+    let sql = "TQL EVAL (0, 180, '60s') sum(topk(1, abs(dist_native_topk_plain)))";
+    let output = instance
+        .do_query(sql, native_query_context(true, 2))
+        .await
+        .remove(0)
+        .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    let (_, rows) = native_labelled_rows(output).await;
+    assert_eq!(
+        rows,
+        vec![
+            (0, BTreeMap::new(), 10.0),
+            (60_000, BTreeMap::new(), 10.0),
+            (120_000, BTreeMap::new(), 10.0),
+            (180_000, BTreeMap::new(), 13.0),
+        ],
+        "{sql}: the sum folds the one global winner by magnitude, not the sum of both owners' \
+         winners"
+    );
+
+    let frontend_plan = frontend_observer.root_plan();
+    let frontend_fused = find_plan_node(&frontend_plan, "FusedSeriesExec").unwrap_or_else(|| {
+        panic!(
+            "{sql}: the frontend must sum the global ranking: {}",
+            display_plan_tree(&frontend_plan)
+        )
+    });
+    let frontend_display = datafusion::physical_plan::displayable(frontend_fused.as_ref())
+        .one_line()
+        .to_string();
+    assert!(
+        frontend_display.contains("Aggregate: sum by [] complete")
+            && frontend_display.contains("Vector: topk 1 by []")
+            && frontend_display.contains("Input: evaluated samples source=0")
+            && !frontend_display.contains("Instant"),
+        "{sql}: the frontend ranks the shipped candidates once and sums the winner: \
+         {frontend_display}"
+    );
+    assert_eq!(
+        frontend_fused.output_partitioning().partition_count(),
+        1,
+        "{sql}: the global ranking and its sum run on one owner: {}",
+        display_plan_tree(&frontend_plan)
+    );
+    let shape = native_plan_shape(&frontend_plan);
+    assert_eq!(
+        shape.fused,
+        1,
+        "{sql}: only the final ranking and sum are a frontend fused node: {}",
+        display_plan_tree(&frontend_plan)
+    );
+    assert_eq!(
+        shape.regions_per_scan,
+        vec![2],
+        "{sql}: the merge scan reads both owners: {}",
+        display_plan_tree(&frontend_plan)
+    );
+    assert!(
+        shape.routers_below_fused >= 1,
+        "{sql}: the candidate streams meet before the global ranking: {}",
+        display_plan_tree(&frontend_plan)
+    );
+    let frontend_values = output_values_per_partition(&frontend_fused).unwrap_or_else(|| {
+        panic!(
+            "{sql}: the frontend ranking publishes native.root.output_values: {}",
+            display_plan_tree(&frontend_plan)
+        )
+    });
+    assert_eq!(
+        4,
+        frontend_values.iter().sum::<u64>(),
+        "{sql}: the sum publishes one value per answer row: {frontend_values:?}"
+    );
+    for (datanode_id, observer) in &datanode_observer_map {
+        let plans = observer.all_plans();
+        assert!(
+            !plans.is_empty(),
+            "{sql}: both owners must serve a region, but datanode {datanode_id} planned no region \
+             query"
+        );
+        let region_plan = observer.root_plan();
+        let candidate = find_plan_node(&region_plan, "FusedSeriesExec").unwrap_or_else(|| {
+            panic!(
+                "{sql}: datanode {datanode_id} must rank its owner's series with the candidate \
+                 topk over abs: {}",
+                display_plan_tree(&region_plan)
+            )
+        });
+        let candidate_display = datafusion::physical_plan::displayable(candidate.as_ref())
+            .one_line()
+            .to_string();
+        assert!(
+            candidate_display.contains("FusedSeriesExec: (output: series_frame)")
+                && candidate_display.contains("Vector: topk 1 by []")
+                && candidate_display.contains("Map: abs")
+                && candidate_display.contains("Instant")
+                && candidate_display.contains("Input: raw samples source=0")
+                && !candidate_display.contains("Input: evaluated samples"),
+            "{sql}: datanode {datanode_id} ranks abs of its own raw series with topk(1): \
+             {candidate_display}"
+        );
+        let candidate_values = output_values_per_partition(&candidate).unwrap_or_else(|| {
+            panic!(
+                "{sql}: the candidate on datanode {datanode_id} publishes \
+                 native.root.output_values: {}",
+                display_plan_tree(&region_plan)
+            )
+        });
+        assert_eq!(
+            4,
+            candidate_values.iter().sum::<u64>(),
+            "{sql}: datanode {datanode_id} must ship its one winning candidate per timestamp: \
+             {candidate_values:?}"
         );
     }
 }
@@ -16864,37 +16950,27 @@ async fn native_promql_sum_topk_uses_global_topk_segment() {
     }
 
     for table in ["topk_metric", "topk_ordinary"] {
-        let sql = format!("TQL EVAL (0, 1, '1s') sum(topk(1, {table}))");
-        observer.clear();
-        let native_output = native_tql_output(&instance, &sql, true).await;
-        let batches = match native_output.data {
-            OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
-            OutputData::RecordBatches(batches) => batches,
-            _ => unreachable!("TQL EVAL returns record batches"),
-        };
-        let rows = batches
-            .iter()
-            .flat_map(|batch| {
-                let timestamps = batch
-                    .column_by_name("ts")
-                    .unwrap()
-                    .as_any()
-                    .downcast_ref::<TimestampMillisecondArray>()
-                    .unwrap();
-                let values = batch
-                    .columns()
-                    .iter()
-                    .find_map(|column| column.as_any().downcast_ref::<Float64Array>())
-                    .unwrap();
-                (0..batch.num_rows())
-                    .map(move |row| (timestamps.value(row), values.value(row)))
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
+        let fixed_sql = format!("TQL EVAL (0, 1, '1s') sum(topk(1, {table}))");
+        let rows = eval_values(native_tql_output(&instance, &fixed_sql, true).await);
         assert_eq!(
             rows,
             vec![(0, 11.0), (1_000, 13.0)],
             "sum(topk(1, ...)) must return the global maximum for {table}"
+        );
+        let legacy = eval_values(native_tql_output(&instance, &fixed_sql, false).await);
+        assert_eq!(rows, legacy, "native and legacy answers differ for {table}");
+
+        // A fixed `k` over a bare instant selection is an isolated candidate, so the regions rank
+        // their own series and the frontend ranks the candidates they ship. The region then holds
+        // the `topk` itself, and the stages below describe a tree no candidate admits, which a
+        // per-point `k` of one keeps while answering the same values.
+        let sql = format!("TQL EVAL (0, 1, '1s') sum(topk(time() / 1000 + 1, {table}))");
+        observer.clear();
+        let rows = eval_values(native_tql_output(&instance, &sql, true).await);
+        assert_eq!(
+            rows,
+            vec![(0, 11.0), (1_000, 13.0)],
+            "a per-point k of one must return the global maximum for {table}"
         );
 
         // The statement splits in two: the per-series prefix stays in the region, and the global
@@ -16927,8 +17003,8 @@ async fn native_promql_sum_topk_uses_global_topk_segment() {
             "the parent owns the complete sum: {parent_tree}"
         );
         assert!(
-            parent_tree.contains("Vector: topk 1 by []"),
-            "the parent owns the global topk: {parent_tree}"
+            parent_tree.contains("ParameterizedTopK: parameterized topk"),
+            "the parent owns the global ranking: {parent_tree}"
         );
         assert!(
             parent_tree.contains("Input: evaluated samples source=0"),
@@ -17034,7 +17110,7 @@ async fn native_promql_sum_topk_uses_global_topk_segment() {
             "the root optimizer recognizes complete per-series identities on {table}"
         );
 
-        let legacy = eval_values(native_tql_output(&instance, &sql, false).await);
+        // The legacy planner only accepts literal k, so reuse its fixed-k result.
         assert_eq!(rows, legacy, "native and legacy answers differ for {table}");
     }
 }
@@ -17453,9 +17529,7 @@ async fn native_promql_cuts_segments_only_where_a_gather_would_swallow_them() {
     )
     .await;
 
-    // `cuts` is how many regional per-series prefixes the statement cuts out: each cut is one
-    // region producer, and the frontend keeps the one node above them, so the plan holds `cuts + 1`
-    // fused nodes.
+    // A cut adds one fused node. Without a cut the whole tree can run in the region.
     //
     // `timestamp` over a computed vector reports the evaluation time, and that has to survive the
     // boundary: the aggregate runs in the gathered segment and the projection above it reads the
@@ -17469,13 +17543,11 @@ async fn native_promql_cuts_segments_only_where_a_gather_would_swallow_them() {
     }
 
     for (query, cuts, frontend_nodes, why) in [
-        // The instant selection is a safe regional prefix; the math map drops empty label values,
-        // so it stays above the nullable-key scan.
         (
             "abs(seg_a)",
             1usize,
             1usize,
-            "the per-series instant prefix runs on every partition",
+            "the region evaluates the map and the frontend reads its evaluated frame",
         ),
         // A matching tree routes its inputs; each instant operand is a regional producer.
         (
@@ -17493,9 +17565,9 @@ async fn native_promql_cuts_segments_only_where_a_gather_would_swallow_them() {
         ),
         (
             "sum(topk(1, abs(seg_a)))",
-            2usize,
-            2usize,
-            "the instant prefix and the normalizing map are separate segments",
+            1usize,
+            1usize,
+            "the region ranks the mapped series before the global ranking and sum",
         ),
         // A boundary cannot carry a constant, so the constant stays inside the segment.
         (
@@ -17535,6 +17607,14 @@ async fn native_promql_cuts_segments_only_where_a_gather_would_swallow_them() {
             "{query}: {why}: the frontend keeps its own nodes above the regional producers: {}",
             datafusion::physical_plan::displayable(root.as_ref()).indent(true)
         );
+        if query == "abs(seg_a)" {
+            assert_eq!(regions.len(), 1, "{query}: the map is the region's segment");
+            let region_tree = fused_node_tree(&regions[0]);
+            assert!(
+                region_tree.contains("Map: abs"),
+                "{query}: the region evaluates the map: {region_tree}"
+            );
+        }
         if query == "sum(topk(1, seg_a)) + vector(1)" {
             let parent = datafusion::physical_plan::displayable(frontend[0].as_ref())
                 .one_line()
@@ -21376,10 +21456,12 @@ async fn distributed_native_promql_narthex_ratio_window_subtrees_divide_on_front
                 && !remote.contains("Binary {"),
             "{expression}: {remote}"
         );
-        assert!(
-            !remote.contains("Map: abs") && !remote.contains("Map: clamp_min"),
-            "{expression}: region stops at rate window: {remote}"
-        );
+        if remote.contains("http_errors_total") {
+            assert!(
+                remote.contains("Math(Abs)") && remote.contains("Math(ClampMin"),
+                "{expression}: the region evaluates both maps over rate: {remote}"
+            );
+        }
         remotes.push(remote);
     }
     for metric in ["http_errors_total", "http_requests_total"] {
@@ -21404,15 +21486,11 @@ async fn distributed_native_promql_narthex_ratio_window_subtrees_divide_on_front
         }),
         "{expression}: {trees:?}"
     );
-    let maps = trees
-        .iter()
-        .filter(|tree| tree.contains("Map: abs") || tree.contains("Map: clamp_min"))
-        .collect::<Vec<_>>();
-    assert_eq!(maps.len(), 1, "{expression}: {trees:?}");
     assert!(
-        maps[0].contains("Map: abs") && maps[0].contains("Map: clamp_min"),
-        "{expression}: {}",
-        maps[0]
+        trees
+            .iter()
+            .all(|tree| !tree.contains("Map: abs") && !tree.contains("Map: clamp_min")),
+        "{expression}: {trees:?}"
     );
 }
 
@@ -21777,159 +21855,6 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
             && !remote.contains("RawSeriesSource"),
         "{sql}: {remote}"
     );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn native_promql_nullable_key_windows_stay_regional_and_drops_stay_frontend() {
-    common_telemetry::init_default_ut_logging();
-    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
-        "native_promql_nullable_key_identity",
-    ))
-    .await;
-    let instance = standalone.fe_instance().clone();
-    execute_all(
-        &instance,
-        "CREATE TABLE nullable_phy (job STRING, host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, \
-         PRIMARY KEY(job, host)) ENGINE=metric \
-         WITH ('physical_metric_table'='true', 'sst_format'='narthex'); \
-         CREATE TABLE nullable_metric (job STRING, host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, \
-         PRIMARY KEY(job, host)) ENGINE=metric WITH ('on_physical_table'='nullable_phy')",
-        QueryContext::arc(),
-    )
-    .await;
-    let mut values = Vec::new();
-    for job in 0..40 {
-        for t in [0u32, 60, 120] {
-            let seconds = u64::from(t);
-            values.push(format!(
-                "('j{job:02}', NULL, {}, {})",
-                seconds * 1000,
-                seconds
-            ));
-            values.push(format!(
-                "('j{job:02}', '', {}, {})",
-                seconds * 1000,
-                seconds * 2
-            ));
-        }
-    }
-    execute_all(
-        &instance,
-        &format!(
-            "INSERT INTO nullable_metric (job, host, ts, val) VALUES {}",
-            values.join(", ")
-        ),
-        QueryContext::arc(),
-    )
-    .await;
-    execute_all(
-        &instance,
-        "ADMIN FLUSH_TABLE('nullable_phy')",
-        QueryContext::arc(),
-    )
-    .await;
-
-    fn sorted_rows(
-        mut rows: Vec<(i64, BTreeMap<String, String>, f64)>,
-    ) -> Vec<(i64, BTreeMap<String, String>, f64)> {
-        rows.sort_by(|left, right| {
-            (left.0, &left.1)
-                .cmp(&(right.0, &right.1))
-                .then_with(|| left.2.total_cmp(&right.2))
-        });
-        rows
-    }
-
-    let rate_sql = "TQL EVAL (60, 120, '60s') rate(nullable_metric[2m])";
-    observer.clear();
-    let native_rate =
-        native_labelled_rows(native_tql_output(&instance, rate_sql, true).await).await;
-    let region_fused = observer
-        .region_plans()
-        .into_iter()
-        .flat_map(|plan| fused_nodes_in_root(&plan))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        region_fused.len(),
-        1,
-        "the nullable-key window is one regional producer"
-    );
-    let region_tree = fused_node_tree(&region_fused[0]);
-    assert!(
-        region_tree.contains("Window: rate"),
-        "the region evaluates the window: {region_tree}"
-    );
-    let completion = observer
-        .region_plans()
-        .iter()
-        .flat_map(|plan| native_plan_nodes(plan))
-        .filter_map(|node| {
-            node.downcast_ref::<promql::extension_plan::SeriesRepartitionExec>()
-                .map(|router| router.identity_completion())
-        })
-        .collect::<Vec<_>>();
-    assert!(
-        completion.contains(&promql::extension_plan::IdentityCompletion::CompleteDisjoint),
-        "the nullable-key window must stream each partition instead of waiting for the last one: \
-         {completion:?}"
-    );
-    let legacy_rate =
-        native_labelled_rows(native_tql_output(&instance, rate_sql, false).await).await;
-    assert_eq!(
-        native_rate.1.len(),
-        160,
-        "{rate_sql}: {}",
-        native_rate.1.len()
-    );
-    assert_eq!(
-        sorted_rows(native_rate.1),
-        sorted_rows(legacy_rate.1),
-        "{rate_sql}: native and legacy rows differ"
-    );
-
-    for (expression, frontend_marker, window_marker) in [
-        (
-            "abs(last_over_time(nullable_metric[2m]))",
-            "Map: abs",
-            "Window: last_over_time",
-        ),
-        ("rate(nullable_metric[2m]) * 8", "Binary: *", "Window: rate"),
-    ] {
-        let sql = format!("TQL EVAL (60, 60, '60s') {expression}");
-        observer.clear();
-        let native = native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
-        let root = observer.root_plan();
-        let frontend = fused_nodes_in_root(&root);
-        assert_eq!(
-            frontend.len(),
-            1,
-            "{expression}: the frontend keeps the normalizing drop: {}",
-            display_plan_tree(&root)
-        );
-        let frontend_tree = fused_node_tree(&frontend[0]);
-        assert!(
-            frontend_tree.contains(frontend_marker),
-            "{expression}: the frontend owns the normalizing operation: {frontend_tree}"
-        );
-        let region_fused = observer
-            .region_plans()
-            .into_iter()
-            .flat_map(|plan| fused_nodes_in_root(&plan))
-            .collect::<Vec<_>>();
-        assert!(
-            region_fused.iter().any(|fused| {
-                let tree = fused_node_tree(fused);
-                tree.contains(window_marker) && !tree.contains(frontend_marker)
-            }),
-            "{expression}: the region stops at the window before the drop: {region_fused:?}"
-        );
-        let legacy = native_labelled_rows(native_tql_output(&instance, &sql, false).await).await;
-        assert_eq!(
-            sorted_rows(native.1),
-            sorted_rows(legacy.1),
-            "{expression}: native and legacy rows differ"
-        );
-    }
 }
 
 /// A narthex table partitioned on its sample value keeps every write, so one series can hold

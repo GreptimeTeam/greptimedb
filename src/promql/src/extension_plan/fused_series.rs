@@ -84,7 +84,6 @@ use datafusion::physical_plan::{
     Partitioning, PlanProperties, RecordBatchStream, SendableRecordBatchStream,
 };
 use datatypes::data_type::DataType as _;
-use datatypes::schema::ColumnSchema;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::aggregate_state::{AggregateStateSchema as FrameStateSchema, StateSeries};
 use datatypes::series::frame::{
@@ -2119,54 +2118,14 @@ fn register_tree_metric(tree: &Arc<NativeTree>, metric: &Arc<ExecutionPlanMetric
 struct StoredSeriesLabels {
     /// Every tag name a stored series reports besides its metric name.
     tags: Arc<[Arc<str>]>,
-    /// Whether the primary key keeps telling two stored series apart once a name-dropping kernel
-    /// has normalized their labels; see [`keys_survive_metadata_drop`] for the rule itself.
     keys_survive_metadata_drop: bool,
-    /// Whether dropping only metadata labels keeps stored series apart: empty tag values survive
-    /// that drop, so a nullable key column still tells `NULL` from `''`.
-    metadata_labels_keep_keys_apart: bool,
 }
 
-/// Whether the storage key of a scan keeps telling its stored series apart once a name-dropping
-/// kernel has normalized their labels.
-///
-/// `logical_tags` are the tag names every stored series of the scan reports, and `key_columns` are
-/// the columns the scan keys one series by. The drop is injective when:
-///
-/// - no tag or key column is a metadata label, since `__type__` and `__unit__` go with the name;
-/// - every key column is non-nullable. A kernel that drops the name also drops empty label values,
-///   so a series holding `NULL` and one holding `''` in a nullable key column would leave as one
-///   identity.
-///
-/// The physical scan and the planner's count of unproved drops
-/// ([`leaves_a_drop_to_the_storage_keys`](crate::native::plan::leaves_a_drop_to_the_storage_keys))
-/// share this rule so they cannot drift apart.
-pub fn keys_survive_metadata_drop<'a, 'b>(
-    logical_tags: impl IntoIterator<Item = &'a str>,
-    key_columns: impl IntoIterator<Item = &'b ColumnSchema>,
-) -> bool {
-    let metadata = |name: &str| METADATA_LABELS.contains(&name);
-    logical_tags.into_iter().all(|tag| !metadata(tag))
-        && key_columns
-            .into_iter()
-            .all(|column| !metadata(&column.name) && !column.is_nullable())
-}
-
-/// Whether a drop that removes only the metadata labels keeps stored series apart.
-///
-/// Range windows remove `__name__`, `__type__` and `__unit__` and leave every ordinary tag value,
-/// empty values included, so a nullable key column holding `NULL` in one series and `''` in
-/// another stays distinct. A kernel that drops empty label values as well needs
-/// [`keys_survive_metadata_drop`].
-pub fn metadata_labels_keep_keys_apart<'a, 'b>(
-    logical_tags: impl IntoIterator<Item = &'a str>,
-    key_columns: impl IntoIterator<Item = &'b ColumnSchema>,
-) -> bool {
-    let metadata = |name: &str| METADATA_LABELS.contains(&name);
-    logical_tags.into_iter().all(|tag| !metadata(tag))
-        && key_columns
-            .into_iter()
-            .all(|column| !metadata(&column.name))
+/// A metadata drop preserves a metric's series key unless a logical tag is itself a metadata label.
+pub fn keys_survive_metadata_drop<'a>(logical_tags: impl IntoIterator<Item = &'a str>) -> bool {
+    logical_tags
+        .into_iter()
+        .all(|tag| !METADATA_LABELS.contains(&tag))
 }
 
 impl StoredSeriesLabels {
@@ -2174,12 +2133,7 @@ impl StoredSeriesLabels {
     fn of(label_source: &RawLabelSource) -> Option<Self> {
         // A `PrimaryKey` binding names one metric, which is what makes the name a name-dropping node
         // removes constant over the series below it.
-        let RawLabelSource::PrimaryKey {
-            physical_metadata,
-            logical_tags,
-            ..
-        } = label_source
-        else {
+        let RawLabelSource::PrimaryKey { logical_tags, .. } = label_source else {
             return None;
         };
         Some(Self {
@@ -2189,15 +2143,6 @@ impl StoredSeriesLabels {
                 .collect(),
             keys_survive_metadata_drop: keys_survive_metadata_drop(
                 logical_tags.iter().map(|tag| tag.name.as_ref()),
-                physical_metadata
-                    .primary_key_columns()
-                    .map(|column| &column.column_schema),
-            ),
-            metadata_labels_keep_keys_apart: metadata_labels_keep_keys_apart(
-                logical_tags.iter().map(|tag| tag.name.as_ref()),
-                physical_metadata
-                    .primary_key_columns()
-                    .map(|column| &column.column_schema),
             ),
         })
     }
@@ -2219,20 +2164,13 @@ impl StoredSeriesLabels {
 /// selection of an info sample and a filtering comparison hand that series over under the labels it
 /// read.
 ///
-/// `labels` states what the scan below the tree proves about those labels. A range window such as
-/// `rate` drops only the metadata labels and keeps empty tag values, so it keeps two series apart
-/// exactly when [`metadata_labels_keep_keys_apart`] holds for the scan. `timestamp`, a math or
-/// histogram map, a parameterized map, and an arithmetic or `bool` scalar broadcast drop empty
-/// tag values with the name, so they need [`keys_survive_metadata_drop`] to hold for the scan.
+/// Operations dropping metadata labels require [`keys_survive_metadata_drop`] for this scan.
 ///
 /// Everything else answers one series per group or set it names, or pairs several inputs, so an
 /// identity above it is not an identity of what it read.
 fn preserves_partition_identity(node: &NativeNode, labels: Option<&StoredSeriesLabels>) -> bool {
     let metadata_drop_keeps_series_apart =
         || labels.is_some_and(|labels| labels.keys_survive_metadata_drop);
-    // A window removes metadata labels only, leaving empty tag values in place.
-    let metadata_labels_keep_series_apart =
-        || labels.is_some_and(|labels| labels.metadata_labels_keep_keys_apart);
     match &node.expr {
         NativeExpr::Input(_) => true,
         NativeExpr::Instant { input, op } => {
@@ -2243,7 +2181,7 @@ fn preserves_partition_identity(node: &NativeNode, labels: Option<&StoredSeriesL
                 && preserves_partition_identity(input, labels)
         }
         NativeExpr::Window { input, op } => {
-            (!op.function.drops_metric_name() || metadata_labels_keep_series_apart())
+            (!op.function.drops_metric_name() || metadata_drop_keeps_series_apart())
                 && preserves_partition_identity(input, labels)
         }
         NativeExpr::Timestamp { input } => {

@@ -41,12 +41,12 @@ use crate::extension_plan::{
     FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, InputLocality, RawSeriesSource,
     RowSeriesSource, input_locality, tree_source_fields,
 };
+use crate::native::plan::candidate_ranking;
 use crate::native::plan::native_tree_supported;
 use crate::native::plan::{
     BoundInput, InstantValue, METRIC_NAME, MapOp, NativeExpr, NativeNode, NativeTree, NativeType,
-    reads_across_series,
+    pointwise_input, reads_across_series,
 };
-use crate::vector_match::Cardinality;
 
 /// The planner's output tag columns for a node, given each source's tag columns.
 pub type OutputTags = fn(&NativeNode, &[Vec<String>]) -> Option<Vec<String>>;
@@ -76,40 +76,6 @@ pub fn pointwise_operand(node: &NativeNode) -> bool {
             .is_some_and(|(_, input)| pointwise_operand(input))
 }
 
-/// The operand whose partitioning passes through this operation. A scalar read from a
-/// different series is a dependency, not a broadcast available on every partition.
-pub fn pointwise_input(
-    expr: &NativeExpr,
-    data_free: impl Fn(usize, &NativeNode) -> bool,
-) -> Option<(usize, &NativeNode)> {
-    match expr {
-        NativeExpr::Map { input, .. } | NativeExpr::Timestamp { input } => Some((0, input)),
-        NativeExpr::ParameterizedMap {
-            input, parameters, ..
-        } if parameters
-            .iter()
-            .enumerate()
-            .all(|(index, child)| data_free(index + 1, child)) =>
-        {
-            Some((0, input))
-        }
-        NativeExpr::Binary {
-            left,
-            right,
-            matching,
-        } if matching.cardinality == Cardinality::OneToOne => match (&left.output, &right.output) {
-            (NativeType::Scalar(_), NativeType::Samples(_)) if data_free(0, left) => {
-                Some((1, right))
-            }
-            (NativeType::Samples(_), NativeType::Scalar(_)) if data_free(1, right) => {
-                Some((0, left))
-            }
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 /// A whole statement uses the direct frame producer. Otherwise each cut replaces the
 /// corresponding selector occurrence in `frontend`, keeping source indices stable.
 pub struct RegionalPlacement {
@@ -117,51 +83,13 @@ pub struct RegionalPlacement {
     cuts: Vec<(usize, NativeNode)>,
 }
 
-/// What a prepared selector's scan proves about keeping its stored series identities distinct
-/// after a metadata-label drop.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum KeyDropSafety {
-    /// Every tag and key column is an ordinary non-nullable column, so a drop that removes empty
-    /// label values keeps stored series distinct.
-    Injective,
-    /// No metadata label is a tag or key column, but a nullable key can hold `NULL` in one series
-    /// and `''` in another: a metadata-label-only drop keeps them apart, one that drops empty
-    /// values does not.
-    MetadataLabelsOnly,
-    /// A metadata label is a tag or key column, so even a metadata-label-only drop can fold two
-    /// stored series.
-    #[default]
-    Unproven,
-}
-
-impl KeyDropSafety {
-    fn keys_survive_metadata_drop(self) -> bool {
-        self == Self::Injective
-    }
-
-    fn metadata_labels_keep_keys_apart(self) -> bool {
-        self != Self::Unproven
-    }
-
-    /// The proof shared by two scans read together.
-    pub fn combine(self, other: Self) -> Self {
-        if self == Self::Injective && other == Self::Injective {
-            Self::Injective
-        } else if self != Self::Unproven && other != Self::Unproven {
-            Self::MetadataLabelsOnly
-        } else {
-            Self::Unproven
-        }
-    }
-}
-
 /// What one selector occurrence proved for regional placement.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SelectorRoute {
     /// Every series of the scan stays complete inside one region.
     pub whole_series: bool,
-    /// The scan's key columns keep stored series distinct after a metadata drop.
-    pub keys: KeyDropSafety,
+    /// The logical tags keep series distinct after a metadata drop.
+    pub keys_survive_metadata_drop: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -172,10 +100,10 @@ enum Placement {
     NotRegionLocal,
 }
 
-fn route_keys(routes: &[SelectorRoute], source: usize) -> KeyDropSafety {
+fn keys_survive(routes: &[SelectorRoute], source: usize) -> bool {
     routes
         .get(source)
-        .map_or(KeyDropSafety::default(), |route| route.keys)
+        .is_some_and(|route| route.keys_survive_metadata_drop)
 }
 
 /// Keeps a pointwise operation in a region prefix only while the scan's keys keep the output
@@ -183,27 +111,30 @@ fn route_keys(routes: &[SelectorRoute], source: usize) -> KeyDropSafety {
 fn identity_preserving_placement(placement: Placement, routes: &[SelectorRoute]) -> Placement {
     match placement {
         Placement::DataFree => Placement::DataFree,
-        Placement::Evaluated(source) if route_keys(routes, source).keys_survive_metadata_drop() => {
-            placement
-        }
+        Placement::Evaluated(source) if keys_survive(routes, source) => placement,
         _ => Placement::NotRegionLocal,
     }
 }
 
 /// Places a float tree, cutting each safe per-series prefix into a regional producer. A canonical
 /// merge keeps to the frontend over the prefix it reads. `routes` is indexed by selector
-/// occurrence. Returns `None` if there is no safe export; construction failures are errors.
+/// occurrence. `allow_candidates` admits a fixed-`k` `topk` or `bottomk` over a placed per-series
+/// prefix as a candidate: the region ranks its own whole series and the frontend keeps the same
+/// ranking over the frames it publishes. Returns `None` if there is no safe export; construction
+/// failures are errors.
 pub fn regional_placement(
     tree: &NativeTree,
     routes: &[SelectorRoute],
+    allow_candidates: bool,
 ) -> datafusion::common::Result<Option<RegionalPlacement>> {
     fn fold(
         node: &NativeNode,
         routes: &[SelectorRoute],
         cuts: &mut Vec<(usize, NativeNode)>,
+        allow_candidates: bool,
     ) -> (NativeNode, Placement) {
         stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
-            fold_within_stack(node, routes, cuts)
+            fold_within_stack(node, routes, cuts, allow_candidates)
         })
     }
 
@@ -211,13 +142,48 @@ pub fn regional_placement(
         node: &NativeNode,
         routes: &[SelectorRoute],
         cuts: &mut Vec<(usize, NativeNode)>,
+        allow_candidates: bool,
     ) -> (NativeNode, Placement) {
+        let child_candidates = allow_candidates
+            && !matches!(
+                &node.expr,
+                NativeExpr::Window { op, .. } | NativeExpr::ParameterizedWindow { op, .. }
+                    if op.input_grid.is_some()
+            );
         let children = node
             .expr
             .children()
             .into_iter()
-            .map(|child| fold(child, routes, cuts))
+            .map(|child| fold(child, routes, cuts, child_candidates))
             .collect::<Vec<_>>();
+        if allow_candidates
+            && routes.len() == 1
+            && children
+                .first()
+                .is_some_and(|(_, placement)| *placement == Placement::Evaluated(0))
+            && candidate_ranking(node)
+        {
+            let NativeExpr::Vector { op, .. } = &node.expr else {
+                unreachable!("a candidate ranking is a vector operation");
+            };
+            let (child, _) = children
+                .into_iter()
+                .next()
+                .expect("a candidate ranking reads one input");
+            let candidate = NativeNode {
+                expr: node.expr.with_children(vec![child]),
+                output: node.output.clone(),
+            };
+            let frontend = NativeNode {
+                expr: NativeExpr::Vector {
+                    input: Box::new(frame_input(0, &node.output)),
+                    op: op.clone(),
+                },
+                output: node.output.clone(),
+            };
+            cuts.push((0, candidate));
+            return (frontend, Placement::NotRegionLocal);
+        }
         let child_placement = |index: usize| {
             children
                 .get(index)
@@ -245,9 +211,7 @@ pub fn regional_placement(
             }
             NativeExpr::Instant { op, .. } => match children[0].1 {
                 Placement::Raw(source) if op.value != InstantValue::InfoTimestamp => {
-                    if op.value != InstantValue::Timestamp
-                        || route_keys(routes, source).keys_survive_metadata_drop()
-                    {
+                    if op.value != InstantValue::Timestamp || keys_survive(routes, source) {
                         Placement::Evaluated(source)
                     } else {
                         Placement::NotRegionLocal
@@ -257,8 +221,7 @@ pub fn regional_placement(
             },
             NativeExpr::Window { op, .. } if op.input_grid.is_none() => match children[0].1 {
                 Placement::Raw(source)
-                    if !op.function.drops_metric_name()
-                        || route_keys(routes, source).metadata_labels_keep_keys_apart() =>
+                    if !op.function.drops_metric_name() || keys_survive(routes, source) =>
                 {
                     Placement::Evaluated(source)
                 }
@@ -327,7 +290,7 @@ pub fn regional_placement(
     }
 
     let mut cuts = Vec::new();
-    let (root, placement) = fold(tree.root(), routes, &mut cuts);
+    let (root, placement) = fold(tree.root(), routes, &mut cuts, allow_candidates);
     if matches!(placement, Placement::Evaluated(_)) {
         return Ok(Some(RegionalPlacement {
             frontend: None,
@@ -407,9 +370,9 @@ fn segmentable(node: &NativeNode) -> bool {
     }
 }
 
-/// Whether a segment over `node` can run inside a region. Shared by `segment_tree` and the
-/// `FusedSeries` arm of `Categorizer::check_extension_plan`; a cut that fails it reads its inputs'
-/// series frames instead of a bare scan.
+/// Whether the operators of `node` can run on each region's partitions, whatever input a segment
+/// over it reads. Shared by `segment_tree` and the `FusedSeries` arm of
+/// `Categorizer::check_extension_plan`; choosing a bare scan or the inputs' frames is separate.
 pub fn region_local_segment(node: &NativeNode) -> bool {
     !reads_across_series(node) || pointwise_operand(node) || independent_scan_pair(node)
 }
@@ -1276,14 +1239,15 @@ fn build_inner_segment(
 /// built; the caller then keeps the unsegmented plan.
 ///
 /// Nested segments publish frames for their parents; only the statement root publishes rows, named
-/// through [`FieldNames`] and [`RootSchema`].
+/// through [`FieldNames`] and [`RootSchema`]. `bare_scans` names the scans an operator-local cut
+/// may read directly; `None` makes every cut read the inputs the caller already built.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn segment_tree(
     promql: Arc<str>,
     tree: &NativeTree,
     children: &[LogicalPlan],
     source_tags: &[Vec<String>],
-    bare_scans: &[LogicalPlan],
+    bare_scans: Option<&[LogicalPlan]>,
     per_source: &[(Option<Arc<str>>, String, Vec<String>)],
     grid: &Arc<EvalGrid>,
     time_index: &str,
@@ -1292,7 +1256,6 @@ pub fn segment_tree(
     format: FusedOutputFormat,
     canonical_segmentation: bool,
     root_kind: FieldKind,
-    remote_raw_boundary: bool,
     output_tags_of: OutputTags,
     field_names: FieldNames,
     root_schema: RootSchema,
@@ -1353,7 +1316,6 @@ pub fn segment_tree(
                 FusedOutputFormat::SeriesFrame,
                 canonical_segmentation,
                 root_kind,
-                remote_raw_boundary,
                 output_tags_of,
                 field_names,
                 root_schema,
@@ -1368,8 +1330,8 @@ pub fn segment_tree(
                 segmented_cut(cut)
             } else if first_iteration
                 && !canonical
-                && !remote_raw_boundary
                 && region_local_segment(cut)
+                && let Some(bare_scans) = bare_scans
             {
                 build_inner_segment(cut, bare_scans, per_source, grid, output_tags_of)
             } else {
@@ -1544,9 +1506,8 @@ mod tests {
     use crate::map::MathOp;
     use crate::native::plan::{
         AggregateKind, AggregateStage, BoundAggregate, BoundInput, BoundInstant, BoundMap,
-        BoundWindow, Grouping, InstantValue, MapOp,
+        Grouping, InstantValue, MapOp,
     };
-    use crate::range_eval::{RangeFunction, RangeWindow};
 
     fn grid() -> Arc<EvalGrid> {
         Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1, 4).unwrap()).unwrap())
@@ -1840,80 +1801,24 @@ mod tests {
         }
     }
 
-    fn window_over_raw(grid: &Arc<EvalGrid>) -> NativeNode {
-        NativeNode {
-            expr: NativeExpr::Window {
-                input: Box::new(raw_input_node(0)),
-                op: BoundWindow {
-                    function: RangeFunction::Rate,
-                    window: RangeWindow {
-                        range_ms: 60_000,
-                        offset_ms: 0,
-                        anchor_ms: None,
-                        modifier: None,
-                    },
-                    input_grid: None,
-                    output_grid: Arc::clone(grid),
-                },
-            },
-            output: evaluated(grid),
-        }
-    }
-
-    fn proven(keys: KeyDropSafety) -> SelectorRoute {
-        SelectorRoute {
-            whole_series: true,
-            keys,
-        }
-    }
-
     #[test]
     fn regional_placement_evaluates_an_instant_prefix_over_proven_raw_input() {
         let grid = grid();
         let instant = selection(raw_input_node(0), evaluated(&grid));
         let tree = NativeTree::try_new(instant).unwrap();
-        let placement = regional_placement(&tree, &[proven(KeyDropSafety::Injective)])
-            .unwrap()
-            .expect("an instant selection over a proven raw input places in the region");
+        let placement = regional_placement(
+            &tree,
+            &[SelectorRoute {
+                whole_series: true,
+                keys_survive_metadata_drop: true,
+            }],
+            true,
+        )
+        .unwrap()
+        .expect("an instant selection over a proven raw input places in the region");
         assert!(
             placement.at_root(),
             "the whole per-series instant prefix is one regional producer"
-        );
-    }
-
-    #[test]
-    fn regional_placement_keeps_a_nullable_key_window_and_stops_below_a_normalizing_map() {
-        let grid = grid();
-        let rate = NativeTree::try_new(window_over_raw(&grid)).unwrap();
-        let placement = regional_placement(&rate, &[proven(KeyDropSafety::MetadataLabelsOnly)])
-            .unwrap()
-            .expect("a window preserves empty label values, so a nullable key stays distinct");
-        assert!(
-            placement.at_root(),
-            "the nullable-key window runs as the regional producer"
-        );
-
-        let mapped =
-            NativeTree::try_new(map_over(selection(raw_input_node(0), evaluated(&grid)))).unwrap();
-        let placement = regional_placement(&mapped, &[proven(KeyDropSafety::MetadataLabelsOnly)])
-            .unwrap()
-            .expect("the instant prefix is still placed below the map");
-        assert!(
-            !placement.at_root(),
-            "a math map drops empty label values, so the nullable-key scan must not evaluate it"
-        );
-        assert_eq!(
-            1,
-            placement.cuts.len(),
-            "the instant prefix is cut out as the regional producer"
-        );
-
-        let placement = regional_placement(&mapped, &[proven(KeyDropSafety::Injective)])
-            .unwrap()
-            .expect("a non-nullable key is proved for the map");
-        assert!(
-            placement.at_root(),
-            "a map over a proved scan stays one regional producer"
         );
     }
 

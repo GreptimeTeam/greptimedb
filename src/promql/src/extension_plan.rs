@@ -46,8 +46,7 @@ pub use empty_metric::{EmptyMetric, build_special_time_expr};
 pub use fused_series::is_canonical_producer_exec;
 pub use fused_series::{
     FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, FusedSeriesExec, InputLocality,
-    input_locality, keys_survive_metadata_drop, matching_operands_drop_key,
-    metadata_labels_keep_keys_apart, tree_source_fields,
+    input_locality, keys_survive_metadata_drop, matching_operands_drop_key, tree_source_fields,
 };
 pub use histogram_fold::{HistogramFold, HistogramFoldOperation};
 pub use instant_manipulate::InstantManipulate;

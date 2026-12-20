@@ -243,12 +243,6 @@ TQL ANALYZE (0, 5, '5s') ((tsid_binary_join_left + tsid_binary_join_right) * (ts
 |_|_|_Input: evaluated samples source=0, contiguous, REDACTED
 |_|_|_]_|
 |_|_|_SeriesRepartitionExec REDACTED
-|_|_|_FusedSeriesExec: (output: series_frame) REDACTED
-|_|_|_native_tree=[_|
-|_|_|_Binary: + ignoring [] one-to-one, REDACTED
-|_|_|_Input: evaluated samples source=0, contiguous, REDACTED
-|_|_|_Scalar: 2_|
-|_|_|_]_|
 |_|_|_MergeScanExec: REDACTED
 |_|_|_SeriesRepartitionExec REDACTED
 |_|_|_FusedSeriesExec: (output: series_frame) REDACTED
@@ -283,8 +277,10 @@ TQL ANALYZE (0, 5, '5s') ((tsid_binary_join_left + tsid_binary_join_right) * (ts
 | 1_| 0_|_SeriesRepartitionExec REDACTED
 |_|_|_FusedSeriesExec: (output: series_frame) REDACTED
 |_|_|_native_tree=[_|
+|_|_|_Binary: + ignoring [] one-to-one, REDACTED
 |_|_|_Instant: lookback 300000ms offset 0 on grid 0/5000x2, REDACTED
 |_|_|_Input: raw samples source=0, contiguous, REDACTED
+|_|_|_Scalar: 2_|
 |_|_|_]_|
 |_|_|_CooperativeExec REDACTED
 |_|_|_SeriesScanExec: source=primary_key, fields=1, partitions=4 REDACTED

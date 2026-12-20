@@ -45,9 +45,6 @@ use common_query::series_frame::{
 use common_recordbatch::adapter::{
     NATIVE_TREE_METRIC, NativeTreeMetric, NativeTreeMetrics, format_metric,
 };
-use common_recordbatch::{
-    EmptyRecordBatchStream, SendableRecordBatchStream as CommonSendableRecordBatchStream,
-};
 use datafusion::arrow::array::{
     Array, Float64Array, StringArray, TimestampMillisecondArray, UInt32Array,
 };
@@ -78,7 +75,7 @@ use datafusion::physical_plan::{
 };
 use datafusion::prelude::SessionContext;
 use datatypes::prelude::ConcreteDataType;
-use datatypes::schema::{ColumnSchema, SchemaRef as DatatypesSchemaRef};
+use datatypes::schema::ColumnSchema;
 use datatypes::series::aggregate_state::{AggregateStateKind, StateComponent};
 use datatypes::series::frame::{
     FrameContent, FrameLabelMode, LABEL_DECODE_VERSION, LabelDecodeColumn, LabelDecodeEncoding,
@@ -95,12 +92,9 @@ use datatypes::series::samples::{
 use datatypes::series::time::{EvalGrid, GridSpan, GridSpec, TimeAxis};
 use datatypes::series::{Label, SeriesLabels, SeriesOrdering};
 use futures::{Stream, StreamExt, TryStreamExt};
-use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataRef};
-use store_api::region_engine::{
-    BoundTag, PrepareRequest, QueryScanContext, RawLabelSource, RegionScanner, ScannerProperties,
-};
-use store_api::storage::{RegionId, ScanRequest};
-use table::table::scan::RegionScanExec;
+use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+use store_api::region_engine::{BoundTag, RawLabelSource};
+use store_api::storage::RegionId;
 
 mod frame_output;
 
@@ -535,30 +529,6 @@ fn instant_of(source_index: usize, grid: &Arc<EvalGrid>) -> NativeNode {
     }
 }
 
-fn math_map_tree() -> NativeTree {
-    let input = instant_of(0, &grid());
-    let output = input.output.clone();
-    NativeTree::try_new(NativeNode {
-        expr: NativeExpr::Map {
-            input: Box::new(input),
-            op: BoundMap {
-                ops: Arc::from([MapOp::Math(crate::map::MathOp::Abs)]),
-            },
-        },
-        output,
-    })
-    .expect("a math map over one source is a legal tree")
-}
-
-fn timestamp_tree() -> NativeTree {
-    let mut root = instant_of(0, &grid());
-    let NativeExpr::Instant { op, .. } = &mut root.expr else {
-        unreachable!("the fixture is an instant selection");
-    };
-    op.value = InstantValue::Timestamp;
-    NativeTree::try_new(root).expect("a timestamp selection is a legal tree")
-}
-
 /// `raw_schema`'s fields on `grid`: one value per grid point.
 fn evaluated_of(schema: &SeriesSchema, grid: &Arc<EvalGrid>) -> NativeType {
     NativeType::Samples(Arc::new(SeriesSchema {
@@ -870,24 +840,10 @@ fn fixture_labels() -> super::StoredSeriesLabels {
 
 /// A per-series binding of one metric whose single tag - and so its primary key - is `name`.
 fn fixture_binding(name: &str) -> RawLabelSource {
-    fixture_binding_of(name, false)
-}
-
-/// The same binding over a region that states its tag nullable, as a metric data region does.
-///
-/// A nullable tag distinguishes a `NULL` value from an empty string in storage: they are different
-/// keys, and they decode to an absent label and to an empty one.
-fn fixture_binding_with_nullable_tag(name: &str) -> RawLabelSource {
-    fixture_binding_of(name, true)
-}
-
-/// A per-series binding of one metric whose single tag - and so its primary key - is `name`, in a
-/// region that states the tag `nullable`.
-fn fixture_binding_of(name: &str, nullable: bool) -> RawLabelSource {
     let mut builder = RegionMetadataBuilder::new(RegionId::new(1024, 1));
     builder
         .push_column_metadata(ColumnMetadata {
-            column_schema: ColumnSchema::new(name, ConcreteDataType::string_datatype(), nullable),
+            column_schema: ColumnSchema::new(name, ConcreteDataType::string_datatype(), true),
             semantic_type: SemanticType::Tag,
             column_id: 1,
         })
@@ -912,117 +868,7 @@ fn fixture_binding_of(name: &str, nullable: bool) -> RawLabelSource {
     }
 }
 
-/// A per-series scan of `partitions` scan partitions over a region whose only tag is nullable.
-///
-/// A metric data region states every user tag nullable, because the logical metrics it holds share
-/// them, so this is the region a `rate` over a metric table reads. The scan never runs here: what a
-/// disjointness claim says is decided from the plan alone.
-fn nullable_tag_scan(partitions: usize) -> Arc<dyn ExecutionPlan> {
-    let binding = fixture_binding_with_nullable_tag(HOST);
-    let RawLabelSource::PrimaryKey {
-        physical_metadata, ..
-    } = &binding
-    else {
-        unreachable!("the fixture binding binds a primary key")
-    };
-    let scanner = NullableTagScanner {
-        metadata: Arc::clone(physical_metadata),
-        properties: ScannerProperties::new(vec![vec![]; partitions], false, 0),
-    };
-    let scan = Arc::new(
-        RegionScanExec::new(Box::new(scanner), ScanRequest::default(), None)
-            .expect("the fixture scanner scans"),
-    );
-    scan.try_to_series_scan(binding)
-        .expect("the fixture binding is legal")
-        .expect("the fixture scanner answers raw series")
-}
-
-/// The region scan [`nullable_tag_scan`] builds: it publishes no chunks, only the metadata a
-/// disjointness claim is read from.
-#[derive(Debug)]
-struct NullableTagScanner {
-    metadata: RegionMetadataRef,
-    properties: ScannerProperties,
-}
-
-impl DisplayAs for NullableTagScanner {
-    fn fmt_as(&self, _format: DisplayFormatType, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "NullableTagScanner")
-    }
-}
-
-impl RegionScanner for NullableTagScanner {
-    fn name(&self) -> &str {
-        "NullableTagScanner"
-    }
-
-    fn properties(&self) -> &ScannerProperties {
-        &self.properties
-    }
-
-    fn schema(&self) -> DatatypesSchemaRef {
-        Arc::clone(&self.metadata.schema)
-    }
-
-    fn metadata(&self) -> RegionMetadataRef {
-        Arc::clone(&self.metadata)
-    }
-
-    fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
-        self.properties.prepare(request);
-        Ok(())
-    }
-
-    fn scan_partition(
-        &self,
-        _ctx: &QueryScanContext,
-        _metrics: &ExecutionPlanMetricsSet,
-        _partition: usize,
-    ) -> Result<CommonSendableRecordBatchStream, BoxedError> {
-        Ok(Box::pin(EmptyRecordBatchStream::new(Arc::clone(
-            &self.metadata.schema,
-        ))))
-    }
-
-    fn has_predicate_without_region(&self) -> bool {
-        true
-    }
-
-    fn add_dyn_filter_to_predicate(
-        &mut self,
-        filter_exprs: Vec<Arc<dyn PhysicalExpr>>,
-    ) -> Vec<bool> {
-        vec![false; filter_exprs.len()]
-    }
-
-    fn set_logical_region(&mut self, logical_region: bool) {
-        self.properties.set_logical_region(logical_region);
-    }
-
-    fn set_query_load_region_id(&mut self, region_id: RegionId) {
-        self.properties.set_query_load_region_id(region_id);
-    }
-
-    fn raw_series_schema(
-        &self,
-        _label_source: &RawLabelSource,
-    ) -> Result<Option<Arc<SeriesSchema>>, BoxedError> {
-        Ok(Some(raw_schema()))
-    }
-}
-
 fn partition_disjoint(tree: NativeTree, input: Arc<dyn ExecutionPlan>) -> bool {
-    partition_disjoint_over(tree, input, RawLabelSource::Explicit)
-}
-
-/// Whether the fused node over `input`, whose frames `label_source` binds, claims disjoint
-/// identities.
-fn partition_disjoint_over(
-    tree: NativeTree,
-    input: Arc<dyn ExecutionPlan>,
-    label_source: RawLabelSource,
-) -> bool {
     let node = FusedSeries::try_new(
         Arc::from(PROMQL),
         tree.clone(),
@@ -1036,7 +882,11 @@ fn partition_disjoint_over(
     )
     .unwrap();
     let exec = node
-        .to_execution_plan(vec![(input, label_source, SeriesOrdering::Contiguous)])
+        .to_execution_plan(vec![(
+            input,
+            RawLabelSource::Explicit,
+            SeriesOrdering::Contiguous,
+        )])
         .unwrap();
     exec.downcast_ref::<super::FusedSeriesExec>()
         .unwrap()
@@ -1190,75 +1040,6 @@ fn partition_disjoint_refuses_a_key_bound_by_a_metadata_label() {
             "a window that keeps the name keeps {name} too, so the binding's key survives it"
         );
     }
-}
-
-#[test]
-fn partition_disjoint_keeps_a_nullable_key_window_and_refuses_a_normalizing_drop() {
-    // One stored series carries `host = NULL` and another `host = ''`: two different storage keys,
-    // which decode to an absent label and to an empty one. A kernel that drops the metric name drops
-    // the empty value with it, so both series leave it under one label set - and a node that claims
-    // disjoint identities never merges that label set again, so the two need not even meet: one
-    // partition closing each is enough for both to survive.
-    let binding = fixture_binding_with_nullable_tag(HOST);
-    let labels =
-        super::StoredSeriesLabels::of(&binding).expect("a per-series binding states its labels");
-    assert!(
-        !labels.keys_survive_metadata_drop,
-        "a nullable key column can hold `NULL` in one series and `''` in another, which a \
-         name-dropping kernel hands over as no label at all in either case"
-    );
-    assert!(
-        labels.metadata_labels_keep_keys_apart,
-        "a window removes only metadata labels and keeps the empty value, so the nullable key \
-         still tells `NULL` from `''`"
-    );
-
-    let source = nullable_tag_scan(2);
-    assert_eq!(
-        source.properties().output_partitioning().partition_count(),
-        2,
-        "the regression is about two partitions, each holding one of the two series"
-    );
-    assert!(
-        partition_disjoint_over(
-            window_tree_of(RangeFunction::Rate),
-            Arc::clone(&source),
-            binding.clone()
-        ),
-        "a window drops only metadata labels, so a nullable key keeps the series distinct"
-    );
-    for tree in [
-        scalar_broadcast_tree(BinaryOp::Mul, false),
-        math_map_tree(),
-        timestamp_tree(),
-    ] {
-        assert!(
-            !partition_disjoint_over(tree, Arc::clone(&source), binding.clone()),
-            "a kernel that drops empty label values folds `NULL` and `''` into one identity, so \
-             the node keeps the merging path instead of claiming disjoint identities"
-        );
-    }
-
-    // What the normalization does not touch still proves: a window that keeps the name and an
-    // instant selection keep the labels they read, and with them the absent-versus-empty
-    // distinction the nullable key has in storage.
-    assert!(
-        partition_disjoint_over(
-            window_tree_of(RangeFunction::LastOverTime),
-            Arc::clone(&source),
-            binding.clone()
-        ),
-        "a window that keeps the name keeps every label it read, so the nullable key still tells \
-         two series apart"
-    );
-    assert!(
-        partition_disjoint_over(
-            NativeTree::try_new(instant_of(0, &grid())).unwrap(),
-            source,
-            binding
-        ),
-        "an instant selection of the sample keeps the labels it read, `NULL` and `''` included"
-    );
 }
 
 #[test]

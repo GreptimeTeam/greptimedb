@@ -68,8 +68,15 @@ A `FusedSeries` over more than one table runs a per-series window in the region
 when each selector's route proves its series stay complete in one region: the region
 evaluates the window and ships evaluated frames through its merge scan. This
 placement covers Float trees only; Histogram trees keep the existing segmentation
-path rather than moving to the frontend. Shapes that need a whole-vector view, and
-a prefix that drops empty label values over a nullable key, stay on the frontend.
+path rather than moving to the frontend. Shapes that need a whole-vector view or
+drop a metadata label used as a logical tag stay on the frontend.
+A fixed-`k` `topk`/`bottomk` over a directly placeable Float per-series prefix is cut
+as a candidate: the region ranks the whole series it holds and ships evaluated
+candidate frames, the frontend applies the same ranking once over them, and
+operations above that ranking stay in the same frontend tree. The analyzer admits the
+candidate only as the direct child of the fused node ranking its one frame input; a
+dynamic `k`, a route split across regions, a subquery grid or more than one source
+keeps the ranking on the frontend.
 A canonical merge keeps its proven per-series prefix in the region and reads the
 evaluated frames; an unproven route reads `RawSeriesSource` raw frames. The frame
 schema is compared exactly at the merge scan, so its declaration and the region's
