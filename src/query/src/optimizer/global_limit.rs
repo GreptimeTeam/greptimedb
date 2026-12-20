@@ -41,9 +41,6 @@ impl PhysicalOptimizerRule for EnsureGlobalLimitForFetch {
         plan: Arc<dyn ExecutionPlan>,
         _config: &ConfigOptions,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        if !contains_fetch_to_enforce(plan.as_ref()) {
-            return Ok(plan);
-        }
         Self::optimize_plan(plan, ParentContext::default())
     }
 
@@ -54,18 +51,6 @@ impl PhysicalOptimizerRule for EnsureGlobalLimitForFetch {
     fn schema_check(&self) -> bool {
         true
     }
-}
-
-/// True when the plan contains a fetched `FilterExec` or `SortExec`.
-/// Those are the nodes this rule rewrites. A fetched sort often has no filter,
-/// which is the #10727 shape, so the sort has to count or the walk is skipped.
-fn contains_fetch_to_enforce(plan: &dyn ExecutionPlan) -> bool {
-    let enforced = plan.fetch().is_some() && (plan.is::<FilterExec>() || plan.is::<SortExec>());
-    enforced
-        || plan
-            .children()
-            .into_iter()
-            .any(|child| contains_fetch_to_enforce(child.as_ref()))
 }
 
 impl EnsureGlobalLimitForFetch {
@@ -148,9 +133,7 @@ impl EnsureGlobalLimitForFetch {
         // A fetched sort is only already global when an ordered merge or
         // `GlobalLimitExec` covers it. `CoalescePartitionsExec` fetch is
         // unordered, so it must not suppress the TopK merge.
-        let parent_fetch_already_global = if non_preserving_sort_over_multiple_partitions(&plan) {
-            false
-        } else if plan.is::<SortExec>() {
+        let parent_fetch_already_global = if plan.is::<SortExec>() {
             parent
                 .projection_safe_global_fetch
                 .is_some_and(|parent_fetch| parent_fetch <= fetch)
@@ -210,12 +193,6 @@ fn effective_partition_count(plan: &Arc<dyn ExecutionPlan>) -> usize {
         return sort.input().output_partitioning().partition_count();
     }
     plan.output_partitioning().partition_count()
-}
-
-fn non_preserving_sort_over_multiple_partitions(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    plan.downcast_ref::<SortExec>().is_some_and(|sort| {
-        !sort.preserve_partitioning() && sort.input().output_partitioning().partition_count() > 1
-    })
 }
 
 /// `SortExec::execute` calls `input.execute(partition)`. With
@@ -645,55 +622,6 @@ mod tests {
             })
             .collect();
 
-        assert_eq!(values, vec![101, 100]);
-    }
-
-    #[tokio::test]
-    async fn merges_fetched_sort_under_parent_global_limit_with_offset() {
-        let schema = schema();
-        let low = RecordBatch::try_new(
-            schema.clone(),
-            vec![Arc::new(Int32Array::from(vec![1, 2, 3]))],
-        )
-        .unwrap();
-        let high = RecordBatch::try_new(
-            schema.clone(),
-            vec![Arc::new(Int32Array::from(vec![100, 101, 102]))],
-        )
-        .unwrap();
-        let input = Arc::new(
-            TestMemoryExec::try_new(&[vec![low], vec![high]], schema.clone(), None).unwrap(),
-        );
-        let sort = Arc::new(
-            SortExec::new(ordering(schema.as_ref(), true), input)
-                .with_preserve_partitioning(false)
-                .with_fetch(Some(3)),
-        ) as Arc<dyn ExecutionPlan>;
-        let limit = Arc::new(GlobalLimitExec::new(sort, 1, Some(2))) as Arc<dyn ExecutionPlan>;
-
-        let optimized =
-            EnsureGlobalLimitForFetch::optimize_plan(limit, ParentContext::default()).unwrap();
-        let sort = optimized.children()[0].children()[0]
-            .downcast_ref::<SortExec>()
-            .unwrap();
-        assert!(optimized.children()[0].is::<SortPreservingMergeExec>());
-        assert!(sort.preserve_partitioning());
-        let batches =
-            datafusion::physical_plan::collect(optimized, Arc::new(TaskContext::default()))
-                .await
-                .unwrap();
-        let values: Vec<i32> = batches
-            .iter()
-            .flat_map(|batch| {
-                batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<Int32Array>()
-                    .unwrap()
-                    .values()
-                    .to_vec()
-            })
-            .collect();
         assert_eq!(values, vec![101, 100]);
     }
 

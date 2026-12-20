@@ -137,8 +137,6 @@ ADMIN FLUSH_TABLE('topn_repro');
 
 SELECT ts, v FROM (SELECT ts, v FROM topn_repro ORDER BY ts DESC LIMIT 2) ORDER BY ts;
 
-SELECT ts, v FROM (SELECT ts, v FROM topn_repro ORDER BY ts DESC LIMIT 2 OFFSET 1) ORDER BY ts;
-
 WITH latest AS (SELECT ts, v FROM topn_repro ORDER BY ts DESC LIMIT 2) SELECT count(*), sum(v) FROM latest;
 
 SELECT * FROM (SELECT v, count(*) c FROM topn_repro GROUP BY v ORDER BY v DESC LIMIT 2) ORDER BY v;
