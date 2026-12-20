@@ -453,10 +453,12 @@ async fn test_relational_external_table_filter_pushdown() {
     );
 
     // Pushable VARBINARY / DECIMAL / DOUBLE columns still push after string
-    // pushdown is deferred. This exercises the same `scalar_to_param` path that
+    // pushdown is deferred, exercising the same `scalar_to_param` path that
     // broke strings: a VARBINARY value with a non-UTF-8 byte (`0xFF`) and a
     // wide-precision DECIMAL must round-trip exactly through the bound
-    // parameters.
+    // parameters. The DECIMAL literals use an explicit `CAST(... AS DECIMAL(38,0))`
+    // because a bare 21-digit integer literal is parsed as Float64 and loses
+    // the low-order digits.
     assert_eq!(
         ids(
             &mut conn,
@@ -476,7 +478,7 @@ async fn test_relational_external_table_filter_pushdown() {
     assert_eq!(
         ids(
             &mut conn,
-            "SELECT id FROM ext_pushdown WHERE d = 100000000000000000002 ORDER BY id"
+            "SELECT id FROM ext_pushdown WHERE d = CAST('100000000000000000002' AS DECIMAL(38,0)) ORDER BY id"
         )
         .await,
         vec![2]
@@ -484,7 +486,7 @@ async fn test_relational_external_table_filter_pushdown() {
     assert_eq!(
         ids(
             &mut conn,
-            "SELECT id FROM ext_pushdown WHERE d IN (100000000000000000001, 100000000000000000003) ORDER BY id"
+            "SELECT id FROM ext_pushdown WHERE d IN (CAST('100000000000000000001' AS DECIMAL(38,0)), CAST('100000000000000000003' AS DECIMAL(38,0))) ORDER BY id"
         )
         .await,
         vec![1, 3]
