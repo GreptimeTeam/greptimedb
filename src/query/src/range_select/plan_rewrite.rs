@@ -46,7 +46,6 @@ use table::table::adapter::DfTableProviderAdapter;
 use crate::error::{
     CatalogSnafu, RangeQuerySnafu, Result, TimeIndexNotFoundSnafu, UnknownTableSnafu,
 };
-use crate::plan::ExtractExpr;
 use crate::range_select::plan::{Fill, RangeFn, RangeSelect};
 
 /// `RangeExprRewriter` will recursively search certain `Expr`, find all `range_fn` scalar udf contained in `Expr`,
@@ -564,7 +563,7 @@ impl RangePlanRewriter {
                                 )?
                                 .build()
                         }
-                        _ => plan.with_new_exprs(plan.expressions_consider_join(), inputs),
+                        _ => plan.with_new_exprs(plan.expressions(), inputs),
                     }?;
                     Ok(Some(plan))
                 } else {

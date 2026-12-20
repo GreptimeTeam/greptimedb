@@ -420,7 +420,7 @@ fn window_and_limitk_collect_only_unified_contributions() {
             .build(tree.root(), "root".to_string())
             .unwrap()
     };
-    let build = |node: NativeNode| build_with(node, &SourceFacts::none());
+    let build = |node: NativeNode| build_with(node, &SourceFacts::default());
 
     let raw_window = build(window_with(
         evaluated_input(Arc::clone(&grid)),
@@ -6530,7 +6530,7 @@ fn instant_candidate_span_covers_native_selection_at_boundaries() {
             // Empty chunks cannot be constructed through try_new, but may occur on this internal
             // boundary; exercise admission's endpoint search and the kernel's empty-axis path.
             RawSeriesChunk {
-                primary_key: Buffer::from_slice_ref(b"series-a"),
+                identity: Buffer::from_slice_ref(b"series-a").into(),
                 metric: Some(metric()),
                 time: RawTimestamps::try_new(ScalarBuffer::from(Vec::<i64>::new())).unwrap(),
                 fields: SeriesFields::one(Samples::from_float(Float64Array::new_null(0))),
@@ -12172,7 +12172,9 @@ fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
     );
     let mut held = HeldInput::default();
     let schema = raw_schema();
-    for timestamp in [0i64, 60_000] {
+    // Fill enough buckets for removals to leave tombstones even on targets
+    // with wide hash-table groups. Their exact placement is implementation-specific.
+    for timestamp in 0..37 {
         held.hold(
             NativeChunk::Raw(raw_chunk(&schema, &[timestamp], &[1.0], true)),
             &mut state.buffer,
@@ -12181,25 +12183,21 @@ fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
     }
     let entry = std::mem::size_of::<(usize, (usize, usize))>();
     let map_capacity = held.allocations.capacity();
-    let (_, charge, released) = held.pop().expect("the queue holds two chunks");
-    assert_eq!(
-        released, charge,
-        "a partial drain released more than its chunk's charge"
-    );
-    state.buffer.shrink(released).unwrap();
-    assert_eq!(
-        held.chunks.len(),
-        1,
-        "the partial drain left the wrong queue"
-    );
+    while held.chunks.len() > 1 {
+        let (_, charge, released) = held.pop().expect("the queue holds multiple chunks");
+        assert_eq!(
+            released, charge,
+            "a partial drain released more than its chunk's charge"
+        );
+        state.buffer.shrink(released).unwrap();
+    }
     assert!(
         held.allocations.len() < map_capacity,
         "the allocation map has no spare capacity, so charging it is not what this checks"
     );
     assert_eq!(
-        held.allocations.capacity(),
-        map_capacity,
-        "the partial drain dropped the allocation map's capacity"
+        held.charged_capacity, map_capacity,
+        "the partial drain released storage still owned by the allocation map"
     );
     assert_eq!(
         state.buffer.reservation.size(),
@@ -12207,8 +12205,8 @@ fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
         "the node's reservation is not what the held queue still bills"
     );
     let owed = held.bytes;
-    let container = held.chunks.capacity() * std::mem::size_of::<HeldChunk>()
-        + held.allocations.capacity() * entry;
+    let container =
+        held.chunks.capacity() * std::mem::size_of::<HeldChunk>() + map_capacity * entry;
     let (_, charge, released) = held.pop().expect("the queue holds one more chunk");
     assert_eq!(
         released, owed,
@@ -12224,6 +12222,7 @@ fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
         "the last chunk's charge did not leave out the container"
     );
     assert_eq!(held.bytes, 0, "the drained queue kept a charge");
+    assert_eq!(held.charged_capacity, 0);
     state.buffer.shrink(released).unwrap();
     assert_eq!(pool.reserved(), 0, "the drained queue kept its map");
 }

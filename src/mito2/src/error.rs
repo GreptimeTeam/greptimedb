@@ -1415,6 +1415,18 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display(
+        "Series index publication rejected for region {}: {}",
+        region_id,
+        reason
+    ))]
+    SeriesIndexPublicationRejected {
+        region_id: RegionId,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Region {} is busy", region_id))]
     RegionBusy {
         region_id: RegionId,
@@ -1474,6 +1486,13 @@ pub enum Error {
 
     #[snafu(display("Compaction is cancelled."))]
     CompactionCancelled {},
+
+    #[snafu(display("Series index merge for region {region_id} exceeded its deadline."))]
+    SeriesIndexMergeExpired {
+        region_id: RegionId,
+        #[snafu(implicit)]
+        location: Location,
+    },
 
     #[snafu(display("SST write is cancelled."))]
     SstWriteCancelled {},
@@ -1699,8 +1718,10 @@ impl Error {
             | Error::RegionStopped { .. }
             | Error::RegionLeaseExpired { .. }
             | Error::RegionLeaseNotReceived { .. }
+            | Error::SeriesIndexPublicationRejected { .. }
             | Error::EndStagingPending { .. }
             | Error::CatchupAbandoned { .. }
+            | Error::SeriesIndexMergeExpired { .. }
             | Error::SerdeJson { .. }
             | Error::CompressObject { .. } => false,
             Error::OpenDal { error, .. } => !matches!(
@@ -1893,7 +1914,9 @@ impl ErrorExt for Error {
             | StatsNotPresent { .. }
             | InvalidPrimaryKeyRange { .. }
             | DecodePrimaryKeyRange { .. } => StatusCode::Internal,
-            RegionBusy { .. } | EndStagingPending { .. } => StatusCode::RegionBusy,
+            SeriesIndexPublicationRejected { .. }
+            | RegionBusy { .. }
+            | EndStagingPending { .. } => StatusCode::RegionBusy,
             GetSchemaMetadata { source, .. } => source.status_code(),
             Timeout { .. } | CatchupAbandoned { .. } => StatusCode::Cancelled,
 
@@ -1905,6 +1928,7 @@ impl ErrorExt for Error {
 
             ManualCompactionOverride {}
             | CompactionCancelled {}
+            | SeriesIndexMergeExpired { .. }
             | FlushCancelled {}
             | SstWriteCancelled {} => StatusCode::Cancelled,
 
@@ -1967,6 +1991,7 @@ impl ErrorExt for Error {
             | RegionState { .. }
             | UpdateManifest { .. }
             | RegionStopped { .. }
+            | SeriesIndexPublicationRejected { .. }
             | RegionBusy { .. }
             | RegionPendingTails { .. }
             | ReplayNodeWal { .. }

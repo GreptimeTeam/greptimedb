@@ -130,15 +130,6 @@ impl TestClient {
         }
     }
 
-    /// Create a PATCH request.
-    pub fn patch(&self, url: &str) -> RequestBuilder {
-        common_telemetry::info!("PATCH {} {}", self.addr, url);
-
-        RequestBuilder {
-            builder: self.client.patch(format!("http://{}{}", self.addr, url)),
-        }
-    }
-
     /// Create a DELETE request.
     pub fn delete(&self, url: &str) -> RequestBuilder {
         common_telemetry::info!("DELETE {} {}", self.addr, url);
@@ -205,12 +196,6 @@ impl RequestBuilder {
 
         self
     }
-
-    /// Set a request multipart form.
-    pub fn multipart(mut self, form: reqwest::multipart::Form) -> Self {
-        self.builder = self.builder.multipart(form);
-        self
-    }
 }
 
 /// A wrapper around [`reqwest::Response`] that provides common methods with internal `unwrap()`s.
@@ -255,12 +240,6 @@ impl TestResponse {
     /// Get the response in chunks.
     pub async fn chunk(&mut self) -> Option<Bytes> {
         self.response.chunk().await.unwrap()
-    }
-
-    /// Get the response in chunks as text.
-    pub async fn chunk_text(&mut self) -> Option<String> {
-        let chunk = self.chunk().await?;
-        Some(String::from_utf8(chunk.to_vec()).unwrap())
     }
 
     /// Get the inner [`reqwest::Response`] for less convenient but more complete access.

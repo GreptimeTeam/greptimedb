@@ -34,8 +34,8 @@ use sql::parser::{ParseOptions, ParserContext};
 use sql::statements::statement::Statement;
 
 use crate::error::{
-    AddSystemTimeOverflowSnafu, MultipleStatementsSnafu, ParseFloatSnafu, ParseTimestampSnafu,
-    QueryParseSnafu, Result, TryIntoDurationSnafu, UnimplementedSnafu,
+    AddSystemTimeOverflowSnafu, MultipleStatementsSnafu, ParseTimestampSnafu, QueryParseSnafu,
+    Result, TryIntoDurationSnafu, UnimplementedSnafu,
 };
 use crate::metrics::{PARSE_PROMQL_ELAPSED, PARSE_SQL_ELAPSED};
 
@@ -325,12 +325,10 @@ impl QueryLanguageParser {
             return rfc3339_result;
         }
 
-        // try float format
-        let secs = timestamp
-            .parse::<f64>()
-            .context(ParseFloatSnafu { raw: timestamp })
-            // also report rfc3339 error if float parsing fails
-            .map_err(|_| rfc3339_result.unwrap_err())?;
+        // try float format, reporting the rfc3339 error if it is not a float either
+        let Ok(secs) = timestamp.parse::<f64>() else {
+            return rfc3339_result;
+        };
 
         // Prometheus accepts timestamps before the Unix epoch. Follow the arithmetic of its
         // `parseTime` and `timestamp.FromTime` step by step: the float fraction is rounded to
@@ -361,7 +359,7 @@ impl QueryLanguageParser {
 }
 
 macro_rules! define_node_ast_extension {
-    ($name:ident, $name_expr:ident, $expr_type:ty, $extension_name:expr) => {
+    ($name_expr:ident, $expr_type:ty, $extension_name:expr) => {
         /// The implementation of the `$name_expr` extension AST node
         #[derive(Debug, Clone)]
         pub struct $name_expr {
@@ -393,37 +391,13 @@ macro_rules! define_node_ast_extension {
                 }
             }
         }
-
-        #[allow(rustdoc::broken_intra_doc_links)]
-        #[derive(Debug, Clone)]
-        pub struct $name {
-            pub expr: Arc<$name_expr>,
-        }
-
-        impl $name {
-            pub fn new(expr: $expr_type) -> Self {
-                Self {
-                    expr: Arc::new($name_expr { expr }),
-                }
-            }
-        }
     };
 }
 
-define_node_ast_extension!(Analyze, AnalyzeExpr, Expr, ANALYZE_NODE_NAME);
-define_node_ast_extension!(
-    AnalyzeVerbose,
-    AnalyzeVerboseExpr,
-    Expr,
-    ANALYZE_VERBOSE_NODE_NAME
-);
-define_node_ast_extension!(Explain, ExplainExpr, Expr, EXPLAIN_NODE_NAME);
-define_node_ast_extension!(
-    ExplainVerbose,
-    ExplainVerboseExpr,
-    Expr,
-    EXPLAIN_VERBOSE_NODE_NAME
-);
+define_node_ast_extension!(AnalyzeExpr, Expr, ANALYZE_NODE_NAME);
+define_node_ast_extension!(AnalyzeVerboseExpr, Expr, ANALYZE_VERBOSE_NODE_NAME);
+define_node_ast_extension!(ExplainExpr, Expr, EXPLAIN_NODE_NAME);
+define_node_ast_extension!(ExplainVerboseExpr, Expr, EXPLAIN_VERBOSE_NODE_NAME);
 #[derive(Debug, Clone)]
 pub struct AliasExpr {
     pub expr: Expr,
@@ -450,17 +424,6 @@ impl ExtensionExpr for AliasExpr {
                 alias: self.alias.clone(),
             }),
             _ => Arc::new(self.clone()),
-        }
-    }
-}
-#[derive(Debug, Clone)]
-pub struct Alias {
-    pub expr: Arc<AliasExpr>,
-}
-impl Alias {
-    pub fn new(expr: Expr, alias: String) -> Self {
-        Self {
-            expr: Arc::new(AliasExpr { expr, alias }),
         }
     }
 }

@@ -34,7 +34,7 @@ use otel_arrow_rust::proto::opentelemetry::arrow::v1::arrow_metrics_service_serv
 use servers_api::error::{
     AlreadyStartedSnafu, InternalSnafu, Result, StartGrpcSnafu, TcpBindSnafu,
 };
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::{OptionExt, ResultExt};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio::sync::oneshot::{self, Receiver, Sender};
@@ -177,11 +177,6 @@ impl Server for GrpcServer {
         let (tx, rx) = oneshot::channel();
         let (incoming, addr) = {
             let mut shutdown_tx = self.shutdown_tx.lock().await;
-            ensure!(
-                shutdown_tx.is_none(),
-                AlreadyStartedSnafu { server: "gRPC" }
-            );
-
             let listener = TcpListener::bind(addr)
                 .await
                 .context(TcpBindSnafu { addr })?;
