@@ -1767,11 +1767,13 @@ mod tests {
         let builder = TimeSeriesMemtableBuilder::new(None, true, MergeMode::LastNonNull);
         let region = new_region(metadata, Arc::new(builder));
         let mut ctx = new_write_ctx(&region);
-        let _first = push_value(&mut ctx, Via::Wal, &[0], Some(1.0));
+        let first = push_value(&mut ctx, Via::Wal, &[0], Some(1.0));
         // The row at 0 is the last one, and the memtable has started another chunk by then.
         let timestamps = (0..20_000).rev().collect::<Vec<_>>();
-        let _slow = push_value(&mut ctx, Via::Wal, &timestamps, Some(2.0));
-        let _last = push_value(&mut ctx, Via::Wal, &[0], None);
+        let slow = push_value(&mut ctx, Via::Wal, &timestamps, Some(2.0));
+        let last = push_value(&mut ctx, Via::Wal, &[0], None);
+        // No time partition can hold the timestamp.
+        let failed = push_value(&mut ctx, Via::Bulk, &[i64::MAX], None);
         ctx.write_memtables().await;
 
         let memtable = &ctx.version.memtables.list_memtables()[0];
@@ -1793,6 +1795,12 @@ mod tests {
         values.sort_unstable_by_key(|(sequence, _)| *sequence);
         let merged = values.iter().rev().find_map(|(_, value)| *value);
         assert_eq!(Some(2.0), merged, "{values:?}");
+        drop(ctx);
+        let mut written = Vec::new();
+        for waiter in [first, slow, last, failed] {
+            written.push(waiter.await.unwrap().ok());
+        }
+        assert_eq!([Some(1), Some(20_000), Some(1), None], written[..]);
     }
 
     #[tokio::test]

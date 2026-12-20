@@ -935,7 +935,6 @@ mod tests {
     use store_api::storage::SequenceNumber;
 
     use super::*;
-    use crate::memtable::bulk::BulkMemtableBuilder;
     use crate::memtable::simple_bulk_memtable::SimpleBulkMemtable;
     use crate::memtable::time_series::TimeSeriesMemtableBuilder;
     use crate::memtable::{IterBuilder, RangesOptions};
