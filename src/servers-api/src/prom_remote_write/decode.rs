@@ -192,10 +192,10 @@ impl PromTimeSeries {
                     ))
                 })
                 .collect::<Result<Vec<_>, DecodeError>>()?;
-            let inherited = Arc::new(
-                crate::exemplar::labels(inherited, false, validate_label_name)
-                    .map_err(|error| DecodeError::new(error.to_string()))?,
-            );
+            let mut inherited = crate::exemplar::labels(inherited, false, validate_label_name)
+                .map_err(|error| DecodeError::new(error.to_string()))?;
+            inherited.retain(|_, value| !value.is_empty());
+            let inherited = Arc::new(inherited);
             let metric: Arc<str> = self.table_name.as_str().into();
             for exemplar in self.exemplars.drain(..) {
                 let observation: crate::error::Result<_> = (|| {
@@ -428,6 +428,9 @@ impl PromSeriesProcessor {
         for l in series.labels.iter() {
             let name = prom_validation_mode.decode_label_name(l.name)?;
             let value = prom_validation_mode.decode_string(l.value)?;
+            if value.is_empty() {
+                continue;
+            }
             pipeline_map.insert(KeyString::from(name), VrlValue::Bytes(value.into()));
         }
 
@@ -571,10 +574,16 @@ mod tests {
             }],
         };
         let series = TimeSeries {
-            labels: vec![Label {
-                name: "__name__".into(),
-                value: "metric".into(),
-            }],
+            labels: vec![
+                Label {
+                    name: "__name__".into(),
+                    value: "metric".into(),
+                },
+                Label {
+                    name: "job".into(),
+                    value: String::new(),
+                },
+            ],
             exemplars: vec![valid.clone()],
             ..Default::default()
         };
@@ -640,6 +649,7 @@ mod tests {
                 for observation in observations {
                     assert_eq!(observation.timestamp, -1_000_000);
                     assert_eq!(observation.value, 0.5);
+                    assert!(!observation.series_labels.contains_key("job"));
                     assert_eq!(observation.labels["traceID"], "abc");
                 }
                 assert_eq!(
@@ -873,6 +883,16 @@ mod tests {
                 label("host", "a"),
                 label("host", "b"),
             ],
+            vec![
+                label("__name__", "metric"),
+                label("host", ""),
+                label("host", "b"),
+            ],
+            vec![
+                label("__name__", "metric"),
+                label("host", ""),
+                label("host", ""),
+            ],
         ] {
             let request = WriteRequest {
                 timeseries: vec![TimeSeries {
@@ -903,11 +923,15 @@ mod tests {
 
     #[test]
     fn test_decode_rejects_reserved_label_names() {
-        for (name, use_pipeline) in [
-            (greptime_value(), false),
-            (greptime_timestamp(), false),
-            (greptime_value(), true),
-            (greptime_timestamp(), true),
+        for (name, value, use_pipeline) in [
+            (greptime_value(), "a", false),
+            (greptime_timestamp(), "a", false),
+            (greptime_value(), "", false),
+            (greptime_timestamp(), "", false),
+            (greptime_value(), "a", true),
+            (greptime_timestamp(), "a", true),
+            (greptime_value(), "", true),
+            (greptime_timestamp(), "", true),
         ] {
             let request = WriteRequest {
                 timeseries: vec![TimeSeries {
@@ -918,7 +942,7 @@ mod tests {
                         },
                         Label {
                             name: name.to_string(),
-                            value: "a".to_string(),
+                            value: value.to_string(),
                         },
                     ],
                     samples: vec![Sample {
@@ -942,6 +966,64 @@ mod tests {
             assert!(error.to_string().contains("reserved column"), "{error}");
             assert!(processor.table_values.is_empty());
         }
+    }
+
+    #[test]
+    fn test_decode_pipeline_skips_empty_label_values() {
+        let label = |name: &str, value: &str| Label {
+            name: name.to_string(),
+            value: value.to_string(),
+        };
+        let request = |labels: Vec<Label>| WriteRequest {
+            timeseries: vec![TimeSeries {
+                labels,
+                samples: vec![Sample {
+                    value: 1.0,
+                    timestamp: 1000,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut processor = PromSeriesProcessor::default_processor();
+        processor.use_pipeline = true;
+        PromWriteRequest::default()
+            .decode(
+                request(vec![
+                    label("__name__", "metric"),
+                    label("job", ""),
+                    label("host", "a"),
+                ])
+                .encode_to_vec(),
+                PromValidationMode::Strict,
+                false,
+                &mut processor,
+            )
+            .unwrap();
+
+        let values = &processor.table_values["metric"];
+        assert_eq!(values.len(), 1);
+        let VrlValue::Object(map) = &values[0] else {
+            panic!("expected pipeline object");
+        };
+        assert!(!map.contains_key("job"));
+        assert_eq!(
+            map.get("host"),
+            Some(&VrlValue::Bytes(Bytes::from_static(b"a")))
+        );
+
+        let error = PromWriteRequest::default()
+            .decode(
+                request(vec![label("__name__", "metric"), label("bad-name", "")]).encode_to_vec(),
+                PromValidationMode::Strict,
+                false,
+                &mut processor,
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("invalid prometheus label name"),
+            "{error}"
+        );
     }
 
     #[test]
