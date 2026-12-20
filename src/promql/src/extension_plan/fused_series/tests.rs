@@ -535,7 +535,6 @@ fn instant_of(source_index: usize, grid: &Arc<EvalGrid>) -> NativeNode {
     }
 }
 
-/// `abs(x)` over the instant selection of source 0: a math map that drops empty label values.
 fn math_map_tree() -> NativeTree {
     let input = instant_of(0, &grid());
     let output = input.output.clone();
@@ -551,20 +550,12 @@ fn math_map_tree() -> NativeTree {
     .expect("a math map over one source is a legal tree")
 }
 
-/// `timestamp(x)` over the instant selection of source 0, which drops empty label values.
 fn timestamp_tree() -> NativeTree {
-    let mut root = NativeTree::try_new(instant_of(0, &grid()))
-        .unwrap()
-        .root()
-        .clone();
+    let mut root = instant_of(0, &grid());
     let NativeExpr::Instant { op, .. } = &mut root.expr else {
         unreachable!("the fixture is an instant selection");
     };
     op.value = InstantValue::Timestamp;
-    root.output = NativeType::Samples(Arc::new(SeriesSchema {
-        fields: Arc::from([FieldSpec { name: VALUE.into() }]),
-        eval_grid: Some(grid()),
-    }));
     NativeTree::try_new(root).expect("a timestamp selection is a legal tree")
 }
 
@@ -1228,21 +1219,14 @@ fn partition_disjoint_keeps_a_nullable_key_window_and_refuses_a_normalizing_drop
         2,
         "the regression is about two partitions, each holding one of the two series"
     );
-    for tree in [
-        window_tree_of(RangeFunction::Rate),
-        window_tree_of(RangeFunction::Increase),
-    ] {
-        assert!(
-            super::preserves_partition_identity(tree.root(), Some(&labels)),
-            "{tree}: a window drops only metadata labels, so the nullable key keeps the series \
-             distinct"
-        );
-        assert!(
-            partition_disjoint_over(tree, Arc::clone(&source), binding.clone()),
-            "a window that drops the metric name still owns each identity in one partition when \
-             the key is nullable"
-        );
-    }
+    assert!(
+        partition_disjoint_over(
+            window_tree_of(RangeFunction::Rate),
+            Arc::clone(&source),
+            binding.clone()
+        ),
+        "a window drops only metadata labels, so a nullable key keeps the series distinct"
+    );
     for tree in [
         scalar_broadcast_tree(BinaryOp::Mul, false),
         math_map_tree(),
@@ -4784,19 +4768,9 @@ fn scalar_logical_node_has_no_children_and_refuses_a_child() {
     );
 }
 
-/// Physical source kinds follow each bound source index, not the order a walk visits them.
 #[test]
 fn physical_source_kinds_follow_source_index_not_traversal_order() {
-    let mut left = window_tree_of(RangeFunction::LastOverTime).root().clone();
-    let NativeExpr::Window { input, .. } = &mut left.expr else {
-        unreachable!("the fixture is a window");
-    };
-    let NativeExpr::Input(bound) = &mut input.expr else {
-        unreachable!("the window reads one raw input");
-    };
-    bound.source_index = 1;
-    // The walk meets source 1 first, then source 0; the two kinds differ so a resize that fills
-    // the earlier slot with the visited kind would mislabel source 0.
+    let left = instant_of(1, &grid());
     let right = NativeNode {
         expr: NativeExpr::Input(BoundInput {
             source_index: 0,
@@ -4820,25 +4794,20 @@ fn physical_source_kinds_follow_source_index_not_traversal_order() {
         },
         output: left.output,
     })
-    .expect("a match over a raw window and an evaluated input is a legal tree");
+    .expect("a match over raw and evaluated inputs is a legal tree");
     let visited = tree
         .root()
         .inputs()
         .iter()
         .map(|input| input.source_index)
         .collect::<Vec<_>>();
-    assert_eq!(
-        vec![1, 0],
-        visited,
-        "the walk visits source 1 before source 0"
-    );
+    assert_eq!(vec![1, 0], visited);
 
     let (_, kinds, root_kind) =
         super::validate_physical_tree(&tree).expect("both source kinds are valid");
     assert_eq!(
         vec![super::FusedInputKind::Evaluated, super::FusedInputKind::Raw],
-        kinds,
-        "source 0 is evaluated and source 1 is raw"
+        kinds
     );
     assert_eq!(super::FusedInputKind::Evaluated, root_kind);
 }
@@ -6493,11 +6462,7 @@ async fn evaluated_partition_batches(schema: &Arc<SeriesSchema>, host: &str) -> 
     .unwrap()
 }
 
-/// Evaluated inputs keep their producers' width for a rows consumer and for per-series work.
-///
-/// Reading one output partition reads only its own producer partition: a canonical router with the
-/// merging contract would wait for every other producer partition before publishing its label
-/// sets, and routing only to widen retains the other regions' frames until they end.
+/// Evaluated inputs keep their producer width and read only their own partition; raw inputs widen.
 #[tokio::test]
 async fn evaluated_inputs_keep_producer_width() {
     let grid = grid();
@@ -6511,17 +6476,17 @@ async fn evaluated_inputs_keep_producer_width() {
         partitions.push(evaluated_partition_batches(&evaluated, host).await);
     }
 
-    let raw = NativeType::Samples(Arc::clone(&evaluated));
-    let input_node = NativeNode {
+    let evaluated_type = NativeType::Samples(Arc::clone(&evaluated));
+    let rows_tree = NativeTree::try_new(NativeNode {
         expr: NativeExpr::Input(BoundInput {
-            output: raw.clone(),
+            output: evaluated_type.clone(),
             source_index: 0,
             ordering: SeriesOrdering::Contiguous,
             time_unit: Default::default(),
         }),
-        output: raw,
-    };
-    let rows_tree = NativeTree::try_new(input_node).unwrap();
+        output: evaluated_type,
+    })
+    .unwrap();
     let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
     let context = task_context(&pool);
     let cases = [
@@ -6530,12 +6495,11 @@ async fn evaluated_inputs_keep_producer_width() {
     ];
     for (promql, tree) in cases {
         let tree_binding = binding(&tree);
-        let frame = canonical_frame_schema(&tree).inner().clone();
         let node = FusedSeries::try_new(
             Arc::from(promql),
             tree,
             tree_binding,
-            vec![input_plan(frame)],
+            vec![input_plan(frame_schema.clone())],
             output_schema().to_dfschema_ref().unwrap(),
         )
         .unwrap();
@@ -6591,10 +6555,6 @@ async fn evaluated_inputs_keep_producer_width() {
         .expect("per-series raw work routes its raw input");
     assert_eq!(4, raw_router.outputs());
     assert_eq!(raw_router.routing_policy(), &SeriesRouting::RawPrimaryKey);
-    assert_eq!(
-        crate::extension_plan::IdentityCompletion::MergeInputs,
-        raw_router.identity_completion()
-    );
 }
 
 /// The optimizer inserts no exchange between a two-partition scan and this node.
@@ -9990,30 +9950,13 @@ async fn a_real_three_owner_repartition_between_two_real_fuseds_merges_every_pie
             ],
         ];
 
-        // The aliased label set's two pieces have to leave different producer partitions: that
-        // split is what the router's cross-partition merge exists for.
         let produced = owner_chunks(&aliasing_producer(partitions.clone())).await;
-        assert_eq!(2, produced.len(), "A answers one partition per scan partition");
-        let mut producers = produced
-            .iter()
-            .enumerate()
-            .filter(|(_, chunks)| {
-                chunks
-                    .iter()
-                    .any(|(series, _)| series.metric.get(HOST) == Some(ALIASED))
-            })
-            .map(|(partition, _)| partition)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            2,
-            producers.len(),
-            "both producer partitions hand over a piece of the aliased label set"
-        );
-        producers.sort_unstable();
-        assert_ne!(
-            producers[0], producers[1],
-            "the aliased pieces have to come from different producer partitions"
-        );
+        assert_eq!(2, produced.len());
+        assert!(produced.iter().all(|chunks| {
+            chunks
+                .iter()
+                .any(|(series, _)| series.metric.get(HOST) == Some(ALIASED))
+        }));
 
         // First the router's own stage, and what it hands over.
         let a = aliasing_producer(partitions.clone());

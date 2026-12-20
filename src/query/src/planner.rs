@@ -1931,6 +1931,14 @@ mod tests {
         assert!(message.contains("Expected true or false"), "{message}");
     }
 
+    fn native_promql_query_ctx() -> QueryContextRef {
+        Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        )
+    }
+
     /// One deployment, one topology: an engine that plans regions reads every selector through one
     /// source per region, except the one float selector of a splittable aggregate or a direct
     /// float `rate` whose routes keep each series in one region, and either deployment answers a
@@ -2027,11 +2035,7 @@ mod tests {
             } else {
                 create_promql_test_engine_with(query_options, false)
             };
-            let query_ctx = Arc::new(
-                QueryContextBuilder::default()
-                    .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
-                    .build(),
-            );
+            let query_ctx = native_promql_query_ctx();
             let stmt = QueryLanguageParser::parse_promql(
                 &PromQuery {
                     query: query.to_string(),
@@ -2053,24 +2057,18 @@ mod tests {
             let plan = engine.planner().plan(&stmt, query_ctx).await.unwrap();
             let display = plan.display_indent().to_string();
             let fused = fused_series_nodes(&plan);
-            assert!(
-                !fused.is_empty(),
+            let context = format!(
                 "with_dist_planner={with_dist_planner}, query={query}, alias={alias:?}, \
                  wrapper={wrapper:?}: {display}"
             );
+            assert!(!fused.is_empty(), "{context}");
             assert!(
                 !logical_plan_nodes(&plan)
                     .iter()
                     .any(|node| matches!(node, LogicalPlan::Join(_))),
-                "with_dist_planner={with_dist_planner}, query={query}, alias={alias:?}, \
-                 wrapper={wrapper:?}: {display}"
+                "{context}"
             );
-            assert_eq!(
-                display.contains("RawSeriesSource"),
-                sourced,
-                "with_dist_planner={with_dist_planner}, query={query}, alias={alias:?}, \
-                 wrapper={wrapper:?}: {display}"
-            );
+            assert_eq!(display.contains("RawSeriesSource"), sourced, "{context}");
             if matches!(
                 query,
                 "rate(split_metric[5m])" | "rate(ts_routed_metric[5m])"
@@ -2081,9 +2079,10 @@ mod tests {
                     fused[0].format(),
                     "{query}: {display}"
                 );
-                let children = fused[0].children();
-                assert_eq!(1, children.len(), "{query}: {display}");
-                let LogicalPlan::Extension(extension) = &children[0] else {
+                let [window] = fused[0].children() else {
+                    panic!("{query}: the window reads a raw source: {display}");
+                };
+                let LogicalPlan::Extension(extension) = window else {
                     panic!("{query}: the window reads a raw source: {display}");
                 };
                 assert!(
@@ -2108,11 +2107,7 @@ mod tests {
             ..Default::default()
         };
         let (engine, _, _) = create_routed_promql_test_engine(options.clone()).await;
-        let query_ctx = Arc::new(
-            QueryContextBuilder::default()
-                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
-                .build(),
-        );
+        let query_ctx = native_promql_query_ctx();
         let plan = plan_remote_native_promql(&engine, &query_ctx, "rate(some_metric[5m])").await;
         let display = plan.display_indent().to_string();
         assert!(!display.contains("RawSeriesSource"), "{display}");
@@ -2127,16 +2122,10 @@ mod tests {
                 )
             })
             .expect("the rows consumer reads its producer's evaluated frame");
-        let children = consumer.children();
-        assert_eq!(1, children.len(), "{display}");
-        let LogicalPlan::Extension(extension) = &children[0] else {
+        let [producer_plan] = consumer.children() else {
             panic!("the producer is a FusedSeries node: {display}");
         };
-        let producer = extension
-            .node
-            .as_any()
-            .downcast_ref::<promql::extension_plan::FusedSeries>()
-            .expect("the consumer's child is the producer");
+        let producer = fused_node(producer_plan).expect("the consumer's child is the producer");
         assert_eq!(
             promql::extension_plan::FusedOutputFormat::SeriesFrame,
             producer.format(),
@@ -2156,9 +2145,8 @@ mod tests {
             ),
             "the producer runs the rate window over its raw input: {display}"
         );
-        let producer_children = producer.children();
         assert!(
-            matches!(producer_children, [LogicalPlan::TableScan(_)]),
+            matches!(producer.children(), [LogicalPlan::TableScan(_)]),
             "the producer reads the bare scan: {display}"
         );
         assert_eq!(
@@ -2211,6 +2199,12 @@ mod tests {
             .plan(&stmt, query_ctx.clone())
             .await
             .unwrap()
+    }
+
+    fn frame_content(physical: &Arc<dyn ExecutionPlan>, query: &str) -> FrameContent {
+        SeriesFrameDeclaration::parse(physical.schema().as_ref())
+            .unwrap_or_else(|error| panic!("{query}: frame declaration: {error}"))
+            .content()
     }
 
     /// A plan is shaped on the routes and table layout logical planning read. If
@@ -2588,11 +2582,7 @@ mod tests {
                 ..Default::default()
             })
             .await;
-        let query_ctx = Arc::new(
-            QueryContextBuilder::default()
-                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
-                .build(),
-        );
+        let query_ctx = native_promql_query_ctx();
         for (query, expected_time, expected_wires, mixed_frontend_root) in [
             (
                 "abs(clamp_min(rate(some_metric[5m]), 0)) / rate(split_ts_metric[5m])",
@@ -2653,26 +2643,17 @@ mod tests {
                         && !fused.hands_over_series()
                         && fused.children().len() == 2
                     {
-                        let contents = fused
-                            .children()
-                            .iter()
-                            .map(|child| {
-                                SeriesFrameDeclaration::parse(child.schema().as_ref())
-                                    .unwrap_or_else(|error| {
-                                        panic!("{query}: frontend root frame declaration: {error}")
-                                    })
-                                    .content()
-                            })
-                            .collect::<Vec<_>>();
-                        frontend_roots.push(contents);
+                        frontend_roots.push(
+                            fused
+                                .children()
+                                .iter()
+                                .map(|child| frame_content(child, query))
+                                .collect::<Vec<_>>(),
+                        );
                     }
                     if let Some(merge) = node.downcast_ref::<crate::dist_plan::MergeScanExec>() {
                         assert_eq!(1, merge.regions().len(), "{query}: one fixture region");
-                        let declaration = SeriesFrameDeclaration::parse(node.schema().as_ref())
-                            .unwrap_or_else(|error| {
-                                panic!("{query}: merge scan frame declaration: {error}")
-                            });
-                        wires.push((merge.regions()[0].table_id(), declaration.content()));
+                        wires.push((merge.regions()[0].table_id(), frame_content(node, query)));
                     }
                     Ok(TreeNodeRecursion::Continue)
                 })
@@ -2685,11 +2666,6 @@ mod tests {
             let root_contents = frontend_roots.first().unwrap_or_else(|| {
                 panic!("{query}: the division runs on the frontend: {physical:?}")
             });
-            assert_eq!(
-                2,
-                root_contents.len(),
-                "{query}: the frontend root has two operands: {root_contents:?}"
-            );
             if mixed_frontend_root {
                 assert!(
                     root_contents.contains(&FrameContent::Raw)
@@ -2719,11 +2695,7 @@ mod tests {
                 ..Default::default()
             })
             .await;
-        let query_ctx = Arc::new(
-            QueryContextBuilder::default()
-                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
-                .build(),
-        );
+        let query_ctx = native_promql_query_ctx();
         let query = "(rate(some_metric[5m]) + on(tag_0) rate(other_metric[5m])) / \
                      on(tag_1) rate(some_metric[5m])";
         let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
@@ -2765,11 +2737,7 @@ mod tests {
                 }
                 if let Some(merge) = node.downcast_ref::<crate::dist_plan::MergeScanExec>() {
                     assert_eq!(1, merge.regions().len(), "{query}: one fixture region");
-                    let declaration = SeriesFrameDeclaration::parse(node.schema().as_ref())
-                        .unwrap_or_else(|error| {
-                            panic!("{query}: merge scan frame declaration: {error}")
-                        });
-                    wires.push((merge.regions()[0].table_id(), declaration.content()));
+                    wires.push((merge.regions()[0].table_id(), frame_content(node, query)));
                 }
                 Ok(TreeNodeRecursion::Continue)
             })

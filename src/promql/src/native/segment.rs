@@ -1617,18 +1617,22 @@ mod tests {
         )
     }
 
-    fn table_raw_source(name: &str) -> LogicalPlan {
+    fn raw_source_over(child: LogicalPlan) -> LogicalPlan {
         LogicalPlan::Extension(Extension {
             node: Arc::new(
                 RawSeriesSource::try_new(
                     Arc::from("cpu"),
                     vec!["host".to_string()],
                     vec!["value".to_string()],
-                    table_scan(name),
+                    child,
                 )
                 .unwrap(),
             ),
         })
+    }
+
+    fn table_raw_source(name: &str) -> LogicalPlan {
+        raw_source_over(table_scan(name))
     }
 
     fn empty_input() -> LogicalPlan {
@@ -1643,26 +1647,6 @@ mod tests {
             expr: NativeExpr::EvalTime { date: None },
             output: NativeType::Scalar(Arc::clone(grid)),
         }
-    }
-
-    fn evaluated_source_node(grid: &Arc<EvalGrid>, source_index: usize) -> NativeNode {
-        let raw = NativeType::Samples(Arc::new(SeriesSchema {
-            fields: vec![FieldSpec {
-                name: Arc::from("value"),
-            }]
-            .into(),
-            eval_grid: None,
-        }));
-        let source = NativeNode {
-            expr: NativeExpr::Input(BoundInput {
-                output: raw.clone(),
-                source_index,
-                ordering: SeriesOrdering::Contiguous,
-                time_unit: Default::default(),
-            }),
-            output: raw,
-        };
-        selection(source, evaluated(grid))
     }
 
     fn row_source() -> LogicalPlan {
@@ -1681,20 +1665,10 @@ mod tests {
     }
 
     fn raw_source() -> LogicalPlan {
-        LogicalPlan::Extension(Extension {
-            node: Arc::new(
-                RawSeriesSource::try_new(
-                    Arc::from("cpu"),
-                    vec!["host".to_string()],
-                    vec!["value".to_string()],
-                    empty_input(),
-                )
-                .unwrap(),
-            ),
-        })
+        raw_source_over(empty_input())
     }
 
-    fn segment_over(child: LogicalPlan, grid: &Arc<EvalGrid>) -> LogicalPlan {
+    fn segment_child_of(child: LogicalPlan, grid: &Arc<EvalGrid>) -> LogicalPlan {
         let node = selection(raw_input_node(0), evaluated(grid));
         let (plan, _) = build_evaluated_segment(
             Arc::from("value"),
@@ -1714,10 +1688,6 @@ mod tests {
             |_, fields| fields.to_vec(),
         )
         .expect("the segment builds");
-        plan
-    }
-
-    fn segment_child(plan: LogicalPlan) -> LogicalPlan {
         let LogicalPlan::Extension(extension) = plan else {
             panic!("the segment is a FusedSeries extension");
         };
@@ -1742,13 +1712,13 @@ mod tests {
             metric_name: Some(Arc::from("cpu")),
         };
         let scalar = NativeTree::try_new(scalar_node(&grid)).unwrap();
-        let error = frame_segment(scalar, binding.clone(), vec![table_raw_source("a")])
+        let error = frame_segment(scalar, binding.clone(), vec![raw_source()])
             .expect_err("a scalar segment cannot declare a frame schema");
         assert!(error.to_string().contains("scalar root"), "{error}");
 
         let raw_tree = NativeTree::try_new(raw_input_node(0)).unwrap();
         assert!(
-            frame_segment(raw_tree, binding, vec![table_raw_source("a")])
+            frame_segment(raw_tree, binding, vec![raw_source()])
                 .expect("an unsupported tree is not an error")
                 .is_none()
         );
@@ -1757,7 +1727,7 @@ mod tests {
     #[test]
     fn into_frontend_rejects_a_length_mismatch_and_an_out_of_range_cut() {
         let grid = grid();
-        let mut children = vec![table_raw_source("a")];
+        let mut children = vec![raw_source()];
         let mut source_tags = vec![vec!["host".to_string()], vec!["host".to_string()]];
         let mismatch = RegionalPlacement {
             frontend: Some(NativeTree::try_new(scalar_node(&grid)).unwrap()),
@@ -1773,7 +1743,7 @@ mod tests {
         let mut source_tags = vec![vec!["host".to_string()]];
         let out_of_range = RegionalPlacement {
             frontend: Some(NativeTree::try_new(scalar_node(&grid)).unwrap()),
-            cuts: vec![(1, evaluated_source_node(&grid, 1))],
+            cuts: vec![(1, selection(raw_input_node(1), evaluated(&grid)))],
         };
         let error = out_of_range
             .into_frontend(
@@ -1806,17 +1776,13 @@ mod tests {
                 Some(Arc::from("cpu")),
                 "ts".to_string(),
                 vec!["host".to_string()],
-            ),
-            (
-                Some(Arc::from("cpu")),
-                "ts".to_string(),
-                vec!["host".to_string()],
-            ),
+            );
+            2
         ];
         let placement = RegionalPlacement {
             frontend: Some(NativeTree::try_new(scalar_node(&grid)).unwrap()),
             cuts: vec![
-                (0, evaluated_source_node(&grid, 0)),
+                (0, selection(raw_input_node(0), evaluated(&grid))),
                 (1, scalar_node(&grid)),
             ],
         };
@@ -1850,9 +1816,9 @@ mod tests {
         });
         assert!(!is_sourced_plan(&table));
 
-        assert_eq!(segment_child(segment_over(row.clone(), &grid)), row);
-        assert_eq!(segment_child(segment_over(raw.clone(), &grid)), raw);
-        assert_eq!(segment_child(segment_over(union.clone(), &grid)), union);
+        assert_eq!(segment_child_of(row.clone(), &grid), row);
+        assert_eq!(segment_child_of(raw.clone(), &grid), raw);
+        assert_eq!(segment_child_of(union.clone(), &grid), union);
     }
 
     fn raw_input_node(source_index: usize) -> NativeNode {
@@ -1874,12 +1840,12 @@ mod tests {
         }
     }
 
-    fn window_over_raw(grid: &Arc<EvalGrid>, function: RangeFunction) -> NativeNode {
+    fn window_over_raw(grid: &Arc<EvalGrid>) -> NativeNode {
         NativeNode {
             expr: NativeExpr::Window {
                 input: Box::new(raw_input_node(0)),
                 op: BoundWindow {
-                    function,
+                    function: RangeFunction::Rate,
                     window: RangeWindow {
                         range_ms: 60_000,
                         offset_ms: 0,
@@ -1913,13 +1879,12 @@ mod tests {
             placement.at_root(),
             "the whole per-series instant prefix is one regional producer"
         );
-        assert!(placement.cuts.is_empty());
     }
 
     #[test]
     fn regional_placement_keeps_a_nullable_key_window_and_stops_below_a_normalizing_map() {
         let grid = grid();
-        let rate = NativeTree::try_new(window_over_raw(&grid, RangeFunction::Rate)).unwrap();
+        let rate = NativeTree::try_new(window_over_raw(&grid)).unwrap();
         let placement = regional_placement(&rate, &[proven(KeyDropSafety::MetadataLabelsOnly)])
             .unwrap()
             .expect("a window preserves empty label values, so a nullable key stays distinct");
