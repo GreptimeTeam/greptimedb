@@ -27,8 +27,13 @@ use crate::fulltext_index::error::{DecodeNativeDirectorySnafu, IoSnafu, Result};
 use crate::fulltext_index::native::{
     DIRECT, FOOTER_ADDRESS_BYTES, FOOTER_READ_BYTES, FORMAT_VERSION, FORMAT_VERSION_POSITIONS,
     MAX_FRAME_BYTES, MODE_LOWERED, MODE_LOWERED_REGULAR, MODE_SENSITIVE, SEPARATOR_FIRST_ID,
-    frame_content, frame_range, invalid, read_u32, read_u64, read_varint, take,
+    frame_content, frame_range, invalid, pair_key, read_u32, read_u64, read_varint, take,
 };
+
+/// Rows of the words of a phrase that positions are checked against per
+/// candidate row at most. Checking walks every occurrence of the words, so
+/// with rarer candidates scanning their text is cheaper.
+const MAX_WALK_ROWS_PER_CANDIDATE: u64 = 16;
 
 /// Looks up terms in a native postings blob.
 pub struct NativeIndexReader<'a, R> {
@@ -41,6 +46,7 @@ pub struct NativeIndexReader<'a, R> {
     pub(super) directories: Vec<Map<Bytes>>,
     /// `None` for blobs written without positions.
     pub(super) positions: Option<PositionIndex>,
+    pub(super) max_walk_rows_per_candidate: u64,
 }
 
 pub(super) struct PositionIndex {
@@ -48,10 +54,28 @@ pub(super) struct PositionIndex {
     pub(super) directories: Vec<Map<Bytes>>,
     pub(super) separator_ids: HashMap<Bytes, u32>,
     has_unknown: bool,
+    /// Which word pairs each segment has, aligned with `directories`.
+    pairs: Vec<PairBounds>,
+}
+
+/// A segment has the pairs of words with at least `pair_rows` rows each and
+/// `common_rows` for one of them.
+struct PairBounds {
+    common_rows: u32,
+    pair_rows: u32,
+}
+
+impl PairBounds {
+    fn has(&self, first: &RoaringBitmap, second: &RoaringBitmap) -> bool {
+        let (first, second) = (first.len(), second.len());
+        first.min(second) >= u64::from(self.pair_rows)
+            && first.max(second) >= u64::from(self.common_rows)
+    }
 }
 
 /// Rows of a term in one segment, and their positions if the blob has them.
 pub(super) struct SegmentPosting {
+    segment: usize,
     rows: RoaringBitmap,
     positions: Option<Bytes>,
 }
@@ -117,6 +141,7 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
                 directories: Vec::new(),
                 separator_ids,
                 has_unknown,
+                pairs: Vec::new(),
             });
         }
         let read_fst = |content: &mut &[u8]| -> Result<Map<Bytes>> {
@@ -129,6 +154,10 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             directories.push(read_fst(&mut content)?);
             if let Some(positions) = &mut positions {
                 positions.directories.push(read_fst(&mut content)?);
+                positions.pairs.push(PairBounds {
+                    common_rows: read_u32(&mut content)?,
+                    pair_rows: read_u32(&mut content)?,
+                });
             }
         }
         Ok(Self {
@@ -139,6 +168,7 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             regular,
             directories,
             positions,
+            max_walk_rows_per_candidate: MAX_WALK_ROWS_PER_CANDIDATE,
         })
     }
 
@@ -164,7 +194,8 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
     }
 
     /// Returns the rows that contain `phrase`, or `None` if the blob can't tell
-    /// them apart from rows that only contain its words.
+    /// them apart from rows that only contain its words, or only by checking
+    /// more positions than scanning those rows would take.
     ///
     /// `phrase` is matched the way `matches_term` matches it against the indexed
     /// text, so it must be lowercased if the terms were. Only ASCII phrases that
@@ -183,11 +214,15 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
         }
         let words = tokenize(phrase);
         let mut separators = Vec::with_capacity(words.len() - 1);
+        let mut pair_keys = Vec::with_capacity(words.len() - 1);
         for pair in words.windows(2) {
             let start = pair[0].as_ptr() as usize - phrase.as_ptr() as usize + pair[0].len();
             let end = pair[1].as_ptr() as usize - phrase.as_ptr() as usize;
             match index.separator_ids.get(&phrase.as_bytes()[start..end]) {
-                Some(&id) => separators.push(id),
+                Some(&id) => {
+                    separators.push(id);
+                    pair_keys.push((pair[0], &phrase[start..end], pair[1]));
+                }
                 // A separator that was dropped may be this one.
                 None if index.has_unknown => return Ok(None),
                 // No row has this separator.
@@ -207,37 +242,88 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
                 })
             })
             .collect();
-        let mut postings = Vec::with_capacity(distinct.len());
-        let mut candidates: Option<RoaringBitmap> = None;
-        for word in &distinct {
-            let word_postings = self.lookup(word.as_bytes(), true).await?;
-            let mut rows = RoaringBitmap::new();
-            for posting in &word_postings {
-                rows |= &posting.rows;
+        let mut word_rows = Vec::with_capacity(distinct.len());
+        let mut candidates = RoaringBitmap::new();
+        for (i, word) in distinct.iter().enumerate() {
+            let rows = self.rows_by_segment(word.as_bytes()).await?;
+            let all = rows
+                .iter()
+                .fold(RoaringBitmap::new(), |all, rows| all | rows);
+            candidates = if i == 0 { all } else { candidates & all };
+            if candidates.is_empty() {
+                return Ok(Some(candidates));
             }
-            let rows = match candidates {
-                Some(candidates) => candidates & rows,
-                None => rows,
-            };
-            if rows.is_empty() {
-                return Ok(Some(rows));
-            }
-            candidates = Some(rows);
-            postings.push(word_postings);
+            word_rows.push(rows);
         }
-        let candidates = candidates.unwrap_or_default();
         if words.len() == 1 {
             return Ok(Some(candidates));
         }
 
+        // Pairs narrow the candidates of the segments that have them, and
+        // decide a phrase of two words.
+        let mut pair_rows = vec![None; pair_keys.len()];
+        let mut found = RoaringBitmap::new();
+        let mut unchecked = RoaringBitmap::new();
+        let mut unchecked_segments = Vec::new();
+        let mut walk_rows = 0;
+        for (segment, bounds) in index.pairs.iter().enumerate() {
+            let mut rows = word_rows[0][segment].clone();
+            for other in &word_rows[1..] {
+                rows &= &other[segment];
+            }
+            let mut decided = false;
+            for (i, &(first, separator, second)) in pair_keys.iter().enumerate() {
+                if rows.is_empty() {
+                    break;
+                }
+                let (first_rows, second_rows) = (&word_rows[slots[i]], &word_rows[slots[i + 1]]);
+                if !bounds.has(&first_rows[segment], &second_rows[segment]) {
+                    continue;
+                }
+                if pair_rows[i].is_none() {
+                    let key = pair_key(first, separator, second, false);
+                    let mut rows = self.rows_by_segment(key.as_bytes()).await?;
+                    let key = pair_key(first, separator, second, true);
+                    for posting in self.lookup(key.as_bytes(), false).await? {
+                        let s = posting.segment;
+                        rows[s] = (&first_rows[s] & &second_rows[s]) - posting.rows;
+                    }
+                    pair_rows[i] = Some(rows);
+                }
+                rows &= &pair_rows[i].as_ref().unwrap()[segment];
+                decided |= words.len() == 2;
+            }
+            if decided || rows.is_empty() {
+                found |= rows;
+            } else {
+                unchecked |= rows;
+                unchecked_segments.push(segment);
+                walk_rows += word_rows
+                    .iter()
+                    .map(|rows| rows[segment].len())
+                    .sum::<u64>();
+            }
+        }
+        if unchecked.is_empty() {
+            return Ok(Some(found));
+        }
+        if walk_rows
+            > self
+                .max_walk_rows_per_candidate
+                .saturating_mul(unchecked.len())
+        {
+            return Ok(None);
+        }
+
         let separator_end = SEPARATOR_FIRST_ID + index.separator_ids.len() as u32;
-        let occurrences = postings
-            .iter()
-            .map(|word_postings| occurrences(word_postings, &candidates, separator_end))
-            .collect::<Result<Vec<_>>>()?;
-        let mut rows = RoaringBitmap::new();
-        for (k, row) in candidates.iter().enumerate() {
-            let at = |word: usize| occurrences[slots[word]].row(k);
+        let mut occurrences_of = Vec::with_capacity(distinct.len());
+        for word in &distinct {
+            let mut postings = self.lookup(word.as_bytes(), true).await?;
+            postings.retain(|posting| unchecked_segments.contains(&posting.segment));
+            occurrences_of.push(occurrences(&postings, &unchecked, separator_end)?);
+        }
+        for (k, row) in unchecked.iter().enumerate() {
+            let at = |word: usize| occurrences_of[slots[word]].row(k);
             let matched = at(0).iter().any(|&(start, separator)| {
                 separator == separators[0]
                     && (1..words.len()).all(|i| {
@@ -252,10 +338,19 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
                     })
             });
             if matched {
-                rows.insert(row);
+                found.insert(row);
             }
         }
-        Ok(Some(rows))
+        Ok(Some(found))
+    }
+
+    /// Returns the rows of `term` in each segment, empty where it is absent.
+    async fn rows_by_segment(&self, term: &[u8]) -> Result<Vec<RoaringBitmap>> {
+        let mut rows = vec![RoaringBitmap::new(); self.directories.len()];
+        for posting in self.lookup(term, false).await? {
+            rows[posting.segment] = posting.rows;
+        }
+        Ok(rows)
     }
 
     /// Returns the postings of `term` in each segment that has it, with their
@@ -289,13 +384,21 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
                     }
                     None => None,
                 };
-                SegmentPosting { rows, positions }
+                SegmentPosting {
+                    segment,
+                    rows,
+                    positions,
+                }
             } else {
                 match self
                     .find_in_block(address, term, positions.is_some())
                     .await?
                 {
-                    Some(posting) => posting,
+                    Some((rows, positions)) => SegmentPosting {
+                        segment,
+                        rows,
+                        positions,
+                    },
                     None => continue,
                 }
             };
@@ -312,7 +415,7 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
         header: u64,
         term: &[u8],
         with_positions: bool,
-    ) -> Result<Option<SegmentPosting>> {
+    ) -> Result<Option<(RoaringBitmap, Option<Bytes>)>> {
         let header = self.read_frame(header).await?;
         let mut header = header.as_ref();
         let postings = read_u64(&mut header)?;
@@ -364,7 +467,7 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
                         }
                         _ => None,
                     };
-                    return Ok(Some(SegmentPosting { rows, positions }));
+                    return Ok(Some((rows, positions)));
                 }
             }
         }

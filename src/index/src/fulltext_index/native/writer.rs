@@ -25,8 +25,8 @@ use crate::fulltext_index::error::{
 use crate::fulltext_index::native::{
     BLOCK_BYTES, DIRECT, DIRECT_MIN_ROWS, FORMAT_VERSION, FORMAT_VERSION_POSITIONS,
     MAX_FRAME_BYTES, MAX_SEPARATOR_BYTES, MAX_SEPARATORS, MODE_LOWERED, MODE_LOWERED_REGULAR,
-    MODE_SENSITIVE, SEPARATOR_FIRST_ID, SEPARATOR_OVERLAP, SEPARATOR_UNKNOWN, invalid, seal_frame,
-    u32_len, write_varint,
+    MODE_SENSITIVE, SEPARATOR_FIRST_ID, SEPARATOR_OVERLAP, SEPARATOR_UNKNOWN, invalid, pair_key,
+    read_varint, seal_frame, u32_len, write_varint,
 };
 
 /// Estimated bytes a new term reserves in the term map before it is inserted,
@@ -38,6 +38,13 @@ const TERM_ENTRY_BYTES: usize = 72;
 const POSITION_RESERVE_BYTES: usize = 8;
 /// Bytes charged for the positions state of a term besides its bytes.
 const POSITION_ENTRY_BYTES: usize = 48;
+/// Bytes charged per row for its token count.
+const ROW_TOKENS_BYTES: usize = 4;
+/// Number of the most frequent terms of a segment whose pairs are indexed.
+const COMMON_TERMS: usize = 16;
+/// Rows each word of an indexed pair must have in the segment. Phrases of
+/// rarer words have few candidate rows.
+const PAIR_MIN_ROWS: u32 = 1024;
 
 /// Builds a native postings blob row by row.
 ///
@@ -55,27 +62,31 @@ pub struct NativeIndexWriter {
     encoded: Vec<u8>,
     base: u64,
     directories: Vec<u8>,
+    pub(super) common_terms: usize,
+    pub(super) pair_min_rows: u32,
+    pub(super) rebuild_tokens: usize,
 }
 
 /// In-memory terms of the current segment, with a map and a `push` loop per
 /// mode: one shared loop slowed the writer without positions.
 enum Terms {
     Rows(HashMap<Box<str>, RoaringBitmap>),
-    Positioned(HashMap<Box<str>, Posting>, Separators),
+    /// Also keeps the token count of each row of the segment.
+    Positioned(HashMap<Box<str>, Posting>, Separators, Vec<u32>),
 }
 
 impl Terms {
     fn is_empty(&self) -> bool {
         match self {
             Terms::Rows(terms) => terms.is_empty(),
-            Terms::Positioned(terms, _) => terms.is_empty(),
+            Terms::Positioned(terms, ..) => terms.is_empty(),
         }
     }
 
     fn separators(&self) -> Option<&Separators> {
         match self {
             Terms::Rows(_) => None,
-            Terms::Positioned(_, separators) => Some(separators),
+            Terms::Positioned(_, separators, _) => Some(separators),
         }
     }
 }
@@ -162,14 +173,17 @@ impl NativeIndexWriter {
             encoded: Vec::new(),
             base: 0,
             directories: Vec::new(),
+            common_terms: COMMON_TERMS,
+            pair_min_rows: PAIR_MIN_ROWS,
+            rebuild_tokens: REBUILD_TOKENS,
         }
     }
 
     /// Like [`Self::new`], and also records where each term occurs in its
-    /// rows, for phrase lookups.
+    /// rows and indexes pairs of words, for phrase lookups.
     pub fn with_positions(case_sensitive: bool, budget: usize) -> Self {
         Self {
-            terms: Terms::Positioned(HashMap::new(), Separators::default()),
+            terms: Terms::Positioned(HashMap::new(), Separators::default(), Vec::new()),
             ..Self::new(case_sensitive, budget)
         }
     }
@@ -246,7 +260,7 @@ impl NativeIndexWriter {
                     }
                 }
             }
-            Terms::Positioned(terms, separators) => {
+            Terms::Positioned(terms, separators, row_tokens) => {
                 if tokens.len() >= 1 << 31 {
                     return Err(invalid("too many tokens in a row"));
                 }
@@ -273,6 +287,8 @@ impl NativeIndexWriter {
                     let separator = separators.after(text, &tokens, i);
                     self.charged += posting.positions.push(row, i as u32, separator);
                 }
+                row_tokens.push(tokens.len() as u32);
+                self.charged += ROW_TOKENS_BYTES;
             }
         }
         self.rows = self
@@ -326,6 +342,11 @@ impl NativeIndexWriter {
 
     pub(super) fn encode_segment(&mut self) -> Result<()> {
         if self.terms.is_empty() {
+            // Rows since the last segment have no tokens.
+            if let Terms::Positioned(_, _, row_tokens) = &mut self.terms {
+                row_tokens.clear();
+            }
+            self.charged = 0;
             return Ok(());
         }
         let mut directory = MapBuilder::memory();
@@ -336,15 +357,33 @@ impl NativeIndexWriter {
             ..Default::default()
         };
         let mut codec = zstd::bulk::Compressor::new(1).context(IoSnafu)?;
+        let mut pair_bounds = None;
         let mut terms: Vec<_> = match &mut self.terms {
             Terms::Rows(terms) => std::mem::take(terms)
                 .into_iter()
                 .map(|(term, rows)| (term, rows, None))
                 .collect(),
-            Terms::Positioned(terms, _) => std::mem::take(terms)
-                .into_iter()
-                .map(|(term, posting)| (term, posting.rows, Some(posting.positions.bytes)))
-                .collect(),
+            Terms::Positioned(terms, separators, row_tokens) => {
+                let mut terms: Vec<_> = std::mem::take(terms)
+                    .into_iter()
+                    .map(|(term, posting)| (term, posting.rows, Some(posting.positions.bytes)))
+                    .collect();
+                let row_tokens = std::mem::take(row_tokens);
+                let first_row = self.rows - row_tokens.len() as u32;
+                let pairs = PairBuilder {
+                    terms: &terms,
+                    separators: &separators.list,
+                    row_tokens: &row_tokens,
+                    first_row,
+                    pair_rows: self.pair_min_rows,
+                    rebuild_tokens: self.rebuild_tokens,
+                };
+                let common_rows = pairs.common_rows(self.common_terms);
+                let pairs = pairs.build(common_rows)?;
+                terms.extend(pairs.into_iter().map(|(key, rows)| (key, rows, None)));
+                pair_bounds = Some((common_rows, self.pair_min_rows));
+                terms
+            }
         };
         terms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         for (term, rows, positions) in terms {
@@ -388,6 +427,11 @@ impl NativeIndexWriter {
                 .extend_from_slice(&u32_len(directory.len())?.to_le_bytes());
             self.directories.extend_from_slice(&directory);
         }
+        if let Some((common_rows, pair_rows)) = pair_bounds {
+            self.directories
+                .extend_from_slice(&common_rows.to_le_bytes());
+            self.directories.extend_from_slice(&pair_rows.to_le_bytes());
+        }
         self.charged = 0;
         Ok(())
     }
@@ -420,7 +464,9 @@ impl Block {
             last = row;
         }
         write_varint(&mut self.keys, u32_len(self.postings.len() - start)?);
-        if let (Some(block), Some(positions)) = (&mut self.positions, positions) {
+        if let Some(block) = &mut self.positions {
+            // Pair terms have no positions.
+            let positions = positions.unwrap_or_default();
             block.extend_from_slice(positions);
             write_varint(&mut self.keys, u32_len(positions.len())?);
         }
@@ -480,4 +526,188 @@ fn compress_frame(
     out.extend_from_slice(&u32_len(raw.len())?.to_le_bytes());
     out.extend(codec.compress(raw).context(IoSnafu)?);
     seal_frame(out, start, base)
+}
+
+/// Tokens of the rows rebuilt at once to find pairs.
+const REBUILD_TOKENS: usize = 1 << 20;
+
+/// The positions of a term not rebuilt yet.
+struct Cursor<'a> {
+    term: u32,
+    positions: &'a [u8],
+    rows: std::iter::Peekable<roaring::bitmap::Iter<'a>>,
+}
+
+/// A term of a segment with its rows and, if recorded, positions.
+type SegmentTerm = (Box<str>, RoaringBitmap, Option<Vec<u8>>);
+
+/// Finds the word pairs of a segment from the positions of its terms.
+struct PairBuilder<'a> {
+    terms: &'a [SegmentTerm],
+    separators: &'a [Box<str>],
+    /// Token count of each row of the segment, which starts at `first_row`.
+    row_tokens: &'a [u32],
+    first_row: u32,
+    pair_rows: u32,
+    rebuild_tokens: usize,
+}
+
+impl PairBuilder<'_> {
+    /// Whether pairs may have this term. Only ASCII phrases are looked up.
+    fn pairs_term(&self, term: &str, rows: &RoaringBitmap) -> bool {
+        rows.len() >= u64::from(self.pair_rows) && term.is_ascii()
+    }
+
+    /// Returns the rows a word needs to be one of the `common_terms` most
+    /// frequent ASCII words, at least `pair_rows`.
+    fn common_rows(&self, common_terms: usize) -> u32 {
+        let mut frequent: Vec<u64> = self
+            .terms
+            .iter()
+            .filter(|(term, rows, _)| self.pairs_term(term, rows))
+            .map(|(_, rows, _)| rows.len())
+            .collect();
+        let Some(nth) = common_terms
+            .checked_sub(1)
+            .filter(|&nth| nth < frequent.len())
+        else {
+            return self.pair_rows;
+        };
+        let (_, &mut kth, _) = frequent.select_nth_unstable_by(nth, |a, b| b.cmp(a));
+        // A segment has at most u32::MAX rows.
+        kth as u32
+    }
+
+    /// Returns the pair terms of the adjacent tokens whose ASCII words both
+    /// have `pair_rows` rows, one of them `common_rows`, with a dictionary
+    /// separator between them. Each pair keeps the smaller of its rows and
+    /// their complement.
+    fn build(&self, common_rows: u32) -> Result<Vec<(Box<str>, RoaringBitmap)>> {
+        let rows_of: Vec<u64> = self.terms.iter().map(|(_, rows, _)| rows.len()).collect();
+        let common_rows = u64::from(common_rows);
+        if !self
+            .terms
+            .iter()
+            .any(|(term, rows, _)| self.pairs_term(term, rows) && rows.len() >= common_rows)
+        {
+            return Ok(Vec::new());
+        }
+        let mut cursors: Vec<_> = self
+            .terms
+            .iter()
+            .enumerate()
+            .filter(|(_, (term, rows, _))| self.pairs_term(term, rows))
+            .map(|(term, (_, rows, positions))| Cursor {
+                term: term as u32,
+                positions: positions.as_deref().unwrap_or_default(),
+                rows: rows.iter().peekable(),
+            })
+            .collect();
+        let mut pairs: HashMap<(u32, u16, u32), RoaringBitmap, ahash::RandomState> =
+            HashMap::default();
+        // Rows of each pair in a chunk, collected as a list: pushing ascending
+        // rows into a bitmap container scans it for its maximum each time.
+        let mut chunk_pairs: HashMap<(u32, u16, u32), Vec<u32>, ahash::RandomState> =
+            HashMap::default();
+        // The term and following separator of every token of a chunk of whole
+        // rows, or NONE for terms that are in no pair. Chunks bound this memory,
+        // which the budget does not charge. The pair bitmaps are not charged
+        // either; they have at most one row per pair of adjacent tokens.
+        const NONE: u32 = u32::MAX;
+        let mut term_at = Vec::new();
+        let mut separator_at = Vec::new();
+        let mut offsets = Vec::new();
+        let mut start = 0;
+        while start < self.row_tokens.len() {
+            offsets.clear();
+            offsets.push(0usize);
+            let mut end = start;
+            while end < self.row_tokens.len()
+                && (end == start || *offsets.last().unwrap() < self.rebuild_tokens)
+            {
+                offsets.push(offsets.last().unwrap() + self.row_tokens[end] as usize);
+                end += 1;
+            }
+            let tokens = *offsets.last().unwrap();
+            term_at.clear();
+            term_at.resize(tokens, NONE);
+            separator_at.clear();
+            separator_at.resize(tokens, 0u16);
+            let row_index = |row: u32| (row - self.first_row) as usize;
+            for cursor in &mut cursors {
+                let mut row = None;
+                let mut ordinal = 0usize;
+                while !cursor.positions.is_empty() {
+                    let mut positions = cursor.positions;
+                    let entry = read_varint(&mut positions)?;
+                    if entry & 1 == 1 {
+                        let index = cursor
+                            .rows
+                            .peek()
+                            .map(|&row| row_index(row))
+                            .ok_or_else(|| invalid("positions past the posting"))?;
+                        if index >= end {
+                            break;
+                        }
+                        if index < start {
+                            return Err(invalid("positions out of order"));
+                        }
+                        cursor.rows.next();
+                        row = Some(offsets[index - start]..offsets[index - start + 1]);
+                        ordinal = (entry >> 1) as usize;
+                    } else {
+                        ordinal += (entry >> 1) as usize;
+                    }
+                    let separator = read_varint(&mut positions)?;
+                    cursor.positions = positions;
+                    let row = row
+                        .as_ref()
+                        .ok_or_else(|| invalid("positions without a row"))?;
+                    let slot = row.start + ordinal;
+                    if slot >= row.end {
+                        return Err(invalid("ordinal past the row"));
+                    }
+                    term_at[slot] = cursor.term;
+                    // Separator ids are below 1 << 16 (see MAX_SEPARATORS).
+                    separator_at[slot] = separator as u16;
+                }
+            }
+            for (index, window) in offsets.windows(2).enumerate() {
+                let row = self.first_row + (start + index) as u32;
+                for slot in window[0]..window[1].saturating_sub(1) {
+                    let (first, second) = (term_at[slot], term_at[slot + 1]);
+                    let separator = separator_at[slot];
+                    if first == NONE
+                        || second == NONE
+                        || u32::from(separator) < SEPARATOR_FIRST_ID
+                        || rows_of[first as usize].max(rows_of[second as usize]) < common_rows
+                    {
+                        continue;
+                    }
+                    let rows = chunk_pairs.entry((first, separator, second)).or_default();
+                    if rows.last() != Some(&row) {
+                        rows.push(row);
+                    }
+                }
+            }
+            for (pair, rows) in chunk_pairs.drain() {
+                *pairs.entry(pair).or_default() |= RoaringBitmap::from_sorted_iter(rows)
+                    .map_err(|_| invalid("pair rows out of order"))?;
+            }
+            start = end;
+        }
+        pairs
+            .into_iter()
+            .map(|((first, separator, second), rows)| {
+                let separator =
+                    &self.separators[(u32::from(separator) - SEPARATOR_FIRST_ID) as usize];
+                let (first, second) = (&self.terms[first as usize], &self.terms[second as usize]);
+                let both = &first.1 & &second.1;
+                let complement = both.len() - rows.len() < rows.len();
+                let key = pair_key(&first.0, separator, &second.0, complement);
+                let rows = if complement { both - rows } else { rows };
+                Ok((key.into_boxed_str(), rows))
+            })
+            .collect()
+    }
 }

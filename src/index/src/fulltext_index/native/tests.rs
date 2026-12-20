@@ -332,7 +332,28 @@ async fn phrase_matches_like_matches_term() {
         }
         texts.push(text);
     }
+    for pairs in [false, true] {
+        phrase_matches_like_matches_term_with(&texts, &mut next, &long, pairs).await;
+    }
+}
+
+async fn phrase_matches_like_matches_term_with(
+    texts: &[String],
+    next: &mut impl FnMut(usize) -> usize,
+    long: &str,
+    pairs: bool,
+) {
+    let words = ["could", "not", "error", "a", "x9", "中华"];
     let mut writer = NativeIndexWriter::with_positions(false, MAX_TERM_BUDGET);
+    if pairs {
+        // Phrases of two words that are not common are checked by positions.
+        writer.common_terms = 3;
+        writer.pair_min_rows = 2;
+        // Rows are rebuilt a few at a time.
+        writer.rebuild_tokens = 7;
+    } else {
+        writer.pair_min_rows = u32::MAX;
+    }
     for (row, text) in texts.iter().enumerate() {
         writer.push(text).unwrap();
         // Frequent words become DIRECT in some segments and packed in others.
@@ -341,9 +362,24 @@ async fn phrase_matches_like_matches_term() {
         }
     }
     let blob = writer.finish().unwrap();
-    let reader = NativeIndexReader::open(&blob, texts.len()).await.unwrap();
+    let mut reader = NativeIndexReader::open(&blob, texts.len()).await.unwrap();
+    reader.max_walk_rows_per_candidate = u64::MAX;
     assert!(reader.positions.is_some());
     assert_eq!(reader.directories.len(), 3);
+    let mut pair_terms = 0;
+    for first in words {
+        for second in words {
+            if !reader
+                .find(pair_key(first, " ", second, false))
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                pair_terms += 1;
+            }
+        }
+    }
+    assert_eq!(pair_terms > 0, pairs);
 
     let mut phrases = vec![
         "could not".to_string(),
@@ -377,7 +413,7 @@ async fn phrase_matches_like_matches_term() {
             }
             // Long separators are dropped from the dictionary, so a separator
             // missing from it may still occur.
-            None => assert!(phrase.contains(&long), "{phrase}"),
+            None => assert!(phrase.contains(long), "{phrase}"),
         }
     }
     assert_eq!(decided, phrases.len() - 1);
@@ -460,6 +496,7 @@ async fn separators_tell_han_overlap_from_text() {
 #[tokio::test]
 async fn find_skips_positions_and_phrase_checks_them() {
     let mut writer = NativeIndexWriter::with_positions(false, MAX_TERM_BUDGET);
+    writer.pair_min_rows = u32::MAX;
     for _ in 0..DIRECT_MIN_ROWS {
         writer.push("could not").unwrap();
     }
@@ -474,4 +511,100 @@ async fn find_skips_positions_and_phrase_checks_them() {
     let reader = NativeIndexReader::open(&corrupted, rows).await.unwrap();
     assert_eq!(reader.find("could").await.unwrap().len(), DIRECT_MIN_ROWS);
     assert_invalid(reader.phrase("could not").await);
+}
+
+#[tokio::test]
+async fn pairs_decide_two_word_phrases() {
+    let texts = [
+        "error code",
+        "error: code",
+        "code error",
+        "disk full",
+        "disk full",
+        "disk full error",
+        "code error",
+        "code error",
+        // `rare` has too few rows for pairs, so this row is checked by
+        // positions.
+        "error rare",
+    ];
+    let mut writer = NativeIndexWriter::with_positions(false, MAX_TERM_BUDGET);
+    // `error` is the only common word; every word has enough rows for a pair.
+    writer.common_terms = 1;
+    writer.pair_min_rows = 3;
+    for text in texts {
+        writer.push(text).unwrap();
+    }
+    let blob = writer.finish().unwrap();
+    let mut reader = NativeIndexReader::open(&blob, texts.len()).await.unwrap();
+    assert_eq!(
+        reader
+            .find(pair_key("error", " ", "code", false))
+            .await
+            .unwrap(),
+        RoaringBitmap::from_iter([0])
+    );
+    // `code error` is in most rows with both words, so its complement is kept.
+    assert_eq!(
+        reader
+            .find(pair_key("code", " ", "error", true))
+            .await
+            .unwrap(),
+        RoaringBitmap::from_iter([0, 1])
+    );
+    assert!(
+        reader
+            .find(pair_key("disk", " ", "full", false))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Without checking any positions.
+    reader.max_walk_rows_per_candidate = 0;
+    for (phrase, rows) in [
+        ("error code", vec![0]),
+        ("error: code", vec![1]),
+        ("code error", vec![2, 6, 7]),
+        ("full error", vec![5]),
+        ("error disk", vec![]),
+        // Rows with both pairs have them apart.
+        ("error code error", vec![]),
+    ] {
+        assert_eq!(
+            reader.phrase(phrase).await.unwrap(),
+            Some(RoaringBitmap::from_iter(rows)),
+            "{phrase}"
+        );
+    }
+    assert_eq!(reader.phrase("disk full").await.unwrap(), None);
+    reader.max_walk_rows_per_candidate = u64::MAX;
+    assert_eq!(
+        reader.phrase("disk full").await.unwrap(),
+        Some(RoaringBitmap::from_iter([3, 4, 5]))
+    );
+    assert_eq!(
+        reader.phrase("error rare").await.unwrap(),
+        Some(RoaringBitmap::from_iter([8]))
+    );
+
+    // A segment whose words are too rare has no pairs, so its rows are
+    // checked by positions.
+    let mut writer = NativeIndexWriter::with_positions(false, MAX_TERM_BUDGET);
+    writer.common_terms = 1;
+    writer.pair_min_rows = 3;
+    for text in texts {
+        writer.push(text).unwrap();
+    }
+    writer.encode_segment().unwrap();
+    writer.push("error code").unwrap();
+    let blob = writer.finish().unwrap();
+    let mut reader = NativeIndexReader::open(&blob, texts.len() + 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        reader.phrase("error code").await.unwrap(),
+        Some(RoaringBitmap::from_iter([0, 9]))
+    );
+    reader.max_walk_rows_per_candidate = 0;
+    assert_eq!(reader.phrase("error code").await.unwrap(), None);
 }
