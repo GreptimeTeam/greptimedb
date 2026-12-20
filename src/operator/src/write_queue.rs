@@ -24,10 +24,11 @@
 //!   planning metadata replay needs.
 //!
 //! The dependency direction is one-way: `record` depends on `ledger` and on
-//! the shared `write_request` row attribution, while record-specific request
-//! and Arrow IPC header validation stays in `record`. `write_queue` does not
-//! depend on `write_dispatcher`; request facts shared by the queue and the
-//! dispatcher live in `write_request`. Later additions keep this direction:
+//! the shared `write_request` row attribution and region lookup, while
+//! record-specific single-region insert validation stays in `record`.
+//! `write_queue` does not depend on `write_dispatcher`; request facts shared
+//! by the queue and the dispatcher live in `write_request`. Later additions
+//! keep this direction:
 //! `completion` depends on `ledger` and `settlement`, and `admission` depends
 //! on `record`, `completion`, `ledger`, `state` and `settlement`. The lower
 //! layers never depend on the layers above them. This foundation provides no
