@@ -243,7 +243,8 @@ impl TimePartitions {
     /// It creates new partitions if necessary.
     pub fn write(&self, kvs: &KeyValues) -> Result<()> {
         if let Some(bulk_schema) = &self.bulk_schema {
-            return install_parts(self.convert_writes(slice::from_ref(kvs), bulk_schema)?);
+            let part = self.convert_writes(slice::from_ref(kvs), bulk_schema)?;
+            return self.split_part(part, |memtable, part| memtable.write_bulk(part));
         }
 
         // Get all parts.
@@ -275,7 +276,10 @@ impl TimePartitions {
 
     /// Writes a bulk part.
     pub fn write_bulk(&self, part: BulkPart) -> Result<()> {
-        install_parts(self.convert_bulk(part)?)
+        match self.convert_bulk(part)? {
+            Some(part) => self.split_part(part, |memtable, part| memtable.write_bulk(part)),
+            None => Ok(()),
+        }
     }
 
     /// Returns the schema of the parts that the memtables take, or `None` if they do not use bulk
@@ -315,22 +319,41 @@ impl TimePartitions {
         bulk_schema: &SchemaRef,
     ) -> PreparedWrites {
         if group.len() > 1
-            && let Ok(parts) = self.convert_writes(group, bulk_schema)
+            && let Ok(parts) = self.prepare_group(group, bulk_schema)
         {
             return PreparedWrites(vec![(group.len(), Ok(parts))]);
         }
         // Either there is one mutation, or this finds out which one is at fault.
-        let convert = |kvs| (1, self.convert_writes(slice::from_ref(kvs), bulk_schema));
-        PreparedWrites(group.iter().map(convert).collect())
+        let prepare = |kvs| (1, self.prepare_group(slice::from_ref(kvs), bulk_schema));
+        PreparedWrites(group.iter().map(prepare).collect())
+    }
+
+    fn prepare_group(&self, group: &[KeyValues], bulk_schema: &SchemaRef) -> Result<SplitParts> {
+        self.collect_parts(self.convert_writes(group, bulk_schema)?)
     }
 
     /// Converts a bulk part and splits it by time partition.
     pub(crate) fn prepare_bulk(&self, part: BulkPart) -> PreparedWrites {
-        PreparedWrites(vec![(1, self.convert_bulk(part))])
+        let parts = match self.convert_bulk(part) {
+            Ok(Some(part)) => self.collect_parts(part),
+            Ok(None) => Ok(SplitParts::new()),
+            Err(err) => Err(err),
+        };
+        PreparedWrites(vec![(1, parts)])
     }
 
-    /// Converts mutations into one sorted part and splits it by time partition.
-    fn convert_writes(&self, writes: &[KeyValues], bulk_schema: &SchemaRef) -> Result<SplitParts> {
+    /// Splits a converted part by time partition.
+    fn collect_parts(&self, part: BulkPart) -> Result<SplitParts> {
+        let mut parts = SplitParts::new();
+        self.split_part(part, |memtable, part| {
+            parts.push((memtable.clone(), part));
+            Ok(())
+        })?;
+        Ok(parts)
+    }
+
+    /// Converts mutations into one sorted part.
+    fn convert_writes(&self, writes: &[KeyValues], bulk_schema: &SchemaRef) -> Result<BulkPart> {
         let mut converter = BulkPartConverter::new(
             &self.metadata,
             bulk_schema.clone(),
@@ -342,33 +365,31 @@ impl TimePartitions {
         for kvs in writes {
             converter.append_key_values(kvs)?;
         }
-        self.split_part(converter.convert()?)
+        converter.convert()
     }
 
-    /// Converts a bulk part if the memtables use bulk insert and splits it by time partition.
-    fn convert_bulk(&self, part: BulkPart) -> Result<SplitParts> {
-        let part = if let Some(bulk_schema) = &self.bulk_schema {
-            let converted = crate::memtable::bulk::part::convert_bulk_part(
-                part,
-                &self.metadata,
-                self.primary_key_codec.clone(),
-                bulk_schema.clone(),
-                // Always store primary keys for bulk mode.
-                true,
-            )?;
-            match converted {
-                Some(p) => p,
-                None => return Ok(SplitParts::new()),
-            }
-        } else {
-            part
+    /// Converts a bulk part if the memtables use bulk insert. Returns `None` if it has no rows.
+    fn convert_bulk(&self, part: BulkPart) -> Result<Option<BulkPart>> {
+        let Some(bulk_schema) = &self.bulk_schema else {
+            return Ok(Some(part));
         };
-
-        self.split_part(part)
+        crate::memtable::bulk::part::convert_bulk_part(
+            part,
+            &self.metadata,
+            self.primary_key_codec.clone(),
+            bulk_schema.clone(),
+            // Always store primary keys for bulk mode.
+            true,
+        )
     }
 
-    /// Splits a bulk part by time partition without converting. Creates missing partitions.
-    fn split_part(&self, part: BulkPart) -> Result<SplitParts> {
+    /// Splits a bulk part by time partition without converting and calls `f` with each memtable and
+    /// its rows. Creates missing partitions.
+    fn split_part(
+        &self,
+        part: BulkPart,
+        mut f: impl FnMut(&MemtableRef, BulkPart) -> Result<()>,
+    ) -> Result<()> {
         let time_type = self
             .metadata
             .time_index_column()
@@ -388,13 +409,12 @@ impl TimePartitions {
 
         if matching_parts.len() == 1 && missing_parts.is_empty() {
             // fast path: all timestamps fall in one time partition.
-            return Ok(smallvec![(matching_parts[0].memtable.clone(), part)]);
+            return f(&matching_parts[0].memtable, part);
         }
 
-        let mut split = SplitParts::new();
         for matching in matching_parts {
             if let Some(filtered) = matching.filter_part(&part)? {
-                split.push((matching.memtable.clone(), filtered));
+                f(&matching.memtable, filtered)?;
             }
         }
 
@@ -404,10 +424,10 @@ impl TimePartitions {
                 self.get_or_create_time_partition(missing, &mut inner)?
             };
             if let Some(filtered) = new_part.filter_part(&part)? {
-                split.push((new_part.memtable, filtered));
+                f(&new_part.memtable, filtered)?;
             }
         }
-        Ok(split)
+        Ok(())
     }
 
     // Creates or gets parts with given start timestamp.
@@ -935,6 +955,7 @@ mod tests {
     use store_api::storage::SequenceNumber;
 
     use super::*;
+    use crate::memtable::bulk::BulkMemtableBuilder;
     use crate::memtable::simple_bulk_memtable::SimpleBulkMemtable;
     use crate::memtable::time_series::TimeSeriesMemtableBuilder;
     use crate::memtable::{IterBuilder, RangesOptions};
@@ -1178,6 +1199,26 @@ mod tests {
         assert_eq!(Duration::from_secs(10), new_parts.part_duration());
         assert_eq!(3, new_parts.list_partitions()[0].memtable.id());
         assert_eq!(4, new_parts.next_memtable_id());
+    }
+
+    /// A single write installs the rows of each partition before it creates the next one.
+    #[test]
+    fn test_failed_write_keeps_rows_of_earlier_partitions() {
+        let metadata = memtable_util::metadata_for_test();
+        let builder = Arc::new(BulkMemtableBuilder::default());
+        let partitions = TimePartitions::new(metadata.clone(), builder, 0, None);
+        let kvs = |timestamps: &[i64]| {
+            memtable_util::build_key_values(&metadata, "a".into(), 0, timestamps, 0)
+        };
+        partitions.write(&kvs(&[0])).unwrap();
+        // No time partition can hold the last timestamp.
+        partitions.write(&kvs(&[1, i64::MAX])).unwrap_err();
+        assert_eq!(2, partitions.num_rows());
+        // The parts of a batch only enter the memtables once all rows have a partition.
+        let schema = partitions.bulk_schema().unwrap();
+        let prepared = partitions.prepare_mutations(&[kvs(&[2, i64::MAX])], schema);
+        assert!(prepared.install().all(|err| err.is_some()));
+        assert_eq!(2, partitions.num_rows());
     }
 
     #[test]
