@@ -21,7 +21,10 @@
 //! on duplicate generated names.
 //!
 //! Collisions that involve a flattened map, array, or bytes value are rejected.
-//! Recursion depth, per-attribute label count, and key/value length of composite
+//! Recursion depth is a single shared budget ([`MAX_ATTRIBUTE_FLATTEN_DEPTH`])
+//! across `KvlistValue` flattening and JSON-encoded `ArrayValue` contents: the
+//! walk depth is carried into the JSON encoder, so mixed nesting cannot exceed
+//! the limit. Per-attribute label count and key/value length of composite
 //! output are bounded. The per-set label cap ([`MAX_FLATTENED_LABELS_PER_SET`])
 //! applies to the entire attribute set, including plain scalar attributes, not
 //! only flattened composite output. Label-level bounds are enforced while
@@ -45,7 +48,9 @@ use snafu::ensure;
 use crate::error::{self, Result};
 use crate::otlp::metrics::translate_label_name;
 
-/// Maximum nesting of `KvlistValue` / JSON-encoded `ArrayValue` contents.
+/// Shared nesting budget for `KvlistValue` flattening and JSON-encoded
+/// `ArrayValue` / nested-map contents. Walk depth is carried into JSON
+/// encoding so mixed map/array nesting cannot exceed this limit.
 pub(crate) const MAX_ATTRIBUTE_FLATTEN_DEPTH: usize = 16;
 
 /// Maximum labels produced from a single original OTLP attribute.
@@ -66,25 +71,44 @@ pub(crate) const MAX_ATTRIBUTE_LABEL_VALUE_LEN: usize = 4096;
 
 pub(crate) const OTEL_SCOPE_LABEL_PREFIX: &str = "otel_scope_";
 
+/// True when every present value is a plain scalar (string/int/double/bool or
+/// missing). `KvlistValue`, `ArrayValue`, and `BytesValue` need the flattening
+/// walk for dotted paths, JSON, or hex encoding.
+pub(crate) fn is_plain_scalar_attribute_set(attrs: &[KeyValue]) -> bool {
+    !attrs.iter().any(|attr| {
+        matches!(
+            attr.value.as_ref().and_then(|value| value.value.as_ref()),
+            Some(
+                any_value::Value::KvlistValue(_)
+                    | any_value::Value::ArrayValue(_)
+                    | any_value::Value::BytesValue(_)
+            )
+        )
+    })
+}
+
 /// Flattens one attribute set into `(label_name, value)` pairs.
 ///
 /// `key_prefix` is prepended after translation (scope attributes use
 /// [`OTEL_SCOPE_LABEL_PREFIX`]). Collisions that involve composite output are
-/// rejected; two plain scalars that share a generated name keep last-write-wins.
-/// The per-set cap ([`MAX_FLATTENED_LABELS_PER_SET`]) counts every generated
-/// label in the set, including plain scalars.
+/// rejected. When `scalar_last_write_wins` is true, two plain scalars that
+/// share a generated name keep last-write-wins; when false, both values are
+/// emitted so the caller can reject the duplicate (exemplars). The per-set cap
+/// ([`MAX_FLATTENED_LABELS_PER_SET`]) counts every distinct generated label in
+/// the set, including plain scalars.
 pub(crate) fn flatten_metric_attributes(
     attrs: &[KeyValue],
     strategy: OtlpMetricTranslationStrategy,
     key_prefix: Option<&str>,
+    scalar_last_write_wins: bool,
 ) -> Result<Vec<(String, String)>> {
-    let mut names = LabelNames::new(strategy, key_prefix);
+    let mut names = LabelNames::new(strategy, key_prefix, scalar_last_write_wins);
     let mut labels = Vec::new();
     for attr in attrs {
-        walk_attribute(attr, |path, value| {
+        walk_attribute(attr, |path, value, depth| {
             let is_composite = is_composite_leaf(&attr.key, &path, value);
             let claimed = names.claim(&attr.key, path, is_composite, labels.len())?;
-            let value = encode_label_value(&attr.key, value, is_composite)?;
+            let value = encode_label_value(&attr.key, value, is_composite, depth)?;
             if let Some(index) = claimed.replace_index {
                 labels[index] = (claimed.name, value);
             } else {
@@ -107,7 +131,7 @@ pub(crate) fn metric_attribute_label_names(
     attrs: &[KeyValue],
     strategy: OtlpMetricTranslationStrategy,
 ) -> Vec<String> {
-    match collect_label_names(attrs, strategy, None) {
+    match collect_label_names(attrs, strategy) {
         Ok(names) => names,
         Err(_) => attrs.iter().map(|attr| attr.key.clone()).collect(),
     }
@@ -116,12 +140,11 @@ pub(crate) fn metric_attribute_label_names(
 fn collect_label_names(
     attrs: &[KeyValue],
     strategy: OtlpMetricTranslationStrategy,
-    key_prefix: Option<&str>,
 ) -> Result<Vec<String>> {
-    let mut names = LabelNames::new(strategy, key_prefix);
+    let mut names = LabelNames::new(strategy, None, true);
     let mut out = Vec::new();
     for attr in attrs {
-        walk_attribute(attr, |path, value| {
+        walk_attribute(attr, |path, value, _depth| {
             let is_composite = is_composite_leaf(&attr.key, &path, value);
             let claimed = names.claim(&attr.key, path, is_composite, out.len())?;
             if let Some(index) = claimed.replace_index {
@@ -167,6 +190,7 @@ struct LabelNames<'a> {
     strategy: OtlpMetricTranslationStrategy,
     key_prefix: Option<&'a str>,
     seen: HashMap<String, SeenLabel>,
+    scalar_last_write_wins: bool,
 }
 
 struct SeenLabel {
@@ -181,11 +205,16 @@ struct ClaimedName {
 }
 
 impl<'a> LabelNames<'a> {
-    fn new(strategy: OtlpMetricTranslationStrategy, key_prefix: Option<&'a str>) -> Self {
+    fn new(
+        strategy: OtlpMetricTranslationStrategy,
+        key_prefix: Option<&'a str>,
+        scalar_last_write_wins: bool,
+    ) -> Self {
         Self {
             strategy,
             key_prefix,
             seen: HashMap::new(),
+            scalar_last_write_wins,
         }
     }
 
@@ -223,6 +252,14 @@ impl<'a> LabelNames<'a> {
                     ),
                 }
                 .fail();
+            }
+            if !self.scalar_last_write_wins {
+                // Keep both values so callers such as exemplars can reject the
+                // duplicate generated name (e.g. `http.method` vs `http_method`).
+                return Ok(ClaimedName {
+                    name,
+                    replace_index: None,
+                });
             }
             let index = previous.index;
             self.seen.insert(
@@ -262,13 +299,15 @@ impl<'a> LabelNames<'a> {
     }
 }
 
-/// Walks one attribute, calling `on_leaf` with each generated path and the
-/// value stored under it. Depth and the per-attribute label count are checked
-/// as the walk proceeds, so an oversized attribute fails on the first label
-/// past the limit.
+/// Walks one attribute, calling `on_leaf` with each generated path, the value
+/// stored under it, and the current walk depth. Depth and the per-attribute
+/// label count are checked as the walk proceeds, so an oversized attribute
+/// fails on the first label past the limit. The walk depth is the JSON
+/// encoder's starting depth so `KvlistValue` and `ArrayValue` share
+/// [`MAX_ATTRIBUTE_FLATTEN_DEPTH`].
 fn walk_attribute<'v, F>(attr: &'v KeyValue, mut on_leaf: F) -> Result<()>
 where
-    F: FnMut(String, &'v any_value::Value) -> Result<()>,
+    F: FnMut(String, &'v any_value::Value, usize) -> Result<()>,
 {
     let mut produced = 0;
     walk_value(
@@ -290,7 +329,7 @@ fn walk_value<'v, F>(
     on_leaf: &mut F,
 ) -> Result<()>
 where
-    F: FnMut(String, &'v any_value::Value) -> Result<()>,
+    F: FnMut(String, &'v any_value::Value, usize) -> Result<()>,
 {
     ensure!(
         depth <= MAX_ATTRIBUTE_FLATTEN_DEPTH,
@@ -341,7 +380,7 @@ where
                 }
             );
             *produced += 1;
-            on_leaf(path.to_string(), leaf)
+            on_leaf(path.to_string(), leaf, depth)
         }
     }
 }
@@ -362,6 +401,7 @@ fn encode_label_value(
     original_key: &str,
     value: &any_value::Value,
     is_composite: bool,
+    depth: usize,
 ) -> Result<String> {
     let encoded = match value {
         any_value::Value::StringValue(s) => {
@@ -379,10 +419,10 @@ fn encode_label_value(
             }
             hex::encode(bytes)
         }
-        any_value::Value::ArrayValue(_) => encode_array_json(original_key, value)?,
+        any_value::Value::ArrayValue(_) => encode_array_json(original_key, value, depth)?,
         // Maps are expanded by `walk_value` and never reach here; encode them as
         // JSON for completeness.
-        any_value::Value::KvlistValue(_) => encode_array_json(original_key, value)?,
+        any_value::Value::KvlistValue(_) => encode_array_json(original_key, value, depth)?,
     };
     if is_composite && encoded.len() > MAX_ATTRIBUTE_LABEL_VALUE_LEN {
         return Err(value_limit_error(original_key));
@@ -390,9 +430,9 @@ fn encode_label_value(
     Ok(encoded)
 }
 
-fn encode_array_json(original_key: &str, value: &any_value::Value) -> Result<String> {
+fn encode_array_json(original_key: &str, value: &any_value::Value, depth: usize) -> Result<String> {
     let mut writer = CappedWriter::new(MAX_ATTRIBUTE_LABEL_VALUE_LEN);
-    let json = JsonAnyValue { value, depth: 0 };
+    let json = JsonAnyValue { value, depth };
     if let Err(error) = serde_json::to_writer(&mut writer, &json) {
         if error.is_io() {
             return Err(value_limit_error(original_key));
@@ -449,10 +489,10 @@ impl io::Write for CappedWriter {
 /// Serializes an `AnyValue` as JSON straight from the protobuf, without
 /// building an intermediate `serde_json::Value` or cloning strings.
 ///
-/// Output matches the previous `serde_json::Value` encoding: maps have sorted
-/// keys and duplicate keys are rejected, bytes are hex strings, missing values
-/// are `null`, and non-finite floats become `"NaN"` / `"Infinity"` /
-/// `"-Infinity"`.
+/// Maps have sorted keys and duplicate keys are rejected. Bytes are hex
+/// strings, missing values are `null`, and non-finite floats become `"NaN"` /
+/// `"Infinity"` / `"-Infinity"`. Depth starts at the walk depth of this value
+/// so JSON nesting shares [`MAX_ATTRIBUTE_FLATTEN_DEPTH`] with `KvlistValue`.
 struct JsonAnyValue<'a> {
     value: &'a any_value::Value,
     depth: usize,
@@ -572,7 +612,7 @@ mod tests {
         attrs: &[KeyValue],
         strategy: OtlpMetricTranslationStrategy,
     ) -> Result<Vec<(String, String)>> {
-        flatten_metric_attributes(attrs, strategy, None)
+        flatten_metric_attributes(attrs, strategy, None, true)
     }
 
     fn scalar_attrs(count: usize) -> Vec<KeyValue> {
@@ -601,6 +641,20 @@ mod tests {
         let mut value = any_value::Value::StringValue("leaf".to_string());
         for level in (0..depth).rev() {
             value = kvlist_value(vec![kv(&format!("k{level}"), value)]);
+        }
+        value
+    }
+
+    /// `maps` kvlist wraps around `arrays` nested arrays around an int leaf.
+    /// Walk depth of the array leaf is `maps`; JSON innermost depth is
+    /// `maps + arrays`.
+    fn mixed_kvlist_then_array(maps: usize, arrays: usize) -> any_value::Value {
+        let mut value = any_value::Value::IntValue(1);
+        for _ in 0..arrays {
+            value = array_value(vec![any(value)]);
+        }
+        for _ in 0..maps {
+            value = kvlist_value(vec![kv("k", value)]);
         }
         value
     }
@@ -693,6 +747,7 @@ mod tests {
             &attrs,
             OtlpMetricTranslationStrategy::UnderscoreEscapingWithSuffixes,
             Some(OTEL_SCOPE_LABEL_PREFIX),
+            true,
         )
         .unwrap();
         assert_eq!(
@@ -707,6 +762,7 @@ mod tests {
             &attrs,
             OtlpMetricTranslationStrategy::NoTranslation,
             Some(OTEL_SCOPE_LABEL_PREFIX),
+            true,
         )
         .unwrap();
         assert_eq!(
@@ -1211,14 +1267,75 @@ mod tests {
 
     #[test]
     fn array_json_depth_limit() {
-        let mut value = any_value::Value::IntValue(1);
-        for _ in 0..=MAX_ATTRIBUTE_FLATTEN_DEPTH {
-            value = array_value(vec![any(value)]);
+        let mut accepted = any_value::Value::IntValue(1);
+        for _ in 0..MAX_ATTRIBUTE_FLATTEN_DEPTH {
+            accepted = array_value(vec![any(accepted)]);
         }
-        let attrs = vec![kv("deep", value)];
-        let message = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation)
-            .unwrap_err()
-            .to_string();
+        flatten(
+            &[kv("deep", accepted)],
+            OtlpMetricTranslationStrategy::NoTranslation,
+        )
+        .unwrap();
+
+        let mut rejected = any_value::Value::IntValue(1);
+        for _ in 0..=MAX_ATTRIBUTE_FLATTEN_DEPTH {
+            rejected = array_value(vec![any(rejected)]);
+        }
+        let message = flatten(
+            &[kv("deep", rejected)],
+            OtlpMetricTranslationStrategy::NoTranslation,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(message.contains("depth limit"), "{message}");
+    }
+
+    #[test]
+    fn accepts_mixed_kvlist_and_array_nesting_at_limit() {
+        // 8 maps + 8 arrays: array leaf at walk depth 8, JSON innermost at 16.
+        flatten(
+            &[kv(
+                "root",
+                mixed_kvlist_then_array(8, MAX_ATTRIBUTE_FLATTEN_DEPTH - 8),
+            )],
+            OtlpMetricTranslationStrategy::NoTranslation,
+        )
+        .unwrap();
+        // 15 maps wrapping one array of a scalar: array at 15, scalar at 16.
+        flatten(
+            &[kv(
+                "root",
+                mixed_kvlist_then_array(MAX_ATTRIBUTE_FLATTEN_DEPTH - 1, 1),
+            )],
+            OtlpMetricTranslationStrategy::NoTranslation,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn rejects_mixed_kvlist_and_array_nesting_over_limit() {
+        // 8 maps + 9 arrays: JSON innermost at 17.
+        let message = flatten(
+            &[kv(
+                "root",
+                mixed_kvlist_then_array(8, MAX_ATTRIBUTE_FLATTEN_DEPTH - 8 + 1),
+            )],
+            OtlpMetricTranslationStrategy::NoTranslation,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(message.contains("depth limit"), "{message}");
+
+        // 16 maps wrapping one array: array at 16, scalar child at 17.
+        let message = flatten(
+            &[kv(
+                "root",
+                mixed_kvlist_then_array(MAX_ATTRIBUTE_FLATTEN_DEPTH, 1),
+            )],
+            OtlpMetricTranslationStrategy::NoTranslation,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(message.contains("depth limit"), "{message}");
     }
 
@@ -1255,25 +1372,6 @@ mod tests {
                 .collect();
             assert_eq!(metric_attribute_label_names(&attrs, strategy), flattened);
         }
-    }
-
-    #[test]
-    fn grouping_names_apply_scope_prefix_like_flattening() {
-        let attrs = vec![kv(
-            "Dimensions",
-            kvlist_value(vec![string_kv("InstanceId", "i-1")]),
-        )];
-        let strategy = OtlpMetricTranslationStrategy::UnderscoreEscapingWithSuffixes;
-        let flattened: Vec<String> =
-            flatten_metric_attributes(&attrs, strategy, Some(OTEL_SCOPE_LABEL_PREFIX))
-                .unwrap()
-                .into_iter()
-                .map(|(name, _)| name)
-                .collect();
-        assert_eq!(
-            collect_label_names(&attrs, strategy, Some(OTEL_SCOPE_LABEL_PREFIX)).unwrap(),
-            flattened
-        );
     }
 
     #[test]

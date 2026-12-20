@@ -60,7 +60,8 @@ pub use prepare::{PreparedMetrics, prepare_metrics};
 mod translator;
 
 pub(crate) use attributes::{
-    OTEL_SCOPE_LABEL_PREFIX, flatten_metric_attributes, metric_attribute_label_names,
+    MAX_FLATTENED_LABELS_PER_SET, OTEL_SCOPE_LABEL_PREFIX, flatten_metric_attributes,
+    is_plain_scalar_attribute_set, metric_attribute_label_names,
 };
 pub use resource_info::OTEL_RESOURCE_INFO_TABLE_NAME;
 use resource_info::ResourceInfoData;
@@ -928,7 +929,23 @@ fn write_attributes(
     };
 
     let prefix = (attribute_type == AttributeType::Scope).then_some(OTEL_SCOPE_LABEL_PREFIX);
-    let tags = flatten_metric_attributes(attrs, metric_ctx.metric_translation_strategy, prefix)?;
+    // Scalar-only sets with at most the per-set cap cannot exceed it even if
+    // every original key is distinct. Write them the same way as pre-flattening
+    // ingest: one translated `(key, value)` per scalar, no HashMap. Nested,
+    // array, or bytes attributes, and oversized sets, go through flattening so
+    // the 256-label cap and composite rules stay exact.
+    if attrs.len() <= MAX_FLATTENED_LABELS_PER_SET && is_plain_scalar_attribute_set(attrs) {
+        write_plain_scalar_attributes(
+            writer,
+            row,
+            attrs,
+            prefix,
+            metric_ctx.metric_translation_strategy,
+        )?;
+        return Ok(());
+    }
+    let tags =
+        flatten_metric_attributes(attrs, metric_ctx.metric_translation_strategy, prefix, true)?;
     // OTLP attribute keys may include __name__, but Prometheus metric identity comes from
     // the OTLP metric name. Reject collisions after translation and scope prefixing.
     // https://opentelemetry.io/docs/specs/otel/compatibility/prometheus_and_openmetrics/#metric-metadata-1
@@ -943,6 +960,48 @@ fn write_attributes(
     }
     row_writer::write_tags(writer, tags.into_iter(), row)?;
 
+    Ok(())
+}
+
+fn write_plain_scalar_attributes(
+    writer: &mut TableData,
+    row: &mut Vec<Value>,
+    attrs: &[KeyValue],
+    prefix: Option<&str>,
+    strategy: session::protocol_ctx::OtlpMetricTranslationStrategy,
+) -> Result<()> {
+    // Same shape as pre-flattening ingest: one translated pair per scalar, no
+    // HashMap. `write_tags` last-write-wins on a repeated generated name
+    // (`http.method` vs `http_method` under underscore escaping). Reserved
+    // labels are rejected before any column is written.
+    let mut tags = Vec::with_capacity(attrs.len());
+    for attr in attrs {
+        snafu::ensure!(
+            !attr.key.is_empty(),
+            error::InvalidOtlpMetricInputSnafu {
+                reason: "OTLP attribute key is empty".to_string(),
+            }
+        );
+        let Some(value) = scalar_value_string(attr.value.as_ref()) else {
+            continue;
+        };
+        let mut key = translate_label_name(&attr.key, strategy);
+        if let Some(prefix) = prefix {
+            key = format!("{prefix}{key}");
+        }
+        // OTLP attribute keys may include __name__, but Prometheus metric identity comes from
+        // the OTLP metric name. Reject collisions after translation and scope prefixing.
+        // https://opentelemetry.io/docs/specs/otel/compatibility/prometheus_and_openmetrics/#metric-metadata-1
+        if key == OTLP_AGGREGATION_TEMPORALITY_LABEL || key == crate::prom_store::METRIC_NAME_LABEL
+        {
+            return Err(error::InvalidOtlpMetricInputSnafu {
+                reason: format!("OTLP attribute resolves to reserved label `{key}`"),
+            }
+            .build());
+        }
+        tags.push((key, value));
+    }
+    row_writer::write_tags(writer, tags.into_iter(), row)?;
     Ok(())
 }
 
@@ -1954,6 +2013,7 @@ mod tests {
             &attrs,
             OtlpMetricTranslationStrategy::UnderscoreEscapingWithSuffixes,
             None,
+            true,
         )
         .unwrap();
         assert!(tags.contains(&("job".to_string(), "api".to_string())));
@@ -1998,6 +2058,7 @@ mod tests {
             &attrs,
             OtlpMetricTranslationStrategy::UnderscoreEscapingWithSuffixes,
             Some(OTEL_SCOPE_LABEL_PREFIX),
+            true,
         )
         .unwrap();
         let mut expected = vec![
@@ -2154,6 +2215,81 @@ mod tests {
                 Some(ValueData::StringValue("true".to_string())),
             ],
             values
+        );
+    }
+
+    #[test]
+    fn test_scalar_fast_path_translation_last_write_wins() {
+        set_default_prefix(None).unwrap();
+        let request = metrics_request(vec![Metric {
+            name: "requests".to_string(),
+            data: Some(metric::Data::Gauge(Gauge {
+                data_points: vec![NumberDataPoint {
+                    attributes: vec![
+                        keyvalue("http.method", "GET"),
+                        keyvalue("http_method", "POST"),
+                    ],
+                    time_unix_nano: 1_000_000,
+                    value: Some(Value::AsDouble(1.0)),
+                    ..Default::default()
+                }],
+            })),
+            ..Default::default()
+        }]);
+        let conversion = to_grpc_insert_requests(request, &mut OtlpMetricCtx::default()).unwrap();
+        let rows = conversion
+            .requests
+            .inserts
+            .iter()
+            .find(|insert| insert.table_name == "requests")
+            .expect("missing requests table")
+            .rows
+            .as_ref()
+            .unwrap();
+        let method = rows
+            .schema
+            .iter()
+            .position(|column| column.column_name == "http_method")
+            .expect("missing http_method");
+        assert_eq!(
+            rows.rows[0].values[method].value_data,
+            Some(ValueData::StringValue("POST".to_string()))
+        );
+        assert!(
+            !rows
+                .schema
+                .iter()
+                .any(|column| column.column_name == "http.method")
+        );
+    }
+
+    #[test]
+    fn test_scalar_attribute_set_over_limit_rejects_data_point() {
+        set_default_prefix(None).unwrap();
+        let attributes = (0..=MAX_FLATTENED_LABELS_PER_SET)
+            .map(|i| keyvalue(&format!("k{i}"), "v"))
+            .collect();
+        let request = metrics_request(vec![Metric {
+            name: "capped".to_string(),
+            data: Some(metric::Data::Gauge(Gauge {
+                data_points: vec![NumberDataPoint {
+                    attributes,
+                    time_unix_nano: 1_000_000,
+                    value: Some(Value::AsDouble(1.0)),
+                    ..Default::default()
+                }],
+            })),
+            ..Default::default()
+        }]);
+        let conversion = to_grpc_insert_requests(request, &mut OtlpMetricCtx::default()).unwrap();
+        assert_eq!(conversion.outcome.accepted_data_points, 0);
+        assert_eq!(conversion.outcome.rejected_data_points, 1);
+        assert!(
+            conversion
+                .outcome
+                .error_message
+                .unwrap_or_default()
+                .contains("attribute set flattened into more than"),
         );
     }
 

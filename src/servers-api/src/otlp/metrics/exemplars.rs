@@ -118,6 +118,7 @@ pub(crate) fn append<'a>(
                 &exemplar.filtered_attributes,
                 ctx.metric_translation_strategy,
                 None,
+                false,
             )?;
             let mut labels = normalized::labels(attributes, true, validate_name)?;
             for (name, bytes, length) in [
@@ -366,6 +367,74 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(output.len(), 1);
         assert_eq!(output[0].labels["Dimensions_InstanceId"], "i-ex");
+    }
+
+    #[test]
+    fn underscore_escaping_duplicate_filtered_attributes_drop_exemplar() {
+        if crate::metrics::isolate_process_global_counter_test(
+            module_path!(),
+            "underscore_escaping_duplicate_filtered_attributes_drop_exemplar",
+        ) {
+            return;
+        }
+        use session::protocol_ctx::OtlpMetricTranslationStrategy;
+
+        let exemplar = Exemplar {
+            filtered_attributes: vec![
+                string_key_value("http.method", "GET".into()),
+                string_key_value("http_method", "POST".into()),
+            ],
+            time_unix_nano: 1,
+            value: Some(exemplar::Value::AsDouble(0.5)),
+            ..Default::default()
+        };
+        let dropped = crate::metrics::EXEMPLARS_DROPPED_TOTAL.with_label_values(&["otlp"]);
+
+        // Underscore escaping maps both keys to `http_method`. Flattening must
+        // not last-write-wins; `normalized::labels` rejects the duplicate and
+        // the exemplar is dropped, matching pre-flattening ingest.
+        let before = dropped.get();
+        let mut output = Vec::new();
+        append(
+            &mut output,
+            [&exemplar],
+            "latency",
+            0,
+            &OtlpMetricCtx {
+                with_metric_engine: true,
+                store_exemplars: true,
+                metric_translation_strategy:
+                    OtlpMetricTranslationStrategy::UnderscoreEscapingWithSuffixes,
+                ..Default::default()
+            },
+        );
+        assert!(
+            output.is_empty(),
+            "duplicate escaped keys must drop the exemplar"
+        );
+        assert_eq!(dropped.get() - before, 1);
+
+        // Without escaping the generated names stay distinct, so the exemplar
+        // is accepted.
+        let before = dropped.get();
+        let mut output = Vec::new();
+        append(
+            &mut output,
+            [&exemplar],
+            "latency",
+            0,
+            &OtlpMetricCtx {
+                with_metric_engine: true,
+                store_exemplars: true,
+                metric_translation_strategy: OtlpMetricTranslationStrategy::NoTranslation,
+                ..Default::default()
+            },
+        );
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].observations.len(), 1);
+        assert_eq!(dropped.get() - before, 0);
+        assert_eq!(output[0].observations[0].labels["http.method"], "GET");
+        assert_eq!(output[0].observations[0].labels["http_method"], "POST");
     }
 
     #[test]

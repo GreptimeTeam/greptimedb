@@ -4972,10 +4972,12 @@ WITH(
         assert!(rendered.contains("| 0 |"), "{rendered}");
 
         // Auto-DDL disabled on an existing logical table whose physical table
-        // lacks the flattened nested Tag column.
+        // already has `Namespace` but lacks the flattened nested Tag column
+        // `Dimensions_InstanceId`. Without `Namespace` on both tables this
+        // would also fail on main (nested attributes were dropped).
         for sql in [
-            "CREATE TABLE nested_physical (greptime_timestamp TIMESTAMP(3) TIME INDEX, greptime_value DOUBLE) ENGINE=metric WITH ('physical_metric_table'='true')",
-            "CREATE TABLE nested_existing (greptime_timestamp TIMESTAMP(3) TIME INDEX, greptime_value DOUBLE) ENGINE=metric WITH ('on_physical_table'='nested_physical','otlp_metric_compat'='prom')",
+            "CREATE TABLE nested_physical (greptime_timestamp TIMESTAMP(3) TIME INDEX, greptime_value DOUBLE, \"Namespace\" STRING PRIMARY KEY) ENGINE=metric WITH ('physical_metric_table'='true')",
+            "CREATE TABLE nested_existing (greptime_timestamp TIMESTAMP(3) TIME INDEX, greptime_value DOUBLE, \"Namespace\" STRING PRIMARY KEY) ENGINE=metric WITH ('on_physical_table'='nested_physical','otlp_metric_compat'='prom')",
         ] {
             instance.do_query(sql, ctx.clone()).await.remove(0).unwrap();
         }
@@ -4995,7 +4997,9 @@ WITH(
             Err(error) => error.to_string(),
         };
         assert!(
-            message.contains("missing physical column") && message.contains("auto-DDL is disabled"),
+            message.contains("missing physical column")
+                && message.contains("Dimensions_InstanceId")
+                && message.contains("auto-DDL is disabled"),
             "unexpected rejection message: {message}"
         );
         let rendered = query_pretty(

@@ -21,7 +21,7 @@ use api::v1::{ColumnSchema, RowInsertRequest, RowInsertRequests, Rows, SemanticT
 use common_base::regex_pattern::NAME_PATTERN_REG;
 use common_query::native_histogram::native_histogram_value_type;
 use otel_arrow_rust::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
-use otel_arrow_rust::proto::opentelemetry::common::v1::KeyValue;
+use otel_arrow_rust::proto::opentelemetry::common::v1::{KeyValue, any_value};
 use otel_arrow_rust::proto::opentelemetry::metrics::v1::{Metric, NumberDataPoint, metric};
 use session::protocol_ctx::OtlpMetricCtx;
 use snafu::{OptionExt, ensure};
@@ -111,12 +111,33 @@ pub fn prepare_metrics(
                         for point in std::mem::take(&mut $data.data_points) {
                             // Omissions must not become explicit nulls in a retained schema.
                             let omits_value = ($omits_value)(&point);
-                            let attr_names = metric_attribute_label_names(
-                                &point.attributes,
-                                metric_ctx.metric_translation_strategy,
-                            );
-                            if omits_value != layout.1 || attr_names != layout.0 {
-                                let next_layout = (attr_names, omits_value);
+                            // Scalar-only points compare original keys with no
+                            // allocation on a layout hit. Nested/array attributes
+                            // need a flattened-name walk so distinct children
+                            // do not share a layout.
+                            let uses_flattened_names =
+                                attributes_need_flattened_layout_names(&point.attributes);
+                            let flattened_names = uses_flattened_names.then(|| {
+                                metric_attribute_label_names(
+                                    &point.attributes,
+                                    metric_ctx.metric_translation_strategy,
+                                )
+                            });
+                            let layout_hit = omits_value == layout.1
+                                && match flattened_names.as_ref() {
+                                    Some(names) => names == &layout.0,
+                                    None => scalar_attribute_names(&point.attributes)
+                                        .eq(layout.0.iter().map(String::as_str)),
+                                };
+                            if !layout_hit {
+                                let next_layout = (
+                                    flattened_names.unwrap_or_else(|| {
+                                        scalar_attribute_names(&point.attributes)
+                                            .map(str::to_owned)
+                                            .collect()
+                                    }),
+                                    omits_value,
+                                );
                                 let next_writer = writers.remove(&next_layout).unwrap_or_default();
                                 let previous = std::mem::replace(&mut writer, next_writer);
                                 let previous_layout = std::mem::replace(&mut layout, next_layout);
@@ -176,6 +197,33 @@ pub fn prepare_metrics(
         }
     }
     Ok(prepared)
+}
+
+/// True when a data point may emit more (or different) labels than its original
+/// attribute keys, so layout grouping must walk flattened names.
+fn attributes_need_flattened_layout_names(attrs: &[KeyValue]) -> bool {
+    attrs.iter().any(|attr| {
+        matches!(
+            attr.value.as_ref().and_then(|value| value.value.as_ref()),
+            Some(any_value::Value::KvlistValue(_) | any_value::Value::ArrayValue(_))
+        )
+    })
+}
+
+/// Original keys of values that do not expand into nested paths. Used for the
+/// zero-allocation layout-hit comparison on scalar-only points.
+fn scalar_attribute_names(attrs: &[KeyValue]) -> impl Iterator<Item = &str> {
+    attrs.iter().filter_map(|attr| {
+        matches!(
+            attr.value.as_ref()?.value.as_ref()?,
+            any_value::Value::StringValue(_)
+                | any_value::Value::BoolValue(_)
+                | any_value::Value::IntValue(_)
+                | any_value::Value::DoubleValue(_)
+                | any_value::Value::BytesValue(_)
+        )
+        .then_some(attr.key.as_str())
+    })
 }
 
 impl PreparedMetrics {
