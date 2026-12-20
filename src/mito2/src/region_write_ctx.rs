@@ -360,17 +360,18 @@ impl RegionWriteCtx {
                 || self.version.options.skip_wal)
     }
 
-    /// Returns whether several writes go to memtables that use bulk insert.
+    /// Returns whether the memtables use bulk insert and there are several mutations, which can
+    /// share tasks, or several writes that must keep their order.
     fn is_bulk_batch(&self) -> bool {
-        let num_writes =
-            self.wal_entry.mutations.len() + self.memtable_mutations.len() + self.bulk_parts.len();
-        num_writes > 1
-            && self
-                .version
-                .memtables
-                .mutable
-                .partitions()
-                .use_bulk_insert()
+        let num_mutations = self.wal_entry.mutations.len() + self.memtable_mutations.len();
+        let mutable = &self.version.memtables.mutable;
+        mutable.partitions().use_bulk_insert()
+            && (num_mutations > 1
+                || (self.needs_sequence_order() && num_mutations + self.bulk_parts.len() > 1))
+    }
+
+    fn needs_sequence_order(&self) -> bool {
+        self.version.options.merge_mode() == MergeMode::LastNonNull
     }
 
     /// Consumes mutations and bulk parts and writes them into memtables that use bulk insert. Tasks
@@ -385,7 +386,7 @@ impl RegionWriteCtx {
         if !self.bulk_parts.is_empty() {
             test_hooks::pause_before_bulk_install(self.region_id, &self.version_control).await;
         }
-        let in_order = self.version.options.merge_mode() == MergeMode::LastNonNull;
+        let in_order = self.needs_sequence_order();
         let only_bulk = self.wal_entry.mutations.is_empty() && self.memtable_mutations.is_empty();
         let stage = match (only_bulk, in_order) {
             (true, _) => Some("write_bulk"),
@@ -1732,13 +1733,22 @@ mod tests {
     }
 
     #[test]
-    fn test_only_several_writes_are_a_batch() {
-        for via in [Via::Wal, Via::SkipWal, Via::Bulk] {
+    fn test_is_bulk_batch() {
+        for (mode, via, expected) in [
+            (MergeMode::LastNonNull, Via::Wal, true),
+            (MergeMode::LastNonNull, Via::SkipWal, true),
+            (MergeMode::LastNonNull, Via::Bulk, true),
+            (MergeMode::LastRow, Via::Wal, true),
+            (MergeMode::LastRow, Via::SkipWal, true),
+            // These have nothing to share and need no order.
+            (MergeMode::LastRow, Via::Bulk, false),
+        ] {
             let mut ctx = new_write_ctx(&new_last_non_null_region());
+            Arc::make_mut(&mut ctx.version).options.merge_mode = Some(mode);
             let _first = push_value(&mut ctx, via, &[0], None);
-            assert!(!ctx.is_bulk_batch(), "{via:?}");
+            assert!(!ctx.is_bulk_batch(), "{mode:?} {via:?}");
             let _second = push_value(&mut ctx, via, &[0], None);
-            assert!(ctx.is_bulk_batch(), "{via:?}");
+            assert_eq!(expected, ctx.is_bulk_batch(), "{mode:?} {via:?}");
         }
     }
 }
