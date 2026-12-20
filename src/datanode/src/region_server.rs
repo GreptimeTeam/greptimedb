@@ -2426,8 +2426,10 @@ impl RegionServerInner {
                 loop {
                     match time::timeout(FLIGHT_METRICS_HEARTBEAT_INTERVAL, stream.next()).await {
                         Ok(Some(batch)) => {
-                            *producer_metrics.write().unwrap() = stream.metrics();
-                            if sender.send(batch).await.is_err() {
+                            let batch_metrics = stream.metrics();
+                            let watermark = batch_metrics.as_ref().and_then(|m| m.table_watermark);
+                            *producer_metrics.write().unwrap() = batch_metrics;
+                            if sender.send((batch, watermark)).await.is_err() {
                                 return;
                             }
                         }
@@ -2439,8 +2441,10 @@ impl RegionServerInner {
                 }
             } else {
                 while let Some(batch) = stream.next().await {
-                    *producer_metrics.write().unwrap() = stream.metrics();
-                    if sender.send(batch).await.is_err() {
+                    let batch_metrics = stream.metrics();
+                    let watermark = batch_metrics.as_ref().and_then(|m| m.table_watermark);
+                    *producer_metrics.write().unwrap() = batch_metrics;
+                    if sender.send((batch, watermark)).await.is_err() {
                         break;
                     }
                 }

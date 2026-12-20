@@ -53,7 +53,7 @@ pub(crate) struct SeriesReadRequest {
     pub(crate) projection: Vec<String>,
     pub(crate) table_id: Option<u32>,
     pub(crate) ids: Option<BTreeSet<MetricSeriesId>>,
-    /// Already selected IDs in numeric order. Sample fallback can skip their label decoding.
+    /// Already selected IDs in numeric order. Memtable discovery can skip their label decoding.
     pub(crate) discovered_ids: Option<Arc<[MetricSeriesId]>>,
     /// Predicates the reader applies to select rows, including when mask caching is disabled.
     pub(crate) filters: Vec<SimpleFilterEvaluator>,
@@ -95,9 +95,9 @@ impl SamplesReadRequest {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) enum SampleSelection {
-    /// Return full keys where available for legacy discovery and index repair.
-    #[default]
+    /// Return sparse keys for raw memtable discovery and legacy reader tests.
     LegacyKeys,
+    #[default]
     AllIds,
     SelectedIds(Arc<[MetricSeriesId]>),
 }
@@ -121,15 +121,14 @@ impl SampleSelection {
     }
 }
 
-/// A single series carries its identity once. Flat pages use a binary dictionary
-/// of sparse ID prefixes, or full keys for legacy exact-key reads.
+/// A single series carries its identity once. Flat pages use a dictionary of sparse ID prefixes.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SamplesBatch {
     Metric {
         batch: RecordBatch,
         id: MetricSeriesId,
     },
-    /// Legacy samples used by series-index repair and key discovery.
+    /// Sparse keys from raw memtables or legacy reader tests.
     Series {
         batch: RecordBatch,
         key: ExactSeriesKey,
@@ -316,14 +315,22 @@ pub(crate) struct FloatPutBlock {
     pub(crate) sequence: PutSequence,
 }
 
-/// Sample batches, typed Put blocks, or keys from a discovery scan.
+/// Sample batches or typed Put blocks.
 pub(crate) enum MergeSamples {
-    Key(ExactSeriesKey),
     Batch(SamplesBatch),
     FloatPut {
         id: MetricSeriesId,
         block: FloatPutBlock,
     },
+}
+
+impl MergeSamples {
+    pub(crate) fn into_batch(self) -> Result<SamplesBatch> {
+        match self {
+            Self::Batch(batch) => Ok(batch),
+            Self::FloatPut { .. } => Err(invalid("expected Arrow samples")),
+        }
+    }
 }
 
 pub(crate) trait SamplesFormatReader: Send + Sync {
@@ -334,24 +341,6 @@ pub(crate) trait SamplesFormatReader: Send + Sync {
     fn schema(&self) -> SchemaRef;
     fn read(&self, request: SamplesReadRequest)
     -> Result<BoxStream<'static, Result<SamplesBatch>>>;
-
-    /// Reads candidate series keys without applying sample row visibility.
-    fn read_series_keys(
-        &self,
-        table_id: Option<u32>,
-        memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
-    ) -> Result<BoxStream<'static, Result<ExactSeriesKey>>> {
-        let stream = self.read(SamplesReadRequest {
-            table_id,
-            memory_pool,
-            ..Default::default()
-        })?;
-        Ok(Box::pin(stream.and_then(|batch| async move {
-            batch
-                .into_key()
-                .ok_or_else(|| invalid("expected a series discovery key"))
-        })))
-    }
 
     /// Allows typed Put output when `allow_float_put` is set. By default, wraps `read()` as `Batch`.
     fn read_for_merge(

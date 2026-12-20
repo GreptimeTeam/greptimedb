@@ -164,7 +164,6 @@ impl PartitionDemuxer {
     }
 
     /// Splits `batch`, whose memory `permit` covers. Its tables may be interleaved.
-    /// This is CPU-bound, so async callers run it on a blocking runtime.
     pub(crate) fn split(
         &self,
         batch: RecordBatch,

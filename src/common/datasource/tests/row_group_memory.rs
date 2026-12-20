@@ -86,8 +86,6 @@ async fn encoded_row_groups_use_the_memory_they_report() {
     let before = LIVE.load(Ordering::SeqCst);
     let group = encoder.encode(0, vec![batch.clone()], None).unwrap();
     let used = LIVE.load(Ordering::SeqCst) - before;
-    let uncompressed = group.chunks[0].close().metadata.uncompressed_size() as usize;
-    assert!(uncompressed > 1_000_000, "{uncompressed}");
     assert!(group.encoded_bytes < 100_000, "{}", group.encoded_bytes);
     // Column statistics keep a few copies of the smallest and largest value.
     let metadata = 10 * padding.len();

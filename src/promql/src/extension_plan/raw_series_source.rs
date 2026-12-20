@@ -26,7 +26,6 @@
 //! scan partition is re-labelled independently, keeping its place in the partition layout and
 //! each series contiguous within its scan partition.
 
-use std::any::Any;
 use std::fmt::{self, Formatter};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -670,10 +669,6 @@ impl ExecutionPlan for RawSeriesSourceExec {
 }
 
 impl SeriesExecutionPlan for RawSeriesSourceExec {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     /// Hands over validated raw chunks with complete labels. Frame inputs use the same label
     /// materialization after decoding.
     fn execute_series(
