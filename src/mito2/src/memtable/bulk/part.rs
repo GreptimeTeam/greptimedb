@@ -796,22 +796,20 @@ impl BulkPartConverter {
             }
         }
 
+        let timestamp = kv.timestamp();
+        let ts = timestamp
+            .try_into_timestamp()
+            .context(DataTypeMismatchSnafu)?
+            .context(error::InvalidRecordBatchSnafu {
+                reason: "time index must not be null",
+            })?
+            .value();
+
         // Pushes other columns.
-        self.value_builder.push(
-            kv.timestamp(),
-            kv.sequence(),
-            kv.op_type() as u8,
-            kv.fields(),
-        );
+        self.value_builder
+            .push(timestamp, kv.sequence(), kv.op_type() as u8, kv.fields());
 
         // Updates statistics
-        // Safety: timestamp of kv must be both present and a valid timestamp value.
-        let ts = kv
-            .timestamp()
-            .try_into_timestamp()
-            .unwrap()
-            .unwrap()
-            .value();
         self.min_ts = self.min_ts.min(ts);
         self.max_ts = self.max_ts.max(ts);
         self.max_sequence = self.max_sequence.max(kv.sequence());

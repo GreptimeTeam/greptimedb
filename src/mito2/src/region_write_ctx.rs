@@ -1942,19 +1942,24 @@ mod tests {
 
     #[tokio::test]
     async fn test_failed_mutation_leaves_the_others_of_its_group() {
-        let mut ctx = new_write_ctx(&new_last_non_null_region());
-        let waiters =
-            [0, 1, 2, 3, 4, 5].map(|ts| push_value(&mut ctx, Via::Wal, &[ts], Some(ts as f64)));
-        // `k0` is a string.
-        let rows = ctx.wal_entry.mutations[2].rows.as_mut().unwrap();
-        rows.rows[0].values[0] = crate::test_util::ts_ms_value(0);
+        // `k0` is a string, and the time index must not be null.
+        for (column, value) in [
+            (0, crate::test_util::ts_ms_value(0)),
+            (2, api::v1::Value::default()),
+        ] {
+            let mut ctx = new_write_ctx(&new_last_non_null_region());
+            let waiters =
+                [0, 1, 2, 3, 4, 5].map(|ts| push_value(&mut ctx, Via::Wal, &[ts], Some(ts as f64)));
+            let rows = ctx.wal_entry.mutations[2].rows.as_mut().unwrap();
+            rows.rows[0].values[column] = value;
 
-        ctx.write_memtables().await;
-        let expected = [0.0, 1.0, 3.0, 4.0, 5.0].map(Some);
-        assert_eq!(expected, merged_values(&ctx)[..]);
-        drop(ctx);
-        for (i, waiter) in waiters.into_iter().enumerate() {
-            assert_eq!(i == 2, waiter.await.unwrap().is_err(), "{i}");
+            ctx.write_memtables().await;
+            let expected = [0.0, 1.0, 3.0, 4.0, 5.0].map(Some);
+            assert_eq!(expected, merged_values(&ctx)[..]);
+            drop(ctx);
+            for (i, waiter) in waiters.into_iter().enumerate() {
+                assert_eq!(i == 2, waiter.await.unwrap().is_err(), "{i}");
+            }
         }
     }
 
@@ -1993,23 +1998,30 @@ mod tests {
     }
 
     /// Returns the positions of the writes in each group.
-    fn groups(metadata: &RegionMetadataRef, writes: Vec<Write>) -> Vec<Vec<usize>> {
+    fn groups(metadata: &RegionMetadataRef, mut writes: Vec<Write>) -> Vec<Vec<usize>> {
         let builder = Arc::new(MergingMemtableBuilder);
         let partitions = TimePartitions::new(metadata.clone(), builder, 0, None);
+        for (i, write) in writes.iter_mut().enumerate() {
+            match write {
+                Write::Mutation(kvs) => kvs.mutation.sequence = i as u64,
+                Write::Bulk(part) => part.sequence = i as u64,
+            }
+        }
         let num_writes = writes.len();
         let (positions, groups) = match rows_to_share(&writes, metadata) {
             Some(num_rows) => group_writes(writes, num_rows, &partitions),
             None => (None, separate_groups(writes)),
         };
-        let mut positions = positions
-            .unwrap_or_else(|| (0..num_writes).collect())
-            .into_iter();
         let groups = groups.iter().map(|group| match group {
-            Group::Mutations(group) => positions.by_ref().take(group.len()).collect(),
-            Group::Bulk(_) => positions.by_ref().take(1).collect(),
+            Group::Mutations(group) => group
+                .iter()
+                .map(|kvs| kvs.mutation.sequence as usize)
+                .collect(),
+            Group::Bulk(part) => vec![part.sequence as usize],
         });
-        let groups = groups.collect();
-        assert_eq!(None, positions.next());
+        let groups = groups.collect::<Vec<Vec<_>>>();
+        let positions = positions.unwrap_or_else(|| (0..num_writes).collect());
+        assert_eq!(positions, groups.concat());
         groups
     }
 
