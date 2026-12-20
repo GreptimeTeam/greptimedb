@@ -15,10 +15,9 @@
 //! Partitions memtables by time.
 
 use std::collections::{HashMap, HashSet};
-use std::slice;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use std::{iter, mem};
+use std::{iter, slice};
 
 use common_telemetry::debug;
 use common_time::Timestamp;
@@ -31,6 +30,7 @@ use datatypes::arrow::array::{
 };
 use datatypes::arrow::buffer::{BooleanBuffer, MutableBuffer};
 use datatypes::arrow::datatypes::{DataType, Int64Type, SchemaRef};
+use itertools::Itertools;
 use mito_codec::key_values::KeyValue;
 use mito_codec::row_converter::{PrimaryKeyCodec, build_primary_key_codec};
 use smallvec::{SmallVec, smallvec};
@@ -283,23 +283,31 @@ impl TimePartitions {
         self.bulk_schema.is_some()
     }
 
-    /// Returns the start of the time partition of `kvs` if its first and its last row are in the
-    /// same one.
+    /// Returns the start of the time partition of the rows if they are all in the same one.
     pub(crate) fn partition_start(&self, kvs: &KeyValues) -> Option<Timestamp> {
-        let start = |kv: Option<KeyValue>| {
-            // Safety: We checked the schema in the write request.
-            let timestamp = kv?.timestamp().try_into_timestamp().unwrap().unwrap();
-            partition_start_timestamp(timestamp, self.part_duration)
-        };
-        let mut rows = kvs.iter();
-        let first = start(rows.next())?;
-        // There is no other row if this is `None`.
-        let last = rows.next_back().map_or(Some(first), |kv| start(Some(kv)));
-        (last == Some(first)).then_some(first)
+        // Safety: We checked the schema in the write request.
+        let timestamp = |kv: KeyValue| kv.timestamp().try_into_timestamp().unwrap().unwrap();
+        let (min, max) = kvs.iter().map(timestamp).minmax().into_option()?;
+        self.common_partition_start(min, max)
     }
 
-    /// Converts mutations into parts that they share. A mutation that can't be converted fails
-    /// alone. The memtables must use bulk insert.
+    /// Returns the start of the time partition of the part if all of its rows are in the same one.
+    pub(crate) fn bulk_partition_start(&self, part: &BulkPart) -> Option<Timestamp> {
+        let time_index = &self.metadata.time_index_column().column_schema;
+        // Safety: The time index is a timestamp column.
+        let time_type = time_index.data_type.as_timestamp().unwrap();
+        let min = time_type.create_timestamp(part.min_timestamp);
+        let max = time_type.create_timestamp(part.max_timestamp);
+        self.common_partition_start(min, max)
+    }
+
+    fn common_partition_start(&self, min: Timestamp, max: Timestamp) -> Option<Timestamp> {
+        let start = partition_start_timestamp(min, self.part_duration)?;
+        (partition_start_timestamp(max, self.part_duration) == Some(start)).then_some(start)
+    }
+
+    /// Converts mutations into one part, which is split by time partition. A mutation that can't be
+    /// converted fails alone. The memtables must use bulk insert.
     pub(crate) fn prepare_mutations(&self, group: &[KeyValues]) -> PreparedWrites {
         // Safety: The memtables use bulk insert.
         let bulk_schema = self.bulk_schema.as_ref().unwrap();
@@ -313,7 +321,7 @@ impl TimePartitions {
         PreparedWrites(group.iter().map(convert).collect())
     }
 
-    /// Converts a bulk part like [Self::prepare_mutations].
+    /// Converts a bulk part and splits it by time partition.
     pub(crate) fn prepare_bulk(&self, part: BulkPart) -> PreparedWrites {
         PreparedWrites(vec![(1, self.convert_bulk(part))])
     }
@@ -648,7 +656,7 @@ impl TimePartitions {
             return Ok((matching, Vec::new()));
         }
 
-        // The rows of more buckets may be far apart, with no rows in the buckets between them.
+        // The first and the last bucket always have rows, but the ones between them may not.
         let missing = if bucket_num <= 2 && !ts_array.is_empty() {
             (start_bucket..=end_bucket)
                 .filter_map(|start_sec| {
@@ -851,25 +859,17 @@ impl PartitionsInner {
 /// The parts of a write, split by time partition, with the memtables that take them.
 type SplitParts = SmallVec<[(MemtableRef, BulkPart); 2]>;
 
-/// Parts that are ready for the memtables, by the writes that share them.
+/// Parts that are ready for the memtables. Each entry has the number of writes that share its parts.
 pub(crate) struct PreparedWrites(Vec<(usize, Result<SplitParts>)>);
 
 impl PreparedWrites {
-    /// Moves the parts into the memtables.
-    pub(crate) fn install(&mut self) {
-        for (_, parts) in &mut self.0 {
-            let installed = parts.as_mut().map(mem::take).map(install_parts);
-            if let Ok(Err(err)) = installed {
-                *parts = Err(err);
-            }
-        }
-    }
-
-    /// Returns the error of each write, or `None` if it succeeded.
-    pub(crate) fn into_errors(self) -> impl Iterator<Item = Option<Arc<Error>>> {
-        self.0
-            .into_iter()
-            .flat_map(|(num_writes, parts)| iter::repeat_n(parts.err().map(Arc::new), num_writes))
+    /// Moves the parts into the memtables. Returns the error of each write, or `None` if it
+    /// succeeded.
+    pub(crate) fn install(self) -> impl Iterator<Item = Option<Arc<Error>>> {
+        self.0.into_iter().flat_map(|(num_writes, parts)| {
+            let err = parts.and_then(install_parts).err().map(Arc::new);
+            iter::repeat_n(err, num_writes)
+        })
     }
 }
 
@@ -1191,7 +1191,7 @@ mod tests {
         let partitions = TimePartitions::new(metadata.clone(), builder, 0, part_duration);
         let write = |timestamps: &[i64]| {
             let kvs = memtable_util::build_key_values(&metadata, "a".into(), 0, timestamps, 0);
-            partitions.prepare_mutations(&[kvs]).install();
+            partitions.write(&kvs).unwrap();
             let parts = partitions.list_partitions();
             let start = |part: &TimePartition| part.time_range.min_timestamp.value();
             let mut starts = parts.iter().map(start).collect::<Vec<_>>();
@@ -1219,9 +1219,8 @@ mod tests {
             raw_data: None,
         };
         let failing: SplitParts = smallvec![(Arc::new(memtable) as MemtableRef, part)];
-        let mut prepared = PreparedWrites(vec![(2, Ok(failing)), (1, Ok(SplitParts::new()))]);
-        prepared.install();
-        let failed = prepared.into_errors().map(|err| err.is_some());
+        let prepared = PreparedWrites(vec![(2, Ok(failing)), (1, Ok(SplitParts::new()))]);
+        let failed = prepared.install().map(|err| err.is_some());
         assert_eq!(vec![true, true, false], failed.collect::<Vec<_>>());
     }
 
@@ -1235,10 +1234,21 @@ mod tests {
             let kvs = memtable_util::build_key_values(&metadata, "a".into(), 0, timestamps, 0);
             let start = partitions.partition_start(&kvs);
             assert_eq!(expected, start.map(|start| start.value()), "{timestamps:?}");
+            let part = BulkPart {
+                batch: RecordBatch::new_empty(Arc::new(Schema::empty())),
+                min_timestamp: timestamps.iter().copied().min().unwrap(),
+                max_timestamp: timestamps.iter().copied().max().unwrap(),
+                sequence: 0,
+                min_sequence: 0,
+                timestamp_index: 0,
+                raw_data: None,
+            };
+            assert_eq!(start, partitions.bulk_partition_start(&part));
         };
         check(Some(1000), &[1999]);
         check(Some(1000), &[1000, 1500, 1999]);
         check(None, &[999, 1000]);
+        check(None, &[1000, 2000, 1001]);
         // No time partition can hold this timestamp.
         check(None, &[i64::MIN]);
     }
