@@ -213,17 +213,20 @@ pub async fn decode_remote_write_v2(
             )
             .await
             {
-                Err(error::Error::MemoryLimitExceeded {
-                    source:
-                        common_memory_manager::Error::MemoryLimitExceeded {
-                            requested_bytes: required,
-                            limit_bytes,
-                        },
-                    ..
-                }) if matches!(limiter.policy(), OnExhaustedPolicy::Wait { .. })
-                    && required <= limit_bytes =>
-                {
+                Err(
+                    err @ error::Error::MemoryLimitExceeded {
+                        source:
+                            common_memory_manager::Error::MemoryLimitExceeded {
+                                requested_bytes: required,
+                                limit_bytes,
+                            },
+                        ..
+                    },
+                ) if required <= limit_bytes => {
                     limiter.check_request_fits(required, body_reserved_bytes)?;
+                    if matches!(limiter.policy(), OnExhaustedPolicy::Fail) {
+                        return Err(err);
+                    }
                     requested_bytes = required;
                     // The attempt is gone; HTTP body permits remain held until the handler returns.
                     tokio::task::yield_now().await;
@@ -2032,6 +2035,36 @@ mod tests {
         assert_eq!(limiter.used_bytes(), row_bytes);
         drop(decoded);
         assert_eq!(limiter.used_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_fail_policy_counts_body_permits_when_reserving_scratch() {
+        use http::StatusCode;
+
+        let wire = Request {
+            symbols: vec![String::new()],
+            timeseries: Vec::new(),
+        }
+        .encode_to_vec();
+        let body = Bytes::from(crate::prom_store::snappy_compress(&wire).unwrap());
+        let limiter = ServerMemoryLimiter::new(2 * 1024, OnExhaustedPolicy::Fail);
+        let held = limiter.try_acquire(body.len() as u64).unwrap();
+        assert_eq!(held.granted_bytes(), 1024);
+
+        // The decoded buffer takes the last KiB. Scratch can fit only if another
+        // request owns the first KiB and can release it.
+        for (body_reserved_bytes, expected) in [
+            (0, StatusCode::TOO_MANY_REQUESTS),
+            (held.granted_bytes(), StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let err =
+                decode_remote_write_v2(false, body.clone(), false, &limiter, body_reserved_bytes)
+                    .await
+                    .err()
+                    .unwrap();
+            assert_eq!(error::error_to_http_status(&err), expected);
+            assert_eq!(limiter.used_bytes(), held.granted_bytes());
+        }
     }
 
     #[tokio::test(start_paused = true)]
