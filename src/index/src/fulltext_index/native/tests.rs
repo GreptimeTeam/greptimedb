@@ -591,6 +591,11 @@ async fn pairs_decide_two_word_phrases() {
         reader.phrase("error rare").await.unwrap(),
         Some(RoaringBitmap::from_iter([8]))
     );
+    // Rows with both pairs have them apart.
+    assert_eq!(
+        reader.phrase("error code error").await.unwrap(),
+        Some(RoaringBitmap::new())
+    );
 
     // A segment whose words are too rare has no pairs, so its rows are
     // checked by positions.
