@@ -43,7 +43,7 @@ use crate::cache::CachedSstMeta;
 use crate::read::scan_region::aggr::overlap::{Extent, find_overlaps};
 use crate::read::scan_region::{ScanInput, TermSelectionPlan, request_preserves_rows};
 use crate::sst::file::FileHandle;
-use crate::sst::index::fulltext_index::applier::FulltextIndexApplierRef;
+use crate::sst::index::fulltext_index::applier::{FulltextIndexApplierRef, is_native_token};
 use crate::sst::parquet::metadata::{
     extract_primary_key_range, extract_time_range, has_deduped_sst_marker, has_only_puts,
 };
@@ -849,7 +849,8 @@ impl TermFormula {
         Some(())
     }
 
-    /// Returns the formula if lowered native postings answer it.
+    /// Returns the formula if lowered native postings, with positions for a
+    /// phrase, answer it.
     fn checked(self, metadata: &RegionMetadata) -> Option<Self> {
         // Negated terms alone would also count the rows whose text is NULL.
         let column = metadata.column_by_name(&self.column)?;
@@ -859,7 +860,16 @@ impl TermFormula {
         // Only lowered native postings can count, and counting forces a
         // sequential scan, so don't ask for it without them.
         let options = column.column_schema.fulltext_options().ok()??;
-        (options.enable && options.backend != FulltextBackend::Bloom && !options.case_sensitive)
+        let has_phrase = self
+            .clauses
+            .iter()
+            .flatten()
+            .chain(&self.negatives)
+            .any(|term| !is_native_token(term));
+        (options.enable
+            && options.backend != FulltextBackend::Bloom
+            && !options.case_sensitive
+            && (options.positions || !has_phrase))
             .then_some(self)
     }
 }
@@ -899,9 +909,11 @@ fn term_clause(expr: &Expr) -> Option<TermClause<'_>> {
 }
 
 /// Parses `matches_term(lower(column), 'term')` where the term is ASCII
-/// lowercase letters and digits, returning the column and the term.
-/// `matches_term` matches such a term exactly where the lowercased text has
-/// it as a whole token, so its native posting holds exactly the matching rows.
+/// without uppercase letters and starts and ends with a letter or digit,
+/// returning the column and the term. Such a term made of letters and digits
+/// only matches where the lowercased text has it as a whole token, so its
+/// native posting holds exactly the matching rows; any other is a phrase that
+/// native positions decide.
 fn term_call(expr: &Expr) -> Option<(&str, &str)> {
     let Expr::ScalarFunction(func) = expr else {
         return None;
@@ -921,12 +933,13 @@ fn term_call(expr: &Expr) -> Option<(&str, &str)> {
     let [Expr::Column(column)] = lower.args.as_slice() else {
         return None;
     };
+    let bytes = term.as_bytes();
     (func.name() == "matches_term"
         && lower.name() == "lower"
-        && !term.is_empty()
-        && term
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+        && term.is_ascii()
+        && !bytes.iter().any(u8::is_ascii_uppercase)
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric))
     .then_some((column.name.as_str(), term.as_str()))
 }
 
@@ -1664,11 +1677,15 @@ mod tests {
             vec![term("k0", "a"), term("v0", "b")],
             // Not a string column.
             vec![term("v0", "a")],
-            // Not single native tokens of lowercased text.
+            // Never in lowercased text, or not decided by native positions.
             vec![term("k0", "A")],
-            vec![term("k0", "a_b")],
             vec![term("k0", "")],
+            vec![term("k0", "a b-")],
+            vec![term("k0", "-a")],
+            vec![term("k0", "naïve x")],
+            // A phrase needs positions.
             vec![term("k0", "a"), term("k0", "a b")],
+            vec![term("k0", "a"), not(term("k0", "a_b"))],
             vec![not(term("k0", "a").or(term("k0", "b")))],
             vec![term("k0", "a").or(not(term("k0", "b")))],
             vec![term("k0", "a").or(term("v0", "b"))],
@@ -1696,6 +1713,29 @@ mod tests {
         ] {
             assert_eq!(select(filters.clone()), None, "{filters:?}");
         }
+        let mut positioned = metadata.clone();
+        let options = positioned.column_metadatas[0]
+            .column_schema
+            .fulltext_options()
+            .unwrap()
+            .unwrap()
+            .with_positions(true)
+            .unwrap();
+        positioned.column_metadatas[0]
+            .column_schema
+            .set_fulltext_options(&options)
+            .unwrap();
+        assert_eq!(
+            AggrFilters::new(
+                &positioned,
+                &[
+                    term("k0", "a").or(term("k0", "b c")),
+                    not(term("k0", "d_e"))
+                ]
+            )
+            .map(|filters| filters.terms),
+            terms(&[&["a", "b c"]], &["d_e"])
+        );
         // The column must have lowered native postings.
         for metadata in [
             metadata_with_primary_key(vec![0, 1], false),

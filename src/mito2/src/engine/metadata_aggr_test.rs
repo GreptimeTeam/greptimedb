@@ -3814,6 +3814,10 @@ async fn test_metadata_aggr_counts_term_postings() {
         // Memtable.
         "error disk",
         "fine",
+        // Memtable after positions are enabled.
+        "error disk",
+        "error  disk",
+        "disk error disk",
     ];
     let put = async |start: usize, end: usize| {
         let mut rows = build_rows(start, end);
@@ -4074,6 +4078,38 @@ async fn test_metadata_aggr_counts_term_postings() {
             .collect::<Vec<_>>(),
         vec![input.files[remaining].file_id()]
     );
+
+    // Enabling positions rebuilds the three files; a phrase is then counted
+    // from them, and the memtable rows are scanned.
+    let options = FulltextOptions {
+        enable: true,
+        backend: FulltextBackend::Tantivy,
+        positions: true,
+        ..Default::default()
+    };
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Alter(store_api::region_request::RegionAlterRequest {
+                kind: store_api::region_request::AlterKind::SetIndexes {
+                    options: vec![store_api::region_request::SetIndexOption::Fulltext {
+                        column_name: "field_0".to_string(),
+                        options,
+                    }],
+                },
+            }),
+        )
+        .await
+        .unwrap();
+    listener.wait_finish(6).await;
+    put(10, 13).await;
+    let (plan, rows) = count(
+        vec![term("error disk")],
+        "SELECT count(*) FROM t WHERE matches_term(lower(field_0), 'error disk')",
+    )
+    .await;
+    assert!(plan.contains("PartialStatAggrExec: exact_rows=2"), "{plan}");
+    assert_eq!(rows, 4);
 }
 
 /// A file whose postings fail to read once is left to the residual part for
