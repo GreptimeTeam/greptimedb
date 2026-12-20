@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use common_base::term_token::{has_irregular_lowercase, tokenize};
 use fst::MapBuilder;
@@ -25,8 +26,8 @@ use crate::fulltext_index::error::{
 use crate::fulltext_index::native::{
     BLOCK_BYTES, DIRECT, DIRECT_MIN_ROWS, FORMAT_VERSION, FORMAT_VERSION_POSITIONS,
     MAX_FRAME_BYTES, MAX_SEPARATOR_BYTES, MAX_SEPARATORS, MODE_LOWERED, MODE_LOWERED_REGULAR,
-    MODE_SENSITIVE, SEPARATOR_FIRST_ID, SEPARATOR_OVERLAP, SEPARATOR_UNKNOWN, invalid, pair_key,
-    read_varint, seal_frame, u32_len, write_varint,
+    MODE_SENSITIVE, NO_PAIRS, SEPARATOR_FIRST_ID, SEPARATOR_OVERLAP, SEPARATOR_UNKNOWN, invalid,
+    pair_key, read_varint, seal_frame, u32_len, write_varint,
 };
 
 /// Estimated bytes a new term reserves in the term map before it is inserted,
@@ -40,8 +41,11 @@ const POSITION_RESERVE_BYTES: usize = 8;
 const POSITION_ENTRY_BYTES: usize = 48;
 /// Bytes charged per row for its token count.
 const ROW_TOKENS_BYTES: usize = 4;
-/// Number of the most frequent terms of a segment whose pairs are indexed.
+/// Pairs need one word with at least the rows of the 16th most frequent ASCII
+/// term of the segment.
 const COMMON_TERMS: usize = 16;
+/// Bytes charged for a pair besides its key and rows.
+const PAIR_ENTRY_BYTES: usize = 96;
 /// Rows each word of an indexed pair must have in the segment. Phrases of
 /// rarer words have few candidate rows.
 const PAIR_MIN_ROWS: u32 = 1024;
@@ -65,6 +69,9 @@ pub struct NativeIndexWriter {
     pub(super) common_terms: usize,
     pub(super) pair_min_rows: u32,
     pub(super) rebuild_tokens: usize,
+    /// Bytes the pairs of a segment may take while they are found; a segment
+    /// whose pairs need more has none.
+    pub(super) pair_budget: usize,
 }
 
 /// In-memory terms of the current segment, with a map and a `push` loop per
@@ -176,6 +183,7 @@ impl NativeIndexWriter {
             common_terms: COMMON_TERMS,
             pair_min_rows: PAIR_MIN_ROWS,
             rebuild_tokens: REBUILD_TOKENS,
+            pair_budget: budget,
         }
     }
 
@@ -377,11 +385,16 @@ impl NativeIndexWriter {
                     first_row,
                     pair_rows: self.pair_min_rows,
                     rebuild_tokens: self.rebuild_tokens,
+                    budget: self.pair_budget,
                 };
                 let common_rows = pairs.common_rows(self.common_terms);
-                let pairs = pairs.build(common_rows)?;
-                terms.extend(pairs.into_iter().map(|(key, rows)| (key, rows, None)));
-                pair_bounds = Some((common_rows, self.pair_min_rows));
+                match pairs.build(common_rows)? {
+                    Some(pairs) => {
+                        terms.extend(pairs.into_iter().map(|(key, rows)| (key, rows, None)));
+                        pair_bounds = Some((common_rows, self.pair_min_rows));
+                    }
+                    None => pair_bounds = Some((NO_PAIRS, self.pair_min_rows)),
+                }
                 terms
             }
         };
@@ -538,6 +551,9 @@ struct Cursor<'a> {
     rows: std::iter::Peekable<roaring::bitmap::Iter<'a>>,
 }
 
+/// The key and rows of a pair term.
+type PairTerm = (Box<str>, RoaringBitmap);
+
 /// A term of a segment with its rows and, if recorded, positions.
 type SegmentTerm = (Box<str>, RoaringBitmap, Option<Vec<u8>>);
 
@@ -550,9 +566,14 @@ struct PairBuilder<'a> {
     first_row: u32,
     pair_rows: u32,
     rebuild_tokens: usize,
+    budget: usize,
 }
 
 impl PairBuilder<'_> {
+    fn separator(&self, id: u16) -> &str {
+        &self.separators[(u32::from(id) - SEPARATOR_FIRST_ID) as usize]
+    }
+
     /// Whether pairs may have this term. Only ASCII phrases are looked up.
     fn pairs_term(&self, term: &str, rows: &RoaringBitmap) -> bool {
         rows.len() >= u64::from(self.pair_rows) && term.is_ascii()
@@ -580,9 +601,10 @@ impl PairBuilder<'_> {
 
     /// Returns the pair terms of the adjacent tokens whose ASCII words both
     /// have `pair_rows` rows, one of them `common_rows`, with a dictionary
-    /// separator between them. Each pair keeps the smaller of its rows and
-    /// their complement.
-    fn build(&self, common_rows: u32) -> Result<Vec<(Box<str>, RoaringBitmap)>> {
+    /// separator between them. Each pair keeps whichever of its rows and their
+    /// complement has fewer rows. Returns `None` if the pairs exceed the
+    /// budget.
+    fn build(&self, common_rows: u32) -> Result<Option<Vec<PairTerm>>> {
         let rows_of: Vec<u64> = self.terms.iter().map(|(_, rows, _)| rows.len()).collect();
         let common_rows = u64::from(common_rows);
         if !self
@@ -590,7 +612,7 @@ impl PairBuilder<'_> {
             .iter()
             .any(|(term, rows, _)| self.pairs_term(term, rows) && rows.len() >= common_rows)
         {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         let mut cursors: Vec<_> = self
             .terms
@@ -611,21 +633,27 @@ impl PairBuilder<'_> {
             HashMap::default();
         // The term and following separator of every token of a chunk of whole
         // rows, or NONE for terms that are in no pair. Chunks bound this memory,
-        // which the budget does not charge. The pair bitmaps are not charged
-        // either; they have at most one row per pair of adjacent tokens.
+        // which the term budget does not charge; the pairs are charged to
+        // their own budget.
         const NONE: u32 = u32::MAX;
         let mut term_at = Vec::new();
         let mut separator_at = Vec::new();
         let mut offsets = Vec::new();
+        let mut charged = 0usize;
         let mut start = 0;
         while start < self.row_tokens.len() {
             offsets.clear();
             offsets.push(0usize);
             let mut end = start;
-            while end < self.row_tokens.len()
-                && (end == start || *offsets.last().unwrap() < self.rebuild_tokens)
-            {
-                offsets.push(offsets.last().unwrap() + self.row_tokens[end] as usize);
+            // Rows without tokens still take an offset, so rows are bounded too.
+            while end < self.row_tokens.len() {
+                let tokens = offsets.last().unwrap() + self.row_tokens[end] as usize;
+                if end > start
+                    && (tokens > self.rebuild_tokens || end - start >= self.rebuild_tokens)
+                {
+                    break;
+                }
+                offsets.push(tokens);
                 end += 1;
             }
             let tokens = *offsets.last().unwrap();
@@ -684,9 +712,26 @@ impl PairBuilder<'_> {
                     {
                         continue;
                     }
-                    let rows = chunk_pairs.entry((first, separator, second)).or_default();
+                    let pair = (first, separator, second);
+                    let rows = match chunk_pairs.entry(pair) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            if !pairs.contains_key(&pair) {
+                                charged += PAIR_ENTRY_BYTES
+                                    + self.terms[first as usize].0.len()
+                                    + self.separator(separator).len()
+                                    + self.terms[second as usize].0.len();
+                            }
+                            entry.insert(Vec::new())
+                        }
+                    };
                     if rows.last() != Some(&row) {
                         rows.push(row);
+                        // A row costs at most 4 bytes in a bitmap.
+                        charged += 4;
+                        if charged > self.budget {
+                            return Ok(None);
+                        }
                     }
                 }
             }
@@ -696,11 +741,10 @@ impl PairBuilder<'_> {
             }
             start = end;
         }
-        pairs
+        let pairs = pairs
             .into_iter()
             .map(|((first, separator, second), rows)| {
-                let separator =
-                    &self.separators[(u32::from(separator) - SEPARATOR_FIRST_ID) as usize];
+                let separator = self.separator(separator);
                 let (first, second) = (&self.terms[first as usize], &self.terms[second as usize]);
                 let both = &first.1 & &second.1;
                 let complement = both.len() - rows.len() < rows.len();
@@ -708,6 +752,7 @@ impl PairBuilder<'_> {
                 let rows = if complement { both - rows } else { rows };
                 Ok((key.into_boxed_str(), rows))
             })
-            .collect()
+            .collect::<Result<_>>()?;
+        Ok(Some(pairs))
     }
 }
