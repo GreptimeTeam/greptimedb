@@ -153,6 +153,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.granted_leases.remove(region_id);
         self.deferred_lease_work.remove(&region_id);
         region.deactivate_region_manifest_size_metric();
+        region.deactivate_region_compaction_progress_metric();
         self.cancel_tail_replay(region_id);
         self.fail_region_stalled_requests_as_not_found(&region_id);
         self.reject_region_requests_as_not_found(region_id);

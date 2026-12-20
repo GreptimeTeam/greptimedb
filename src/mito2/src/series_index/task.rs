@@ -335,7 +335,7 @@ struct SeriesIndexTask {
     time_provider: TimeProviderRef,
 }
 
-const INDEX_BUCKET_SECONDS: i64 = 5 * 24 * 60 * 60;
+pub(crate) const INDEX_BUCKET_SECONDS: i64 = 5 * 24 * 60 * 60;
 const REMOTE_MERGE_BUDGET_MARGIN: Duration = Duration::from_secs(60);
 const REMOTE_MERGE_BUDGET_MAX: Duration = Duration::from_secs(60 * 60);
 
@@ -355,7 +355,7 @@ struct MergeRank {
 
 /// Sample and index compactions run independently. Expired samples still
 /// need their labels until their removal is visible in the manifest.
-fn pick_expired_indexes<'a>(
+pub(crate) fn pick_expired_indexes<'a>(
     samples: impl Iterator<Item = &'a FileHandle>,
     indexes: impl Iterator<Item = &'a FileHandle>,
     now: Timestamp,
@@ -444,6 +444,148 @@ fn pick_group<'a>(
         })
         .min_by_key(|(rank, _)| (after.is_some_and(|last| *rank <= last), *rank))
         .map(|(rank, inputs)| (rank, std::array::from_fn(|i| inputs[i].1)))
+}
+
+/// Coverage key of a series index file inside one bucket.
+type CoverageKey<'a> = Option<(
+    &'a crate::sst::file::IndexTypes,
+    &'a Vec<crate::sst::file::ColumnIndexMetadata>,
+)>;
+
+/// Returns every file a four-way merge would consume on the current layout.
+///
+/// Groups follow [`pick_index_merge`]: current indexed files share a coverage
+/// group, and inherited or unindexed files form the `None` group. Files that
+/// span two buckets cannot be merged and are skipped. All mergeable windows of
+/// a group are reported, not only the lowest-ranked one, because the layout
+/// converges through repeated merges.
+fn mergeable_index_files<'a>(
+    files: impl Iterator<Item = &'a FileHandle>,
+    partition_expr: Option<&str>,
+) -> Result<Vec<FileHandle>> {
+    let expected_partition_expr = crate::region::parse_partition_expr(partition_expr)?;
+    let mut groups: BTreeMap<CoverageKey<'a>, Vec<(i64, &'a FileHandle)>> = BTreeMap::new();
+    for file in files {
+        let Some(bucket) = index_bucket(file) else {
+            continue;
+        };
+        let meta = file.meta_ref();
+        let coverage = (meta.exists_index()
+            && meta.partition_expr.as_deref() == expected_partition_expr.as_ref())
+        .then_some((&meta.available_indexes, &meta.indexes));
+        groups.entry(coverage).or_default().push((bucket, file));
+    }
+
+    let mut mergeable = Vec::new();
+    let mut seen = HashSet::new();
+    for group in groups.values_mut() {
+        group
+            .sort_unstable_by_key(|(bucket, file)| (*bucket, file.size(), file.meta_ref().file_id));
+        for inputs in group.windows(MERGE_FAN_IN) {
+            let Some((bucket, largest)) = inputs.last() else {
+                continue;
+            };
+            if inputs[0].0 != *bucket {
+                continue;
+            }
+            let total_bytes: u128 = inputs.iter().map(|(_, file)| u128::from(file.size())).sum();
+            if !crate::compaction::bytes_balanced(u128::from(largest.size()), total_bytes) {
+                continue;
+            }
+            for (_, file) in inputs {
+                if seen.insert(file.file_id()) {
+                    mergeable.push((*file).clone());
+                }
+            }
+        }
+    }
+    Ok(mergeable)
+}
+
+/// One series index bucket in the layout view of the progress computation.
+#[derive(Debug)]
+pub(crate) struct IndexBucketProgress {
+    /// Bucket index, i.e. the file time divided by `INDEX_BUCKET_SECONDS`.
+    pub(crate) bucket: i64,
+    /// Whether this is the newest bucket.
+    pub(crate) active: bool,
+    pub(crate) total_files: u64,
+    pub(crate) total_bytes: u64,
+    pub(crate) pending_files: u64,
+    pub(crate) pending_bytes: u64,
+    /// Whether expired indexes are pending.
+    pub(crate) expired: bool,
+    /// Whether mergeable indexes are pending.
+    pub(crate) pending_merge: bool,
+}
+
+/// Returns the layout progress of every series index bucket.
+///
+/// A file that spans two buckets is assigned to the bucket of its latest
+/// timestamp for reporting, while it only takes part in the expiration rule.
+/// `ttl_expired` follows [`pick_expired_indexes`], which requires the file to be
+/// expired and no longer protected by any visible sample.
+pub(crate) fn index_bucket_progress<'a>(
+    samples: impl Iterator<Item = &'a FileHandle>,
+    indexes: impl Iterator<Item = &'a FileHandle>,
+    partition_expr: Option<&str>,
+    ttl: TimeToLive,
+    now: Timestamp,
+) -> Result<Vec<IndexBucketProgress>> {
+    let indexes = indexes.collect::<Vec<_>>();
+    let expired = pick_expired_indexes(samples, indexes.iter().copied(), now, ttl)
+        .into_iter()
+        .map(|file| file.file_id())
+        .collect::<HashSet<_>>();
+    let mergeable = mergeable_index_files(
+        indexes
+            .iter()
+            .copied()
+            .filter(|file| !expired.contains(&file.file_id())),
+        partition_expr,
+    )?;
+    let mergeable = mergeable
+        .into_iter()
+        .map(|file| file.file_id())
+        .collect::<HashSet<_>>();
+
+    let mut buckets: BTreeMap<i64, IndexBucketProgress> = BTreeMap::new();
+    for file in indexes {
+        let bucket = index_bucket(file).unwrap_or_else(|| {
+            file.time_range()
+                .1
+                .split()
+                .0
+                .div_euclid(INDEX_BUCKET_SECONDS)
+        });
+        let entry = buckets.entry(bucket).or_insert(IndexBucketProgress {
+            bucket,
+            active: false,
+            total_files: 0,
+            total_bytes: 0,
+            pending_files: 0,
+            pending_bytes: 0,
+            expired: false,
+            pending_merge: false,
+        });
+        entry.total_files += 1;
+        entry.total_bytes += file.size();
+        let id = file.file_id();
+        if expired.contains(&id) {
+            entry.expired = true;
+        } else if mergeable.contains(&id) {
+            entry.pending_merge = true;
+        } else {
+            continue;
+        }
+        entry.pending_files += 1;
+        entry.pending_bytes += file.size();
+    }
+    let mut buckets = buckets.into_values().collect::<Vec<_>>();
+    if let Some(active) = buckets.iter_mut().max_by_key(|bucket| bucket.bucket) {
+        active.active = true;
+    }
+    Ok(buckets)
 }
 
 struct SelectedMerge {
@@ -1979,6 +2121,131 @@ mod tests {
             ..Default::default()
         };
         FileHandle::new(meta, crate::test_util::new_noop_file_purger())
+    }
+
+    fn sized_index_file(size: u64) -> FileHandle {
+        let meta = FileMeta {
+            file_id: FileId::random(),
+            file_size: size,
+            time_range: (Timestamp::new_second(0), Timestamp::new_second(1)),
+            ..Default::default()
+        };
+        FileHandle::new(meta, crate::test_util::new_noop_file_purger())
+    }
+
+    fn bucket_progress(files: &[FileHandle]) -> IndexBucketProgress {
+        let mut buckets = index_bucket_progress(
+            std::iter::empty(),
+            files.iter(),
+            None,
+            TimeToLive::Forever,
+            Timestamp::new_second(0),
+        )
+        .unwrap();
+        assert_eq!(1, buckets.len());
+        buckets.remove(0)
+    }
+
+    #[test]
+    fn index_progress_needs_a_full_balanced_window() {
+        // Three balanced files cannot fill a window of four, so the bucket is
+        // converged and an idle region reports full progress.
+        let three = [
+            sized_index_file(100),
+            sized_index_file(100),
+            sized_index_file(100),
+        ];
+        let bucket = bucket_progress(&three);
+        assert_eq!(3, bucket.total_files);
+        assert_eq!(0, bucket.pending_files);
+        assert_eq!(300, bucket.total_bytes);
+
+        // A fourth one completes the window.
+        let five = [
+            sized_index_file(100),
+            sized_index_file(100),
+            sized_index_file(100),
+            sized_index_file(100),
+            sized_index_file(100),
+        ];
+        // Two overlapping windows cover every file, so all five are pending.
+        let bucket = bucket_progress(&five);
+        assert_eq!(5, bucket.total_files);
+        assert_eq!(5, bucket.pending_files);
+        assert_eq!(500, bucket.pending_bytes);
+
+        // A dominant file makes its peers unbalanced, so no window qualifies.
+        let skewed = [
+            sized_index_file(100),
+            sized_index_file(4),
+            sized_index_file(1),
+            sized_index_file(1),
+        ];
+        assert_eq!(0, bucket_progress(&skewed).pending_files);
+    }
+
+    #[test]
+    fn index_progress_splits_buckets_and_flags_the_newest() {
+        let inside = sized_index_file(100);
+        let mut next = sized_index_file(100);
+        // Five days after the epoch starts the next bucket.
+        next = FileHandle::new(
+            FileMeta {
+                time_range: (
+                    Timestamp::new_second(INDEX_BUCKET_SECONDS),
+                    Timestamp::new_second(INDEX_BUCKET_SECONDS + 1),
+                ),
+                ..next.meta_ref().clone()
+            },
+            crate::test_util::new_noop_file_purger(),
+        );
+        let mut buckets = index_bucket_progress(
+            std::iter::empty(),
+            [inside, next].iter(),
+            None,
+            TimeToLive::Forever,
+            Timestamp::new_second(0),
+        )
+        .unwrap();
+        buckets.sort_by_key(|bucket| bucket.bucket);
+        assert_eq!(2, buckets.len());
+        // `bucket` is the five-day index; the inspection entry multiplies it
+        // by INDEX_BUCKET_SECONDS to form the window start.
+        assert_eq!(0, buckets[0].bucket);
+        assert!(!buckets[0].active);
+        assert_eq!(1, buckets[1].bucket);
+        assert!(buckets[1].active);
+    }
+
+    #[test]
+    fn index_progress_expires_protected_indexes_only() {
+        // The oldest sample still covers the index, so it is not pending even
+        // when the TTL would have removed it otherwise.
+        let index = timed_file(1, 1, 2);
+        let sample = timed_file(2, 1, 10);
+        let buckets = index_bucket_progress(
+            [sample].iter(),
+            [index.clone()].iter(),
+            None,
+            Duration::from_secs(5).into(),
+            Timestamp::new_second(100),
+        )
+        .unwrap();
+        assert_eq!(1, buckets.len());
+        assert_eq!(0, buckets[0].pending_files);
+        assert!(!buckets[0].expired);
+
+        // Once no sample starts after the index, the index expires.
+        let buckets = index_bucket_progress(
+            [timed_file(3, 50, 60)].iter(),
+            [index].iter(),
+            None,
+            Duration::from_secs(5).into(),
+            Timestamp::new_second(100),
+        )
+        .unwrap();
+        assert_eq!(1, buckets[0].pending_files);
+        assert!(buckets[0].expired);
     }
 
     #[test]

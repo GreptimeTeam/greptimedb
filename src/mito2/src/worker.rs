@@ -61,7 +61,7 @@ use store_api::logstore::LogStore;
 use store_api::region_engine::{
     SetRegionRoleStateResponse, SetRegionRoleStateSuccess, SettableRegionRoleState,
 };
-use store_api::storage::{FileId, RegionId};
+use store_api::storage::{FileId, RegionId, TableId};
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
 
@@ -79,6 +79,7 @@ use crate::memtable::bulk::CompactDispatcher;
 use crate::memtable::{MemtableBuilderProvider, MemtableId};
 use crate::metrics::{REGION_COUNT, REQUEST_WAIT_TIME, WRITE_INFLIGHT_BATCHES, WRITE_STALLING};
 use crate::region::opener::PartitionExprFetcherRef;
+use crate::region::options::RegionOptions;
 use crate::region::{
     CatchupRegions, CatchupRegionsRef, MitoRegion, MitoRegionRef, OpeningRegions,
     OpeningRegionsRef, RegionMap, RegionMapRef,
@@ -106,6 +107,7 @@ use crate::worker::handle_flush::StagingRegionsRef;
 use crate::worker::handle_manifest::RegionEditQueues;
 use crate::worker::handle_reload::warn_reload_refused;
 use crate::worker::handle_write::{DrainReason, InFlightWrites};
+use common_time::TimeToLive;
 
 /// Identifier for a worker.
 pub(crate) type WorkerId = u32;
@@ -1426,6 +1428,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 self.series_index_task_state.forget_wake(region.region_id);
             }
             old.deactivate_region_manifest_size_metric();
+            old.deactivate_region_compaction_progress_metric();
             self.cancel_tail_replay(region.region_id);
         }
 
@@ -1436,6 +1439,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         );
         self.regions.insert_region(region.clone());
         region.activate_region_manifest_size_metric();
+        region.activate_region_compaction_progress_metric();
+        region.refresh_compaction_progress();
         // A create can open an existing region as a writable leader.
         self.maybe_replay_tails(region.region_id);
     }
@@ -1900,6 +1905,54 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         for region in reloads {
             self.maybe_reload_region(region.region_id);
         }
+        self.refresh_compaction_progress().await;
+    }
+
+    /// Re-resolves inherited compaction options and refreshes the layout progress.
+    ///
+    /// A database-level `ALTER` changes the effective TTL, window width or
+    /// triggers without installing a new region version, so the sweep re-resolves
+    /// them here. Options are cached per table within one sweep, and a refresh
+    /// recomputes only when the version, the policy or the next TTL expiration
+    /// changed.
+    async fn refresh_compaction_progress(&mut self) {
+        let mut resolved: HashMap<TableId, Option<(RegionOptions, TimeToLive)>> = HashMap::new();
+        for region in self.regions.list_regions() {
+            let raw_options = region.version().options.clone();
+            if !raw_options.compaction_override || raw_options.ttl.is_none() {
+                let table_id = region.region_id.table_id();
+                let entry = match resolved.get(&table_id) {
+                    Some(entry) => entry.clone(),
+                    None => {
+                        let entry = match crate::compaction::find_dynamic_options(
+                            region.region_id,
+                            &raw_options,
+                            &self.schema_metadata_manager,
+                        )
+                        .await
+                        {
+                            Ok((compaction, ttl)) => Some((
+                                RegionOptions {
+                                    compaction,
+                                    ..raw_options.clone()
+                                },
+                                ttl,
+                            )),
+                            Err(error) => {
+                                warn!(error; "Failed to resolve compaction options for region {}", region.region_id);
+                                None
+                            }
+                        };
+                        resolved.insert(table_id, entry.clone());
+                        entry
+                    }
+                };
+                if let Some((options, ttl)) = entry {
+                    region.install_resolved_progress_policy(&raw_options, &options, ttl);
+                }
+            }
+            region.refresh_compaction_progress();
+        }
     }
 
     /// Handles region background request
@@ -2195,6 +2248,7 @@ impl<S> RegionWorkerLoop<S> {
         let regions = self.regions.list_regions();
         for region in &regions {
             region.deactivate_region_manifest_size_metric();
+            region.deactivate_region_compaction_progress_metric();
             region.stop().await;
         }
         // Another engine may open these regions from the same storage after the stop. Regions

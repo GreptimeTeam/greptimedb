@@ -50,6 +50,13 @@ SELECT SUM(region_rows), SUM(written_bytes_since_open), SUM(query_cpu_time_milli
 -- SQLNESS REPLACE (\s+\d+\s+) <NUM>
 SELECT data_length, index_length, avg_row_length, table_rows FROM INFORMATION_SCHEMA.TABLES WHERE table_name = 'test';
 
+-- Layout progress is either unknown or a share in [0, 1]; it describes the
+-- installed layout, so it can stay below 1 while no compaction is runnable.
+SELECT compaction_progress IS NULL
+       OR (compaction_progress >= 0.0 AND compaction_progress <= 1.0) AS progress_in_range
+FROM INFORMATION_SCHEMA.REGION_STATISTICS WHERE table_id
+IN (SELECT TABLE_ID FROM INFORMATION_SCHEMA.TABLES WHERE table_name = 'test' and table_schema = 'public');
+
 DROP TABLE test;
 
 SELECT min_timestamp, max_timestamp

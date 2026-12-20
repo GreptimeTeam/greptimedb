@@ -496,6 +496,7 @@ impl RegionOpener {
             topic_latest_entry_id: AtomicU64::new(flushed_entry_id),
             storage_stats: Default::default(),
             region_stats: RegionStats::new(),
+            compaction_progress: Default::default(),
             stats: self.stats,
         }))
     }
@@ -747,6 +748,7 @@ impl RegionOpener {
             storage_stats: StorageStatsSnapshot::new(&version_control.current().version, sst_stats)
                 .into(),
             region_stats: RegionStats::new(),
+            compaction_progress: Default::default(),
             stats: self.stats.clone(),
         };
 

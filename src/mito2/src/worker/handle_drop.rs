@@ -124,6 +124,7 @@ where
         self.granted_leases.remove(region_id);
         self.deferred_lease_work.remove(&region_id);
         region.deactivate_region_manifest_size_metric();
+        region.deactivate_region_compaction_progress_metric();
         self.cancel_tail_replay(region_id);
         self.dropping_regions.insert_region(region.clone());
         // The region is no longer served once it leaves the map, so unregister its

@@ -27,6 +27,7 @@ use datafusion_common::DataFusionError;
 use datafusion_expr::{Expr, TableProviderFilterPushDown, TableType};
 use futures::StreamExt;
 use mito2::engine::MitoEngine;
+use store_api::compaction_progress::{CompactionProgressBatchBuilder, CompactionProgressEntry};
 use store_api::compaction_task::{CompactionTaskBatchBuilder, CompactionTaskEntry};
 use store_api::sst_entry::{ManifestSstBatchBuilder, ManifestSstEntry};
 
@@ -196,6 +197,47 @@ impl InspectSource for CompactionTasksSource {
             }
         };
         Box::pin(RecordBatchStreamAdapter::new(schema, stream))
+    }
+}
+
+/// Reads the layout progress of every live region lazily.
+pub(crate) struct CompactionProgressSource {
+    engine: MitoEngine,
+}
+
+impl CompactionProgressSource {
+    /// Creates a source backed by the engine's live regions.
+    pub(crate) fn new(engine: MitoEngine) -> Self {
+        Self { engine }
+    }
+}
+
+impl std::fmt::Debug for CompactionProgressSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompactionProgressSource")
+            .finish_non_exhaustive()
+    }
+}
+
+impl InspectSource for CompactionProgressSource {
+    fn schema(&self) -> SchemaRef {
+        CompactionProgressEntry::schema().arrow_schema().clone()
+    }
+
+    fn scan(&self, request: &InspectScan, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let builder = CompactionProgressBatchBuilder::new(request.schema.clone());
+        let stream = self
+            .engine
+            .scan_compaction_progress_projected(
+                &request.filters,
+                request.batch_size,
+                request.projection.as_deref(),
+            )
+            .map(move |entries| builder.build(&entries).map_err(DataFusionError::from));
+        Box::pin(RecordBatchStreamAdapter::new(
+            request.schema.clone(),
+            stream,
+        ))
     }
 }
 

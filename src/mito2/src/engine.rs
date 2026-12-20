@@ -139,6 +139,7 @@ use region_hook::RegionHookRef;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
+use store_api::compaction_progress::{self as compaction_progress, CompactionProgressEntry};
 use store_api::compaction_task::{self, CompactionTaskEntry};
 use store_api::logstore::provider::{KafkaProvider, Provider};
 use store_api::logstore::{EntryId, LogStore, ObjectStoreWalIoPermit};
@@ -1174,6 +1175,63 @@ impl MitoEngine {
             }
         }
         Ok(entries)
+    }
+
+    /// Lazily emits bounded batches of layout progress.
+    ///
+    /// The scan starts at execution time, prunes nodes and regions before
+    /// computing a region's windows, and yields a batch as soon as it is full,
+    /// so a limited or cancelled query stops traversing the remaining regions.
+    pub fn scan_compaction_progress_projected(
+        &self,
+        filters: &[Expr],
+        batch_size: usize,
+        _projection: Option<&[usize]>,
+    ) -> futures::stream::BoxStream<'static, Vec<CompactionProgressEntry>> {
+        let engine = self.clone();
+        let filters = MetadataFilter::new(filters);
+        Box::pin(async_stream::stream! {
+            let node_id = engine.inner.workers.file_ref_manager().node_id();
+            if !filters.matches(|column| match column {
+                compaction_progress::NODE_ID => Some(ScalarValue::UInt64(node_id)),
+                _ => None,
+            }) {
+                return;
+            }
+            let batch_size = batch_size.max(1);
+            let mut batch = Vec::with_capacity(batch_size);
+            for region in engine.inner.workers.all_regions() {
+                if !filters.matches(|column| match column {
+                    compaction_progress::REGION_ID => {
+                        Some(ScalarValue::UInt64(Some(region.region_id.as_u64())))
+                    }
+                    compaction_progress::TABLE_ID => {
+                        Some(ScalarValue::UInt32(Some(region.region_id.table_id())))
+                    }
+                    _ => None,
+                }) {
+                    continue;
+                }
+                let prepared = region.clone();
+                let entries = common_runtime::spawn_blocking_compact(move || {
+                    prepared.compaction_progress_entries(node_id)
+                })
+                .await
+                .unwrap_or_default();
+                for entry in entries {
+                    if !entry.matches(&filters) {
+                        continue;
+                    }
+                    batch.push(entry);
+                    if batch.len() == batch_size {
+                        yield std::mem::replace(&mut batch, Vec::with_capacity(batch_size));
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                yield batch;
+            }
+        })
     }
 
     /// Lists region info entries of all regions in the engine.

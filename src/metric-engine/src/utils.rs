@@ -102,6 +102,9 @@ fn merge_region_statistic(
         // A repartition flushes the metadata region too, and that flush refuses pending
         // tails, so the metadata region's tails count as well.
         has_pending_tails: metadata_stat.has_pending_tails || data_stat.has_pending_tails,
+        // Metadata rows are written at timestamp 0, so only the data region describes
+        // the sample and series index layout.
+        compaction_progress: data_stat.compaction_progress,
     }
 }
 

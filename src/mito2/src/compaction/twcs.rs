@@ -26,6 +26,7 @@ use common_time::Timestamp;
 use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit;
 use common_time::timestamp_millis::BucketAligned;
+use common_time::ttl::TimeToLive;
 use prometheus::{HistogramVec, IntCounterVec};
 use snafu::ResultExt;
 use store_api::storage::RegionId;
@@ -35,7 +36,7 @@ use crate::compaction::buckets::infer_time_bucket;
 use crate::compaction::compactor::CompactionRegion;
 #[cfg(test)]
 use crate::compaction::compactor::CompactionRegionBase;
-use crate::compaction::picker::{Picker, PickerOutput, get_expired_ssts};
+use crate::compaction::picker::{Picker, PickerOutput, get_expired_ssts, new_twcs_picker};
 use crate::compaction::run::{
     Ranged, SortedRun, files_overlap, files_overlap_inclusive, find_sorted_runs,
     find_sorted_runs_by_time_range, merge_primary_key_ranges, primary_key_ranges_overlap,
@@ -43,7 +44,7 @@ use crate::compaction::run::{
 use crate::compaction::twcs::units::{ClosedMergeOptions, PickLimits};
 use crate::error::{JoinSnafu, Result};
 use crate::metrics::{TWCS_PICK_ELAPSED, TWCS_SCANNED_WINDOWS};
-use crate::region::options::{CompactionOptions, MergeMode};
+use crate::region::options::{CompactionOptions, MergeMode, RegionOptions};
 use crate::sst::file::{FileHandle, Level, RegionFileId, overlaps};
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 use crate::sst::version::LevelMeta;
@@ -1460,6 +1461,196 @@ impl TwcsPicker {
     }
 }
 
+/// Lifecycle of a window in the layout view of the progress computation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProgressWindowState {
+    /// The window that receives the newest writes.
+    Active,
+    /// The window right before the active one.
+    Settling,
+    /// Any older window.
+    Inactive,
+}
+
+/// Files of one sample window and the rules that still select them.
+#[derive(Debug)]
+pub(crate) struct WindowProgress {
+    /// Window start in seconds.
+    pub(crate) window: i64,
+    /// Window width in seconds.
+    pub(crate) window_seconds: i64,
+    /// Lifecycle state of this window.
+    pub(crate) state: ProgressWindowState,
+    pub(crate) total_files: u64,
+    pub(crate) total_bytes: u64,
+    pub(crate) l0_files: u64,
+    pub(crate) l0_bytes: u64,
+    pub(crate) l1_files: u64,
+    pub(crate) l1_bytes: u64,
+    /// Distinct files a rule selects.
+    pub(crate) pending_files: u64,
+    /// Bytes of the distinct files a rule selects.
+    pub(crate) pending_bytes: u64,
+    /// Whether expired files are pending.
+    pub(crate) expired: bool,
+    /// Whether non-exempt level-0 files are pending.
+    pub(crate) pending_l0: bool,
+    /// Whether a level-1 file reduction has inputs.
+    pub(crate) pending_reduction: bool,
+    /// Whether an inactive-window overlap resolution has inputs.
+    pub(crate) pending_overlap: bool,
+    /// Whether a compaction plan reserves an input of this window.
+    pub(crate) is_compacting: bool,
+}
+
+/// Returns the layout progress of every sample window.
+///
+/// The verdicts come from [`TwcsPicker::pick_window`] with fair discovery, so a
+/// window is pending exactly when the picker selects inputs for it. The layout
+/// view keeps in-flight inputs available and only excludes expired files: a
+/// reservation does not change how much of the window is compacted. Every
+/// non-exempt level-0 file counts as pending regardless of the trigger, since
+/// the layout converges only after those files are merged.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sample_window_progress(
+    region_id: RegionId,
+    region_options: &RegionOptions,
+    persisted_window: Option<std::time::Duration>,
+    levels: &[LevelMeta],
+    mapper: &PrimaryKeyRangeMapper,
+    ttl: TimeToLive,
+    now: Timestamp,
+) -> Vec<WindowProgress> {
+    let picker = new_twcs_picker(region_options, None, None, false);
+    let expired_ssts = get_expired_ssts(levels, Some(ttl), now);
+    let expired_ids = expired_ssts
+        .iter()
+        .map(FileHandle::file_id)
+        .collect::<HashSet<_>>();
+    let time_window_size = persisted_window
+        .map(|window| window.as_secs() as i64)
+        .or(picker.time_window_seconds)
+        .unwrap_or_else(|| infer_time_bucket(levels[0].files()));
+    let windows = assign_to_windows_with(
+        levels.iter().flat_map(LevelMeta::files),
+        time_window_size,
+        mapper,
+        &expired_ids,
+        false,
+    );
+    // Sequence and quiet-window decisions ignore expired peers, matching the picker.
+    let region_sequence = windows
+        .values()
+        .flat_map(Window::files)
+        .filter_map(|file| file.meta_ref().sequence)
+        .map(|sequence| sequence.get())
+        .max()
+        .unwrap_or(0);
+    let active_window =
+        find_active_window_by_sequence(windows.values().flat_map(Window::files), time_window_size)
+            .or_else(|| {
+                find_latest_window_in_seconds(
+                    windows
+                        .values()
+                        .flat_map(Window::files)
+                        .filter(|file| file.level() == 0),
+                    time_window_size,
+                )
+            });
+
+    let mut progress = Vec::with_capacity(windows.len());
+    for (window_start, window) in &windows {
+        let state = if Some(*window_start) == active_window {
+            ProgressWindowState::Active
+        } else if is_settling_window(*window_start, active_window, Some(time_window_size)) {
+            ProgressWindowState::Settling
+        } else {
+            ProgressWindowState::Inactive
+        };
+        let picks = picker.pick_window(
+            window,
+            &WindowPickContext {
+                all_candidates: true,
+                region_id,
+                active_window,
+                time_window_size: Some(time_window_size),
+                region_sequence,
+                mapper,
+            },
+        );
+
+        let mut entry = WindowProgress {
+            window: *window_start,
+            window_seconds: time_window_size,
+            state,
+            total_files: 0,
+            total_bytes: 0,
+            l0_files: 0,
+            l0_bytes: 0,
+            l1_files: 0,
+            l1_bytes: 0,
+            pending_files: 0,
+            pending_bytes: 0,
+            expired: false,
+            pending_l0: false,
+            pending_reduction: false,
+            pending_overlap: false,
+            is_compacting: false,
+        };
+        let mut pending = HashSet::new();
+        for file in window.files().chain(&window.unavailable_files) {
+            entry.total_files += 1;
+            entry.total_bytes += file.size();
+            entry.is_compacting |= file.compacting();
+            match file.level() {
+                0 => {
+                    entry.l0_files += 1;
+                    entry.l0_bytes += file.size();
+                }
+                1 => {
+                    entry.l1_files += 1;
+                    entry.l1_bytes += file.size();
+                }
+                _ => {}
+            }
+        }
+        // Expired files leave the mergeable set but keep their bytes in the window.
+        for file in &window.unavailable_files {
+            if pending.insert(file.file_id()) {
+                entry.expired = true;
+                entry.pending_files += 1;
+                entry.pending_bytes += file.size();
+            }
+        }
+        // Every non-exempt level-0 file is pending, independent of the trigger.
+        for file in window.files().filter(|file| file.level() == 0) {
+            if !picker.fits_append_size_limit(file) {
+                continue;
+            }
+            entry.pending_l0 = true;
+            if pending.insert(file.file_id()) {
+                entry.pending_files += 1;
+                entry.pending_bytes += file.size();
+            }
+        }
+        for pick in &picks {
+            match pick.class {
+                PickClass::FileReduction => entry.pending_reduction = true,
+                PickClass::OverlapResolution => entry.pending_overlap = true,
+                PickClass::L0Merge => continue,
+            }
+            for file in &pick.inputs {
+                if pending.insert(file.file_id()) {
+                    entry.pending_files += 1;
+                    entry.pending_bytes += file.size();
+                }
+            }
+        }
+        progress.push(entry);
+    }
+    progress
+}
+
 #[derive(Clone)]
 struct Window {
     start: Timestamp,
@@ -1528,6 +1719,17 @@ fn assign_to_windows<'a>(
     mapper: &PrimaryKeyRangeMapper,
     expired_file_ids: &HashSet<RegionFileId>,
 ) -> BTreeMap<i64, Window> {
+    assign_to_windows_with(files, time_window_size, mapper, expired_file_ids, true)
+}
+
+/// Assigns files to windows, optionally keeping in-flight inputs available.
+fn assign_to_windows_with<'a>(
+    files: impl Iterator<Item = &'a FileHandle>,
+    time_window_size: i64,
+    mapper: &PrimaryKeyRangeMapper,
+    expired_file_ids: &HashSet<RegionFileId>,
+    exclude_compacting: bool,
+) -> BTreeMap<i64, Window> {
     let mut windows: HashMap<i64, Window> = HashMap::new();
     for file in files {
         let (start, end) = file.time_range();
@@ -1551,7 +1753,7 @@ fn assign_to_windows<'a>(
                 unavailable_files: Vec::new(),
             }),
         };
-        if file.compacting() || expired_file_ids.contains(&file.file_id()) {
+        if (exclude_compacting && file.compacting()) || expired_file_ids.contains(&file.file_id()) {
             window.unavailable_files.push(file.clone());
         } else {
             window.files.push(file.clone());
@@ -2067,6 +2269,104 @@ mod tests {
         };
 
         assert!(picker.pick(&compaction_region).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_progress_single_l0_file_is_pending_below_trigger() {
+        // One level-0 file waits for the active trigger of four, so the picker
+        // has no work while the layout is not converged.
+        let region = compaction_region_with_ssts(
+            [
+                new_file_handle_with_size_and_sequence(FileId::random(), 0, 10, 0, 1, 100)
+                    .meta_ref()
+                    .clone(),
+            ],
+            Duration::from_secs(3600),
+        )
+        .await;
+        let progress = sample_window_progress(
+            region.region_id,
+            &region.region_options,
+            Some(Duration::from_secs(1)),
+            region.current_version.ssts.levels(),
+            &primary_key_mapper_for_test(),
+            TimeToLive::Forever,
+            Timestamp::new_millisecond(1_000),
+        );
+        assert_eq!(1, progress.len());
+        let window = &progress[0];
+        assert_eq!(ProgressWindowState::Active, window.state);
+        assert_eq!(1, window.total_files);
+        assert_eq!(1, window.pending_files);
+        assert_eq!(100, window.pending_bytes);
+        assert!(window.pending_l0);
+        assert!(!window.pending_overlap);
+    }
+
+    #[tokio::test]
+    async fn test_progress_disjoint_l1_window_is_converged() {
+        // Two disjoint level-1 files need no rewrite, so an idle region reports
+        // full progress for the window.
+        let region = compaction_region_with_ssts(
+            [
+                new_file_handle_with_size_and_sequence(FileId::random(), 0, 10, 1, 1, 100)
+                    .meta_ref()
+                    .clone(),
+                new_file_handle_with_size_and_sequence(FileId::random(), 20, 30, 1, 2, 100)
+                    .meta_ref()
+                    .clone(),
+            ],
+            Duration::from_secs(3600),
+        )
+        .await;
+        let progress = sample_window_progress(
+            region.region_id,
+            &region.region_options,
+            Some(Duration::from_secs(1)),
+            region.current_version.ssts.levels(),
+            &primary_key_mapper_for_test(),
+            TimeToLive::Forever,
+            Timestamp::new_millisecond(1_000),
+        );
+        assert_eq!(1, progress.len());
+        assert_eq!(0, progress[0].pending_files);
+        assert_eq!(2, progress[0].total_files);
+    }
+
+    #[tokio::test]
+    async fn test_progress_moving_active_window_follows_sequence() {
+        // A backfill writes the older window last, so TWCS treats it as active.
+        let region = compaction_region_with_ssts(
+            [
+                new_file_handle_with_size_and_sequence(FileId::random(), 0, 999, 0, 10, 100)
+                    .meta_ref()
+                    .clone(),
+                new_file_handle_with_size_and_sequence(FileId::random(), 2_000, 2_999, 0, 1, 100)
+                    .meta_ref()
+                    .clone(),
+            ],
+            Duration::from_secs(3600),
+        )
+        .await;
+        let progress = sample_window_progress(
+            region.region_id,
+            &region.region_options,
+            Some(Duration::from_secs(1)),
+            region.current_version.ssts.levels(),
+            &primary_key_mapper_for_test(),
+            TimeToLive::Forever,
+            Timestamp::new_millisecond(3_000),
+        );
+        let active = progress
+            .iter()
+            .find(|window| window.state == ProgressWindowState::Active)
+            .expect("one active window");
+        assert_eq!(0, active.window);
+        let other = progress
+            .iter()
+            .find(|window| window.state != ProgressWindowState::Active)
+            .expect("one historical window");
+        assert_eq!(Some(2), Some(other.window));
     }
 
     #[test]

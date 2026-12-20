@@ -1,0 +1,132 @@
+-- Layout progress of the compaction windows and series index buckets.
+-- The table reports how many bytes of the installed SST layout already broke no
+-- compaction rule, so it can stay below 1.0 while no compaction is runnable.
+DESC TABLE information_schema.compaction_progress;
+
++----------------------+---------------------+-----+------+---------+---------------+
+| Column               | Type                | Key | Null | Default | Semantic Type |
++----------------------+---------------------+-----+------+---------+---------------+
+| region_id            | UInt64              |     | NO   |         | FIELD         |
+| table_id             | UInt32              |     | NO   |         | FIELD         |
+| node_id              | UInt64              |     | YES  |         | FIELD         |
+| kind                 | String              |     | NO   |         | FIELD         |
+| window_start         | TimestampNanosecond |     | YES  |         | FIELD         |
+| window_end           | TimestampNanosecond |     | YES  |         | FIELD         |
+| window_seconds       | Int64               |     | NO   |         | FIELD         |
+| window_state         | String              |     | NO   |         | FIELD         |
+| total_files          | UInt64              |     | NO   |         | FIELD         |
+| total_bytes          | UInt64              |     | NO   |         | FIELD         |
+| l0_files             | UInt64              |     | NO   |         | FIELD         |
+| l0_bytes             | UInt64              |     | NO   |         | FIELD         |
+| l1_files             | UInt64              |     | NO   |         | FIELD         |
+| l1_bytes             | UInt64              |     | NO   |         | FIELD         |
+| pending_files        | UInt64              |     | NO   |         | FIELD         |
+| pending_bytes        | UInt64              |     | NO   |         | FIELD         |
+| compaction_progress  | Float64             |     | NO   |         | FIELD         |
+| converged            | Boolean             |     | NO   |         | FIELD         |
+| pending_reason       | String              |     | NO   |         | FIELD         |
+| is_compacting        | Boolean             |     | YES  |         | FIELD         |
+| region_role          | String              |     | NO   |         | FIELD         |
+| window_start_seconds | Int64               |     | NO   |         | FIELD         |
++----------------------+---------------------+-----+------+---------+---------------+
+
+-- An unknown region has no rows, and constant projections keep the row count.
+SELECT count(*) FROM information_schema.compaction_progress WHERE region_id = 18446744073709551615;
+
++----------+
+| count(*) |
++----------+
+| 0        |
++----------+
+
+SELECT 1 FROM information_schema.compaction_progress WHERE region_id = 18446744073709551615;
+
++----------+
+| Int64(1) |
++----------+
++----------+
+
+CREATE TABLE progress_demo (
+    host STRING,
+    ts TIMESTAMP TIME INDEX,
+    val DOUBLE,
+);
+
+Affected Rows: 0
+
+INSERT INTO progress_demo VALUES ('a', 1000, 1.0);
+
+Affected Rows: 1
+
+ADMIN FLUSH_TABLE('progress_demo');
+
++------------------------------------+
+| ADMIN FLUSH_TABLE('progress_demo') |
++------------------------------------+
+| 0                                  |
++------------------------------------+
+
+INSERT INTO progress_demo VALUES ('b', 2000, 2.0);
+
+Affected Rows: 1
+
+ADMIN FLUSH_TABLE('progress_demo');
+
++------------------------------------+
+| ADMIN FLUSH_TABLE('progress_demo') |
++------------------------------------+
+| 0                                  |
++------------------------------------+
+
+-- SQLNESS SLEEP 2s
+-- Level-0 files of the active window are pending until they are merged, even
+-- though a single flush alone cannot reach the merge trigger.
+SELECT kind,
+       window_seconds > 0 AS has_window,
+       window_state,
+       total_files >= 2 AS at_least_two,
+       l0_files >= 2 AS has_l0,
+       pending_files = l0_files AS all_l0_pending,
+       pending_reason,
+       converged
+FROM information_schema.compaction_progress
+WHERE table_id = (SELECT table_id FROM information_schema.tables
+                  WHERE table_schema = 'public' AND table_name = 'progress_demo')
+  AND kind = 'sample';
+
++--------+------------+--------------+--------------+--------+----------------+----------------+-----------+
+| kind   | has_window | window_state | at_least_two | has_l0 | all_l0_pending | pending_reason | converged |
++--------+------------+--------------+--------------+--------+----------------+----------------+-----------+
+| sample | true       | active       | true         | true   | true           | l0_merge       | false     |
++--------+------------+--------------+--------------+--------+----------------+----------------+-----------+
+
+-- A strict-window merge rewrites the window into one level-1 file.
+ADMIN COMPACT_TABLE(
+    'progress_demo',
+    'strict_window',
+    'window=3600,start_time=1970-01-01T00:00:00Z,end_time=1970-01-01T01:00:00Z'
+);
+
++------------------------------------------------------------------------------------------------------------------------------------+
+| ADMIN COMPACT_TABLE('progress_demo', 'strict_window', 'window=3600,start_time=1970-01-01T00:00:00Z,end_time=1970-01-01T01:00:00Z') |
++------------------------------------------------------------------------------------------------------------------------------------+
+| 0                                                                                                                                  |
++------------------------------------------------------------------------------------------------------------------------------------+
+
+-- SQLNESS SLEEP 2s
+SELECT kind, window_state, l0_files, pending_files, pending_reason, converged, compaction_progress
+FROM information_schema.compaction_progress
+WHERE table_id = (SELECT table_id FROM information_schema.tables
+                  WHERE table_schema = 'public' AND table_name = 'progress_demo')
+  AND kind = 'sample';
+
++--------+--------------+----------+---------------+----------------+-----------+---------------------+
+| kind   | window_state | l0_files | pending_files | pending_reason | converged | compaction_progress |
++--------+--------------+----------+---------------+----------------+-----------+---------------------+
+| sample | active       | 0        | 0             | none           | true      | 1.0                 |
++--------+--------------+----------+---------------+----------------+-----------+---------------------+
+
+DROP TABLE progress_demo;
+
+Affected Rows: 0
+

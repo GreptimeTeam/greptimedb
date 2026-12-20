@@ -73,6 +73,21 @@ SELECT data_length, index_length, avg_row_length, table_rows FROM INFORMATION_SC
 |<NUM>|<NUM>|<NUM>|<NUM>|
 +-------------+--------------+----------------+------------+
 
+-- Layout progress is either unknown or a share in [0, 1]; it describes the
+-- installed layout, so it can stay below 1 while no compaction is runnable.
+SELECT compaction_progress IS NULL
+       OR (compaction_progress >= 0.0 AND compaction_progress <= 1.0) AS progress_in_range
+FROM INFORMATION_SCHEMA.REGION_STATISTICS WHERE table_id
+IN (SELECT TABLE_ID FROM INFORMATION_SCHEMA.TABLES WHERE table_name = 'test' and table_schema = 'public');
+
++-------------------+
+| progress_in_range |
++-------------------+
+| true              |
+| true              |
+| true              |
++-------------------+
+
 DROP TABLE test;
 
 Affected Rows: 0

@@ -144,6 +144,7 @@ impl InformationExtension for StandaloneInformationExtension {
                     min_timestamp: region_stat.min_timestamp,
                     max_timestamp: region_stat.max_timestamp,
                     has_pending_tails: region_stat.has_pending_tails,
+                    compaction_progress: region_stat.compaction_progress.map(Into::into),
                 }
             })
             .collect::<Vec<_>>();

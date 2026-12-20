@@ -133,6 +133,8 @@ pub const INFORMATION_SCHEMA_USER_PRIVILEGES_TABLE_ID: u32 = 48;
 pub const INFORMATION_SCHEMA_PROCESSLIST_TABLE_ID: u32 = 49;
 /// Id for information_schema.compaction_tasks.
 pub const INFORMATION_SCHEMA_COMPACTION_TASKS_TABLE_ID: u32 = 50;
+/// Id for information_schema.compaction_progress.
+pub const INFORMATION_SCHEMA_COMPACTION_PROGRESS_TABLE_ID: u32 = 51;
 
 // ----- End of information_schema tables -----
 

@@ -63,3 +63,6 @@ pub const PROCESSLIST: &str = "processlist";
 
 /// Live compaction tasks.
 pub const COMPACTION_TASKS: &str = "compaction_tasks";
+
+/// Layout progress of the compaction windows and series index buckets.
+pub const COMPACTION_PROGRESS: &str = "compaction_progress";

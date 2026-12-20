@@ -14,6 +14,7 @@
 
 mod cluster_info;
 pub mod columns;
+mod compaction_progress;
 mod compaction_tasks;
 pub mod flow_statistics;
 pub mod flows;
@@ -61,6 +62,7 @@ use paste::paste;
 use process_list::InformationSchemaProcessList;
 use region_info::InformationSchemaRegionInfo;
 use session::context::QueryContextRef;
+use store_api::compaction_progress::CompactionProgressEntry;
 use store_api::compaction_task::CompactionTaskEntry;
 use store_api::metric_engine_consts::{
     MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING, PRIMARY_KEY_ENCODING,
@@ -79,6 +81,7 @@ use crate::CatalogManager;
 use crate::error::Error;
 use crate::process_manager::ProcessManagerRef;
 use crate::system_schema::information_schema::cluster_info::InformationSchemaClusterInfo;
+use crate::system_schema::information_schema::compaction_progress::InformationSchemaCompactionProgress;
 use crate::system_schema::information_schema::compaction_tasks::InformationSchemaCompactionTasks;
 use crate::system_schema::information_schema::flow_statistics::InformationSchemaFlowStatistics;
 use crate::system_schema::information_schema::flows::InformationSchemaFlows;
@@ -315,6 +318,9 @@ impl InformationSchemaProvider {
             COMPACTION_TASKS => Some(Arc::new(InformationSchemaCompactionTasks::new(
                 self.catalog_manager.clone(),
             )) as _),
+            COMPACTION_PROGRESS => Some(Arc::new(InformationSchemaCompactionProgress::new(
+                self.catalog_manager.clone(),
+            )) as _),
             REGION_INFO => Some(Arc::new(InformationSchemaRegionInfo::new(
                 self.catalog_manager.clone(),
             )) as _),
@@ -383,6 +389,7 @@ impl InformationSchemaProvider {
                 PROCEDURE_INFO,
                 REGION_STATISTICS,
                 COMPACTION_TASKS,
+                COMPACTION_PROGRESS,
                 REGION_INFO,
                 SSTS_MANIFEST,
                 SSTS_STORAGE,
@@ -590,6 +597,8 @@ pub struct DatanodeInspectRequest {
 pub enum DatanodeInspectKind {
     /// Live compaction cycles.
     CompactionTasks,
+    /// Layout progress of compaction windows and series index buckets.
+    CompactionProgress,
     /// List SST entries recorded in manifest
     SstManifest,
     /// List SST entries discovered in storage layer
@@ -605,6 +614,9 @@ impl DatanodeInspectRequest {
     pub fn build_plan(self) -> std::result::Result<LogicalPlan, DataFusionError> {
         match self.kind {
             DatanodeInspectKind::CompactionTasks => CompactionTaskEntry::build_plan(self.scan),
+            DatanodeInspectKind::CompactionProgress => {
+                CompactionProgressEntry::build_plan(self.scan)
+            }
             DatanodeInspectKind::SstManifest => ManifestSstEntry::build_plan(self.scan),
             DatanodeInspectKind::SstStorage => StorageSstEntry::build_plan(self.scan),
             DatanodeInspectKind::SstIndexMeta => PuffinIndexMetaEntry::build_plan(self.scan),
@@ -789,11 +801,11 @@ mod tests {
             // An extension replacing a built-in supplies the replacement table's scope.
             let provider = provider.with_extra_table_factories(factories.clone());
             let expected_count =
-                45 + usize::from(with_process_manager) + usize::from(cfg!(feature = "enterprise"))
+                46 + usize::from(with_process_manager) + usize::from(cfg!(feature = "enterprise"))
                     - if catalog == DEFAULT_CATALOG_NAME {
                         0
                     } else {
-                        9
+                        10
                     };
             assert_eq!(provider.tables().len(), expected_count);
             for (name, table) in provider.tables() {

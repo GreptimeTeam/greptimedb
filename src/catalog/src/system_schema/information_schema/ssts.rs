@@ -296,6 +296,10 @@ mod tests {
                 DatanodeInspectKind::CompactionTasks,
                 store_api::compaction_task::CompactionTaskEntry::schema(),
             ),
+            (
+                DatanodeInspectKind::CompactionProgress,
+                store_api::compaction_progress::CompactionProgressEntry::schema(),
+            ),
             (DatanodeInspectKind::SstManifest, ManifestSstEntry::schema()),
             (DatanodeInspectKind::SstStorage, StorageSstEntry::schema()),
             (
