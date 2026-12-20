@@ -938,8 +938,10 @@ mod tests {
 
     use super::*;
     use crate::memtable::bulk::BulkMemtableBuilder;
+    use crate::memtable::simple_bulk_memtable::SimpleBulkMemtable;
     use crate::memtable::time_series::TimeSeriesMemtableBuilder;
     use crate::memtable::{IterBuilder, RangesOptions};
+    use crate::region::options::MergeMode;
     use crate::test_util::memtable_util::{self, collect_iter_timestamps};
 
     #[test]
@@ -1196,10 +1198,31 @@ mod tests {
             starts.sort_unstable();
             (starts, partitions.num_rows())
         };
-        assert_eq!((vec![0, 5000], 4), write(&[0, 1, 2, 5000]));
-        assert_eq!((vec![0, 1000, 5000], 6), write(&[1, 1000]));
+        assert_eq!((vec![0, 3000], 4), write(&[0, 1, 2, 3000]));
+        assert_eq!((vec![0, 1000, 3000], 6), write(&[1, 1000]));
         // Existing partitions without any of the rows take none.
-        assert_eq!((vec![0, 1000, 5000], 8), write(&[3, 5001]));
+        assert_eq!((vec![0, 1000, 3000], 8), write(&[3, 3001]));
+    }
+
+    #[test]
+    fn test_failed_install_fails_the_writes_of_its_parts() {
+        let metadata = memtable_util::metadata_for_test();
+        let memtable = SimpleBulkMemtable::new(0, metadata, None, false, MergeMode::LastRow);
+        // The memtable finds no timestamps in this part.
+        let part = BulkPart {
+            batch: RecordBatch::new_empty(Arc::new(Schema::empty())),
+            min_timestamp: 0,
+            max_timestamp: 0,
+            sequence: 0,
+            min_sequence: 0,
+            timestamp_index: 0,
+            raw_data: None,
+        };
+        let failing: SplitParts = smallvec![(Arc::new(memtable) as MemtableRef, part)];
+        let mut prepared = PreparedWrites(vec![(2, Ok(failing)), (1, Ok(SplitParts::new()))]);
+        prepared.install();
+        let failed = prepared.into_errors().map(|err| err.is_some());
+        assert_eq!(vec![true, true, false], failed.collect::<Vec<_>>());
     }
 
     #[test]
