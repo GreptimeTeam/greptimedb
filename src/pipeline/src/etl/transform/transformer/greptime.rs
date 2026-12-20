@@ -79,7 +79,10 @@ fn decode_f64_bits(value: &VrlValue) -> Option<f64> {
     if bits.len() != 16 {
         return None;
     }
-    u64::from_str_radix(bits, 16).ok().map(f64::from_bits)
+    u64::from_str_radix(bits, 16)
+        .ok()
+        .map(f64::from_bits)
+        .filter(|v| v.is_nan())
 }
 
 /// Row with potentially designated table suffix.
@@ -1189,6 +1192,46 @@ transform:
             return Err("expected float64 reading".into());
         };
         assert_eq!(value.to_bits(), stale_nan.to_bits());
+        Ok(())
+    }
+
+    #[test]
+    fn test_encoded_prometheus_finite_f64_remains_string()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let pipeline = parse(&Content::Yaml(
+            r#"
+version: 2
+transform:
+  - field: greptime_timestamp
+    type: epoch, millisecond
+    index: timestamp
+  - field: reading
+    type: string
+"#,
+        ))?;
+        let (pipeline, mut schema_info, pipeline_definition, pipeline_params) =
+            setup_pipeline!(pipeline);
+        let pipeline_context =
+            PipelineContext::new(&pipeline_definition, &pipeline_params, Channel::Prometheus);
+        let encoded = encode_f64_bits(1.0);
+        let input = VrlValue::Object(BTreeMap::from([
+            (
+                KeyString::from(greptime_timestamp()),
+                VrlValue::Integer(1000),
+            ),
+            (KeyString::from("reading"), encoded),
+        ]));
+
+        let rows = pipeline
+            .exec_mut(input, &pipeline_context, &mut schema_info)?
+            .into_transformed()
+            .ok_or("expected transformed rows")?;
+        assert_eq!(rows.len(), 1);
+        let expected = format!("{ENCODED_F64_BITS_PREFIX}{:016x}", 1.0f64.to_bits());
+        let Some(ValueData::StringValue(reading)) = &rows[0].0.values[1].value_data else {
+            return Err("expected string reading".into());
+        };
+        assert_eq!(reading, &expected);
         Ok(())
     }
 
