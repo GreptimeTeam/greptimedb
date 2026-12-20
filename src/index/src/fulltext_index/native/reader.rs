@@ -14,6 +14,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ops::Range;
 
 use bytes::Bytes;
@@ -26,8 +27,9 @@ use snafu::ResultExt;
 use crate::fulltext_index::error::{DecodeNativeDirectorySnafu, IoSnafu, Result};
 use crate::fulltext_index::native::{
     DIRECT, FOOTER_ADDRESS_BYTES, FOOTER_READ_BYTES, FORMAT_VERSION, FORMAT_VERSION_POSITIONS,
-    MAX_FRAME_BYTES, MODE_LOWERED, MODE_LOWERED_REGULAR, MODE_SENSITIVE, SEPARATOR_FIRST_ID,
-    frame_content, frame_range, invalid, pair_key, read_u32, read_u64, read_varint, take,
+    MAX_FRAME_BYTES, MODE_LOWERED, MODE_LOWERED_REGULAR, MODE_SENSITIVE, NO_PAIRS,
+    SEPARATOR_FIRST_ID, frame_content, frame_range, invalid, pair_key, read_u32, read_u64,
+    read_varint, take,
 };
 
 /// Rows of the words of a phrase that positions are checked against per
@@ -68,7 +70,8 @@ struct PairBounds {
 impl PairBounds {
     fn has(&self, first: &RoaringBitmap, second: &RoaringBitmap) -> bool {
         let (first, second) = (first.len(), second.len());
-        first.min(second) >= u64::from(self.pair_rows)
+        self.common_rows != NO_PAIRS
+            && first.min(second) >= u64::from(self.pair_rows)
             && first.max(second) >= u64::from(self.common_rows)
     }
 }
@@ -76,7 +79,7 @@ impl PairBounds {
 /// Rows of a term in one segment, and their positions if the blob has them.
 pub(super) struct SegmentPosting {
     segment: usize,
-    rows: RoaringBitmap,
+    pub(super) rows: RoaringBitmap,
     positions: Option<Bytes>,
 }
 
@@ -261,7 +264,8 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
 
         // Pairs narrow the candidates of the segments that have them, and
         // decide a phrase of two words.
-        let mut pair_rows = vec![None; pair_keys.len()];
+        // Rows of each distinct pair by segment, looked up when first needed.
+        let mut pair_rows = HashMap::new();
         let mut found = RoaringBitmap::new();
         let mut unchecked = RoaringBitmap::new();
         let mut unchecked_segments = Vec::new();
@@ -280,17 +284,20 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
                 if !bounds.has(&first_rows[segment], &second_rows[segment]) {
                     continue;
                 }
-                if pair_rows[i].is_none() {
-                    let key = pair_key(first, separator, second, false);
-                    let mut rows = self.rows_by_segment(key.as_bytes()).await?;
-                    let key = pair_key(first, separator, second, true);
-                    for posting in self.lookup(key.as_bytes(), false).await? {
-                        let s = posting.segment;
-                        rows[s] = (&first_rows[s] & &second_rows[s]) - posting.rows;
+                let pair = match pair_rows.entry((first, separator, second)) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let key = pair_key(first, separator, second, false);
+                        let mut pair = self.rows_by_segment(key.as_bytes()).await?;
+                        let key = pair_key(first, separator, second, true);
+                        for posting in self.lookup(key.as_bytes(), false).await? {
+                            let s = posting.segment;
+                            pair[s] = (&first_rows[s] & &second_rows[s]) - posting.rows;
+                        }
+                        entry.insert(pair)
                     }
-                    pair_rows[i] = Some(rows);
-                }
-                rows &= &pair_rows[i].as_ref().unwrap()[segment];
+                };
+                rows &= &pair[segment];
                 decided |= words.len() == 2;
             }
             if decided || rows.is_empty() {
@@ -318,8 +325,11 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
         let separator_end = SEPARATOR_FIRST_ID + index.separator_ids.len() as u32;
         let mut occurrences_of = Vec::with_capacity(distinct.len());
         for word in &distinct {
-            let mut postings = self.lookup(word.as_bytes(), true).await?;
-            postings.retain(|posting| unchecked_segments.contains(&posting.segment));
+            let postings = self
+                .lookup_in(word.as_bytes(), true, |segment| {
+                    unchecked_segments.contains(&segment)
+                })
+                .await?;
             occurrences_of.push(occurrences(&postings, &unchecked, separator_end)?);
         }
         for (k, row) in unchecked.iter().enumerate() {
@@ -360,9 +370,22 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
         term: &[u8],
         with_positions: bool,
     ) -> Result<Vec<SegmentPosting>> {
+        self.lookup_in(term, with_positions, |_| true).await
+    }
+
+    /// Like [`Self::lookup`], in the segments `segments` accepts.
+    async fn lookup_in(
+        &self,
+        term: &[u8],
+        with_positions: bool,
+        segments: impl Fn(usize) -> bool,
+    ) -> Result<Vec<SegmentPosting>> {
         let positions = self.positions.as_ref().filter(|_| with_positions);
         let mut postings = Vec::new();
         for (segment, directory) in self.directories.iter().enumerate() {
+            if !segments(segment) {
+                continue;
+            }
             // A block is keyed by its last term, so the first key at or after
             // `term` names the only frame that can hold it.
             let mut stream = directory.range().ge(term).into_stream();

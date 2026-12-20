@@ -552,6 +552,11 @@ async fn pairs_decide_two_word_phrases() {
             .unwrap(),
         RoaringBitmap::from_iter([0, 1])
     );
+    // `full error` is in every row with both words: an empty complement,
+    // unlike a pair that no row has.
+    let complement = pair_key("full", " ", "error", true);
+    let postings = reader.lookup(complement.as_bytes(), false).await.unwrap();
+    assert!(postings.len() == 1 && postings[0].rows.is_empty());
     assert!(
         reader
             .find(pair_key("disk", " ", "full", false))
@@ -604,6 +609,30 @@ async fn pairs_decide_two_word_phrases() {
     assert_eq!(
         reader.phrase("error code").await.unwrap(),
         Some(RoaringBitmap::from_iter([0, 9]))
+    );
+    reader.max_walk_rows_per_candidate = 0;
+    assert_eq!(reader.phrase("error code").await.unwrap(), None);
+
+    // A segment whose pairs exceed their budget has none.
+    let mut writer = NativeIndexWriter::with_positions(false, MAX_TERM_BUDGET);
+    writer.common_terms = 1;
+    writer.pair_min_rows = 3;
+    writer.pair_budget = 0;
+    for text in texts {
+        writer.push(text).unwrap();
+    }
+    let blob = writer.finish().unwrap();
+    let mut reader = NativeIndexReader::open(&blob, texts.len()).await.unwrap();
+    assert!(
+        reader
+            .find(pair_key("error", " ", "code", false))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        reader.phrase("error code").await.unwrap(),
+        Some(RoaringBitmap::from_iter([0]))
     );
     reader.max_walk_rows_per_candidate = 0;
     assert_eq!(reader.phrase("error code").await.unwrap(), None);

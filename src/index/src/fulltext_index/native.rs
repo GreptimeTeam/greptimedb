@@ -71,7 +71,8 @@
 //! `common rows`. It then holds at most one of two terms keyed by
 //! [`pair_key`]: the rows of the pair, or the rows that have both words but
 //! not the pair. With neither, no row of the segment has the pair. Pair terms
-//! have no positions.
+//! have no positions. A segment whose pairs were not indexed stores
+//! [`NO_PAIRS`] as its common rows.
 
 mod reader;
 mod writer;
@@ -105,6 +106,7 @@ const SEPARATOR_OVERLAP: u32 = 1;
 const SEPARATOR_FIRST_ID: u32 = 2;
 const MAX_SEPARATOR_BYTES: usize = 32;
 const MAX_SEPARATORS: usize = (1 << 16) - SEPARATOR_FIRST_ID as usize;
+const NO_PAIRS: u32 = u32::MAX;
 
 const MODE_LOWERED: u8 = 0;
 const MODE_SENSITIVE: u8 = 1;
