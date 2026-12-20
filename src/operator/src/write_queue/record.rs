@@ -1497,7 +1497,7 @@ pub(crate) mod tests {
     fn test_unmeasurable_record_retains_request_and_releases_on_last_handle() {
         let mut record = record_with_charge(RecordCharge::Unmeasurable);
         let request_weak =
-            Arc::downgrade(&record.request.as_ref().expect("record owns its request"));
+            Arc::downgrade(record.request.as_ref().expect("record owns its request"));
         assert_eq!(record.exclusive_bytes(), None);
         assert_eq!(record.record_bytes(), None);
         assert!(record.shared_charges().is_empty());
