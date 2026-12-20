@@ -495,6 +495,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_cancelling_wait_does_not_change_completion_state() {
+        let budget = MemoryBudget::new(u64::MAX, 4);
+        let (entry, handle) = completion_entry(&budget);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let wake_flag = Arc::new(WakeFlag(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&wake_flag));
+
+        let mut wait = Box::pin(handle.wait(deadline));
+        assert_eq!(poll_wait(wait.as_mut(), &waker), Poll::Pending);
+        drop(wait);
+
+        entry
+            .settle(FinalSettlement::Applied)
+            .expect("cancelled wait must not settle the entry");
+        assert_eq!(
+            handle.wait(deadline).await,
+            CompletionWait::Settled(FinalSettlement::Applied)
+        );
+    }
+
+    #[tokio::test]
     async fn test_wait_observes_settlement_published_between_observe_and_wait() {
         let budget = MemoryBudget::new(u64::MAX, 4);
         let (entry, handle) = completion_entry(&budget);
