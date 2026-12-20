@@ -25,7 +25,7 @@ use store_api::storage::SequenceNumber;
 
 use crate::error::Result;
 use crate::memtable::bulk::part::BulkPart;
-use crate::memtable::time_partition::{PartTimeRange, TimePartitions};
+use crate::memtable::time_partition::{PartTimeRange, TimePartitions, whole_seconds};
 use crate::memtable::{KeyValues, MemtableBuilderRef, MemtableId, MemtableRef};
 
 /// A version of current memtables in a region.
@@ -110,6 +110,7 @@ impl MemtableVersion {
         metadata: &RegionMetadataRef,
         time_window: Option<Duration>,
     ) -> Result<Option<MemtableVersion>> {
+        let time_window = time_window.map(whole_seconds);
         if self.mutable.is_empty() {
             // No need to freeze the mutable memtable, but we need to check the time window.
             if Some(self.mutable.part_duration()) == time_window {
@@ -336,6 +337,20 @@ mod tests {
     use super::*;
     use crate::memtable::time_series::TimeSeriesMemtableBuilder;
     use crate::test_util::memtable_util;
+
+    #[test]
+    fn test_freeze_empty_mutable() {
+        let metadata = memtable_util::metadata_for_test();
+        let builder = Arc::new(TimeSeriesMemtableBuilder::default());
+        // The time partitions take a whole second.
+        let window = Some(Duration::from_millis(1500));
+        let partitions = TimePartitions::new(metadata.clone(), builder, 0, window);
+        let version = MemtableVersion::new(partitions);
+        assert!(version.freeze_mutable(&metadata, window).unwrap().is_none());
+        let window = Some(Duration::from_secs(2));
+        let version = version.freeze_mutable(&metadata, window).unwrap().unwrap();
+        assert_eq!(Duration::from_secs(2), version.mutable.part_duration());
+    }
 
     #[test]
     fn test_skip_wal_writes_follow_memtable_lifecycle() {

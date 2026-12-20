@@ -30,7 +30,6 @@ use datatypes::arrow::array::{
 };
 use datatypes::arrow::buffer::{BooleanBuffer, MutableBuffer};
 use datatypes::arrow::datatypes::{DataType, Int64Type, SchemaRef};
-use itertools::Itertools;
 use mito_codec::key_values::KeyValue;
 use mito_codec::row_converter::{PrimaryKeyCodec, build_primary_key_codec};
 use smallvec::{SmallVec, smallvec};
@@ -292,8 +291,7 @@ impl TimePartitions {
     pub(crate) fn partition_start(&self, kvs: &KeyValues) -> Option<Timestamp> {
         // Safety: We checked the schema in the write request.
         let timestamp = |kv: KeyValue| kv.timestamp().try_into_timestamp().unwrap().unwrap();
-        let (min, max) = kvs.iter().map(timestamp).minmax().into_option()?;
-        self.common_partition_start(min, max)
+        self.common_partition_start(kvs.iter().map(timestamp))
     }
 
     /// Returns the start of the time partition of the part if all of its rows are in the same one.
@@ -301,14 +299,19 @@ impl TimePartitions {
         let time_index = &self.metadata.time_index_column().column_schema;
         // Safety: The time index is a timestamp column.
         let time_type = time_index.data_type.as_timestamp().unwrap();
-        let min = time_type.create_timestamp(part.min_timestamp);
-        let max = time_type.create_timestamp(part.max_timestamp);
-        self.common_partition_start(min, max)
+        let bounds = [part.min_timestamp, part.max_timestamp];
+        self.common_partition_start(bounds.into_iter().map(|ts| time_type.create_timestamp(ts)))
     }
 
-    fn common_partition_start(&self, min: Timestamp, max: Timestamp) -> Option<Timestamp> {
-        let start = partition_start_timestamp(min, self.part_duration)?;
-        (partition_start_timestamp(max, self.part_duration) == Some(start)).then_some(start)
+    fn common_partition_start(
+        &self,
+        mut timestamps: impl Iterator<Item = Timestamp>,
+    ) -> Option<Timestamp> {
+        let start = partition_start_timestamp(timestamps.next()?, self.part_duration)?;
+        let range = PartTimeRange::from_start_duration(start, self.part_duration)?;
+        timestamps
+            .all(|ts| range.contains_timestamp(ts))
+            .then_some(start)
     }
 
     /// Converts mutations into one part, which is split by time partition. A mutation that can't be
@@ -825,9 +828,10 @@ impl TimePartitions {
     }
 }
 
-/// Partitions start at whole seconds, so their duration is a whole number of seconds and at least one.
-fn whole_seconds(duration: Duration) -> Duration {
-    Duration::from_secs(duration.as_secs().max(1))
+/// Returns the duration of the time partitions for a time window. They start at whole seconds, so it
+/// is a whole number of seconds and at least one. It also fits in an `i64`.
+pub(crate) fn whole_seconds(time_window: Duration) -> Duration {
+    Duration::from_secs(time_window.as_secs().clamp(1, i64::MAX as u64))
 }
 
 /// Computes the start timestamp of the partition for `ts`.
@@ -1238,18 +1242,23 @@ mod tests {
     fn test_part_duration_is_whole_seconds() {
         let metadata = memtable_util::metadata_for_test();
         let builder = Arc::new(BulkMemtableBuilder::default());
-        for (millis, expected) in [(0, 1), (500, 1), (1500, 1), (2000, 2)] {
-            let part_duration = Some(Duration::from_millis(millis));
+        let write = |window: Duration| {
             let partitions =
-                TimePartitions::new(metadata.clone(), builder.clone(), 0, part_duration);
+                TimePartitions::new(metadata.clone(), builder.clone(), 0, Some(window));
+            let forked = partitions.fork(&metadata, Some(window));
+            assert_eq!(partitions.part_duration(), forked.part_duration());
             let kvs = memtable_util::build_key_values(&metadata, "a".into(), 0, &[1200, 2200], 0);
-            partitions.write(&kvs).unwrap();
-            assert_eq!(2, partitions.num_rows());
-            let forked = partitions.fork(&metadata, part_duration);
-            for partitions in [partitions, forked] {
-                assert_eq!(Duration::from_secs(expected), partitions.part_duration());
-            }
-        }
+            let schema = partitions.bulk_schema().unwrap();
+            let errors = partitions.prepare_mutations(&[kvs], schema).install();
+            let num_errors = errors.flatten().count();
+            (partitions.part_duration().as_secs(), num_errors)
+        };
+        assert_eq!((1, 0), write(Duration::ZERO));
+        assert_eq!((1, 0), write(Duration::from_millis(500)));
+        assert_eq!((1, 0), write(Duration::from_millis(1500)));
+        assert_eq!((2, 0), write(Duration::from_secs(2)));
+        // No time partition can be so long.
+        assert_eq!((i64::MAX as u64, 1), write(Duration::MAX));
     }
 
     /// A single write installs the rows of each partition before it creates the next one.
@@ -1265,11 +1274,29 @@ mod tests {
         // No time partition can hold the last timestamp.
         partitions.write(&kvs(&[1, i64::MAX])).unwrap_err();
         assert_eq!(2, partitions.num_rows());
-        // The parts of a batch only enter the memtables once all rows have a partition.
-        let schema = partitions.bulk_schema().unwrap();
-        let prepared = partitions.prepare_mutations(&[kvs(&[2, i64::MAX])], schema);
-        assert!(prepared.install().all(|err| err.is_some()));
-        assert_eq!(2, partitions.num_rows());
+    }
+
+    /// The parts of a batch only enter the memtables once all rows have a partition.
+    #[test]
+    fn test_failed_write_of_a_batch_leaves_an_empty_partition() {
+        let metadata = memtable_util::metadata_for_test();
+        let builder = Arc::new(BulkMemtableBuilder::default());
+        let partitions = TimePartitions::new(metadata.clone(), builder, 0, None);
+        let write = |timestamps: &[i64]| {
+            let kvs = memtable_util::build_key_values(&metadata, "a".into(), 0, timestamps, 0);
+            let prepared = partitions.prepare_mutations(&[kvs], partitions.bulk_schema().unwrap());
+            let failed = prepared.install().map(|err| err.is_some());
+            failed.collect::<Vec<_>>()
+        };
+        assert_eq!(vec![true], write(&[0, i64::MAX]));
+        assert!(partitions.is_empty());
+        let [empty] = &partitions.list_partitions()[..] else {
+            panic!("expects one partition");
+        };
+        // A later write uses the same partition.
+        assert_eq!(vec![false], write(&[0]));
+        assert_eq!(1, partitions.num_partitions());
+        assert_eq!(1, empty.memtable.stats().num_rows);
     }
 
     #[test]

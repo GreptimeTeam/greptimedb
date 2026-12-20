@@ -621,33 +621,54 @@ async fn convert_and_install(
     in_order: bool,
 ) -> Vec<Option<Arc<Error>>> {
     let mut errors = vec![None; writes.len()];
-    let to_group = mutable.clone();
-    let (positions, groups) = common_runtime::spawn_blocking_global(move || {
-        group_writes(writes, &metadata, to_group.partitions())
-    })
-    .await
-    .unwrap();
+    let (positions, groups) = if let Some(num_rows) = rows_to_share(&writes, &metadata) {
+        let mutable = mutable.clone();
+        common_runtime::spawn_blocking_global(move || {
+            group_writes(writes, num_rows, mutable.partitions())
+        })
+        .await
+        .unwrap()
+    } else {
+        separate_groups(writes)
+    };
 
     let prepare = move |group| match group {
         Group::Mutations(group) => mutable.partitions().prepare_mutations(&group, &bulk_schema),
         Group::Bulk(part) => mutable.partitions().prepare_bulk(part),
     };
-    let results = if in_order {
-        let prepared = run_all(groups, prepare).await;
-        common_runtime::spawn_blocking_global(move || {
-            let results = prepared.into_iter().flat_map(PreparedWrites::install);
-            results.collect::<Vec<_>>()
-        })
-        .await
-        .unwrap()
-    } else {
-        let write = move |group| prepare(group).install().collect::<Vec<_>>();
-        run_all(groups, write).await.into_iter().flatten().collect()
-    };
+    let install = |prepared: PreparedWrites| prepared.install().collect();
+    let results = prepare_and_install(groups, in_order, prepare, install).await;
     for (position, err) in positions.into_iter().zip(results) {
         errors[position] = err;
     }
     errors
+}
+
+/// Calls `prepare` with each item concurrently and `install` with each outcome. If `in_order` is
+/// true, it installs in the order of the items, once all are ready. Returns the results in the order
+/// of the items.
+async fn prepare_and_install<T, P, R>(
+    items: Vec<T>,
+    in_order: bool,
+    prepare: impl Fn(T) -> P + Clone + Send + 'static,
+    install: impl Fn(P) -> Vec<R> + Clone + Send + 'static,
+) -> Vec<R>
+where
+    T: Send + 'static,
+    P: Send + 'static,
+    R: Send + 'static,
+{
+    if in_order {
+        let prepared = run_all(items, prepare).await;
+        common_runtime::spawn_blocking_global(move || {
+            prepared.into_iter().flat_map(install).collect()
+        })
+        .await
+        .unwrap()
+    } else {
+        let results = run_all(items, move |item| install(prepare(item))).await;
+        results.into_iter().flatten().collect()
+    }
 }
 
 /// Writes into the memtables in the order of the writes. Returns the same as
@@ -701,8 +722,37 @@ const TARGET_SHARED_TASKS: usize = 8;
 /// Converting more than about this many bytes in one task takes longer than it saves.
 const MAX_SHARED_BYTES: usize = 1024 * 1024;
 
-/// Puts small mutations to the same time partition into one [Group::Mutations]. Returns the
-/// positions of the grouped writes in `writes` and the groups.
+/// Returns the number of rows in small mutations if these may share parts.
+fn rows_to_share(writes: &[Write], metadata: &RegionMetadataRef) -> Option<usize> {
+    let (mut num_small, mut num_rows) = (0, 0);
+    for write in writes {
+        if let Write::Mutation(kvs) = write
+            && kvs.num_rows() < MAX_SHARED_ROWS
+        {
+            num_small += 1;
+            num_rows += kvs.num_rows();
+        }
+    }
+    // JSON2 columns take their type from the rows, so each mutation converts them on its own.
+    let is_json2 = |column: &ColumnMetadata| column.column_schema.data_type.is_json2();
+    let can_share =
+        num_small > MAX_SEPARATE_MUTATIONS && !metadata.column_metadatas.iter().any(is_json2);
+    can_share.then_some(num_rows)
+}
+
+/// Returns the same as [group_writes] if no writes share a part.
+fn separate_groups(writes: Vec<Write>) -> (Vec<usize>, Vec<Group>) {
+    let group = |write| match write {
+        Write::Mutation(kvs) => Group::Mutations(vec![kvs]),
+        Write::Bulk(part) => Group::Bulk(part),
+    };
+    let positions = (0..writes.len()).collect();
+    (positions, writes.into_iter().map(group).collect())
+}
+
+/// Puts small mutations to the same time partition into one [Group::Mutations]. The small mutations
+/// have `small_rows` rows in total. Returns the positions of the grouped writes in `writes` and the
+/// groups.
 ///
 /// Converting each mutation alone takes a task per mutation, and a memtable buffers the small parts
 /// and sorts their rows again.
@@ -711,7 +761,7 @@ const MAX_SHARED_BYTES: usize = 1024 * 1024;
 /// rows of several time partitions.
 fn group_writes(
     writes: Vec<Write>,
-    metadata: &RegionMetadataRef,
+    small_rows: usize,
     partitions: &TimePartitions,
 ) -> (Vec<usize>, Vec<Group>) {
     let partition_start = |write: &Write| match write {
@@ -719,32 +769,12 @@ fn group_writes(
         Write::Bulk(part) => partitions.bulk_partition_start(part),
     };
 
-    let (mut num_small, mut small_rows) = (0, 0);
-    for write in &writes {
-        if let Write::Mutation(kvs) = write
-            && kvs.num_rows() < MAX_SHARED_ROWS
-        {
-            num_small += 1;
-            small_rows += kvs.num_rows();
-        }
-    }
-    // JSON2 columns take their type from the rows, so each mutation converts them on its own.
-    let is_json2 = |column: &ColumnMetadata| column.column_schema.data_type.is_json2();
-    let can_share =
-        num_small > MAX_SEPARATE_MUTATIONS && !metadata.column_metadatas.iter().any(is_json2);
-    let starts = can_share.then(|| {
-        writes
-            .iter()
-            .map(partition_start)
-            .collect::<Option<Vec<_>>>()
-    });
-    let Some(starts) = starts.flatten() else {
-        let alone = |write| match write {
-            Write::Mutation(kvs) => Group::Mutations(vec![kvs]),
-            Write::Bulk(part) => Group::Bulk(part),
-        };
-        let positions = (0..writes.len()).collect();
-        return (positions, writes.into_iter().map(alone).collect());
+    let Some(starts) = writes
+        .iter()
+        .map(partition_start)
+        .collect::<Option<Vec<_>>>()
+    else {
+        return separate_groups(writes);
     };
     let mut writes = starts
         .into_iter()
@@ -790,7 +820,7 @@ fn group_writes(
 /// batch.
 fn estimated_bytes(kvs: &KeyValues) -> usize {
     let rows = &kvs.mutation.rows.as_ref().unwrap().rows;
-    let step = rows.len().div_ceil(8).max(1);
+    let step = rows.len().div_ceil(8);
     let samples = rows.iter().step_by(step);
     samples.map(|row| row.encoded_len()).sum::<usize>() * step
 }
@@ -931,8 +961,10 @@ pub(crate) mod test_hooks {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use api::v1::SemanticType;
+    use api::v1::value::ValueData;
     use common_recordbatch::DfRecordBatch;
     use datatypes::arrow::array::{
         ArrayRef, AsArray, Float64Array, Int64Array, StringArray, TimestampMillisecondArray,
@@ -1727,23 +1759,32 @@ mod tests {
         assert_eq!([Some(1), None, Some(1), None, Some(2)], written[..]);
     }
 
-    /// Parts must enter the memtables in order even if the first one is ready last.
     #[tokio::test]
-    async fn test_run_all_keeps_the_order_of_the_items() {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let rx = Arc::new(std::sync::Mutex::new(rx));
-        let results = run_all(vec![0, 1, 2], move |i| {
-            if i == 0 {
-                // Waits until the others are done.
-                let rx = rx.lock().unwrap();
-                rx.recv().unwrap();
-                rx.recv().unwrap();
-            } else {
-                tx.send(()).unwrap();
-            }
-            i
-        });
-        assert_eq!(vec![0, 1, 2], results.await);
+    async fn test_prepare_and_install() {
+        for in_order in [false, true] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let rx = Arc::new(std::sync::Mutex::new(rx));
+            let installed = rx.clone();
+            // Item 1 waits until the others are installed, which must not happen if `in_order`.
+            let wait = Duration::from_millis(if in_order { 100 } else { 10_000 });
+            let prepare = move |item| {
+                let next = || rx.lock().unwrap().recv_timeout(wait).ok();
+                let others = std::iter::from_fn(next).take(if item == 1 { 2 } else { 0 });
+                (item, others.count())
+            };
+            let install = move |(item, others)| {
+                tx.send(item).unwrap();
+                vec![(item, others)]
+            };
+            let results = prepare_and_install(vec![0, 1, 2], in_order, prepare, install).await;
+            let others = if in_order { 0 } else { 2 };
+            assert_eq!(vec![(0, 0), (1, others), (2, 0)], results);
+            let expected = if in_order { vec![0, 1, 2] } else { vec![1] };
+            assert_eq!(
+                expected,
+                installed.lock().unwrap().try_iter().collect::<Vec<_>>()
+            );
+        }
     }
 
     /// Parts that mutations share must also enter the memtables in sequence order.
@@ -1919,7 +1960,10 @@ mod tests {
     fn groups(metadata: &RegionMetadataRef, writes: Vec<Write>) -> Vec<Vec<usize>> {
         let builder = Arc::new(MergingMemtableBuilder);
         let partitions = TimePartitions::new(metadata.clone(), builder, 0, None);
-        let (positions, groups) = group_writes(writes, metadata, &partitions);
+        let (positions, groups) = match rows_to_share(&writes, metadata) {
+            Some(num_rows) => group_writes(writes, num_rows, &partitions),
+            None => separate_groups(writes),
+        };
         let mut positions = positions.into_iter();
         let groups = groups.iter().map(|group| match group {
             Group::Mutations(group) => positions.by_ref().take(group.len()).collect(),
@@ -1966,6 +2010,15 @@ mod tests {
         check(&[2; 5], (0..10).map(|_| mutation("a", 0..2048)).collect());
         let key = "a".repeat(400 * 1024);
         check(&[2; 4], (0..8).map(|_| mutation(&key, 0..1)).collect());
+        // The first row of a mutation may be much smaller than the others.
+        let mut writes = (0..6).map(|_| mutation(&key, 0..3)).collect::<Vec<_>>();
+        for write in &mut writes {
+            if let Write::Mutation(kvs) = write {
+                let rows = &mut kvs.mutation.rows.as_mut().unwrap().rows;
+                rows[0].values[0].value_data = Some(ValueData::StringValue("a".to_string()));
+            }
+        }
+        check(&[1; 6], writes);
     }
 
     /// The writes to a time partition keep their order, but need not be adjacent to share a part.
