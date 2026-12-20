@@ -197,11 +197,12 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
 
         // Repeated words share their postings and occurrences.
         let mut distinct = Vec::with_capacity(words.len());
+        let mut slot_of = HashMap::with_capacity(words.len());
         let slots: Vec<usize> = words
             .iter()
-            .map(|word| {
-                distinct.iter().position(|w| w == word).unwrap_or_else(|| {
-                    distinct.push(*word);
+            .map(|&word| {
+                *slot_of.entry(word).or_insert_with(|| {
+                    distinct.push(word);
                     distinct.len() - 1
                 })
             })
