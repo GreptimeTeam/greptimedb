@@ -21958,6 +21958,661 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
     );
 }
 
+/// Native histogram windows and upper-layer binaries keep their safe instant or window prefix in the
+/// region while the histogram consumer stays on the frontend.
+///
+/// `histogram_quantile(...) * 100`, `1 - histogram_fraction(...)` and a subquery
+/// `max_over_time(histogram_quantile(...)[...])` all sit above a safe histogram instant selection;
+/// `histogram_quantile(0.9, rate(...))`, `topk(1, rate(...))` and `absent(rate(...))` all sit above
+/// a safe regional rate window. Each statement must run that prefix in the region and answer what
+/// the existing plan answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_histogram_windows_and_binaries_keep_their_regional_prefix() {
+    use api::greptime_proto::io::prometheus::write::v2::Histogram;
+    use api::greptime_proto::io::prometheus::write::v2::histogram::{Count, ZeroCount};
+    use axum::body::{Body, to_bytes};
+    use http::Request;
+    use prost::Message;
+    use servers::prom_remote_write::v2::test_util as remote_write_v2;
+    use servers::prom_store::snappy_compress;
+    use tower::ServiceExt;
+
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_histogram_region_prefix",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    let server = crate::test_util::build_test_prom_server(instance.clone(), false, None).build();
+    let router = server.build(server.make_app()).unwrap();
+    for (job, host, first, second) in [("api", "a", 4u64, 8u64), ("web", "b", 4u64, 16u64)] {
+        let request = remote_write_v2::request_with_labels_and_histograms(
+            vec![("__name__", "window_hist"), ("job", job), ("host", host)],
+            [(0i64, first), (60_000, second)]
+                .into_iter()
+                .map(|(timestamp, count)| Histogram {
+                    timestamp,
+                    count: Some(Count::CountInt(count)),
+                    zero_count: Some(ZeroCount::ZeroCountInt(count)),
+                    sum: 2.0 * count as f64,
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post("/v1/prometheus/write")
+                    .header("Content-Encoding", "snappy")
+                    .header(
+                        "Content-Type",
+                        "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                    )
+                    .body(Body::from(
+                        snappy_compress(&request.encode_to_vec()).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            204,
+            "{:?}",
+            to_bytes(response.into_body(), usize::MAX).await.unwrap()
+        );
+    }
+
+    let region_trees = |observer: &NativePlanObserver| {
+        observer
+            .region_plans()
+            .into_iter()
+            .flat_map(|plan| fused_nodes_in_root(&plan))
+            .map(|node| fused_node_tree(&node))
+            .collect::<Vec<_>>()
+    };
+    // (query, marker of the safe regional prefix, whether the answer is a histogram, has rows)
+    for (query, marker, histogram_answer, has_rows) in [
+        (
+            "histogram_quantile(0.9, window_hist) * 100",
+            "Instant:",
+            false,
+            true,
+        ),
+        (
+            "1 - histogram_fraction(0, 1, window_hist)",
+            "Instant:",
+            false,
+            true,
+        ),
+        (
+            "max_over_time(histogram_quantile(0.9, window_hist)[10m:1m])",
+            "Instant:",
+            false,
+            true,
+        ),
+        (
+            "histogram_quantile(0.9, rate(window_hist[5m]))",
+            "Window: rate",
+            false,
+            true,
+        ),
+        (
+            "topk(1, rate(window_hist[5m]))",
+            "Window: rate",
+            true,
+            false,
+        ),
+        (
+            "absent(rate(window_hist[5m]))",
+            "Window: rate",
+            false,
+            false,
+        ),
+    ] {
+        let sql = format!("TQL EVAL (60, 60, '60s') {query}");
+        observer.clear();
+        let native = native_tql_output(&instance, &sql, true).await;
+        let native_rows = if histogram_answer {
+            histogram_label_rows(native).await
+        } else {
+            native_labelled_rows(native)
+                .await
+                .1
+                .into_iter()
+                .map(|(time, labels, value)| {
+                    (
+                        time,
+                        labels
+                            .into_iter()
+                            .map(|(name, value)| format!("{name}={value}"))
+                            .collect::<Vec<_>>(),
+                        value,
+                        value,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let root = observer.root_plan();
+        let frontend_trees = fused_nodes_in_root(&root)
+            .into_iter()
+            .map(|node| fused_node_tree(&node))
+            .collect::<Vec<_>>();
+        let regions = region_trees(&observer);
+        assert!(
+            regions.iter().any(|tree| tree.contains(marker)),
+            "{query}: the region did not evaluate the safe `{marker}` prefix: {regions:?}"
+        );
+        assert!(
+            regions
+                .iter()
+                .all(|tree| tree.contains("Input: raw samples")),
+            "{query}: every regional producer must read the raw scan: {regions:?}"
+        );
+        assert!(
+            frontend_trees
+                .iter()
+                .any(|tree| tree.contains("Input: evaluated samples")),
+            "{query}: the frontend must read the regional frames: {frontend_trees:?}"
+        );
+        assert!(
+            frontend_trees.iter().all(|tree| !tree.contains(marker)),
+            "{query}: the frontend must not repeat the regional prefix: {frontend_trees:?}"
+        );
+        let legacy = native_tql_output(&instance, &sql, false).await;
+        let legacy_rows = if histogram_answer {
+            histogram_label_rows(legacy).await
+        } else {
+            native_labelled_rows(legacy)
+                .await
+                .1
+                .into_iter()
+                .map(|(time, labels, value)| {
+                    (
+                        time,
+                        labels
+                            .into_iter()
+                            .map(|(name, value)| format!("{name}={value}"))
+                            .collect::<Vec<_>>(),
+                        value,
+                        value,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            has_rows,
+            !native_rows.is_empty(),
+            "{query}: unexpected row presence: {native_rows:?}"
+        );
+        assert_eq!(
+            native_rows, legacy_rows,
+            "{query}: native and legacy answers differ"
+        );
+    }
+}
+
+/// `histogram_count` keeps its regional placement over ordinary nullable tags, and stops at the
+/// instant prefix when a metadata label can distinguish stored series.
+///
+/// `quantile(0.5, histogram_count(h))` and `topk(1, histogram_count(h))` reduce the histograms to
+/// floats, and the histogram map keeps empty tag values, so a nullable ordinary tag column still
+/// tells stored series apart. A table whose tags carry `__unit__` cannot make that proof, so the
+/// map stays on the frontend above the regional instant selection. Both routes must agree on every
+/// answer. Each metric writes its own physical table: a shared physical table would acquire a
+/// hidden `__unit__` key column from `count_unit`, which is no longer an ordinary nullable table.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_histogram_count_nullable_tags_keep_the_safe_prefix() {
+    use api::greptime_proto::io::prometheus::write::v2::Histogram;
+    use api::greptime_proto::io::prometheus::write::v2::histogram::{Count, ZeroCount};
+    use axum::body::{Body, to_bytes};
+    use http::Request;
+    use prost::Message;
+    use servers::prom_remote_write::v2::test_util as remote_write_v2;
+    use servers::prom_store::snappy_compress;
+    use tower::ServiceExt;
+
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_histogram_count_nullable",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    let server = crate::test_util::build_test_prom_server(instance.clone(), false, None).build();
+    let router = server.build(server.make_app()).unwrap();
+    for (metric, unit) in [("count_plain", None), ("count_unit", Some("s"))] {
+        for (job, host, count) in [("api", "a", 4u64), ("web", "b", 8u64)] {
+            let mut labels = vec![("__name__", metric), ("job", job), ("host", host)];
+            if let Some(unit) = unit {
+                labels.push(("__unit__", unit));
+            }
+            let request = remote_write_v2::request_with_labels_and_histograms(
+                labels,
+                vec![Histogram {
+                    timestamp: 60_000,
+                    count: Some(Count::CountInt(count)),
+                    zero_count: Some(ZeroCount::ZeroCountInt(count)),
+                    sum: 2.0 * count as f64,
+                    ..Default::default()
+                }],
+            );
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::post(format!("/v1/prometheus/write?physical_table={metric}_phy"))
+                        .header("Content-Encoding", "snappy")
+                        .header(
+                            "Content-Type",
+                            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                        )
+                        .body(Body::from(
+                            snappy_compress(&request.encode_to_vec()).unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                204,
+                "{:?}",
+                to_bytes(response.into_body(), usize::MAX).await.unwrap()
+            );
+        }
+    }
+
+    for (metric, map_in_region) in [("count_plain", true), ("count_unit", false)] {
+        for query in [
+            format!("quantile(0.5, histogram_count({metric}))"),
+            format!("topk(1, histogram_count({metric}))"),
+        ] {
+            let sql = format!("TQL EVAL (60, 60, '60s') {query}");
+            observer.clear();
+            let native = native_tql_output(&instance, &sql, true).await;
+            let native_rows = native_labelled_rows(native).await.1;
+            let root = observer.root_plan();
+            let frontend_trees = fused_nodes_in_root(&root)
+                .into_iter()
+                .map(|node| fused_node_tree(&node))
+                .collect::<Vec<_>>();
+            let regions = observer
+                .region_plans()
+                .into_iter()
+                .flat_map(|plan| fused_nodes_in_root(&plan))
+                .map(|node| fused_node_tree(&node))
+                .collect::<Vec<_>>();
+            assert!(
+                regions
+                    .iter()
+                    .any(|tree| tree.contains("Instant:") && tree.contains("Input: raw samples")),
+                "{query}: the regional instant prefix must run: {regions:?}"
+            );
+            if map_in_region {
+                assert!(
+                    regions.iter().any(|tree| tree.contains("histogram_count")),
+                    "{query}: the nullable ordinary key keeps `histogram_count` regional: {regions:?}"
+                );
+                assert!(
+                    frontend_trees
+                        .iter()
+                        .all(|tree| !tree.contains("histogram_count")),
+                    "{query}: the frontend must not repeat `histogram_count`: {frontend_trees:?}"
+                );
+            } else {
+                assert!(
+                    regions.iter().all(|tree| !tree.contains("histogram_count")),
+                    "{query}: the metadata tag must keep `histogram_count` on the frontend: {regions:?}"
+                );
+                assert!(
+                    frontend_trees
+                        .iter()
+                        .any(|tree| tree.contains("histogram_count")),
+                    "{query}: the frontend must reduce the regional histograms: {frontend_trees:?}"
+                );
+            }
+            assert!(!native_rows.is_empty(), "{query}: answered no rows");
+            let legacy = native_tql_output(&instance, &sql, false).await;
+            let legacy_rows = native_labelled_rows(legacy).await.1;
+            assert_eq!(
+                native_rows, legacy_rows,
+                "{query}: native and legacy answers differ"
+            );
+        }
+    }
+}
+
+/// A hidden physical `__unit__` key column keeps two native histogram series apart even though the
+/// logical table does not report it: `histogram_count`, `histogram_quantile` and histogram
+/// arithmetic must not fold the two stored series into one visible label set.
+///
+/// The logical table's catalog schema has only `job`, while the shared physical region and its
+/// logical region metadata also key series by `__unit__`. The hidden values are stored through the
+/// metric write path, and the table is queried through its logical schema: the scan key carries
+/// `__unit__` but the bound labels do not.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_hidden_physical_unit_key_keeps_histogram_series_apart() {
+    use api::helper::ColumnDataTypeWrapper;
+    use api::v1::ddl_request::Expr as DdlExpr;
+    use api::v1::greptime_request::Request;
+    use api::v1::{ColumnDef, CreateTableExpr, DdlRequest};
+    use common_query::native_histogram::native_histogram_value_type;
+    use common_query::prelude::{greptime_native_histogram, greptime_timestamp};
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::ColumnSchema as DatatypesColumnSchema;
+    use servers::query_handler::grpc::GrpcQueryHandler;
+    use store_api::metadata::ColumnMetadata;
+    use store_api::region_request::{AddColumn, AlterKind, RegionAlterRequest, RegionRequest};
+    use store_api::storage::RegionId;
+
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_hidden_physical_unit",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    let (data_type, datatype_extension) =
+        ColumnDataTypeWrapper::try_from(native_histogram_value_type().clone())
+            .unwrap()
+            .into_parts();
+    let column = |name: &str,
+                  data_type: ColumnDataType,
+                  semantic_type: SemanticType,
+                  nullable: bool,
+                  extension: Option<api::v1::ColumnDataTypeExtension>| ColumnDef {
+        name: name.to_string(),
+        data_type: data_type as i32,
+        is_nullable: nullable,
+        semantic_type: semantic_type as i32,
+        datatype_extension: extension,
+        ..Default::default()
+    };
+    let create = |expr: CreateTableExpr| {
+        let instance = instance.clone();
+        async move {
+            GrpcQueryHandler::do_query(
+                instance.as_ref(),
+                Request::Ddl(DdlRequest {
+                    expr: Some(DdlExpr::CreateTable(expr)),
+                }),
+                QueryContext::arc(),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    let timestamp = || {
+        column(
+            &greptime_timestamp(),
+            ColumnDataType::TimestampMillisecond,
+            SemanticType::Timestamp,
+            false,
+            None,
+        )
+    };
+    let histogram = || {
+        column(
+            &greptime_native_histogram(),
+            data_type,
+            SemanticType::Field,
+            true,
+            datatype_extension.clone(),
+        )
+    };
+    let tag = |name: &str| column(name, ColumnDataType::String, SemanticType::Tag, true, None);
+    create(CreateTableExpr {
+        catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+        schema_name: DEFAULT_SCHEMA_NAME.to_string(),
+        table_name: "hidden_unit_phy".to_string(),
+        column_defs: vec![timestamp(), histogram(), tag("job"), tag("__unit__")],
+        primary_keys: vec!["job".to_string(), "__unit__".to_string()],
+        time_index: greptime_timestamp().to_string(),
+        table_options: std::collections::HashMap::from([(
+            "physical_metric_table".to_string(),
+            "true".to_string(),
+        )]),
+        engine: "metric".to_string(),
+        ..Default::default()
+    })
+    .await;
+    create(CreateTableExpr {
+        catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+        schema_name: DEFAULT_SCHEMA_NAME.to_string(),
+        table_name: "hidden_unit_metric".to_string(),
+        column_defs: vec![timestamp(), histogram(), tag("job")],
+        primary_keys: vec!["job".to_string()],
+        time_index: greptime_timestamp().to_string(),
+        table_options: std::collections::HashMap::from([(
+            "on_physical_table".to_string(),
+            "hidden_unit_phy".to_string(),
+        )]),
+        engine: "metric".to_string(),
+        ..Default::default()
+    })
+    .await;
+
+    // Add the hidden tag to the logical region's metadata while leaving the catalog's logical
+    // table schema without it: writes can then store distinct `__unit__` values that no PromQL
+    // label reports.
+    let table = instance
+        .catalog_manager()
+        .table(
+            DEFAULT_CATALOG_NAME,
+            DEFAULT_SCHEMA_NAME,
+            "hidden_unit_metric",
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let logical_table_id = table.table_info().table_id();
+    let route = instance
+        .partition_manager()
+        .find_physical_table_route(logical_table_id)
+        .await
+        .unwrap();
+    let region_number = route.region_routes[0].region.id.region_number();
+    standalone
+        .datanode
+        .region_server()
+        .handle_request(
+            RegionId::new(logical_table_id, region_number),
+            RegionRequest::Alter(RegionAlterRequest {
+                kind: AlterKind::AddColumns {
+                    columns: vec![AddColumn {
+                        column_metadata: ColumnMetadata {
+                            column_schema: DatatypesColumnSchema::new(
+                                "__unit__",
+                                ConcreteDataType::string_datatype(),
+                                true,
+                            ),
+                            semantic_type: SemanticType::Tag,
+                            column_id: 0,
+                        },
+                        location: None,
+                    }],
+                },
+            }),
+        )
+        .await
+        .unwrap();
+
+    let server = crate::test_util::build_test_prom_server(instance.clone(), false, None).build();
+    let router = server.build(server.make_app()).unwrap();
+    for (unit, timestamp, count, sum) in [("s", 60_000i64, 4u64, 2.0f64), ("ms", 120_000, 8, 4.0)] {
+        use api::greptime_proto::io::prometheus::write::v2::Histogram;
+        use api::greptime_proto::io::prometheus::write::v2::histogram::{Count, ZeroCount};
+        use axum::body::{Body, to_bytes};
+        use http::Request;
+        use prost::Message;
+        use servers::prom_remote_write::v2::test_util as remote_write_v2;
+        use servers::prom_store::snappy_compress;
+        use tower::ServiceExt;
+
+        let request = remote_write_v2::request_with_labels_and_histograms(
+            vec![
+                ("__name__", "hidden_unit_metric"),
+                ("job", "api"),
+                ("__unit__", unit),
+            ],
+            vec![Histogram {
+                timestamp,
+                count: Some(Count::CountInt(count)),
+                zero_count: Some(ZeroCount::ZeroCountInt(count)),
+                sum,
+                ..Default::default()
+            }],
+        );
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post("/v1/prometheus/write?physical_table=hidden_unit_phy")
+                    .header("Content-Encoding", "snappy")
+                    .header(
+                        "Content-Type",
+                        "application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                    )
+                    .header("x-greptime-hints", "auto_create_table=false")
+                    .body(Body::from(
+                        snappy_compress(&request.encode_to_vec()).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            204,
+            "{:?}",
+            to_bytes(response.into_body(), usize::MAX).await.unwrap()
+        );
+    }
+    drop(router);
+
+    async fn collect_result(result: servers::error::Result<Output>) -> Result<Output, String> {
+        let Output { data, meta } = result.map_err(|error| error.to_string())?;
+        match data {
+            OutputData::Stream(stream) => {
+                let batches = collect_batches(stream)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(Output {
+                    data: OutputData::RecordBatches(batches),
+                    meta,
+                })
+            }
+            OutputData::RecordBatches(batches) => Ok(Output {
+                data: OutputData::RecordBatches(batches),
+                meta,
+            }),
+            _ => Err("unexpected output".to_string()),
+        }
+    }
+
+    async fn labelled_rows(output: Output, histogram: bool) -> Vec<(i64, Vec<String>, f64, f64)> {
+        if histogram {
+            histogram_label_rows(output).await
+        } else {
+            native_labelled_rows(output)
+                .await
+                .1
+                .into_iter()
+                .map(|(time, labels, value)| {
+                    (
+                        time,
+                        labels
+                            .into_iter()
+                            .map(|(name, value)| format!("{name}={value}"))
+                            .collect::<Vec<_>>(),
+                        value,
+                        value,
+                    )
+                })
+                .collect()
+        }
+    }
+
+    // The logical table reports no `__unit__`, so both stored series share one visible label set.
+    // No regional tree may fold a metadata drop over the hidden key, and the two stored series
+    // must not collapse into one merged answer.
+    for (query, histogram_answer) in [
+        ("histogram_count(hidden_unit_metric)", false),
+        ("histogram_quantile(0.9, hidden_unit_metric)", false),
+        ("hidden_unit_metric * 2", true),
+    ] {
+        let sql = format!("TQL EVAL (60, 120, '60s') {query}");
+        observer.clear();
+        let native =
+            SqlQueryHandler::do_query(instance.as_ref(), &sql, native_query_context(true, 4))
+                .await
+                .remove(0);
+        let native = collect_result(native).await;
+        let root = observer.root_plan();
+        let frontend_trees = fused_nodes_in_root(&root)
+            .into_iter()
+            .map(|node| fused_node_tree(&node))
+            .collect::<Vec<_>>();
+        let regions = observer
+            .region_plans()
+            .into_iter()
+            .flat_map(|plan| fused_nodes_in_root(&plan))
+            .map(|node| fused_node_tree(&node))
+            .collect::<Vec<_>>();
+        assert!(
+            regions
+                .iter()
+                .any(|tree| tree.contains("Instant:") && tree.contains("Input: raw samples")),
+            "{query}: the regional instant prefix must run: {regions:?}"
+        );
+        assert!(
+            regions.iter().all(|tree| !tree.contains("histogram_count")
+                && !tree.contains("histogram_quantile")
+                && !tree.contains("Window:")),
+            "{query}: a regional tree must keep metadata-dropping work on the frontend: {regions:?}"
+        );
+        assert!(
+            frontend_trees
+                .iter()
+                .any(|tree| tree.contains("Input: evaluated samples")),
+            "{query}: the frontend must own the hidden key's tree: {frontend_trees:?}"
+        );
+        let legacy = collect_result(
+            SqlQueryHandler::do_query(instance.as_ref(), &sql, native_query_context(false, 4))
+                .await
+                .remove(0),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{query}: legacy failed: {error}"));
+        let legacy_rows = labelled_rows(legacy, histogram_answer).await;
+        assert_eq!(
+            3,
+            legacy_rows.len(),
+            "{query}: the fixture must keep both stored series: {legacy_rows:?}"
+        );
+        if query.starts_with("histogram_quantile") {
+            match native {
+                Ok(output) => {
+                    let native_rows = labelled_rows(output, histogram_answer).await;
+                    assert_eq!(
+                        native_rows, legacy_rows,
+                        "{query}: the hidden `__unit__` key made native and legacy answers differ"
+                    );
+                }
+                Err(error) => assert!(
+                    error.contains("vector cannot contain metrics with the same labelset"),
+                    "{query}: unexpected native error: {error}"
+                ),
+            }
+        } else {
+            let native = native.unwrap_or_else(|error| panic!("{query}: native failed: {error}"));
+            let native_rows = labelled_rows(native, histogram_answer).await;
+            assert_eq!(
+                native_rows, legacy_rows,
+                "{query}: the hidden `__unit__` key made native and legacy answers differ"
+            );
+        }
+    }
+}
+
 /// A nullable tag holding both `NULL` and `''` in one table keeps two stored series apart through a
 /// window: the region evaluates the window and its complete-disjoint router streams frames without
 /// waiting for the last scan partition. A math map or scalar arithmetic drops empty label values, so

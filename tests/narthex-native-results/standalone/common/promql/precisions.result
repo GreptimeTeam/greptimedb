@@ -162,7 +162,7 @@ TQL EXPLAIN (0, 10, '5s') host_micro{host="host1"};
 |               | native_tree=[                                                                                                                                               |
 |               | Input: evaluated samples source=0, contiguous                                                                                                               |
 |               | ]                                                                                                                                                           |
-|               |   SeriesRepartitionExec: REDACTED
+|               |   CooperativeExec                                                                                                                                           |
 |               |     MergeScanExec: REDACTED
 |               |                                                                                                                                                             |
 +---------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------+
@@ -195,7 +195,7 @@ TQL EXPLAIN (0, 10, '5s') host_nano{host="host1"};
 |               | native_tree=[                                                                                                                                                  |
 |               | Input: evaluated samples source=0, contiguous                                                                                                                  |
 |               | ]                                                                                                                                                              |
-|               |   SeriesRepartitionExec: REDACTED
+|               |   CooperativeExec                                                                                                                                              |
 |               |     MergeScanExec: REDACTED
 |               |                                                                                                                                                                |
 +---------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------+
@@ -229,7 +229,7 @@ TQL EXPLAIN (0, 10, '5s') avg_over_time(host_micro{host="host1"}[5s]);
 |               | native_tree=[                                                                                                                                             |
 |               | Input: evaluated samples source=0, contiguous                                                                                                             |
 |               | ]                                                                                                                                                         |
-|               |   SeriesRepartitionExec: REDACTED
+|               |   CooperativeExec                                                                                                                                         |
 |               |     MergeScanExec: REDACTED
 |               |                                                                                                                                                           |
 +---------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------+
@@ -262,7 +262,7 @@ TQL EXPLAIN (0, 10, '5s') avg_over_time(host_nano{host="host1"}[5s]);
 |               | native_tree=[                                                                                                                                                |
 |               | Input: evaluated samples source=0, contiguous                                                                                                                |
 |               | ]                                                                                                                                                            |
-|               |   SeriesRepartitionExec: REDACTED
+|               |   CooperativeExec                                                                                                                                            |
 |               |     MergeScanExec: REDACTED
 |               |                                                                                                                                                              |
 +---------------+--------------------------------------------------------------------------------------------------------------------------------------------------------------+

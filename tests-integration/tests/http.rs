@@ -3104,19 +3104,6 @@ impl NativeFusedObserver {
         self.1.lock().unwrap().clear();
     }
 
-    /// The one fused node the request just executed.
-    fn take(&self, context: &str) -> Arc<dyn ExecutionPlan> {
-        let mut captured = std::mem::take(&mut *self.0.lock().unwrap());
-        assert_eq!(
-            captured.len(),
-            1,
-            "`{context}`: the request executed {} fused nodes: {:?}",
-            captured.len(),
-            describe_nodes(&captured)
-        );
-        captured.remove(0)
-    }
-
     /// The fused node that ran the statement's own tree.
     ///
     /// A statement whose metadata drop is collected runs a canonical boundary: the producer runs the
@@ -6155,7 +6142,13 @@ pub async fn test_remote_write_v2_histogram_flush_native_consistency(store_type:
     let first: Value = first.json().await;
     assert_eq!(first["data"]["result"][0]["histogram"][1]["count"], "5");
     assert_eq!(first["data"]["result"][0]["histogram"][1]["sum"], "10");
-    observer.take("histogram before flush");
+    let fused = observer.take_all("histogram before flush");
+    assert_eq!(
+        2,
+        fused.len(),
+        "the bare selector is a regional instant producer and its frame reader: {:?}",
+        describe_nodes(&fused)
+    );
     tests_integration::test_util::execute_sql(
         instance.fe_instance(),
         "ADMIN FLUSH_TABLE('native_histogram_flush')",
@@ -6187,7 +6180,13 @@ pub async fn test_remote_write_v2_histogram_flush_native_consistency(store_type:
     let second: Value = second.json().await;
     assert_eq!(second["data"]["result"][0]["histogram"][1]["count"], "8");
     assert_eq!(second["data"]["result"][0]["histogram"][1]["sum"], "20");
-    observer.take("histogram after flush");
+    let fused = observer.take_all("histogram after flush");
+    assert_eq!(
+        2,
+        fused.len(),
+        "the bare selector is a regional instant producer and its frame reader: {:?}",
+        describe_nodes(&fused)
+    );
 }
 
 pub async fn test_remote_write_v2_histogram_native_partitions(store_type: StorageType) {
@@ -6254,8 +6253,23 @@ pub async fn test_remote_write_v2_histogram_native_partitions(store_type: Storag
         );
     }
     assert!(written.is_empty(), "missing series: {written:?}");
-    let fused = observer.take("histogram partitions");
-    let metrics = node_metric_set(&fused);
+    let fused = observer.take_all("histogram partitions");
+    assert_eq!(
+        2,
+        fused.len(),
+        "the bare selector is a regional instant producer and its frame reader: {:?}",
+        describe_nodes(&fused)
+    );
+    let producer = fused
+        .iter()
+        .find(|node| describe_node(node).contains("Instant:"))
+        .unwrap_or_else(|| {
+            panic!(
+                "no fused node evaluated the instant prefix: {:?}",
+                describe_nodes(&fused)
+            )
+        });
+    let metrics = node_metric_set(producer);
     let mut partitions = BTreeMap::new();
     let mut samples = BTreeMap::new();
     for metric in metrics.iter() {
@@ -7306,7 +7320,13 @@ pub async fn test_remote_write_v2_histogram_prometheus_native_route(store_type: 
         bucket_counts.contains(&"3"),
         "bucket counts: {bucket_counts:?}"
     );
-    observer.take("remote-write native histogram selector");
+    let fused = observer.take_all("remote-write native histogram selector");
+    assert_eq!(
+        2,
+        fused.len(),
+        "the bare selector is a regional instant producer and its frame reader: {:?}",
+        describe_nodes(&fused)
+    );
 }
 
 /// A statement that reads histograms and answers floats stays on the native route.

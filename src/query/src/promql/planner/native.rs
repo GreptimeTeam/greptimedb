@@ -1930,23 +1930,10 @@ impl PromPlanner {
                 .await?;
         // The compiler assigns a distinct source index to each selector occurrence. Fetch
         // the routing fact once per table, before folding the tree from those occurrences.
-        // A histogram window or broadcast records annotations (range warnings, dropped histogram
-        // infos) in the process that runs it, so only a histogram tree whose per-series prefix is an
-        // instant selection is placed regionally.
-        let histogram_instant_only = statement_kind != Some(FieldKind::Histogram)
-            || !tree.root().any(&|node| {
-                matches!(
-                    &node.expr,
-                    NativeExpr::Window { .. } | NativeExpr::ParameterizedWindow { .. }
-                ) || (matches!(&node.expr, NativeExpr::Binary { .. }) && !node.is_data_free())
-            });
         let placement = if spans_regions
             && !partial_candidate
-            && histogram_instant_only
-            && matches!(
-                statement_kind,
-                Some(FieldKind::Float | FieldKind::Histogram)
-            ) {
+            && let Some(kind @ (FieldKind::Float | FieldKind::Histogram)) = statement_kind
+        {
             let mut routes = vec![SelectorRoute::default(); prepared.len()];
             let mut tables = HashMap::new();
             for (input, (scan, _, metric, _, _, _, split, keys)) in
@@ -1973,7 +1960,7 @@ impl PromPlanner {
                 };
             }
             if routes.iter().any(|route| route.whole_series) {
-                regional_placement(&tree, &routes).context(DataFusionPlanningSnafu)?
+                regional_placement(&tree, &routes, kind).context(DataFusionPlanningSnafu)?
             } else {
                 None
             }
@@ -4197,7 +4184,7 @@ mod tests {
                 whole_series: true,
                 keys: KeyDropSafety::Injective,
             }];
-            let placement = regional_placement(&tree, &routes)
+            let placement = regional_placement(&tree, &routes, FieldKind::Float)
                 .unwrap()
                 .unwrap_or_else(|| panic!("`{query}` has a proven instant prefix"));
             assert!(

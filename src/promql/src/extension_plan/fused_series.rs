@@ -2181,10 +2181,13 @@ pub fn keys_survive_metadata_drop<'a, 'b>(
 
 /// Whether a drop that removes only the metadata labels keeps stored series apart.
 ///
-/// Range windows remove `__name__`, `__type__` and `__unit__` and leave every ordinary tag value,
-/// empty values included, so a nullable key column holding `NULL` in one series and `''` in
-/// another stays distinct. A kernel that drops empty label values as well needs
-/// [`keys_survive_metadata_drop`].
+/// `logical_tags` are the tag names every stored series of the scan reports, and `key_columns` are
+/// the columns the scan keys one series by. Range windows remove `__name__`, `__type__` and
+/// `__unit__` and leave every ordinary tag value, empty values included, so a nullable ordinary key
+/// column holding `NULL` in one series and `''` in another stays distinct. A metadata-named key
+/// column folds two stored series even when the scan does not report it as a label, so neither a
+/// reported tag nor a key column may be a metadata label. A kernel that drops empty label values as
+/// well needs [`keys_survive_metadata_drop`].
 pub fn metadata_labels_keep_keys_apart<'a, 'b>(
     logical_tags: impl IntoIterator<Item = &'a str>,
     key_columns: impl IntoIterator<Item = &'b ColumnSchema>,
@@ -2247,10 +2250,11 @@ impl StoredSeriesLabels {
 /// read.
 ///
 /// `labels` states what the scan below the tree proves about those labels. A range window such as
-/// `rate` drops only the metadata labels and keeps empty tag values, so it keeps two series apart
-/// exactly when [`metadata_labels_keep_keys_apart`] holds for the scan. `timestamp`, a math or
-/// histogram map, a parameterized map, and an arithmetic or `bool` scalar broadcast drop empty
-/// tag values with the name, so they need [`keys_survive_metadata_drop`] to hold for the scan.
+/// `rate` drops only the metadata labels, and a native histogram map drops only the metric name;
+/// both keep empty tag values, so they keep two series apart exactly when
+/// [`metadata_labels_keep_keys_apart`] holds for the scan. `timestamp`, a math map, a parameterized
+/// map, and an arithmetic or `bool` scalar broadcast drop empty tag values with the name, so they
+/// need [`keys_survive_metadata_drop`] to hold for the scan.
 ///
 /// Everything else answers one series per group or set it names, or pairs several inputs, so an
 /// identity above it is not an identity of what it read.
@@ -2297,19 +2301,21 @@ fn preserves_partition_identity(node: &NativeNode, labels: Option<&StoredSeriesL
 
 /// Whether a point-wise map keeps every series it reads apart, given what the scan states.
 ///
-/// A math kernel drops the metric name and a histogram kernel drops the name alone, so both need the
-/// proof a name-dropping window needs. A label rewrite writes a destination of its own: a label no
-/// series carries cannot make two of them equal, so writing one keeps them apart, while writing a
-/// label some series carries - or a metadata label, `__name__` among them - can fold two series into
-/// one label set. `None` when the input's labels are not derivable, because a destination that may
-/// already be carried proves nothing.
+/// A math kernel drops empty label values with the metadata, while a histogram kernel drops only
+/// the metric name and keeps empty values: a nullable key still tells stored series apart for the
+/// histogram map. A label rewrite writes a destination of its own: a label no series carries cannot
+/// make two of them equal, so writing one keeps them apart, while writing a label some series
+/// carries - or a metadata label, `__name__` among them - can fold two series into one label set.
+/// `None` when the input's labels are not derivable, because a destination that may already be
+/// carried proves nothing.
 fn map_preserves_partition_identity(
     input: &NativeNode,
     op: &BoundMap,
     labels: Option<&StoredSeriesLabels>,
 ) -> bool {
     let mut carried = labels.map(|labels| labels.tags.to_vec());
-    let mut drops_metadata = false;
+    let mut drops_metadata_labels = false;
+    let mut drops_empty_values = false;
     for operation in op.ops.iter() {
         match operation {
             MapOp::Label(rewrite) => {
@@ -2328,10 +2334,15 @@ fn map_preserves_partition_identity(
                     carried.push(Arc::from(destination));
                 }
             }
-            MapOp::Math(_) | MapOp::Histogram(_) => drops_metadata = true,
+            MapOp::Math(_) => {
+                drops_metadata_labels = true;
+                drops_empty_values = true;
+            }
+            MapOp::Histogram(_) => drops_metadata_labels = true,
         }
     }
-    (!drops_metadata || labels.is_some_and(|labels| labels.keys_survive_metadata_drop))
+    (!drops_metadata_labels || labels.is_some_and(|labels| labels.metadata_labels_keep_keys_apart))
+        && (!drops_empty_values || labels.is_some_and(|labels| labels.keys_survive_metadata_drop))
         && preserves_partition_identity(input, labels)
 }
 

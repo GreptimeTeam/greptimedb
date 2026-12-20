@@ -121,7 +121,7 @@ tql explain (30, 30, '1s') range_vector_result[20s];
 |               | native_tree=[                                                                                                                           |
 |               | Input: evaluated samples source=0, contiguous                                                                                           |
 |               | ]                                                                                                                                       |
-|               |   SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                  |
+|               |   CooperativeExec                                                                                                                       |
 |               |     MergeScanExec: REDACTED
 |               |                                                                                                                                         |
 +---------------+-----------------------------------------------------------------------------------------------------------------------------------------+
