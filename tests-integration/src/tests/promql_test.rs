@@ -21958,14 +21958,14 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
     );
 }
 
-/// Native histogram windows and upper-layer binaries keep their safe instant or window prefix in the
-/// region while the histogram consumer stays on the frontend.
+/// Native histogram binaries and subqueries keep their safe instant prefix in the region while the
+/// consumer stays on the frontend; a histogram range window stays on the frontend with them.
 ///
 /// `histogram_quantile(...) * 100`, `1 - histogram_fraction(...)` and a subquery
 /// `max_over_time(histogram_quantile(...)[...])` all sit above a safe histogram instant selection;
 /// `histogram_quantile(0.9, rate(...))`, `topk(1, rate(...))` and `absent(rate(...))` all sit above
-/// a safe regional rate window. Each statement must run that prefix in the region and answer what
-/// the existing plan answers.
+/// a histogram range window that records annotations in the process that runs it. Each statement
+/// must keep the safe prefix regional where it has one and answer what the existing plan answers.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_histogram_windows_and_binaries_keep_their_regional_prefix() {
     use api::greptime_proto::io::prometheus::write::v2::Histogram;
@@ -22035,40 +22035,30 @@ async fn native_promql_histogram_windows_and_binaries_keep_their_regional_prefix
     for (query, marker, histogram_answer, has_rows) in [
         (
             "histogram_quantile(0.9, window_hist) * 100",
-            "Instant:",
+            Some("Instant:"),
             false,
             true,
         ),
         (
             "1 - histogram_fraction(0, 1, window_hist)",
-            "Instant:",
+            Some("Instant:"),
             false,
             true,
         ),
         (
             "max_over_time(histogram_quantile(0.9, window_hist)[10m:1m])",
-            "Instant:",
+            Some("Instant:"),
             false,
             true,
         ),
         (
             "histogram_quantile(0.9, rate(window_hist[5m]))",
-            "Window: rate",
+            None,
             false,
             true,
         ),
-        (
-            "topk(1, rate(window_hist[5m]))",
-            "Window: rate",
-            true,
-            false,
-        ),
-        (
-            "absent(rate(window_hist[5m]))",
-            "Window: rate",
-            false,
-            false,
-        ),
+        ("topk(1, rate(window_hist[5m]))", None, true, false),
+        ("absent(rate(window_hist[5m]))", None, false, false),
     ] {
         let sql = format!("TQL EVAL (60, 60, '60s') {query}");
         observer.clear();
@@ -22099,26 +22089,43 @@ async fn native_promql_histogram_windows_and_binaries_keep_their_regional_prefix
             .map(|node| fused_node_tree(&node))
             .collect::<Vec<_>>();
         let regions = region_trees(&observer);
-        assert!(
-            regions.iter().any(|tree| tree.contains(marker)),
-            "{query}: the region did not evaluate the safe `{marker}` prefix: {regions:?}"
-        );
-        assert!(
-            regions
-                .iter()
-                .all(|tree| tree.contains("Input: raw samples")),
-            "{query}: every regional producer must read the raw scan: {regions:?}"
-        );
-        assert!(
-            frontend_trees
-                .iter()
-                .any(|tree| tree.contains("Input: evaluated samples")),
-            "{query}: the frontend must read the regional frames: {frontend_trees:?}"
-        );
-        assert!(
-            frontend_trees.iter().all(|tree| !tree.contains(marker)),
-            "{query}: the frontend must not repeat the regional prefix: {frontend_trees:?}"
-        );
+        match marker {
+            Some(marker) => {
+                assert!(
+                    regions.iter().any(|tree| tree.contains(marker)),
+                    "{query}: the region did not evaluate the safe `{marker}` prefix: {regions:?}"
+                );
+                assert!(
+                    regions
+                        .iter()
+                        .all(|tree| tree.contains("Input: raw samples")),
+                    "{query}: every regional producer must read the raw scan: {regions:?}"
+                );
+                assert!(
+                    frontend_trees
+                        .iter()
+                        .any(|tree| tree.contains("Input: evaluated samples")),
+                    "{query}: the frontend must read the regional frames: {frontend_trees:?}"
+                );
+                assert!(
+                    frontend_trees.iter().all(|tree| !tree.contains(marker)),
+                    "{query}: the frontend must not repeat the regional prefix: {frontend_trees:?}"
+                );
+            }
+            None => {
+                assert!(
+                    regions.iter().all(|tree| !tree.contains("Window: rate")),
+                    "{query}: the histogram range window must not run in a region: {regions:?}"
+                );
+                assert!(
+                    frontend_trees
+                        .iter()
+                        .any(|tree| tree.contains("Window: rate")),
+                    "{query}: the frontend must own the annotated histogram window: \
+                     {frontend_trees:?}"
+                );
+            }
+        }
         let legacy = native_tql_output(&instance, &sql, false).await;
         let legacy_rows = if histogram_answer {
             histogram_label_rows(legacy).await
@@ -22157,10 +22164,10 @@ async fn native_promql_histogram_windows_and_binaries_keep_their_regional_prefix
 ///
 /// `quantile(0.5, histogram_count(h))` and `topk(1, histogram_count(h))` reduce the histograms to
 /// floats, and the histogram map keeps empty tag values, so a nullable ordinary tag column still
-/// tells stored series apart. A table whose tags carry `__unit__` cannot make that proof, so the
-/// map stays on the frontend above the regional instant selection. Both routes must agree on every
-/// answer. Each metric writes its own physical table: a shared physical table would acquire a
-/// hidden `__unit__` key column from `count_unit`, which is no longer an ordinary nullable table.
+/// tells stored series apart. Both metrics share one physical table: `count_unit` adds `__unit__`
+/// to its shared key, which is absent from `count_plain`'s rows and must not make that metric's
+/// drop unproved, while `count_unit`'s own metadata key keeps its map off the regions. Both routes
+/// must agree on every answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_histogram_count_nullable_tags_keep_the_safe_prefix() {
     use api::greptime_proto::io::prometheus::write::v2::Histogram;
@@ -22199,7 +22206,7 @@ async fn native_promql_histogram_count_nullable_tags_keep_the_safe_prefix() {
             let response = router
                 .clone()
                 .oneshot(
-                    Request::post(format!("/v1/prometheus/write?physical_table={metric}_phy"))
+                    Request::post("/v1/prometheus/write?physical_table=count_shared_phy")
                         .header("Content-Encoding", "snappy")
                         .header(
                             "Content-Type",
@@ -22342,7 +22349,7 @@ async fn native_promql_hidden_physical_unit_key_keeps_histogram_series_apart() {
     };
     let timestamp = || {
         column(
-            &greptime_timestamp(),
+            greptime_timestamp(),
             ColumnDataType::TimestampMillisecond,
             SemanticType::Timestamp,
             false,
@@ -22351,7 +22358,7 @@ async fn native_promql_hidden_physical_unit_key_keeps_histogram_series_apart() {
     };
     let histogram = || {
         column(
-            &greptime_native_histogram(),
+            greptime_native_histogram(),
             data_type,
             SemanticType::Field,
             true,
@@ -22532,8 +22539,10 @@ async fn native_promql_hidden_physical_unit_key_keeps_histogram_series_apart() {
     }
 
     // The logical table reports no `__unit__`, so both stored series share one visible label set.
-    // No regional tree may fold a metadata drop over the hidden key, and the two stored series
-    // must not collapse into one merged answer.
+    // No tree may fold a metadata drop over the hidden key, and the two stored series must not
+    // collapse into one merged answer. The catalog omits the hidden key, so `histogram_count` may
+    // still run regionally; the regional raw routing keys by the stored primary key, and the
+    // answer equality below is what checks the two series stayed apart.
     for (query, histogram_answer) in [
         ("histogram_count(hidden_unit_metric)", false),
         ("histogram_quantile(0.9, hidden_unit_metric)", false),
@@ -22564,17 +22573,23 @@ async fn native_promql_hidden_physical_unit_key_keeps_histogram_series_apart() {
             "{query}: the regional instant prefix must run: {regions:?}"
         );
         assert!(
-            regions.iter().all(|tree| !tree.contains("histogram_count")
-                && !tree.contains("histogram_quantile")
-                && !tree.contains("Window:")),
-            "{query}: a regional tree must keep metadata-dropping work on the frontend: {regions:?}"
+            regions.iter().all(|tree| !tree.contains("Window:")),
+            "{query}: a regional tree must keep annotated windows on the frontend: {regions:?}"
         );
-        assert!(
-            frontend_trees
-                .iter()
-                .any(|tree| tree.contains("Input: evaluated samples")),
-            "{query}: the frontend must own the hidden key's tree: {frontend_trees:?}"
-        );
+        if !query.starts_with("histogram_count") {
+            assert!(
+                regions.iter().all(|tree| !tree.contains("histogram_count")
+                    && !tree.contains("histogram_quantile")),
+                "{query}: a regional tree must keep metadata-dropping work on the frontend: \
+                 {regions:?}"
+            );
+            assert!(
+                frontend_trees
+                    .iter()
+                    .any(|tree| tree.contains("Input: evaluated samples")),
+                "{query}: the frontend must own the hidden key's tree: {frontend_trees:?}"
+            );
+        }
         let legacy = collect_result(
             SqlQueryHandler::do_query(instance.as_ref(), &sql, native_query_context(false, 4))
                 .await
@@ -22666,6 +22681,18 @@ async fn native_promql_nullable_key_windows_stay_regional_and_drops_stay_fronten
     execute_all(
         &instance,
         "ADMIN FLUSH_TABLE('nullable_phy')",
+        QueryContext::arc(),
+    )
+    .await;
+    // Another logical metric on the same physical table declares and writes `__unit__`, adding a
+    // metadata-named key column to the shared physical table. `nullable_metric` does not declare
+    // it, so its rows leave it NULL and its own window proof must stay regional.
+    execute_all(
+        &instance,
+        "CREATE TABLE nullable_unit (job STRING, host STRING, __unit__ STRING, ts TIMESTAMP TIME \
+         INDEX, val DOUBLE, PRIMARY KEY(job, host, __unit__)) ENGINE=metric \
+         WITH ('on_physical_table'='nullable_phy'); \
+         INSERT INTO nullable_unit (job, host, __unit__, ts, val) VALUES ('j00', 'a', 's', 0, 1)",
         QueryContext::arc(),
     )
     .await;

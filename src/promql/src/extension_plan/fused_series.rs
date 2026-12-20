@@ -97,6 +97,7 @@ use datatypes::series::time::{EvalGrid, GridSpec};
 use futures::stream::SelectAll;
 use futures::{Stream, StreamExt, TryStreamExt};
 use store_api::region_engine::RawLabelSource;
+use store_api::storage::ColumnId;
 use table::table::scan::SeriesScanExec;
 
 use crate::evaluated::EvaluatedChunk;
@@ -2200,8 +2201,12 @@ pub fn metadata_labels_keep_keys_apart<'a, 'b>(
 }
 
 impl StoredSeriesLabels {
-    /// The labels `label_source` proves about every stored series it reads.
-    fn of(label_source: &RawLabelSource) -> Option<Self> {
+    /// The labels `label_source` proves, limiting the key columns to `logical_key_columns` when
+    /// the scan states which physical columns its logical metric region keys its rows by.
+    fn of_with_key_columns(
+        label_source: &RawLabelSource,
+        logical_key_columns: Option<&[ColumnId]>,
+    ) -> Option<Self> {
         // A `PrimaryKey` binding names one metric, which is what makes the name a name-dropping node
         // removes constant over the series below it.
         let RawLabelSource::PrimaryKey {
@@ -2212,6 +2217,13 @@ impl StoredSeriesLabels {
         else {
             return None;
         };
+        let key_columns = physical_metadata
+            .primary_key_columns()
+            .filter(|column| {
+                logical_key_columns.is_none_or(|keys| keys.contains(&column.column_id))
+            })
+            .map(|column| &column.column_schema)
+            .collect::<Vec<_>>();
         Some(Self {
             tags: logical_tags
                 .iter()
@@ -2219,15 +2231,11 @@ impl StoredSeriesLabels {
                 .collect(),
             keys_survive_metadata_drop: keys_survive_metadata_drop(
                 logical_tags.iter().map(|tag| tag.name.as_ref()),
-                physical_metadata
-                    .primary_key_columns()
-                    .map(|column| &column.column_schema),
+                key_columns.iter().copied(),
             ),
             metadata_labels_keep_keys_apart: metadata_labels_keep_keys_apart(
                 logical_tags.iter().map(|tag| tag.name.as_ref()),
-                physical_metadata
-                    .primary_key_columns()
-                    .map(|column| &column.column_schema),
+                key_columns.iter().copied(),
             ),
         })
     }
@@ -2384,7 +2392,10 @@ fn broadcast_preserves_partition_identity(
 /// derived from user tags; within one logical table, distinct series are distinguished by their
 /// user-visible primary-key columns. Requiring all of those columns prevents distinct stored series
 /// from collapsing onto one output identity.
-fn bound_tags_cover_primary_key(label_source: &RawLabelSource) -> bool {
+fn bound_tags_cover_primary_key(
+    label_source: &RawLabelSource,
+    logical_key_columns: Option<&[ColumnId]>,
+) -> bool {
     let RawLabelSource::PrimaryKey {
         physical_metadata,
         logical_tags,
@@ -2400,7 +2411,10 @@ fn bound_tags_cover_primary_key(label_source: &RawLabelSource) -> bool {
     let table_id = store_api::storage::consts::ReservedColumnId::table_id();
     let tsid = store_api::storage::consts::ReservedColumnId::tsid();
     physical_metadata.primary_key_columns().all(|column| {
-        column.column_id == table_id
+        let key_of_this_metric =
+            logical_key_columns.is_none_or(|keys| keys.contains(&column.column_id));
+        !key_of_this_metric
+            || column.column_id == table_id
             || column.column_id == tsid
             || bound_ids.contains(&column.column_id)
     })
@@ -2420,8 +2434,13 @@ enum InputProof {
 fn complete_series_input(plan: &dyn ExecutionPlan) -> Option<InputProof> {
     if let Some(scan) = plan.downcast_ref::<SeriesScanExec>() {
         let binding = scan.scan_binding();
-        return bound_tags_cover_primary_key(binding)
-            .then(|| InputProof::Scan(StoredSeriesLabels::of(binding)));
+        let logical_keys = scan.logical_primary_key_columns();
+        return bound_tags_cover_primary_key(binding, logical_keys).then(|| {
+            InputProof::Scan(StoredSeriesLabels::of_with_key_columns(
+                binding,
+                logical_keys,
+            ))
+        });
     }
     if let Some(source) = plan.downcast_ref::<RawSeriesSourceExec>() {
         // The provenance flag only says the child is a SeriesScanExec; it does not say the bound

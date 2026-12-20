@@ -85,7 +85,7 @@ use store_api::region_engine::RawLabelSource;
 
 use crate::parser::AliasExpr;
 use crate::promql::error::{
-    DataFusionPlanningSnafu, NativeDeclinedSnafu, Result, TimeIndexNotFoundSnafu,
+    CatalogSnafu, DataFusionPlanningSnafu, NativeDeclinedSnafu, Result, TimeIndexNotFoundSnafu,
     UnsupportedExprSnafu,
 };
 use crate::promql::native_compile::{
@@ -436,21 +436,36 @@ impl PromPlanner {
         let table = self.table_from_source(&scan.source)?;
         let table_meta = &table.table_info().meta;
         let partitioned = table_meta.partition_column_names().next().is_some();
+        // A metric logical table's scan is rewritten to its shared physical table, whose primary
+        // key also carries columns other logical metrics use. Columns this logical table does
+        // not declare hold no value in its rows, so only its own primary key decides identity.
+        let key_meta = if has_verified_metric_rewrite {
+            let table_ref = self.table_ref()?;
+            let provider = self
+                .table_provider
+                .resolve_table(table_ref)
+                .await
+                .context(CatalogSnafu)?;
+            let logical_table = self.table_from_source(&provider)?;
+            logical_table.table_info().meta.clone()
+        } else {
+            table_meta.clone()
+        };
         // When false, a metadata drop over this table is unproved and only counted
         // (`UNPROVED_LABELSET_CHECK_NULLABLE_KEY`); nothing is collected for it.
         let keys_survive = keys_survive_metadata_drop(
             tags.iter().map(String::as_str),
-            table_meta
+            key_meta
                 .primary_key_indices
                 .iter()
-                .map(|index| &table_meta.schema.column_schemas()[*index]),
+                .map(|index| &key_meta.schema.column_schemas()[*index]),
         );
         let metadata_labels_keep_keys_apart = metadata_labels_keep_keys_apart(
             tags.iter().map(String::as_str),
-            table_meta
+            key_meta
                 .primary_key_indices
                 .iter()
-                .map(|index| &table_meta.schema.column_schemas()[*index]),
+                .map(|index| &key_meta.schema.column_schemas()[*index]),
         );
         // Checked here because a physical-planning refusal is an error, not a fallback. A
         // file-engine table reads through a `RowSeriesSource`, which sorts its rows into series; a

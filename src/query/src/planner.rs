@@ -2250,58 +2250,34 @@ mod tests {
             );
         }
 
-        // A histogram window over a proven whole-series route runs in the regions like a float
-        // one: the window reads each series on its own and drops only the metadata labels, so the
-        // route proof still holds, and the range annotations it records use the query collector.
+        // A histogram window records range annotations in the process that runs it, so it stays
+        // above the regions rather than evaluating regionally.
         let query = "rate(hist_metric[5m])";
         let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
         let display = plan.display_indent().to_string();
         assert!(
-            !display.contains("RawSeriesSource"),
-            "{query}: the histogram window runs on the regions: {display}"
+            display.contains("RawSeriesSource"),
+            "{query}: the histogram window keeps its raw-source boundary: {display}"
         );
         let fused = fused_series_nodes(&plan);
-        assert_eq!(
-            2,
-            fused.len(),
-            "{query}: the producer and rows consumer: {display}"
-        );
-        let consumer = fused
-            .iter()
-            .find(|node| {
-                matches!(
-                    node.tree().root().expr,
-                    promql::native::plan::NativeExpr::Input(_)
-                )
-            })
-            .unwrap_or_else(|| {
-                panic!("{query}: the rows consumer reads its producer's evaluated frame: {display}")
-            });
-        let LogicalPlan::Extension(extension) = &consumer.children()[0] else {
-            panic!("{query}: the producer is a FusedSeries node: {display}");
-        };
-        let producer = extension
-            .node
-            .as_any()
-            .downcast_ref::<promql::extension_plan::FusedSeries>()
-            .expect("the consumer's child is the producer");
-        assert_eq!(
-            promql::extension_plan::FusedOutputFormat::SeriesFrame,
-            producer.format(),
-            "{query}: {display}"
+        assert_eq!(1, fused.len(), "{query}: one window node: {display}");
+        assert!(
+            matches!(
+                &fused[0].tree().root().expr,
+                promql::native::plan::NativeExpr::Window { .. }
+            ),
+            "{query}: the window runs above the regions: {display}"
         );
         assert!(
             matches!(
-                &producer.tree().root().expr,
-                promql::native::plan::NativeExpr::Window { input, op }
-                    if matches!(op.function, promql::range_eval::RangeFunction::Rate)
-                        && matches!(&input.expr, promql::native::plan::NativeExpr::Input(_))
+                fused[0].children(),
+                [LogicalPlan::Extension(extension)]
+                    if extension
+                        .node
+                        .as_any()
+                        .is::<promql::extension_plan::RawSeriesSource>()
             ),
-            "{query}: the producer runs the rate window over its raw input: {display}"
-        );
-        assert!(
-            matches!(producer.children(), [LogicalPlan::TableScan(_)]),
-            "{query}: the producer reads the bare scan: {display}"
+            "{query}: the window reads the merged raw source: {display}"
         );
 
         // A histogram aggregate keeps the boundary it needs: its `Partial` reads the merged raw

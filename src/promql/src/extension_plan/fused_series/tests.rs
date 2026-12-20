@@ -873,7 +873,7 @@ fn label_rewrite_tree(destination: &str) -> NativeTree {
 
 /// The labels the per-series fixture scan binds: one metric named `cpu` keyed by `host`.
 fn fixture_labels() -> super::StoredSeriesLabels {
-    super::StoredSeriesLabels::of(&fixture_binding(HOST))
+    super::StoredSeriesLabels::of_with_key_columns(&fixture_binding(HOST), None)
         .expect("the fixture binding states labels")
 }
 
@@ -959,6 +959,14 @@ fn fixture_binding_with_hidden_metadata_key() -> RawLabelSource {
 
 /// A per-series scan over a region whose physical key carries the hidden `__unit__` column.
 fn hidden_metadata_key_scan(partitions: usize) -> Arc<dyn ExecutionPlan> {
+    hidden_metadata_key_scan_with_logical_keys(partitions, None)
+}
+
+/// The same scan when the logical metric region declares `logical_keys` as its primary key.
+fn hidden_metadata_key_scan_with_logical_keys(
+    partitions: usize,
+    logical_keys: Option<&[u32]>,
+) -> Arc<dyn ExecutionPlan> {
     let binding = fixture_binding_with_hidden_metadata_key();
     let RawLabelSource::PrimaryKey {
         physical_metadata, ..
@@ -966,9 +974,13 @@ fn hidden_metadata_key_scan(partitions: usize) -> Arc<dyn ExecutionPlan> {
     else {
         unreachable!("the fixture binding binds a primary key")
     };
+    let mut properties = ScannerProperties::new(vec![vec![]; partitions], false, 0);
+    if let Some(keys) = logical_keys {
+        properties.set_logical_primary_key_columns(keys.to_vec().into());
+    }
     let scanner = NullableTagScanner {
         metadata: Arc::clone(physical_metadata),
-        properties: ScannerProperties::new(vec![vec![]; partitions], false, 0),
+        properties,
     };
     let scan = Arc::new(
         RegionScanExec::new(Box::new(scanner), ScanRequest::default(), None)
@@ -1084,6 +1096,10 @@ impl RegionScanner for NullableTagScanner {
 
     fn set_logical_region(&mut self, logical_region: bool) {
         self.properties.set_logical_region(logical_region);
+    }
+
+    fn set_logical_primary_key_columns(&mut self, columns: Arc<[store_api::storage::ColumnId]>) {
+        self.properties.set_logical_primary_key_columns(columns);
     }
 
     fn set_query_load_region_id(&mut self, region_id: RegionId) {
@@ -1259,7 +1275,7 @@ fn partition_disjoint_refuses_a_key_bound_by_a_metadata_label() {
     let keeping_name = window_tree_of(RangeFunction::LastOverTime);
     for name in ["__type__", "__unit__"] {
         let binding = fixture_binding(name);
-        let labels = super::StoredSeriesLabels::of(&binding)
+        let labels = super::StoredSeriesLabels::of_with_key_columns(&binding, None)
             .expect("a per-series binding states its labels");
         assert!(
             !labels.keys_survive_metadata_drop,
@@ -1281,8 +1297,8 @@ fn partition_disjoint_refuses_a_key_bound_by_a_metadata_label() {
 #[test]
 fn partition_disjoint_refuses_a_hidden_physical_metadata_key() {
     let binding = fixture_binding_with_hidden_metadata_key();
-    let labels =
-        super::StoredSeriesLabels::of(&binding).expect("a per-series binding states its labels");
+    let labels = super::StoredSeriesLabels::of_with_key_columns(&binding, None)
+        .expect("a per-series binding states its labels");
     assert!(
         !labels.keys_survive_metadata_drop,
         "a physical key column named `__unit__` is removed by a name-dropping kernel even when the \
@@ -1327,11 +1343,84 @@ fn partition_disjoint_refuses_a_hidden_physical_metadata_key() {
 }
 
 #[test]
+fn shared_physical_metadata_key_does_not_block_other_logical_metric() {
+    let binding = fixture_binding_with_hidden_metadata_key();
+    let shared = super::StoredSeriesLabels::of_with_key_columns(&binding, Some(&[1]))
+        .expect("a per-series binding states its labels");
+    assert!(
+        shared.metadata_labels_keep_keys_apart,
+        "the other logical metric's hidden `__unit__` column is not part of this metric's key"
+    );
+    assert!(!shared.keys_survive_metadata_drop);
+    assert!(super::bound_tags_cover_primary_key(&binding, Some(&[1])));
+    assert!(!super::bound_tags_cover_primary_key(
+        &binding,
+        Some(&[1, 2])
+    ));
+    let source = hidden_metadata_key_scan_with_logical_keys(2, Some(&[1]));
+    for tree in [
+        window_tree_of(RangeFunction::Rate),
+        window_tree_of(RangeFunction::Increase),
+        histogram_count_map_tree(),
+    ] {
+        let rendered = format!("{tree}");
+        assert!(
+            super::preserves_partition_identity(tree.root(), Some(&shared)),
+            "{rendered}: a nullable ordinary key still tells this metric's stored series apart"
+        );
+        assert!(
+            partition_disjoint_over(tree, Arc::clone(&source), binding.clone()),
+            "{rendered}: the shared physical table keeps this metric's metadata drop provable"
+        );
+    }
+    for tree in [
+        math_map_tree(),
+        timestamp_tree(),
+        scalar_broadcast_tree(BinaryOp::Mul, false),
+    ] {
+        let rendered = format!("{tree}");
+        assert!(
+            !super::preserves_partition_identity(tree.root(), Some(&shared)),
+            "{rendered}: a kernel that normalizes empty tag values still needs an injective key"
+        );
+        assert!(
+            !partition_disjoint_over(tree, Arc::clone(&source), binding.clone()),
+            "{rendered}: a normalizing drop over a nullable key is not partition disjoint"
+        );
+    }
+
+    let owning = super::StoredSeriesLabels::of_with_key_columns(&binding, Some(&[1, 2]))
+        .expect("a per-series binding states its labels");
+    assert!(
+        !owning.metadata_labels_keep_keys_apart,
+        "a metric whose own key carries `__unit__` cannot drop metadata labels safely"
+    );
+    let active = hidden_metadata_key_scan_with_logical_keys(2, Some(&[1, 2]));
+    for tree in [
+        window_tree_of(RangeFunction::Rate),
+        histogram_count_map_tree(),
+        math_map_tree(),
+        timestamp_tree(),
+        scalar_broadcast_tree(BinaryOp::Mul, false),
+    ] {
+        let rendered = format!("{tree}");
+        assert!(
+            !super::preserves_partition_identity(tree.root(), Some(&owning)),
+            "{rendered}: the owning metric's `__unit__` key is dropped with the metadata labels"
+        );
+        assert!(
+            !partition_disjoint_over(tree, Arc::clone(&active), binding.clone()),
+            "{rendered}: the owning metric's hidden `__unit__` key rejects partition disjointness"
+        );
+    }
+}
+
+#[test]
 fn histogram_count_map_keeps_a_nullable_ordinary_key_and_refuses_metadata_keys() {
     let tree = histogram_count_map_tree();
     let binding = fixture_binding_with_nullable_tag(HOST);
-    let labels =
-        super::StoredSeriesLabels::of(&binding).expect("a per-series binding states its labels");
+    let labels = super::StoredSeriesLabels::of_with_key_columns(&binding, None)
+        .expect("a per-series binding states its labels");
     assert!(
         labels.metadata_labels_keep_keys_apart,
         "an ordinary nullable key is not a metadata label, so the metadata-label-only drop keeps \
@@ -1351,7 +1440,7 @@ fn histogram_count_map_keeps_a_nullable_ordinary_key_and_refuses_metadata_keys()
         "the proven nullable ordinary key keeps the histogram_count regional path disjoint"
     );
     for name in ["__type__", "__unit__"] {
-        let labels = super::StoredSeriesLabels::of(&fixture_binding(name))
+        let labels = super::StoredSeriesLabels::of_with_key_columns(&fixture_binding(name), None)
             .expect("a per-series binding states its labels");
         assert!(
             !super::preserves_partition_identity(tree.root(), Some(&labels)),
@@ -1369,8 +1458,8 @@ fn partition_disjoint_keeps_a_nullable_key_window_and_refuses_a_normalizing_drop
     // disjoint identities never merges that label set again, so the two need not even meet: one
     // partition closing each is enough for both to survive.
     let binding = fixture_binding_with_nullable_tag(HOST);
-    let labels =
-        super::StoredSeriesLabels::of(&binding).expect("a per-series binding states its labels");
+    let labels = super::StoredSeriesLabels::of_with_key_columns(&binding, None)
+        .expect("a per-series binding states its labels");
     assert!(
         !labels.keys_survive_metadata_drop,
         "a nullable key column can hold `NULL` in one series and `''` in another, which a \
@@ -1441,8 +1530,8 @@ fn partition_disjoint_keeps_a_nullable_key_window_and_refuses_a_normalizing_drop
 fn partition_disjoint_refuses_a_binding_whose_tags_the_rows_do_not_carry() {
     let tree = window_tree_of(RangeFunction::Rate);
     let binding = fixture_binding("zone");
-    let labels =
-        super::StoredSeriesLabels::of(&binding).expect("a per-series binding states its labels");
+    let labels = super::StoredSeriesLabels::of_with_key_columns(&binding, None)
+        .expect("a per-series binding states its labels");
     assert!(
         !labels.answers_every_tag(&[HOST.to_string(), NAME.to_string()]),
         "the rows carry `host` and `__name__`, so the `zone` tag that tells stored series apart \
@@ -3362,10 +3451,11 @@ fn bound_tags_cover_primary_key_checks_all_primary_key_columns() {
             .collect::<Vec<_>>()
             .into(),
     };
-    assert!(!super::bound_tags_cover_primary_key(&source(&[1])));
-    assert!(super::bound_tags_cover_primary_key(&source(&[1, 2])));
+    assert!(!super::bound_tags_cover_primary_key(&source(&[1]), None));
+    assert!(super::bound_tags_cover_primary_key(&source(&[1, 2]), None));
     assert!(!super::bound_tags_cover_primary_key(
-        &RawLabelSource::Explicit
+        &RawLabelSource::Explicit,
+        None,
     ));
 
     let mut metric_builder = RegionMetadataBuilder::new(RegionId::new(9, 10));
@@ -3424,8 +3514,14 @@ fn bound_tags_cover_primary_key_checks_all_primary_key_columns() {
             .collect::<Vec<_>>()
             .into(),
     };
-    assert!(super::bound_tags_cover_primary_key(&metric_source(&[12])));
-    assert!(!super::bound_tags_cover_primary_key(&metric_source(&[])));
+    assert!(super::bound_tags_cover_primary_key(
+        &metric_source(&[12]),
+        None
+    ));
+    assert!(!super::bound_tags_cover_primary_key(
+        &metric_source(&[]),
+        None
+    ));
 
     let mut user_named_builder = RegionMetadataBuilder::new(RegionId::new(9, 11));
     user_named_builder
@@ -3471,14 +3567,17 @@ fn bound_tags_cover_primary_key_checks_all_primary_key_columns() {
             .into(),
     };
     assert!(!super::bound_tags_cover_primary_key(
-        &user_named_source(&[])
+        &user_named_source(&[]),
+        None,
     ));
-    assert!(!super::bound_tags_cover_primary_key(&user_named_source(&[
-        20
-    ])));
-    assert!(super::bound_tags_cover_primary_key(&user_named_source(&[
-        20, 21
-    ])));
+    assert!(!super::bound_tags_cover_primary_key(
+        &user_named_source(&[20]),
+        None
+    ));
+    assert!(super::bound_tags_cover_primary_key(
+        &user_named_source(&[20, 21]),
+        None
+    ));
 }
 
 fn fused(tree: NativeTree) -> FusedSeries {

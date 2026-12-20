@@ -261,6 +261,9 @@ pub fn regional_placement(
                 }
                 _ => Placement::NotRegionLocal,
             },
+            // A histogram range window records warnings and infos through the process-local
+            // annotation collector; keep it where the response reads that collector.
+            NativeExpr::Window { .. } if kind == FieldKind::Histogram => Placement::NotRegionLocal,
             NativeExpr::Window { op, .. } if op.input_grid.is_none() => match children[0].1 {
                 Placement::Raw(source)
                     if !op.function.drops_metric_name()
@@ -275,15 +278,9 @@ pub fn regional_placement(
             {
                 // A native histogram kernel removes the metric name and keeps empty tag values,
                 // so a nullable key still tells stored series apart.
-                if op.ops.iter().any(|op| matches!(op, MapOp::Math(_))) {
-                    identity_preserving_placement(child_placement(0), routes, |keys| {
-                        keys.keys_survive_metadata_drop()
-                    })
-                } else {
-                    identity_preserving_placement(child_placement(0), routes, |keys| {
-                        keys.metadata_labels_keep_keys_apart()
-                    })
-                }
+                identity_preserving_placement(child_placement(0), routes, |keys| {
+                    keys.metadata_labels_keep_keys_apart()
+                })
             }
             NativeExpr::Map { op, .. } if op.ops.iter().any(|op| matches!(op, MapOp::Math(_))) => {
                 identity_preserving_placement(child_placement(0), routes, |keys| {
@@ -2048,21 +2045,22 @@ mod tests {
             output: evaluated(&grid),
         };
 
-        // A histogram count removes only the metric name, so a nullable key window or map still
-        // preserves its series identities and stays one regional producer.
+        // A histogram range window records annotations in the process that runs it, so it stays on
+        // the frontend even when its key proof would allow a regional prefix.
         let rate = NativeTree::try_new(window_over_raw(&grid, RangeFunction::Rate)).unwrap();
         let placement = regional_placement(
             &rate,
             &[proven(KeyDropSafety::MetadataLabelsOnly)],
             FieldKind::Histogram,
         )
-        .unwrap()
-        .expect("a histogram rate window keeps a nullable key apart");
+        .unwrap();
         assert!(
-            placement.at_root(),
-            "the rate window runs as the regional producer under a histogram statement"
+            placement.is_none(),
+            "a histogram rate window keeps its annotations on the frontend"
         );
 
+        // A histogram count removes only the metric name, so a nullable key map still preserves
+        // its series identities and stays one regional producer.
         let map = NativeTree::try_new(histogram_map()).unwrap();
         let placement = regional_placement(
             &map,

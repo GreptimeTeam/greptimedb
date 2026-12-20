@@ -414,6 +414,11 @@ pub struct ScannerProperties {
     /// metric region constrained by a table-ID filter.
     logical_region: bool,
 
+    /// Physical columns that are primary-key columns of the logical metric region this scanner
+    /// reads. `None` when the scanner is not bound to a logical metric region, in which case every
+    /// physical primary-key column describes the series.
+    logical_primary_key_columns: Option<Arc<[ColumnId]>>,
+
     /// Region id that should receive query-load metrics for this scanner.
     query_load_region_id: Option<RegionId>,
     /// Counters that should receive query-load metrics for this scanner.
@@ -546,6 +551,7 @@ impl ScannerProperties {
             distinguish_partition_range: false,
             target_partitions: 0,
             logical_region: false,
+            logical_primary_key_columns: None,
             query_load_region_id: None,
             query_stat_counters: None,
             table_progress: None,
@@ -610,6 +616,16 @@ impl ScannerProperties {
     /// Sets whether the scanner reads one logical metric region.
     pub fn set_logical_region(&mut self, logical_region: bool) {
         self.logical_region = logical_region;
+    }
+
+    /// Returns the physical columns the logical metric region keys its series by.
+    pub fn logical_primary_key_columns(&self) -> Option<&Arc<[ColumnId]>> {
+        self.logical_primary_key_columns.as_ref()
+    }
+
+    /// Sets the physical columns the logical metric region keys its series by.
+    pub fn set_logical_primary_key_columns(&mut self, columns: Arc<[ColumnId]>) {
+        self.logical_primary_key_columns = Some(columns);
     }
 
     /// Returns the region id that should receive query-load metrics.
@@ -1067,6 +1083,9 @@ pub trait RegionScanner: Debug + DisplayAs + Send {
     /// Sets whether the scanner reads one logical metric region, including a
     /// physical metric region constrained by a table-ID filter.
     fn set_logical_region(&mut self, logical_region: bool);
+
+    /// Sets the physical primary-key columns of the logical metric region the scanner reads.
+    fn set_logical_primary_key_columns(&mut self, _columns: Arc<[ColumnId]>) {}
 
     /// Sets the region id that should receive query-load metrics.
     fn set_query_load_region_id(&mut self, region_id: RegionId);

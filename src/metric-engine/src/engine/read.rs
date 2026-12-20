@@ -25,7 +25,7 @@ use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataR
 use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
 use store_api::region_engine::{RegionEngine, RegionScannerRef};
 use store_api::sketch::{SketchReader, SketchRequest, SketchResponse};
-use store_api::storage::{RegionId, ScanRequest, SequenceNumber};
+use store_api::storage::{ColumnId, RegionId, ScanRequest, SequenceNumber};
 
 use crate::engine::{MetricEngine, MetricEngineInner};
 use crate::error::{
@@ -98,30 +98,63 @@ impl MetricEngineInner {
             .start_timer();
 
         // PromQL scans physical regions with a table-ID filter to access `__tsid`.
-        let logical_region = request
+        let logical_table_id = request
             .filters
             .iter()
             .flat_map(logical_expr::utils::split_conjunction)
-            .any(|expr| {
+            .find_map(|expr| {
                 let Expr::BinaryExpr(expr) = expr else {
-                    return false;
+                    return None;
                 };
-                expr.op == Operator::Eq
-                    && matches!(
-                        (expr.left.as_ref(), expr.right.as_ref()),
-                        (Expr::Column(column), Expr::Literal(ScalarValue::UInt32(Some(_)), _))
-                            | (Expr::Literal(ScalarValue::UInt32(Some(_)), _), Expr::Column(column))
-                            if column.name == DATA_SCHEMA_TABLE_ID_COLUMN_NAME
+                if expr.op != Operator::Eq {
+                    return None;
+                }
+                match (expr.left.as_ref(), expr.right.as_ref()) {
+                    (
+                        Expr::Column(column),
+                        Expr::Literal(ScalarValue::UInt32(Some(table_id)), _),
                     )
+                    | (
+                        Expr::Literal(ScalarValue::UInt32(Some(table_id)), _),
+                        Expr::Column(column),
+                    ) if column.name == DATA_SCHEMA_TABLE_ID_COLUMN_NAME => Some(*table_id),
+                    _ => None,
+                }
             });
         let mut scanner = self
             .mito
             .handle_query(region_id, request)
             .await
             .context(MitoReadOperationSnafu)?;
-        scanner.set_logical_region(logical_region);
+        scanner.set_logical_region(logical_table_id.is_some());
+        if let Some(table_id) = logical_table_id {
+            let logical_region_id = RegionId::new(table_id, region_id.region_number());
+            self.bind_logical_primary_key_columns(&mut scanner, region_id, logical_region_id)
+                .await;
+        }
 
         Ok(scanner)
+    }
+
+    /// Tells the scanner which physical primary-key columns the logical metric region declares.
+    async fn bind_logical_primary_key_columns(
+        &self,
+        scanner: &mut RegionScannerRef,
+        physical_region_id: RegionId,
+        logical_region_id: RegionId,
+    ) {
+        let Ok(metadata) = self
+            .logical_region_metadata(physical_region_id, logical_region_id)
+            .await
+        else {
+            return;
+        };
+        let columns: Arc<[ColumnId]> = metadata
+            .primary_key_columns()
+            .map(|column| column.column_id)
+            .collect::<Vec<_>>()
+            .into();
+        scanner.set_logical_primary_key_columns(columns);
     }
 
     async fn read_logical_region(
@@ -144,6 +177,8 @@ impl MetricEngineInner {
             .await
             .context(MitoReadOperationSnafu)?;
         scanner.set_logical_region(true);
+        self.bind_logical_primary_key_columns(&mut scanner, physical_region_id, logical_region_id)
+            .await;
         scanner.set_query_load_region_id(data_region_id);
 
         Ok(scanner)
