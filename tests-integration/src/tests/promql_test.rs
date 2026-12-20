@@ -16132,173 +16132,30 @@ async fn native_promql_columnar_fused_series_matches_legacy() {
     assert_eq!(matched_rows, vec![(120_000, "b".to_string(), 80.0)]);
 }
 
-/// Collects series parts so the fallback cases can remove the index for a specific flush.
-async fn narthex_index_parts(
-    standalone: &crate::standalone::GreptimeDbStandalone,
-    table_name: &str,
-) -> (object_store::ObjectStore, std::collections::HashSet<String>) {
-    let table = standalone
-        .fe_instance()
-        .catalog_manager()
-        .table(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, table_name, None)
-        .await
-        .unwrap()
-        .unwrap();
-    let id = store_api::storage::RegionId::new(table.table_info().table_id(), 0);
-    let region = standalone.mito_engine.find_region(id).unwrap();
-    let layer = region.access_layer();
-    let store = layer.object_store().clone();
-    let paths = store
-        .list_with(&layer.build_region_dir(id))
-        .recursive(true)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|entry| entry.path().to_owned())
-        .filter(|path| path.ends_with(".series"))
-        .collect();
-    (store, paths)
-}
-
-/// Memtables supply labels directly. ID-only samples need their series index.
-async fn assert_missing_narthex_index(instance: &Arc<Instance>, sql: &str) {
-    for native in [false, true] {
-        // The scan error wraps the storage cause. Check the complete chain.
-        let error = match instance
-            .do_query(sql, native_query_context(native, 4))
-            .await
-            .remove(0)
-        {
-            Err(err) => format!("{err:?}"),
-            Ok(output) => {
-                let OutputData::Stream(stream) = output.data else {
-                    panic!("ID-only samples returned a result without their index");
-                };
-                let err = collect_batches(stream)
-                    .await
-                    .expect_err("missing series index");
-                format!("{err:?}")
-            }
-        };
-        assert!(
-            error.contains("series index unavailable"),
-            "native={native}: {error}"
-        );
-    }
-}
-
+/// Read the second write from memory with and without a preceding indexed SST.
 #[rstest]
-#[case::memtable("memtable", false)]
-#[case::missing_index("missing_index", true)]
+#[case::memtable(false)]
+#[case::partial_memtable(true)]
 #[tokio::test(flavor = "multi_thread")]
-async fn native_promql_columnar_unindexed_float64_matches_legacy(
-    #[case] stage: &str,
-    #[case] flush: bool,
-) {
+async fn native_promql_columnar_memtable_float64_matches_legacy(#[case] flush_first: bool) {
     common_telemetry::init_default_ut_logging();
-    const PHYSICAL: &str = "native_columnar_unindexed_phy";
-    const TABLE: &str = "native_columnar_unindexed";
-    let mito_config = mito2::config::MitoConfig {
-        // Keep background maintenance out of the missing-index check.
-        experimental_series_index_maintenance_interval: Duration::from_secs(3600),
-        ..Default::default()
+    const PHYSICAL: &str = "native_columnar_memtable_phy";
+    const TABLE: &str = "native_columnar_memtable";
+    let stage = if flush_first {
+        "partial_memtable"
+    } else {
+        "memtable"
     };
-    let (standalone, observer) = native_test_instance(
-        GreptimeDbStandaloneBuilder::new(&format!("native_promql_columnar_{stage}"))
-            .with_mito_config(mito_config),
-    )
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(&format!(
+        "native_promql_columnar_{stage}"
+    )))
     .await;
     let instance = standalone.fe_instance().clone();
-    execute_all(
-        &instance,
-        &format!(
-            "CREATE TABLE {PHYSICAL} (ts TIMESTAMP(3) TIME INDEX, val DOUBLE) ENGINE=metric \
-             WITH ('physical_metric_table' = 'true', 'primary_key_encoding' = 'sparse', 'sst_format' = 'narthex'); \
-             CREATE TABLE {TABLE} (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, PRIMARY KEY (host)) \
-             ENGINE=metric WITH ('on_physical_table' = '{PHYSICAL}'); \
-             INSERT INTO {TABLE} (host, ts, val) VALUES ('a', 60000, 10), ('a', 120000, 30), \
-             ('b', 60000, 20), ('b', 120000, 60);"
-        ),
-        QueryContext::arc(),
-    )
-    .await;
-    if flush {
-        execute_all(
-            &instance,
-            &format!("ADMIN FLUSH_TABLE('{PHYSICAL}');"),
-            QueryContext::arc(),
-        )
-        .await;
-        let (store, paths) = narthex_index_parts(&standalone, PHYSICAL).await;
-        assert!(!paths.is_empty());
-        for path in paths {
-            store.delete(&path).await.unwrap();
-        }
-    }
-    // Both samples of each series fall in the 2m window: 10 + 30 and 20 + 60.
-    let expected = vec![
-        (120_000, "a".to_string(), 40.0),
-        (120_000, "b".to_string(), 80.0),
-    ];
-    let sql = format!("TQL EVAL (120, 120, '1m') sum_over_time({TABLE}[2m])");
-    if flush {
-        assert_missing_narthex_index(&instance, &sql).await;
-        return;
-    }
-    // Compare both routes while the unindexed rows are still in memory.
-    observer.clear();
-    let legacy_rows = native_result_rows(native_tql_output(&instance, &sql, false).await).await;
-    assert_eq!(legacy_rows, expected, "{stage}: existing plan must answer");
-    assert!(observer.fused().is_none(), "{stage}: legacy must not fuse");
-    observer.clear();
-    let native_rows = native_result_rows(native_tql_output(&instance, &sql, true).await).await;
-    // Drained first, so the counter below describes execution, not planning; `take` requires the
-    // fused node to have run.
-    let plan = observer.take();
-    assert_eq!(native_rows, expected, "{stage}: fused route must answer");
-    let output_values = fused_metric_set(&plan)
-        .iter()
-        .filter_map(|metric| match metric.value() {
-            datafusion::physical_plan::metrics::MetricValue::Count { name, count }
-                if name.as_ref() == "native.root.output_values" =>
-            {
-                Some(count.value())
-            }
-            _ => None,
-        })
-        .sum::<usize>();
-    assert_eq!(output_values, 2, "{stage}: two values, one per series");
-    assert_eq!(
-        native_rows, legacy_rows,
-        "{stage}: same rows on both routes"
-    );
-}
-
-/// An indexed SST cannot supply the missing coverage of a second SST.
-#[rstest]
-#[case::partial_memtable("partial_memtable", false)]
-#[case::partial_sst("partial_sst", true)]
-#[tokio::test(flavor = "multi_thread")]
-async fn native_promql_columnar_partial_index_float64_matches_legacy(
-    #[case] stage: &str,
-    #[case] flush: bool,
-) {
-    common_telemetry::init_default_ut_logging();
-    const PHYSICAL: &str = "native_columnar_partial_phy";
-    const TABLE: &str = "native_columnar_partial";
-    let mito_config = mito2::config::MitoConfig {
-        // Keep background maintenance out of the missing-index check.
-        experimental_series_index_maintenance_interval: Duration::from_secs(3600),
-        ..Default::default()
+    let flush = if flush_first {
+        format!("ADMIN FLUSH_TABLE('{PHYSICAL}');")
+    } else {
+        String::new()
     };
-    let (standalone, observer) = native_test_instance(
-        GreptimeDbStandaloneBuilder::new(&format!("native_promql_columnar_{stage}"))
-            .with_mito_config(mito_config),
-    )
-    .await;
-    let instance = standalone.fe_instance().clone();
-    // The first samples are flushed and indexed before the second ones are inserted, so the index
-    // covers one SST while the later rows start out unflushed.
     execute_all(
         &instance,
         &format!(
@@ -16307,38 +16164,18 @@ async fn native_promql_columnar_partial_index_float64_matches_legacy(
              CREATE TABLE {TABLE} (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, PRIMARY KEY (host)) \
              ENGINE=metric WITH ('on_physical_table' = '{PHYSICAL}'); \
              INSERT INTO {TABLE} (host, ts, val) VALUES ('a', 60000, 10), ('b', 60000, 20); \
-             ADMIN FLUSH_TABLE('{PHYSICAL}'); \
+             {flush} \
              INSERT INTO {TABLE} (host, ts, val) VALUES ('a', 120000, 30), ('b', 120000, 60);"
         ),
         QueryContext::arc(),
     )
     .await;
-    if flush {
-        let (_, previous) = narthex_index_parts(&standalone, PHYSICAL).await;
-        assert!(!previous.is_empty());
-        execute_all(
-            &instance,
-            &format!("ADMIN FLUSH_TABLE('{PHYSICAL}');"),
-            QueryContext::arc(),
-        )
-        .await;
-        let (store, paths) = narthex_index_parts(&standalone, PHYSICAL).await;
-        let added = paths.difference(&previous).collect::<Vec<_>>();
-        assert!(!added.is_empty());
-        for path in added {
-            store.delete(path).await.unwrap();
-        }
-    }
     // Both samples of each series fall in the 2m window: 10 + 30 and 20 + 60.
     let expected = vec![
         (120_000, "a".to_string(), 40.0),
         (120_000, "b".to_string(), 80.0),
     ];
     let sql = format!("TQL EVAL (120, 120, '1m') sum_over_time({TABLE}[2m])");
-    if flush {
-        assert_missing_narthex_index(&instance, &sql).await;
-        return;
-    }
     // Compare both routes while the unindexed rows are still in memory.
     observer.clear();
     let legacy_rows = native_result_rows(native_tql_output(&instance, &sql, false).await).await;

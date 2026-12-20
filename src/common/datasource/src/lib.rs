@@ -22,6 +22,7 @@ pub mod object_store;
 pub mod packed_snapshot;
 pub mod packed_writer;
 pub mod parquet_row_group;
+mod parquet_run_column;
 pub mod parquet_writer;
 pub mod share_buffer;
 #[cfg(test)]
