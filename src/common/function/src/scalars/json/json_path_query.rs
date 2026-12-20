@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod access;
 mod parser;
 mod predicate;
 
@@ -26,7 +27,6 @@ use datafusion_expr::{
     ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, Signature, TypeSignature, Volatility,
 };
 use datatypes::extension::json::is_json2_extension_type;
-use jsonb::jsonpath::{ArrayIndex, Index};
 use jsonb::{OwnedJsonb, RawJsonb};
 use regex::Regex;
 use snafu::Snafu;
@@ -181,8 +181,25 @@ enum Expression {
 /// `None` denotes the wildcard of the corresponding accessor (`.*` or `[*]`).
 enum Accessor {
     Member(Option<String>),
-    Array(Option<ArrayIndex>),
+    Array(Option<Vec<Subscript>>),
+    Descendants(Levels),
     Filter(Predicate),
+}
+
+struct Subscript {
+    start: Index,
+    end: Option<Index>,
+}
+
+enum Index {
+    Position(i32),
+    Last(i64),
+    Path(Expression),
+}
+
+enum Levels {
+    Range(std::ops::RangeInclusive<usize>),
+    Leaves,
 }
 
 enum Predicate {
@@ -212,16 +229,27 @@ enum PathError {
     Structural { reason: String },
     #[snafu(display("{reason}"))]
     Parameters { reason: String },
+    #[snafu(display("JSONPath evaluation limit exceeded"))]
+    Limit,
     #[snafu(context(false), display("{source}"))]
     Json { source: jsonb::Error },
 }
 
 type EvalResult<T> = Result<T, PathError>;
 
+/// Lexical state inherited by filters and subscript expressions. It must not
+/// escape into another operand of the same predicate.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    current: RawJsonb<'a>,
+    descended: bool,
+}
+
 struct Evaluation<'a> {
     strict: bool,
     root: RawJsonb<'a>,
     vars: Option<RawJsonb<'a>>,
+    remaining: usize,
 }
 
 impl QueryPath {
@@ -239,12 +267,17 @@ impl QueryPath {
             }
             .fail();
         }
-        let evaluation = Evaluation {
+        let mut evaluation = Evaluation {
             strict: self.strict,
             root,
             vars,
+            remaining: 1 << 20,
         };
-        let items = evaluation.evaluate(&self.expression, root)?;
+        let scope = Scope {
+            current: root,
+            descended: false,
+        };
+        let items = evaluation.evaluate(&self.expression, scope)?;
         match result {
             JsonPathQuery::First => Ok(items.into_iter().next()),
             JsonPathQuery::Array => Ok(Some(OwnedJsonb::build_array(
@@ -255,15 +288,25 @@ impl QueryPath {
 }
 
 impl Evaluation<'_> {
-    fn evaluate(&self, expr: &Expression, current: RawJsonb<'_>) -> EvalResult<Vec<OwnedJsonb>> {
+    // A single row can multiply work through nested filters, sequence comparisons,
+    // duplicate subscripts or recursive descent. All subexpressions share this budget.
+    fn charge(&mut self, units: usize) -> EvalResult<()> {
+        self.remaining = self.remaining.checked_sub(units).ok_or(PathError::Limit)?;
+        Ok(())
+    }
+
+    fn evaluate(&mut self, expr: &Expression, scope: Scope<'_>) -> EvalResult<Vec<OwnedJsonb>> {
         match expr {
-            Expression::Literal(value) => Ok(vec![value.clone()]),
-            Expression::Predicate(predicate) => Ok(vec![jsonb::to_owned_jsonb(
-                &self.test(predicate, current)?,
-            )?]),
+            Expression::Literal(value) => {
+                self.charge(1 + value.len() / 64)?;
+                Ok(vec![value.clone()])
+            }
+            Expression::Predicate(predicate) => {
+                Ok(vec![jsonb::to_owned_jsonb(&self.test(predicate, scope)?)?])
+            }
             Expression::Path(source, steps) => match source {
-                Source::Root => self.walk(self.root, steps),
-                Source::Current => self.walk(current, steps),
+                Source::Root => self.walk(self.root, steps, scope),
+                Source::Current => self.walk(scope.current, steps, scope),
                 Source::Variable(name) => {
                     let value = self
                         .vars
@@ -273,22 +316,32 @@ impl Evaluation<'_> {
                         .ok_or_else(|| PathError::Parameters {
                             reason: format!("undefined JSONPath variable {name:?}"),
                         })?;
-                    self.walk(value.as_raw(), steps)
+                    self.walk(value.as_raw(), steps, scope)
                 }
             },
         }
     }
 
-    fn walk(&self, root: RawJsonb<'_>, steps: &[Accessor]) -> EvalResult<Vec<OwnedJsonb>> {
+    fn walk(
+        &mut self,
+        root: RawJsonb<'_>,
+        steps: &[Accessor],
+        mut scope: Scope<'_>,
+    ) -> EvalResult<Vec<OwnedJsonb>> {
         let mut items = Vec::new();
+        self.charge(1 + root.len() / 64)?;
         if let Some((first, rest)) = steps.split_first() {
-            self.apply(first, root, &mut items)?;
+            self.apply(first, root, scope, &mut items)?;
+            // PostgreSQL suppresses structural mismatches following .** even in
+            // strict mode, but does not turn on lax array wrapping or unwrapping.
+            scope.descended |= matches!(first, Accessor::Descendants(_));
             // Even query_first must check later items for structural errors in strict mode.
             let mut next = Vec::new();
             for step in rest {
                 for item in items.drain(..) {
-                    self.apply(step, item.as_raw(), &mut next)?;
+                    self.apply(step, item.as_raw(), scope, &mut next)?;
                 }
+                scope.descended |= matches!(step, Accessor::Descendants(_));
                 std::mem::swap(&mut items, &mut next);
             }
         } else {
@@ -299,22 +352,35 @@ impl Evaluation<'_> {
     }
 
     fn apply(
-        &self,
+        &mut self,
         step: &Accessor,
         item: RawJsonb<'_>,
+        scope: Scope<'_>,
         out: &mut Vec<OwnedJsonb>,
     ) -> EvalResult<()> {
+        self.charge(1)?;
         match step {
             Accessor::Filter(condition) => {
                 if !self.strict
                     && let Some(values) = item.array_values()?
                 {
                     for value in values {
-                        if self.test(condition, value.as_raw())? == Some(true) {
+                        let candidate = Scope {
+                            current: value.as_raw(),
+                            ..scope
+                        };
+                        if self.test(condition, candidate)? == Some(true) {
                             out.push(value);
                         }
                     }
-                } else if self.test(condition, item)? == Some(true) {
+                } else if self.test(
+                    condition,
+                    Scope {
+                        current: item,
+                        ..scope
+                    },
+                )? == Some(true)
+                {
                     out.push(item.to_owned());
                 }
                 Ok(())
@@ -325,75 +391,26 @@ impl Evaluation<'_> {
                     && let Some(values) = item.array_values()?
                 {
                     for value in values {
-                        self.member(name.as_deref(), value.as_raw(), out)?;
+                        Self::member(name.as_deref(), value.as_raw(), false, out)?;
                     }
                     Ok(())
                 } else {
-                    self.member(name.as_deref(), item, out)
+                    Self::member(name.as_deref(), item, self.strict && !scope.descended, out)
                 }
             }
-            Accessor::Array(index) => self.array(index.as_ref(), item, out),
+            Accessor::Array(indices) => self.array(indices.as_deref(), item, scope, out),
+            Accessor::Descendants(levels) => self.descendants(levels, item, out),
         }
-    }
-
-    fn array(
-        &self,
-        index: Option<&ArrayIndex>,
-        item: RawJsonb<'_>,
-        out: &mut Vec<OwnedJsonb>,
-    ) -> EvalResult<()> {
-        let len = item.array_length()?;
-        if self.strict && len.is_none() {
-            return StructuralSnafu {
-                reason: "expected an array",
-            }
-            .fail();
-        }
-        // A non-array acts like a singleton in lax mode. Resolve signed offsets
-        // before clipping, so an empty array's `last` remains -1.
-        let size = len.unwrap_or(1) as i64;
-        let resolve = |index: &Index| match index {
-            Index::Index(i) => i64::from(*i),
-            Index::LastIndex(i) => size - 1 + i64::from(*i),
-        };
-        let (start, end) = match index {
-            None => (0, size - 1),
-            Some(ArrayIndex::Index(i)) => (resolve(i), resolve(i)),
-            Some(ArrayIndex::Slice((a, b))) => (resolve(a), resolve(b)),
-        };
-        if self.strict && index.is_some() && (start < 0 || end >= size || start > end) {
-            return StructuralSnafu {
-                reason: "array subscript is out of bounds",
-            }
-            .fail();
-        }
-        let (start, end) = (start.max(0), end.min(size - 1));
-        if start > end {
-            return Ok(());
-        }
-        if len.is_none() {
-            out.push(item.to_owned());
-        } else if start == end {
-            out.extend(item.get_by_index(start as usize)?);
-        } else if let Some(values) = item.array_values()? {
-            out.extend(
-                values
-                    .into_iter()
-                    .take(end as usize + 1)
-                    .skip(start as usize),
-            );
-        }
-        Ok(())
     }
 
     fn member(
-        &self,
         name: Option<&str>,
         item: RawJsonb<'_>,
+        strict: bool,
         out: &mut Vec<OwnedJsonb>,
     ) -> EvalResult<()> {
         if !item.is_object()? {
-            if self.strict {
+            if strict {
                 return StructuralSnafu {
                     reason: "expected an object",
                 }
@@ -402,7 +419,7 @@ impl Evaluation<'_> {
         } else if let Some(name) = name {
             if let Some(value) = item.get_by_name(name, false)? {
                 out.push(value);
-            } else if self.strict {
+            } else if strict {
                 return StructuralSnafu {
                     reason: format!("object has no member {name:?}"),
                 }
@@ -474,6 +491,123 @@ mod tests {
             query("[1,2,3]", "$[1 to last]", JsonPathQuery::First).as_deref(),
             Some("2")
         );
+    }
+
+    #[test]
+    fn test_ordered_subscripts() {
+        for (doc, path, expected) in [
+            ("[1,2,3]", "$[last,0,1 to last,1]", "[3,1,2,3,2]"),
+            ("[1,2,3]", "$[0,5,0,-1 to 1]", "[1,1,1,2]"),
+            (
+                "[1,2,3]",
+                "$[0.99999999999999999,1.8,-0.9,1e0]",
+                "[1,2,1,2]",
+            ),
+            ("[]", "$[last,0 to last]", "[]"),
+            ("5", "$[0,0]", "[5,5]"),
+            (
+                r#"{"pos":1,"list":[2,3,4]}"#,
+                "$.list[$.pos to last]",
+                "[3,4]",
+            ),
+            (r#"{"pos":[1],"list":[2,3,4]}"#, "$.list[$.pos[0]]", "[3]"),
+            (
+                r#"[{"pos":1,"list":[2,3]},{"pos":0,"list":[2,3]}]"#,
+                "$[*] ? (@.list[@.pos] == 3).pos",
+                "[1]",
+            ),
+        ] {
+            assert_eq!(
+                query(doc, path, JsonPathQuery::Array).as_deref(),
+                Some(expected),
+                "{doc} {path}"
+            );
+        }
+        let root = "[1,2]".parse::<OwnedJsonb>().unwrap();
+        let vars = r#"{"i":1}"#.parse::<OwnedJsonb>().unwrap();
+        let expr = QueryPath::parse("$[$i,0]").unwrap();
+        assert_eq!(
+            expr.query(root.as_raw(), Some(vars.as_raw()), JsonPathQuery::First)
+                .unwrap()
+                .unwrap()
+                .to_string(),
+            "2"
+        );
+        for path in [
+            "strict $[0,2]",
+            "$[$[*]]",
+            "$[$.missing]",
+            "$[last + 2147483647]",
+        ] {
+            let expr = QueryPath::parse(path).unwrap();
+            assert!(
+                expr.query(root.as_raw(), None, JsonPathQuery::First)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn test_recursive_descent() {
+        let doc = r#"{"a":[{"x":1},{"x":2}],"x":0}"#;
+        for (path, expected) in [
+            ("$.**.x", "[0,1,2,1,2]"),
+            ("strict $.**.x", "[0,1,2]"),
+            ("strict $.**{0}.x", "[0]"),
+            ("strict $.**{1 to 2}.x", "[1,2]"),
+            ("strict $.**{2 to last}.x", "[1,2]"),
+            ("$.**{last}", "[1,2,0]"),
+            ("strict $.**.x[0]", "[]"),
+            ("strict $.**.missing", "[]"),
+            ("strict $.** ? ((@.missing == 1) is unknown)", "[]"),
+            ("strict exists($.**.missing) || exists($.missing)", "[null]"),
+        ] {
+            assert_eq!(
+                query(doc, path, JsonPathQuery::Array).as_deref(),
+                Some(expected),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            query("[[],{},[1,null],2]", "$.**{last}", JsonPathQuery::Array).as_deref(),
+            Some("[1,null,2]")
+        );
+        assert_eq!(
+            query("[1,2]", "strict $.**{0}[1,5,0]", JsonPathQuery::Array).as_deref(),
+            Some("[2,1]")
+        );
+    }
+
+    #[test]
+    fn test_evaluation_limit() {
+        let doc = "[1,2,3]".parse::<OwnedJsonb>().unwrap();
+        for path in [
+            "$[0,0,0,0,0]",
+            "$.**.**",
+            "$[*] ? (@ > 1)",
+            "strict $[*] == $[*]",
+        ] {
+            let expr = QueryPath::parse(path).unwrap();
+            let mut evaluation = Evaluation {
+                root: doc.as_raw(),
+                vars: None,
+                strict: expr.strict,
+                remaining: 5,
+            };
+            assert!(
+                matches!(
+                    evaluation.evaluate(
+                        &expr.expression,
+                        Scope {
+                            current: doc.as_raw(),
+                            descended: false
+                        }
+                    ),
+                    Err(PathError::Limit)
+                ),
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -611,8 +745,19 @@ mod tests {
             "a.b",
             "wrong $.a",
             "$.a[",
-            "$.missing.**",
-            "$[0,1]",
+            "$.missing.**{bad}",
+            "$.**{-1}",
+            "$.**{1 to}",
+            "$[last +]",
+            "$[1e99999]",
+            "$[1e-]",
+            "$[2147483648]",
+            "$[1,2 to]",
+            "$[$.a",
+            "$[@]",
+            "$[$[@]]",
+            "$[0,]",
+            "$[]",
             "$[*] ? (@ > )",
             "$.a == 1 trailing",
         ] {

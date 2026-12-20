@@ -12,19 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use arrow::compute::kernels::cast_utils;
+use arrow::datatypes::Decimal128Type;
 use datafusion_common::{Result, exec_datafusion_err, exec_err};
-use jsonb::jsonpath::{Path, parse_json_path};
 use regex::RegexBuilder;
 
 use crate::scalars::json::json_path_query::{
-    Accessor, Comparison, Expression, Predicate, QueryPath, Source,
+    Accessor, Comparison, Expression, Index, Levels, Predicate, QueryPath, Source, Subscript,
 };
 
 // Limit recursive syntax, not the number of steps in a path or terms in a Boolean chain.
 const MAX_NESTING: usize = 16;
 
-/// The jsonb path parser handles subscripts but does not parse SQL/JSON variables,
-/// negation, `is unknown` or `like_regex`. Parse those in their expression context.
+/// Parses SQL/JSON expressions with distinct root, filter and subscript scopes.
 struct Parser<'a> {
     rest: &'a str,
 }
@@ -196,18 +196,25 @@ impl Parser<'_> {
                 jsonb::Value::from(self.string()?).to_vec().into(),
             ));
         }
+        jsonb::parse_owned_jsonb_standard_mode(self.scalar_token().as_bytes())
+            .map(Expression::Literal)
+            .map_err(|_| exec_datafusion_err!("expected a path or JSON scalar"))
+    }
+
+    fn scalar_token(&mut self) -> &str {
         let end = self
             .rest
             .find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-' | '+'))
             .unwrap_or(self.rest.len());
         let (literal, rest) = self.rest.split_at(end);
-        let value = jsonb::parse_owned_jsonb_standard_mode(literal.as_bytes())
-            .map_err(|_| exec_datafusion_err!("expected a path or JSON scalar"))?;
         self.rest = rest.trim_start();
-        Ok(Expression::Literal(value))
+        literal
     }
 
     fn path(&mut self, depth: usize, current: bool) -> Result<Expression> {
+        if depth > MAX_NESTING {
+            return exec_err!("JSONPath nesting exceeds {MAX_NESTING}");
+        }
         let source = if let Some(rest) = self.rest.strip_prefix('$') {
             self.rest = rest;
             if rest.starts_with('"') || rest.starts_with(is_identifier_char) {
@@ -223,28 +230,25 @@ impl Parser<'_> {
         };
         let mut steps = Vec::new();
         loop {
-            let step = if self.take(".") {
+            let step = if self.take(".**") {
+                Accessor::Descendants(self.levels()?)
+            } else if self.take(".") {
                 Accessor::Member(if self.take("*") {
                     None
                 } else {
                     Some(self.name()?)
                 })
-            } else if self.rest.starts_with('[') {
-                let end = self
-                    .rest
-                    .find(']')
-                    .ok_or_else(|| exec_datafusion_err!("unterminated subscript"))?;
-                let (subscript, rest) = self.rest.split_at(end + 1);
-                self.rest = rest.trim_start();
-                let parsed = parse_json_path(subscript.as_bytes())
-                    .map_err(|e| exec_datafusion_err!("invalid array subscript: {e}"))?;
-                match parsed.paths.as_slice() {
-                    [Path::BracketWildcard] => Accessor::Array(None),
-                    [Path::ArrayIndices(indices)] if indices.len() == 1 => {
-                        Accessor::Array(indices.first().cloned())
-                    }
-                    _ => return exec_err!("unsupported array subscript"),
+            } else if self.take("[") {
+                if self.rest.is_empty() {
+                    return exec_err!("unterminated subscript");
                 }
+                let indices = if self.take("*") {
+                    None
+                } else {
+                    Some(self.subscripts(depth, current)?)
+                };
+                self.expect("]")?;
+                Accessor::Array(indices)
             } else if self.take("?") {
                 self.expect("(")?;
                 let condition = self.expression(depth + 1, true)?.into_predicate()?;
@@ -256,6 +260,85 @@ impl Parser<'_> {
             steps.push(step);
         }
         Ok(Expression::Path(source, steps))
+    }
+
+    fn subscripts(&mut self, depth: usize, current: bool) -> Result<Vec<Subscript>> {
+        let mut indices = Vec::new();
+        loop {
+            let start = self.index(depth, current)?;
+            let end = if self.take("to") {
+                Some(self.index(depth, current)?)
+            } else {
+                None
+            };
+            indices.push(Subscript { start, end });
+            if !self.take(",") {
+                return Ok(indices);
+            }
+        }
+    }
+
+    fn index(&mut self, depth: usize, current: bool) -> Result<Index> {
+        if self.take("last") {
+            let offset = if self.take("-") {
+                -i64::from(self.integer()?)
+            } else if self.take("+") {
+                i64::from(self.integer()?)
+            } else {
+                0
+            };
+            Ok(Index::Last(offset))
+        } else if self.rest.starts_with(['$', '@']) {
+            self.path(depth + 1, current).map(Index::Path)
+        } else {
+            // Bound the mantissa and exponent before Arrow's fixed-width decimal
+            // arithmetic. Scale zero truncates without first rounding through f64.
+            let token = self.scalar_token();
+            let (mantissa, exponent) = token.split_once(['e', 'E']).unwrap_or((token, "0"));
+            if mantissa.len() > 38 || !matches!(exponent.parse::<i32>(), Ok(-38..=38)) {
+                return exec_err!("numeric subscript exceeds decimal precision");
+            }
+            let position = cast_utils::parse_decimal::<Decimal128Type>(token, 38, 0)
+                .ok()
+                .and_then(|n| i32::try_from(n).ok())
+                .ok_or_else(|| {
+                    exec_datafusion_err!("expected a numeric subscript in integer range")
+                })?;
+            Ok(Index::Position(position))
+        }
+    }
+
+    fn integer(&mut self) -> Result<i32> {
+        let digits = self.rest.strip_prefix(['-', '+']).unwrap_or(self.rest);
+        let rest = digits.trim_start_matches(|c: char| c.is_ascii_digit());
+        let token = &self.rest[..self.rest.len() - rest.len()];
+        let n = token
+            .parse()
+            .map_err(|_| exec_datafusion_err!("expected a 32-bit integer"))?;
+        self.rest = rest.trim_start();
+        Ok(n)
+    }
+
+    fn levels(&mut self) -> Result<Levels> {
+        if !self.take("{") {
+            return Ok(Levels::Range(0..=usize::MAX));
+        }
+        let level = |parser: &mut Self| {
+            if parser.take("last") {
+                Ok(usize::MAX)
+            } else {
+                usize::try_from(parser.integer()?)
+                    .map_err(|_| exec_datafusion_err!("negative JSONPath depth"))
+            }
+        };
+        let start = level(self)?;
+        let end = if self.take("to") { level(self)? } else { start };
+        self.expect("}")?;
+        if start == usize::MAX && end == usize::MAX {
+            Ok(Levels::Leaves)
+        } else {
+            Ok(Levels::Range(start..=end))
+        }
     }
 
     fn name(&mut self) -> Result<String> {

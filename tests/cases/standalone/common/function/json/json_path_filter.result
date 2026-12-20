@@ -81,6 +81,57 @@ ORDER BY ts;
 | 1970-01-01T00:00:00.001 |
 +-------------------------+
 
+-- Ranges preserve duplicates. Recursive descent in lax mode visits the spans
+-- array and its elements; strict mode requires an object for member access.
+SELECT ts,
+       json_to_string(json_path_query_array(j, '$.spans[last,0,1 to last].name')) AS ordered,
+       json_to_string(json_path_query_array(j, '$.**.duration')) AS lax_durations,
+       json_to_string(json_path_query_array(j, 'strict $.**{1 to 2}.duration')) AS strict_durations
+FROM json_path_events ORDER BY ts;
+
++-------------------------+-----------------------------------+-----------------------------+------------------+
+| ts                      | ordered                           | lax_durations               | strict_durations |
++-------------------------+-----------------------------------+-----------------------------+------------------+
+| 1970-01-01T00:00:00.001 | ["db","http.get","http.put","db"] | [101,80,130,101,80,130]     | [101,80,130]     |
+| 1970-01-01T00:00:00.002 | ["write","read","write"]          | [40,"unknown",40,"unknown"] | [40,"unknown"]   |
+| 1970-01-01T00:00:00.003 | []                                | []                          | []               |
+| 1970-01-01T00:00:00.004 | ["rpc","rpc"]                     | [2,2]                       | [2]              |
+| 1970-01-01T00:00:00.005 |                                   |                             |                  |
++-------------------------+-----------------------------------+-----------------------------+------------------+
+
+SELECT json_to_string(json_path_query_first(j, '$.spans[$pos,0].name', parse_json('{"pos":1}'))) AS picked
+FROM json_path_events WHERE ts = 1;
+
++------------+
+| picked     |
++------------+
+| "http.put" |
++------------+
+
+-- @ in a subscript refers to the enclosing filter candidate, not its values array.
+SELECT json_to_string(json_path_query_array(
+    parse_json('[{"pos":1,"values":[1,2]},{"pos":0,"values":[1,2]}]'),
+    '$[*] ? (@.values[@.pos] == 2).pos'
+)) AS positions;
+
++-----------+
+| positions |
++-----------+
+| [1]       |
++-----------+
+
+SELECT json_to_string(json_path_query_array(parse_json('[1,2,3]'), '$[0.99999999999999999,1.8,-0.9]')) AS truncated_positions;
+
++---------------------+
+| truncated_positions |
++---------------------+
+| [1,2,1]             |
++---------------------+
+
+SELECT json_path_query_first(parse_json('[1,2]'), 'strict $[0,2]');
+
+Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "strict $[0,2]": array subscript is out of bounds
+
 DROP TABLE json_path_events;
 
 Affected Rows: 0

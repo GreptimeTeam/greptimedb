@@ -16,15 +16,16 @@ use jsonb::core::JsonbItemType;
 use jsonb::{OwnedJsonb, RawJsonb};
 
 use crate::scalars::json::json_path_query::{
-    Comparison, EvalResult, Evaluation, Expression, PathError, Predicate,
+    Comparison, EvalResult, Evaluation, Expression, PathError, Predicate, Scope,
 };
 
 // None is SQL/JSON unknown. Only a top-level predicate materializes it as JSON null.
 type Truth = Option<bool>;
 
 impl Evaluation<'_> {
-    pub(crate) fn test(&self, predicate: &Predicate, current: RawJsonb<'_>) -> EvalResult<Truth> {
-        match self.test_inner(predicate, current) {
+    pub(crate) fn test(&mut self, predicate: &Predicate, scope: Scope<'_>) -> EvalResult<Truth> {
+        self.charge(1)?;
+        match self.test_inner(predicate, scope) {
             // Strict structural errors inside a predicate are unknown at that predicate,
             // not errors in the enclosing path. Invalid parameters and data still fail.
             Err(PathError::Structural { .. }) => Ok(None),
@@ -32,13 +33,13 @@ impl Evaluation<'_> {
         }
     }
 
-    fn test_inner(&self, predicate: &Predicate, current: RawJsonb<'_>) -> EvalResult<Truth> {
+    fn test_inner(&mut self, predicate: &Predicate, scope: Scope<'_>) -> EvalResult<Truth> {
         match predicate {
             Predicate::And(terms) | Predicate::Or(terms) => {
                 let decisive = matches!(predicate, Predicate::Or(_));
                 let mut result = Some(!decisive);
                 for term in terms {
-                    match self.test(term, current)? {
+                    match self.test(term, scope)? {
                         Some(value) if value == decisive => return Ok(Some(value)),
                         None => result = None,
                         _ => (),
@@ -46,11 +47,11 @@ impl Evaluation<'_> {
                 }
                 Ok(result)
             }
-            Predicate::Not(inner) => Ok(self.test(inner, current)?.map(|value| !value)),
-            Predicate::IsUnknown(inner) => Ok(Some(self.test(inner, current)?.is_none())),
-            Predicate::Exists(expr) => Ok(Some(!self.evaluate(expr, current)?.is_empty())),
+            Predicate::Not(inner) => Ok(self.test(inner, scope)?.map(|value| !value)),
+            Predicate::IsUnknown(inner) => Ok(Some(self.test(inner, scope)?.is_none())),
+            Predicate::Exists(expr) => Ok(Some(!self.evaluate(expr, scope)?.is_empty())),
             Predicate::Regex(expr, pattern) => {
-                let values = self.operands(expr, current)?;
+                let values = self.operands(expr, scope)?;
                 self.any_match(
                     values
                         .iter()
@@ -58,12 +59,12 @@ impl Evaluation<'_> {
                 )
             }
             Predicate::Compare(left, op, right) => {
-                let left = self.operands(left, current)?;
+                let left = self.operands(left, scope)?;
                 // The prefix is a single string, not a sequence of alternatives.
                 let right = if matches!(op, Comparison::StartsWith) {
-                    self.evaluate(right, current)?
+                    self.evaluate(right, scope)?
                 } else {
-                    self.operands(right, current)?
+                    self.operands(right, scope)?
                 };
                 self.any_match(left.iter().flat_map(|a| {
                     right
@@ -74,8 +75,8 @@ impl Evaluation<'_> {
         }
     }
 
-    fn operands(&self, expr: &Expression, current: RawJsonb<'_>) -> EvalResult<Vec<OwnedJsonb>> {
-        let items = self.evaluate(expr, current)?;
+    fn operands(&mut self, expr: &Expression, scope: Scope<'_>) -> EvalResult<Vec<OwnedJsonb>> {
+        let items = self.evaluate(expr, scope)?;
         if self.strict {
             return Ok(items);
         }
@@ -91,9 +92,10 @@ impl Evaluation<'_> {
 
     // Comparisons are existential across pairs. A true pair wins in lax mode,
     // but an incomparable pair takes precedence in strict mode.
-    fn any_match(&self, results: impl Iterator<Item = EvalResult<Truth>>) -> EvalResult<Truth> {
+    fn any_match(&mut self, results: impl Iterator<Item = EvalResult<Truth>>) -> EvalResult<Truth> {
         let mut result = Some(false);
         for value in results {
+            self.charge(1)?;
             match value? {
                 Some(false) => (),
                 Some(true) if !self.strict => return Ok(Some(true)),

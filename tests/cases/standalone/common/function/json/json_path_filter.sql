@@ -35,6 +35,27 @@ SELECT ts FROM json_path_events
 WHERE json_path_query_first(j, '$.spans[*] ? (@.name like_regex "^HTTP" flag "i")') IS NOT NULL
 ORDER BY ts;
 
+-- Ranges preserve duplicates. Recursive descent in lax mode visits the spans
+-- array and its elements; strict mode requires an object for member access.
+SELECT ts,
+       json_to_string(json_path_query_array(j, '$.spans[last,0,1 to last].name')) AS ordered,
+       json_to_string(json_path_query_array(j, '$.**.duration')) AS lax_durations,
+       json_to_string(json_path_query_array(j, 'strict $.**{1 to 2}.duration')) AS strict_durations
+FROM json_path_events ORDER BY ts;
+
+SELECT json_to_string(json_path_query_first(j, '$.spans[$pos,0].name', parse_json('{"pos":1}'))) AS picked
+FROM json_path_events WHERE ts = 1;
+
+-- @ in a subscript refers to the enclosing filter candidate, not its values array.
+SELECT json_to_string(json_path_query_array(
+    parse_json('[{"pos":1,"values":[1,2]},{"pos":0,"values":[1,2]}]'),
+    '$[*] ? (@.values[@.pos] == 2).pos'
+)) AS positions;
+
+SELECT json_to_string(json_path_query_array(parse_json('[1,2,3]'), '$[0.99999999999999999,1.8,-0.9]')) AS truncated_positions;
+
+SELECT json_path_query_first(parse_json('[1,2]'), 'strict $[0,2]');
+
 DROP TABLE json_path_events;
 
 SELECT json_to_string(json_path_query_array(parse_json('[1,2,3,4,5]'), '$[*] ? (@ >= $min && @ <= $max)', parse_json('{"min":2,"max":4}'))) AS in_range;
