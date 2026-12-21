@@ -1,5 +1,5 @@
 ## User provider for admin authentication. Unset preserves anonymous admin access.
-## When set, all `/admin/*` requests on both HTTP and legacy RPC listeners require
+## When set, all `/admin/*` requests on the HTTP listener require
 ## valid credentials and permission for admin operations, including `/admin/health`.
 ## Static and watched-file providers allow default, rw, and wo users; ro users are denied.
 ## On the HTTP listener, /debug/* requires access to the selected database.
@@ -267,6 +267,7 @@ max_running_procedures = 128
 threshold = 8.0
 ## The minimum standard deviation of the heartbeat intervals.
 ## So tiny variations don’t make φ explode. Prevents hypersensitivity when heartbeat intervals barely vary.
+## Must be at least `1ms` when `enable_region_failover` is enabled.
 min_std_deviation = "100ms"
 ## The acceptable pause duration between heartbeats.
 ## Additional extra grace period to the learned mean interval before φ rises, absorbing temporary network hiccups or GC pauses.

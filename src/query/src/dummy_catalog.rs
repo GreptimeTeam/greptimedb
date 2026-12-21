@@ -43,7 +43,9 @@ use session::context::{QueryContext, QueryContextRef};
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::RegionEngineRef;
-use store_api::storage::{RegionId, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector};
+use store_api::storage::{
+    MetadataAggrHint, RegionId, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector,
+};
 use table::TableRef;
 use table::metadata::{TableId, TableInfoRef};
 use table::table::adapter::{dictionary_encode_string_columns, supports_pk_dictionary_encoding};
@@ -51,7 +53,7 @@ use table::table::scan::RegionScanExec;
 
 use crate::error::{GetRegionMetadataSnafu, Result};
 use crate::optimizer::slice_agg_cache::{slice_agg_cache_enabled, slicing_range};
-use crate::options::{FlowIncrementalMode, FlowQueryExtensions};
+use crate::options::{FlowIncrementalMode, FlowQueryExtensions, scan_read_policy};
 
 /// Resolve to the given region (specified by [RegionId]) unconditionally.
 #[derive(Clone, Debug)]
@@ -367,18 +369,25 @@ impl DummyTableProvider {
         self.scan_request.lock().unwrap().json_type_hint = hint;
     }
 
-    /// Whether this Mito-backed scan still needs a count hint. Optimizer passes
-    /// may revisit the same aggregate; an already hinted provider is left alone.
+    /// Whether this Mito-backed scan still needs a metadata-aggregation hint.
+    /// Optimizer passes may revisit the same aggregate; an already hinted
+    /// provider is left alone.
     pub(crate) fn needs_metadata_aggr_hint(&self) -> bool {
-        self.aggregates_from_mito() && !self.scan_request.lock().unwrap().metadata_aggr_hint
+        self.aggregates_from_mito()
+            && self
+                .scan_request
+                .lock()
+                .unwrap()
+                .metadata_aggr_hint
+                .is_none()
     }
 
-    /// Requests exact-count preparation from engines that scan through Mito.
-    /// The metric engine forwards the request to its data region, whose count
-    /// must absorb the added table-id filter before it is published.
-    pub(crate) fn with_metadata_aggr_hint(&self) {
-        if self.aggregates_from_mito() {
-            self.scan_request.lock().unwrap().metadata_aggr_hint = true;
+    /// Requests metadata-statistics preparation from engines that scan through
+    /// Mito. The metric engine forwards the request to its data region, whose
+    /// statistics must absorb the added table-id filter before publication.
+    pub(crate) fn with_metadata_aggr_hint(&self, hint: MetadataAggrHint) {
+        if self.aggregates_from_mito() && !hint.is_empty() {
+            self.scan_request.lock().unwrap().metadata_aggr_hint = Some(hint);
         }
     }
 
@@ -547,6 +556,7 @@ fn build_scan_request(
         exact_sequence_range: decision.exact_sequence_range,
         memtable_min_sequence: decision.memtable_min_sequence,
         memtable_max_sequence: decision.memtable_max_sequence,
+        read_policy: scan_read_policy(query_ctx),
         ..Default::default()
     }
 }
@@ -626,7 +636,7 @@ pub type TableProviderFactoryRef = Arc<dyn TableProviderFactory>;
 
 /// A dummy catalog manager that always returns empty results.
 ///
-/// Used to fill the arg of `QueryEngineFactory::new_with_plugins` in datanode.
+/// Used to fill the arg of `QueryEngineFactory::try_new_with_plugins` in datanode.
 pub struct DummyCatalogManager;
 
 impl DummyCatalogManager {
@@ -737,12 +747,13 @@ mod tests {
     use common_error::ext::ErrorExt;
     use common_error::status_code::StatusCode;
     use session::context::QueryContextBuilder;
+    use store_api::storage::ScanReadPolicy;
 
     use super::*;
     use crate::error::Error;
     use crate::options::{
         FLOW_INCREMENTAL_AFTER_SEQS, FLOW_INCREMENTAL_MODE, FLOW_INCREMENTAL_MODE_SEQUENCE_RANGE,
-        FLOW_RETURN_REGION_SEQ, FLOW_SINK_TABLE_ID,
+        FLOW_RETURN_REGION_SEQ, FLOW_SINK_TABLE_ID, with_bulk_once_scans,
     };
 
     #[test]
@@ -791,7 +802,7 @@ mod tests {
                 TableProviderFilterPushDown::Exact,
                 TableProviderFilterPushDown::Inexact,
                 TableProviderFilterPushDown::Inexact,
-                TableProviderFilterPushDown::Inexact,
+                TableProviderFilterPushDown::Exact,
                 TableProviderFilterPushDown::Inexact,
             ]
         );
@@ -799,6 +810,88 @@ mod tests {
 
     fn test_region_id() -> RegionId {
         RegionId::new(1024, 1)
+    }
+
+    /// Returns the read policy of the region scan for a query context received by a datanode.
+    fn read_policy_from_wire(wire: api::v1::QueryContext) -> ScanReadPolicy {
+        let query_ctx = QueryContext::try_from(wire).unwrap();
+        query_ctx.effective_query_options().unwrap();
+        let request = scan_request_from_query_context(test_region_id(), &query_ctx);
+        request.unwrap().read_policy
+    }
+
+    #[test]
+    fn test_scan_read_policy_wire_roundtrip() {
+        let query_ctx = QueryContext::with("greptime", "public");
+        let bulk_once = with_bulk_once_scans(&query_ctx);
+        assert_eq!(
+            ScanReadPolicy::BulkOnce,
+            read_policy_from_wire(bulk_once.as_ref().into())
+        );
+        assert_eq!(
+            ScanReadPolicy::Default,
+            read_policy_from_wire((&query_ctx).into())
+        );
+
+        // Standalone scans read the context in process.
+        let request = scan_request_from_query_context(test_region_id(), &bulk_once).unwrap();
+        assert_eq!(ScanReadPolicy::BulkOnce, request.read_policy);
+    }
+
+    #[test]
+    fn test_scan_read_policy_ignores_client_extension_from_old_frontend() {
+        use session::hints::{REMOTE_QUERY_ID_EXTENSION_KEY, SCAN_READ_POLICY_EXTENSION_KEY};
+
+        let other_query = with_bulk_once_scans(&QueryContext::with("greptime", "public"));
+        let replayed = other_query
+            .extension(SCAN_READ_POLICY_EXTENSION_KEY)
+            .unwrap();
+        for client_value in ["bulk_once", "bulk_once:", replayed] {
+            // An old frontend assigns the query ID and forwards the unknown extension as is.
+            let mut wire = api::v1::QueryContext::from(&QueryContext::with("greptime", "public"));
+            wire.extensions.insert(
+                SCAN_READ_POLICY_EXTENSION_KEY.to_string(),
+                client_value.to_string(),
+            );
+            assert_eq!(
+                ScanReadPolicy::Default,
+                read_policy_from_wire(wire.clone()),
+                "{client_value}"
+            );
+
+            wire.extensions.remove(REMOTE_QUERY_ID_EXTENSION_KEY);
+            assert_eq!(
+                ScanReadPolicy::Default,
+                read_policy_from_wire(wire),
+                "{client_value} without a query ID"
+            );
+        }
+
+        // Empty or non-UUID remote query IDs must never enable BulkOnce even when
+        // the policy extension matches the raw string.
+        for invalid_id in ["", "not-a-uuid"] {
+            let mut wire = api::v1::QueryContext::from(&QueryContext::with("greptime", "public"));
+            wire.extensions.insert(
+                REMOTE_QUERY_ID_EXTENSION_KEY.to_string(),
+                invalid_id.to_string(),
+            );
+            wire.extensions.insert(
+                SCAN_READ_POLICY_EXTENSION_KEY.to_string(),
+                format!("bulk_once:{invalid_id}"),
+            );
+            assert_eq!(
+                ScanReadPolicy::Default,
+                read_policy_from_wire(wire.clone()),
+                "invalid remote_query_id={invalid_id:?}"
+            );
+
+            let invalid_ctx = QueryContext::try_from(wire).unwrap();
+            assert_eq!(
+                ScanReadPolicy::Default,
+                scan_read_policy(&with_bulk_once_scans(&invalid_ctx)),
+                "with_bulk_once_scans with invalid remote_query_id={invalid_id:?}"
+            );
+        }
     }
 
     #[test]

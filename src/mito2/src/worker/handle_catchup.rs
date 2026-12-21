@@ -48,6 +48,7 @@ use crate::tail_replay::{notify_worker, release_wal_to_replay_start};
 #[cfg(feature = "hdfs-object-store")]
 use crate::temp_file_sweeper;
 use crate::wal::entry_distributor::WalEntryReceiver;
+use crate::worker::handle_write::DrainReason;
 use crate::worker::{
     DeferredLeaseWork, RegionWorkerLoop, WorkerListener, drain_ended_staging, handle_reload,
     handle_tail_replay,
@@ -208,8 +209,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             sender.send(Err(error::RegionBusySnafu { region_id }.build()));
             return;
         }
-        // The worker writes a region inline, so every write acknowledged so far has an entry id
-        // at or below this one.
+        // The worker drained its writes in flight before this request, so every write
+        // acknowledged so far has an entry id at or below this one.
         let last_entry_id = region.version_control.current().last_entry_id;
         // A takeover reopens the region if its manifest is behind the version the engine read or
         // its memtable has rows (see reopen_region_for_takeover), and another handover with rows
@@ -364,8 +365,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let region_id = region.region_id;
         warn!("Region {region_id} awaits its Leader lease, catching it up again");
         self.cancel_tail_replay(region_id);
-        // The worker writes a region inline, so every write acknowledged so far has an entry id
-        // at or below this one, and a later write changes the last sequence.
+        // The worker drained its writes in flight before this request, so every write
+        // acknowledged so far has an entry id at or below this one, and a later write changes
+        // the last sequence.
         let current = region.version_control.current();
         let (acknowledged_entry_id, last_sequence) = (current.last_entry_id, current.last_sequence);
         let opener = match self.region_reopener(&region) {
@@ -540,9 +542,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         if let Some(hook) = catchup_hook {
             hook.fire().await;
         }
-        if let Some(state) = &self.series_index_task_state {
-            state.wake(region_id);
-        }
         info!("Region {region_id} is caught up again into a new instance");
         let promoted = set_writable && {
             // The region takes writes under the node lease until its next Leader grant.
@@ -590,8 +589,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
         handle_tail_replay::raise_last_entry_id(&region, &edit);
-        // Unlike a tail replay's edit, the SSTs a handover replayed are left to the index pass and
-        // the compaction that follow its Leader lease.
+        // Narthex handover replay already committed the samples and their series indexes together.
         region
             .version_control
             .apply_edit(Some(edit), &[], region.file_purger.clone());
@@ -714,9 +712,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .update_last_sequence(region.version_control.current().last_sequence);
         self.register_region(reopened_region.clone());
         drop(manager);
-        if let Some(state) = &self.series_index_task_state {
-            state.wake(region_id);
-        }
 
         Ok(reopened_region)
     }
@@ -847,6 +842,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .filter_map(|region_id| self.regions.get_region(*region_id))
             .filter(|region| region.may_finish_deferred_lease_work())
             .collect();
+        if regions.is_empty() {
+            return;
+        }
+        self.drain_writes(DrainReason::DeferredLeaseWork).await;
         for region in regions {
             self.finish_deferred_lease_work(region).await;
         }

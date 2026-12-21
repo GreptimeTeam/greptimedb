@@ -66,16 +66,18 @@ abstraction, election, key encoding, and the DDL manager live in `common-meta`;
   A source that keeps refusing the downgrade (`write_fence_unconfirmed`) past its lease deadline
   is rolled back, never taken over; a source that is unreachable from the start keeps the
   slow path. `DowngradeLeaderRegion::downgrade_region_with_retry` documents which failed
-  attempts count as a refusal.
+  attempts count as a refusal. New submissions return `RetryLater` until
+  procedure recovery finishes, so recovered migrations reclaim their tracker
+  slots first.
 - **HTTP drain administration**: `service/admin/datanode.rs` checks the same leader
   predicate as gRPC procedure submission. Drain submissions and restoring scheduling
   wait for procedure recovery and share admission control in `procedure/drain_datanode/manager.rs`; retain both
   the recovered-procedure and concurrent-submission tests when changing this boundary.
 - **HTTP admin writes**: drain, mark-schedulable, maintenance, procedure-manager
   pause/resume, recovery and `sequence/table/set-next-id` call `util::ensure_leader`.
-  The legacy admin service on the gRPC port shares the maintenance and
-  procedure-manager handlers, so the check lives in the handler methods, not in a
-  route layer.
+  With `GREPTIME_METASRV_LEGACY_RPC_MAINTENANCE=true` (default false),
+  the RPC listener also serves the legacy maintenance endpoints
+  under `/admin/maintenance` with the same authorization and leader check.
 - **Leader election**: via `common-meta`'s election; transitions in `state.rs`.
   Node registration cleanup follows leadership when election is enabled and the
   metasrv lifecycle otherwise. The builder sets role-specific idle limits on
@@ -88,9 +90,8 @@ abstraction, election, key encoding, and the DDL manager live in `common-meta`;
 
 Clients use the `meta-client` crate (`MetaClient`). On the server side the entry
 points are the gRPC services under `src/meta-srv/src/service/` and the HTTP admin
-API under `src/meta-srv/src/service/admin/`. Both HTTP and legacy RPC admin
-entry points require authentication and the `metasrv.admin` permission action when a user
-provider is configured; retain the cross-entry-point rejection/state tests.
+API under `src/meta-srv/src/service/admin/`. When a user provider is configured,
+the HTTP admin routes require authentication and the `metasrv.admin` permission.
 
 ## When you change X, also touch Y
 

@@ -28,6 +28,8 @@ use crate::sst::primary_key::PrimaryKeyRangeMapper;
 /// A version of all SSTs in a region.
 #[derive(Debug, Clone)]
 pub(crate) struct SstVersion {
+    /// Region whose manifest references this version.
+    region_id: RegionId,
     /// SST metadata organized by levels.
     levels: Arc<LevelMetaArray>,
     series_indexes: Arc<HashMap<FileId, FileHandle>>,
@@ -72,6 +74,7 @@ impl SstVersion {
     /// Returns a new [SstVersion].
     pub(crate) fn new(metadata: RegionMetadataRef) -> SstVersion {
         SstVersion {
+            region_id: metadata.region_id,
             levels: Arc::new(new_level_meta_vec()),
             series_indexes: Arc::new(HashMap::new()),
             primary_key_mapper: Arc::new(PrimaryKeyRangeMapper::new(metadata)),
@@ -92,6 +95,15 @@ impl SstVersion {
             let file = file.into();
             indexes
                 .entry(file.file_id)
+                .and_modify(|current| {
+                    if current.file_id() != file.file_id() {
+                        // Reimport can move the UUID to another physical owner. Existing
+                        // readers keep their old handle and its lifetime.
+                        *current = FileHandle::new(file.clone(), purger.clone());
+                    } else if current.meta_ref() != file.as_ref() {
+                        *current = current.with_updated_index(file.clone());
+                    }
+                })
                 .or_insert_with(|| FileHandle::new(file, purger.clone()));
         }
     }
@@ -103,6 +115,7 @@ impl SstVersion {
                 .get(&id.file_id())
                 .is_some_and(|file| file.file_id() == id)
                 && let Some(file) = indexes.remove(&id.file_id())
+                && id.region_id() == self.region_id
             {
                 file.mark_deleted();
             }
@@ -275,17 +288,7 @@ impl LevelMeta {
     pub fn get_expired_files(&self, now: &Timestamp, ttl: &TimeToLive) -> Vec<FileHandle> {
         self.files
             .values()
-            .filter(|v| {
-                let (_, end) = v.time_range();
-
-                match ttl.is_expired(&end, now) {
-                    Ok(expired) => expired,
-                    Err(e) => {
-                        common_telemetry::error!(e; "Failed to calculate region TTL expire time");
-                        false
-                    }
-                }
-            })
+            .filter(|file| file.is_expired(now, ttl))
             .cloned()
             .collect()
     }

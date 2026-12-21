@@ -58,6 +58,7 @@ snafu = { workspace = true }
 sql = { workspace = true }
 sqlparser.workspace = true
 sqlx = { workspace = true, features = [
+    "macros",
     "mysql",
     "mysql-rsa",
     "chrono",

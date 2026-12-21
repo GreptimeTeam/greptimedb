@@ -67,6 +67,7 @@ pub fn materialize_raw_labels(
     };
 
     Ok(Box::pin(MaterializedRawSeriesStream {
+        identity: source.identity_encoding(),
         source: Some(source),
         schema,
         ordering,
@@ -76,6 +77,7 @@ pub fn materialize_raw_labels(
 }
 
 struct MaterializedRawSeriesStream {
+    identity: datatypes::series::frame::SeriesIdentityEncoding,
     source: Option<SendableRawSeriesStream>,
     schema: Arc<SeriesSchema>,
     ordering: SeriesOrdering,
@@ -116,6 +118,9 @@ impl Stream for MaterializedRawSeriesStream {
 }
 
 impl RawSeriesStream for MaterializedRawSeriesStream {
+    fn identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        self.identity
+    }
     fn schema(&self) -> &Arc<SeriesSchema> {
         &self.schema
     }
@@ -140,7 +145,14 @@ impl MaterializedRawSeriesStream {
         let metric = match (&mut self.decoder, chunk.metric) {
             (Some(decoder), None) => Some(
                 decoder
-                    .decode(&chunk.primary_key)
+                    .decode(chunk.identity.primary_key().ok_or_else(|| {
+                        BoxedError::new(
+                            InvalidSeriesSnafu {
+                                reason: "metric identity requires explicit labels".to_string(),
+                            }
+                            .build(),
+                        )
+                    })?)
                     .map_err(BoxedError::new)?,
             ),
             (None, Some(metric)) => Some(metric),
@@ -163,7 +175,7 @@ impl MaterializedRawSeriesStream {
         };
         RawSeriesChunk::try_new(
             &self.schema,
-            chunk.primary_key,
+            chunk.identity,
             metric,
             chunk.time,
             chunk.fields,

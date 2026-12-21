@@ -110,6 +110,36 @@ pub trait App: Send {
     }
 }
 
+// Keep the public App trait object-safe. Only the built-in implementations
+// use static dispatch, with a single adapter at the App boundary.
+trait BuiltinApp: Send {
+    fn name(&self) -> &str;
+    fn start(&mut self) -> impl Future<Output = Result<()>> + Send;
+    fn stop(&mut self) -> impl Future<Output = Result<()>> + Send;
+    fn wait_signal(&self) -> bool {
+        true
+    }
+}
+
+#[async_trait]
+impl<T: BuiltinApp> App for T {
+    fn name(&self) -> &str {
+        BuiltinApp::name(self)
+    }
+
+    async fn start(&mut self) -> Result<()> {
+        BuiltinApp::start(self).await
+    }
+
+    async fn stop(&mut self) -> Result<()> {
+        BuiltinApp::stop(self).await
+    }
+
+    fn wait_signal(&self) -> bool {
+        BuiltinApp::wait_signal(self)
+    }
+}
+
 /// Log the versions of the application.
 ///
 /// `version` should be the same as the output of cli "--version";

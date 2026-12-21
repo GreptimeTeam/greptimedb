@@ -43,6 +43,14 @@ pub struct MockHttpServer {
 
 impl MockHttpServer {
     pub async fn start(handler: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
+        Self::start_async(move |head| std::future::ready(handler(&head).into_bytes())).await
+    }
+
+    /// Serves binary responses and lets handlers coordinate concurrent requests.
+    pub async fn start_async<F>(handler: impl Fn(String) -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = Vec<u8>> + Send,
+    {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -76,16 +84,17 @@ impl MockHttpServer {
                                 .then(|| value.trim().parse::<usize>().ok())?
                         })
                         .unwrap_or(0);
-                    while buf.len() < head_end + content_length {
+                    let mut received = buf.len() - head_end;
+                    while received < content_length {
                         let n = stream.read(&mut chunk).await.unwrap_or(0);
                         if n == 0 {
                             break;
                         }
-                        buf.extend_from_slice(&chunk[..n]);
+                        received += n;
                     }
                     recorded.lock().unwrap().push(head.clone());
-                    let response = handler(&head);
-                    let _ = stream.write_all(response.as_bytes()).await;
+                    let response = handler(head).await;
+                    let _ = stream.write_all(&response).await;
                     let _ = stream.shutdown().await;
                 });
             }

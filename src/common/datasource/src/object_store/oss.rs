@@ -15,6 +15,10 @@
 use std::collections::HashMap;
 
 use object_store::ObjectStore;
+pub use object_store::connection::is_supported_in_oss;
+use object_store::connection::{
+    ACCESS_KEY_ID, ACCESS_KEY_SECRET, ALLOW_ANONYMOUS, ENDPOINT, SKIP_SIGNATURE,
+};
 use object_store::remote_access::RemoteStorageAccess;
 use object_store::services::Oss;
 
@@ -22,28 +26,6 @@ use crate::error::{self, Result};
 use crate::object_store::{
     connection_value, ensure_server_credentials_allowed, finish_remote_backend,
 };
-
-const BUCKET: &str = "bucket";
-const ENDPOINT: &str = "endpoint";
-const ACCESS_KEY_ID: &str = "access_key_id";
-const ACCESS_KEY_SECRET: &str = "access_key_secret";
-const ROOT: &str = "root";
-const ALLOW_ANONYMOUS: &str = "allow_anonymous";
-const SKIP_SIGNATURE: &str = "skip_signature";
-
-/// Check if the key is supported in OSS configuration.
-pub fn is_supported_in_oss(key: &str) -> bool {
-    [
-        ROOT,
-        ALLOW_ANONYMOUS,
-        SKIP_SIGNATURE,
-        BUCKET,
-        ENDPOINT,
-        ACCESS_KEY_ID,
-        ACCESS_KEY_SECRET,
-    ]
-    .contains(&key)
-}
 
 /// Build an OSS backend using the provided bucket, root, and connection parameters.
 pub fn build_oss_backend(
@@ -105,19 +87,6 @@ pub fn build_oss_backend(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_is_supported_in_oss() {
-        assert!(is_supported_in_oss(ROOT));
-        assert!(is_supported_in_oss(ALLOW_ANONYMOUS));
-        assert!(is_supported_in_oss(SKIP_SIGNATURE));
-        assert!(is_supported_in_oss(BUCKET));
-        assert!(is_supported_in_oss(ENDPOINT));
-        assert!(is_supported_in_oss(ACCESS_KEY_ID));
-        assert!(is_supported_in_oss(ACCESS_KEY_SECRET));
-        assert!(!is_supported_in_oss("foo"));
-        assert!(!is_supported_in_oss("BAR"));
-    }
 
     #[test]
     fn test_build_oss_backend_all_fields_valid() {

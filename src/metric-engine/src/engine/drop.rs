@@ -24,7 +24,6 @@ use crate::engine::MetricEngineInner;
 use crate::error::{
     CloseMitoRegionSnafu, LogicalRegionNotFoundSnafu, PhysicalRegionBusySnafu, Result,
 };
-use crate::metrics::PHYSICAL_REGION_COUNT;
 use crate::utils;
 
 impl MetricEngineInner {
@@ -141,8 +140,6 @@ impl MetricEngineInner {
             .await
             .with_context(|_| CloseMitoRegionSnafu { region_id })?;
 
-        PHYSICAL_REGION_COUNT.dec();
-
         // Update engine state
         self.state
             .write()
@@ -159,7 +156,7 @@ impl MetricEngineInner {
     ) -> Result<AffectedRows> {
         // A fill of the cached logical columns holds the read lock until it publishes them, so
         // none publishes columns read before the delete after the invalidation below.
-        let _write_guard = self
+        let write_guard = self
             .metadata_region
             .write_lock_logical_region(logical_region_id)
             .await?;
@@ -175,7 +172,17 @@ impl MetricEngineInner {
             .unwrap()
             .invalid_logical_regions_cache([logical_region_id]);
         result?;
+        drop(write_guard);
 
+        // The region keeps its lock and state until its delete is durable, so a DROP retried after
+        // a failed wait deletes and waits again.
+        self.metadata_region
+            .wait_durable([physical_region_id])
+            .await?;
+
+        self.metadata_region
+            .close_logical_region(logical_region_id)
+            .await;
         // Update engine state
         self.state
             .write()

@@ -71,7 +71,7 @@ use crate::test_util::{
     CreateRequestBuilder, TestEnv, build_rows, build_rows_for_key, encode_delta, flush_region,
     nop_action, publish_delta, put_rows, rows_schema, tail,
 };
-use crate::wal::entry_distributor::WalEntryReceiver;
+use crate::wal::entry_distributor::{WalDelivery, WalEntryReceiver};
 
 /// The root the store derives its node prefix from.
 const ROOT: &str = "cluster-a/wal";
@@ -2112,7 +2112,7 @@ async fn test_catchup_again_failed_replay_keeps_rows(#[case] empty_replay: bool)
             None,
         );
         // The replay reads no entry.
-        drop(entry_sender);
+        entry_sender.send(WalDelivery::End).await.unwrap();
         let workers = &engine.inner.workers;
         workers.submit_to_worker(REGION_A, request).await.unwrap();
         let result = tokio::time::timeout(WAIT, response).await.unwrap().unwrap();

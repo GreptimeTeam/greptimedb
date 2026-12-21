@@ -171,6 +171,11 @@ impl LocalFilePurger {
                 if let Err(error) = sst_layer.delete_narthex_dir(&dir).await {
                     error!(error; "Failed to delete Narthex artifact {}", file_meta.file_id());
                 }
+                if file_meta.exists_index()
+                    && let Err(error) = sst_layer.delete_index(file_meta.index_id()).await
+                {
+                    error!(error; "Failed to delete Narthex index {}", file_meta.file_id());
+                }
                 return;
             }
             if let Err(e) = delete_files(

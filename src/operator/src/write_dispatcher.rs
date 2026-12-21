@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod attribution;
 mod options;
 mod progress;
 #[cfg(test)]
@@ -46,11 +45,12 @@ use table::metadata::TableInfo;
 use table::table_name::TableName;
 use tokio_util::sync::CancellationToken;
 
-pub use self::attribution::WriteAttribution;
 pub use self::options::WriteRetryOptions;
 pub use self::progress::TrackedWrite;
 use crate::error::{self, FindRegionLeaderSnafu, RequestRegionSnafu};
 use crate::req_convert::TablePartitioner;
+use crate::write_request;
+pub use crate::write_request::WriteAttribution;
 
 /// Best-effort markers a follow-up (a Flow dirty-window notification) needs for
 /// one write entry.
@@ -146,15 +146,6 @@ impl WriteDispatcher {
         self.dispatch_inner(requests, None).await
     }
 
-    /// Records each datanode send attempt, including retries, in the supplied histogram.
-    pub async fn dispatch_with_metrics(
-        &self,
-        requests: Vec<RegionRequest>,
-        histogram: Histogram,
-    ) -> Result<RegionResponse> {
-        self.dispatch_inner(requests, Some(histogram)).await
-    }
-
     /// Dispatches shared batches with row ownership retained across retries.
     pub async fn dispatch_attributed(
         &self,
@@ -163,7 +154,7 @@ impl WriteDispatcher {
     ) -> Result<RegionResponse> {
         let regions = requests
             .iter()
-            .map(|(request, _)| write_region_id(request))
+            .map(|(request, _)| write_request::write_region_id(request))
             .collect::<Result<Vec<_>>>()?;
         let peers = self
             .resolve_peers(&regions)
@@ -354,7 +345,7 @@ impl WriteDispatcher {
                 owners: None,
                 notification,
             };
-            let attempt = if let Some(retry) = &self.retry {
+            let mut attempt = if let Some(retry) = &self.retry {
                 retry.send(write, histogram).await
             } else {
                 let _timer = histogram.map(Histogram::start_timer);
@@ -374,6 +365,19 @@ impl WriteDispatcher {
                     },
                 }
             };
+            if let Some(progress) = progress {
+                match &mut attempt {
+                    WriteAttempt::Success(response) => progress.add_written(response.affected_rows),
+                    WriteAttempt::Failed {
+                        request: Some(write),
+                        ..
+                    } => {
+                        write.attribution =
+                            direct_attribution(&write.request, Some(progress.clone()))
+                    }
+                    WriteAttempt::Failed { request: None, .. } => {}
+                }
+            }
             return vec![(owners.into_iter().flatten().collect(), attempt)];
         }
         // Upgrade datanodes first and roll back frontends first: old datanodes
@@ -404,6 +408,7 @@ impl WriteDispatcher {
                         affected_rows: response.affected_rows,
                         extensions: response.extensions,
                         metadata: Vec::new(),
+                        sketch: None,
                     })];
                     // Without retries the caller receives the first failed entry's
                     // error, as it does from a legacy server: keep that entry's error
@@ -500,6 +505,7 @@ impl WriteDispatcher {
                             affected_rows: response.affected_rows,
                             extensions: response.extensions,
                             metadata: Vec::new(),
+                            sketch: None,
                         }),
                     ),
                 );
@@ -563,7 +569,7 @@ async fn prepare_with_notifications(
     let regions = requests
         .iter()
         .flat_map(|(_, requests, _)| requests)
-        .map(write_region_id)
+        .map(write_request::write_region_id)
         .collect::<Result<Vec<_>>>()
         .context(RequestRegionSnafu)?;
     let peers = resolve_peers(partition_manager, &regions)
@@ -580,7 +586,7 @@ async fn prepare_with_notifications(
             let notification = notifications.get(index).cloned().flatten();
             let peer = get_peer(
                 &peers,
-                write_region_id(&request).context(RequestRegionSnafu)?,
+                write_request::write_region_id(&request).context(RequestRegionSnafu)?,
             )
             .context(RequestRegionSnafu)?;
             match by_peer.entry(peer) {
@@ -738,7 +744,7 @@ impl WriteRetry {
     async fn reroute_failed_writes(&self, writes: Vec<RoutedWrite>) -> Result<Vec<RoutedWrite>> {
         let regions = writes
             .iter()
-            .map(|write| write_region_id(&write.request))
+            .map(|write| write_request::write_region_id(&write.request))
             .collect::<Result<Vec<_>>>()?;
         self.invalidate_routes(&regions).await?;
         let mut table_names = HashMap::new();
@@ -819,7 +825,7 @@ impl WriteRetry {
                 }
                 .build()
             })?;
-            let table_id = write_region_id(&request)?.table_id();
+            let table_id = write_request::write_region_id(&request)?.table_id();
             let (table_info, partitioner) =
                 partitioners.get(&table_id).context(UnexpectedSnafu {
                     err_msg: "Refreshed write has no partition snapshot",
@@ -874,7 +880,7 @@ impl WriteRetry {
     ) -> Result<Vec<RoutedWrite>> {
         let regions = requests
             .iter()
-            .map(|(request, _)| write_region_id(request))
+            .map(|(request, _)| write_request::write_region_id(request))
             .collect::<Result<Vec<_>>>()?;
         let peers = resolve_peers(&self.partition_manager, &regions)
             .await
@@ -988,29 +994,11 @@ fn acknowledged(response: RegionResponse, attribution: &WriteAttribution) -> Wri
     }
 }
 
-pub(crate) fn write_row_count(request: &RegionRequest) -> usize {
-    match &request.body {
-        Some(Body::Inserts(inserts)) => inserts
-            .requests
-            .iter()
-            .filter_map(|request| request.rows.as_ref())
-            .map(|rows| rows.rows.len())
-            .sum(),
-        Some(Body::Deletes(deletes)) => deletes
-            .requests
-            .iter()
-            .filter_map(|request| request.rows.as_ref())
-            .map(|rows| rows.rows.len())
-            .sum(),
-        _ => 0,
-    }
-}
-
 fn direct_attribution(
     request: &RegionRequest,
     progress: Option<Arc<WriteProgress>>,
 ) -> WriteAttribution {
-    WriteAttribution::new(write_row_count(request), progress)
+    WriteAttribution::new(write_request::write_row_count(request), progress)
 }
 
 async fn resolve_peers(
@@ -1124,25 +1112,4 @@ fn split_request(request: RegionRequest) -> Vec<RegionRequest> {
             body: Some(body),
         })
         .collect()
-}
-
-fn write_region_id(request: &RegionRequest) -> Result<RegionId> {
-    let region_id = match &request.body {
-        Some(Body::Inserts(inserts)) => match inserts.requests.as_slice() {
-            [request] => Some(request.region_id),
-            _ => None,
-        },
-        Some(Body::Deletes(deletes)) => match deletes.requests.as_slice() {
-            [request] => Some(request.region_id),
-            _ => None,
-        },
-        Some(Body::BulkInsert(bulk)) => Some(bulk.region_id),
-        _ => None,
-    };
-    region_id.map(RegionId::from_u64).ok_or_else(|| {
-        UnexpectedSnafu {
-            err_msg: "Expected a single-region write request",
-        }
-        .build()
-    })
 }

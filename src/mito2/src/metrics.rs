@@ -28,6 +28,8 @@ pub const TYPE_LABEL: &str = "type";
 const CACHE_EVICTION_CAUSE: &str = "cause";
 /// Reason to flush.
 pub const FLUSH_REASON: &str = "reason";
+/// Reason to wait for writes in flight.
+const DRAIN_REASON: &str = "reason";
 /// File type label.
 pub const FILE_TYPE_LABEL: &str = "file_type";
 /// Region worker id label.
@@ -111,13 +113,31 @@ lazy_static! {
     /// Counter of rejected write requests.
     pub static ref WRITE_REJECT_TOTAL: IntCounter =
         register_int_counter!("greptime_mito_write_reject_total", "mito write reject total").unwrap();
-    /// Elapsed time of each write stage.
+    /// Elapsed time of each write stage. The `write_wal` stage runs from a batch's WAL
+    /// submission until the worker applies the batch, after the batches submitted before it. A
+    /// batch without WAL entries has no such stage.
     pub static ref WRITE_STAGE_ELAPSED: HistogramVec = register_histogram_vec!(
             "greptime_mito_write_stage_elapsed",
             "mito write stage elapsed",
             &[STAGE_LABEL],
             // 0.01 ~ 1000
             exponential_buckets(0.01, 10.0, 6).unwrap(),
+        )
+        .unwrap();
+    /// Number of submitted write batches each worker has not applied yet.
+    pub static ref WRITE_INFLIGHT_BATCHES: IntGaugeVec = register_int_gauge_vec!(
+            "greptime_mito_write_inflight_batches",
+            "mito submitted write batches waiting to be applied in each worker",
+            &[WORKER_LABEL]
+        ).unwrap();
+    /// Elapsed time a worker waits for the appends of its writes in flight, by the reason it
+    /// waits. It does not include applying them.
+    pub static ref WRITE_DRAIN_ELAPSED: HistogramVec = register_histogram_vec!(
+            "greptime_mito_write_drain_elapsed",
+            "mito elapsed time waiting for the appends of writes in flight",
+            &[DRAIN_REASON],
+            // 0.001 ~ 100
+            exponential_buckets(0.001, 10.0, 6).unwrap(),
         )
         .unwrap();
     /// Counter of rows to write.
@@ -379,6 +399,13 @@ lazy_static! {
         &[TYPE_LABEL, STAGE_LABEL], exponential_buckets(0.0001, 10.0, 6).unwrap()
     ).unwrap();
 
+    /// Bytes scans read ahead of their readers, by whether a reader used them.
+    pub static ref READ_AHEAD_BYTES: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_read_ahead_bytes_total",
+        "Bytes read ahead of scan readers: read (fetched), and used (handed to the reader of their row group)",
+        &["kind"]
+    )
+    .unwrap();
     /// Cache hit counter.
     pub static ref CACHE_HIT: IntCounterVec = register_int_counter_vec!(
         "greptime_mito_cache_hit",
@@ -419,6 +446,33 @@ lazy_static! {
     pub static ref WRITE_CACHE_INFLIGHT_DOWNLOAD: IntGauge = register_int_gauge!(
         "mito_write_cache_inflight_download_count",
         "mito write cache inflight download tasks",
+    ).unwrap();
+    /// Number of logical files waiting in the edit preload queue.
+    pub static ref EDIT_PRELOAD_QUEUED_FILES: IntGauge = register_int_gauge!(
+        "mito_edit_preload_queued_files",
+        "mito edit preload queued files",
+    ).unwrap();
+    /// Number of edit preload files evicted from the queue to admit newer data.
+    pub static ref EDIT_PRELOAD_EVICTED_FILES: IntCounter = register_int_counter!(
+        "mito_edit_preload_evicted_files_total",
+        "mito edit preload files evicted from the queue",
+    ).unwrap();
+    /// Number of edit preload files dropped because the queue is full or cancelled.
+    pub static ref EDIT_PRELOAD_DROPPED_FILES: IntCounter = register_int_counter!(
+        "mito_edit_preload_dropped_files_total",
+        "mito edit preload files dropped before download",
+    ).unwrap();
+    /// Number of edit preload files skipped before downloading, by reason.
+    pub static ref EDIT_PRELOAD_SKIPPED_FILES: IntCounterVec = register_int_counter_vec!(
+        "mito_edit_preload_skipped_files_total",
+        "mito edit preload files skipped before download",
+        &["reason"],
+    ).unwrap();
+    /// Seconds edit preload reads spent waiting for bandwidth.
+    pub static ref EDIT_PRELOAD_RATE_LIMIT_WAIT_SECONDS: Histogram = register_histogram!(
+        "mito_edit_preload_rate_limit_wait_seconds",
+        "mito edit preload seconds spent waiting for bandwidth",
+        exponential_buckets(0.001, 10.0, 6).unwrap(),
     ).unwrap();
     /// Upload bytes counter.
     pub static ref UPLOAD_BYTES_TOTAL: IntCounter = register_int_counter!(
@@ -472,6 +526,11 @@ lazy_static! {
         "index apply memory usage",
     )
     .unwrap();
+    /// Rows rejected by the ID-only sample writer's ordering check.
+    pub static ref NARTHEX_OUT_OF_ORDER_SAMPLES_SKIPPED: IntCounter = register_int_counter!(
+        "greptime_mito_narthex_out_of_order_samples_skipped_total",
+        "Narthex samples skipped for timestamp or sequence order violations",
+    ).unwrap();
     /// Timer of index creation.
     pub static ref INDEX_CREATE_ELAPSED: HistogramVec = register_histogram_vec!(
         "greptime_index_create_elapsed",

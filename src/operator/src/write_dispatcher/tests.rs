@@ -74,6 +74,7 @@ use tonic::{Code, Request, Response, Status};
 
 use super::*;
 use crate::test_util;
+use crate::write_request;
 
 #[derive(Clone, Default)]
 struct RecordingRegionService {
@@ -159,12 +160,20 @@ impl RecordingRegionService {
         &self,
         request: RegionRequest,
     ) -> std::result::Result<Response<PbRegionResponse>, Status> {
-        let region_id = write_region_id(&request).unwrap().as_u64();
+        let region_id = write_request::write_region_id(&request).unwrap().as_u64();
         let affected_rows = match &request.body {
             Some(Body::Inserts(inserts)) => inserts.requests[0]
                 .rows
                 .as_ref()
                 .map_or(1, |rows| rows.rows.len()),
+            Some(Body::BulkInsert(BulkInsertRequest {
+                body: Some(bulk_insert_request::Body::ArrowIpc(ipc)),
+                ..
+            })) => FlightDecoder::try_from_schema_bytes(&ipc.schema)
+                .unwrap()
+                .try_decode_record_batch(&ipc.data_header, &ipc.payload)
+                .unwrap()
+                .num_rows(),
             _ => 1,
         };
         self.requests.lock().unwrap().push(request);
@@ -345,7 +354,7 @@ impl RegionTestServer {
         let mut counts = HashMap::new();
         for request in self.service.requests.lock().unwrap().iter() {
             *counts
-                .entry(write_region_id(request).unwrap().as_u64())
+                .entry(write_request::write_region_id(request).unwrap().as_u64())
                 .or_default() += 1;
         }
         counts
@@ -456,6 +465,90 @@ async fn test_direct_partial_progress_with_and_without_retries() {
         );
         assert_eq!(progress.written(), 1);
         assert_eq!(server.attempt_counts()[&RegionId::new(1, 2).as_u64()], 1);
+    }
+}
+
+#[tokio::test]
+async fn test_bulk_progress_records_acknowledged_rows() {
+    for (max_retries, region_2_failures) in [(0, 0), (1, 0), (1, 1)] {
+        let server = RegionTestServer::start().await;
+        server.fail_region(1, [RetryHint::Retryable; 2]);
+        server.fail_region(2, vec![RetryHint::Retryable; region_2_failures]);
+        let dispatcher = server.create_dispatcher(max_retries).await;
+        let writes = dispatcher
+            .prepare(vec![
+                build_partitioned_request(WriteKind::BulkInsert, 1, None, &[101, 102]),
+                build_partitioned_request(WriteKind::BulkInsert, 2, None, &[11, 12, 13]),
+            ])
+            .await
+            .unwrap();
+        let progress = Arc::new(WriteProgress::default());
+        assert!(
+            dispatcher
+                .execute_with_progress(writes, None, None, Some(progress.clone()))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            progress.written(),
+            3,
+            "max_retries={max_retries}, region_2_failures={region_2_failures}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_bulk_progress_survives_route_refresh() {
+    // A stale partition expr version makes the refreshed partitioner rebuild the payload
+    // and filter its attribution by the partition mask; the current version keeps both.
+    for stale in [false, true] {
+        let server = RegionTestServer::start().await;
+        server.fail_region(1, [RetryHint::Retryable; 2]);
+        server.fail_region(2, [RetryHint::RetryAfterRouteRefresh]);
+        let backend = test_util::prepare_mocked_backend().await;
+        test_util::create_partition_rule_manager(backend.clone()).await;
+        update_table_leader(&backend, &server.peer).await;
+        let (partition_manager, table_info_cache, registry, catalog_manager) =
+            create_routing_caches(backend);
+        let table_info = table_info_cache.get(1).await.unwrap().unwrap();
+        let (_, versions) = partition_manager
+            .find_table_partition_rule(&table_info)
+            .await
+            .unwrap();
+        let clients = Arc::new(NodeClients::new(ChannelConfig::default()));
+        let dispatcher = WriteDispatcher::new(clients, partition_manager).with_retry(
+            build_retry_options(1),
+            catalog_manager,
+            registry,
+        );
+        // The stale payload splits across regions 3 and 2 when rebuilt.
+        let (version, values) = if stale {
+            (Some(0), &[5, 11, 12])
+        } else {
+            (versions[&2], &[11, 12, 13])
+        };
+        let writes = dispatcher
+            .prepare(vec![
+                build_partitioned_request(WriteKind::BulkInsert, 1, versions[&1], &[101, 102]),
+                build_partitioned_request(WriteKind::BulkInsert, 2, version, values),
+            ])
+            .await
+            .unwrap();
+        let progress = Arc::new(WriteProgress::default());
+        assert!(
+            dispatcher
+                .execute_with_progress(writes, None, None, Some(progress.clone()))
+                .await
+                .is_err()
+        );
+        assert_eq!(progress.written(), 3, "stale={stale}");
+        assert_eq!(
+            server
+                .attempt_counts()
+                .get(&RegionId::new(1, 3).as_u64())
+                .copied(),
+            stale.then_some(1),
+        );
     }
 }
 
@@ -1698,7 +1791,9 @@ fn build_partitioned_request(
 }
 
 fn request_parts(request: &RegionRequest) -> (u32, Option<u64>, Vec<i32>) {
-    let region = write_region_id(request).unwrap().region_number();
+    let region = write_request::write_region_id(request)
+        .unwrap()
+        .region_number();
     let (version, rows) = match request.body.as_ref().unwrap() {
         Body::Inserts(inserts) => {
             assert!(inserts.requests[0].skip_wal);
@@ -1966,7 +2061,9 @@ async fn test_write_retry_rebuilds_only_failed_rows_after_route_refresh() {
 async fn test_write_retry_rebuilds_only_failed_rows_after_route_refresh_attributed() {
     for (kind, fail_repartitioned) in [
         (WriteKind::Insert, false),
+        (WriteKind::Insert, true),
         (WriteKind::Delete, false),
+        (WriteKind::Delete, true),
         (WriteKind::BulkInsert, false),
         (WriteKind::BulkInsert, true),
     ] {
@@ -2043,7 +2140,7 @@ async fn test_write_retry_rebuilds_only_failed_rows_after_route_refresh_attribut
             build_partitioned_request(kind, 2, old_versions[&2], &[20, 40]),
         ];
         let acknowledged = Arc::new(Mutex::new(Vec::new()));
-        let notification = matches!(kind, WriteKind::Insert | WriteKind::BulkInsert)
+        let notification = matches!(kind, WriteKind::BulkInsert)
             .then(|| PayloadNotification::reading(&requests[1], acknowledged.clone()))
             .flatten();
         let response = if matches!(kind, WriteKind::BulkInsert) {
@@ -2084,10 +2181,26 @@ async fn test_write_retry_rebuilds_only_failed_rows_after_route_refresh_attribut
             assert_eq!(second.written(), if fail_repartitioned { 0 } else { 1 });
             response
         } else {
-            dispatcher.dispatch(requests).await
+            // Direct row writes carry a single owner per request; rebuilt requests
+            // inherit that owner without a row mask.
+            let attributions = [
+                WriteAttribution::new(1, Some(first.clone())),
+                WriteAttribution::new(2, Some(second.clone())),
+            ];
+            let response = dispatcher
+                .dispatch_attributed(requests.into_iter().zip(attributions).collect(), None)
+                .await;
+            assert_eq!(first.written(), 1, "{kind:?}");
+            assert_eq!(
+                second.written(),
+                if fail_repartitioned { 1 } else { 2 },
+                "{kind:?}"
+            );
+            response
         };
         if fail_repartitioned {
-            assert!(response.is_err());
+            let error = response.unwrap_err();
+            assert_eq!(error.retry_hint(), RetryHint::NonRetryable, "{kind:?}");
             if notification.is_some() {
                 assert_eq!(*acknowledged.lock().unwrap(), vec![20], "{kind:?}");
             }
@@ -2099,6 +2212,14 @@ async fn test_write_retry_rebuilds_only_failed_rows_after_route_refresh_attribut
             HashMap::from([
                 (RegionId::new(1, 1).as_u64(), 1),
                 (RegionId::new(1, 2).as_u64(), 1),
+            ]),
+            "{kind:?}"
+        );
+        assert_eq!(
+            new_server.attempt_counts(),
+            HashMap::from([
+                (RegionId::new(1, 4).as_u64(), 1),
+                (RegionId::new(1, 5).as_u64(), 1),
             ]),
             "{kind:?}"
         );
@@ -2799,7 +2920,7 @@ async fn check_write_retry_rebuilds_logical_rows_in_mixed_table_envelope(kind: W
         "{kind:?}"
     );
     let mut requests = server.service.requests.lock().unwrap().clone();
-    requests.sort_by_key(|request| write_region_id(request).unwrap().as_u64());
+    requests.sort_by_key(|request| write_request::write_region_id(request).unwrap().as_u64());
     let mut expected = vec![physical, rebuilt_upper, logical, rebuilt_lower];
     for request in &mut expected {
         api::region::set_accept_partial_result(request.header.get_or_insert_default());
@@ -2984,7 +3105,11 @@ async fn test_tracked_batches_preserve_peers_and_headers() {
         .collect();
     let (mut writes, progress) = dispatcher.prepare_tracked(requests, 1).await;
     for write in &mut writes {
-        if write_region_id(&write.request).unwrap().region_number() == 2 {
+        if write_request::write_region_id(&write.request)
+            .unwrap()
+            .region_number()
+            == 2
+        {
             write.peer = Arc::new(second.peer.clone());
         }
     }

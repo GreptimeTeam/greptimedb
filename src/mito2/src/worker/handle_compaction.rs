@@ -104,7 +104,7 @@ impl<S> RegionWorkerLoop<S> {
                         let files_to_index = edit
                             .files_to_add
                             .into_iter()
-                            .filter(needs_background_indexes)
+                            .filter(|file| needs_background_indexes(file))
                             .collect::<Vec<_>>();
                         if self.config.index.build_mode == IndexBuildMode::Async
                             && !files_to_index.is_empty()
@@ -267,7 +267,7 @@ impl<S> RegionWorkerLoop<S> {
 
         let index_build_file_metas = std::mem::take(&mut request.edit.files_to_add)
             .into_iter()
-            .filter(needs_background_indexes)
+            .filter(|file| needs_background_indexes(file))
             .collect::<Vec<_>>();
 
         // compaction finished.

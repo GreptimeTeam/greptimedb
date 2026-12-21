@@ -159,13 +159,40 @@ const ALLOWED_FLOW_OPTIONS: [&str; 2] = [
     FLOW_EXPERIMENTAL_ENABLE_INCREMENTAL_READ_KEY,
 ];
 
+/// Schema of the single row a DDL statement submitted with `wait = false`
+/// returns in place of waiting for its procedure.
+fn procedure_id_schema() -> Schema {
+    Schema::new(vec![ColumnSchema::new(
+        "Procedure ID",
+        ConcreteDataType::string_datatype(),
+        false,
+    )])
+}
+
+/// Output schema of a DDL statement that returns its procedure ID instead of
+/// waiting: `TRUNCATE` or a repartitioning `ALTER TABLE` with `wait = false`.
+/// `None` for any other statement, or when the options don't parse; execution
+/// will then surface the error.
+pub fn ddl_procedure_id_schema(stmt: &Statement) -> Option<Schema> {
+    let options = match stmt {
+        Statement::TruncateTable(truncate) => truncate.options(),
+        Statement::AlterTable(alter)
+            if matches!(
+                alter.alter_operation(),
+                AlterTableOperation::Repartition { .. } | AlterTableOperation::Partition { .. }
+            ) =>
+        {
+            alter.options()
+        }
+        _ => return None,
+    };
+    let wait = parse_ddl_options(options).ok()?.wait;
+    (!wait).then(procedure_id_schema)
+}
+
 fn build_procedure_id_output(procedure_id: &str) -> Result<Output> {
     let vector: VectorRef = Arc::new(StringVector::from(vec![procedure_id]));
-    let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
-        "Procedure ID",
-        vector.data_type(),
-        false,
-    )]));
+    let schema = Arc::new(procedure_id_schema());
     let batch =
         RecordBatch::new(schema.clone(), vec![vector]).context(error::BuildRecordBatchSnafu)?;
     let batches =
@@ -1713,6 +1740,26 @@ impl StatementExecutor {
         .await
     }
 
+    // Database DDL must see changes made by other frontends before their invalidations arrive.
+    async fn database_exists(&self, catalog: &str, schema: &str) -> Result<bool> {
+        self.table_metadata_manager
+            .schema_manager()
+            .exists(SchemaNameKey::new(catalog, schema))
+            .await
+            .context(TableMetadataManagerSnafu)
+    }
+
+    async fn invalidate_schema_cache(&self, catalog: String, schema: String) -> Result<()> {
+        let cache_ident = [CacheIdent::SchemaName(SchemaName {
+            catalog_name: catalog,
+            schema_name: schema,
+        })];
+        self.cache_invalidator
+            .invalidate(&Context::default(), &cache_ident)
+            .await
+            .context(error::InvalidateTableCacheSnafu)
+    }
+
     #[tracing::instrument(skip_all)]
     pub async fn drop_database(
         &self,
@@ -1726,29 +1773,29 @@ impl StatementExecutor {
             SchemaReadOnlySnafu { name: schema }
         );
 
-        if self
-            .catalog_manager
-            .schema_exists(&catalog, &schema, None)
-            .await
-            .context(CatalogSnafu)?
-        {
-            if schema == query_context.current_schema() {
-                SchemaInUseSnafu { name: schema }.fail()
-            } else {
-                self.drop_database_procedure(catalog, schema, drop_if_exists, query_context)
-                    .await?;
-
-                Ok(Output::new_with_affected_rows(0))
-            }
-        } else if drop_if_exists {
-            // DROP TABLE IF EXISTS meets table not found - ignored
-            Ok(Output::new_with_affected_rows(0))
-        } else {
-            SchemaNotFoundSnafu {
+        if self.database_exists(&catalog, &schema).await? {
+            ensure!(
+                schema != query_context.current_schema(),
+                SchemaInUseSnafu { name: schema }
+            );
+            self.drop_database_procedure(
+                catalog.clone(),
+                schema.clone(),
+                drop_if_exists,
+                query_context,
+            )
+            .await?;
+        } else if !drop_if_exists {
+            self.invalidate_schema_cache(catalog, schema.clone())
+                .await?;
+            return SchemaNotFoundSnafu {
                 schema_info: schema,
             }
-            .fail()
+            .fail();
         }
+
+        self.invalidate_schema_cache(catalog, schema).await?;
+        Ok(Output::new_with_affected_rows(0))
     }
 
     pub async fn truncate_table(
@@ -2282,35 +2329,23 @@ impl StatementExecutor {
         ensure!(
             !is_readonly_schema(&alter_expr.schema_name),
             SchemaReadOnlySnafu {
-                name: query_context.current_schema().clone()
+                name: alter_expr.schema_name
             }
         );
 
-        let exists = self
-            .catalog_manager
-            .schema_exists(&alter_expr.catalog_name, &alter_expr.schema_name, None)
-            .await
-            .context(CatalogSnafu)?;
-        ensure!(
-            exists,
-            SchemaNotFoundSnafu {
+        let catalog = alter_expr.catalog_name.clone();
+        let schema = alter_expr.schema_name.clone();
+        if !self.database_exists(&catalog, &schema).await? {
+            self.invalidate_schema_cache(catalog, schema).await?;
+            return SchemaNotFoundSnafu {
                 schema_info: alter_expr.schema_name,
             }
-        );
-
-        let cache_ident = [CacheIdent::SchemaName(SchemaName {
-            catalog_name: alter_expr.catalog_name.clone(),
-            schema_name: alter_expr.schema_name.clone(),
-        })];
+            .fail();
+        }
 
         self.alter_database_procedure(alter_expr, query_context)
             .await?;
-
-        // Invalidates local cache ASAP.
-        self.cache_invalidator
-            .invalidate(&Context::default(), &cache_ident)
-            .await
-            .context(error::InvalidateTableCacheSnafu)?;
+        self.invalidate_schema_cache(catalog, schema).await?;
 
         Ok(Output::new_with_affected_rows(0))
     }
@@ -2505,15 +2540,15 @@ impl StatementExecutor {
         let catalog = query_context.current_catalog();
         ensure!(
             NAME_PATTERN_REG.is_match(catalog),
-            error::UnexpectedSnafu {
-                violated: format!("Invalid catalog name: {}", catalog)
+            InvalidSqlSnafu {
+                err_msg: format!("Invalid catalog name: {}", catalog)
             }
         );
 
         ensure!(
             NAME_PATTERN_REG.is_match(database),
-            error::UnexpectedSnafu {
-                violated: format!("Invalid database name: {}", database)
+            InvalidSqlSnafu {
+                err_msg: format!("Invalid database name: {}", database)
             }
         );
 
@@ -2525,11 +2560,7 @@ impl StatementExecutor {
         #[cfg(not(feature = "enterprise"))]
         let creator = None;
 
-        let output = if !self
-            .catalog_manager
-            .schema_exists(catalog, database, None)
-            .await
-            .context(CatalogSnafu)?
+        let output = if !self.database_exists(catalog, database).await?
             && !self.catalog_manager.is_reserved_schema_name(database)
         {
             self.create_database_procedure(
@@ -2541,6 +2572,8 @@ impl StatementExecutor {
                 creator,
             )
             .await?;
+            self.invalidate_schema_cache(catalog.to_string(), database.to_string())
+                .await?;
 
             Output::new_with_affected_rows(1)
         } else if create_if_not_exists {
@@ -2723,10 +2756,10 @@ fn parse_partitions_for_logical_validation(
                 .find(|c| &c.name == pc)
                 .context(ColumnNotFoundSnafu { msg: pc.clone() })?;
             let column_name = &column.name;
-            let data_type = ConcreteDataType::from(
+            let data_type =
                 ColumnDataTypeWrapper::try_new(column.data_type, column.datatype_extension.clone())
-                    .context(ColumnDataTypeSnafu)?,
-            );
+                    .and_then(ConcreteDataType::try_from)
+                    .context(ColumnDataTypeSnafu)?;
             Ok((column_name, data_type))
         })
         .collect::<Result<HashMap<_, _>>>()?;
@@ -2771,8 +2804,8 @@ pub fn verify_alter(
     if let AlterKind::RenameTable { new_table_name } = alter_kind {
         ensure!(
             NAME_PATTERN_REG.is_match(new_table_name),
-            error::UnexpectedSnafu {
-                violated: format!("Invalid table name: {}", new_table_name)
+            InvalidTableNameSnafu {
+                table_name: new_table_name,
             }
         );
         // Renaming INTO a computed graph table's name would let the overlay
@@ -2794,6 +2827,10 @@ pub fn verify_alter(
             return Ok(false);
         }
     }
+
+    table_info
+        .check_sparse_mito_alter_tag_defaults(&request.alter_kind)
+        .context(error::TableSnafu)?;
 
     let new_meta = table_info
         .meta
@@ -2894,6 +2931,9 @@ pub fn create_table_info(
         meta,
         table_type: TableType::Base,
     };
+    table_info
+        .check_sparse_mito_tag_defaults()
+        .context(error::TableSnafu)?;
     Ok(table_info)
 }
 
@@ -2962,6 +3002,7 @@ fn validate_and_normalize_annotations(
         }
         .build(),
         e @ (CheckError::InvalidColumnList
+        | CheckError::MetricPhysicalTableConflict
         | CheckError::PartitionMetadataConflict
         | CheckError::TimeIndexConflict) => InvalidPartitionRuleSnafu {
             reason: e.to_string(),
@@ -3009,10 +3050,10 @@ fn find_partition_entries(
                 // unwrap is safe here because we have checked that partition columns are defined
                 .unwrap();
             let column_name = &column.name;
-            let data_type = ConcreteDataType::from(
+            let data_type =
                 ColumnDataTypeWrapper::try_new(column.data_type, column.datatype_extension.clone())
-                    .context(ColumnDataTypeSnafu)?,
-            );
+                    .and_then(ConcreteDataType::try_from)
+                    .context(ColumnDataTypeSnafu)?;
             Ok((column_name, data_type))
         })
         .collect::<Result<HashMap<_, _>>>()?;
@@ -3322,34 +3363,38 @@ async fn execute_undrop_table(
 
 #[cfg(test)]
 mod test {
-    #[cfg(feature = "enterprise")]
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    #[cfg(feature = "enterprise")]
+    use api::v1::UnsetDatabaseOptions;
+    use api::v1::alter_database_expr::Kind as AlterDatabaseKind;
     use api::v1::meta::{ProcedureDetailResponse, ReconcileRequest, ReconcileResponse};
+    use catalog::information_schema::NoopInformationExtension;
+    use catalog::kvbackend::{
+        CachedKvBackend, CachedKvBackendBuilder, KvBackendCatalogManagerBuilder,
+    };
+    use common_meta::cache::{CacheRegistryBuilder, LayeredCacheRegistryBuilder};
     #[cfg(feature = "enterprise")]
     use common_meta::cache_invalidator::{CacheInvalidator, CacheInvalidatorRef};
     #[cfg(feature = "enterprise")]
     use common_meta::instruction::CacheIdent;
+    use common_meta::key::MetadataKey;
+    use common_meta::key::schema_name::SchemaManager;
     #[cfg(feature = "enterprise")]
     use common_meta::key::table_route::TableRouteValue;
     #[cfg(feature = "enterprise")]
     use common_meta::key::test_utils::new_test_table_info_with_name;
     #[cfg(feature = "enterprise")]
     use common_meta::key::{TableMetadataManager, TableMetadataManagerRef};
-    #[cfg(feature = "enterprise")]
     use common_meta::kv_backend::memory::MemoryKvBackend;
     #[cfg(feature = "enterprise")]
-    use common_meta::procedure_executor::{
-        ExecutorContext, ProcedureExecutor, ProcedureExecutorRef,
-    };
-    #[cfg(feature = "enterprise")]
+    use common_meta::procedure_executor::ProcedureExecutorRef;
+    use common_meta::procedure_executor::{ExecutorContext, ProcedureExecutor};
     use common_meta::rpc::ddl::{DdlTask, SubmitDdlTaskRequest, SubmitDdlTaskResponse};
-    #[cfg(feature = "enterprise")]
     use common_meta::rpc::procedure::{
         MigrateRegionRequest, MigrateRegionResponse, ProcedureStateResponse,
     };
+    use common_meta::test_util::MockDatanodeManager;
     use session::context::QueryContext;
     use sql::dialect::GreptimeDbDialect;
     use sql::parser::{ParseOptions, ParserContext};
@@ -3359,16 +3404,16 @@ mod test {
 
     use super::*;
     use crate::expr_helper;
+    use crate::insert::Inserter;
 
-    #[cfg(feature = "enterprise")]
     #[derive(Default)]
     struct RecordingProcedureExecutor {
+        backend: Arc<MemoryKvBackend<common_meta::error::Error>>,
         requests: Mutex<Vec<SubmitDdlTaskRequest>>,
         contexts: Mutex<Vec<ExecutorContext>>,
         fail: bool,
     }
 
-    #[cfg(feature = "enterprise")]
     #[async_trait::async_trait]
     impl ProcedureExecutor for RecordingProcedureExecutor {
         async fn submit_ddl_task(
@@ -3377,12 +3422,31 @@ mod test {
             request: SubmitDdlTaskRequest,
         ) -> common_meta::error::Result<SubmitDdlTaskResponse> {
             self.contexts.lock().unwrap().push(ctx);
-            self.requests.lock().unwrap().push(request);
+            self.requests.lock().unwrap().push(request.clone());
             if self.fail {
                 return common_meta::error::UnsupportedSnafu {
                     operation: "test submit failure",
                 }
                 .fail();
+            }
+            // Apply database DDL to the underlying store without broadcasting invalidations.
+            let schemas = SchemaManager::new(self.backend.clone());
+            match request.task {
+                DdlTask::CreateDatabase(task) => {
+                    schemas
+                        .create(
+                            SchemaNameKey::new(&task.catalog, &task.schema),
+                            Some((&task.options).try_into()?),
+                            task.create_if_not_exists,
+                        )
+                        .await?;
+                }
+                DdlTask::DropDatabase(task) => {
+                    schemas
+                        .delete(SchemaNameKey::new(&task.catalog, &task.schema))
+                        .await?;
+                }
+                _ => {}
             }
             Ok(SubmitDdlTaskResponse::default())
         }
@@ -3413,6 +3477,199 @@ mod test {
             _: &ExecutorContext,
         ) -> common_meta::error::Result<ProcedureDetailResponse> {
             unimplemented!()
+        }
+    }
+
+    const DATABASE: SchemaNameKey<'static> = SchemaNameKey {
+        catalog: DEFAULT_CATALOG_NAME,
+        schema: "mydb",
+    };
+
+    async fn database_ddl_fixture() -> (
+        StatementExecutor,
+        Arc<CachedKvBackend>,
+        Arc<RecordingProcedureExecutor>,
+    ) {
+        let procedure = Arc::new(RecordingProcedureExecutor::default());
+        let backend = procedure.backend.clone();
+        let cached = Arc::new(CachedKvBackendBuilder::new(backend.clone()).build());
+        let registry = Arc::new(
+            cache::with_default_composite_cache_registry(
+                LayeredCacheRegistryBuilder::default()
+                    .add_cache_registry(
+                        CacheRegistryBuilder::default()
+                            .add_cache(cached.clone())
+                            .build(),
+                    )
+                    .add_cache_registry(cache::build_fundamental_cache_registry(backend.clone())),
+            )
+            .unwrap()
+            .build(),
+        );
+        let catalog = KvBackendCatalogManagerBuilder::new(
+            Arc::new(NoopInformationExtension),
+            cached.clone(),
+            registry.clone(),
+        )
+        .build();
+        let partition_manager = catalog.partition_manager();
+        let inserter = Arc::new(Inserter::new(
+            catalog.clone(),
+            partition_manager.clone(),
+            Arc::new(MockDatanodeManager::new(())),
+            registry.get().unwrap(),
+            false,
+        ));
+        let query_engine = query::QueryEngineFactory::new(
+            catalog.clone(),
+            None,
+            None,
+            None,
+            None,
+            false,
+            Default::default(),
+        )
+        .query_engine();
+        let executor = StatementExecutor::new(
+            catalog,
+            query_engine,
+            procedure.clone(),
+            cached.clone(),
+            registry,
+            inserter,
+            partition_manager,
+            None,
+            String::new(),
+            Default::default(),
+            common_datasource::object_store::RemoteStorageAccess::unrestricted(),
+        );
+        SchemaManager::new(backend)
+            .create(DATABASE, None, false)
+            .await
+            .unwrap();
+        assert!(
+            executor
+                .catalog_manager
+                .schema_exists(DATABASE.catalog, DATABASE.schema, None)
+                .await
+                .unwrap()
+        );
+        assert!(cached.cache().contains_key(&DATABASE.to_bytes()));
+        (executor, cached, procedure)
+    }
+
+    #[tokio::test]
+    async fn test_drop_database_then_immediate_create() {
+        for if_not_exists in [false, true] {
+            let (executor, cached, procedure) = database_ddl_fixture().await;
+            let schemas = SchemaManager::new(procedure.backend.clone());
+            executor
+                .drop_database(
+                    DATABASE.catalog.into(),
+                    DATABASE.schema.into(),
+                    false,
+                    QueryContext::arc(),
+                )
+                .await
+                .unwrap();
+            assert!(!schemas.exists(DATABASE).await.unwrap());
+            assert!(!cached.cache().contains_key(&DATABASE.to_bytes()));
+
+            executor
+                .create_database(
+                    DATABASE.schema,
+                    if_not_exists,
+                    HashMap::new(),
+                    QueryContext::arc(),
+                )
+                .await
+                .unwrap();
+            assert!(schemas.exists(DATABASE).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_database_ignores_stale_schema_cache() {
+        for if_not_exists in [false, true] {
+            let (executor, cached, procedure) = database_ddl_fixture().await;
+            let schemas = SchemaManager::new(procedure.backend.clone());
+            schemas.delete(DATABASE).await.unwrap();
+            assert!(cached.cache().contains_key(&DATABASE.to_bytes()));
+
+            executor
+                .create_database(
+                    DATABASE.schema,
+                    if_not_exists,
+                    HashMap::from([(TTL_KEY.into(), "1h".into())]),
+                    QueryContext::arc(),
+                )
+                .await
+                .unwrap();
+            assert!(schemas.exists(DATABASE).await.unwrap());
+            assert!(!cached.cache().contains_key(&DATABASE.to_bytes()));
+            assert!(matches!(
+                procedure.requests.lock().unwrap().as_slice(),
+                [SubmitDdlTaskRequest { task: DdlTask::CreateDatabase(task), .. }]
+                    if task.create_if_not_exists == if_not_exists
+            ));
+            let value = executor
+                .table_metadata_manager
+                .schema_manager()
+                .get(DATABASE)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(value.ttl, Some(Duration::from_secs(3600).into()));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_alter_database_evicts_missing_schema() {
+        let (executor, cached, procedure) = database_ddl_fixture().await;
+        SchemaManager::new(procedure.backend.clone())
+            .delete(DATABASE)
+            .await
+            .unwrap();
+        let expr = AlterDatabaseExpr {
+            catalog_name: DATABASE.catalog.into(),
+            schema_name: DATABASE.schema.into(),
+            kind: Some(AlterDatabaseKind::UnsetDatabaseOptions(
+                UnsetDatabaseOptions {
+                    keys: vec![TTL_KEY.into()],
+                },
+            )),
+        };
+        let result = executor
+            .alter_database_inner(expr, QueryContext::arc())
+            .await;
+        assert!(matches!(result, Err(error::Error::SchemaNotFound { .. })));
+        assert!(procedure.requests.lock().unwrap().is_empty());
+        assert!(!cached.cache().contains_key(&DATABASE.to_bytes()));
+    }
+
+    #[tokio::test]
+    async fn test_drop_database_evicts_missing_schema() {
+        for if_exists in [false, true] {
+            let (executor, cached, procedure) = database_ddl_fixture().await;
+            SchemaManager::new(procedure.backend.clone())
+                .delete(DATABASE)
+                .await
+                .unwrap();
+            let result = executor
+                .drop_database(
+                    DATABASE.catalog.into(),
+                    DATABASE.schema.into(),
+                    if_exists,
+                    QueryContext::arc(),
+                )
+                .await;
+            if if_exists {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(error::Error::SchemaNotFound { .. })));
+            }
+            assert!(procedure.requests.lock().unwrap().is_empty());
+            assert!(!cached.cache().contains_key(&DATABASE.to_bytes()));
         }
     }
 
@@ -3602,6 +3859,35 @@ mod test {
                 parse_ddl_options(&options),
                 Err(error::Error::InvalidSql { .. })
             ));
+        }
+    }
+
+    #[test]
+    fn test_ddl_procedure_id_schema() {
+        let repartition = "ALTER TABLE t REPARTITION (device_id < 100) \
+                           INTO (device_id < 50, device_id >= 50 AND device_id < 100)";
+        let cases = [
+            ("TRUNCATE TABLE t WITH (wait = false)".to_string(), true),
+            ("TRUNCATE TABLE t WITH (wait = true)".to_string(), false),
+            ("TRUNCATE TABLE t".to_string(), false),
+            (format!("{repartition} WITH (wait = false)"), true),
+            (repartition.to_string(), false),
+            ("ALTER TABLE t ADD COLUMN c INT".to_string(), false),
+            ("TRUNCATE TABLE t WITH (wait = 'maybe')".to_string(), false),
+        ];
+        for (sql, returns_procedure_id) in cases {
+            let stmt = ParserContext::create_with_dialect(
+                &sql,
+                &GreptimeDbDialect {},
+                ParseOptions::default(),
+            )
+            .unwrap()
+            .remove(0);
+            let schema = ddl_procedure_id_schema(&stmt);
+            assert_eq!(schema.is_some(), returns_procedure_id, "{sql}");
+            if let Some(schema) = schema {
+                assert_eq!(schema, procedure_id_schema(), "{sql}");
+            }
         }
     }
 
@@ -4137,6 +4423,19 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
         }
     }
 
+    fn alter_expr_from_sql(sql: &str) -> AlterTableExpr {
+        let result =
+            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
+                .unwrap();
+
+        match result.into_iter().next().unwrap() {
+            Statement::AlterTable(alter) => {
+                expr_helper::to_alter_table_expr(alter, &QueryContext::arc()).unwrap()
+            }
+            _ => unreachable!(),
+        }
+    }
+
     #[test]
     fn test_validate_new_table_partition_columns() {
         let create_table = CreateTableExpr {
@@ -4252,6 +4551,29 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
     }
 
     #[test]
+    fn test_create_metric_physical_table_repartition_hints() {
+        let count = table::requests::REPARTITION_PARTITION_NUM_HINT_KEY;
+        let mut expr = create_expr_from_sql(&format!(
+            "CREATE TABLE metrics (host STRING, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host))
+             ENGINE=metric WITH ('physical_metric_table' = '', '{count}' = '8')"
+        ));
+        let info = create_table_info(&expr, vec![]).unwrap();
+        assert_eq!(info.meta.options.extra_options[count], "8");
+
+        for hint in ["host", "__table_id", "__tsid", "__table_id,__tsid"] {
+            expr.table_options
+                .insert(REPARTITION_COLUMN_HINT_KEY.into(), hint.into());
+            let err = create_table_info(&expr, vec![]).unwrap_err();
+            assert!(matches!(err, error::Error::InvalidPartitionRule { .. }));
+            assert_eq!(
+                common_error::status_code::StatusCode::InvalidArguments,
+                common_error::ext::ErrorExt::status_code(&err)
+            );
+            assert!(err.to_string().contains("the system manages"), "{err}");
+        }
+    }
+
+    #[test]
     fn test_create_table_with_repartition_column_hint() {
         let expr = create_expr_from_sql(
             r"
@@ -4339,6 +4661,161 @@ WITH ('repartition.column.hint' = ' host ')",
     }
 
     #[test]
+    fn test_create_table_info_rejects_sparse_mito_tag_default() {
+        let expr = create_expr_from_sql(
+            "CREATE TABLE sparse_default (
+                __table_id INT UNSIGNED NOT NULL,
+                __tsid BIGINT UNSIGNED NOT NULL,
+                host STRING DEFAULT 'a',
+                ts TIMESTAMP TIME INDEX,
+                PRIMARY KEY (__table_id, __tsid, host)
+            ) WITH ('primary_key_encoding'='sparse')",
+        );
+
+        let err = create_table_info(&expr, vec![]).unwrap_err();
+        assert_eq!(
+            common_error::ext::ErrorExt::status_code(&err),
+            common_error::status_code::StatusCode::InvalidArguments
+        );
+        let msg = common_error::ext::ErrorExt::output_msg(&err);
+        assert!(msg.contains("Non-NULL default"), "{msg}");
+        assert!(msg.contains("host"), "{msg}");
+    }
+
+    #[test]
+    fn test_create_table_info_allows_sparse_mito_null_and_non_key_defaults() {
+        for tag in ["host STRING", "host STRING DEFAULT NULL"] {
+            let expr = create_expr_from_sql(&format!(
+                "CREATE TABLE sparse_default (
+                    __table_id INT UNSIGNED NOT NULL,
+                    __tsid BIGINT UNSIGNED NOT NULL,
+                    {tag},
+                    val DOUBLE DEFAULT 1.0,
+                    ts TIMESTAMP TIME INDEX,
+                    PRIMARY KEY (__table_id, __tsid, host)
+                ) WITH ('primary_key_encoding'='SpArSe')"
+            ));
+            create_table_info(&expr, vec![]).unwrap();
+        }
+
+        // Metric-engine tables keep their tag defaults.
+        let expr = create_expr_from_sql(
+            "CREATE TABLE metric_default (
+                host STRING DEFAULT 'unknown',
+                ts TIMESTAMP TIME INDEX,
+                PRIMARY KEY (host)
+            ) ENGINE = metric WITH ('on_physical_table'='metric_phy')",
+        );
+        create_table_info(&expr, vec![]).unwrap();
+    }
+
+    #[test]
+    fn test_verify_alter_rejects_sparse_mito_tag_default_changes() {
+        let create = create_expr_from_sql(
+            "CREATE TABLE sparse_alter (
+                __table_id INT UNSIGNED NOT NULL,
+                __tsid BIGINT UNSIGNED NOT NULL,
+                host STRING,
+                ts TIMESTAMP TIME INDEX,
+                PRIMARY KEY (__table_id, __tsid, host)
+            ) WITH ('primary_key_encoding'='sparse')",
+        );
+        let table_info = Arc::new(create_table_info(&create, vec![]).unwrap());
+
+        let err = verify_alter(
+            1,
+            table_info.clone(),
+            alter_expr_from_sql(
+                "ALTER TABLE sparse_alter ADD COLUMN site STRING DEFAULT 'east' PRIMARY KEY",
+            ),
+        )
+        .unwrap_err();
+        assert!(
+            common_error::ext::ErrorExt::output_msg(&err).contains("Non-NULL default"),
+            "{err:?}"
+        );
+
+        let err = verify_alter(
+            1,
+            table_info.clone(),
+            alter_expr_from_sql("ALTER TABLE sparse_alter MODIFY COLUMN host SET DEFAULT 'east'"),
+        )
+        .unwrap_err();
+        assert!(
+            common_error::ext::ErrorExt::output_msg(&err).contains("Non-NULL default"),
+            "{err:?}"
+        );
+
+        for alter in [
+            "ALTER TABLE sparse_alter ADD COLUMN site STRING PRIMARY KEY",
+            "ALTER TABLE sparse_alter ADD COLUMN site STRING DEFAULT NULL PRIMARY KEY",
+            "ALTER TABLE sparse_alter ADD COLUMN note INT DEFAULT 1",
+            "ALTER TABLE sparse_alter MODIFY COLUMN host SET DEFAULT NULL",
+        ] {
+            assert!(
+                verify_alter(1, table_info.clone(), alter_expr_from_sql(alter)).unwrap(),
+                "{alter}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_verify_alter_allows_unrelated_change_on_legacy_sparse_table() {
+        let create = create_expr_from_sql(
+            "CREATE TABLE legacy_sparse (
+                host STRING DEFAULT 'a',
+                ts TIMESTAMP TIME INDEX,
+                PRIMARY KEY (host)
+            )",
+        );
+        let mut table_info = create_table_info(&create, vec![]).unwrap();
+        table_info.meta.options.extra_options.insert(
+            store_api::metric_engine_consts::PRIMARY_KEY_ENCODING.to_string(),
+            "sparse".to_string(),
+        );
+        let table_info = Arc::new(table_info);
+
+        assert!(
+            verify_alter(
+                1,
+                table_info.clone(),
+                alter_expr_from_sql("ALTER TABLE legacy_sparse ADD COLUMN note INT DEFAULT 1"),
+            )
+            .unwrap()
+        );
+        assert!(
+            verify_alter(
+                1,
+                table_info.clone(),
+                alter_expr_from_sql(
+                    "ALTER TABLE legacy_sparse MODIFY COLUMN host SET DEFAULT NULL",
+                ),
+            )
+            .unwrap()
+        );
+        assert!(
+            !verify_alter(
+                1,
+                table_info.clone(),
+                alter_expr_from_sql(
+                    "ALTER TABLE legacy_sparse ADD COLUMN IF NOT EXISTS host STRING DEFAULT 'b' PRIMARY KEY",
+                ),
+            )
+            .unwrap()
+        );
+        let err = verify_alter(
+            1,
+            table_info,
+            alter_expr_from_sql("ALTER TABLE legacy_sparse MODIFY COLUMN host SET DEFAULT 'b'"),
+        )
+        .unwrap_err();
+        assert!(
+            common_error::ext::ErrorExt::output_msg(&err).contains("Non-NULL default"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
     fn test_verify_alter_guards_entity_column_types() {
         let expr = create_expr_from_sql(
             "CREATE TABLE t (svc STRING, ts TIMESTAMP TIME INDEX) \
@@ -4374,6 +4851,26 @@ WITH ('repartition.column.hint' = ' host ')",
             }],
         }));
         assert!(verify_alter(1, table_info, drop).unwrap());
+    }
+
+    #[test]
+    fn test_verify_alter_rejects_invalid_rename_table_name() {
+        let expr = create_expr_from_sql("CREATE TABLE t (ts TIMESTAMP TIME INDEX);");
+        let table_info = Arc::new(create_table_info(&expr, vec![]).unwrap());
+        let rename = AlterTableExpr {
+            catalog_name: "greptime".to_string(),
+            schema_name: "public".to_string(),
+            table_name: "t".to_string(),
+            kind: Some(Kind::RenameTable(api::v1::RenameTable {
+                new_table_name: "Hi👋".to_string(),
+            })),
+        };
+
+        let err = verify_alter(1, table_info, rename).unwrap_err();
+        assert!(matches!(
+            err,
+            error::Error::InvalidTableName { table_name, .. } if table_name == "Hi👋"
+        ));
     }
 
     #[test]

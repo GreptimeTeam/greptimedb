@@ -23,6 +23,7 @@
             "sequence": 7,
             "format": {
               "narthex_samples": {
+                "series_index_covered": true,
                 "parts": [
                   {
                     "file_size": 30,
@@ -52,6 +53,7 @@
             "sequence": 7,
             "format": {
               "narthex_samples": {
+                "series_index_covered": true,
                 "parts": [
                   {
                     "file_size": 30,
@@ -84,11 +86,6 @@
             "sequence": 7,
             "format": {
               "narthex_series_index": {
-                "window": {
-                  "start": 0,
-                  "end": 10,
-                  "max_sequence": 7
-                },
                 "catalog_tail_size": 150,
                 "parts": [
                   {

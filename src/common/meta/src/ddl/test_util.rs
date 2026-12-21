@@ -42,17 +42,28 @@ use crate::ddl::test_util::create_table::{
 };
 use crate::ddl::{DdlContext, TableMetadata};
 use crate::key::node_address::{NodeAddressKey, NodeAddressValue};
+use crate::key::schema_name::SchemaNameKey;
 use crate::key::table_route::TableRouteValue;
 use crate::key::{MetadataKey, MetadataValue};
 use crate::peer::Peer;
 use crate::rpc::ddl::CreateTableTask;
 use crate::rpc::store::PutRequest;
 
+pub(crate) async fn create_default_schema(ddl_context: &DdlContext) {
+    ddl_context
+        .table_metadata_manager
+        .schema_manager()
+        .create(SchemaNameKey::default(), None, true)
+        .await
+        .unwrap();
+}
+
 pub async fn create_physical_table_metadata(
     ddl_context: &DdlContext,
     table_info: TableInfo,
     table_route: TableRouteValue,
 ) {
+    create_default_schema(ddl_context).await;
     ddl_context
         .table_metadata_manager
         .create_table_metadata(table_info, table_route, HashMap::default())

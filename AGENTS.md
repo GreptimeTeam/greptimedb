@@ -60,6 +60,7 @@ a module map, read/write paths, change-coupling points, and gotchas:
 - [`src/common/meta/AGENTS.md`](src/common/meta/AGENTS.md)
 - [`src/query/AGENTS.md`](src/query/AGENTS.md)
 - [`src/servers/AGENTS.md`](src/servers/AGENTS.md)
+- [`src/servers-api/AGENTS.md`](src/servers-api/AGENTS.md)
 - [`src/operator/AGENTS.md`](src/operator/AGENTS.md)
 - [`src/mito2/AGENTS.md`](src/mito2/AGENTS.md)
 - [`src/promql/AGENTS.md`](src/promql/AGENTS.md)
@@ -160,6 +161,12 @@ install it as described in [`.agents/README.md`](.agents/README.md).
    Backport workflow (`.github/workflows/backport.yml`) cherry-picks a merged PR
    onto each target branch and opens a backport PR automatically; on conflicts
    it aborts and files an issue for a manual backport.
+
+## Release notes
+
+Generate every release note, and every rewrite of a published one, with the
+`greptimedb-release-note` skill from the latest `main`, not a personal skill of
+the same purpose and not by hand.
 
 ## More
 

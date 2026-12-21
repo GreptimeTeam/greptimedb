@@ -266,14 +266,11 @@ mod tests {
         datatype: i32,
         nullable: bool,
     ) -> error::Result<ColumnSchema> {
-        let datatype_wrapper =
-            ColumnDataTypeWrapper::try_new(datatype, None).context(ColumnDataTypeSnafu)?;
+        let data_type = ColumnDataTypeWrapper::try_new(datatype, None)
+            .and_then(ConcreteDataType::try_from)
+            .context(ColumnDataTypeSnafu)?;
 
-        Ok(ColumnSchema::new(
-            column_name,
-            datatype_wrapper.into(),
-            nullable,
-        ))
+        Ok(ColumnSchema::new(column_name, data_type, nullable))
     }
 
     fn build_create_expr_from_insertion(
@@ -346,7 +343,7 @@ mod tests {
 
         assert_eq!(
             ConcreteDataType::string_datatype(),
-            ConcreteDataType::from(
+            ConcreteDataType::try_from(
                 ColumnDataTypeWrapper::try_new(
                     column_defs
                         .iter()
@@ -357,11 +354,12 @@ mod tests {
                 )
                 .unwrap()
             )
+            .unwrap()
         );
 
         assert_eq!(
             ConcreteDataType::float64_datatype(),
-            ConcreteDataType::from(
+            ConcreteDataType::try_from(
                 ColumnDataTypeWrapper::try_new(
                     column_defs
                         .iter()
@@ -372,11 +370,12 @@ mod tests {
                 )
                 .unwrap()
             )
+            .unwrap()
         );
 
         assert_eq!(
             ConcreteDataType::float64_datatype(),
-            ConcreteDataType::from(
+            ConcreteDataType::try_from(
                 ColumnDataTypeWrapper::try_new(
                     column_defs
                         .iter()
@@ -387,11 +386,12 @@ mod tests {
                 )
                 .unwrap()
             )
+            .unwrap()
         );
 
         assert_eq!(
             ConcreteDataType::time_datatype(TimeUnit::Millisecond),
-            ConcreteDataType::from(
+            ConcreteDataType::try_from(
                 ColumnDataTypeWrapper::try_new(
                     column_defs
                         .iter()
@@ -402,11 +402,12 @@ mod tests {
                 )
                 .unwrap()
             )
+            .unwrap()
         );
 
         assert_eq!(
             ConcreteDataType::interval_datatype(IntervalUnit::MonthDayNano),
-            ConcreteDataType::from(
+            ConcreteDataType::try_from(
                 ColumnDataTypeWrapper::try_new(
                     column_defs
                         .iter()
@@ -417,11 +418,12 @@ mod tests {
                 )
                 .unwrap()
             )
+            .unwrap()
         );
 
         assert_eq!(
             ConcreteDataType::timestamp_millisecond_datatype(),
-            ConcreteDataType::from(
+            ConcreteDataType::try_from(
                 ColumnDataTypeWrapper::try_new(
                     column_defs
                         .iter()
@@ -432,18 +434,20 @@ mod tests {
                 )
                 .unwrap()
             )
+            .unwrap()
         );
 
         let decimal_column = column_defs.iter().find(|c| c.name == "decimals").unwrap();
         assert_eq!(
             ConcreteDataType::decimal128_datatype(38, 10),
-            ConcreteDataType::from(
+            ConcreteDataType::try_from(
                 ColumnDataTypeWrapper::try_new(
                     decimal_column.data_type,
                     decimal_column.datatype_extension.clone(),
                 )
                 .unwrap()
             )
+            .unwrap()
         );
     }
 
@@ -475,59 +479,63 @@ mod tests {
         let host_column = &add_columns.add_columns[0];
         assert_eq!(
             ConcreteDataType::string_datatype(),
-            ConcreteDataType::from(
+            ConcreteDataType::try_from(
                 ColumnDataTypeWrapper::try_new(
                     host_column.column_def.as_ref().unwrap().data_type,
                     None
                 )
                 .unwrap()
             )
+            .unwrap()
         );
         assert!(host_column.add_if_not_exists);
 
         let memory_column = &add_columns.add_columns[1];
         assert_eq!(
             ConcreteDataType::float64_datatype(),
-            ConcreteDataType::from(
+            ConcreteDataType::try_from(
                 ColumnDataTypeWrapper::try_new(
                     memory_column.column_def.as_ref().unwrap().data_type,
                     None
                 )
                 .unwrap()
             )
+            .unwrap()
         );
         assert!(host_column.add_if_not_exists);
 
         let time_column = &add_columns.add_columns[2];
         assert_eq!(
             ConcreteDataType::time_datatype(TimeUnit::Millisecond),
-            ConcreteDataType::from(
+            ConcreteDataType::try_from(
                 ColumnDataTypeWrapper::try_new(
                     time_column.column_def.as_ref().unwrap().data_type,
                     None
                 )
                 .unwrap()
             )
+            .unwrap()
         );
         assert!(host_column.add_if_not_exists);
 
         let interval_column = &add_columns.add_columns[3];
         assert_eq!(
             ConcreteDataType::interval_datatype(IntervalUnit::MonthDayNano),
-            ConcreteDataType::from(
+            ConcreteDataType::try_from(
                 ColumnDataTypeWrapper::try_new(
                     interval_column.column_def.as_ref().unwrap().data_type,
                     None
                 )
                 .unwrap()
             )
+            .unwrap()
         );
         assert!(host_column.add_if_not_exists);
 
         let decimal_column = &add_columns.add_columns[4];
         assert_eq!(
             ConcreteDataType::decimal128_datatype(38, 10),
-            ConcreteDataType::from(
+            ConcreteDataType::try_from(
                 ColumnDataTypeWrapper::try_new(
                     decimal_column.column_def.as_ref().unwrap().data_type,
                     decimal_column
@@ -539,6 +547,7 @@ mod tests {
                 )
                 .unwrap()
             )
+            .unwrap()
         );
         assert!(host_column.add_if_not_exists);
     }
