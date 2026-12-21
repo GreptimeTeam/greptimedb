@@ -77,7 +77,10 @@ impl PositionIndex {
                     };
                     let (separator, rest) = rest.split_at(len as usize);
                     content = rest;
-                    if ids.insert(self.separators.slice_ref(separator), id).is_some() {
+                    if ids
+                        .insert(self.separators.slice_ref(separator), id)
+                        .is_some()
+                    {
                         return None;
                     }
                 }

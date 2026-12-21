@@ -666,9 +666,7 @@ impl PairBuilder<'_> {
             // Rows without tokens still take an offset, so rows are bounded too.
             while end < self.row_tokens.len() {
                 let tokens = offsets.last().unwrap() + self.row_tokens[end] as usize;
-                if end > start
-                    && (tokens > rebuild_tokens || end - start >= rebuild_tokens)
-                {
+                if end > start && (tokens > rebuild_tokens || end - start >= rebuild_tokens) {
                     break;
                 }
                 offsets.push(tokens);
