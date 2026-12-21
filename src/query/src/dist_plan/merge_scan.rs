@@ -1986,7 +1986,6 @@ mod tests {
 
     use super::*;
     use crate::dist_plan::DynFilterRegistryManager;
-    use crate::dist_plan::materialize_exec::PreservedBuildJoinExec;
     use crate::dist_plan::materialize_exec::test_support::CountingBuild;
     use crate::dist_plan::materialized_input::find_slot;
     use crate::options::{QueryOptions, with_bulk_once_scans};
@@ -2591,6 +2590,8 @@ mod tests {
 
     #[tokio::test]
     async fn preserved_build_join_emits_every_build_row_when_probe_routes_are_empty() {
+        use crate::dist_plan::materialize_exec::PreservedBuildJoinExec;
+
         let build_schema = int64_schema(&["b_id", "b_key"]);
         let output_schema = Arc::new(Schema::new(vec![
             ColumnSchema::new("b_id", ConcreteDataType::int64_datatype(), false),
