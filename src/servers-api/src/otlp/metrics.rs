@@ -969,9 +969,12 @@ fn write_data_point_value(
     table: &mut TableData,
     row: &mut Vec<Value>,
     field: &str,
-    value: &Option<number_data_point::Value>,
+    data_point: &NumberDataPoint,
 ) -> Result<()> {
-    match value {
+    if has_no_recorded_value(data_point.flags) {
+        return row_writer::write_f64(table, field, f64::from_bits(PROMETHEUS_STALE_NAN_BITS), row);
+    }
+    match &data_point.value {
         Some(number_data_point::Value::AsInt(val)) => {
             // we coerce all values to f64
             row_writer::write_f64(table, field, *val as f64, row)?;
@@ -1066,7 +1069,7 @@ fn encode_gauge(
             metric_ctx,
         )?;
 
-        write_data_point_value(table, &mut row, greptime_value(), &data_point.value)?;
+        write_data_point_value(table, &mut row, greptime_value(), data_point)?;
         exemplars::append(
             exemplars,
             &data_point.exemplars,
@@ -1113,16 +1116,7 @@ fn encode_sum(
             metric_ctx,
         )?;
         write_temporality_tag(table, &mut row, is_delta)?;
-        if has_no_recorded_value(data_point.flags) {
-            row_writer::write_f64(
-                table,
-                greptime_value(),
-                f64::from_bits(PROMETHEUS_STALE_NAN_BITS),
-                &mut row,
-            )?;
-        } else {
-            write_data_point_value(table, &mut row, greptime_value(), &data_point.value)?;
-        }
+        write_data_point_value(table, &mut row, greptime_value(), data_point)?;
         exemplars::append(
             exemplars,
             &data_point.exemplars,
@@ -1400,6 +1394,14 @@ fn encode_summary(
     let sum_name = format!("{}{}", metric_name, SUM_TABLE_SUFFIX);
 
     for data_point in &summary.data_points {
+        let stale = has_no_recorded_value(data_point.flags);
+        let value_or_stale = |value: f64| {
+            if stale {
+                f64::from_bits(PROMETHEUS_STALE_NAN_BITS)
+            } else {
+                value
+            }
+        };
         {
             let quantile_table = table_writer.get_or_default_table_data(
                 metric_name,
@@ -1419,7 +1421,12 @@ fn encode_summary(
                     metric_ctx,
                 )?;
                 row_writer::write_tag(quantile_table, "quantile", quantile.quantile, &mut row)?;
-                row_writer::write_f64(quantile_table, greptime_value(), quantile.value, &mut row)?;
+                row_writer::write_f64(
+                    quantile_table,
+                    greptime_value(),
+                    value_or_stale(quantile.value),
+                    &mut row,
+                )?;
                 quantile_table.add_row(row);
             }
         }
@@ -1443,7 +1450,7 @@ fn encode_summary(
             row_writer::write_f64(
                 count_table,
                 greptime_value(),
-                data_point.count as f64,
+                value_or_stale(data_point.count as f64),
                 &mut row,
             )?;
 
@@ -1467,7 +1474,12 @@ fn encode_summary(
                 metric_ctx,
             )?;
 
-            row_writer::write_f64(sum_table, greptime_value(), data_point.sum, &mut row)?;
+            row_writer::write_f64(
+                sum_table,
+                greptime_value(),
+                value_or_stale(data_point.sum),
+                &mut row,
+            )?;
 
             sum_table.add_row(row);
         }
