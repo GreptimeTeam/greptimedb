@@ -115,7 +115,6 @@ impl WindowedSortPhysicalRule {
                     } else {
                         Arc::new(PartSortExec::try_new(
                             first_sort_expr.clone(),
-                            sort_exec.fetch(),
                             scanner_info.partition_ranges.clone(),
                             sort_input,
                         )?)
@@ -123,7 +122,6 @@ impl WindowedSortPhysicalRule {
 
                     let windowed_sort_exec = WindowedSortExec::try_new(
                         first_sort_expr.clone(),
-                        sort_exec.fetch(),
                         scanner_info.partition_ranges,
                         new_input,
                     )?;
@@ -168,15 +166,6 @@ fn fetch_partition_range(input: Arc<dyn ExecutionPlan>) -> DataFusionResult<Opti
     input.transform_up(|plan| {
         if plan.is::<CooperativeExec>() {
             return Ok(Transformed::no(plan));
-        }
-
-        // Unappliable case, reset the state.
-        if plan.is::<RepartitionExec>()
-            || plan.is::<CoalescePartitionsExec>()
-            || plan.is::<SortExec>()
-            || plan.is::<WindowedSortExec>()
-        {
-            partition_ranges = None;
         }
 
         // only a very limited set of plans can exist between region scan and sort exec

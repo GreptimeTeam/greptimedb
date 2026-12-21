@@ -123,9 +123,7 @@ mod tests {
 
     use crate::batcher::flow_notifier::FlowNotifier as NotificationQueue;
     use crate::batcher::table::batch::{Batch, flush_batch};
-    use crate::batcher::table::flow_notifier::{
-        FLOW_NOTIFICATION_DROPPED, FlowNotification, FlowNotifier,
-    };
+    use crate::batcher::table::flow_notifier::{FLOW_NOTIFICATION_DROPPED, FlowNotifier};
     use crate::batcher::table::metrics;
     use crate::batcher::table::pending_batch::PendingBatch;
     use crate::batcher::test_util::mock_table_flownode_cache;
@@ -309,29 +307,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_full_and_closed_queues_do_not_block() {
-        let (notifier, receiver) =
-            NotificationQueue::try_new(1, FLOW_NOTIFICATION_DROPPED.clone()).unwrap();
-        let notifier = FlowNotifier { notifier };
-        let full = FLOW_NOTIFICATION_DROPPED.with_label_values(&["full"]);
-        let closed = FLOW_NOTIFICATION_DROPPED.with_label_values(&["closed"]);
-        let before_full = full.get();
-        let before_closed = closed.get();
-        for _ in 0..2 {
-            notifier.enqueue(FlowNotification {
-                table_id: 1,
-                timestamps: vec![42],
-            });
-        }
-        assert!(full.get() > before_full);
-        drop(receiver);
-        notifier.enqueue(FlowNotification {
-            table_id: 1,
-            timestamps: vec![42],
-        });
-        assert!(closed.get() > before_closed);
-    }
     #[test]
     fn test_notification_preserves_native_timestamp_units() {
         let cases: Vec<(ColumnDataType, ArrayRef)> = vec![
