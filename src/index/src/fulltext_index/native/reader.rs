@@ -396,7 +396,7 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
                             .ok()
                     });
                     if !next.is_some_and(|found| {
-                        i + 1 == words.len() || at(i)[found].1 == separators[i]
+                        i + 1 == words.len() || separators.get(i) == Some(&at(i)[found].1)
                     }) {
                         matched = false;
                         break;
