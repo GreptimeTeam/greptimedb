@@ -851,6 +851,39 @@ mod tests {
     }
 
     #[test]
+    fn rejects_array_versus_scalar_collision_both_orders() {
+        let array = kv(
+            "codes",
+            array_value(vec![any(any_value::Value::StringValue("a".to_string()))]),
+        );
+        let scalar = string_kv("codes", "b");
+        for attrs in [vec![array.clone(), scalar.clone()], vec![scalar, array]] {
+            let message = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                message.contains("duplicate OTLP metric label `codes`"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_bytes_versus_scalar_collision_both_orders() {
+        let bytes = kv("raw", any_value::Value::BytesValue(vec![0xab, 0xcd]));
+        let scalar = string_kv("raw", "plain");
+        for attrs in [vec![bytes.clone(), scalar.clone()], vec![scalar, bytes]] {
+            let message = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                message.contains("duplicate OTLP metric label `raw`"),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_depth_limit() {
         let attrs = vec![kv("root", nested_kvlist(MAX_ATTRIBUTE_FLATTEN_DEPTH + 1))];
         let error = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation).unwrap_err();
@@ -878,10 +911,44 @@ mod tests {
     }
 
     #[test]
+    fn accepts_generated_key_length_at_limit() {
+        // `"m."` + 254 bytes = 256-byte generated path.
+        let child = "k".repeat(MAX_ATTRIBUTE_LABEL_KEY_LEN - 2);
+        let attrs = vec![kv("m", kvlist_value(vec![string_kv(&child, "v")]))];
+        let labels = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation).unwrap();
+        assert_eq!(labels[0].0.len(), MAX_ATTRIBUTE_LABEL_KEY_LEN);
+
+        // The limit is on the generated name, including the scope prefix.
+        let child = "k".repeat(MAX_ATTRIBUTE_LABEL_KEY_LEN - OTEL_SCOPE_LABEL_PREFIX.len() - 2);
+        let attrs = vec![kv("m", kvlist_value(vec![string_kv(&child, "v")]))];
+        let labels = flatten_metric_attributes(
+            &attrs,
+            OtlpMetricTranslationStrategy::NoTranslation,
+            Some(OTEL_SCOPE_LABEL_PREFIX),
+            true,
+        )
+        .unwrap();
+        assert_eq!(labels[0].0.len(), MAX_ATTRIBUTE_LABEL_KEY_LEN);
+        assert!(labels[0].0.starts_with(OTEL_SCOPE_LABEL_PREFIX));
+    }
+
+    #[test]
     fn rejects_generated_key_length_limit() {
-        let child = "k".repeat(MAX_ATTRIBUTE_LABEL_KEY_LEN);
-        let attrs = vec![kv("map", kvlist_value(vec![string_kv(&child, "v")]))];
+        // `"m."` + 255 bytes = 257-byte generated path.
+        let child = "k".repeat(MAX_ATTRIBUTE_LABEL_KEY_LEN - 1);
+        let attrs = vec![kv("m", kvlist_value(vec![string_kv(&child, "v")]))];
         let error = flatten(&attrs, OtlpMetricTranslationStrategy::NoTranslation).unwrap_err();
+        assert!(error.to_string().contains("key limit"), "{}", error);
+
+        let child = "k".repeat(MAX_ATTRIBUTE_LABEL_KEY_LEN - OTEL_SCOPE_LABEL_PREFIX.len() - 1);
+        let attrs = vec![kv("m", kvlist_value(vec![string_kv(&child, "v")]))];
+        let error = flatten_metric_attributes(
+            &attrs,
+            OtlpMetricTranslationStrategy::NoTranslation,
+            Some(OTEL_SCOPE_LABEL_PREFIX),
+            true,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("key limit"), "{}", error);
     }
 
@@ -1195,7 +1262,7 @@ mod tests {
     }
 
     #[test]
-    fn array_json_encoding_is_unchanged() {
+    fn array_json_encoding_is_deterministic() {
         let attrs = vec![kv(
             "mixed",
             array_value(vec![

@@ -5042,8 +5042,13 @@ WITH(
             Err(error) => error.to_string(),
         };
         assert!(
-            message.contains("auto") || message.contains("missing"),
+            message.contains("missing table `nested_fixed`")
+                && message.contains("`auto_create_table` hint is disabled"),
             "unexpected rejection message: {message}"
+        );
+        assert!(
+            !message.contains("missing physical column"),
+            "nested.fixed should fail on logical-table creation, not a missing physical Tag: {message}"
         );
         let rendered = query_pretty(
             &instance,

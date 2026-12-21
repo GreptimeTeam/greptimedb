@@ -2276,6 +2276,36 @@ mod tests {
     }
 
     #[test]
+    fn test_scalar_attribute_set_at_limit_is_accepted() {
+        set_default_prefix(None).unwrap();
+        let attributes = (0..MAX_FLATTENED_LABELS_PER_SET)
+            .map(|i| keyvalue(&format!("k{i}"), "v"))
+            .collect();
+        let request = metrics_request(vec![Metric {
+            name: "capped".to_string(),
+            data: Some(metric::Data::Gauge(Gauge {
+                data_points: vec![NumberDataPoint {
+                    attributes,
+                    time_unix_nano: 1_000_000,
+                    value: Some(Value::AsDouble(1.0)),
+                    ..Default::default()
+                }],
+            })),
+            ..Default::default()
+        }]);
+        let conversion = to_grpc_insert_requests(request, &mut OtlpMetricCtx::default()).unwrap();
+        assert_eq!(conversion.outcome.accepted_data_points, 1);
+        assert_eq!(conversion.outcome.rejected_data_points, 0);
+        let cols = column_names(&conversion.requests, "capped");
+        for i in 0..MAX_FLATTENED_LABELS_PER_SET {
+            assert!(
+                cols.contains(&format!("k{i}")),
+                "missing scalar label k{i} in {cols:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_scalar_attribute_set_over_limit_rejects_data_point() {
         set_default_prefix(None).unwrap();
         let attributes = (0..=MAX_FLATTENED_LABELS_PER_SET)
