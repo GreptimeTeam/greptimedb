@@ -60,7 +60,7 @@ use crate::read::flat_dedup::{FlatDedupIterator, FlatLastNonNull, FlatLastRow};
 use crate::read::flat_merge::FlatMergeIterator;
 use crate::region::options::{IndexOptions, MergeMode, RegionOptions};
 use crate::region::version::{VersionControlData, VersionControlRef, VersionRef};
-use crate::region::{ManifestContextRef, MitoRegion, RegionLeaderState, parse_partition_expr};
+use crate::region::{LeaderState, ManifestContextRef, MitoRegion, parse_partition_expr};
 use crate::request::{
     BackgroundNotify, DdlRequest, FlushFailed, FlushFinished, OnFailure, OptionOutputTx, OutputTx,
     SenderBulkRequest, SenderDdlRequest, SenderWriteRequest, WorkerRequest, WorkerRequestWithTime,
@@ -546,9 +546,9 @@ impl RegionFlushTask {
         self.listener.on_flush_commit_begin(self.region_id).await;
 
         let expected_state = if matches!(self.reason, FlushReason::Downgrading) {
-            RegionLeaderState::Downgrading
+            LeaderState::DOWNGRADING
         } else {
-            RegionLeaderState::Writable
+            LeaderState::NORMAL
         };
         let manifest_version = match self
             .manifest_ctx

@@ -35,8 +35,7 @@ use crate::region::catchup::{
 };
 use crate::region::opener::{RegionOpener, maybe_preload_caches};
 use crate::region::{
-    AwaitedPromotion, CatchupRegionsRef, MitoRegion, MitoRegionRef, RegionLeaderState,
-    RegionRoleState,
+    AwaitedPromotion, CatchupRegionsRef, LeaderState, MitoRegion, MitoRegionRef, RegionState,
 };
 use crate::request::{
     BackgroundNotify, BuildIndexRequest, CaughtUpAgain, HandedOver, OptionOutputTx,
@@ -810,7 +809,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // As for any flush, the completion of these handles the stalled writes.
         self.maybe_flush_worker();
         self.maybe_flush_write_regions(HashSet::from([region_id]));
-        if region.state() == RegionRoleState::Leader(RegionLeaderState::Writable) {
+        if region.state() == RegionState::Leader(LeaderState::NORMAL) {
             self.schedule_compaction(&region).await;
         } else {
             info!(

@@ -56,7 +56,7 @@ use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::region::options::{MergeMode, RegionOptions};
 use crate::region::version::VersionRef;
-use crate::region::{ManifestContext, RegionLeaderState, RegionRoleState};
+use crate::region::{LeaderState, ManifestContext, RegionState};
 use crate::schedule::scheduler::LocalScheduler;
 use crate::series_index::SeriesIndexMergeRegion;
 use crate::sst::FormatType;
@@ -418,7 +418,7 @@ impl CompactionRegionOpener {
         let hook: Option<RegionHookRef> = req.plugins.get();
         let manifest_ctx = Arc::new(ManifestContext::new(
             manifest_manager,
-            RegionRoleState::Leader(RegionLeaderState::Writable),
+            RegionState::Leader(LeaderState::NORMAL),
             hook,
             Default::default(),
         ));
@@ -447,7 +447,7 @@ impl CompactionRegionOpener {
         let hook: Option<RegionHookRef> = req.plugins.get();
         let manifest_ctx = Arc::new(ManifestContext::new(
             manifest_manager,
-            RegionRoleState::Leader(RegionLeaderState::Writable),
+            RegionState::Leader(LeaderState::NORMAL),
             hook,
             Default::default(),
         ));

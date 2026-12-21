@@ -44,7 +44,9 @@ use crate::metrics::{EDIT_STAGE_ELAPSED, NARTHEX_INGEST_PAIRS};
 use crate::region::opener::{sanitize_region_options, version_builder_from_manifest_fields};
 use crate::region::options::RegionOptions;
 use crate::region::version::VersionControlRef;
-use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState, parse_partition_expr};
+use crate::region::{
+    LeaderMode, LeaderState, MitoRegionRef, RegionOperation, RegionState, parse_partition_expr,
+};
 use crate::request::{
     BackgroundNotify, BuildIndexRequest, DdlRequest, DiscardUnflushedResult, OptionOutputTx,
     RegionChangeResult, RegionEditKind, RegionEditOutcome, RegionEditRequest, RegionEditResult,
@@ -234,7 +236,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
 
         // Sets the region as writable.
-        region.switch_state_to_writable(RegionLeaderState::Altering);
+        region.finish_operation(LeaderState::ALTERING);
         // Sends the result.
         change_result.sender.send(change_result.result.map(|_| 0));
 
@@ -438,7 +440,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 RegionStateSnafu {
                     region_id,
                     state,
-                    expect: RegionRoleState::Leader(RegionLeaderState::Staging),
+                    expect: RegionState::Leader(LeaderState::STAGING),
                 }
                 .fail()
             });
@@ -447,8 +449,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         if !region.is_writable() || self.scheduler_blocks_region_edits(region_id) {
             if matches!(
-                region.state(),
-                RegionRoleState::Leader(RegionLeaderState::Editing | RegionLeaderState::Altering)
+                region.state().operation(),
+                Some(RegionOperation::Edit | RegionOperation::Alter)
             ) || (region.is_writable() && self.scheduler_blocks_region_edits(region_id))
             {
                 return self
@@ -495,19 +497,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return RegionEditDispatch::Completed;
         }
 
-        // Allow retrieving `is_staging` before spawn the edit region task.
-        let is_staging = region.is_staging();
-        let expect_state = if is_staging {
-            RegionLeaderState::Staging
-        } else {
-            RegionLeaderState::Writable
+        let editing = match region.begin_edit() {
+            Ok(editing) => editing,
+            Err(e) => {
+                let e = Arc::new(e);
+                waiters.reply_with(|| Err(e.clone()).context(EditRegionSnafu { region_id }));
+                return RegionEditDispatch::Rejected;
+            }
         };
-        // Marks the region as editing.
-        if let Err(e) = region.set_editing(expect_state) {
-            let e = Arc::new(e);
-            waiters.reply_with(|| Err(e.clone()).context(EditRegionSnafu { region_id }));
-            return RegionEditDispatch::Rejected;
-        }
         if let Some(sequence) = edit.committed_sequence {
             region.version_control.update_last_sequence(sequence);
         }
@@ -521,7 +518,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             EDIT_STAGE_ELAPSED
                 .with_label_values(&["task_wait"])
                 .observe(scheduled.elapsed().as_secs_f64());
-            let result = edit_region(&region, &mut edit, is_staging)
+            let result = edit_region(&region, &mut edit, editing)
                 .await
                 .map(|()| {
                     if ingested_bytes > 0 {
@@ -548,10 +545,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     waiters,
                     edit,
                     result,
-                    // we always need to restore region state after region edit
                     preload_sst_cache,
-                    update_region_state: true,
-                    is_staging,
+                    editing: Some(editing),
                 }),
             };
 
@@ -627,21 +622,16 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             });
             return;
         }
-        let need_compaction = if edit_result.is_staging {
-            // A close may have abandoned this edit and left staging already.
-            if edit_result.update_region_state
-                && region.state() == RegionRoleState::Leader(RegionLeaderState::Editing)
-            {
-                // For staging regions, edits are not applied immediately,
-                // as they remain invisible until the region exits the staging state.
-                region.switch_state_to_staging(RegionLeaderState::Editing);
-            }
-
+        let need_compaction = if edit_result
+            .editing
+            .is_some_and(|editing| editing.mode() == LeaderMode::Staging)
+        {
+            // Staged files stay invisible until the staging commit.
             false
         } else {
             let written = matches!(edit_result.result, Ok(RegionEditOutcome::Written));
             let need_compaction = self.config.schedule_compaction_after_edit
-                && edit_result.update_region_state
+                && edit_result.editing.is_some()
                 && written
                 && !edit_result.edit.files_to_add.is_empty();
 
@@ -672,12 +662,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     schedule_edit_preloads(&region, scheduler, &self.listener, &preload_files);
                 }
             }
-            if edit_result.update_region_state {
-                region.switch_state_to_writable(RegionLeaderState::Editing);
-            }
-
             need_compaction
         };
+        if let Some(editing) = edit_result.editing {
+            region.finish_operation(editing);
+        }
 
         drop(apply);
         edit_result
@@ -689,7 +678,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 }),
             });
 
-        if edit_result.update_region_state {
+        if edit_result.editing.is_some() {
             // Writes stalled specifically by this edit are handled before the next queued edit.
             // Otherwise the next edit could reserve a committed sequence before those writes.
             self.handle_region_stalled_requests(&edit_result.region_id, false)
@@ -736,16 +725,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// Whether this request may wait for ongoing work in the current region state.
     /// Ineligible requests go directly to their handlers for normal validation.
     fn can_defer_ddl_request(&self, ddl: &SenderDdlRequest, region: &MitoRegionRef) -> bool {
-        if !matches!(
-            region.state(),
-            RegionRoleState::Leader(
-                RegionLeaderState::Writable
-                    | RegionLeaderState::Staging
-                    | RegionLeaderState::Editing
-                    | RegionLeaderState::Altering
-                    | RegionLeaderState::EnteringStaging
-            )
-        ) {
+        let state = region.state();
+        if !state.is_writable() && !state.blocks_ddl() {
             return false;
         }
         let version = region.version();
@@ -788,14 +769,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     ) -> bool {
         self.pending_ddls.contains_region(region_id)
             || self.scheduler_blocks_region_edits(region_id)
-            || matches!(
-                region.state(),
-                RegionRoleState::Leader(
-                    RegionLeaderState::Editing
-                        | RegionLeaderState::Altering
-                        | RegionLeaderState::EnteringStaging
-                )
-            )
+            || region.state().blocks_ddl()
             || (matches!(request, DdlRequest::EnterStaging(_))
                 && self
                     .region_edit_queues
@@ -809,16 +783,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             if self.scheduler_blocks_region_edits(region_id) {
                 return;
             }
-            if self.regions.get_region(region_id).is_some_and(|region| {
-                matches!(
-                    region.state(),
-                    RegionRoleState::Leader(
-                        RegionLeaderState::Editing
-                            | RegionLeaderState::Altering
-                            | RegionLeaderState::EnteringStaging
-                    )
-                )
-            }) {
+            if self
+                .regions
+                .get_region(region_id)
+                .is_some_and(|region| region.state().blocks_ddl())
+            {
                 return;
             }
             let drain_edits = self.pending_ddls.front_is_enter_staging(region_id);
@@ -867,7 +836,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     ) {
         // Marks the region as truncating.
         // This prevents the region from being accessed by other write requests.
-        if let Err(e) = region.set_truncating() {
+        if let Err(e) = region.begin_truncate() {
             sender.send(Err(e));
             return;
         }
@@ -902,7 +871,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         truncate.clone(),
                     ));
                     manifest_ctx
-                        .update_manifest(RegionLeaderState::Truncating, actions, false)
+                        .update_manifest(LeaderState::TRUNCATING, actions, false)
                         .await
                         .map(|_| Vec::new())
                 }
@@ -936,7 +905,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         discarded_bytes: u64,
         sender: OptionOutputTx,
     ) {
-        if let Err(e) = region.set_truncating() {
+        if let Err(e) = region.begin_truncate() {
             sender.send(Err(e));
             return;
         }
@@ -963,7 +932,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
             let result = match durability_barrier.wait(discarded_entry_id).await {
                 Ok(()) => manifest_ctx
-                    .update_manifest(RegionLeaderState::Truncating, action_list, false)
+                    .update_manifest(LeaderState::TRUNCATING, action_list, false)
                     .await
                     .map(|_| ()),
                 Err(e) => Err(e),
@@ -998,7 +967,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         sender: OptionOutputTx,
     ) {
         // Marks the region as altering.
-        if let Err(e) = region.set_altering() {
+        if let Err(e) = region.begin_alter() {
             sender.send(Err(e));
             return;
         }
@@ -1012,7 +981,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let result = region
                 .manifest_ctx
                 // Only a writable region starts altering, never a staging one.
-                .update_manifest(RegionLeaderState::Altering, action_list, false)
+                .update_manifest(LeaderState::ALTERING, action_list, false)
                 .await
                 .map(|_| ());
             let notify = WorkerRequest::Background {
@@ -1225,7 +1194,7 @@ fn prepare_region_edit(
 async fn edit_region(
     region: &MitoRegionRef,
     edit: &mut RegionEdit,
-    is_staging: bool,
+    editing: LeaderState,
 ) -> Result<()> {
     let region_id = region.region_id;
     let narthex_format =
@@ -1246,7 +1215,7 @@ async fn edit_region(
     let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
     let result = region
         .manifest_ctx
-        .update_manifest(RegionLeaderState::Editing, action_list, is_staging)
+        .update_manifest(editing, action_list, editing.mode() == LeaderMode::Staging)
         .await;
     if let Err(error) = &result
         && error.may_have_persisted_manifest_update()
@@ -1429,9 +1398,9 @@ mod tests {
                 ..Default::default()
             }
         };
-        region.set_editing(RegionLeaderState::Writable).unwrap();
+        let editing = region.begin_edit().unwrap();
         // Exercise persistence-side rejection, not the earlier worker admission guard.
-        let error = edit_region(&region, &mut edit, false).await.unwrap_err();
+        let error = edit_region(&region, &mut edit, editing).await.unwrap_err();
         assert!(matches!(error, crate::error::Error::InvalidRequest { .. }));
         assert_eq!(
             manifest_version,
@@ -1457,7 +1426,7 @@ mod tests {
         region
             .manifest_ctx
             .update_manifest(
-                RegionLeaderState::Editing,
+                LeaderState::NORMAL.editing(),
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit::default())),
                 false,
             )
