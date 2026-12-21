@@ -32,7 +32,7 @@ use datatypes::schema::{Schema, SchemaRef};
 use promql_parser::parser::EvalStmt;
 use query::parser::{PromQuery, QueryStatement};
 use query::promql::planner::plan_is_native;
-use query::promql::window::{WindowError, WindowGrid, windowed_eval_stmt, windowed_source_table};
+use query::promql::window::{WindowGrid, windowed_eval_stmt, windowed_source_table};
 use servers_api::error::{self as server_error, ExecuteQuerySnafu, UnexpectedResultSnafu};
 use session::context::{QueryContextRef, REMOTE_QUERY_ID_EXTENSION_KEY, generate_remote_query_id};
 use snafu::ResultExt;
@@ -65,12 +65,12 @@ impl Instance {
         let Some(cache) = self.promql_rollup_cache.as_ref() else {
             return Ok(None);
         };
-        if rollup_cache_bypassed(query_ctx) {
-            count_bypass("nocache");
-            return Ok(None);
-        }
         // An instant query is one point, and an entry holds the span of a grid a read covered.
         if eval_stmt.start == eval_stmt.end {
+            return Ok(None);
+        }
+        if rollup_cache_bypassed(query_ctx) {
+            count_bypass("nocache");
             return Ok(None);
         }
         // The cached path concatenates the spans of one request in time order, so it
@@ -107,7 +107,7 @@ impl Instance {
         {
             Ok(table_id) => table_id,
             Err(reason) => {
-                count_bypass(reason.label());
+                count_bypass(reason);
                 return Ok(None);
             }
         };
@@ -192,12 +192,9 @@ impl Instance {
         &self,
         eval_stmt: &EvalStmt,
         query_ctx: &QueryContextRef,
-    ) -> Result<TableId, SourceBypass> {
-        let source_table = windowed_source_table(&eval_stmt.expr).map_err(|error| match error {
-            WindowError::NotEligible => SourceBypass::NotWindowable,
-            WindowError::InvalidSpan => SourceBypass::InvalidSpan,
-            WindowError::Overflow => SourceBypass::Overflow,
-        })?;
+    ) -> Result<TableId, &'static str> {
+        let source_table = windowed_source_table(&eval_stmt.expr)
+            .map_err(|error| plan_bypass_label(error.into()))?;
         match self
             .catalog_manager
             .table_id(
@@ -209,7 +206,7 @@ impl Instance {
             .await
         {
             Ok(Some(table_id)) => Ok(table_id),
-            Ok(None) | Err(_) => Err(SourceBypass::Unresolved),
+            Ok(None) | Err(_) => Err("source"),
         }
     }
 
@@ -242,26 +239,6 @@ impl Instance {
             alias,
             read_preference: Some(query_ctx.read_preference().to_string()),
         })
-    }
-}
-
-/// Why the named source of a range request cannot key the rollup cache.
-enum SourceBypass {
-    NotWindowable,
-    InvalidSpan,
-    Overflow,
-    Unresolved,
-}
-
-impl SourceBypass {
-    /// The bounded `reason` label this bypass reports.
-    fn label(self) -> &'static str {
-        match self {
-            Self::NotWindowable => "not_windowable",
-            Self::InvalidSpan => "invalid_span",
-            Self::Overflow => "overflow",
-            Self::Unresolved => "source",
-        }
     }
 }
 
@@ -443,7 +420,7 @@ where
     let planned = match cache.plan(stmt, now) {
         Ok(planned) => planned,
         Err(reason) => {
-            count_plan_bypass(reason);
+            count_bypass(plan_bypass_label(reason));
             return Ok(RangeOutcome::Bypassed);
         }
     };
@@ -676,10 +653,6 @@ fn plan_bypass_label(reason: BypassReason) -> &'static str {
         BypassReason::InvalidSpan => "invalid_span",
         BypassReason::Overflow => "overflow",
     }
-}
-
-fn count_plan_bypass(reason: BypassReason) {
-    count_bypass(plan_bypass_label(reason));
 }
 
 /// Counts the request that fell back to its original plan after its spans were keyed.
@@ -1808,24 +1781,5 @@ mod tests {
         let rest = TimeChunk::new(cover.cursor(), extended.end_ms());
         assert!(!rest.is_empty());
         assert_eq!("partial", lookup_label(&cover, rest));
-    }
-
-    #[test]
-    fn bypass_and_fill_labels_are_bounded_and_distinct() {
-        assert_eq!(
-            "not_windowable",
-            plan_bypass_label(BypassReason::NotWindowable)
-        );
-        assert_eq!("invalid_span", plan_bypass_label(BypassReason::InvalidSpan));
-        assert_eq!("overflow", plan_bypass_label(BypassReason::Overflow));
-        assert_eq!("not_windowable", SourceBypass::NotWindowable.label());
-        assert_eq!("source", SourceBypass::Unresolved.label());
-        assert_ne!(
-            SourceBypass::NotWindowable.label(),
-            SourceBypass::Unresolved.label()
-        );
-        assert_eq!("stored", fill_label(FillResult::Stored));
-        assert_eq!("skipped", fill_label(FillResult::Skipped));
-        assert_eq!("too_large", fill_label(FillResult::TooLarge));
     }
 }

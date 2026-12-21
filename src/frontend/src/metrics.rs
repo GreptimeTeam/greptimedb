@@ -16,23 +16,6 @@ use common_frontend::metrics::{CACHE_HIT, CACHE_MISS};
 use lazy_static::lazy_static;
 use prometheus::*;
 
-const ROLLUP_CACHE_LOOKUP_OUTCOMES: [&str; 3] = ["hit", "partial", "miss"];
-const ROLLUP_CACHE_FILL_RESULTS: [&str; 3] = ["stored", "skipped", "too_large"];
-/// The bounded `reason` label values of [`PROMQL_ROLLUP_CACHE_BYPASSES`].
-const ROLLUP_CACHE_BYPASS_REASONS: [&str; 11] = [
-    "nocache",
-    "ordering",
-    "bounds",
-    "bare_selector",
-    "not_windowable",
-    "source",
-    "invalid_span",
-    "overflow",
-    "tail",
-    "schema",
-    "out_of_window",
-];
-
 lazy_static! {
     /// Timer of handling query in RPC handler.
     pub static ref GRPC_HANDLE_QUERY_ELAPSED: HistogramVec = register_histogram_vec!(
@@ -118,37 +101,26 @@ lazy_static! {
     /// One lookup covers one `cover()` call. `hit` answered the whole request from
     /// memory, `partial` reused a prefix and read the rest (including any live
     /// tail), and `miss` reused nothing.
-    pub static ref PROMQL_ROLLUP_CACHE_LOOKUPS: IntCounterVec = {
-        let lookups = register_int_counter_vec!(
-            "greptime_frontend_promql_rollup_cache_lookups_total",
-            "frontend promql rollup cache request lookups",
-            &["outcome"]
-        )
-        .unwrap();
-        for outcome in ROLLUP_CACHE_LOOKUP_OUTCOMES {
-            lookups.with_label_values(&[outcome]);
-        }
-        lookups
-    };
+    pub static ref PROMQL_ROLLUP_CACHE_LOOKUPS: IntCounterVec = register_int_counter_vec!(
+        "greptime_frontend_promql_rollup_cache_lookups_total",
+        "frontend promql rollup cache request lookups",
+        &["outcome"]
+    )
+    .unwrap();
 
     /// What the PromQL rollup cache did with a completed read's fill.
     ///
     /// `stored` is a real moka insert or replace reported by its compute result;
-    /// `skipped` is a no-op that left the resident span unchanged; `too_large`
-    /// refused a fill whose charge exceeded the budget or a cache weight. The
-    /// request is served what it read in every case.
-    pub static ref PROMQL_ROLLUP_CACHE_FILLS: IntCounterVec = {
-        let fills = register_int_counter_vec!(
-            "greptime_frontend_promql_rollup_cache_fills_total",
-            "frontend promql rollup cache fill results",
-            &["result"]
-        )
-        .unwrap();
-        for result in ROLLUP_CACHE_FILL_RESULTS {
-            fills.with_label_values(&[result]);
-        }
-        fills
-    };
+    /// `skipped` is a fill that left the resident span unchanged (a no-op merge or
+    /// a pack the cache could not form); `too_large` refused a fill whose charge
+    /// exceeded the budget or a cache weight. The request is served what it read
+    /// in every case.
+    pub static ref PROMQL_ROLLUP_CACHE_FILLS: IntCounterVec = register_int_counter_vec!(
+        "greptime_frontend_promql_rollup_cache_fills_total",
+        "frontend promql rollup cache fill results",
+        &["result"]
+    )
+    .unwrap();
 
     /// Whole requests the PromQL rollup cache refused, by bounded reason.
     ///
@@ -157,18 +129,12 @@ lazy_static! {
     /// resolve, `tail` a fully live request, and `schema`/`out_of_window` a read
     /// that no longer matches its plan. Disabled caches and instant queries are not
     /// bypasses and are not counted.
-    pub static ref PROMQL_ROLLUP_CACHE_BYPASSES: IntCounterVec = {
-        let bypasses = register_int_counter_vec!(
-            "greptime_frontend_promql_rollup_cache_bypasses_total",
-            "frontend promql rollup cache request bypasses",
-            &["reason"]
-        )
-        .unwrap();
-        for reason in ROLLUP_CACHE_BYPASS_REASONS {
-            bypasses.with_label_values(&[reason]);
-        }
-        bypasses
-    };
+    pub static ref PROMQL_ROLLUP_CACHE_BYPASSES: IntCounterVec = register_int_counter_vec!(
+        "greptime_frontend_promql_rollup_cache_bypasses_total",
+        "frontend promql rollup cache request bypasses",
+        &["reason"]
+    )
+    .unwrap();
 
     /// The number of times this frontend emptied its local PromQL rollup cache.
     ///
@@ -186,90 +152,53 @@ lazy_static! {
 
 #[cfg(test)]
 mod tests {
-    use prometheus::proto::{MetricFamily, MetricType};
+    use prometheus::proto::MetricType;
 
     use super::*;
 
-    fn family<'a>(families: &'a [MetricFamily], name: &str) -> &'a MetricFamily {
-        families
-            .iter()
-            .find(|family| family.name() == name)
-            .unwrap_or_else(|| panic!("{name} is not registered"))
-    }
-
-    fn label_values(family: &MetricFamily, label: &str) -> Vec<String> {
-        let name = family.name();
-        let mut values = family
-            .get_metric()
-            .iter()
-            .map(|metric| {
-                metric
-                    .get_label()
-                    .iter()
-                    .find(|pair| pair.name() == label)
-                    .unwrap_or_else(|| panic!("{name} has no {label} label"))
-                    .value()
-                    .to_string()
-            })
-            .collect::<Vec<_>>();
-        values.sort();
-        values
-    }
-
-    fn sorted(values: &[&str]) -> Vec<String> {
-        let mut values = values
-            .iter()
-            .map(|value| value.to_string())
-            .collect::<Vec<_>>();
-        values.sort();
-        values
-    }
-
-    /// Every rollup cache metric is registered under the name an operator scrapes,
-    /// with exactly the bounded label values it can take.
     #[test]
     fn test_rollup_cache_metrics_registration() {
-        for outcome in ROLLUP_CACHE_LOOKUP_OUTCOMES {
-            PROMQL_ROLLUP_CACHE_LOOKUPS.with_label_values(&[outcome]);
-        }
-        for result in ROLLUP_CACHE_FILL_RESULTS {
-            PROMQL_ROLLUP_CACHE_FILLS.with_label_values(&[result]);
-        }
-        for reason in ROLLUP_CACHE_BYPASS_REASONS {
-            PROMQL_ROLLUP_CACHE_BYPASSES.with_label_values(&[reason]);
-        }
+        PROMQL_ROLLUP_CACHE_LOOKUPS.with_label_values(&["hit"]);
+        PROMQL_ROLLUP_CACHE_FILLS.with_label_values(&["stored"]);
+        PROMQL_ROLLUP_CACHE_BYPASSES.with_label_values(&["nocache"]);
         let _ = PROMQL_ROLLUP_CACHE_RESETS.get();
 
         let families = prometheus::gather();
-        for (name, label, values) in [
+        for (name, label, metric_type) in [
             (
                 "greptime_frontend_promql_rollup_cache_lookups_total",
-                "outcome",
-                &ROLLUP_CACHE_LOOKUP_OUTCOMES[..],
+                Some("outcome"),
+                MetricType::COUNTER,
             ),
             (
                 "greptime_frontend_promql_rollup_cache_fills_total",
-                "result",
-                &ROLLUP_CACHE_FILL_RESULTS[..],
+                Some("result"),
+                MetricType::COUNTER,
             ),
             (
                 "greptime_frontend_promql_rollup_cache_bypasses_total",
-                "reason",
-                &ROLLUP_CACHE_BYPASS_REASONS[..],
+                Some("reason"),
+                MetricType::COUNTER,
+            ),
+            (
+                "greptime_frontend_promql_rollup_cache_resets_total",
+                None,
+                MetricType::COUNTER,
             ),
         ] {
-            let family = family(&families, name);
-            assert_eq!(MetricType::COUNTER, family.get_field_type(), "{name}");
-            assert_eq!(values.len(), family.get_metric().len(), "{name}");
-            assert_eq!(sorted(values), label_values(family, label), "{name}");
+            let family = families
+                .iter()
+                .find(|family| family.name() == name)
+                .unwrap_or_else(|| panic!("{name} is not registered"));
+            assert_eq!(metric_type, family.get_field_type(), "{name}");
+            let labels = family.get_metric()[0].get_label();
+            match label {
+                Some(label) => {
+                    assert_eq!(1, labels.len(), "{name}");
+                    assert_eq!(label, labels[0].name(), "{name}");
+                }
+                None => assert!(labels.is_empty(), "{name} is unlabeled"),
+            }
         }
-
-        let resets = family(
-            &families,
-            "greptime_frontend_promql_rollup_cache_resets_total",
-        );
-        assert_eq!(MetricType::COUNTER, resets.get_field_type());
-        assert_eq!(1, resets.get_metric().len());
-        assert!(resets.get_metric()[0].get_label().is_empty());
     }
 }

@@ -3960,7 +3960,7 @@ mod tests {
             run_cached_range(&cached, &overridden, test_query_ctx(3), false)
                 .await?
                 .is_none(),
-            "a schema override is never planned into spans"
+            "a schema override is never planned into chunks"
         );
         assert_eq!(0, cache.entry_count(), "schema override fills nothing");
         Ok(())
@@ -3968,7 +3968,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_bare_selector_range_query_bypasses_the_promql_rollup_cache() -> TestResult<()> {
-        // A bare selector is scan- and serialize-dominated, so a span served from memory
+        // A bare selector is scan- and serialize-dominated, so a chunk served from memory
         // costs a copy and a merge of the cached payload (and the fill pays for both) on
         // top of a read that was already cheap: the cached path measured ~23% slower in a
         // local benchmark on a 2048-series selector. Such a request therefore keeps its
@@ -4006,7 +4006,7 @@ mod tests {
     #[tokio::test]
     async fn the_annotations_of_a_merged_answer_are_replayed_once() {
         // The response path reads the collector the request opened, so everything the
-        // spanned execution recorded has to be replayed into it — once, however many
+        // chunked execution recorded has to be replayed into it — once, however many
         // spans recorded the same message.
         let query_ctx = Arc::new(QueryContext::with("greptime", "public"));
         let annotations = crate::promql_query_cache::CachedAnnotations::new(

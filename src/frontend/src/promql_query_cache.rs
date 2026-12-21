@@ -18,7 +18,6 @@
 //! an entry is the contiguous span of output points the cache has filled, as at most two
 //! adjacent [`Fill`]s, served until `ttl` and weighted against `max_bytes`.
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 #[cfg(any(test, feature = "testing"))]
@@ -386,12 +385,8 @@ pub enum FillResult {
     TooLarge,
 }
 
-/// What placing one fill decided, before moka applies it.
-enum Placement {
-    Put(Arc<Value>),
-    Nop,
-    TooLarge,
-}
+/// Marker for a fill whose charge exceeds the configured budget or a cache weight.
+struct TooLarge;
 
 /// Why a statement must not be cached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -781,20 +776,14 @@ impl PromqlRollupCache {
     }
 
     /// How many entries the cache holds once pending maintenance has run.
-    ///
-    /// No request path calls it: a lookup reads at most one entry and never walks the
-    /// map. Tests state with it that a request filled exactly the span it read, or that
-    /// it filled nothing because it never took the cached path.
+    #[cfg(any(test, feature = "testing"))]
     pub fn entry_count(&self) -> u64 {
         self.entries.run_pending_tasks();
         self.entries.entry_count()
     }
 
-    /// The bytes the resident entries are charged once pending maintenance has run:
-    /// their weights, summed.
-    ///
-    /// Like [`Self::entry_count`], no request path calls it and a lookup stays one map
-    /// read.
+    /// The bytes the resident entries are charged once pending maintenance has run.
+    #[cfg(any(test, feature = "testing"))]
     pub fn byte_count(&self) -> u64 {
         self.entries.run_pending_tasks();
         self.entries.weighted_size()
@@ -953,8 +942,8 @@ impl PromqlRollupCache {
     /// instead; two publications of one key are already serialized by moka's per-key lock, and
     /// publications of different keys stay concurrent.
     ///
-    /// Returns what the moka compute result reports: [`FillResult::Stored`] only for a real
-    /// insert or replace, [`FillResult::TooLarge`] for a fill the budget or a weight refused,
+    /// Returns what moka's compute result reports: [`FillResult::Stored`] only for a real
+    /// insert or replace, [`FillResult::TooLarge`] when the compute refuses the fill's charge,
     /// and [`FillResult::Skipped`] for a no-op.
     pub fn publish(&self, identity: &Arc<QueryIdentity>, fill: Fill) -> FillResult {
         let now = Instant::now();
@@ -963,39 +952,27 @@ impl PromqlRollupCache {
             phase_ms: fill.span.start_ms().rem_euclid(identity.step_ms),
         };
         let _publishing = self.publishing.read().unwrap();
-        let too_large = Cell::new(false);
-        let computed = self.entries.entry(key).and_compute_with(|maybe| {
+        match self.entries.entry(key).and_try_compute_with(|maybe| {
             let current = maybe.map(|entry| entry.into_value());
             #[cfg(any(test, feature = "testing"))]
             self.run_publish_hook();
-            let (op, refused) = match self.place(identity, now, current, fill) {
-                Placement::Put(value) => (Op::Put(value), false),
-                Placement::Nop => (Op::Nop, false),
-                Placement::TooLarge => (Op::Nop, true),
-            };
-            too_large.set(refused);
-            op
-        });
-        match computed {
-            CompResult::Inserted(_) | CompResult::ReplacedWith(_) => FillResult::Stored,
-            CompResult::Unchanged(_) | CompResult::StillNone(_) | CompResult::Removed(_) => {
-                if too_large.get() {
-                    FillResult::TooLarge
-                } else {
-                    FillResult::Skipped
-                }
-            }
+            self.place(identity, now, current, fill)
+        }) {
+            Ok(CompResult::Inserted(_)) | Ok(CompResult::ReplacedWith(_)) => FillResult::Stored,
+            Ok(_) => FillResult::Skipped,
+            Err(TooLarge) => FillResult::TooLarge,
         }
     }
 
-    /// What [`PromqlRollupCache::publish`] places into the value it finds.
+    /// What [`PromqlRollupCache::publish`] applies to the value it finds, or why the
+    /// fill cannot fit.
     fn place(
         &self,
         identity: &QueryIdentity,
         now: Instant,
         current: Option<Arc<Value>>,
         fill: Fill,
-    ) -> Placement {
+    ) -> Result<Op<Arc<Value>>, TooLarge> {
         // An entry past its deadline is an absent one: it is replaced, never extended.
         let Some(current) = current.filter(|value| now < value.deadline) else {
             return self.weighed(identity, Arc::new(fill), None, now + self.config.ttl());
@@ -1005,7 +982,7 @@ impl PromqlRollupCache {
         // One entry holds one span, so across a gap it keeps the side with newer data, not the
         // later write.
         if span.end_ms() < resident.start_ms() {
-            return Placement::Nop;
+            return Ok(Op::Nop);
         }
         let later = span.start_ms() > resident.end_ms();
         let covering = span.start_ms() <= resident.start_ms() && span.end_ms() >= resident.end_ms();
@@ -1013,7 +990,7 @@ impl PromqlRollupCache {
             return self.weighed(identity, Arc::new(fill), None, now + self.config.ttl());
         }
         if span.start_ms() >= resident.start_ms() && span.end_ms() <= resident.end_ms() {
-            return Placement::Nop;
+            return Ok(Op::Nop);
         }
         // Only the uncovered part of the fill joins the entry: the resident rows answer the
         // points the two share.
@@ -1024,13 +1001,13 @@ impl PromqlRollupCache {
             let Some(front) =
                 slice_fill(&fill, TimeChunk::new(span.start_ms(), resident.start_ms()))
             else {
-                return Placement::Nop;
+                return Ok(Op::Nop);
             };
             front
         } else {
             let Some(back) = slice_fill(&fill, TimeChunk::new(resident.end_ms(), span.end_ms()))
             else {
-                return Placement::Nop;
+                return Ok(Op::Nop);
             };
             back
         };
@@ -1047,10 +1024,10 @@ impl PromqlRollupCache {
                 packed_weight(identity, &current.first, second, &joined)
             };
             let Some(packed) = packed else {
-                return Placement::TooLarge;
+                return Err(TooLarge);
             };
             if u64::from(packed) > self.config.max_bytes() {
-                return Placement::TooLarge;
+                return Err(TooLarge);
             }
         }
         let extended = if prepend {
@@ -1059,34 +1036,33 @@ impl PromqlRollupCache {
             appended(&current, joined)
         };
         let Some((first, second)) = extended else {
-            return Placement::Nop;
+            return Ok(Op::Nop);
         };
         // The resident deadline is inherited: the new rows are served for as long as the rows
         // they join, not for a ttl of their own.
         self.weighed(identity, first, second, current.deadline)
     }
 
-    /// The value of `first` and `second`, or [`Placement::TooLarge`] when its charge does
-    /// not fit.
+    /// The value of `first` and `second`, or [`TooLarge`] when its charge does not fit.
     fn weighed(
         &self,
         identity: &QueryIdentity,
         first: Arc<Fill>,
         second: Option<Arc<Fill>>,
         deadline: Instant,
-    ) -> Placement {
+    ) -> Result<Op<Arc<Value>>, TooLarge> {
         let Some(weight) = value_weight(identity, Some(first.as_ref()), second.as_deref()) else {
-            return Placement::TooLarge;
+            return Err(TooLarge);
         };
         if u64::from(weight) > self.config.max_bytes() {
-            return Placement::TooLarge;
+            return Err(TooLarge);
         }
-        Placement::Put(Arc::new(Value {
+        Ok(Op::Put(Arc::new(Value {
             first,
             second,
             deadline,
             weight,
-        }))
+        })))
     }
 }
 
