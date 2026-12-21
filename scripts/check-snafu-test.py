@@ -48,8 +48,8 @@ def is_used(error_file_extra="", **other_files):
         {path: textwrap.dedent(content) for path, content in other_files.items()}
     )
     with patch.object(checker, "crate_of", return_value=("/repo/src/b", "b")):
-        checker.resolve_error_reexports(files)
-    return checker.is_used(ERROR_FILE, "Error", "Broken", CRATE, files)
+        exports = checker.error_reexports(files)
+    return checker.is_used(ERROR_FILE, "Error", "Broken", CRATE, files, exports)
 
 
 class CheckSnafuTest(unittest.TestCase):
@@ -89,11 +89,33 @@ class CheckSnafuTest(unittest.TestCase):
                     "/repo/src/b/src/inner.rs",
                     "use crate::error; fn f() { error::BrokenSnafu.fail() }",
                 ),
+                (
+                    "/repo/src/b/src/inner.rs",
+                    "use crate::{error, metrics::{A, B}}; fn f() { error::BrokenSnafu.fail() }",
+                ),
+                (
+                    "/repo/src/c/src/lib.rs",
+                    "use b::{Other, error as err}; fn f() { err::BrokenSnafu.fail() }",
+                ),
                 ("/repo/src/c/src/lib.rs", "use b::error::BrokenSnafu;"),
+                ("/repo/src/c/src/lib.rs", "use ::b::error::BrokenSnafu;"),
             ]:
                 with self.subTest(export=export, usage=usage):
                     files = {"/repo/src/b/src/lib.rs": export, path: usage}
                     self.assertTrue(is_used(**files))
+
+    def test_nested_paths_do_not_use_reexported_errors(self):
+        for usage in [
+            "use crate::b::error::BrokenSnafu;",
+            "use other::b::error::{BrokenSnafu, Result};",
+            "use crate::error::BrokenSnafu;",
+        ]:
+            with self.subTest(usage=usage):
+                files = {
+                    "/repo/src/b/src/lib.rs": "pub use a::error;",
+                    "/repo/src/c/src/inner.rs": usage,
+                }
+                self.assertFalse(is_used(**files))
 
     def test_unrelated_error_modules_do_not_count_as_reexports(self):
         for export in [
