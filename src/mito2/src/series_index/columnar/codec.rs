@@ -15,7 +15,6 @@
 //! Bounded, explicit wire codecs. Encoding and compression have independent IDs.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
 use std::hash::BuildHasher;
 
 use hashbrown::{DefaultHashBuilder, HashTable};
@@ -331,10 +330,50 @@ pub(crate) fn decode_integers(bytes: &[u8], count: usize) -> Result<Vec<u64>> {
     Ok(out)
 }
 
+/// A decoded block dictionary. Code zero is null; the other values are stored
+/// back to back so decoding a block allocates once per tag, not once per value.
 #[derive(Debug)]
 pub(crate) struct Dictionary {
-    pub(crate) values: Vec<Option<String>>,
+    data: String,
+    /// End offset in `data` of each non-null slot, in code order.
+    ends: Vec<u32>,
     pub(crate) codes: Vec<u32>,
+}
+
+impl Dictionary {
+    /// Slot count, including the null slot.
+    pub(crate) fn len(&self) -> usize {
+        self.ends.len() + 1
+    }
+
+    pub(crate) fn value(&self, code: u32) -> Option<&str> {
+        self.range(code).map(|range| &self.data[range])
+    }
+
+    /// Unlike `value`, does not read `data`, so key sizing stays off the label bytes.
+    pub(crate) fn value_len(&self, code: u32) -> Option<usize> {
+        self.range(code).map(|range| range.len())
+    }
+
+    fn range(&self, code: u32) -> Option<std::ops::Range<usize>> {
+        let slot = (code as usize).checked_sub(1)?;
+        let start = slot
+            .checked_sub(1)
+            .map_or(0, |prev| self.ends[prev] as usize);
+        Some(start..self.ends[slot] as usize)
+    }
+
+    pub(crate) fn label(&self, row: usize) -> Option<&str> {
+        self.value(self.codes[row])
+    }
+
+    pub(crate) fn values(&self) -> impl Iterator<Item = Option<&str>> {
+        (0..self.len() as u32).map(|code| self.value(code))
+    }
+
+    pub(crate) fn retained_size(&self) -> usize {
+        self.data.capacity() + (self.ends.capacity() + self.codes.capacity()) * size_of::<u32>()
+    }
 }
 
 /// A tag dictionary for one series block. Codes are emitted in row order.
@@ -480,34 +519,36 @@ pub(crate) fn decode_dictionary(bytes: &[u8], count: usize) -> Result<Dictionary
         count <= cursor.remaining(),
         "dictionary code count exceeds payload",
     )?;
-    let values = decode_dictionary_values(dictionary, count)?;
+    let (data, ends) = decode_dictionary_values(dictionary, count)?;
+    let slots = ends.len() as u64 + 1;
     let mut codes = Vec::with_capacity(count);
     for _ in 0..count {
         let code = cursor.varint()?;
         require(
-            code < values.len() as u64 && code <= u32::MAX as u64,
+            code < slots && code <= u32::MAX as u64,
             "invalid dictionary code",
         )?;
         codes.push(code as u32);
     }
     cursor.end()?;
-    Ok(Dictionary { values, codes })
+    Ok(Dictionary { data, ends, codes })
 }
 
-fn decode_dictionary_values(bytes: &[u8], rows: usize) -> Result<Vec<Option<String>>> {
+fn decode_dictionary_values(bytes: &[u8], rows: usize) -> Result<(String, Vec<u32>)> {
     let mut dictionary = Cursor::new(bytes);
     let entries = dictionary.length()?;
     require(entries > 0, "invalid dictionary count")?;
     require(dictionary.u8()? == 0, "dictionary slot zero must be null")?;
     // After the null slot, even an empty string needs a presence byte and a u64 length.
+    const ENTRY_OVERHEAD: usize = 1 + size_of::<u64>();
     let string_count = entries - 1;
     require(
-        string_count <= rows && string_count <= dictionary.remaining() / (1 + size_of::<u64>()),
+        string_count <= rows && string_count <= dictionary.remaining() / ENTRY_OVERHEAD,
         "invalid dictionary count",
     )?;
-    let mut values = Vec::with_capacity(entries);
-    values.push(None);
-    let mut unique = HashSet::with_capacity(string_count);
+    let mut data = String::with_capacity(dictionary.remaining() - string_count * ENTRY_OVERHEAD);
+    let mut ends = Vec::with_capacity(string_count);
+    let mut unique = hashbrown::HashSet::with_capacity(string_count);
     for _ in 0..string_count {
         require(
             dictionary.u8()? == 1,
@@ -515,10 +556,11 @@ fn decode_dictionary_values(bytes: &[u8], rows: usize) -> Result<Vec<Option<Stri
         )?;
         let value = dictionary.string()?;
         require(unique.insert(value), "duplicate dictionary value")?;
-        values.push(Some(value.to_owned()));
+        data.push_str(value);
+        ends.push(u32::try_from(data.len()).map_err(|_| invalid("dictionary data overflow"))?);
     }
     dictionary.end()?;
-    Ok(values)
+    Ok((data, ends))
 }
 
 #[cfg(test)]

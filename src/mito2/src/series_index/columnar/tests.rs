@@ -249,7 +249,10 @@ fn sparse_dictionary_reuse_preserves_null_runs_and_bounds() {
     builder.encode(7, &mut out).unwrap();
     let decoded = codec::decode_dictionary(&out, 7).unwrap();
     assert_eq!(decoded.codes, [0, 1, 0, 2, 1, 0, 0]);
-    assert_eq!(decoded.values, [None, Some("z".into()), Some("".into())]);
+    assert_eq!(
+        decoded.values().collect::<Vec<_>>(),
+        [None, Some("z"), Some("")]
+    );
 
     builder.clear();
     assert_eq!(builder.bounds().unwrap(), None);
@@ -257,7 +260,7 @@ fn sparse_dictionary_reuse_preserves_null_runs_and_bounds() {
     builder.encode(1, &mut out).unwrap();
     let decoded = codec::decode_dictionary(&out, 1).unwrap();
     assert_eq!(decoded.codes, [1]);
-    assert_eq!(decoded.values, [None, Some("a".into())]);
+    assert_eq!(decoded.values().collect::<Vec<_>>(), [None, Some("a")]);
 }
 
 #[test]
@@ -280,9 +283,42 @@ fn dictionary_offsets_survive_growth_and_repeated_values() {
     let mut bytes = Vec::new();
     builder.encode(1024, &mut bytes).unwrap();
     let decoded = codec::decode_dictionary(&bytes, 1024).unwrap();
-    assert_eq!(decoded.values.len(), 513);
+    assert_eq!(decoded.len(), 513);
     assert_eq!(decoded.codes[512], 512);
     assert_eq!(decoded.codes[1023], 1);
+}
+
+/// Bounds cover referenced values only, so an unreferenced value outside them is
+/// accepted while wrong bounds or null counts are rejected.
+#[test]
+fn dictionary_column_validates_referenced_bounds_and_nulls() {
+    // Hand-encoded because the writer never emits unreferenced values: slots are
+    // null, "b", "a", "zz", and the rows reference "b", null and "a".
+    let mut dictionary = (4u64).to_le_bytes().to_vec();
+    dictionary.push(0);
+    for value in ["b", "a", "zz"] {
+        dictionary.push(1);
+        dictionary.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        dictionary.extend_from_slice(value.as_bytes());
+    }
+    let mut bytes = vec![dictionary.len() as u8];
+    bytes.extend_from_slice(&dictionary);
+    bytes.extend_from_slice(&[1, 0, 2]);
+    let (payload, stored) =
+        metadata::pack(&bytes, 0, codec::DICTIONARY, Compression::None, 0, false).unwrap();
+    let decode = |null_count, lower: &str, upper: &str| {
+        let column = metadata::Column {
+            name: "tag_0".into(),
+            ordinal: Some(0),
+            payload,
+            null_count,
+            bounds: Some((lower.to_owned(), upper.to_owned())),
+        };
+        super::reader::decode_column_bytes(&column, 3, 0, 0, &stored)
+    };
+    assert!(decode(1, "a", "b").is_ok());
+    assert!(decode(1, "a", "zz").is_err());
+    assert!(decode(0, "a", "b").is_err());
 }
 
 #[test]
@@ -301,8 +337,8 @@ fn integer_and_dictionary_wire() {
     let decoded = codec::decode_dictionary(&codec::encode_dictionary(&values).unwrap(), 5).unwrap();
     assert_eq!(decoded.codes, [0, 1, 2, 0, 2]);
     assert_eq!(
-        decoded.values,
-        [None, Some(String::new()), Some("a".into())]
+        decoded.values().collect::<Vec<_>>(),
+        [None, Some(""), Some("a")]
     );
     let mut bytes = codec::encode_dictionary(&values).unwrap();
     *bytes.last_mut().unwrap() = 127;
@@ -2861,5 +2897,69 @@ fn assert_payload_reads_tile(
     assert_eq!(
         cursor, payload_end,
         "payload ranges end at {cursor}, not {payload_end}: {ranges:?}"
+    );
+}
+
+/// Synthetic tag-decode benchmark: four overlapping inputs with high-cardinality
+/// tags and 1% churn each. Run explicitly with --ignored --nocapture.
+#[tokio::test]
+#[ignore]
+async fn benchmark_tag_dictionary_decode() {
+    common_telemetry::init_default_ut_logging();
+    const SERIES: u64 = 200_000;
+    let meta = metadata();
+    let env = TestEnv::new().await;
+    let store = store();
+    let layer = series_layer(&env, store.clone());
+    let dir = layer.build_region_dir(meta.region_id);
+    let format = ColumnarSeriesFormat::default();
+    let ts = Timestamp::new_millisecond(0);
+    let mut inputs = Vec::new();
+    for input in 0..4 {
+        let first = input * SERIES / 100;
+        let file = entry();
+        let mut writer = format
+            .narthex_writer(meta.clone(), store.clone(), file.file_id, &dir)
+            .unwrap();
+        for id in first..first + SERIES {
+            let host = format!("host-{:06}.cluster.local:9100", id / 4);
+            let pod = format!("app-{:08x}-{id}", id.wrapping_mul(0x9e37_79b9));
+            let key = new_sparse_primary_key(&[&host, &pod], &meta, 1, id);
+            writer.append_key(&key, 1, ts, ts).await.unwrap();
+        }
+        inputs.push(handle_of(file, writer).await);
+    }
+
+    let runs = 7;
+    let mut merge = Vec::with_capacity(runs);
+    let mut read = Vec::with_capacity(runs);
+    for _ in 0..runs {
+        let started = std::time::Instant::now();
+        narthex::write_series(&layer, None, meta.clone(), &inputs)
+            .await
+            .unwrap();
+        merge.push(started.elapsed());
+
+        let started = std::time::Instant::now();
+        for input in &inputs {
+            let reader = super::reader::ColumnarReader::open(store.clone(), input.clone(), &dir)
+                .await
+                .unwrap();
+            let rows = reader
+                .read(request(&[TSID_COLUMN, "tag_0", "tag_1"]))
+                .unwrap()
+                .try_fold(0, |rows, batch| async move { Ok(rows + batch.num_rows()) })
+                .await
+                .unwrap();
+            assert_eq!(rows, SERIES as usize);
+        }
+        read.push(started.elapsed());
+    }
+    merge.sort();
+    read.sort();
+    common_telemetry::info!(
+        "merge 4x{SERIES} p50={:?}, read 4x{SERIES} with tags p50={:?}",
+        merge[runs / 2],
+        read[runs / 2]
     );
 }
