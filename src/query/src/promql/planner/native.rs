@@ -2065,7 +2065,7 @@ impl PromPlanner {
             && required_placement
             && !prepared
                 .iter()
-                .any(|(scan, ..)| is_sourced_plan(scan) || is_empty_discovered_input(scan))
+                .any(|(scan, ..)| is_sourced_plan(scan) || is_typed_empty_input(scan))
             && native_tree_supported(&tree)
             && matches!(FusedSeries::split_aggregate(&tree, &time), Ok(Some(_)))
             && self
