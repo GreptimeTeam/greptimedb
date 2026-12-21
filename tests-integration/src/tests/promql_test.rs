@@ -21774,6 +21774,8 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
     // `val` grows by `k` every 30s, so at each `t` in `[300s, 600s]` the left-open window
     // `(t - 5m, t]` holds the ten samples from `t - 270s` through `t` (`n = t/30`) of a series of
     // slope `k` = 1..=4, and the window `@ 300 offset 30s` holds the ten from `0` through `270s`.
+    // Clamping rate at 0.08 raises the first two slopes and leaves the last two alone; clamping
+    // increase at 25 caps the last two.
     for (times, flush) in [
         (0..=300u32, true),
         (330..=570u32, true),
@@ -21818,70 +21820,100 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
     ];
 
     // The query, the function the regions evaluate, the value a series of slope `k` answers at
-    // `n = t/30`, and whether the answer keeps the metric name. The folded `sum(rate)` answers one
-    // value for the whole vector, so it reads no series.
+    // `n = t/30`, whether the answer keeps the metric name, and the operation the regions run over
+    // the evaluated frames. The folded `sum(rate)` answers one value for the whole vector, so it
+    // reads no series.
     type ProbeAnswer = Option<fn(f64, f64) -> f64>;
-    let probes: [(&str, &str, ProbeAnswer, bool); 11] = [
-        ("rate(rate_probe[5m])", "Rate", Some(|k, _| k / 30.0), false),
-        ("sum(rate(rate_probe[5m]))", "Rate", None, false),
+    let probes: [(&str, &str, ProbeAnswer, bool, Option<&str>); 13] = [
+        (
+            "rate(rate_probe[5m])",
+            "Rate",
+            Some(|k, _| k / 30.0),
+            false,
+            None,
+        ),
+        ("sum(rate(rate_probe[5m]))", "Rate", None, false, None),
+        (
+            "clamp_min(rate(rate_probe[5m]), 0.08)",
+            "Rate",
+            Some(|k, _| (k / 30.0).max(0.08)),
+            false,
+            Some("ClampMin"),
+        ),
+        (
+            "clamp_max(increase(rate_probe[5m]), 25)",
+            "Increase",
+            Some(|k, _| (k * 10.0).min(25.0)),
+            false,
+            Some("ClampMax"),
+        ),
         (
             "increase(rate_probe[5m])",
             "Increase",
             Some(|k, _| k * 10.0),
             false,
+            None,
         ),
         (
             "irate(rate_probe[5m])",
             "Irate",
             Some(|k, _| k / 30.0),
             false,
+            None,
         ),
         (
             "delta(rate_probe[5m])",
             "Delta",
             Some(|k, _| k * 10.0),
             false,
+            None,
         ),
         (
             "avg_over_time(rate_probe[5m])",
             "AvgOverTime",
             Some(|k, n| k * (n - 4.5) + 1.0),
             false,
+            None,
         ),
         (
             "max_over_time(rate_probe[5m])",
             "MaxOverTime",
             Some(|k, n| k * n + 1.0),
             false,
+            None,
         ),
         (
             "first_over_time(rate_probe[5m])",
             "FirstOverTime",
             Some(|k, n| k * (n - 9.0) + 1.0),
             true,
+            None,
         ),
         (
             "last_over_time(rate_probe[5m])",
             "LastOverTime",
             Some(|k, n| k * n + 1.0),
             true,
+            None,
         ),
         (
             "quantile_over_time(0.5, rate_probe[5m])",
             "QuantileOverTime(0.5)",
             Some(|k, n| k * (n - 4.5) + 1.0),
             false,
+            None,
         ),
         (
             "last_over_time(rate_probe[5m] @ 300 offset 30s)",
             "LastOverTime",
             Some(|k, _| k * 9.0 + 1.0),
             true,
+            None,
         ),
     ];
 
     let mut direct = Vec::new();
-    for (expression, function, answers, keeps_name) in probes {
+    for (expression, function, answers, keeps_name, remote_op) in probes {
         let folded = answers.is_none();
         let before = cluster
             .datanode_rpc_stats
@@ -22037,6 +22069,23 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
                 && remote.contains("stage: Partial") == folded,
             "{expression}: {remote}"
         );
+        if let Some(op) = remote_op {
+            let expression_op = expression.split('(').next().unwrap_or(expression);
+            assert!(
+                remote.contains(op),
+                "{expression}: the regions evaluate {expression_op}: {remote}"
+            );
+            let trees = fused_nodes_in_root(&plan)
+                .iter()
+                .map(fused_node_tree)
+                .collect::<Vec<_>>();
+            assert!(
+                trees
+                    .iter()
+                    .all(|tree| !tree.contains(expression_op) && !tree.contains(op)),
+                "{expression}: the frontend does not evaluate {expression_op}: {trees:?}"
+            );
+        }
     }
 
     let sql = "TQL EVAL (600, 600, '1s') rate(rate_probe[5m])[5m:1m]";
