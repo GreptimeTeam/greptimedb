@@ -108,7 +108,7 @@ pub enum AlterTableOperation {
     },
     /// `RENAME <new_table_name>`
     RenameTable {
-        new_table_name: String,
+        new_table_name: Ident,
     },
     SetIndex {
         options: SetIndexOperation,
@@ -287,7 +287,7 @@ impl Display for AlterTableOperation {
             }
             AlterTableOperation::DropColumn { name } => write!(f, r#"DROP COLUMN {name}"#),
             AlterTableOperation::RenameTable { new_table_name } => {
-                write!(f, r#"RENAME {new_table_name}"#)
+                write!(f, "RENAME {new_table_name}")
             }
             AlterTableOperation::ModifyColumnType {
                 column_name,

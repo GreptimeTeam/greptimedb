@@ -374,17 +374,9 @@ async fn test_manifest_aggregate_real_catalog_timestamp_cast() {
     let catalog =
         catalog::kvbackend::KvBackendCatalogManagerBuilder::new(nodes.clone(), backend, caches)
             .build();
-    let engine = crate::QueryEngineFactory::try_new(
-        catalog,
-        None,
-        None,
-        None,
-        None,
-        true,
-        Default::default(),
-    )
-    .unwrap()
-    .query_engine();
+    let engine =
+        crate::QueryEngineFactory::new(catalog, None, None, None, None, true, Default::default())
+            .query_engine();
     let query_ctx = QueryContext::arc();
     let sql = "SELECT COUNT(*) AS files, SUM(file_size) AS bytes, COUNT(*) FILTER (WHERE file_size >= 1) AS nonempty, SUM(file_size) FILTER (WHERE file_size = 0) AS zero_bytes FROM information_schema.ssts_manifest WHERE region_id > 0 AND min_ts >= '1970-01-01T00:00:00.001Z'::TIMESTAMP_NS AND max_ts < '1970-01-01T00:00:00.003Z'::TIMESTAMP_NS";
     let statement = crate::parser::QueryLanguageParser::parse_sql(sql, &query_ctx).unwrap();

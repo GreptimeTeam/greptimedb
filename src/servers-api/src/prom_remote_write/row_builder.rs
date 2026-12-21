@@ -212,13 +212,6 @@ impl<'a> TableBuilder<'a> {
             rows: Some(Rows { schema, rows }),
         }
     }
-
-    pub fn tags(&self) -> impl Iterator<Item = &String> {
-        self.schema
-            .iter()
-            .filter(|v| v.semantic_type == SemanticType::Tag as i32)
-            .map(|c| &c.column_name)
-    }
 }
 
 #[cfg(test)]

@@ -148,11 +148,9 @@ where
                         });
                     }
                     Err(e) => {
-                        return Ok(Status::resource_exhausted(format!(
-                            "request memory limit exceeded: {e}"
-                        ))
-                        .into_http::<axum::body::Body>()
-                        .into_response());
+                        return Ok(Status::from(e)
+                            .into_http::<axum::body::Body>()
+                            .into_response());
                     }
                 }
             }
@@ -171,6 +169,7 @@ mod tests {
 
     use axum::body::Body;
     use axum::response::IntoResponse;
+    use common_error::GREPTIME_DB_HEADER_ERROR_CODE;
     use common_memory_manager::OnExhaustedPolicy;
     use futures_util::future::BoxFuture;
     use http::{HeaderValue, StatusCode};
@@ -275,6 +274,10 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("8"),
             "expected RESOURCE_EXHAUSTED grpc status"
+        );
+        assert_eq!(
+            res.headers().get(GREPTIME_DB_HEADER_ERROR_CODE).unwrap(),
+            &(common_error::status_code::StatusCode::RateLimited as u32).to_string()
         );
     }
 

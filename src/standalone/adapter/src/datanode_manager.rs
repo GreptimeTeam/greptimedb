@@ -29,11 +29,12 @@ use common_recordbatch::SendableRecordBatchStream;
 use common_telemetry::tracing;
 use common_telemetry::tracing_context::{FutureExt, TracingContext};
 use datanode::region_server::RegionServer;
-use servers::grpc::region_server::RegionServerHandler;
+use servers_api::grpc::region_server::RegionServerHandler;
 use snafu::ResultExt;
 
 use crate::error::{InvalidRegionRequestSnafu, InvokeRegionServerSnafu, Result};
 
+/// Routes datanode and flownode requests to the local servers.
 pub struct StandaloneDatanodeManager {
     pub region_server: RegionServer,
     pub flow_server: FlownodeRef,
@@ -126,7 +127,7 @@ impl Datanode for RegionInvoker {
 mod tests {
     use api::v1::Rows;
     use api::v1::region::{InsertRequest, InsertRequests, region_request};
-    use common_error::ext::ErrorExt;
+    use common_error::ext::{ErrorExt, RetryHint};
     use common_error::mock::MockError;
     use common_error::status_code::StatusCode;
     use datanode::tests::{MockRegionEngine, mock_region_server};
@@ -139,13 +140,16 @@ mod tests {
 
     #[tokio::test]
     async fn test_write_preserves_original_error() {
-        for code in [StatusCode::StorageUnavailable, StatusCode::InvalidArguments] {
+        for (code, hint) in [
+            (StatusCode::StorageUnavailable, RetryHint::Retryable),
+            (StatusCode::InvalidArguments, RetryHint::NonRetryable),
+        ] {
             let mut server = mock_region_server();
             let (engine, _receiver) = MockRegionEngine::with_mock_fn(
                 MITO_ENGINE_NAME,
                 Box::new(move |region_id, request| {
                     if matches!(request, StoreRegionRequest::Put(_)) {
-                        Err(BoxedError::new(MockError::new(code)))
+                        Err(BoxedError::new(MockError::new(code).with_retry_hint(hint)))
                             .context(datanode::error::HandleRegionRequestSnafu { region_id })
                     } else {
                         Ok(0)
@@ -180,7 +184,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(code, error.status_code());
-            assert_eq!(MockError::new(code).retry_hint(), error.retry_hint());
+            assert_eq!(hint, error.retry_hint());
             assert!(!matches!(error, meta_error::Error::PartialRegion { .. }));
 
             // A request that did not negotiate per-entry results keeps failing as a

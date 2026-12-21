@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use criterion::criterion_main;
+//! In-process adapters for standalone node requests and information schema queries.
 
-mod prom_decode;
+mod datanode_manager;
+pub mod error;
+pub mod information_extension;
 
-criterion_main! {
-    prom_decode::benches
-}
+pub use datanode_manager::StandaloneDatanodeManager;
+pub use information_extension::StandaloneInformationExtension;
