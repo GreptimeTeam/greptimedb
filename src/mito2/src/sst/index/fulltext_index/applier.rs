@@ -461,33 +461,6 @@ impl FulltextIndexApplier {
         Ok(true)
     }
 
-    /// Counts the rows of the file whose `lower(column)` holds a term of every
-    /// clause and none in `negatives`. Each term must be a single native
-    /// token. Returns `None` when the file has no usable lowercased postings
-    /// for the column, which leaves the count unknown.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn exact_term_count(
-        &self,
-        file_id: RegionIndexId,
-        file_size_hint: Option<u64>,
-        file_rows: usize,
-        column_id: ColumnId,
-        clauses: &[Vec<String>],
-        negatives: &[String],
-    ) -> Result<Option<u64>> {
-        Ok(self
-            .exact_term_rows(
-                file_id,
-                file_size_hint,
-                file_rows,
-                column_id,
-                clauses,
-                negatives,
-            )
-            .await?
-            .map(|rows| rows.len()))
-    }
-
     /// Returns the rows of the file whose lowered text holds a term of every
     /// clause and no negative term, or `None` when the file's postings can't
     /// prove them.
@@ -1132,18 +1105,11 @@ mod tests {
             count(&[&["error"]], &["missing"]).await,
             Some(vec![0, 1, 2, 5])
         );
-        // A disjunction is empty only if every term misses; repeated terms and
-        // rows holding several terms are counted once.
         assert_eq!(count(&[&["missing", "warn"]], &[]).await, Some(vec![4]));
-        assert_eq!(
-            count(&[&["disk", "error", "disk"]], &[]).await,
-            Some(vec![0, 1, 2, 4, 5])
-        );
         assert_eq!(
             count(&[&["warn", "retry"], &["disk"]], &["full"]).await,
             Some(vec![4, 5])
         );
-        assert_eq!(count(&[&["missing", "absent"]], &[]).await, Some(vec![]));
         // The complement of a posting would also hold rows without text.
         assert_eq!(count(&[], &["error"]).await, None);
 

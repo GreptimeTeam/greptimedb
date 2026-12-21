@@ -80,7 +80,7 @@ mod writer;
 pub use reader::NativeIndexReader;
 pub use writer::NativeIndexWriter;
 
-use crate::fulltext_index::error::{InvalidNativeIndexSnafu, Result};
+use crate::fulltext_index::error::{InvalidNativeIndexSnafu, NativeIndexTooLargeSnafu, Result};
 
 /// Footer version of blobs without positions.
 const FORMAT_VERSION: u8 = 1;
@@ -127,8 +127,12 @@ fn invalid(reason: &'static str) -> crate::fulltext_index::error::Error {
     InvalidNativeIndexSnafu { reason }.build()
 }
 
+fn too_large(reason: &'static str) -> crate::fulltext_index::error::Error {
+    NativeIndexTooLargeSnafu { reason }.build()
+}
+
 fn u32_len(n: usize) -> Result<u32> {
-    n.try_into().map_err(|_| invalid("length exceeds u32"))
+    n.try_into().map_err(|_| too_large("length exceeds u32"))
 }
 
 fn take<'a>(src: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
@@ -178,14 +182,14 @@ fn read_varint(src: &mut &[u8]) -> Result<u32> {
 fn seal_frame(out: &mut Vec<u8>, start: usize, base: u64) -> Result<u64> {
     let len = out.len() - start;
     if len > MAX_FRAME_BYTES {
-        return Err(invalid("frame too large"));
+        return Err(too_large("frame too large"));
     }
     let offset = base + start as u64;
     let framed = (len + CRC_BYTES) as u64;
     // Every frame must end within u32 range, which bounds the blob to 4 GiB
     // plus the footer address.
     if offset + framed > u64::from(u32::MAX) {
-        return Err(invalid("blob exceeds 4 GiB"));
+        return Err(too_large("blob exceeds 4 GiB"));
     }
     let crc = crc32fast::hash(&out[start..]);
     out.extend_from_slice(&crc.to_le_bytes());

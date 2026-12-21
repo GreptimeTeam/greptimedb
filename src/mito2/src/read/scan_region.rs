@@ -504,8 +504,8 @@ impl ScanRegion {
         // We use unordered scan when:
         // 1. The region is in append mode.
         // 2. There is no series row selector.
-        // 3. The request is not a row count that term postings can answer:
-        //    only seq scan merges such a partial count with scanned rows.
+        // 3. The request neither counts rows nor selects rows that term
+        //    postings can prove: only seq scan holds such a split.
         // 4. The required distribution is None or TimeSeriesDistribution::TimeWindowed.
         //
         // We still use seq scan in compaction.
@@ -767,10 +767,17 @@ impl ScanRegion {
                         .iter()
                         .map(|&index| input.files[index].clone())
                         .collect();
+                    // The count tried the same term filters on these.
+                    let uncounted = split
+                        .uncounted_file_indices
+                        .iter()
+                        .map(|&index| input.files[index].file_id().file_id())
+                        .collect();
                     split.term_selection = input
                         .with_sources(files, input.memtables.clone())
                         .and_then(|remaining| {
-                            let decision = aggr::TermDecision::new(&remaining, &self.request)?;
+                            let decision = aggr::TermDecision::new(&remaining, &self.request)?
+                                .without(&uncounted)?;
                             TermSelectionPlan::new(&remaining, Arc::new(decision), reader)
                         })
                         .map(Box::new);
