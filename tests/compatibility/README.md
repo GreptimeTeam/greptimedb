@@ -74,6 +74,14 @@ and that a watermark only adds its own key:
 cargo nextest run -p common-recordbatch -E 'test(test_table_watermark_wire)'
 ```
 
+The [Flight `GetFlightInfo` batch scan-bounds fixtures](wire/flight_scan_bounds/README.md) check
+the versioned `FlightDescriptor::cmd` request (`LogicalExprNode` predicates + Arrow IPC column
+bindings) and `FlightInfo::app_metadata` response payloads:
+
+```shell
+cargo nextest run -p common-query -E 'test(scan_bounds)'
+```
+
 ### Schema mismatch status metadata
 
 The status encoder test checks that a schema mismatch sends code 1011 in

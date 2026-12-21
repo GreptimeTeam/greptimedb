@@ -59,7 +59,7 @@ use crate::QueryEngineContext;
 use crate::dist_plan::{
     DistExtensionPlanner, DistPlannerAnalyzer, DistPlannerOptions, DynFilterRegistryManager,
     MergeSortExtensionPlanner, RemoteDynFilterReceiverExtensionPlanner,
-    RemoteDynFilterRegistryLease,
+    RemoteDynFilterRegistryLease, build_join_scan_bounds_query_scope,
 };
 use crate::error::InvalidQueryContextExtensionSnafu;
 use crate::metrics::{QUERY_MEMORY_POOL_REJECTED_TOTAL, QUERY_MEMORY_POOL_USAGE_BYTES};
@@ -730,6 +730,16 @@ impl QueryPlanner for DfQueryPlanner {
         logical_plan: &DfLogicalPlan,
         session: &dyn Session,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        if let Some(session_state) = session.as_any().downcast_ref::<SessionState>()
+            && let Some(scope) = build_join_scan_bounds_query_scope(logical_plan, session_state)
+        {
+            let mut scoped_state = session_state.clone();
+            scoped_state.config_mut().set_extension(scope);
+            return self
+                .physical_planner
+                .create_physical_plan(logical_plan, &scoped_state)
+                .await;
+        }
         self.physical_planner
             .create_physical_plan(logical_plan, session)
             .await

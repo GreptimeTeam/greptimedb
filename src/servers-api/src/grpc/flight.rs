@@ -69,6 +69,14 @@ pub type TonicStream<T> = Pin<Box<dyn Stream<Item = TonicResult<T>> + Send + 'st
 /// A subset of [FlightService]
 #[async_trait]
 pub trait FlightCraft: Send + Sync + 'static {
+    async fn get_flight_info(
+        &self,
+        request: Request<FlightDescriptor>,
+    ) -> TonicResult<Response<FlightInfo>> {
+        let _ = request;
+        Err(Status::unimplemented("Not yet implemented"))
+    }
+
     async fn do_get(
         &self,
         request: Request<Ticket>,
@@ -95,6 +103,13 @@ impl<T: FlightCraft> From<T> for FlightCraftWrapper<T> {
 
 #[async_trait]
 impl FlightCraft for FlightCraftRef {
+    async fn get_flight_info(
+        &self,
+        request: Request<FlightDescriptor>,
+    ) -> TonicResult<Response<FlightInfo>> {
+        (**self).get_flight_info(request).await
+    }
+
     async fn do_get(
         &self,
         request: Request<Ticket>,
@@ -132,9 +147,9 @@ impl<T: FlightCraft> FlightService for FlightCraftWrapper<T> {
 
     async fn get_flight_info(
         &self,
-        _: Request<FlightDescriptor>,
+        request: Request<FlightDescriptor>,
     ) -> TonicResult<Response<FlightInfo>> {
-        Err(Status::unimplemented("Not yet implemented"))
+        self.0.get_flight_info(request).await
     }
 
     async fn poll_flight_info(
