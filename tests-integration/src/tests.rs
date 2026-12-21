@@ -21,8 +21,10 @@ mod native_file_engine_test;
 mod nested_merge_scan_capability_test;
 mod postgres_copy_in_test;
 mod promql_test;
+mod promql_tsid_format_test;
 mod reconcile_table;
 mod remote_dyn_filter_test;
+mod slice_agg_cache_test;
 pub mod test_util;
 
 use std::collections::HashMap;

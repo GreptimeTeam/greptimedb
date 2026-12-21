@@ -72,10 +72,13 @@ pull_images() {
 
 wal_disk() {
     : "${RESULTS:?}"
-    local root=$1 device
-    device=$(lsblk -dnpo NAME,MODEL | awk '/Instance Storage/ {print $1; exit}')
-    # Only a smoke run may keep the Raft Engine WAL on the root volume.
-    [[ -n "$device" || "${SMOKE:-}" == true ]] || { echo 'No local NVMe instance store; choose an instance type with one' >&2; return 1; }
+    local root=$1 device=
+    # A smoke runner may list an Instance Storage disk that it already uses, so a smoke run keeps the
+    # Raft Engine WAL on the filesystem that holds $root. Any other run formats the instance store.
+    if [[ "${SMOKE:-}" != true ]]; then
+        device=$(lsblk -dnpo NAME,MODEL | awk '/Instance Storage/ {print $1; exit}')
+        [[ -n "$device" ]] || { echo 'No local NVMe instance store; choose an instance type with one' >&2; return 1; }
+    fi
     sudo -n mkdir -p "$root"
     if [[ -n "$device" ]]; then
         sudo -n umount "$device" 2>/dev/null || true
@@ -107,8 +110,9 @@ generate() {
 # the loaded server into metrics.prom, a restarted one into metrics-restart.prom.
 scrape_metrics() {
     curl --noproxy '*' -fsS --max-time 30 http://127.0.0.1:4000/metrics > "$dir/metrics.all" || { rm -f "$dir/metrics.all"; return 1; }
-    grep -E '^(# (HELP|TYPE) )?(greptime_logstore_object_store_wal_|opendal_operation_(duration_seconds_count|errors_total))' \
-        "$dir/metrics.all" > "$dir/metrics$phase.prom" || true
+    # grep exits 1 when nothing matched; a failed grep or an output it cannot open fails the scrape.
+    { grep -E '^(# (HELP|TYPE) )?(greptime_logstore_object_store_wal_|greptime_mito_flush_requests_total|greptime_mito_(request_wait_time|write_stage_elapsed|handle_request_elapsed)(_(bucket|sum|count))?([[:space:]{]|$)|opendal_operation_(duration_seconds_(count|sum)|errors_total))' \
+        "$dir/metrics.all" || (($? == 1)); } > "$dir/metrics$phase.prom" || { rm -f "$dir/metrics.all" "$dir/metrics$phase.prom"; return 1; }
     rm -f "$dir/metrics.all"
     case "$phase" in "") metrics_scraped=true ;; -restart) restart_scraped=true ;; esac
 }
@@ -166,9 +170,13 @@ stop_server() {
 # Kill the loaded server, start the same configuration on the same prefix and
 # data home, and time it until /health and until the loaded table answers.
 restart() {
-    local table count started deadline
+    local table count started deadline table_id replayed
     table=$(jq -er .table "$dir/greptimedb-1/load-result.json")
-    scrape_metrics || { echo "$id: metrics scrape failed" >&2; exit 4; }
+    scrape_metrics || { echo "$id: metrics scrape failed" >&2; stop_server || true; exit 4; }
+    # A flush before the kill leaves the restart less, or nothing, to replay. A server that never
+    # requested one has no flush counter series.
+    awk '/^greptime_mito_flush_requests_total/ {n += $NF} END {exit n > 0}' "$dir/metrics.prom" \
+        || { echo "$id: Mito recorded a flush request before the kill" >&2; stop_server; exit 12; }
     # The objects recovery has to read are those still indexed at the kill.
     indexed_before_kill=$(awk '/^greptime_logstore_object_store_wal_indexed_objects / {print $2}' "$dir/metrics.prom")
     stop_server kill
@@ -184,6 +192,16 @@ restart() {
     done
     restart_query_seconds=$(elapsed "$started") restart_count=$count
     [[ "$count" == "$(jq .rows <<< "$spec")" ]] || { echo "$id: $count rows after restart" >&2; exit 5; }
+    table_id=$(sql "SELECT table_id FROM information_schema.tables WHERE table_schema = 'public' AND table_name = '$table'" \
+        | jq -er '.output[0].records.rows[0][0]')
+    scrape_metrics || { echo "$id: metrics scrape failed" >&2; stop_server || true; exit 4; }
+    # The log is complete once the server has stopped.
+    stop_server
+    # Rows a flush committed before the kill come back from SSTs, so the table's regions must have
+    # replayed every loaded row from the WAL.
+    replayed=$({ grep -oE "Replay WAL for region: [0-9]+\\($table_id, [0-9]+\\).*rows recovered: [0-9]+" \
+        "$dir/server-restart.log" || (($? == 1)); } | awk '{n += $NF} END {print n + 0}')
+    ((replayed >= $(jq .rows <<< "$spec"))) || { echo "$id: the restart replayed $replayed loaded rows from the WAL" >&2; exit 13; }
     # The restart was measured, but on fewer objects than the cell asked for.
     awk -v n="${indexed_before_kill:-0}" -v min="$(jq -r '.min_objects // 0' <<< "$spec")" 'BEGIN {exit !(n >= min)}' \
         || { echo "$id: ${indexed_before_kill:-no} objects indexed at the kill, fewer than min_objects" >&2; exit 7; }
@@ -411,9 +429,10 @@ cell() {
     if jq -e '.mode == "drop"' <<< "$spec" >/dev/null; then drop_restart; return; fi
     corpus="$CORPUS_DIR/corpus-$(jq -r .rows <<< "$spec")" partitions=$(jq -r '.partitions // 1' <<< "$spec")
     # Only the load phase, run exactly as run-agent-observability.sh runs it, or with the
-    # loader writing into a table split into regions that the cell created first.
+    # loader writing into a table the cell created first: one split into regions, or the
+    # table of a restart cell, which the loader does not flush explicitly after the load.
     load=(scripts/agent-observability/greptimedb.sh load) script=()
-    if ((partitions > 1)); then
+    if ((partitions > 1)) || jq -e .restart <<< "$spec" >/dev/null; then
         sql "$(python3 "$here/oswal-s3-bench.py" table --summary "$corpus/summary.json" --partitions "$partitions")" >/dev/null
         load=(/work/oswal-s3-bench-load.sh)
         script=(--mount "type=bind,src=$here/oswal-s3-bench-load.sh,dst=/work/oswal-s3-bench-load.sh,readonly")
@@ -427,6 +446,7 @@ cell() {
         -e "ENDPOINT=http://127.0.0.1:4000/v1/sql?db=public&format=greptimedb_v1" \
         -e "TARGET_IMAGE=$GREPTIMEDB_IMAGE" -e "TARGET_VERSION=$version" -e "TARGET_DIGEST=${GREPTIMEDB_IMAGE##*@}" \
         -e "TARGET_ID=$name" -e TARGET_HOST=127.0.0.1 -e PREPARE_WORKERS= -e "MAX_IN_FLIGHT=$concurrency" \
+        -e "FLUSH_TABLE=$(jq -r '.restart | not' <<< "$spec")" \
         -e "GREPTIMEDB_BATCH_SIZE=$(jq -r .batch_rows "$PLAN")" --entrypoint /bin/bash \
         "$RUNTIME_IMAGE" "${load[@]}" > "$dir/load.log" 2>&1
     load_seconds=$(elapsed "$started")
@@ -449,7 +469,7 @@ cell() {
     fi
     # An idle window: what the server sends with no writes, between two scrapes.
     if jq -e '.idle_seconds > 0' <<< "$spec" >/dev/null; then
-        phase=-idle; scrape_metrics || { echo "$id: metrics scrape failed" >&2; exit 4; }; phase=
+        phase=-idle; scrape_metrics || { echo "$id: metrics scrape failed" >&2; stop_server || true; exit 4; }; phase=
         sleep "$(jq -r .idle_seconds <<< "$spec")"
     fi
     if jq -e '.restart' <<< "$spec" >/dev/null; then restart; fi

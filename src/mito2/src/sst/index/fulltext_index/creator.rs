@@ -23,12 +23,11 @@ use datatypes::arrow::array::{Array, LargeStringArray, StringArray};
 use datatypes::arrow::datatypes::DataType;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::extension::json::Json2ExtensionType;
-use datatypes::schema::{FulltextAnalyzer, FulltextBackend};
+use datatypes::schema::FulltextBackend;
 use datatypes::vectors::VectorRef;
 use index::fulltext_index::create::{
     BloomFilterFulltextIndexCreator, FulltextIndexCreator, TantivyFulltextIndexCreator,
 };
-use index::fulltext_index::{Analyzer, Config};
 use index::target::IndexTarget;
 use puffin::blob_metadata::CompressionCodec;
 use puffin::puffin_manager::PutOptions;
@@ -42,6 +41,7 @@ use crate::error::{
     OperateAbortedIndexSnafu, Result,
 };
 use crate::read::Batch;
+use crate::sst::index::TYPE_FULLTEXT_INDEX;
 use crate::sst::index::column::extract_json_type_hint_values;
 use crate::sst::index::fulltext_index::{INDEX_BLOB_TYPE_BLOOM, INDEX_BLOB_TYPE_TANTIVY};
 use crate::sst::index::intermediate::{
@@ -49,7 +49,6 @@ use crate::sst::index::intermediate::{
 };
 use crate::sst::index::puffin_manager::SstPuffinWriter;
 use crate::sst::index::statistics::{ByteCount, RowCount, Statistics};
-use crate::sst::index::{IndexBuildType, TYPE_FULLTEXT_INDEX};
 
 /// Resolved column identity, name, target and options retained by a build plan.
 pub(crate) type FulltextTarget = (
@@ -79,11 +78,10 @@ impl FulltextIndexer {
         metadata: &RegionMetadataRef,
         compress: bool,
         mem_limit: usize,
-        build_type: IndexBuildType,
     ) -> Result<Option<Self>> {
         let mut targets = Vec::new();
         for column in &metadata.column_metadatas {
-            for (target, options) in Self::targets(column, &build_type)? {
+            for (target, options) in Self::targets(column)? {
                 targets.push((
                     column.column_id,
                     column.column_schema.name.clone(),
@@ -122,13 +120,7 @@ impl FulltextIndexer {
             // in the same column use separate intermediate directories.
             let intm_path = intermediate_manager.fulltext_path(region_id, sst_file_id, column_id);
 
-            let config = Config {
-                analyzer: match options.analyzer {
-                    FulltextAnalyzer::English => Analyzer::English,
-                    FulltextAnalyzer::Chinese => Analyzer::Chinese,
-                },
-                case_sensitive: options.case_sensitive,
-            };
+            let config = super::fulltext_config(&options);
 
             let inner = match options.backend {
                 FulltextBackend::Tantivy => {
@@ -174,7 +166,6 @@ impl FulltextIndexer {
     /// Resolves all targets of one column without creating index state.
     pub(crate) fn targets(
         column: &store_api::metadata::ColumnMetadata,
-        build_type: &IndexBuildType,
     ) -> Result<Vec<(IndexTarget, datatypes::schema::FulltextOptions)>> {
         // Tag columns don't support fulltext index now.
         // If we need to support fulltext index for tag columns, we also need to parse
@@ -198,11 +189,7 @@ impl FulltextIndexer {
         if let Some(options) = options.filter(|options| options.enable) {
             targets.push((IndexTarget::ColumnId(column.column_id), options));
         }
-        // Only flush and compaction builds collect JSON targets; manual and schema-change
-        // rebuilds skip them because existing SSTs may not materialize the current hints.
-        // FIXME: Rebuilds replace the whole Puffin file and can drop existing JSON path indexes.
-        if matches!(build_type, IndexBuildType::Flush | IndexBuildType::Compact)
-            && column.column_schema.data_type.is_json2()
+        if column.column_schema.data_type.is_json2()
             && let Some(extension) = column
                 .column_schema
                 .extension_type::<Json2ExtensionType>()
@@ -613,12 +600,7 @@ mod tests {
     #[tokio::test]
     async fn test_json_fulltext_build_and_prune_both_formats() {
         for backend in [FulltextBackend::Bloom, FulltextBackend::Tantivy] {
-            for (flat, build_type) in [
-                (false, IndexBuildType::Flush),
-                (false, IndexBuildType::Compact),
-                (true, IndexBuildType::Flush),
-                (true, IndexBuildType::Compact),
-            ] {
+            for flat in [false, true] {
                 let (dir, factory) =
                     PuffinManagerFactory::new_for_test_async("json_fulltext").await;
                 let options = FulltextOptions::new(
@@ -663,22 +645,6 @@ mod tests {
                 let metadata = Arc::new(builder.build().unwrap());
                 let file_id = FileId::random();
                 let manager = new_intm_mgr(dir.path().to_string_lossy()).await;
-                for rebuild_type in [IndexBuildType::Manual, IndexBuildType::SchemaChange] {
-                    assert!(
-                        FulltextIndexer::new(
-                            &metadata.region_id,
-                            &file_id,
-                            &manager,
-                            &metadata,
-                            false,
-                            1024,
-                            rebuild_type,
-                        )
-                        .await
-                        .unwrap()
-                        .is_none()
-                    );
-                }
                 let mut creator = FulltextIndexer::new(
                     &metadata.region_id,
                     &file_id,
@@ -686,7 +652,6 @@ mod tests {
                     &metadata,
                     false,
                     1024,
-                    build_type,
                 )
                 .await
                 .unwrap()
@@ -808,20 +773,36 @@ mod tests {
                     .with_bloom_filter_cache(Some(cache.clone()));
                     let requests = applier.compatible_requests_for_sst(&metadata).unwrap();
                     assert_eq!(requests.len(), 1);
-                    for change in 0..3 {
+                    let other_backend = match backend {
+                        FulltextBackend::Bloom => FulltextBackend::Tantivy,
+                        FulltextBackend::Tantivy => FulltextBackend::Bloom,
+                    };
+                    for (changed_options, footer_compatible) in [
+                        (
+                            FulltextOptions {
+                                analyzer: FulltextAnalyzer::Chinese,
+                                ..options.clone()
+                            },
+                            backend == FulltextBackend::Bloom,
+                        ),
+                        (
+                            FulltextOptions {
+                                case_sensitive: true,
+                                ..options.clone()
+                            },
+                            false,
+                        ),
+                        (
+                            FulltextOptions {
+                                backend: other_backend,
+                                ..options.clone()
+                            },
+                            false,
+                        ),
+                    ] {
                         let mut changed_hints = hints.to_vec();
                         for hint in &mut changed_hints {
-                            let options = hint.fulltext_index.as_mut().unwrap();
-                            match change {
-                                0 => options.analyzer = FulltextAnalyzer::Chinese,
-                                1 => options.case_sensitive = true,
-                                _ => {
-                                    options.backend = match backend {
-                                        FulltextBackend::Bloom => FulltextBackend::Tantivy,
-                                        FulltextBackend::Tantivy => FulltextBackend::Bloom,
-                                    }
-                                }
-                            }
+                            hint.fulltext_index = Some(changed_options.clone());
                         }
                         let mut changed = (*metadata).clone();
                         changed.column_metadatas[0]
@@ -831,9 +812,32 @@ mod tests {
                                     JsonSettings::try_new(changed_hints, Some(0)).unwrap(),
                                 ),
                             )));
+                        if backend == FulltextBackend::Tantivy && changed_options.backend == backend
+                        {
+                            // The footer and query agree, but the replacement blob uses
+                            // a different analyzer or case sensitivity. Skip row pruning.
+                            let changed_applier = FulltextIndexApplier::new(
+                                "json_test".into(),
+                                PathType::Bare,
+                                store.clone(),
+                                requests.as_ref().clone(),
+                                factory.clone(),
+                                &changed,
+                            );
+                            let compatible = changed_applier
+                                .compatible_requests_for_sst(&changed)
+                                .unwrap();
+                            assert!(
+                                changed_applier
+                                    .apply_fine(index_id, None, &compatible, None)
+                                    .await
+                                    .unwrap()
+                                    .is_none()
+                            );
+                        }
                         assert_eq!(
                             applier.compatible_requests_for_sst(&changed).is_some(),
-                            change == 0 && backend == FulltextBackend::Bloom,
+                            footer_compatible,
                         );
                     }
                     assert!(
@@ -1054,7 +1058,6 @@ mod tests {
             &region_metadata,
             true,
             1024,
-            IndexBuildType::Flush,
         )
         .await
         .unwrap()
@@ -1165,7 +1168,6 @@ mod tests {
             &metadata,
             false,
             2 * 1024 * 1024,
-            IndexBuildType::Flush,
         )
         .await
         .unwrap()

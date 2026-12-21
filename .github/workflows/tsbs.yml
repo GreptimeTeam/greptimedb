@@ -1,0 +1,540 @@
+name: TSBS
+on:
+  workflow_dispatch:
+    inputs:
+      greptimedb_storage:
+        description: 'GreptimeDB data storage (S3 requires AWS in the bucket region; WAL stays local)'
+        type: choice
+        options: [file, s3, both]
+        default: file
+      run_greptimedb:
+        description: Run GreptimeDB
+        type: boolean
+        default: true
+        required: false
+      run_influxdb3:
+        description: Run InfluxDB 3.11.1 Core
+        type: boolean
+        default: true
+        required: false
+      compare_greptimedb:
+        description: Compare baseline and candidate sequentially on the same host (adds one full GreptimeDB run)
+        type: boolean
+        default: false
+        required: false
+      baseline_greptimedb_tag:
+        description: Baseline Docker Hub greptime/greptimedb tag; required when comparison is enabled
+        type: string
+        default: v1.2.1
+        required: false
+      greptimedb_tag:
+        description: Candidate Docker Hub greptime/greptimedb tag
+        type: string
+        default: latest
+        required: true
+      dataset:
+        description: TSBS cpu-only profile (S smoke, M historical benchmark)
+        type: choice
+        options: [S, M]
+        default: M
+        required: true
+      o11ybench_ref:
+        description: Optional O11yBench commit SHA (default uses the runtime image revision)
+        type: string
+        required: false
+      runtime_image:
+        description: 'Runtime image: auto uses the pinned TSBS runtime; override with a registry image digest'
+        type: string
+        default: auto
+        required: true
+      provider:
+        description: Cloud provider for the benchmark runner
+        type: choice
+        options: [Aliyun, AWS]
+        default: Aliyun
+        required: true
+      instance_type:
+        description: 'Instance type; auto = Aliyun: ecs.g9i.2xlarge, AWS: m7i.2xlarge (both 8 vCPU / 32 GiB). Enter a specific type to override.'
+        type: string
+        default: auto
+        required: true
+      benchmark_root:
+        description: Absolute disk-backed work directory (outside the o11ybench checkout)
+        type: string
+        default: /home/runner/benchmark-data
+        required: true
+      system_disk_gib:
+        description: 'System disk GiB: auto (or 0) = 40 for S, 200 for M; override with 20..2048 for S or 128..2048 for M'
+        type: string
+        default: auto
+        required: true
+      benchmark_timeout_minutes:
+        description: Benchmark job timeout in minutes (1..360)
+        type: number
+        default: 360
+        required: true
+      janitor_ttl_hours:
+        description: Instance lifetime before janitor eligibility (1..168 hours; at least timeout + 2h)
+        type: number
+        default: 8
+        required: true
+      db_cpus:
+        description: CPU limit per DB container (default 8 vCPU)
+        type: string
+        default: '8'
+        required: true
+      db_memory:
+        description: Memory limit per DB container (default 32 GiB; shared host also runs the runtime and runner)
+        type: string
+        default: 32g
+        required: true
+      load_workers:
+        description: TSBS write concurrency for every selected engine
+        type: number
+        default: 6
+        required: true
+      validation_timeout_seconds:
+        description: Socket timeout for SQL correctness probes in seconds (1..3600)
+        type: number
+        default: 300
+        required: true
+      runtime_cpus:
+        description: CPU limit per runtime container (0 = unrestricted)
+        type: string
+        default: '0'
+        required: true
+      runtime_memory:
+        description: Memory limit per runtime container (0 = unrestricted; separate from DB memory)
+        type: string
+        default: '0'
+        required: true
+permissions:
+  contents: read
+env:
+  GREPTIMEDB_STORAGE: ${{ inputs.greptimedb_storage || 'file' }}
+  S3_BUCKET: ${{ vars.AWS_CI_TEST_BUCKET }}
+  S3_REGION: ${{ vars.AWS_CI_TEST_BUCKET_REGION }}
+  RUNNER_REGION: ${{ vars.EC2_RUNNER_REGION }}
+  RUN_GREPTIMEDB: ${{ inputs.run_greptimedb }}
+  COMPARE_GREPTIMEDB: ${{ inputs.compare_greptimedb }}
+  BASELINE_GREPTIMEDB_TAG: ${{ inputs.baseline_greptimedb_tag }}
+  DATASET: ${{ inputs.dataset }}
+  GREPTIMEDB_TAG: ${{ inputs.greptimedb_tag }}
+  RUNTIME_CPUS: ${{ inputs.runtime_cpus }}
+  RUNTIME_MEMORY: ${{ inputs.runtime_memory }}
+  BENCHMARK_ROOT: ${{ inputs.benchmark_root }}
+  REQUESTED_RUNTIME_IMAGE: ${{ inputs.runtime_image != 'auto' && inputs.runtime_image || 'greptime-registry.cn-hangzhou.cr.aliyuncs.com/tools/o11ybench-runtime:tsbs-4ed606f6ef96@sha256:a60be3ce36553af2c0d994aed91fda443fc4573583e026580c55ae667bcbdee2' }}
+  PROVIDER: ${{ inputs.provider }}
+  REQUESTED_INSTANCE_TYPE: ${{ inputs.instance_type }}
+  SYSTEM_DISK_GIB: ${{ inputs.system_disk_gib }}
+  BENCHMARK_TIMEOUT_MINUTES: ${{ inputs.benchmark_timeout_minutes }}
+  JANITOR_TTL_HOURS: ${{ inputs.janitor_ttl_hours }}
+  DB_CPUS: ${{ inputs.db_cpus }}
+  DB_MEMORY: ${{ inputs.db_memory }}
+  VALIDATION_TIMEOUT_SECONDS: ${{ inputs.validation_timeout_seconds }}
+  LOAD_WORKERS: ${{ inputs.load_workers }}
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      instance_type: ${{ steps.runner.outputs.instance_type }}
+      targets: ${{ steps.inputs.outputs.targets }}
+      greptimedb: ${{ steps.inputs.outputs.greptimedb }}
+      influxdb3: ${{ steps.inputs.outputs.influxdb3 }}
+      system_disk_gib: ${{ steps.runtime.outputs.system_disk_gib }}
+      runtime_image: ${{ steps.image.outputs.runtime_image }}
+      o11ybench_ref: ${{ steps.image.outputs.revision }}
+      tsbs_ref: ${{ steps.image.outputs.tsbs_ref }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: greptimedb
+        persist-credentials: false
+    - name: Validate selected targets
+      id: inputs
+      env:
+        greptimedb: ${{ inputs.run_greptimedb }}
+        influxdb3: ${{ inputs.run_influxdb3 }}
+      run: |
+        set -euo pipefail
+        selected=
+        for target in greptimedb influxdb3; do
+          enabled=${!target}
+          [[ "$enabled" == true || "$enabled" == false ]]
+          printf '%s=%s\n' "$target" "$enabled" >> "$GITHUB_OUTPUT"
+          if [[ "$enabled" == true ]]; then selected="${selected:+$selected,}$target"; fi
+        done
+        [[ -n "$selected" ]] || { echo 'Select at least one database' >&2; exit 1; }
+        if [[ "$greptimedb" == true ]]; then
+          [[ "$GREPTIMEDB_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]] || { echo 'Invalid GreptimeDB image tag' >&2; exit 1; }
+        fi
+        printf 'targets=%s\n' "$selected" >> "$GITHUB_OUTPUT"
+    - name: Validate GreptimeDB storage
+      run: |
+        python3 greptimedb/tests/perf/test_o11ybench_storage.py
+        python3 greptimedb/.github/scripts/o11ybench-storage.py validate
+    - name: Validate version comparison
+      env:
+        RUN_GREPTIMEDB: ${{ inputs.run_greptimedb }}
+      run: |
+        python3 greptimedb/tests/perf/test_benchmark_version_comparison.py
+        python3 greptimedb/.github/scripts/benchmark-version-comparison.py validate
+    - name: Resolve CI runner
+      id: runner
+      run: |
+        set -euo pipefail
+        instance_type="$REQUESTED_INSTANCE_TYPE"
+        if [[ "$instance_type" == auto ]]; then
+          case "$PROVIDER" in
+            Aliyun) instance_type=ecs.g9i.2xlarge ;;
+            AWS) instance_type=m7i.2xlarge ;;
+          esac
+        fi
+        python3 greptimedb/.github/scripts/ci-runner-config.py --provider "$PROVIDER" --instance-type "$instance_type"
+    - name: Validate resource budgets
+      id: runtime
+      run: |
+        set -euo pipefail
+        [[ "$BENCHMARK_ROOT" == /* && "$BENCHMARK_ROOT" != / && "$BENCHMARK_ROOT" != */ ]]
+        [[ "$BENCHMARK_ROOT" != /tmp && "$BENCHMARK_ROOT" != /tmp/* && "$BENCHMARK_ROOT" != *,* ]]
+        [[ "$BENCHMARK_ROOT" != *$'\n'* && "$BENCHMARK_ROOT" != *$'\r'* ]]
+        [[ "/${BENCHMARK_ROOT#/}/" != */../* && "/${BENCHMARK_ROOT#/}/" != */./* ]]
+        case "$DATASET" in S|M) ;; *) echo "Unknown dataset"; exit 1;; esac
+        if [[ "$SYSTEM_DISK_GIB" == auto || "$SYSTEM_DISK_GIB" == 0 ]]; then
+          if [[ "$DATASET" == M ]]; then SYSTEM_DISK_GIB=200; else SYSTEM_DISK_GIB=40; fi
+        fi
+        for value in "$SYSTEM_DISK_GIB" "$BENCHMARK_TIMEOUT_MINUTES" "$JANITOR_TTL_HOURS"; do
+          [[ "$value" =~ ^[1-9][0-9]{0,3}$ ]] || { echo 'Resource budgets must be positive integers'; exit 1; }
+        done
+        ((SYSTEM_DISK_GIB >= 20 && SYSTEM_DISK_GIB <= 2048))
+        ((BENCHMARK_TIMEOUT_MINUTES <= 360 && JANITOR_TTL_HOURS <= 168))
+        ((JANITOR_TTL_HOURS * 60 >= BENCHMARK_TIMEOUT_MINUTES + 120))
+        [[ "$DB_CPUS" =~ ^[1-9][0-9]*$ && "$DB_MEMORY" =~ ^[1-9][0-9]*[mMgG]$ ]]
+        [[ "$RUNTIME_CPUS" =~ ^(0|[1-9][0-9]*)$ && "$RUNTIME_MEMORY" =~ ^(0|[1-9][0-9]*[mMgG])$ ]]
+        [[ "$VALIDATION_TIMEOUT_SECONDS" =~ ^[1-9][0-9]{0,3}$ ]]
+        ((VALIDATION_TIMEOUT_SECONDS <= 3600))
+        [[ "$LOAD_WORKERS" =~ ^[1-9][0-9]{0,2}$ ]]
+        ((LOAD_WORKERS <= 256))
+        registry=${REQUESTED_RUNTIME_IMAGE%%/*}
+        [[ "$registry" == *.cr.aliyuncs.com || "$registry" == public.ecr.aws ]]
+        [[ "$REQUESTED_RUNTIME_IMAGE" =~ ^[A-Za-z0-9./_:-]+@sha256:[a-f0-9]{64}$ ]]
+        if [[ "$DATASET" == M && "$SYSTEM_DISK_GIB" -lt 128 ]]; then
+          echo "M needs a system disk of at least 128 GiB for 100 GiB free plus swap and OS space" >&2
+          exit 1
+        fi
+        printf 'system_disk_gib=%s\n' "$SYSTEM_DISK_GIB" >> "$GITHUB_OUTPUT"
+    - name: Configure AWS credentials for ECR Public
+      if: startsWith(env.REQUESTED_RUNTIME_IMAGE, 'public.ecr.aws/')
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ECR_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_ECR_SECRET_ACCESS_KEY }}
+        aws-region: us-east-1
+    - name: Login to Amazon ECR Public
+      if: startsWith(env.REQUESTED_RUNTIME_IMAGE, 'public.ecr.aws/')
+      uses: aws-actions/amazon-ecr-login@v2
+      with:
+        registry-type: public
+    - name: Validate runtime image and resolve benchmark revisions
+      id: image
+      env:
+        REQUESTED_REF: ${{ inputs.o11ybench_ref }}
+      run: |
+        set -euo pipefail
+        bash greptimedb/.github/scripts/pull-benchmark-image.sh "$REQUESTED_RUNTIME_IMAGE"
+        metadata=$(docker image inspect "$REQUESTED_RUNTIME_IMAGE")
+        revision=$(jq -er '.[0].Config.Labels["org.opencontainers.image.revision"]' <<< "$metadata")
+        [[ "$revision" =~ ^[0-9a-f]{40}$ && ( -z "$REQUESTED_REF" || "$REQUESTED_REF" == "$revision" ) ]]
+        resolved=$(jq -er '.[0].RepoDigests[0]' <<< "$metadata")
+        tsbs_ref=$(docker run --rm "$resolved" scripts/run_tsbs.py --profile "$DATASET" --tsbs /tsbs --output /work/plan | jq -er '.revision | select(test("^[a-f0-9]{40}$"))')
+        if [[ "$GREPTIMEDB_STORAGE" != file ]]; then
+          docker run --rm "$resolved" -c 'import boto3'
+          docker run --rm -e S3_BUCKET -e S3_REGION "$resolved" scripts/greptimedb_storage.py config --storage s3 --owner tsbs-preflight
+        fi
+        printf 'runtime_image=%s\nrevision=%s\ntsbs_ref=%s\n' "$resolved" "$revision" "$tsbs_ref" >> "$GITHUB_OUTPUT"
+    - uses: actions/checkout@v4
+      with:
+        repository: GreptimeTeam/o11ybench
+        token: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
+        ref: ${{ steps.image.outputs.revision }}
+        path: o11ybench
+        persist-credentials: false
+    - name: Verify TSBS tools
+      run: |
+        bash -n o11ybench/scripts/tsbs/ci.sh
+        python3 o11ybench/scripts/check_tsbs_report.py
+  provision:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      label: ${{ steps.ecs.outputs.label || steps.aws.outputs.label }}
+      instance_id: ${{ steps.ecs.outputs.instance_id || steps.aws.outputs.instance_id }}
+      runner_name: ${{ steps.ecs.outputs.runner_name || steps.aws.outputs.runner_name }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: greptimedb
+        persist-credentials: false
+    - name: Create ephemeral ECS runner
+      if: inputs.provider == 'Aliyun'
+      id: ecs
+      uses: ./greptimedb/.github/actions/aliyun-ecs-create
+      with:
+        access-key-id: ${{ secrets.ALICLOUD_ECS_ACCESS_KEY_ID }}
+        access-key-secret: ${{ secrets.ALICLOUD_ECS_ACCESS_KEY_SECRET }}
+        github-token: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
+        region-id: ${{ vars.ALIYUN_ECS_REGION_ID }}
+        vswitch-id: ${{ vars.ALIYUN_ECS_VSWITCH_ID }}
+        security-group-id: ${{ vars.ALIYUN_ECS_SECURITY_GROUP_ID }}
+        image-id: ${{ vars.QUERY_REGRESSION_ECS_IMAGE_ID }}
+        instance-type: ${{ needs.validate.outputs.instance_type }}
+        enable-docker: 'true'
+        system-disk-gib: ${{ needs.validate.outputs.system_disk_gib }}
+        ttl-hours: ${{ inputs.janitor_ttl_hours }}
+        resource-group-id: ${{ vars.ALIYUN_ECS_RESOURCE_GROUP_ID }}
+        runner-uid: ${{ vars.QUERY_REGRESSION_RUNNER_UID || '1001' }}
+        runner-gid: ${{ vars.QUERY_REGRESSION_RUNNER_GID || '1001' }}
+    - uses: aws-actions/configure-aws-credentials@v4
+      if: inputs.provider == 'AWS'
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ vars.EC2_RUNNER_REGION }}
+    - uses: astral-sh/setup-uv@v6
+      if: inputs.provider == 'AWS'
+    - name: Create ephemeral EC2 runner
+      if: inputs.provider == 'AWS'
+      id: aws
+      env:
+        GH_PERSONAL_ACCESS_TOKEN: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
+        AWS_REGION: ${{ vars.EC2_RUNNER_REGION }}
+        AWS_EC2_IMAGE_ID: ${{ vars.BENCHMARK_EC2_IMAGE_ID || 'auto' }}
+        AWS_EC2_INSTANCE_TYPE: ${{ needs.validate.outputs.instance_type }}
+        AWS_EC2_SUBNET_ID: ${{ vars.EC2_RUNNER_SUBNET_ID }}
+        AWS_EC2_SECURITY_GROUP_ID: ${{ vars.EC2_RUNNER_SECURITY_GROUP_ID }}
+        AWS_EC2_SYSTEM_DISK_GIB: ${{ needs.validate.outputs.system_disk_gib }}
+        AWS_EC2_TTL_HOURS: ${{ inputs.janitor_ttl_hours }}
+        AWS_EC2_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+      run: uv run greptimedb/.github/scripts/aws-ec2-runner-provision.py
+  benchmark:
+    needs:
+    - validate
+    - provision
+    runs-on: ${{ needs.provision.outputs.label }}
+    timeout-minutes: ${{ fromJSON(format('{0}', inputs.benchmark_timeout_minutes)) }}
+    env:
+      TARGETS: ${{ needs.validate.outputs.targets }}
+      TSBS_DIR: ${{ github.workspace }}/tsbs
+      RESOLVED_RUNTIME_IMAGE: ${{ needs.validate.outputs.runtime_image }}
+      RESOLVED_O11YBENCH_REF: ${{ needs.validate.outputs.o11ybench_ref }}
+      RUN_ROOT: ${{ inputs.benchmark_root }}/tsbs-${{ github.run_id }}-${{ github.run_attempt }}
+      OWNER: o11ybench-tsbs-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: greptimedb
+        persist-credentials: false
+    - name: Set up benchmark dependencies
+      uses: ./greptimedb/.github/actions/setup-linux-runner
+      with:
+        tools: curl jq python3 rsync
+        expected-architecture: x86_64
+    - name: Checkout matching benchmark tools
+      uses: actions/checkout@v4
+      with:
+        repository: GreptimeTeam/o11ybench
+        token: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
+        ref: ${{ env.RESOLVED_O11YBENCH_REF }}
+        path: o11ybench
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      with:
+        repository: GreptimeTeam/tsbs
+        ref: ${{ needs.validate.outputs.tsbs_ref }}
+        path: tsbs
+        persist-credentials: false
+    - name: Configure AWS credentials for ECR Public
+      if: startsWith(env.RESOLVED_RUNTIME_IMAGE, 'public.ecr.aws/')
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ECR_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_ECR_SECRET_ACCESS_KEY }}
+        aws-region: us-east-1
+    - name: Login to Amazon ECR Public
+      if: startsWith(env.RESOLVED_RUNTIME_IMAGE, 'public.ecr.aws/')
+      uses: aws-actions/amazon-ecr-login@v2
+      with:
+        registry-type: public
+    - name: Check runner disk and resolve runtime
+      run: |
+        set -euo pipefail
+        test "$(git -C o11ybench rev-parse HEAD)" = "$RESOLVED_O11YBENCH_REF"
+        mkdir -p "$RUN_ROOT/metadata"
+        root=$(realpath "$BENCHMARK_ROOT")
+        [[ "$root/" != "$(realpath o11ybench)/"* ]]
+        test "$(stat -f -c %T "$root")" != tmpfs
+        minimum_gib=10
+        if [[ "$DATASET" == M ]]; then minimum_gib=100; fi
+        for path in "$root" /var/lib/docker; do
+          available=$(df -Pk "$path" | awk 'NR == 2 {print $4}')
+          (( available >= minimum_gib * 1024 * 1024 ))
+        done
+        bash greptimedb/.github/scripts/pull-benchmark-image.sh "$RESOLVED_RUNTIME_IMAGE"
+        test "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$RESOLVED_RUNTIME_IMAGE")" = "$RESOLVED_O11YBENCH_REF"
+        echo "RUNTIME_IMAGE=$RESOLVED_RUNTIME_IMAGE" >> "$GITHUB_ENV"
+    - name: Resolve selected database images
+      env:
+        RUN_CORE: ${{ inputs.run_influxdb3 }}
+      run: |
+        set -euo pipefail
+        resolve() {
+          bash greptimedb/.github/scripts/pull-benchmark-image.sh "$2"
+          digest=$(docker image inspect -f '{{index .RepoDigests 0}}' "$2")
+          [[ "$digest" =~ @sha256:[a-f0-9]{64}$ ]]
+          echo "$1=$digest" >> "$GITHUB_ENV"
+        }
+        if [[ "$RUN_GREPTIMEDB" == true ]]; then resolve GREPTIMEDB_IMAGE "greptime/greptimedb:$GREPTIMEDB_TAG"; fi
+        if [[ "$COMPARE_GREPTIMEDB" == true ]]; then resolve BASELINE_IMAGE "greptime/greptimedb:$BASELINE_GREPTIMEDB_TAG"; fi
+        if [[ "$RUN_CORE" == true ]]; then resolve INFLUXDB3_IMAGE influxdb:3.11.1-core@sha256:12d4537ff34a7906641be428010550d584a8660f5ab1017aad87a34b499981c2; fi
+    - name: Probe selected S3 prefixes before generating data
+      if: inputs.greptimedb_storage != 'file'
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.greptimedb_storage != 'file' && secrets.AWS_ACCESS_KEY_ID || '' }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.greptimedb_storage != 'file' && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+      run: |
+        bash o11ybench/scripts/tsbs/ci.sh probe greptimedb-s3
+        if [[ "$COMPARE_GREPTIMEDB" == true ]]; then
+          bash o11ybench/scripts/tsbs/ci.sh probe baseline-s3
+        fi
+    - name: Preserve verified prefix ownership for independent teardown
+      if: inputs.greptimedb_storage != 'file'
+      uses: actions/upload-artifact@v4
+      with:
+        name: tsbs-s3-probes-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ env.RUN_ROOT }}/metadata/*-s3-storage/s3-probe.json
+        if-no-files-found: error
+        retention-days: 1
+    - name: Generate selected dataset once
+      id: generate
+      run: bash o11ybench/scripts/tsbs/ci.sh generate
+    - name: Baseline GreptimeDB load, query and validate (file)
+      if: ${{ !cancelled() && steps.generate.outcome == 'success' && inputs.run_greptimedb && inputs.greptimedb_storage != 's3' && inputs.compare_greptimedb }}
+      run: GREPTIMEDB_IMAGE="$BASELINE_IMAGE" bash o11ybench/scripts/tsbs/ci.sh target baseline
+    - name: Baseline GreptimeDB load, query and validate (s3)
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.greptimedb_storage != 'file' && secrets.AWS_ACCESS_KEY_ID || '' }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.greptimedb_storage != 'file' && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+      if: ${{ !cancelled() && steps.generate.outcome == 'success' && inputs.run_greptimedb && inputs.greptimedb_storage != 'file' && inputs.compare_greptimedb }}
+      run: GREPTIMEDB_IMAGE="$BASELINE_IMAGE" bash o11ybench/scripts/tsbs/ci.sh target baseline-s3
+    - name: Candidate GreptimeDB load, query and validate (file)
+      if: ${{ !cancelled() && steps.generate.outcome == 'success' && inputs.run_greptimedb && inputs.greptimedb_storage != 's3' }}
+      run: bash o11ybench/scripts/tsbs/ci.sh target greptimedb
+    - name: Candidate GreptimeDB load, query and validate (s3)
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.greptimedb_storage != 'file' && secrets.AWS_ACCESS_KEY_ID || '' }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.greptimedb_storage != 'file' && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+      if: ${{ !cancelled() && steps.generate.outcome == 'success' && inputs.run_greptimedb && inputs.greptimedb_storage != 'file' }}
+      run: bash o11ybench/scripts/tsbs/ci.sh target greptimedb-s3
+    - name: InfluxDB Core load, query and validate
+      if: ${{ !cancelled() && steps.generate.outcome == 'success' && inputs.run_influxdb3 }}
+      run: bash o11ybench/scripts/tsbs/ci.sh target influxdb3
+    - name: Clean up owned containers and S3 prefixes
+      env:
+        AWS_ACCESS_KEY_ID: ${{ inputs.greptimedb_storage != 'file' && secrets.AWS_ACCESS_KEY_ID || '' }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.greptimedb_storage != 'file' && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+      if: always() && env.RUNTIME_IMAGE != ''
+      run: bash o11ybench/scripts/tsbs/ci.sh cleanup
+    - name: Validate and summarize selected targets
+      if: always()
+      run: |
+        arms=()
+        if [[ "$RUN_GREPTIMEDB" == true ]]; then
+          for arm in baseline greptimedb; do
+            if [[ "$arm" == baseline && "$COMPARE_GREPTIMEDB" != true ]]; then continue; fi
+            if [[ "$GREPTIMEDB_STORAGE" != s3 ]]; then arms+=("$arm"); fi
+            if [[ "$GREPTIMEDB_STORAGE" != file ]]; then arms+=("$arm-s3"); fi
+          done
+        fi
+        if [[ ",$TARGETS," == *,influxdb3,* ]]; then arms+=(influxdb3); fi
+        python3 o11ybench/scripts/tsbs/report.py "$RUN_ROOT" "${arms[@]}" >> "$GITHUB_STEP_SUMMARY"
+    - name: Upload benchmark evidence
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: tsbs-${{ inputs.dataset }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: |
+          ${{ env.RUN_ROOT }}/metadata/
+          ${{ env.RUN_ROOT }}/arms/**/run/*.json
+          ${{ env.RUN_ROOT }}/arms/**/run/results/
+          ${{ env.RUN_ROOT }}/arms/**/run/logs/
+          ${{ env.RUN_ROOT }}/ci-summary.md
+          ${{ env.RUN_ROOT }}/validation-manifest.json
+        if-no-files-found: warn
+        retention-days: 14
+  teardown:
+    needs:
+    - provision
+    - benchmark
+    if: ${{ always() && (needs.provision.outputs.instance_id != '' || (inputs.provider == 'AWS' && needs.provision.result != 'skipped')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: greptimedb
+        persist-credentials: false
+    - name: Delete ECS and unregister runner
+      if: inputs.provider == 'Aliyun'
+      uses: ./greptimedb/.github/actions/aliyun-ecs-delete
+      with:
+        access-key-id: ${{ secrets.ALICLOUD_ECS_ACCESS_KEY_ID }}
+        access-key-secret: ${{ secrets.ALICLOUD_ECS_ACCESS_KEY_SECRET }}
+        github-token: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
+        region-id: ${{ vars.ALIYUN_ECS_REGION_ID }}
+        instance-id: ${{ needs.provision.outputs.instance_id }}
+        runner-name: ${{ needs.provision.outputs.runner_name }}
+    - uses: aws-actions/configure-aws-credentials@v4
+      if: inputs.provider == 'AWS'
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ vars.EC2_RUNNER_REGION }}
+    - uses: astral-sh/setup-uv@v6
+      if: inputs.provider == 'AWS'
+    - name: Delete EC2 and unregister runner
+      if: inputs.provider == 'AWS'
+      env:
+        GH_PERSONAL_ACCESS_TOKEN: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
+        AWS_REGION: ${{ vars.EC2_RUNNER_REGION }}
+        AWS_EC2_INSTANCE_ID: ${{ needs.provision.outputs.instance_id }}
+        AWS_EC2_RUNNER_NAME: ${{ needs.provision.outputs.runner_name }}
+        AWS_EC2_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+      run: uv run greptimedb/.github/scripts/aws-ec2-runner-teardown.py
+
+    - name: Download successful S3 probes
+      if: always() && inputs.provider == 'AWS' && inputs.greptimedb_storage != 'file'
+      uses: actions/download-artifact@v4
+      with:
+        pattern: tsbs-s3-probes-${{ github.run_id }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/tsbs-s3-probes
+        merge-multiple: true
+    - name: Recover current objects from verified TSBS prefixes
+      if: always() && inputs.provider == 'AWS' && inputs.greptimedb_storage != 'file'
+      env:
+        OWNER: o11ybench-tsbs-${{ github.run_id }}-${{ github.run_attempt }}
+      run: |
+        set -euo pipefail
+        for arm in greptimedb-s3 baseline-s3; do
+          proof="$RUNNER_TEMP/tsbs-s3-probes/$arm-storage/s3-probe.json"
+          [[ -f "$proof" ]] || continue
+          prefix="o11ybench/$OWNER/$arm/"
+          jq -e --arg bucket "$S3_BUCKET" --arg region "$S3_REGION" --arg root "$prefix" '
+            .action == "probe" and .passed == true and .storage.type == "s3"
+            and .storage.bucket == $bucket and .storage.region == $region
+            and .storage.root == $root and .storage.endpoint == ""' "$proof" >/dev/null
+          aws s3 rm "s3://$S3_BUCKET/$prefix" --recursive --region "$S3_REGION" --only-show-errors
+          count=$(aws s3api list-objects-v2 --bucket "$S3_BUCKET" --prefix "$prefix" --region "$S3_REGION" --max-keys 1 --no-paginate --query KeyCount --output text)
+          [[ "$count" == 0 ]]
+        done

@@ -296,7 +296,8 @@ fn extract_tables_from_statement(stmt: &Statement, names: &mut HashSet<ObjectNam
             if let AlterTableOperation::RenameTable { new_table_name } = alter.alter_operation() {
                 let mut renamed = current;
                 if let Some(last) = renamed.0.last_mut() {
-                    *last = ObjectNamePart::Identifier(Ident::with_quote('"', new_table_name));
+                    *last =
+                        ObjectNamePart::Identifier(Ident::with_quote('"', &new_table_name.value));
                 }
                 names.insert(renamed);
             }
@@ -355,15 +356,24 @@ fn extract_tables_from_statement(stmt: &Statement, names: &mut HashSet<ObjectNam
             true
         }
         Statement::ShowColumns(show) => {
-            names.insert(metadata_table_name(&show.table, show.database.as_deref()));
+            names.insert(metadata_table_name(
+                &show.table.value,
+                show.database.as_ref().map(|d| d.value.as_str()),
+            ));
             true
         }
         Statement::ShowIndex(show) => {
-            names.insert(metadata_table_name(&show.table, show.database.as_deref()));
+            names.insert(metadata_table_name(
+                &show.table.value,
+                show.database.as_ref().map(|d| d.value.as_str()),
+            ));
             true
         }
         Statement::ShowRegion(show) => {
-            names.insert(metadata_table_name(&show.table, show.database.as_deref()));
+            names.insert(metadata_table_name(
+                &show.table.value,
+                show.database.as_ref().map(|d| d.value.as_str()),
+            ));
             true
         }
         Statement::Comment(comment) => {
@@ -1136,6 +1146,8 @@ SELECT * FROM (
 "#,
                 vec!["nested_source".to_string()],
             ),
+            // Identifiers fold ASCII only: a non-ASCII CTE name never shadows
+            // the ASCII reference, and matches only its own spelling.
             (
                 "WITH \u{212A}pi AS (SELECT 1) SELECT * FROM kpi;",
                 vec!["kpi".to_string()],

@@ -12,21 +12,24 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use common_catalog::consts::{METRIC_ENGINE, MITO_ENGINE, MITO2_ENGINE};
 use common_query::stream::{StreamFactoryRef, StreamScanAdapter};
 use common_recordbatch::OrderOption;
-use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef as DfSchemaRef};
-use datafusion::catalog::Session;
-use datafusion::datasource::{TableProvider, TableType as DfTableType};
-use datafusion::error::Result as DfResult;
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion_catalog::Session;
+use datafusion_catalog::TableProvider;
+use datafusion_common::Result as DfResult;
+use datafusion_common::arrow::datatypes::{DataType, Schema, SchemaRef as DfSchemaRef};
+use datafusion_common::internal_datafusion_err;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::TableProviderFilterPushDown as DfTableProviderFilterPushDown;
+use datafusion_expr::TableType as DfTableType;
 use datafusion_expr::expr::Expr;
 use datafusion_physical_expr::PhysicalSortExpr;
 use datafusion_physical_expr::expressions::Column;
+use datafusion_physical_plan::ExecutionPlan;
 use datatypes::types::json_type::JsonNativeType;
 use snafu::ResultExt;
 use store_api::storage::ScanRequest;
@@ -61,7 +64,18 @@ impl DfTableProviderAdapter {
         self.scan_req.lock().unwrap().output_ordering = Some(order_opts.to_vec());
     }
 
-    pub fn with_json_type_hint(&self, hint: std::collections::HashMap<String, JsonNativeType>) {
+    /// Copies existing scan hints into an independent request for this scan.
+    pub fn clone_for_scan(&self) -> DfResult<Self> {
+        let request = self.scan_req.lock().map_err(|_| {
+            internal_datafusion_err!("Cannot clone scan request: request lock is poisoned")
+        })?;
+        Ok(Self {
+            table: self.table.clone(),
+            scan_req: Arc::new(Mutex::new(request.clone())),
+        })
+    }
+
+    pub fn with_json_type_hint(&self, hint: HashMap<String, JsonNativeType>) {
         self.scan_req.lock().unwrap().json_type_hint = hint;
     }
 
@@ -241,8 +255,44 @@ fn is_scan_local(expr: &Expr, schema: &DfSchemaRef) -> bool {
 #[cfg(test)]
 mod tests {
     use datafusion_common::Column as DfColumn;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::{ColumnSchema, SchemaBuilder};
 
     use super::*;
+    use crate::metadata::FilterPushDownType;
+    use crate::table::Table;
+    use crate::table::numbers::NumbersTable;
+
+    #[test]
+    fn dictionary_schema_matches_across_independent_scan_requests() {
+        let mut table_info =
+            NumbersTable::table_info(42, "metrics".to_string(), MITO_ENGINE.into());
+        Arc::make_mut(&mut table_info).meta.schema = Arc::new(
+            SchemaBuilder::try_from_columns(vec![
+                ColumnSchema::new("host", ConcreteDataType::string_datatype(), false),
+                ColumnSchema::new("sample", ConcreteDataType::string_datatype(), true),
+            ])
+            .unwrap()
+            .build()
+            .unwrap(),
+        );
+        let table = Arc::new(Table::new(
+            table_info,
+            FilterPushDownType::Unsupported,
+            NumbersTable::table(42).data_source(),
+        ));
+        let adapter = DfTableProviderAdapter::new(table);
+        let schema = adapter.schema();
+        assert_eq!(
+            schema.field(0).data_type(),
+            &DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8))
+        );
+        assert_eq!(schema.field(1).data_type(), &DataType::Utf8);
+        assert_eq!(schema, adapter.schema());
+        let independent = adapter.clone_for_scan().unwrap();
+        assert_eq!(schema, independent.schema());
+        assert!(!Arc::ptr_eq(&adapter.scan_req, &independent.scan_req));
+    }
 
     #[test]
     fn test_is_scan_local_normal_column() {

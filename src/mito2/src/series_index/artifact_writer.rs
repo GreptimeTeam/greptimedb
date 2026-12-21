@@ -14,10 +14,10 @@
 
 //! Owned outputs shared by immutable columnar artifacts.
 
-use bytes::Bytes;
-use object_store::{ObjectStore, Writer};
+use object_store::{Buffer, ObjectStore, Writer};
 use snafu::{IntoError, ResultExt};
 
+use crate::cache::file_cache::FileType;
 use crate::cache::write_cache::{NarthexUpload, WriteCache};
 use crate::error::{JoinSnafu, OpenDalSnafu, Result};
 use crate::series_index::columnar::{invalid, require};
@@ -83,17 +83,17 @@ impl Outputs {
         );
         Ok(())
     }
-    pub(super) async fn write(&mut self, bytes: Vec<u8>) -> Result<()> {
+    pub(super) async fn write(&mut self, bytes: Buffer) -> Result<()> {
         self.active
             .as_mut()
             .and_then(|f| f.writer.as_mut())
             .ok_or_else(|| invalid("artifact output is not open"))?
-            .write(Bytes::from(bytes))
+            .write(bytes)
             .await
             .context(OpenDalSnafu)?;
         Ok(())
     }
-    pub(super) async fn close(&mut self) -> Result<()> {
+    pub(super) async fn close(&mut self, kind: FileType) -> Result<()> {
         let file = self
             .active
             .as_mut()
@@ -107,7 +107,7 @@ impl Outputs {
         file.writer = None;
         if let Some(upload) = &mut self.upload {
             let path = file.path.strip_prefix(WriteCache::NARTHEX_STAGE).unwrap();
-            upload.upload_closed(path).await?;
+            upload.upload_closed(path, kind).await?;
         }
         self.active = None;
         Ok(())
@@ -184,7 +184,38 @@ impl Drop for Outputs {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+
     use super::*;
+
+    #[tokio::test]
+    async fn segmented_payload_crosses_chunk_boundary_in_order() {
+        let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        let mut outputs = Outputs {
+            store: store.clone(),
+            active: None,
+            paths: Vec::new(),
+            committed: false,
+            upload: None,
+        };
+        let chunk = DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize;
+        outputs.open("series".to_string()).await.unwrap();
+        outputs.write(vec![1].into()).await.unwrap();
+        let columns = vec![
+            Bytes::from(vec![2; chunk - 2]),
+            Bytes::from_static(&[3, 4]),
+            Bytes::from_static(&[5, 6]),
+        ];
+        outputs.write(Buffer::from(columns)).await.unwrap();
+        outputs.write(vec![7].into()).await.unwrap();
+        outputs.close(FileType::Series(0)).await.unwrap();
+        outputs.commit().await;
+
+        let bytes = store.read("series").await.unwrap().to_vec();
+        assert_eq!(bytes[0], 1);
+        assert!(bytes[1..chunk - 1].iter().all(|&b| b == 2));
+        assert_eq!(&bytes[chunk - 1..], &[3, 4, 5, 6, 7]);
+    }
 
     #[tokio::test]
     async fn test_abort_removes_narthex_directory() {
@@ -193,8 +224,10 @@ mod tests {
             object_store::services::Fs::default().root(root.path().to_str().unwrap()),
         )
         .unwrap();
-        let dir =
-            crate::sst::location::narthex_file_dir("region/", store_api::storage::FileId::random());
+        let dir = crate::sst::location::narthex_series_index_dir(
+            "region/",
+            store_api::storage::FileId::random(),
+        );
         let mut outputs = Outputs {
             store: store.clone(),
             active: None,
@@ -202,9 +235,9 @@ mod tests {
             committed: false,
             upload: None,
         };
-        outputs.open(format!("{dir}part-0.samples")).await.unwrap();
-        outputs.write(vec![1, 2, 3]).await.unwrap();
-        outputs.close().await.unwrap();
+        outputs.open(format!("{dir}part-0.series")).await.unwrap();
+        outputs.write(vec![1, 2, 3].into()).await.unwrap();
+        outputs.close(FileType::Series(0)).await.unwrap();
         assert!(root.path().join(&dir).is_dir());
         outputs.cleanup().await.unwrap();
         assert!(!root.path().join(&dir).exists());

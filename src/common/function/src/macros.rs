@@ -12,16 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-/// Ensure current function is invokded under `greptime` catalog.
+/// Ensure current function is invoked under the `greptime` catalog.
 #[macro_export]
 macro_rules! ensure_greptime {
     ($func_ctx: expr) => {{
         use common_catalog::consts::DEFAULT_CATALOG_NAME;
-        snafu::ensure!(
-            $func_ctx.query_ctx.current_catalog() == DEFAULT_CATALOG_NAME,
-            common_query::error::PermissionDeniedSnafu {
-                err_msg: format!("current catalog is not {DEFAULT_CATALOG_NAME}")
+        if $func_ctx.query_ctx.current_catalog() != DEFAULT_CATALOG_NAME {
+            let error = common_query::error::PermissionDeniedSnafu {
+                err_msg: format!("current catalog is not {DEFAULT_CATALOG_NAME}"),
             }
-        );
+            .build();
+            // Boxed, so a caller outside the UDF recovers `PermissionDenied`.
+            return ::core::result::Result::Err(datafusion_common::DataFusionError::External(
+                ::std::boxed::Box::new(common_error::ext::BoxedError::new(error)),
+            ));
+        }
     }};
 }

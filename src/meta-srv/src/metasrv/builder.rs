@@ -232,6 +232,17 @@ impl MetasrvBuilder {
 
         let options = options.unwrap_or_default();
         options.gc.validate()?;
+        if options.enable_region_failover {
+            // `PhiAccrualFailureDetector::from_options` truncates `min_std_deviation` to
+            // whole milliseconds, so a sub-millisecond floor becomes `0.0` and `phi()`
+            // panics once every recent heartbeat interval is identical.
+            ensure!(
+                options.failure_detector.min_std_deviation >= Duration::from_millis(1),
+                error::InvalidArgumentsSnafu {
+                    err_msg: "failure_detector.min_std_deviation must be at least 1ms",
+                }
+            );
+        }
         if let Some(plugins) = &plugins
             && plugins.get::<auth::UserProviderRef>().is_some()
         {
@@ -466,14 +477,6 @@ impl MetasrvBuilder {
         let region_migration_manager = Arc::new(region_migration_manager);
         region_migration_manager.try_start()?;
 
-        let drain_datanode_manager = Arc::new(DrainDatanodeManager::new(
-            procedure_manager.clone(),
-            table_metadata_manager.clone(),
-            node_scheduling_manager.clone(),
-            region_migration_manager.clone(),
-            selector_ctx.clone(),
-        ));
-        drain_datanode_manager.try_start()?;
         let affinity_resolver = plugins
             .as_ref()
             .and_then(|plugins| plugins.get::<SelectorFactoryRef>())
@@ -483,6 +486,16 @@ impl MetasrvBuilder {
                     selector_ctx.peer_discovery.clone(),
                 )
             });
+        let drain_datanode_manager = Arc::new(DrainDatanodeManager::new(
+            procedure_manager.clone(),
+            table_metadata_manager.clone(),
+            node_scheduling_manager.clone(),
+            region_migration_manager.clone(),
+            selector_ctx.clone(),
+            selector.clone(),
+            affinity_resolver.clone(),
+        ));
+        drain_datanode_manager.try_start()?;
         let region_supervisor_selector = plugins
             .as_ref()
             .and_then(|plugins| plugins.get::<RegionStatAwareSelectorRef>());
@@ -744,6 +757,7 @@ impl MetasrvBuilder {
             flow_selector,
             handler_group: RwLock::new(None),
             handler_group_builder: Mutex::new(Some(handler_group_builder)),
+            leadership_change_notifier: Mutex::new(None),
             election,
             procedure_manager,
             mailbox,
@@ -1034,6 +1048,45 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn test_builder_rejects_sub_millisecond_min_std_deviation() {
+        for min_std_deviation in ["0s", "500us"] {
+            let options: MetasrvOptions = toml::from_str(&format!(
+                "enable_region_failover = true\nallow_region_failover_on_local_wal = true\n[failure_detector]\nmin_std_deviation = \"{min_std_deviation}\"\n"
+            ))
+            .unwrap();
+
+            let err = MetasrvBuilder::new()
+                .options(options)
+                .build()
+                .await
+                .err()
+                .unwrap();
+            assert!(matches!(err, error::Error::InvalidArguments { .. }));
+            assert!(err.to_string().contains("min_std_deviation"));
+        }
+
+        let options: MetasrvOptions = toml::from_str(
+            "enable_region_failover = true\nallow_region_failover_on_local_wal = true\n[failure_detector]\nmin_std_deviation = \"1ms\"\n",
+        )
+        .unwrap();
+        MetasrvBuilder::new()
+            .options(options)
+            .build()
+            .await
+            .unwrap();
+
+        let options: MetasrvOptions = toml::from_str(
+            "enable_region_failover = false\nallow_region_failover_on_local_wal = true\n[failure_detector]\nmin_std_deviation = \"0s\"\n",
+        )
+        .unwrap();
+        MetasrvBuilder::new()
+            .options(options)
+            .build()
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

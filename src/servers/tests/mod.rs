@@ -15,8 +15,6 @@
 use std::sync::Arc;
 
 use api::v1::RowInsertRequests;
-use api::v1::greptime_request::Request;
-use api::v1::query_request::Query;
 use async_trait::async_trait;
 use catalog::memory::MemoryCatalogManager;
 use catalog::system_schema::SystemSchemaProvider;
@@ -24,7 +22,6 @@ use catalog::system_schema::pg_catalog::PGCatalogProvider;
 use catalog::{CatalogManager, CatalogManagerRef, RegisterTableRequest};
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, PG_CATALOG_NAME};
 use common_error::ext::BoxedError;
-use common_grpc::flight::do_put::DoPutResponse;
 use common_query::Output;
 use datafusion_expr::LogicalPlan;
 use futures_util::TryFutureExt;
@@ -34,7 +31,6 @@ use query::query_engine::DescribeResult;
 use query::{QueryEngineFactory, QueryEngineRef};
 use servers::error::{ExecuteQuerySnafu, NotSupportedSnafu, Result};
 use servers::query_handler::CopyInHandler;
-use servers::query_handler::grpc::GrpcQueryHandler;
 use servers::query_handler::sql::{ServerSqlQueryHandlerRef, SqlQueryHandler};
 use session::context::QueryContextRef;
 use snafu::{ResultExt, ensure};
@@ -47,7 +43,9 @@ mod http;
 mod interceptor;
 mod mysql;
 mod postgres;
+mod prom_remote_write;
 mod prom_remote_write_v2_test;
+mod tls;
 
 /// An [`OpenTelemetryProtocolHandler`] test double that counts signal
 /// invocations and never ingests anything: flushed OTLP copies complete
@@ -94,7 +92,11 @@ impl servers::query_handler::PipelineHandler for CountingOtlpHandler {
         unimplemented!("not part of this test double")
     }
 
-    fn check_pipeline_query_permission(&self, _query_ctx: &QueryContextRef) -> Result<()> {
+    fn check_pipeline_query_permission(
+        &self,
+        _query_ctx: &QueryContextRef,
+        _name: Option<&str>,
+    ) -> Result<()> {
         Ok(())
     }
 
@@ -393,63 +395,6 @@ impl SqlQueryHandler for DummyInstance {
             .await
             .map_err(common_error::ext::BoxedError::new)
             .context(servers::error::CheckDatabaseValiditySnafu)
-    }
-}
-
-#[async_trait]
-impl GrpcQueryHandler for DummyInstance {
-    async fn do_query(&self, request: Request, ctx: QueryContextRef) -> Result<Output> {
-        let output = match request {
-            Request::Inserts(_)
-            | Request::Deletes(_)
-            | Request::RowInserts(_)
-            | Request::RowDeletes(_) => unimplemented!(),
-            Request::Query(query_request) => {
-                let query = query_request.query.unwrap();
-                match query {
-                    Query::Sql(sql) => {
-                        let mut result = SqlQueryHandler::do_query(self, &sql, ctx).await;
-                        ensure!(
-                            result.len() == 1,
-                            NotSupportedSnafu {
-                                feat: "execute multiple statements in SQL query string through GRPC interface"
-                            }
-                        );
-                        result.remove(0)?
-                    }
-                    Query::LogicalPlan(_) | Query::InsertIntoPlan(_) => unimplemented!(),
-                    Query::PromRangeQuery(promql) => {
-                        let prom_query = PromQuery {
-                            query: promql.query,
-                            start: promql.start,
-                            end: promql.end,
-                            step: promql.step,
-                            lookback: promql.lookback,
-                            alias: None,
-                        };
-                        let mut result =
-                            SqlQueryHandler::do_promql_query(self, &prom_query, ctx).await;
-                        ensure!(
-                            result.len() == 1,
-                            NotSupportedSnafu {
-                                feat: "execute multiple statements in PromQL query string through GRPC interface"
-                            }
-                        );
-                        result.remove(0)?
-                    }
-                }
-            }
-            Request::Ddl(_) => unimplemented!(),
-        };
-        Ok(output)
-    }
-
-    fn handle_put_record_batch_stream(
-        &self,
-        _stream: servers::grpc::flight::PutRecordBatchRequestStream,
-        _ctx: QueryContextRef,
-    ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<DoPutResponse>> + Send>> {
-        unimplemented!()
     }
 }
 

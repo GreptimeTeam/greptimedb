@@ -18,6 +18,7 @@ mod deriv;
 mod double_exponential_smoothing;
 mod edge_count;
 mod extrapolate_rate;
+mod go_time;
 mod idelta;
 mod ieee_float;
 mod native_histogram;
@@ -50,6 +51,7 @@ pub use deriv::Deriv;
 pub use double_exponential_smoothing::DoubleExponentialSmoothing;
 pub(crate) use edge_count::{EdgeKind, count_edges};
 pub use extrapolate_rate::{Delta, Increase, Rate};
+pub use go_time::GoDatePart;
 pub use idelta::IDelta;
 pub(crate) use idelta::instant_delta;
 pub use ieee_float::{IeeeComparison, IeeeSqrt};
@@ -257,6 +259,10 @@ pub fn register_promql_functions(session_state: &mut SessionState) {
         let _ = session_state.register_udf(Arc::new(udf));
     }
     let _ = session_state.register_udf(Arc::new(IeeeSqrt::scalar_udf()));
+
+    for udf in GoDatePart::all() {
+        let _ = session_state.register_udf(Arc::new(udf));
+    }
 
     let _ = session_state.register_udf(Arc::new(IDelta::<false>::scalar_udf()));
     let _ = session_state.register_udf(Arc::new(IDelta::<true>::scalar_udf()));
@@ -507,6 +513,14 @@ mod test {
             "prom_eq",
             "prom_float_to_string",
             "prom_ge",
+            "prom_go_date_day_of_month",
+            "prom_go_date_day_of_week",
+            "prom_go_date_day_of_year",
+            "prom_go_date_days_in_month",
+            "prom_go_date_hour",
+            "prom_go_date_minute",
+            "prom_go_date_month",
+            "prom_go_date_year",
             "prom_gt",
             "prom_holt_winters",
             "prom_idelta",

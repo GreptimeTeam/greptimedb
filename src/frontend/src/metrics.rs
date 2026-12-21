@@ -16,26 +16,21 @@ use common_frontend::metrics::{CACHE_HIT, CACHE_MISS};
 use lazy_static::lazy_static;
 use prometheus::*;
 
-const ROLLUP_CACHE_LOOKUP_OUTCOMES: [&str; 2] = ["hit", "miss"];
-/// The `reason` label values of [`PROMQL_ROLLUP_CACHE_MISSES`].
-///
-/// `not_found` refines a `miss` lookup, and an entry that reached its TTL is such an
-/// absence: the cache drops it on its own clock and keeps no second reason to report
-/// the expiry.
-const ROLLUP_CACHE_MISS_REASONS: [&str; 1] = ["not_found"];
-const ROLLUP_CACHE_FILL_RESULTS: [&str; 2] = ["stored", "too_large"];
-/// The `reason` label values of [`PROMQL_ROLLUP_CACHE_BYPASSES`].
-///
-/// `schema_mismatch` is the one bypass found after the request was planned into
-/// chunks: spans that disagree on the schema of their result say an ALTER landed
-/// under the plan, and the request still runs its original plan.
-const ROLLUP_CACHE_BYPASS_REASONS: [&str; 6] = [
+const ROLLUP_CACHE_LOOKUP_OUTCOMES: [&str; 3] = ["hit", "partial", "miss"];
+const ROLLUP_CACHE_FILL_RESULTS: [&str; 3] = ["stored", "skipped", "too_large"];
+/// The bounded `reason` label values of [`PROMQL_ROLLUP_CACHE_BYPASSES`].
+const ROLLUP_CACHE_BYPASS_REASONS: [&str; 11] = [
+    "nocache",
+    "ordering",
+    "bounds",
+    "bare_selector",
     "not_windowable",
+    "source",
     "invalid_span",
     "overflow",
-    "no_chunks",
-    "nocache",
-    "schema_mismatch",
+    "tail",
+    "schema",
+    "out_of_window",
 ];
 
 lazy_static! {
@@ -118,48 +113,34 @@ lazy_static! {
     )
     .unwrap();
 
-    /// The chunk lookups of the frontend-local PromQL rollup cache, by outcome.
+    /// The request lookups of the frontend-local PromQL rollup cache, by outcome.
     ///
-    /// A `hit` served the chunk from memory and a `miss` had to execute it and fill
-    /// it. Every lookup takes exactly one outcome.
+    /// One lookup covers one `cover()` call. `hit` answered the whole request from
+    /// memory, `partial` reused a prefix and read the rest (including any live
+    /// tail), and `miss` reused nothing.
     pub static ref PROMQL_ROLLUP_CACHE_LOOKUPS: IntCounterVec = {
         let lookups = register_int_counter_vec!(
             "greptime_frontend_promql_rollup_cache_lookups_total",
-            "frontend promql rollup cache chunk lookups",
+            "frontend promql rollup cache request lookups",
             &["outcome"]
         )
         .unwrap();
-        // Every outcome is exported from the first update, so a cache that has only
-        // missed so far still reports a zero `hit` series.
         for outcome in ROLLUP_CACHE_LOOKUP_OUTCOMES {
             lookups.with_label_values(&[outcome]);
         }
         lookups
     };
 
-    /// Why the PromQL rollup cache served no chunk, refining
-    /// [`PROMQL_ROLLUP_CACHE_LOOKUPS`] by reason.
-    pub static ref PROMQL_ROLLUP_CACHE_MISSES: IntCounterVec = {
-        let misses = register_int_counter_vec!(
-            "greptime_frontend_promql_rollup_cache_misses_total",
-            "frontend promql rollup cache chunk misses",
-            &["reason"]
-        )
-        .unwrap();
-        for reason in ROLLUP_CACHE_MISS_REASONS {
-            misses.with_label_values(&[reason]);
-        }
-        misses
-    };
-
-    /// What the PromQL rollup cache did with the chunk a miss read.
+    /// What the PromQL rollup cache did with a completed read's fill.
     ///
-    /// `stored` wrote the chunk. `too_large` refused a chunk whose weight a cache
-    /// weight cannot express; the request is still served what it read.
+    /// `stored` is a real moka insert or replace reported by its compute result;
+    /// `skipped` is a no-op that left the resident span unchanged; `too_large`
+    /// refused a fill whose charge exceeded the budget or a cache weight. The
+    /// request is served what it read in every case.
     pub static ref PROMQL_ROLLUP_CACHE_FILLS: IntCounterVec = {
         let fills = register_int_counter_vec!(
             "greptime_frontend_promql_rollup_cache_fills_total",
-            "frontend promql rollup cache chunk fills",
+            "frontend promql rollup cache fill results",
             &["result"]
         )
         .unwrap();
@@ -169,10 +150,13 @@ lazy_static! {
         fills
     };
 
-    /// Whole requests the PromQL rollup cache refused, by reason.
+    /// Whole requests the PromQL rollup cache refused, by bounded reason.
     ///
-    /// A bypass is decided by planning alone, or by the first span that disagrees with
-    /// the key on the schema; the request runs its original plan either way.
+    /// A request runs its original plan whenever this counter advances. `bounds`
+    /// covers snapshot, SST and flow bounds, `source` a table id that failed to
+    /// resolve, `tail` a fully live request, and `schema`/`out_of_window` a read
+    /// that no longer matches its plan. Disabled caches and instant queries are not
+    /// bypasses and are not counted.
     pub static ref PROMQL_ROLLUP_CACHE_BYPASSES: IntCounterVec = {
         let bypasses = register_int_counter_vec!(
             "greptime_frontend_promql_rollup_cache_bypasses_total",
@@ -187,28 +171,15 @@ lazy_static! {
     };
 
     /// The number of times this frontend emptied its local PromQL rollup cache.
+    ///
+    /// Resident entry and byte gauges are intentionally omitted: the sync moka
+    /// cache's `entry_count` and `weighted_size` are approximate until pending
+    /// maintenance runs, and neither the query path nor a scrape here may force
+    /// `run_pending_tasks`, so such gauges could stay zero indefinitely after
+    /// successful fills.
     pub static ref PROMQL_ROLLUP_CACHE_RESETS: IntCounter = register_int_counter!(
         "greptime_frontend_promql_rollup_cache_resets_total",
         "frontend promql rollup cache resets"
-    )
-    .unwrap();
-
-    /// The chunks resident in the PromQL rollup cache once its last fill or reset
-    /// settled.
-    ///
-    /// It is a gauge of the cache's own accounting, not a walk of it on a lookup:
-    /// a read path never counts what the cache holds.
-    pub static ref PROMQL_ROLLUP_CACHE_ENTRIES: IntGauge = register_int_gauge!(
-        "greptime_frontend_promql_rollup_cache_entries",
-        "frontend promql rollup cache resident entries"
-    )
-    .unwrap();
-
-    /// The bytes the resident chunks of the PromQL rollup cache are charged, summed
-    /// over their weights once its last fill or reset settled.
-    pub static ref PROMQL_ROLLUP_CACHE_BYTES: IntGauge = register_int_gauge!(
-        "greptime_frontend_promql_rollup_cache_bytes",
-        "frontend promql rollup cache resident entry bytes"
     )
     .unwrap();
 }
@@ -255,16 +226,11 @@ mod tests {
     }
 
     /// Every rollup cache metric is registered under the name an operator scrapes,
-    /// with exactly the label values it can take.
+    /// with exactly the bounded label values it can take.
     #[test]
     fn test_rollup_cache_metrics_registration() {
-        // Touch every metric: a metric is registered when it is first used, and each
-        // vector exports a zero series for every label value it can take.
         for outcome in ROLLUP_CACHE_LOOKUP_OUTCOMES {
             PROMQL_ROLLUP_CACHE_LOOKUPS.with_label_values(&[outcome]);
-        }
-        for reason in ROLLUP_CACHE_MISS_REASONS {
-            PROMQL_ROLLUP_CACHE_MISSES.with_label_values(&[reason]);
         }
         for result in ROLLUP_CACHE_FILL_RESULTS {
             PROMQL_ROLLUP_CACHE_FILLS.with_label_values(&[result]);
@@ -272,11 +238,7 @@ mod tests {
         for reason in ROLLUP_CACHE_BYPASS_REASONS {
             PROMQL_ROLLUP_CACHE_BYPASSES.with_label_values(&[reason]);
         }
-        // Reading the unlabeled metrics registers them; their values are what the
-        // last fill or reset left them at, which no test here changes.
         let _ = PROMQL_ROLLUP_CACHE_RESETS.get();
-        let _ = PROMQL_ROLLUP_CACHE_ENTRIES.get();
-        let _ = PROMQL_ROLLUP_CACHE_BYTES.get();
 
         let families = prometheus::gather();
         for (name, label, values) in [
@@ -284,11 +246,6 @@ mod tests {
                 "greptime_frontend_promql_rollup_cache_lookups_total",
                 "outcome",
                 &ROLLUP_CACHE_LOOKUP_OUTCOMES[..],
-            ),
-            (
-                "greptime_frontend_promql_rollup_cache_misses_total",
-                "reason",
-                &ROLLUP_CACHE_MISS_REASONS[..],
             ),
             (
                 "greptime_frontend_promql_rollup_cache_fills_total",
@@ -307,27 +264,12 @@ mod tests {
             assert_eq!(sorted(values), label_values(family, label), "{name}");
         }
 
-        for (name, metric_type) in [
-            (
-                "greptime_frontend_promql_rollup_cache_resets_total",
-                MetricType::COUNTER,
-            ),
-            (
-                "greptime_frontend_promql_rollup_cache_entries",
-                MetricType::GAUGE,
-            ),
-            (
-                "greptime_frontend_promql_rollup_cache_bytes",
-                MetricType::GAUGE,
-            ),
-        ] {
-            let family = family(&families, name);
-            assert_eq!(metric_type, family.get_field_type(), "{name}");
-            assert_eq!(1, family.get_metric().len(), "{name} is one series");
-            assert!(
-                family.get_metric()[0].get_label().is_empty(),
-                "{name} is unlabeled"
-            );
-        }
+        let resets = family(
+            &families,
+            "greptime_frontend_promql_rollup_cache_resets_total",
+        );
+        assert_eq!(MetricType::COUNTER, resets.get_field_type());
+        assert_eq!(1, resets.get_metric().len());
+        assert!(resets.get_metric()[0].get_label().is_empty());
     }
 }

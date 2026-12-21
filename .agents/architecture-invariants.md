@@ -27,6 +27,12 @@ vice versa.
 - Use `#[serde(default)]` for newly optional data and `#[serde(alias)]` for a
   compatible rename. Do not reset or reuse versions within one persisted
   history.
+- Distributed rolling upgrades proceed in the order `metasrv -> datanode -> frontend`.
+  During an upgrade, a newer `metasrv` coexists with older `datanode`s and
+  `frontend`s, and a newer `datanode` coexists with older `frontend`s; `frontend`
+  upgrades last and may rely on `metasrv` and `datanode` already running the new
+  version (`new frontend -> old datanode/metasrv` is not a supported rolling-upgrade
+  state unless a feature explicitly documents otherwise).
 - When a change touches a persisted or wire format, add a case to the
   compatibility test suite. Follow [`tests/compatibility/README.md`](../tests/compatibility/README.md)
   and [`tests/compatibility/AGENTS.md`](../tests/compatibility/AGENTS.md). The

@@ -24,7 +24,7 @@ excludes = [
     # copied sources
     "src/common/base/src/readable_size.rs",
     "src/common/base/src/secrets.rs",
-    "src/servers/src/repeated_field.rs",
+    "src/servers-api/src/repeated_field.rs",
     "src/servers/src/http/test_helpers.rs",
     # enterprise: Apache-2.0 header is NOT applied to these. They are governed by
     # the GreptimeDB Enterprise License and checked via `licenserc-enterprise.toml`.
@@ -42,17 +42,6 @@ excludes = [
     "src/sql/src/parsers/create_parser/trigger.rs",
     "src/sql/src/parsers/show_parser/trigger.rs",
     "src/mito2/src/extension.rs",
-    "src/mito2/src/engine/table_compaction.rs",
-    "src/mito2/src/engine/table_compaction/output.rs",
-    "src/mito2/src/engine/table_compaction/tests.rs",
-    "src/mito2/src/worker/handle_table_compaction.rs",
-    "src/mito2/src/compaction/multi_region.rs",
-    "src/mito2/src/compaction/multi_region/source.rs",
-    "src/mito2/src/compaction/multi_region/memory.rs",
-    "src/mito2/src/compaction/multi_region/worker.rs",
-    "src/mito2/src/compaction/multi_region/writer.rs",
-    "src/mito2/src/compaction/multi_region/tests.rs",
-    "src/mito2/src/sst/upload/buffered.rs",
     "src/common/function/src/admin/purge_table.rs",
     "src/catalog/src/system_schema/information_schema/recycle_bin.rs",
     "src/common/meta/src/ddl/purge_dropped_table.rs",

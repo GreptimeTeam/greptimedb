@@ -32,7 +32,6 @@ pub(crate) struct JsonPathMatchFunction {
 impl Default for JsonPathMatchFunction {
     fn default() -> Self {
         Self {
-            // TODO(LFC): Use a more clear type here instead of "Binary" for Json input, once we have a "Json" type.
             signature: helper::one_of_sigs2(
                 vec![DataType::Binary, DataType::BinaryView],
                 vec![DataType::Utf8, DataType::Utf8View],

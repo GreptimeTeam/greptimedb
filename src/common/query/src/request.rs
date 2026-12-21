@@ -21,15 +21,16 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use api::v1::region::RegionRequestHeader;
-use datafusion::arrow::array::{Array, ArrayRef, StringArray};
-use datafusion::execution::TaskContext;
-use datafusion::physical_expr::expressions::{Column, InListExpr, Literal};
-use datafusion::physical_expr::{conjunction, split_conjunction};
-use datafusion::physical_plan::joins::HashTableLookupExpr;
-use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
+use datafusion_common::arrow::array::{Array, ArrayRef, StringArray};
+use datafusion_common::arrow::datatypes::Schema;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_common::{DataFusionError, Result as DataFusionResult, ScalarValue};
+use datafusion_execution::TaskContext;
 use datafusion_expr::LogicalPlan;
+use datafusion_physical_expr::expressions::{Column, InListExpr, Literal};
+use datafusion_physical_expr::{conjunction, split_conjunction};
+use datafusion_physical_plan::joins::HashTableLookupExpr;
+use datafusion_physical_plan::{ExecutionPlan, PhysicalExpr};
 use datafusion_proto::physical_plan::from_proto::parse_physical_expr;
 use datafusion_proto::physical_plan::to_proto::{
     serialize_physical_expr, serialize_physical_expr_with_converter,
@@ -232,7 +233,7 @@ impl DynFilterPayload {
     pub fn decode_datafusion_expr(
         &self,
         task_ctx: &TaskContext,
-        input_schema: &datafusion::arrow::datatypes::Schema,
+        input_schema: &Schema,
         max_payload_bytes: usize,
     ) -> DataFusionResult<Arc<dyn PhysicalExpr>> {
         let Self::Datafusion(bytes) = self;
@@ -419,7 +420,7 @@ impl PhysicalProtoConverterExtension for BoundedPhysicalExprEncoder {
     fn proto_to_physical_expr(
         &self,
         proto: &PhysicalExprNode,
-        input_schema: &datafusion::arrow::datatypes::Schema,
+        input_schema: &Schema,
         ctx: &PhysicalPlanDecodeContext<'_>,
     ) -> DataFusionResult<Arc<dyn PhysicalExpr>> {
         DefaultPhysicalProtoConverter {}.proto_to_physical_expr(proto, input_schema, ctx)
@@ -697,7 +698,7 @@ fn utf8_list_literals(values: &ArrayRef, max_values: usize) -> Option<Vec<Arc<dy
 pub(crate) fn decode_physical_expr_from_bytes(
     bytes: &[u8],
     task_ctx: &TaskContext,
-    input_schema: &datafusion::arrow::datatypes::Schema,
+    input_schema: &Schema,
     max_payload_bytes: usize,
 ) -> DataFusionResult<Arc<dyn PhysicalExpr>> {
     validate_payload_size(bytes.len(), max_payload_bytes).map_err(DataFusionError::from)?;
@@ -822,7 +823,7 @@ fn validate_supported_payload_expr(expr: &Arc<dyn PhysicalExpr>) -> DataFusionRe
 /// schema inconsistency that should be surfaced loudly.
 fn validate_decoded_payload_expr(
     expr: &Arc<dyn PhysicalExpr>,
-    input_schema: &datafusion::arrow::datatypes::Schema,
+    input_schema: &Schema,
 ) -> DataFusionResult<()> {
     expr.apply(|node| {
         if let Some(column) = node.downcast_ref::<Column>() {
@@ -903,6 +904,13 @@ pub struct QueryRequest {
 
     /// The form of the query: a logical plan.
     pub plan: LogicalPlan,
+
+    /// An optional pre-encoded Substrait payload for [`Self::plan`].
+    ///
+    /// The materialized-broadcast path encodes the completed plan once and reuses the
+    /// bytes for every region request. The bytes must correspond to `plan`; the logical
+    /// form stays available for in-process routes that inject sources into it.
+    pub prepared_plan: Option<bytes::Bytes>,
 }
 
 /// First node of type `T` anywhere in `expr`.
@@ -932,7 +940,7 @@ fn has_expr<T: PhysicalExpr>(expr: &Arc<dyn PhysicalExpr>) -> bool {
 #[cfg(test)]
 fn decode(
     expr: &Arc<dyn PhysicalExpr>,
-    schema: &Arc<datafusion::arrow::datatypes::Schema>,
+    schema: &Arc<Schema>,
     max_payload_bytes: usize,
 ) -> Arc<dyn PhysicalExpr> {
     DynFilterPayload::from_datafusion_expr(expr, max_payload_bytes)

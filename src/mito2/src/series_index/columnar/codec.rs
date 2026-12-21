@@ -14,8 +14,11 @@
 
 //! Bounded, explicit wire codecs. Encoding and compression have independent IDs.
 
-use std::collections::HashMap;
-use std::io::Read;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::hash::BuildHasher;
+
+use hashbrown::{DefaultHashBuilder, HashTable};
 
 use crate::error::Result;
 use crate::series_index::columnar::{invalid, require, unsupported};
@@ -36,36 +39,52 @@ pub(crate) enum Compression {
     Zstd = 1,
 }
 
-pub(crate) fn checksum(bytes: &[u8]) -> u64 {
-    twox_hash::XxHash64::oneshot(0, bytes)
-}
-
 pub(crate) fn compress(bytes: &[u8], compression: Compression, level: i32) -> Result<Vec<u8>> {
     match compression {
         Compression::None => Ok(bytes.to_vec()),
-        Compression::Zstd => zstd::stream::encode_all(bytes, level)
-            .map_err(|e| invalid(format!("series compression: {e}"))),
+        Compression::Zstd => {
+            let encode = || -> std::io::Result<Vec<u8>> {
+                // Level 1 matches ColumnarSeriesFormat::default().zstd_level.
+                // Other levels must not reuse a compressor configured for level 1.
+                if level != 1 || bytes.len() > REUSABLE_INPUT_BYTES {
+                    let mut encoder = zstd::stream::Encoder::new(Vec::new(), level)?;
+                    encoder.include_checksum(false)?;
+                    encoder.set_pledged_src_size(Some(bytes.len() as u64))?;
+                    std::io::copy(&mut &bytes[..], &mut encoder)?;
+                    return encoder.finish();
+                }
+
+                let mut encoder = match ENCODER.take() {
+                    Some(encoder) => encoder,
+                    None => {
+                        let encoder = zstd::bulk::Compressor::new(level)?;
+                        #[cfg(test)]
+                        ENCODERS_BUILT.set(ENCODERS_BUILT.get() + 1);
+                        encoder
+                    }
+                };
+                let frame = encoder.compress(bytes)?;
+                ENCODER.set(Some(encoder));
+                Ok(frame)
+            };
+            let mut frame = encode().map_err(|e| invalid(format!("series compression: {e}")))?;
+            // Queued frames can outlive the block. Release unused compression capacity.
+            frame.shrink_to_fit();
+            Ok(frame)
+        }
     }
 }
 
+/// Returns an owned payload while sharing the thread's decompression context.
 pub(crate) fn decompress(bytes: &[u8], compression: u16, decoded: usize) -> Result<Vec<u8>> {
-    let output = match compression {
-        0 => bytes.to_vec(),
-        1 => {
-            let decoder = zstd::stream::read::Decoder::with_buffer(bytes)
-                .map_err(|e| invalid(format!("series zstd header: {e}")))?;
-            let mut output = Vec::new();
-            // Never let a frame's claimed size control allocation or output growth.
-            decoder
-                .take(decoded as u64 + 1)
-                .read_to_end(&mut output)
-                .map_err(|e| invalid(format!("series decompression: {e}")))?;
-            output
-        }
-        id => return Err(unsupported(format!("series compression {id}"))),
-    };
-    require(output.len() == decoded, "series decoded length mismatch")?;
-    Ok(output)
+    let mut decoder = PayloadDecoder::default();
+    let payload = decoder.decompress(bytes, compression, decoded)?;
+    // Raw payloads borrow the input. A fresh decoder's output holds exactly one decoded frame.
+    if compression == 0 {
+        Ok(payload.to_vec())
+    } else {
+        Ok(decoder.output)
+    }
 }
 
 /// Output scratch a released decoder keeps: the next block of the same stream reuses the
@@ -78,42 +97,52 @@ pub(crate) const RELEASED_OUTPUT_BYTES: usize = 64 * 1024;
 /// frame declares before any window cap applies (a 13-byte legacy frame can ask for megabytes). The
 /// writer emits modern frames only, so anything else is malformed input rather than a compatibility
 /// requirement, and it is refused before it reaches the decoder.
-const MODERN_FRAME_MAGIC: &[u8] = &[0x28, 0xB5, 0x2F, 0xFD];
+pub(crate) const MODERN_FRAME_MAGIC: &[u8] = &[0x28, 0xB5, 0x2F, 0xFD];
+
+/// Retain one small, idle decompressor per thread. A one-shot decode normally needs only the
+/// context's fixed workspace, since it writes into the caller's output buffer.
+const RETAINED_CONTEXT_BYTES: usize = 256 * 1024;
+
+// Only reuse the default level for small columns to bound retained workspace.
+pub(super) const REUSABLE_INPUT_BYTES: usize = 256 * 1024;
+
+std::thread_local! {
+    static ENCODER: Cell<Option<zstd::bulk::Compressor<'static>>> = const { Cell::new(None) };
+    static PAYLOAD_CONTEXT: RefCell<Option<zstd::zstd_safe::DCtx<'static>>> =
+        const { RefCell::new(None) };
+}
 
 #[cfg(test)]
 std::thread_local! {
-    /// Decompression contexts this thread has built. A stream must build one and reuse it for
-    /// every block it decodes, which nothing observable outside that stream shows, so tests
-    /// count the allocations directly. The counter is thread-local because a current-thread
-    /// runtime polls a stream on one thread and a decoder never moves between streams.
-    static CONTEXTS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Compression contexts created on the current test thread.
+    static ENCODERS_BUILT: Cell<usize> = const { Cell::new(0) };
+    /// Decompression contexts created on the current test thread.
+    static CONTEXTS_BUILT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Test-only: compression contexts this thread has built so far.
+#[cfg(test)]
+pub(crate) fn encoders_built() -> usize {
+    ENCODERS_BUILT.get()
 }
 
 /// Test-only: decompression contexts this thread has built so far.
 #[cfg(test)]
 pub(crate) fn contexts_built() -> usize {
-    CONTEXTS_BUILT.with(std::cell::Cell::get)
+    CONTEXTS_BUILT.with(Cell::get)
 }
 
-/// Scratch state for synchronous decoding of one sample block's columns.
-/// The caller reserves decoded column memory before allocating this output buffer.
-/// A stream owns one decoder and reuses it for every block it reads; no buffer or context is
-/// shared with another stream or retained in a cache.
+/// Output scratch for decoding series and sample payloads. The decompression context is
+/// borrowed synchronously from the active thread, so an idle stream never pins a context.
 #[derive(Default)]
 pub(crate) struct PayloadDecoder {
-    context: Option<zstd::zstd_safe::DCtx<'static>>,
     output: Vec<u8>,
 }
 
 impl PayloadDecoder {
-    /// Releases the decompression context and any scratch above [`RELEASED_OUTPUT_BYTES`].
-    ///
-    /// A stream calls this before it waits for I/O that does not need the decoder: the context is
-    /// its only sizeable state, and the next compressed block builds it again. A modest output
-    /// buffer survives, so consecutive blocks of one stream still share it.
+    /// Releases scratch above [`RELEASED_OUTPUT_BYTES`] before waiting for the remaining columns.
     pub(crate) fn release(&mut self) {
-        self.context = None;
-        self.output.clear();
+        self.output.truncate(RELEASED_OUTPUT_BYTES);
         self.output.shrink_to(RELEASED_OUTPUT_BYTES);
     }
 
@@ -146,35 +175,35 @@ impl PayloadDecoder {
                     zstd::zstd_safe::find_frame_compressed_size(bytes).ok() == Some(bytes.len()),
                     "series payload is not one zstd frame",
                 )?;
-                let context = match self.context {
-                    Some(ref mut context) => context,
-                    None => {
-                        let created = zstd::zstd_safe::DCtx::try_create()
-                            .ok_or_else(|| invalid("cannot allocate series decoder context"))?;
-                        #[cfg(test)]
-                        CONTEXTS_BUILT.with(|built| built.set(built.get() + 1));
-                        self.context.insert(created)
+                // The validated metadata length bounds the destination, even if the reused
+                // allocation is larger or the frame declares a different decoded size.
+                if decoded > self.output.len() {
+                    self.output
+                        .try_reserve_exact(decoded - self.output.len())
+                        .map_err(|e| invalid(format!("series decode allocation: {e}")))?;
+                    self.output.resize(decoded, 0);
+                }
+                let output = &mut self.output[..decoded];
+                let written = PAYLOAD_CONTEXT.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    let context = match slot.as_mut() {
+                        Some(context) => context,
+                        None => {
+                            let created = zstd::zstd_safe::DCtx::try_create()
+                                .ok_or_else(|| invalid("cannot allocate series decoder context"))?;
+                            #[cfg(test)]
+                            CONTEXTS_BUILT.with(|built| built.set(built.get() + 1));
+                            slot.insert(created)
+                        }
+                    };
+                    let result = context.decompress(output, bytes);
+                    if context.sizeof() > RETAINED_CONTEXT_BYTES {
+                        *slot = None;
                     }
-                };
-                // Reset even after a previous corrupt, truncated, or oversized frame.
-                context
-                    .reset(zstd::zstd_safe::ResetDirective::SessionOnly)
-                    .map_err(|e| invalid(format!("series decoder reset: {e}")))?;
-                self.output.clear();
-                // The bounded, validated metadata length controls the allocation,
-                // never the frame's claimed size. One extra byte detects overflow.
-                self.output
-                    .try_reserve_exact(decoded + 1)
-                    .map_err(|e| invalid(format!("series decode allocation: {e}")))?;
-                zstd::stream::read::Decoder::with_context(bytes, context)
-                    .take(decoded as u64 + 1)
-                    .read_to_end(&mut self.output)
-                    .map_err(|e| invalid(format!("series decompression: {e}")))?;
-                require(
-                    self.output.len() == decoded,
-                    "series decoded length mismatch",
-                )?;
-                Ok(&self.output)
+                    result.map_err(|e| invalid(format!("series decompression: {e}")))
+                })?;
+                require(written == decoded, "series decoded length mismatch")?;
+                Ok(output)
             }
             id => Err(unsupported(format!("series compression {id}"))),
         }
@@ -184,10 +213,6 @@ impl PayloadDecoder {
 /// Test-only views of the decoder's scratch, so a test can assert what a release gives back.
 #[cfg(test)]
 impl PayloadDecoder {
-    pub(crate) fn holds_context(&self) -> bool {
-        self.context.is_some()
-    }
-
     pub(crate) fn retained_output_bytes(&self) -> usize {
         self.output.capacity()
     }
@@ -234,8 +259,13 @@ impl<'a> Cursor<'a> {
         self.offset = end;
         Ok(result)
     }
+    #[inline(always)]
     pub(crate) fn u8(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
+        let Some(&byte) = self.bytes.get(self.offset) else {
+            return Err(invalid("truncated series payload"));
+        };
+        self.offset += 1;
+        Ok(byte)
     }
     pub(crate) fn u16(&mut self) -> Result<u16> {
         let b = self.take(2)?;
@@ -254,11 +284,9 @@ impl<'a> Cursor<'a> {
     pub(crate) fn length(&mut self) -> Result<usize> {
         usize::try_from(self.u64()?).map_err(|_| invalid("series length exceeds address space"))
     }
-    pub(crate) fn string(&mut self) -> Result<String> {
+    pub(crate) fn string(&mut self) -> Result<&'a str> {
         let len = self.length()?;
-        std::str::from_utf8(self.take(len)?)
-            .map(str::to_owned)
-            .map_err(|_| invalid("invalid series UTF-8"))
+        std::str::from_utf8(self.take(len)?).map_err(|_| invalid("invalid series UTF-8"))
     }
     pub(crate) fn varint(&mut self) -> Result<u64> {
         let mut value = 0;
@@ -309,39 +337,137 @@ pub(crate) struct Dictionary {
     pub(crate) codes: Vec<u32>,
 }
 
-pub(crate) fn encode_dictionary(values: &[Option<&str>]) -> Result<Vec<u8>> {
-    let mut lookup: HashMap<&str, u32> = HashMap::new();
-    let mut dictionary = Vec::new();
-    put_u64(&mut dictionary, 0); // patched with the entry count below
-    dictionary.push(0); // slot zero is always null
-    let mut codes = Vec::new();
-    for value in values {
-        let code = match value {
-            None => 0,
-            Some(value) => {
-                if let Some(code) = lookup.get(value) {
-                    *code
-                } else {
-                    let code = u32::try_from(lookup.len() + 1)
-                        .map_err(|_| invalid("too many dictionary entries"))?;
-                    lookup.insert(value, code);
-                    dictionary.push(1);
-                    put_string(&mut dictionary, value);
-                    code
+/// A tag dictionary for one series block. Codes are emitted in row order.
+/// Missing values consume a single zero byte and need no per-row lookup.
+#[derive(Default)]
+pub(super) struct DictionaryBuilder {
+    lookup: HashTable<DictionaryEntry>,
+    hasher: DefaultHashBuilder,
+    entries: Vec<u8>,
+    codes: Vec<u8>,
+    rows: usize,
+    present: usize,
+}
+
+impl DictionaryBuilder {
+    /// The writer visits each tag at most once per row. The block row limit
+    /// bounds both the number of dictionary entries and the code width.
+    pub(super) fn append(&mut self, row: usize, value: &str) -> u32 {
+        let entries = &mut self.entries;
+        let hasher = &self.hasher;
+        let hash = hasher.hash_one(value.as_bytes());
+        let matches = |entry: &DictionaryEntry| entry.bytes(entries) == value.as_bytes();
+        // HashTable::entry reserves before probing. A hit in a full table
+        // should not grow the allocation retained across blocks.
+        if self.lookup.len() == self.lookup.capacity()
+            && let Some(entry) = self.lookup.find(hash, matches)
+        {
+            let code = entry.code;
+            self.append_code(row, code);
+            return code;
+        }
+        let next = self.lookup.len() as u32 + 1;
+        let code = self
+            .lookup
+            .entry(hash, matches, |entry| hasher.hash_one(entry.bytes(entries)))
+            .or_insert_with(|| {
+                entries.push(1);
+                put_string(entries, value);
+                DictionaryEntry {
+                    start: entries.len() - value.len(),
+                    end: entries.len(),
+                    code: next,
                 }
-            }
+            })
+            .get()
+            .code;
+        self.append_code(row, code);
+        code
+    }
+
+    /// Appends a non-null code returned by `append` since the last `clear`.
+    pub(crate) fn append_code(&mut self, row: usize, code: u32) {
+        debug_assert!(row >= self.rows);
+        debug_assert!(code > 0 && code as usize <= self.lookup.len());
+        self.codes.resize(self.codes.len() + row - self.rows, 0);
+        put_varint(&mut self.codes, u64::from(code));
+        self.rows = row + 1;
+        self.present += 1;
+    }
+
+    pub(super) fn null_count(&self, rows: usize) -> usize {
+        rows - self.present
+    }
+
+    pub(super) fn bounds(&self) -> Result<Option<(&str, &str)>> {
+        let mut values = self.lookup.iter().map(|entry| entry.bytes(&self.entries));
+        let Some(first) = values.next() else {
+            return Ok(None);
         };
-        put_varint(&mut codes, u64::from(code));
+        let (min, max) = values.fold((first, first), |(min, max), value| {
+            (min.min(value), max.max(value))
+        });
+        Ok(Some((
+            std::str::from_utf8(min).map_err(|_| invalid("invalid series UTF-8"))?,
+            std::str::from_utf8(max).map_err(|_| invalid("invalid series UTF-8"))?,
+        )))
+    }
+
+    pub(super) fn encode(&self, rows: usize, out: &mut Vec<u8>) -> Result<()> {
+        // Entry count and the mandatory null entry precede the non-null entries.
+        let len = size_of::<u64>() + 1 + self.entries.len();
+        let trailing = rows - self.rows;
         require(
-            dictionary.len() + codes.len() <= COLUMN_LIMIT,
+            len + self.codes.len() + trailing <= COLUMN_LIMIT,
             "series dictionary exceeds chunk limit",
         )?;
+        out.clear();
+        put_varint(out, len as u64);
+        put_u64(out, self.lookup.len() as u64 + 1);
+        out.push(0);
+        out.extend_from_slice(&self.entries);
+        out.extend_from_slice(&self.codes);
+        out.resize(out.len() + trailing, 0);
+        Ok(())
     }
-    dictionary[..8].copy_from_slice(&((lookup.len() + 1) as u64).to_le_bytes());
+
+    pub(super) fn clear(&mut self) {
+        self.lookup.clear();
+        self.entries.clear();
+        self.codes.clear();
+        self.rows = 0;
+        self.present = 0;
+    }
+
+    pub(super) fn capacity_bytes(&self) -> usize {
+        self.entries.capacity() + self.codes.capacity() + self.lookup.allocation_size()
+    }
+}
+
+/// A string in the append-only dictionary. Offsets stay valid when the byte
+/// buffer reallocates, and the lookup is cleared before the bytes are reused.
+struct DictionaryEntry {
+    start: usize,
+    end: usize,
+    code: u32,
+}
+
+impl DictionaryEntry {
+    fn bytes<'a>(&self, entries: &'a [u8]) -> &'a [u8] {
+        &entries[self.start..self.end]
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn encode_dictionary(values: &[Option<&str>]) -> Result<Vec<u8>> {
+    let mut builder = DictionaryBuilder::default();
+    for (row, value) in values.iter().enumerate() {
+        if let Some(value) = value {
+            builder.append(row, value);
+        }
+    }
     let mut out = Vec::new();
-    put_varint(&mut out, dictionary.len() as u64);
-    out.extend(dictionary);
-    out.extend(codes);
+    builder.encode(values.len(), &mut out)?;
     Ok(out)
 }
 
@@ -349,40 +475,77 @@ pub(crate) fn decode_dictionary(bytes: &[u8], count: usize) -> Result<Dictionary
     let mut cursor = Cursor::new(bytes);
     let length =
         usize::try_from(cursor.varint()?).map_err(|_| invalid("dictionary length overflow"))?;
-    let mut dictionary = Cursor::new(cursor.take(length)?);
-    let entries = dictionary.length()?;
-    require(
-        entries > 0 && entries <= dictionary.remaining(),
-        "invalid dictionary count",
-    )?;
+    let dictionary = cursor.take(length)?;
     require(
         count <= cursor.remaining(),
         "dictionary code count exceeds payload",
     )?;
-    let mut values = Vec::new();
-    let mut unique = std::collections::HashSet::new();
-    for index in 0..entries {
-        let present = dictionary.u8()?;
-        if index == 0 {
-            require(present == 0, "dictionary slot zero must be null")?;
-            values.push(None);
-        } else {
-            require(present == 1, "nonzero dictionary slot must be present")?;
-            let value = dictionary.string()?;
-            require(unique.insert(value.clone()), "duplicate dictionary value")?;
-            values.push(Some(value));
-        }
-    }
-    dictionary.end()?;
+    let values = decode_dictionary_values(dictionary, count)?;
     let mut codes = Vec::with_capacity(count);
     for _ in 0..count {
         let code = cursor.varint()?;
         require(
-            code < entries as u64 && code <= u32::MAX as u64,
+            code < values.len() as u64 && code <= u32::MAX as u64,
             "invalid dictionary code",
         )?;
         codes.push(code as u32);
     }
     cursor.end()?;
     Ok(Dictionary { values, codes })
+}
+
+fn decode_dictionary_values(bytes: &[u8], rows: usize) -> Result<Vec<Option<String>>> {
+    let mut dictionary = Cursor::new(bytes);
+    let entries = dictionary.length()?;
+    require(entries > 0, "invalid dictionary count")?;
+    require(dictionary.u8()? == 0, "dictionary slot zero must be null")?;
+    // After the null slot, even an empty string needs a presence byte and a u64 length.
+    let string_count = entries - 1;
+    require(
+        string_count <= rows && string_count <= dictionary.remaining() / (1 + size_of::<u64>()),
+        "invalid dictionary count",
+    )?;
+    let mut values = Vec::with_capacity(entries);
+    values.push(None);
+    let mut unique = HashSet::with_capacity(string_count);
+    for _ in 0..string_count {
+        require(
+            dictionary.u8()? == 1,
+            "nonzero dictionary slot must be present",
+        )?;
+        let value = dictionary.string()?;
+        require(unique.insert(value), "duplicate dictionary value")?;
+        values.push(Some(value.to_owned()));
+    }
+    dictionary.end()?;
+    Ok(values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_value_does_not_grow_full_dictionary() {
+        let mut builder = DictionaryBuilder::default();
+        builder.append(0, "first");
+        let capacity = builder.lookup.capacity();
+        for row in 1..capacity {
+            builder.append(row, &row.to_string());
+        }
+        assert_eq!(builder.lookup.len(), capacity);
+        assert_eq!(builder.append(capacity, "first"), 1);
+        assert_eq!(builder.lookup.capacity(), capacity);
+        assert_eq!(builder.append(capacity + 1, "new"), capacity as u32 + 1);
+        assert!(builder.lookup.capacity() > capacity);
+    }
+
+    #[test]
+    fn invalid_dictionary_bound_is_an_error() {
+        let mut builder = DictionaryBuilder::default();
+        builder.append(0, "a");
+        builder.append(1, "b");
+        *builder.entries.last_mut().unwrap() = 0xff;
+        assert!(builder.bounds().is_err());
+    }
 }

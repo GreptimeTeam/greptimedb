@@ -29,6 +29,7 @@ mod region_info;
 pub mod region_peers;
 mod region_statistics;
 pub mod schemata;
+mod session_variables;
 mod ssts;
 pub mod statistics;
 mod table_constraints;
@@ -60,6 +61,7 @@ use lazy_static::lazy_static;
 use paste::paste;
 use process_list::InformationSchemaProcessList;
 use region_info::InformationSchemaRegionInfo;
+use session::context::QueryContextRef;
 use store_api::compaction_task::CompactionTaskEntry;
 use store_api::metric_engine_consts::{
     MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING, PRIMARY_KEY_ENCODING,
@@ -68,11 +70,14 @@ use store_api::region_info::RegionInfoEntry;
 use store_api::sst_entry::{ManifestSstEntry, PuffinIndexMetaEntry, StorageSstEntry};
 use store_api::storage::ScanRequest;
 use table::TableRef;
+use table::metadata::FilterPushDownType;
 use table::requests::{SEMANTIC_TABLE_SCOPE, TableOptions};
 pub use table_names::*;
 use views::InformationSchemaViews;
 
 use self::columns::InformationSchemaColumns;
+use self::session_variables::InformationSchemaSessionVariables;
+pub use self::session_variables::{QueryOptionValueProvider, QueryOptionValueProviderRef};
 use crate::CatalogManager;
 use crate::error::Error;
 use crate::process_manager::ProcessManagerRef;
@@ -96,6 +101,10 @@ use crate::system_schema::information_schema::table_semantics::InformationSchema
 use crate::system_schema::information_schema::tables::InformationSchemaTables;
 use crate::system_schema::memory_table::MemoryTable;
 pub(crate) use crate::system_schema::predicate::Predicates;
+use crate::system_schema::utils::query_option_value_provider;
+use crate::system_schema::visibility::{
+    MetadataResource, bind_caller_scan, project_listing, restrict_resource_table,
+};
 use crate::system_schema::{SystemSchemaProvider, SystemTable, build_system_table};
 
 const DENSE_PRIMARY_KEY_ENCODING: &str = "dense";
@@ -136,6 +145,7 @@ lazy_static! {
         TABLE_PRIVILEGES,
         GLOBAL_STATUS,
         SESSION_STATUS,
+        SESSION_VARIABLES,
         PLUGINS,
         USER_PRIVILEGES,
         PROCESSLIST,
@@ -227,15 +237,14 @@ impl InformationSchemaProvider {
             return Some(factory.make_information_table(req));
         }
 
+        if let Some(factory) = metadata_listing(name) {
+            return Some(factory(
+                self.catalog_name.clone(),
+                self.catalog_manager.clone(),
+                None,
+            ));
+        }
         match name.to_ascii_lowercase().as_str() {
-            TABLES => Some(Arc::new(InformationSchemaTables::new(
-                self.catalog_name.clone(),
-                self.catalog_manager.clone(),
-            )) as _),
-            COLUMNS => Some(Arc::new(InformationSchemaColumns::new(
-                self.catalog_name.clone(),
-                self.catalog_manager.clone(),
-            )) as _),
             ENGINES => setup_memory_table!(ENGINES, PublicGlobal),
             COLUMN_PRIVILEGES => setup_memory_table!(COLUMN_PRIVILEGES, Global),
             COLUMN_STATISTICS => setup_memory_table!(COLUMN_STATISTICS, Global),
@@ -264,10 +273,6 @@ impl InformationSchemaProvider {
                 self.catalog_name.clone(),
                 self.catalog_manager.clone(),
             )) as _),
-            SCHEMATA => Some(Arc::new(InformationSchemaSchemata::new(
-                self.catalog_name.clone(),
-                self.catalog_manager.clone(),
-            )) as _),
             PARTITIONS => Some(Arc::new(InformationSchemaPartitions::new(
                 self.catalog_name.clone(),
                 self.catalog_manager.clone(),
@@ -285,10 +290,6 @@ impl InformationSchemaProvider {
                 self.catalog_manager.clone(),
             )) as _),
             CLUSTER_INFO => Some(Arc::new(InformationSchemaClusterInfo::new(
-                self.catalog_manager.clone(),
-            )) as _),
-            VIEWS => Some(Arc::new(InformationSchemaViews::new(
-                self.catalog_name.clone(),
                 self.catalog_manager.clone(),
             )) as _),
             FLOWS => Some(Arc::new(InformationSchemaFlows::new(
@@ -342,9 +343,6 @@ impl InformationSchemaProvider {
             _ => None,
         }
     }
-}
-
-impl InformationSchemaProvider {
     pub fn new(
         catalog_name: String,
         catalog_manager: Weak<dyn CatalogManager>,
@@ -421,23 +419,112 @@ impl InformationSchemaProvider {
         self.tables = table_names
             .into_iter()
             .map(|name| {
-                let table = self.information_table(name).expect(name);
-                let options = TableOptions {
-                    extra_options: HashMap::from([(
-                        SEMANTIC_TABLE_SCOPE.to_string(),
-                        table.scope().as_str().to_string(),
-                    )]),
-                    ..Default::default()
-                };
-                let table = build_system_table(
-                    self.catalog_name.clone(),
-                    INFORMATION_SCHEMA_NAME,
-                    table,
-                    options,
-                );
+                let table = self.build_table(name, None).expect(name);
                 (name.to_string(), table)
             })
             .collect();
+    }
+
+    fn build_table(&self, name: &str, query_ctx: Option<QueryContextRef>) -> Option<TableRef> {
+        let table = self.information_table(name)?;
+        let options = TableOptions {
+            extra_options: HashMap::from([(
+                SEMANTIC_TABLE_SCOPE.to_string(),
+                table.scope().as_str().to_string(),
+            )]),
+            ..Default::default()
+        };
+        let table = build_system_table(
+            self.catalog_name.clone(),
+            INFORMATION_SCHEMA_NAME,
+            table,
+            options,
+        );
+        if let Some(kind) = resource_kind(name) {
+            return Some(restrict_resource_table(
+                table,
+                kind,
+                self.catalog_manager.clone(),
+                query_ctx,
+            ));
+        }
+        if let Some(factory) = metadata_listing(name) {
+            let catalog = self.catalog_name.clone();
+            let catalog_manager = self.catalog_manager.clone();
+            return Some(bind_caller_scan(
+                table,
+                query_ctx,
+                FilterPushDownType::Inexact,
+                move |ctx, mut request| {
+                    let projection = request.projection.take();
+                    let rows = factory(catalog.clone(), catalog_manager.clone(), ctx)
+                        .to_stream(request)?;
+                    project_listing(rows, projection)
+                },
+            ));
+        }
+        Some(table)
+    }
+
+    /// Direct stream scans can use the supplied context. SQL scans take their context from execution.
+    pub fn table_for_query(
+        &self,
+        name: &str,
+        query_ctx: Option<QueryContextRef>,
+    ) -> Option<TableRef> {
+        let shared = self.tables.get(name)?;
+        if query_ctx.is_some()
+            && (metadata_listing(name).is_some() || resource_kind(name).is_some())
+        {
+            self.build_table(name, query_ctx)
+        } else {
+            Some(shared.clone())
+        }
+    }
+}
+
+type MetadataListingFactory =
+    fn(String, Weak<dyn CatalogManager>, Option<QueryContextRef>) -> InformationTableRef;
+
+fn metadata_listing(name: &str) -> Option<MetadataListingFactory> {
+    match name {
+        TABLES => Some(|catalog, manager, ctx| {
+            Arc::new(InformationSchemaTables::with_query_ctx(
+                catalog, manager, ctx,
+            ))
+        }),
+        COLUMNS => Some(|catalog, manager, ctx| {
+            Arc::new(InformationSchemaColumns::with_query_ctx(
+                catalog, manager, ctx,
+            ))
+        }),
+        VIEWS => Some(|catalog, manager, ctx| {
+            Arc::new(InformationSchemaViews::with_query_ctx(
+                catalog, manager, ctx,
+            ))
+        }),
+        SCHEMATA => Some(|catalog, manager, ctx| {
+            Arc::new(InformationSchemaSchemata::with_query_ctx(
+                catalog, manager, ctx,
+            ))
+        }),
+        // Reports the caller's session rather than catalog rows, but needs the
+        // same execution-time context so EXECUTE sees the live session.
+        SESSION_VARIABLES => Some(|_, manager, ctx| {
+            Arc::new(InformationSchemaSessionVariables::new(
+                ctx,
+                query_option_value_provider(&manager),
+            ))
+        }),
+        _ => None,
+    }
+}
+
+fn resource_kind(name: &str) -> Option<MetadataResource> {
+    match name {
+        FLOWS | FLOW_STATISTICS => Some(MetadataResource::Flow),
+        "triggers" | "alerts" => Some(MetadataResource::Trigger),
+        _ => None,
     }
 }
 
@@ -675,6 +762,7 @@ mod tests {
             CHARACTER_SETS,
             COLLATIONS,
             COLLATION_CHARACTER_SET_APPLICABILITY,
+            SESSION_VARIABLES,
             "future_public_table",
         ];
 
@@ -715,7 +803,7 @@ mod tests {
             // An extension replacing a built-in supplies the replacement table's scope.
             let provider = provider.with_extra_table_factories(factories.clone());
             let expected_count =
-                45 + usize::from(with_process_manager) + usize::from(cfg!(feature = "enterprise"))
+                46 + usize::from(with_process_manager) + usize::from(cfg!(feature = "enterprise"))
                     - if catalog == DEFAULT_CATALOG_NAME {
                         0
                     } else {

@@ -20,6 +20,7 @@ pub mod dedup;
 pub mod flat_dedup;
 pub mod flat_merge;
 pub mod flat_projection;
+pub(crate) mod key_order;
 pub mod last_row;
 pub mod projection;
 pub(crate) mod prune;
@@ -29,6 +30,7 @@ pub mod range;
 pub mod range_cache;
 #[cfg(not(feature = "test"))]
 pub(crate) mod range_cache;
+pub(crate) mod read_ahead;
 pub mod read_columns;
 pub mod scan_region;
 pub mod scan_util;

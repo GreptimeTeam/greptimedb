@@ -20,7 +20,7 @@ use common_base::Plugins;
 use common_telemetry::info;
 use common_version::{short_version, verbose_version};
 use datanode::datanode::DatanodeBuilder;
-use datanode::service::DatanodeServiceBuilder;
+use datanode_server::DatanodeServerBuilder;
 use meta_client::MetaClientType;
 use snafu::{OptionExt, ResultExt};
 use tracing_appender::non_blocking::WorkerGuard;
@@ -72,7 +72,7 @@ impl InstanceBuilder {
 
         common_runtime::init_datanode_runtimes(&opts.runtime);
 
-        crate::options::flush_dropped_plugin_warnings();
+        crate::options::flush_deferred_config_diagnostics();
         log_versions(verbose_version(), short_version(), APP_NAME);
         maybe_activate_heap_profile(&dn_opts.memory);
         create_resource_limit_metrics(APP_NAME);
@@ -134,7 +134,7 @@ impl InstanceBuilder {
             .await
             .context(StartDatanodeSnafu)?;
 
-        let services = DatanodeServiceBuilder::new(&self.opts.component)
+        let services = DatanodeServerBuilder::new(&self.opts.component)
             .with_default_grpc_server(&datanode.region_server())
             .enable_http_service()
             .build()

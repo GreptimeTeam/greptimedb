@@ -20,24 +20,25 @@ pub(crate) mod state;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-pub(crate) use state::merge_count_values;
 pub use state::{AccumulatorState, FloatMerger, PartialAggregate, StateField};
 
 use std::cmp::Reverse;
+use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::mem::size_of;
 use std::sync::Arc;
 
 use datafusion::error::{DataFusionError, Result};
-use datatypes::arrow::array::{Float64Array, UInt32Array};
+use datatypes::arrow::array::{Array, Float64Array, UInt32Array};
 use datatypes::series::SeriesLabels;
 use datatypes::series::aggregate_state::{HistogramState, StatePayload};
 use datatypes::series::histogram::{
     CounterResetHint, HistogramBatch, HistogramBatchBuilder, HistogramView,
 };
-use datatypes::series::samples::{SampleRef, Samples, Series, SeriesFields, SeriesSchema};
+use datatypes::series::samples::{
+    DenseSamplesRef, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
+};
 use datatypes::series::time::{GridSpan, TimeAxis};
 
 use crate::functions::kahan_inc;
@@ -45,7 +46,7 @@ use crate::go_format::format_float_f;
 use crate::grid_series::{GridSeriesBuilder, external};
 use crate::histogram_eval::float_histogram::FloatHistogram;
 use crate::histogram_eval::histogram_string;
-use crate::map::{drop_empty_labels, validate_grid_series, validate_scalar};
+use crate::map::{rebuild_labels, validate_grid_series, validate_scalar};
 use crate::range_eval::quantile;
 
 /// Float aggregations without a parameter.
@@ -612,6 +613,11 @@ pub(crate) fn finished_histogram(
     if accumulator.evidence.poisoned {
         return Ok(None);
     }
+    // A fold no add reached has no compensation to add, so it runs that add's layout check on the
+    // value it answers.
+    if accumulator.compensation.is_none() {
+        accumulator.value.check_layout()?;
+    }
     let mut value = match (op, accumulator.mean.as_ref()) {
         (AggregateOp::Avg, Some(mean)) => {
             let mut mean = mean.clone();
@@ -643,11 +649,14 @@ pub(crate) fn finished_histogram(
 
 /// Bytes [`finish_histogram_group`] allocates for one group's result.
 fn histogram_finish_bytes(group: &Group, width: usize) -> usize {
+    // A compensation a fold no add reached does not hold is charged as held, as the fold charges it.
     let payload = group
         .histograms
         .values()
         .fold(0usize, |bytes, accumulator| {
-            bytes.saturating_add(accumulator_bytes(accumulator))
+            bytes
+                .saturating_add(accumulator_bytes(accumulator))
+                .saturating_add(accumulator.pending_compensation_bytes())
         });
     let rows = group.histograms.len();
     let fields = width.saturating_mul(
@@ -987,15 +996,17 @@ impl Grouping<'_> {
 
     /// Prometheus `generateGroupingLabels`; empty values are dropped as absent labels.
     fn apply(self, input: &SeriesLabels) -> Result<SeriesLabels> {
-        let mut metric = input.clone();
         match self {
-            Self::By(labels) => metric.keep_only(labels),
-            Self::Without(labels) => {
-                metric.remove_all(labels);
-                metric.remove("__name__");
+            Self::By(labels) => {
+                let name = if labels.contains(&"__name__") {
+                    input.name().filter(|name| !name.is_empty()).map(Arc::from)
+                } else {
+                    None
+                };
+                rebuild_labels(input, name, |label| labels.contains(&label))
             }
+            Self::Without(labels) => rebuild_labels(input, None, |label| !labels.contains(&label)),
         }
-        drop_empty_labels(&metric)
     }
 }
 
@@ -1128,8 +1139,10 @@ struct Group {
 pub(crate) struct HistogramAccumulator {
     /// The running sum; once an average switched to mean mode, the sum at the switch.
     value: FloatHistogram,
-    /// The compensation of the live value, with its bucket layout. `None` only while
-    /// [`FloatHistogram::kahan_add`] owns it, and once the position is poisoned.
+    /// The compensation of the live value, with its bucket layout. `None` until an add produced
+    /// one, as Prometheus leaves `histogramKahanC` nil, so a fold of one sample answers that
+    /// sample's counts and the sign of a zero `sum`; also `None` while
+    /// [`FloatHistogram::kahan_add`] owns it and once poisoned.
     compensation: Option<FloatHistogram>,
     /// The running mean an average switched to once its sum overflowed; `None` while it still sums.
     mean: Option<FloatHistogram>,
@@ -1197,9 +1210,23 @@ impl Group {
                 field_index,
                 op,
             };
+            let dense = field.dense();
+            if let Some(DenseSamplesRef::Float(values)) = dense
+                && values.null_count() == 0
+            {
+                retained = self.accumulate_dense_float(
+                    &series.time,
+                    values.values(),
+                    fold,
+                    budget,
+                    retained,
+                )?;
+                continue;
+            }
             // The branch is per field, but `finish_histogram_group` refuses a group holding both
             // float and histogram state in any field.
             let folds_histograms = histogram_samples(op) == HistogramSamples::Folded
+                && !matches!(dense, Some(DenseSamplesRef::Float(_)))
                 && field
                     .iter()
                     .any(|sample| matches!(sample, SampleRef::Histogram(_)));
@@ -1256,6 +1283,49 @@ impl Group {
         Ok(retained)
     }
 
+    /// Updates one block slice at a time using the absolute positions of each grid run.
+    fn accumulate_dense_float(
+        &mut self,
+        time: &TimeAxis,
+        values: &[f64],
+        fold: FieldFold,
+        budget: &mut impl FnMut(usize) -> Result<()>,
+        mut retained: usize,
+    ) -> Result<usize> {
+        let words = fold.op.state_words();
+        let point_words = fold.point_words();
+        let field_words = fold.field_index * words;
+        let single_field_sum = fold.width == 1 && fold.op == AggregateOp::Sum;
+        for run in time.runs() {
+            let mut position = run.position;
+            let mut remaining = &values[run.row..run.row + run.len];
+            while !remaining.is_empty() {
+                let offset = position % BLOCK_POINTS;
+                let len = remaining.len().min(BLOCK_POINTS - offset);
+                let (samples, rest) = remaining.split_at(len);
+                let (states, admitted) =
+                    self.block_states(position / BLOCK_POINTS, fold, budget, retained)?;
+                retained = admitted;
+                let run_states = &mut states[offset * point_words..(offset + len) * point_words];
+                if single_field_sum {
+                    let (points, tail) = run_states.as_chunks_mut::<3>();
+                    debug_assert!(tail.is_empty());
+                    for (point, &sample) in points.iter_mut().zip(samples) {
+                        update_sum_state(point, sample);
+                    }
+                } else {
+                    for (point, &sample) in run_states.chunks_exact_mut(point_words).zip(samples) {
+                        FloatState::new(&mut point[field_words..field_words + words], fold.op)
+                            .update(sample);
+                    }
+                }
+                position += len;
+                remaining = rest;
+            }
+        }
+        Ok(retained)
+    }
+
     /// The states of `block`, admitting and allocating it if new, and the retained bytes after.
     /// Admission precedes insertion, so a refusal leaves no block behind.
     fn block_states<'a>(
@@ -1265,27 +1335,20 @@ impl Group {
         budget: &mut impl FnMut(usize) -> Result<()>,
         retained: usize,
     ) -> Result<(&'a mut [f64], usize)> {
-        let new_block = !self.blocks.contains_key(&block);
-        let (states_bytes, backing_delta) = if new_block {
-            (
-                block_bytes(fold.width, fold.op),
-                btree_backing_bytes(self.blocks.len() + 1)
-                    .saturating_sub(btree_backing_bytes(self.blocks.len())),
-            )
-        } else {
-            (0, 0)
-        };
-        let retained = retained
-            .saturating_add(backing_delta)
-            .saturating_add(states_bytes);
-        if new_block {
-            budget(retained)?;
+        let blocks = self.blocks.len();
+        match self.blocks.entry(block) {
+            BTreeEntry::Occupied(entry) => Ok((entry.into_mut().as_mut(), retained)),
+            BTreeEntry::Vacant(entry) => {
+                let backing_delta =
+                    btree_backing_bytes(blocks + 1).saturating_sub(btree_backing_bytes(blocks));
+                let retained = retained
+                    .saturating_add(backing_delta)
+                    .saturating_add(block_bytes(fold.width, fold.op));
+                budget(retained)?;
+                let states = entry.insert(vec![0.0; BLOCK_POINTS * fold.point_words()].into());
+                Ok((states.as_mut(), retained))
+            }
         }
-        let states = self
-            .blocks
-            .entry(block)
-            .or_insert_with(|| vec![0.0; BLOCK_POINTS * fold.point_words()].into_boxed_slice());
-        Ok((&mut states[..], retained))
     }
 }
 
@@ -1348,16 +1411,22 @@ impl Group {
                 .saturating_add(accumulator_bytes(accumulator))
                 .saturating_add(backing));
         }
-        // An add can grow the buckets by at most the sample's payload.
+        // An add can grow the buckets by at most the sample's payload. A compensation the add
+        // allocates is charged as already held, in the retained state and in the copy alike.
         let before = accumulator_bytes(accumulator);
+        let pending = accumulator.pending_compensation_bytes();
         budget(
             retained
                 .saturating_add(before)
+                .saturating_add(pending.saturating_mul(2))
                 .saturating_add(sample.heap_bytes()),
         )?;
         if accumulator.uses_custom_buckets() != sample.uses_custom_buckets() {
+            // Poisoning drops the compensation, so the state releases its bytes.
             accumulator.poison();
-            return Ok(retained);
+            return Ok(retained
+                .saturating_sub(before)
+                .saturating_add(accumulator_bytes(accumulator)));
         }
         match fold.op {
             AggregateOp::Sum => accumulator.fold_sum(&sample)?,
@@ -1371,16 +1440,25 @@ impl Group {
 }
 
 impl HistogramAccumulator {
-    /// A fold of `sample` alone. The compensation must come from `new_compensation`: an
-    /// `empty_like` histogram has no bucket indices for the compensated add.
+    /// A fold of `sample` alone. No add has run, so there is no compensation yet.
     pub(crate) fn from_sample(sample: &FloatHistogram) -> Self {
         Self {
             value: sample.clone(),
-            compensation: Some(sample.new_compensation()),
+            compensation: None,
             mean: None,
             count: 1.0,
             evidence: HistogramEvidence::default(),
         }
+    }
+
+    /// Heap bytes of a compensation with the live value's layout, for a fold that holds none yet:
+    /// what the next add allocates, and what the estimates charge as held. Zero once it holds one or
+    /// is poisoned.
+    pub(crate) fn pending_compensation_bytes(&self) -> usize {
+        if self.compensation.is_some() || self.evidence.poisoned {
+            return 0;
+        }
+        self.mean.as_ref().unwrap_or(&self.value).heap_bytes()
     }
 
     /// Whether the live value (the mean once an average switched) uses custom buckets.
@@ -1470,10 +1548,11 @@ impl HistogramAccumulator {
             AggregateOp::Avg => &self.value,
             op => unreachable!("{op:?} does not fold a histogram payload"),
         };
+        // A fold no add reached exports the identity, which `from_payload` reads back as none.
         let compensation = self
             .compensation
             .clone()
-            .unwrap_or_else(|| value.new_compensation());
+            .unwrap_or_else(|| value.identity_compensation());
         Ok(StatePayload::Histogram(Box::new(HistogramState {
             value: histogram_batch(value)?,
             compensation: histogram_batch(&compensation)?,
@@ -1499,7 +1578,9 @@ impl HistogramAccumulator {
         Ok(Self {
             // The pre-switch sum is not exported, so a switched average holds the mean in both.
             value: value.clone(),
-            compensation: Some(compensation),
+            // A fold no add reached exported the identity; it holds no compensation here either,
+            // so `Final` adds nothing to its value, as `Complete` adds nothing.
+            compensation: (!compensation.is_identity_compensation()).then_some(compensation),
             mean: switched.then_some(value),
             count: payload.count,
             evidence: HistogramEvidence {
@@ -1552,11 +1633,8 @@ impl HistogramAccumulator {
         right: FloatHistogram,
         right_compensation: FloatHistogram,
     ) -> Result<()> {
-        let left_compensation = self
-            .compensation
-            .take()
-            .expect("a folding position keeps its compensation");
-        let (compensation, first) = self.value.kahan_add(&right, Some(left_compensation))?;
+        let left_compensation = self.compensation.take();
+        let (compensation, first) = self.value.kahan_add(&right, left_compensation)?;
         let (compensation, second) = self
             .value
             .kahan_add(&right_compensation, Some(compensation))?;
@@ -1744,9 +1822,7 @@ impl<'a> FloatState<'a> {
                     words[1] = 1.0;
                 }
                 AggregateOp::Sum => {
-                    words[0] = sample;
-                    words[1] = 0.0;
-                    words[2] = 1.0;
+                    update_sum_state(words.first_chunk_mut().unwrap(), sample);
                 }
                 // Prometheus starts the sum of squared deviations at NaN for a non-finite sample.
                 AggregateOp::Stddev | AggregateOp::Stdvar => {
@@ -1766,7 +1842,7 @@ impl<'a> FloatState<'a> {
         }
         match op {
             AggregateOp::Sum => {
-                (words[0], words[1]) = kahan_inc(sample, words[0], words[1]);
+                update_sum_state(words.first_chunk_mut().unwrap(), sample);
             }
             AggregateOp::Avg => update_avg(words, sample),
             AggregateOp::Count => words[0] += 1.0,
@@ -1790,6 +1866,16 @@ impl<'a> FloatState<'a> {
                 words[2] = count;
             }
         }
+    }
+}
+
+fn update_sum_state([value, compensation, seen]: &mut [f64; 3], sample: f64) {
+    if *seen == 0.0 {
+        *value = sample;
+        *compensation = 0.0;
+        *seen = 1.0;
+    } else {
+        (*value, *compensation) = kahan_inc(sample, *value, *compensation);
     }
 }
 

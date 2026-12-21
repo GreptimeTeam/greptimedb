@@ -190,6 +190,20 @@ pub(crate) fn max_row_group_uncompressed_size(metadata: &ParquetMetaData) -> u64
         .unwrap_or(0)
 }
 
+#[cfg(unix)]
+pub(crate) fn profiler_guard_builder() -> pprof::ProfilerGuardBuilder {
+    let builder = pprof::ProfilerGuardBuilder::default().frequency(99);
+    // `pprof` provides the blocklist only on these architectures.
+    #[cfg(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "loongarch64"
+    ))]
+    let builder = builder.blocklist(&["libc", "libgcc", "pthread", "vdso"]);
+    builder
+}
+
 #[cfg(feature = "dev-tools")]
 pub(crate) fn load_local_parquet_metadata(path: &Path) -> error::Result<ParquetMetaData> {
     let file = File::open(path).context(error::FileIoSnafu)?;

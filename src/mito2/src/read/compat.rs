@@ -28,7 +28,6 @@ use datatypes::data_type::ConcreteDataType;
 use datatypes::prelude::DataType;
 use datatypes::value::Value;
 use datatypes::vectors::{Helper, VectorRef};
-use mito_codec::row_converter::sparse::SparsePrimaryKeyCodec;
 use mito_codec::row_converter::{
     CompositeValues, PrimaryKeyCodec, SortField, build_primary_key_codec,
     build_primary_key_codec_with_fields,
@@ -78,6 +77,37 @@ pub(crate) fn has_same_columns_and_pk_encoding(
     &projection_mapper.input_arrow_schema(compaction) == read_format.arrow_schema()
 }
 
+/// Returns whether batches read with `read_format` need no [FlatCompatBatch] to match
+/// the batches `mapper` converts.
+pub(crate) fn read_format_matches_mapper(
+    mapper: &FlatProjectionMapper,
+    read_format: &FlatReadFormat,
+) -> bool {
+    let actual = read_format.metadata();
+    let actual_schema = flat_projected_columns(
+        actual,
+        read_format.format_projection(),
+        read_format.json_target_types(),
+    );
+    same_projected_columns(
+        mapper.metadata(),
+        mapper.batch_schema(),
+        actual,
+        &actual_schema,
+    )
+}
+
+fn same_projected_columns(
+    expected: &RegionMetadata,
+    expect_schema: &[(ColumnId, ConcreteDataType)],
+    actual: &RegionMetadata,
+    actual_schema: &[(ColumnId, ConcreteDataType)],
+) -> bool {
+    expect_schema == actual_schema
+        && actual.primary_key == expected.primary_key
+        && actual.primary_key_encoding == expected.primary_key_encoding
+}
+
 /// A helper struct to adapt schema of the batch to an expected schema.
 pub(crate) struct FlatCompatBatch {
     /// Indices to convert actual fields to expect fields.
@@ -107,10 +137,7 @@ impl FlatCompatBatch {
         );
 
         let expect_schema = mapper.batch_schema();
-        if expect_schema == actual_schema
-            && actual.primary_key == mapper.metadata().primary_key
-            && actual.primary_key_encoding == mapper.metadata().primary_key_encoding
-        {
+        if same_projected_columns(mapper.metadata(), expect_schema, actual, &actual_schema) {
             // Although the SST has a different schema, but the schema after projection is the same
             // as expected schema.
             return Ok(None);
@@ -423,12 +450,7 @@ impl FlatRewritePrimaryKey {
         if expect.primary_key_encoding == actual.primary_key_encoding {
             return None;
         }
-        let codec: Arc<dyn PrimaryKeyCodec> =
-            if expect.primary_key_encoding == PrimaryKeyEncoding::Sparse {
-                Arc::new(SparsePrimaryKeyCodec::new(expect).for_existing_keys())
-            } else {
-                build_primary_key_codec(expect)
-            };
+        let codec = build_primary_key_codec(expect);
         let old_codec = build_primary_key_codec(actual);
 
         Some(FlatRewritePrimaryKey {
@@ -580,12 +602,8 @@ impl FlatCompatPrimaryKey {
         debug_assert!(!fields.is_empty());
 
         // Create converter to append values.
-        let converter: Arc<dyn PrimaryKeyCodec> =
-            if expect.primary_key_encoding == PrimaryKeyEncoding::Sparse {
-                Arc::new(SparsePrimaryKeyCodec::with_fields(fields).for_existing_keys())
-            } else {
-                build_primary_key_codec_with_fields(expect.primary_key_encoding, fields.into_iter())
-            };
+        let converter =
+            build_primary_key_codec_with_fields(expect.primary_key_encoding, fields.into_iter());
 
         Ok(Self {
             rewriter,

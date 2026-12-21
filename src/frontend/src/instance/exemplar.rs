@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use auth::{PermissionTableTarget, PermissionTableTargets};
-use catalog::process_manager::{QueryStatement as CatalogQueryStatement, SlowQueryTimer};
+use catalog::process_manager::QueryStatement as CatalogQueryStatement;
 use common_base::cancellation::CancellableFuture;
 use common_catalog::consts::METRICS_EXEMPLARS_TABLE;
 use common_error::ext::BoxedError;
@@ -37,10 +37,10 @@ use datatypes::vectors::json::array::JsonArray;
 use datatypes::vectors::{Helper, VectorRef};
 use futures::StreamExt;
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher};
-use servers::error::{self, Result};
-use servers::exemplar::query::{Observation, Query, Selector, Series};
-use servers::interceptor::{PromQueryInterceptor, PromQueryInterceptorRef};
-use servers::prometheus_handler::PrometheusHandler;
+use servers_api::error::{self, Result};
+use servers_api::exemplar::query::{Observation, Query, Selector, Series};
+use servers_api::interceptor::{PromQueryInterceptor, PromQueryInterceptorRef};
+use servers_api::prometheus_handler::PrometheusHandler;
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::{
@@ -106,22 +106,12 @@ impl Instance {
             "query_exemplars({}, start_ns={}, end_ns={})",
             query.expression, query.bounds.0, query.bounds.1
         );
-        let slow_query_timer = self.slow_query_options.enable.then(|| {
-            SlowQueryTimer::new(
-                CatalogQueryStatement::Plan(raw_query.clone()),
-                ctx.current_schema(),
-                self.slow_query_options.threshold,
-                self.slow_query_options.sample_ratio,
-                self.slow_query_options.record_type,
-                self.slow_query_recorder.clone(),
-            )
-        });
-        let ticket = self.process_manager.register_query(
-            ctx.current_catalog().to_string(),
+        let slow_query_timer =
+            self.slow_query_timer(|| CatalogQueryStatement::Plan(raw_query.clone()), &ctx);
+        let ticket = self.register_query(
+            &ctx,
             groups.keys().cloned().collect(),
             raw_query,
-            ctx.conn_info().to_string(),
-            Some(ctx.process_id()),
             slow_query_timer,
         );
         let cancellation = ticket.cancellation_handle.clone();
