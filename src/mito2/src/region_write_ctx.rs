@@ -627,20 +627,18 @@ async fn convert_and_install(
         let chunks = split_by_rows(writes);
         let partitions = mutable.clone();
         let with_starts = move |chunk| with_partition_starts(partitions.partitions(), chunk);
-        // The task that groups the writes reads the timestamps of a single chunk itself.
-        let (read, unread) = if chunks.len() > 1 {
-            let read = run_all(chunks, with_starts.clone()).await;
-            (read.into_iter().flatten().collect(), Vec::new())
+        let group = move |writes| group_writes(writes, num_rows);
+        let grouped = if chunks.len() > 1 {
+            let read = run_all(chunks, with_starts).await;
+            common_runtime::spawn_blocking_global(move || {
+                group(read.into_iter().flatten().collect())
+            })
         } else {
-            (Vec::new(), chunks.into_iter().flatten().collect())
+            // The task that groups the writes reads the timestamps of a single chunk itself.
+            let chunk = chunks.into_iter().next().unwrap_or_default();
+            common_runtime::spawn_blocking_global(move || group(with_starts(chunk)))
         };
-        common_runtime::spawn_blocking_global(move || {
-            let mut writes = read;
-            writes.extend(with_starts(unread));
-            group_writes(writes, num_rows)
-        })
-        .await
-        .unwrap()
+        grouped.await.unwrap()
     } else {
         (None, separate_groups(writes))
     };
@@ -781,20 +779,23 @@ fn split_by_rows(writes: Vec<Write>) -> Vec<Vec<Write>> {
         Write::Mutation(kvs) => kvs.num_rows(),
         Write::Bulk(_) => 0,
     };
-    let total_rows = writes.iter().map(rows).sum::<usize>();
+    let total_rows = writes.iter().map(rows).sum::<usize>().max(1);
     let num_chunks = (total_rows / MAX_SHARED_ROWS).clamp(1, TARGET_SHARED_TASKS);
-    let rows_per_chunk = total_rows.div_ceil(num_chunks);
-    let mut chunks = Vec::with_capacity(num_chunks);
-    let (mut chunk, mut chunk_rows) = (Vec::new(), 0);
+    let mut chunks: Vec<Vec<Write>> = Vec::with_capacity(num_chunks);
+    let (mut rows_before, mut last_chunk) = (0, None);
     for write in writes {
-        chunk_rows += rows(&write);
-        chunk.push(write);
-        if chunk_rows >= rows_per_chunk && chunks.len() + 1 < num_chunks {
-            chunks.push(mem::take(&mut chunk));
-            chunk_rows = 0;
+        let num_rows = rows(&write);
+        // A write goes to the chunk that holds the middle of its rows.
+        let chunk = ((rows_before + num_rows / 2) * num_chunks / total_rows).min(num_chunks - 1);
+        rows_before += num_rows;
+        match chunks.last_mut() {
+            Some(writes) if last_chunk == Some(chunk) => writes.push(write),
+            _ => {
+                chunks.push(vec![write]);
+                last_chunk = Some(chunk);
+            }
         }
     }
-    chunks.push(chunk);
     chunks
 }
 
@@ -2180,30 +2181,46 @@ mod tests {
 
     #[test]
     fn test_split_by_rows() {
-        let rows = |chunks: &[Vec<Write>]| {
+        // Returns the mutation rows of each chunk, after checking that the chunks keep the order.
+        let split = |mut writes: Vec<Write>| {
+            for (i, write) in writes.iter_mut().enumerate() {
+                match write {
+                    Write::Mutation(kvs) => kvs.mutation.sequence = i as u64,
+                    Write::Bulk(part) => part.sequence = i as u64,
+                }
+            }
+            let num_writes = writes.len();
+            let chunks = split_by_rows(writes);
+            let sequences = chunks.iter().flatten().map(|write| match write {
+                Write::Mutation(kvs) => kvs.mutation.sequence,
+                Write::Bulk(part) => part.sequence,
+            });
+            assert!(sequences.eq(0..num_writes as u64));
             let rows = |write: &Write| match write {
                 Write::Mutation(kvs) => kvs.num_rows(),
-                Write::Bulk(part) => 100_000 + part.num_rows(),
+                Write::Bulk(_) => 0,
             };
-            let rows = chunks.iter().map(|chunk| chunk.iter().map(rows).collect());
-            rows.collect::<Vec<Vec<_>>>()
+            let rows = chunks.iter().map(|chunk| chunk.iter().map(rows).sum());
+            rows.collect::<Vec<usize>>()
         };
-        let small = (0..10).map(|_| mutation("a", 0..100)).collect();
-        assert_eq!(vec![vec![100; 10]], rows(&split_by_rows(small)));
-        // Mutations with many rows spread over the chunks, and bulk parts count no rows.
-        let mut writes = (0..8).map(|_| mutation("a", 0..4095)).collect::<Vec<_>>();
+        let mutations = |rows: &[i64]| {
+            let mutation = |rows: &i64| mutation("a", 0..*rows);
+            rows.iter().map(mutation).collect::<Vec<_>>()
+        };
+
+        assert_eq!(vec![1000], split(mutations(&[100; 10])));
+        assert_eq!(vec![8000; 8], split(mutations(&[1000; 64])));
+        // A large last mutation does not join the others.
+        assert_eq!(
+            vec![4005, 5000],
+            split(mutations(&[1, 1, 1, 1, 1, 4000, 5000]))
+        );
+        // Bulk parts count no rows, so they do not change how the mutations spread.
+        let chunks = split(mutations(&[4095; 8]));
+        assert!(chunks.len() >= 4 && chunks.iter().all(|rows| *rows <= 2 * 4095));
+        let mut writes = mutations(&[4095; 8]);
         writes.extend((0..4).map(|_| Write::Bulk(new_bulk_part())));
-        let bulk = 100_000 + new_bulk_part().num_rows();
-        let expected = vec![
-            vec![4095; 2],
-            vec![4095; 2],
-            vec![4095; 2],
-            vec![4095; 2],
-            vec![bulk; 4],
-        ];
-        assert_eq!(expected, rows(&split_by_rows(writes)));
-        let writes = (0..64).map(|_| mutation("a", 0..1000)).collect();
-        assert_eq!(vec![vec![1000; 8]; 8], rows(&split_by_rows(writes)));
+        assert_eq!(chunks, split(writes));
     }
 
     #[test]
