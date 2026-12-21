@@ -23,7 +23,7 @@ use store_api::ManifestVersion;
 use crate::cache::manifest_cache::ManifestCache;
 use crate::error::{OpenDalSnafu, Result};
 
-const CHUNK_SIZE: usize = 64 * 1024 * 1024; // 64MB
+pub(crate) const CHUNK_SIZE: usize = 64 * 1024 * 1024; // 64 MiB
 const DEFAULT_TRANSFER_CONCURRENCY: usize = 8;
 
 /// Maximum concurrent parts per manifest read or write, read once on first use.
@@ -147,14 +147,14 @@ pub(crate) async fn write_and_put_cache(
     object_store: &ObjectStore,
     cache: Option<&ManifestCache>,
     path: &str,
-    data: Vec<u8>,
+    data: impl Into<Buffer>,
 ) -> Result<()> {
+    let data = data.into();
     let cache_data = cache.map(|cache| (cache, data.clone()));
-    write_manifest_object(object_store, path, data.into(), false)
+    write_manifest_object(object_store, path, data, false)
         .await
         .context(OpenDalSnafu)?;
 
-    // Put to cache if we cloned the data
     if let Some((cache, data)) = cache_data {
         cache.put_file(path.to_string(), data).await;
     }
@@ -296,7 +296,7 @@ mod tests {
         let size = existing.len() as u64;
         let server = multipart_server(&[409], Some(existing)).await;
         let mut store = conditional_store(&server);
-        let result = store.save(1, &data).await;
+        let result = store.save(1, data.as_slice()).await;
         if same {
             result.unwrap();
             assert_eq!(size, store.total_manifest_size());
@@ -328,7 +328,7 @@ mod tests {
     async fn test_conditional_multipart_without_winner(#[case] completions: &'static [u16]) {
         let server = multipart_server(completions, None).await;
         let mut store = conditional_store(&server);
-        let result = store.save(1, &vec![0; CHUNK_SIZE]).await;
+        let result = store.save(1, vec![0; CHUNK_SIZE].as_slice()).await;
         match completions {
             [409, 200] => {
                 result.unwrap();

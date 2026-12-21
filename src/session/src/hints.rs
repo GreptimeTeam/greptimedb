@@ -34,13 +34,16 @@ pub const READ_PREFERENCE_EXTENSION_KEY: &str = "query.read_preference";
 /// `experimental_narthex` URL parameter. Auto-created physical metric tables
 /// then use Narthex, and writes to other formats are rejected.
 pub const EXPERIMENTAL_NARTHEX_EXTENSION_KEY: &str = "experimental_narthex";
-pub const RESERVED_EXTENSION_KEYS: [&str; 6] = [
+/// Read policy of the region scans in an internal query. Datanodes treat it as advisory.
+pub const SCAN_READ_POLICY_EXTENSION_KEY: &str = "internal.scan_read_policy";
+pub const RESERVED_EXTENSION_KEYS: [&str; 7] = [
     REMOTE_QUERY_ID_EXTENSION_KEY,
     INITIAL_REMOTE_DYN_FILTER_REGISTRATIONS_EXTENSION_KEY,
     SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
     LIVE_ANALYZE_METRICS_EXTENSION_KEY,
     READ_PREFERENCE_EXTENSION_KEY,
     EXPERIMENTAL_NARTHEX_EXTENSION_KEY,
+    SCAN_READ_POLICY_EXTENSION_KEY,
 ];
 
 /// Deprecated, use `HINTS_KEY` instead.
@@ -75,6 +78,7 @@ mod tests {
             LIVE_ANALYZE_METRICS_EXTENSION_KEY
         ));
         assert!(is_reserved_extension_key(READ_PREFERENCE_EXTENSION_KEY));
+        assert!(is_reserved_extension_key(SCAN_READ_POLICY_EXTENSION_KEY));
         assert!(!is_reserved_extension_key(READ_PREFERENCE_HINT));
     }
 }

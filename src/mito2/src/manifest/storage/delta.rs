@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use bytes::Buf;
 use common_datasource::compression::CompressionType;
 use common_telemetry::{debug, warn};
 use futures::TryStreamExt;
@@ -239,7 +240,7 @@ impl<T: Tracker> DeltaStorage<T> {
 
             // Add to cache
             if let Some(cache) = &self.manifest_cache {
-                cache.put_file(cache_key.to_string(), bytes.to_vec()).await;
+                cache.put_file(cache_key.to_string(), bytes).await;
             }
 
             Ok((*v, data))
@@ -262,17 +263,22 @@ impl<T: Tracker> DeltaStorage<T> {
     }
 
     /// Save the delta manifest file.
-    pub async fn save(&mut self, version: ManifestVersion, bytes: &[u8]) -> Result<()> {
+    pub async fn save(&mut self, version: ManifestVersion, mut bytes: impl Buf) -> Result<()> {
         let path = self.delta_file_path(version);
         debug!("Save log to manifest storage, version: {}", version);
-        let data = self
-            .compress_type
-            .encode(bytes)
-            .await
-            .context(CompressObjectSnafu {
-                compress_type: self.compress_type,
-                path: &path,
-            })?;
+        let data = if self.compress_type.is_compressed() {
+            self.compress_type
+                .encode(bytes)
+                .await
+                .context(CompressObjectSnafu {
+                    compress_type: self.compress_type,
+                    path: &path,
+                })?
+                .into()
+        } else {
+            // `Bytes` transfers the allocation; only a borrowed slice needs a copy.
+            bytes.copy_to_bytes(bytes.remaining())
+        };
         let delta_size = data.len();
 
         write_and_put_cache(
@@ -338,7 +344,7 @@ impl<T: Tracker> DeltaStorage<T> {
 
         self.delta_tracker.record(version, stored_size as u64);
         if let Some(cache) = &self.manifest_cache {
-            cache.put_file(path, data.to_vec()).await;
+            cache.put_file(path, data).await;
         }
 
         Ok(())

@@ -20,7 +20,9 @@ use std::time::Instant;
 
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use common_time::Timestamp;
-use datatypes::arrow::array::{ArrayRef, StringArray, UInt32Array, UInt64Array};
+use datatypes::arrow::array::{
+    Array, ArrayRef, BooleanArray, StringArray, UInt32Array, UInt64Array,
+};
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datatypes::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datatypes::value::{Value, ValueRef};
@@ -409,6 +411,38 @@ impl MergeBlock {
         }
     }
 
+    fn partition_batch(&self, schema: &SchemaRef) -> Result<RecordBatch> {
+        let rows = self.tsids.len();
+        let columns = schema
+            .fields()
+            .iter()
+            .map(|field| -> ArrayRef {
+                match field.name().as_str() {
+                    TABLE_ID_COLUMN => Arc::new(UInt32Array::from(vec![self.table_id; rows])),
+                    TSID_COLUMN => Arc::new(UInt64Array::from(self.tsids.clone())),
+                    name => {
+                        let Some((_, dict)) =
+                            self.tags.iter().find(|(tag, _)| tag.name.as_ref() == name)
+                        else {
+                            return Arc::new(StringArray::new_null(rows));
+                        };
+                        Arc::new(StringArray::from_iter(
+                            dict.codes
+                                .iter()
+                                .map(|&code| dict.values[code as usize].as_deref()),
+                        ))
+                    }
+                }
+            })
+            .collect();
+        RecordBatch::try_new_with_options(
+            schema.clone(),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(rows)),
+        )
+        .context(NewRecordBatchSnafu)
+    }
+
     /// The sparse key omits nulls but includes empty strings.
     pub(crate) fn labels(&self, row: usize) -> impl Iterator<Item = (u32, &str)> {
         self.tags.iter().filter_map(move |(tag, dict)| {
@@ -424,13 +458,43 @@ impl ColumnarReader {
         &self,
         file_range: FileTimeRange,
     ) -> BoxStream<'static, Result<(ExactSeriesKey, u64, Timestamp, Timestamp)>> {
+        self.read_partition_keys(file_range, None)
+    }
+
+    /// Evaluate the partition on just its tag columns before encoding sparse keys.
+    pub(crate) fn read_partition_keys(
+        &self,
+        file_range: FileTimeRange,
+        partition: Option<crate::sst::file::PartitionExprRef>,
+    ) -> BoxStream<'static, Result<(ExactSeriesKey, u64, Timestamp, Timestamp)>> {
+        let schema = self.schema.clone();
         let mut blocks = self.read_merge_blocks(file_range);
         Box::pin(async_stream::try_stream! {
+            let filter = partition.map(|rule| {
+                let mut names = HashSet::new();
+                rule.collect_column_names(&mut names);
+                let fields = schema.fields().iter()
+                    .filter(|field| field.name() != ROW_COUNT_COLUMN && names.contains(field.name()))
+                    .cloned().collect::<Vec<_>>();
+                let schema = Arc::new(Schema::new(fields));
+                let expr = rule.try_as_physical_expr(&schema).map_err(|e| invalid(e.to_string()))?;
+                Ok::<_, crate::error::Error>((schema, expr))
+            }).transpose()?;
             let codec = SparsePrimaryKeyCodec::schemaless();
             let mut offsets = SparseOffsetsCache::new();
             let mut encoded = Vec::new();
             while let Some(block) = blocks.try_next().await? {
+                let mask = if let Some((schema, expr)) = &filter {
+                    let batch = block.partition_batch(schema)?;
+                    Some(expr.evaluate(&batch).and_then(|value| value.into_array(batch.num_rows()))
+                        .map_err(|e| invalid(e.to_string()))?)
+                } else { None };
+                let mask = mask.as_ref().map(|array| array.as_any().downcast_ref::<BooleanArray>()
+                    .ok_or_else(|| invalid("expected boolean series partition filter"))).transpose()?;
                 for (row, &tsid) in block.tsids.iter().enumerate() {
+                    if mask.is_some_and(|mask| mask.is_null(row) || !mask.value(row)) {
+                        continue;
+                    }
                     let (min, max) = block.time_range(row);
                     encoded.clear();
                     codec.encode_internal(block.table_id, tsid, &mut encoded)
@@ -1370,5 +1434,152 @@ impl ProjectedBlock {
             )
             .context(NewRecordBatchSnafu)?,
         ))
+    }
+}
+
+impl super::writer::EncodedSeries {
+    /// Decode the same compressed columns as an SST, without object-store I/O.
+    pub(crate) fn read_memory(
+        &self,
+        schema: &SchemaRef,
+        request: &SeriesReadRequest,
+    ) -> impl Iterator<Item = Result<RecordBatch>> {
+        self.blocks.iter().filter_map(move |(block, chunks)| {
+            let id = |tsid| MetricSeriesId {
+                table_id: block.table_id,
+                tsid,
+            };
+            if !matches_range(id(block.first), id(block.last), request) {
+                return None;
+            }
+            Some((|| {
+                let mut decoded = HashMap::new();
+                let mut load = |name: &str| -> Result<Arc<Decoded>> {
+                    if let Some(column) = decoded.get(name) {
+                        return Ok(Arc::clone(column));
+                    }
+                    let value = if name == TABLE_ID_COLUMN {
+                        Decoded::Table(block.table_id, block.rows as usize)
+                    } else if let Some((column, bytes)) = block
+                        .columns
+                        .iter()
+                        .zip(chunks)
+                        .find(|(c, _)| c.name.as_ref() == name)
+                    {
+                        decode_column_bytes(
+                            column,
+                            block.rows as usize,
+                            block.first,
+                            block.last,
+                            bytes,
+                        )?
+                    } else {
+                        Decoded::Null(block.rows as usize)
+                    };
+                    let value = Arc::new(value);
+                    decoded.insert(name.to_string(), value.clone());
+                    Ok(value)
+                };
+                let tsids = load(TSID_COLUMN)?;
+                let Decoded::Integers(tsids) = tsids.as_ref() else {
+                    return Err(invalid("missing bulk TSIDs"));
+                };
+                let mut selected = (0..tsids.len())
+                    .filter(|&i| {
+                        let key = id(tsids[i]);
+                        request.ids.as_ref().is_none_or(|ids| ids.contains(&key))
+                            && request
+                                .discovered_ids
+                                .as_ref()
+                                .is_none_or(|ids| ids.binary_search(&key).is_err())
+                    })
+                    .collect::<Vec<_>>();
+                for filter in &request.filters {
+                    load(filter.column_name())?.filter(filter, &mut selected)?;
+                }
+                let columns = request
+                    .projection
+                    .iter()
+                    .map(|name| Ok(load(name)?.array(&selected)))
+                    .collect::<Result<Vec<_>>>()?;
+                RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)
+            })())
+        })
+    }
+
+    /// Only the generic bulk iterator needs a label-bearing sparse dictionary.
+    /// Keep one decoded block across consecutive sample reads.
+    pub(crate) fn raw_key(
+        &self,
+        id: MetricSeriesId,
+        cache: &mut Option<MergeBlock>,
+    ) -> Result<Vec<u8>> {
+        if cache.as_ref().is_none_or(|b| {
+            b.table_id != id.table_id || b.tsids.last().is_none_or(|last| *last < id.tsid)
+        }) {
+            let pos = self
+                .blocks
+                .partition_point(|(b, _)| (b.table_id, b.last) < (id.table_id, id.tsid));
+            let (block, chunks) = self
+                .blocks
+                .get(pos)
+                .ok_or_else(|| invalid("missing bulk series block"))?;
+            require(block.table_id == id.table_id, "missing bulk table")?;
+            let mut decoded = MergeBlock {
+                table_id: block.table_id,
+                ..Default::default()
+            };
+            for (column, bytes) in block.columns.iter().zip(chunks) {
+                if column.ordinal.is_none() && column.name.as_ref() != TSID_COLUMN {
+                    continue;
+                }
+                match decode_column_bytes(
+                    column,
+                    block.rows as usize,
+                    block.first,
+                    block.last,
+                    bytes,
+                )? {
+                    Decoded::Integers(tsids) => decoded.tsids = tsids,
+                    Decoded::Strings(dict) => {
+                        let ordinal = column
+                            .ordinal
+                            .ok_or_else(|| invalid("missing bulk tag ordinal"))?;
+                        let (column_id, name) = &self.tags[ordinal as usize];
+                        decoded.tags.push((
+                            Tag {
+                                column_id: *column_id,
+                                name: name.clone(),
+                            },
+                            dict,
+                        ));
+                    }
+                    _ => return Err(invalid("invalid bulk series column")),
+                }
+            }
+            decoded
+                .tags
+                .sort_unstable_by(|a, b| a.0.name.cmp(&b.0.name));
+            *cache = Some(decoded);
+        }
+        let decoded = cache
+            .as_ref()
+            .ok_or_else(|| invalid("missing bulk series"))?;
+        let row = decoded
+            .tsids
+            .binary_search(&id.tsid)
+            .map_err(|_| invalid("missing bulk TSID"))?;
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        let mut key = Vec::new();
+        codec
+            .encode_internal(id.table_id, id.tsid, &mut key)
+            .map_err(|e| invalid(e.to_string()))?;
+        codec
+            .encode_to_vec(
+                decoded.labels(row).map(|(id, v)| (id, ValueRef::String(v))),
+                &mut key,
+            )
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(key)
     }
 }

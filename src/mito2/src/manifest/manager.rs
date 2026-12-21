@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use bytes::Bytes;
 use common_datasource::compression::CompressionType;
 use common_telemetry::{debug, info, warn};
 use object_store::ObjectStore;
@@ -178,6 +179,9 @@ pub struct RegionManifestManager {
     staged: StagedActions,
     stats: ManifestStats,
     stopped: bool,
+    /// A delta may have landed without being installed. A later successful commit
+    /// can advance past it, so version equality alone no longer proves replay equivalence.
+    may_have_unapplied_manifest_update: bool,
 }
 
 /// Actions appended while a region is staging. They take no version and write nothing until
@@ -189,7 +193,7 @@ struct StagedActions {
     view: Option<Arc<RegionManifest>>,
     /// Encoded bytes of an end commit that may have been written. A retry commits the same bytes,
     /// and no other action is appended while they are kept.
-    attempted: Option<Vec<u8>>,
+    attempted_bytes: Option<Bytes>,
 }
 
 impl StagedActions {
@@ -287,7 +291,9 @@ impl RegionManifestManager {
         // Persist region change.
         let action_list = RegionMetaActionList::new(actions);
 
-        store.save(version, &action_list.encode()?).await?;
+        store
+            .save(version, Bytes::from(action_list.encode()?))
+            .await?;
 
         let checkpointer = Checkpointer::new(region_id, options, store.clone(), MIN_VERSION);
         manifest_version.store(version, Ordering::Relaxed);
@@ -303,6 +309,7 @@ impl RegionManifestManager {
             staged: StagedActions::default(),
             stats: stats.clone(),
             stopped: false,
+            may_have_unapplied_manifest_update: false,
         };
         Ok(manager)
     }
@@ -478,6 +485,7 @@ impl RegionManifestManager {
             staged: StagedActions::default(),
             stats: stats.clone(),
             stopped: false,
+            may_have_unapplied_manifest_update: false,
         };
         Ok(Some(manager))
     }
@@ -736,8 +744,8 @@ impl RegionManifestManager {
             return Ok(self.last_version());
         }
 
-        let bytes = action_list.encode()?;
-        self.commit(action_list.actions, &bytes, allow_checkpoint, must_verify)
+        let bytes = Bytes::from(action_list.encode()?);
+        self.commit(action_list.actions, bytes, allow_checkpoint, must_verify)
             .await
     }
 
@@ -745,7 +753,7 @@ impl RegionManifestManager {
     async fn commit(
         &mut self,
         actions: Vec<RegionMetaAction>,
-        bytes: &[u8],
+        bytes: Bytes,
         mut allow_checkpoint: bool,
         must_verify: impl FnOnce() -> bool,
     ) -> Result<ManifestVersion> {
@@ -755,6 +763,9 @@ impl RegionManifestManager {
         } else {
             self.increase_version()
         };
+        // Set this before awaiting storage: dropping the future can also lose a response.
+        let previous_uncertainty =
+            std::mem::replace(&mut self.may_have_unapplied_manifest_update, true);
         self.store.save(version, bytes).await?;
         if conditional {
             if must_verify() {
@@ -777,6 +788,7 @@ impl RegionManifestManager {
             .checkpointer
             .update_manifest_removed_files(new_manifest)?;
         self.manifest = Arc::new(updated_manifest);
+        self.may_have_unapplied_manifest_update = previous_uncertainty;
         if allow_checkpoint {
             self.checkpointer
                 .maybe_do_checkpoint(self.manifest.as_ref())
@@ -807,17 +819,17 @@ impl RegionManifestManager {
             }
         );
 
-        let bytes = match &self.staged.attempted {
+        let bytes = match &self.staged.attempted_bytes {
             Some(bytes) => bytes.clone(),
-            None => self.staged.actions.encode()?,
+            None => Bytes::from(self.staged.actions.encode()?),
         };
         // A copy builds the new manifest; the staged list itself goes back for the region version.
         let actions = self.staged.actions.actions.clone();
-        let result = self.commit(actions, &bytes, true, must_verify).await;
+        let result = self.commit(actions, bytes.clone(), true, must_verify).await;
         if let Err(e) = &result
             && e.may_have_persisted_manifest_update()
         {
-            self.staged.attempted = Some(bytes);
+            self.staged.attempted_bytes = Some(bytes);
         }
         let version = result?;
         let committed = std::mem::take(&mut self.staged).actions;
@@ -831,7 +843,7 @@ impl RegionManifestManager {
 
     /// Stages `action_list` in memory.
     fn stage(&mut self, action_list: RegionMetaActionList) -> Result<()> {
-        if self.staged.attempted.is_some() {
+        if self.staged.attempted_bytes.is_some() {
             // A kept end commit must be retried with the same content: a retried import of
             // files that are already staged changes nothing, and nothing else is staged.
             ensure!(
@@ -932,6 +944,11 @@ impl RegionManifestManager {
     /// Retrieves the current [RegionManifest].
     pub fn manifest(&self) -> Arc<RegionManifest> {
         self.manifest.clone()
+    }
+
+    /// Returns the committed view only if no publication was left unresolved since open.
+    pub(crate) fn committed_manifest_if_certain(&self) -> Option<Arc<RegionManifest>> {
+        (!self.stopped && !self.may_have_unapplied_manifest_update).then(|| self.manifest())
     }
 
     /// Returns the manifest with the staged actions applied, or `None` if nothing is staged.

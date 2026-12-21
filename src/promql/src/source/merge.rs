@@ -16,11 +16,12 @@
 mod tests;
 
 use common_query::prometheus::is_prometheus_stale_nan;
-use datafusion::arrow::buffer::{Buffer, ScalarBuffer};
+use datafusion::arrow::buffer::ScalarBuffer;
 use datafusion_common::DataFusionError;
 use datatypes::error::InvalidSeriesSnafu;
 use datatypes::series::SeriesLabels;
 use datatypes::series::histogram::HistogramView;
+use datatypes::series::raw::SeriesIdentity;
 use datatypes::series::raw::{RawSeriesChunk, RawTimestamps};
 use datatypes::series::samples::{SampleRef, Samples, SeriesFields, SeriesSchema};
 
@@ -38,14 +39,14 @@ pub(crate) fn merge_raw_identity_charging(
     let Some(first) = chunks.first() else {
         return Err(invalid("cannot merge an empty raw identity"));
     };
-    let key = first.primary_key.clone();
+    let key = first.identity.clone();
     let labels = first
         .metric
         .as_ref()
         .ok_or_else(|| invalid("raw identity chunk has no explicit labels"))?
         .clone();
     for chunk in chunks {
-        if chunk.primary_key != key {
+        if chunk.identity != key {
             return Err(invalid("raw identity chunks have different primary keys"));
         }
         if chunk.metric.as_ref() != Some(&labels) {
@@ -75,15 +76,11 @@ pub(crate) fn merge_raw_label_set_charging(
     shrink: &mut dyn FnMut(usize),
 ) -> std::result::Result<RawSeriesChunk, DataFusionError> {
     // Stable, so the pieces of one stored series keep the order they arrived in.
-    chunks.sort_by(|left, right| {
-        left.primary_key
-            .as_slice()
-            .cmp(right.primary_key.as_slice())
-    });
+    chunks.sort_by(|left, right| left.identity.cmp(&right.identity));
     let Some(first) = chunks.first() else {
         return Err(invalid("cannot merge an empty raw label set"));
     };
-    let key = first.primary_key.clone();
+    let key = first.identity.clone();
     let labels = first
         .metric
         .as_ref()
@@ -119,7 +116,7 @@ fn invalid(reason: &str) -> DataFusionError {
 fn merge_raw_chunks(
     schema: &SeriesSchema,
     chunks: &[RawSeriesChunk],
-    key: Buffer,
+    key: SeriesIdentity,
     labels: SeriesLabels,
     reserve: &mut dyn FnMut(usize) -> std::result::Result<(), DataFusionError>,
     shrink: &mut dyn FnMut(usize),
@@ -205,7 +202,7 @@ fn merge_raw_chunks(
             // `chunks` is ordered by primary key, so the rows of one key are adjacent here.
             let mut key_first = index;
             for current in index + 1..end {
-                if chunks[rows[current].1].primary_key != chunks[rows[key_first].1].primary_key {
+                if chunks[rows[current].1].identity != chunks[rows[key_first].1].identity {
                     key_first = current;
                     continue;
                 }

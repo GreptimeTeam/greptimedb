@@ -654,6 +654,9 @@ fn declaring_orderings(tree: &NativeTree, orderings: &[SeriesOrdering]) -> Nativ
             }
             | NativeExpr::ParameterizedAggregate {
                 input, parameter, ..
+            }
+            | NativeExpr::ParameterizedWindow {
+                input, parameter, ..
             } => {
                 **input = rewrite(input, orderings, seen);
                 **parameter = rewrite(parameter, orderings, seen);
@@ -6973,16 +6976,6 @@ fn partial_tree(prefix: NativeTree, kind: AggregateKind, grouped_by: &[&str]) ->
     .unwrap()
 }
 
-fn partial_op(kind: AggregateKind, grouped_by: &[&str]) -> BoundAggregate {
-    let labels: Vec<Arc<str>> = grouped_by.iter().map(|label| Arc::from(*label)).collect();
-    BoundAggregate {
-        kind,
-        group: Grouping::By(labels.into()),
-        stage: AggregateStage::Complete,
-        field_kind: FieldKind::Float,
-    }
-}
-
 /// The logical node that runs the prefix and exports `kind`'s state, grouped by `host`.
 ///
 /// The prefix's one raw input is bound to source `0`, which is the only child the node carries: a
@@ -7002,16 +6995,16 @@ fn partial_node(kind: AggregateKind) -> FusedSeries {
     .expect("the binding matches the partial tree")
 }
 
-/// The physical node that runs `tree` and exports `op`'s per-partition state over `input`.
+/// The physical node that runs `tree` and exports `kind`'s per-partition state over `input`.
 ///
 /// `tags` are the labels the node declares, which the exported state layout is built from.
 fn partial_plan(
     tree: NativeTree,
     input: Arc<dyn ExecutionPlan>,
-    op: BoundAggregate,
+    kind: AggregateKind,
     tags: &[&str],
 ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-    let tree = partial_tree(tree, op.kind, tags);
+    let tree = partial_tree(tree, kind, tags);
     FusedSeries::try_new_with_format(
         Arc::from(PROMQL),
         tree.clone(),
@@ -7127,7 +7120,7 @@ async fn a_partial_root_exports_state_frames_from_every_partition() {
     let exec = partial_plan(
         rate_tree(),
         memory_exec_partitioned(partitions),
-        partial_op(AggregateKind::Count, &[JOB]),
+        AggregateKind::Count,
         &[JOB],
     )
     .expect("a rate tree with a partial count is executable");
@@ -7210,7 +7203,7 @@ async fn a_state_export_releases_its_charge_on_drain_and_on_early_drop() {
     let exec = partial_plan(
         rate_tree(),
         memory_exec(frames(&chunks)),
-        partial_op(AggregateKind::Count, &[HOST]),
+        AggregateKind::Count,
         &[HOST],
     )
     .expect("a rate tree with a partial count is executable");
@@ -7254,7 +7247,7 @@ async fn disjoint_partial_state_points_across_partitions() {
     let exec = partial_plan(
         rate_tree(),
         memory_exec_partitioned(partitions),
-        partial_op(AggregateKind::Sum, &[HOST]),
+        AggregateKind::Sum,
         &[HOST],
     )
     .expect("a rate tree with a partial sum is executable");
@@ -7335,7 +7328,7 @@ async fn a_constant_broadcast_prefix_exports_the_values_the_constant_computes() 
     let exec = partial_plan(
         tree,
         memory_exec(two_series_frames()),
-        partial_op(AggregateKind::Max, &[]),
+        AggregateKind::Max,
         &[],
     )
     .expect("a per-series broadcast is a prefix one partition evaluates on its own");
@@ -10010,7 +10003,7 @@ struct DecodedChunk {
 /// `chunk` as these tests compare it.
 fn decoded_chunk(chunk: &RawSeriesChunk) -> DecodedChunk {
     DecodedChunk {
-        key: chunk.primary_key.as_slice().to_vec(),
+        key: chunk.identity.primary_key().unwrap().as_slice().to_vec(),
         metric: chunk.metric.clone(),
         time: (0..chunk.time.len())
             .map(|index| chunk.time.timestamp(index).expect("the index is in range"))
@@ -10844,7 +10837,7 @@ fn state_producer() -> Arc<dyn ExecutionPlan> {
     partial_plan(
         rate_tree(),
         memory_exec_partitioned(partitions),
-        partial_op(AggregateKind::Sum, &[JOB]),
+        AggregateKind::Sum,
         &[JOB],
     )
     .expect("a rate tree with a partial sum is executable")
@@ -11281,7 +11274,7 @@ fn two_group_state_producer() -> Arc<dyn ExecutionPlan> {
     partial_plan(
         rate_tree(),
         memory_exec_partitioned(partitions),
-        partial_op(AggregateKind::Sum, &[JOB]),
+        AggregateKind::Sum,
         &[JOB],
     )
     .expect("a rate tree with a partial sum is executable")
@@ -11386,4 +11379,119 @@ async fn the_two_entry_points_cannot_be_mixed_on_one_execution() {
     let message = error.to_string();
     assert!(message.contains("already read as frames"), "{message}");
     assert!(message.contains("cannot read it as chunks"), "{message}");
+}
+
+/// The tree for `quantile_over_time(<parameter>, m[5m])` over `GRID_LEN` positions, every evaluated
+/// node on the one grid the compiler binds for the statement.
+fn parameterized_window_tree(parameter: impl FnOnce(&Arc<EvalGrid>) -> NativeNode) -> NativeTree {
+    let grid = Arc::new(
+        EvalGrid::try_deferred(
+            GridSpec::try_new(GRID_START, GRID_STEP, GRID_LEN).expect("the grid spec is legal"),
+        )
+        .expect("the grid is legal"),
+    );
+    let raw = NativeType::Samples(raw_schema());
+    let output = NativeType::Samples(Arc::new(SeriesSchema {
+        fields: raw_schema().fields.clone(),
+        eval_grid: Some(Arc::clone(&grid)),
+    }));
+    NativeTree::try_new(NativeNode {
+        expr: NativeExpr::ParameterizedWindow {
+            input: Box::new(NativeNode {
+                expr: NativeExpr::Input(BoundInput {
+                    output: raw.clone(),
+                    source_index: 0,
+                    ordering: SeriesOrdering::Contiguous,
+                    time_unit: Default::default(),
+                }),
+                output: raw,
+            }),
+            op: BoundWindow {
+                function: RangeFunction::QuantileOverTime(0.0),
+                window: RangeWindow {
+                    range_ms: RANGE_MS,
+                    offset_ms: 0,
+                    anchor_ms: None,
+                    modifier: None,
+                },
+                // The input is raw samples, so it has no grid of its own.
+                input_grid: None,
+                output_grid: Arc::clone(&grid),
+            },
+            parameter: Box::new(parameter(&grid)),
+        },
+        output,
+    })
+    .expect("a parameterized window is a legal tree")
+}
+
+/// `tree` through the wire a distributed plan travels: the node's own envelope, decoded again.
+fn round_tripped(tree: NativeTree) -> FusedSeries {
+    let node = fused(tree);
+    let bytes = node.serialize().expect("the node encodes");
+    FusedSeries::deserialize(&bytes).expect("the node decodes")
+}
+
+/// The wire encodes a grid by its spec, so the decoded parameter's grid is an instance of its own.
+/// Every point folds the one sample set all five windows hold, so only the point's own φ separates
+/// the answers: `time() / 600` is 0.5 through 0.9 at those points, and each answers differently.
+#[tokio::test]
+async fn a_round_tripped_parameterized_window_folds_each_point_with_its_own_parameter() {
+    let tree = parameterized_window_tree(|grid| {
+        let scalar = |value| NativeNode {
+            expr: NativeExpr::Scalar(BoundScalar { value }),
+            output: NativeType::Scalar(Arc::clone(grid)),
+        };
+        NativeNode {
+            expr: NativeExpr::Binary {
+                left: Box::new(NativeNode {
+                    expr: NativeExpr::EvalTime { date: None },
+                    output: NativeType::Scalar(Arc::clone(grid)),
+                }),
+                right: Box::new(scalar(600.0)),
+                matching: BinaryMatching {
+                    op: BinaryOp::Div,
+                    return_bool: false,
+                    labels: MatchingLabels::Ignoring(Vec::new()),
+                    cardinality: Cardinality::OneToOne,
+                    fill: FillValues::default(),
+                },
+            },
+            output: NativeType::Scalar(Arc::clone(grid)),
+        }
+    });
+    let samples = [
+        (250_000, 1.0),
+        (260_000, 2.0),
+        (270_000, 3.0),
+        (280_000, 4.0),
+        (290_000, 5.0),
+    ];
+    let exec = plan_of(
+        round_tripped(tree),
+        memory_exec(frames(&[series_chunk("web-1", &samples, true)])),
+    )
+    .expect("the decoded node runs");
+    let answer = rows(
+        &collect(exec, SessionContext::default().task_ctx())
+            .await
+            .expect("the decoded node answers"),
+    );
+    assert_eq!(
+        grid_timestamps(),
+        answer.iter().map(|row| row.0).collect::<Vec<_>>()
+    );
+    let values = answer
+        .iter()
+        .map(|row| row.1.expect("every grid point answers"))
+        .collect::<Vec<_>>();
+    let expected = [3.0, 3.4, 3.8, 4.2, 4.6];
+    assert_eq!(expected.len(), values.len(), "{values:?}");
+    assert!(
+        values
+            .iter()
+            .zip(expected)
+            .all(|(value, expected)| (expected - value).abs() < 1e-9),
+        "each point folds the five samples with its own φ: {values:?} is not {expected:?}"
+    );
 }

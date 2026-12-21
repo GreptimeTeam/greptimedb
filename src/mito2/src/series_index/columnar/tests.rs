@@ -43,13 +43,40 @@ use super::metadata::{self, PayloadReference, Trailer};
 use super::writer::ColumnarWriterOutput;
 use super::{Catalog, ColumnarSeriesFormat};
 use crate::access_layer::AccessLayer;
-use crate::series_index::format::{FormatReader, FormatWriter};
-use crate::series_index::format::{SeriesReadRequest, TableIdSelection};
+use crate::series_index::format::SeriesReadRequest;
+use crate::series_index::format::{FormatReader, FormatWriter, TableIdSelection};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN, TABLE_ID_COLUMN, TSID_COLUMN};
 use crate::sst::file::{FileFormat, FileHandle, FileMeta, NarthexPartMeta, NarthexSeriesIndexMeta};
 use crate::sst::narthex;
 use crate::test_util::sst_util::{new_sparse_primary_key, sst_region_metadata_with_encoding};
 use crate::test_util::{TestEnv, new_noop_file_purger};
+
+#[test]
+fn reuse_only_small_level_one_encoders() {
+    assert_eq!(ColumnarSeriesFormat::default().zstd_level, 1);
+    let limit = codec::REUSABLE_INPUT_BYTES;
+    let before = codec::encoders_built();
+    for (level, len, created) in [
+        (3, 1024, 0),
+        (1, limit + 1, 0),
+        (1, 1024, 1),
+        (1, limit, 1),
+        (3, 1024, 1),
+        (1, limit + 1, 1),
+        (1, 0, 1),
+        (1, 1024, 1),
+    ] {
+        let input = vec![42; len];
+        let frame = codec::compress(&input, Compression::Zstd, level).unwrap();
+        assert_eq!(codec::encoders_built(), before + created);
+        assert_eq!(frame[4] & 4, 0, "unexpected checksum");
+        assert_eq!(
+            zstd::zstd_safe::get_frame_content_size(&frame).unwrap(),
+            Some(len as u64)
+        );
+        assert_eq!(zstd::stream::decode_all(&frame[..]).unwrap(), input);
+    }
+}
 
 #[test]
 fn varint_boundaries_and_truncated_values() {
@@ -217,7 +244,7 @@ fn sparse_dictionary_reuse_preserves_null_runs_and_bounds() {
     builder.append(1, "z");
     builder.append(3, "");
     builder.append(4, "z");
-    assert_eq!(builder.bounds(), Some(("", "z")));
+    assert_eq!(builder.bounds().unwrap(), Some(("", "z")));
     assert_eq!(builder.null_count(7), 4);
     builder.encode(7, &mut out).unwrap();
     let decoded = codec::decode_dictionary(&out, 7).unwrap();
@@ -225,12 +252,37 @@ fn sparse_dictionary_reuse_preserves_null_runs_and_bounds() {
     assert_eq!(decoded.values, [None, Some("z".into()), Some("".into())]);
 
     builder.clear();
-    assert_eq!(builder.bounds(), None);
+    assert_eq!(builder.bounds().unwrap(), None);
     builder.append(0, "a");
     builder.encode(1, &mut out).unwrap();
     let decoded = codec::decode_dictionary(&out, 1).unwrap();
     assert_eq!(decoded.codes, [1]);
     assert_eq!(decoded.values, [None, Some("a".into())]);
+}
+
+#[test]
+fn dictionary_offsets_survive_growth_and_repeated_values() {
+    let mut builder = codec::DictionaryBuilder::default();
+    for row in 0..512 {
+        assert_eq!(
+            builder.append(row, &format!("tag-{row:03}-λ")),
+            row as u32 + 1
+        );
+    }
+    for row in 0..512 {
+        let index = 511 - row;
+        assert_eq!(
+            builder.append(row + 512, &format!("tag-{index:03}-λ")),
+            index as u32 + 1
+        );
+    }
+    assert_eq!(builder.bounds().unwrap(), Some(("tag-000-λ", "tag-511-λ")));
+    let mut bytes = Vec::new();
+    builder.encode(1024, &mut bytes).unwrap();
+    let decoded = codec::decode_dictionary(&bytes, 1024).unwrap();
+    assert_eq!(decoded.values.len(), 513);
+    assert_eq!(decoded.codes[512], 512);
+    assert_eq!(decoded.codes[1023], 1);
 }
 
 #[test]
@@ -325,8 +377,8 @@ async fn full_key_reader_reconstructs_sparse_keys_and_counts() {
         .unwrap();
     let keys = [
         new_sparse_primary_key(&[], &meta, 1, 7),
-        new_sparse_primary_key(&[""], &meta, 1, 7),
-        new_sparse_primary_key(&["", "west"], &meta, 1, 7),
+        new_sparse_primary_key(&[""], &meta, 1, 8),
+        new_sparse_primary_key(&["", "west"], &meta, 1, 9),
         // The next table has a whole block without a tag_1 chunk.
         new_sparse_primary_key(&["api"], &meta, 2, 7),
     ];
@@ -584,11 +636,10 @@ async fn handle_of(
     finished_file(entry, artifact)
 }
 
-/// The captured failure pair: two distinct series with one `table_id`/`tsid` whose
-/// timestamps restart. The old writer folded the partner into the first series' row
-/// and kept the first series' labels; both rows and both label sets must survive.
+/// Narthex assumes TSIDs are unique within a table. A collision is deliberately
+/// indistinguishable from repeated rows, and the first label set wins.
 #[tokio::test]
-async fn colliding_tsids_are_retained_not_merged() {
+async fn equal_series_ids_aggregate_without_comparing_labels() {
     let store = store();
     let meta = metadata();
     let format = ColumnarSeriesFormat::default();
@@ -622,43 +673,10 @@ async fn colliding_tsids_are_retained_not_merged() {
                 .unwrap();
         }
         let handle = handle_of(entry, writer).await;
-        // Two batches of two rows per series: both rows and both label sets survive,
-        // and each series keeps its own count.
         assert_eq!(
             read_rows(&format, &store, handle).await,
-            vec![
-                (7, 4, "host-020078".to_owned()),
-                (7, 4, "host-029838".to_owned()),
-            ]
+            vec![(7, 8, "host-020078".to_owned())]
         );
-    }
-}
-
-/// Many distinct keys under one forced tsid, through both primary-key inputs.
-#[tokio::test]
-async fn many_distinct_keys_under_one_tsid_are_retained() {
-    let store = store();
-    let meta = metadata();
-    let format = ColumnarSeriesFormat::default();
-    let keys: Vec<_> = (0..16)
-        .map(|index| {
-            let label = format!("host-{index:06}");
-            new_sparse_primary_key(&[label.as_str(), "z"], &meta, 1, 5)
-        })
-        .collect();
-    for dictionary in [false, true] {
-        let entry = entry();
-        let mut writer = format
-            .writer(meta.clone(), store.clone(), &entry)
-            .await
-            .unwrap();
-        writer.write(&batch(&keys, dictionary, 0)).await.unwrap();
-        let handle = handle_of(entry, writer).await;
-        let rows = read_rows(&format, &store, handle).await;
-        assert_eq!(rows.len(), keys.len());
-        for (index, row) in rows.iter().enumerate() {
-            assert_eq!(*row, (5, 1, format!("host-{index:06}")));
-        }
     }
 }
 
@@ -1100,6 +1118,8 @@ async fn explicit_abort_drop_and_failed_finish_cleanup() {
 
 #[tokio::test]
 async fn selective_io_and_pinned_stream_retirement() {
+    use object_store::layers::mock::MockLayerBuilder;
+    use std::sync::Mutex;
     let store = store();
     let meta = metadata();
     let format = ColumnarSeriesFormat {
@@ -1116,7 +1136,18 @@ async fn selective_io_and_pinned_stream_retirement() {
     )
     .await;
     let handle = built;
-    let (layer, reads) = recording_layer();
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            Box::new(RecordingRead {
+                inner,
+                path: path.to_owned(),
+                reads: observed.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
     let store = store.layer(layer);
     let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
     assert_eq!(
@@ -1796,7 +1827,7 @@ type ReadLog = Arc<std::sync::Mutex<Vec<(String, object_store::layers::mock::Byt
 struct RecordingRead {
     inner: object_store::layers::mock::oio::Reader,
     path: String,
-    reads: ReadLog,
+    reads: Arc<std::sync::Mutex<Vec<(String, object_store::layers::mock::BytesRange)>>>,
 }
 impl object_store::layers::mock::Read for RecordingRead {
     async fn open(
@@ -2135,6 +2166,9 @@ async fn compressed_mapping_pages_round_trip() {
 
 #[tokio::test]
 async fn oversized_mapping_reopens_with_bounded_reads() {
+    use object_store::layers::mock::MockLayerBuilder;
+    use std::sync::Mutex;
+
     let original = metadata();
     let keys = [
         new_sparse_primary_key(&["first"], &original, 1, 1),
@@ -2166,7 +2200,18 @@ async fn oversized_mapping_reopens_with_bounded_reads() {
         panic!("expected series index");
     };
     assert!(index.catalog_tail_size > bytes as u64);
-    let (layer, reads) = recording_layer();
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            Box::new(RecordingRead {
+                inner,
+                path: path.to_owned(),
+                reads: observed.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
     let reader =
         super::reader::ColumnarReader::open(store.clone().layer(layer), handle, &region_dir())
             .await
@@ -2267,6 +2312,41 @@ async fn time_range_prunes_series_by_min_max() {
         ))
         .await,
         [1]
+    );
+}
+
+#[tokio::test]
+async fn series_runs_keep_interior_time_bounds_across_key_encodings() {
+    let store = store();
+    let meta = metadata();
+    let a = new_sparse_primary_key(&["a"], &meta, 1, 7);
+    let alias = new_sparse_primary_key(&["different"], &meta, 1, 7);
+    let b = new_sparse_primary_key(&["b"], &meta, 2, 7);
+    let first = batch(
+        &[a.clone(), alias.clone(), alias.clone(), a.clone()],
+        false,
+        0,
+    );
+    let mut columns = first.columns().to_vec();
+    columns[0] = Arc::new(datatypes::arrow::array::TimestampMillisecondArray::from(
+        vec![70_000, 1_000, 170_000, 80_000],
+    ));
+    let first = RecordBatch::try_new(first.schema(), columns).unwrap();
+    let second = batch(&[alias, a.clone(), b.clone()], true, 90_000);
+    let handle = build(&ColumnarSeriesFormat::default(), &store, &[first, second]).await;
+    let reader = super::reader::ColumnarReader::open(store, handle, &region_dir())
+        .await
+        .unwrap();
+    let rows = reader
+        .read_full_keys(entry().time_range)
+        .map_ok(|(key, count, min, max)| (key.bytes().to_vec(), count, min, max))
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let ms = Timestamp::new_millisecond;
+    assert_eq!(
+        rows,
+        [(a, 6, ms(0), ms(180_000)), (b, 1, ms(60_000), ms(120_000))]
     );
 }
 
@@ -2584,13 +2664,13 @@ async fn merged_rows(
 }
 
 #[tokio::test]
-async fn series_merge_combines_only_exact_keys_across_parts() {
+async fn series_merge_combines_equal_ids_across_parts() {
     let mut old = metadata();
     Arc::make_mut(&mut old).primary_key.swap(2, 3);
     let meta = evolved(&[("tag_2", 4, true)]);
-    let key = |tags: &[&str]| new_sparse_primary_key(tags, &meta, 1, 7);
+    let key = |tsid, tags: &[&str]| new_sparse_primary_key(tags, &meta, 1, tsid);
     let minute = |m: i64| Timestamp::new_millisecond(m * 60_000);
-    // Each pair is a separate part of the same TSID run. In the second left part,
+    // Each pair is a separate part. In the second left part,
     // tag_0 code 1 means "a"; in the first right part it means "" and "a" is code 2.
     let format = ColumnarSeriesFormat {
         block_rows: 2,
@@ -2598,67 +2678,61 @@ async fn series_merge_combines_only_exact_keys_across_parts() {
         ..Default::default()
     };
     let left = vec![
-        (key(&[]), 1, minute(0), minute(0)),
-        (key(&[""]), 2, minute(1), minute(2)),
-        (key(&["a", "z"]), 3, minute(2), minute(4)),
-        (key(&["b", "x"]), 4, minute(-3), minute(-2)),
+        (key(0, &[]), 1, minute(0), minute(0)),
+        (key(1, &[""]), 2, minute(1), minute(2)),
+        (key(3, &["a", "z"]), 3, minute(2), minute(4)),
+        (key(5, &["b", "x"]), 4, minute(-3), minute(-2)),
     ];
     let right = vec![
-        (key(&["", "z"]), 5, minute(3), minute(3)),
-        (key(&["a", "z"]), 6, minute(-1), minute(1)),
-        (key(&["a", "z", "rack"]), 7, minute(0), minute(1)),
-        (key(&["b", "x"]), 8, minute(1), minute(2)),
+        (key(2, &["", "z"]), 5, minute(3), minute(3)),
+        (key(3, &["a", "z"]), 6, minute(-1), minute(1)),
+        (key(4, &["a", "z", "rack"]), 7, minute(0), minute(1)),
+        (key(5, &["b", "x"]), 8, minute(1), minute(2)),
     ];
     let inputs = [(old, left), (meta.clone(), right)];
+    // Both matching IDs survive the filter. ID 3 combines counts and bounds from both inputs.
+    let mut child = meta.clone();
+    let rule = partition::expr::col("tag_0").eq(datatypes::value::Value::String("a".into()));
+    Arc::make_mut(&mut child).set_partition_expr(Some(rule.as_json_str().unwrap()));
+    assert_eq!(
+        merged_rows(&child, &format, inputs.clone()).await.unwrap(),
+        [
+            (key(3, &["a", "z"]), 9, minute(-1), minute(4)),
+            (key(4, &["a", "z", "rack"]), 7, minute(0), minute(1)),
+        ]
+    );
     assert_eq!(
         merged_rows(&meta, &format, inputs).await.unwrap(),
         [
-            (key(&[]), 1, minute(0), minute(0)),
-            (key(&[""]), 2, minute(1), minute(2)),
-            (key(&["", "z"]), 5, minute(3), minute(3)),
-            (key(&["a", "z"]), 9, minute(-1), minute(4)),
-            (key(&["a", "z", "rack"]), 7, minute(0), minute(1)),
-            (key(&["b", "x"]), 12, minute(-3), minute(2)),
+            (key(0, &[]), 1, minute(0), minute(0)),
+            (key(1, &[""]), 2, minute(1), minute(2)),
+            (key(2, &["", "z"]), 5, minute(3), minute(3)),
+            (key(3, &["a", "z"]), 9, minute(-1), minute(4)),
+            (key(4, &["a", "z", "rack"]), 7, minute(0), minute(1)),
+            (key(5, &["b", "x"]), 12, minute(-3), minute(2)),
         ]
     );
 }
 
 #[tokio::test]
-async fn series_merge_checks_exact_order_across_blocks() {
-    use mito_codec::row_converter::SparsePrimaryKeyCodec;
-
+async fn series_merge_uses_ids_across_dictionary_boundaries() {
     let meta = metadata();
     let format = ColumnarSeriesFormat {
         block_rows: 1,
         ..Default::default()
     };
-    // The writer orders raw bytes. Reversing the column IDs lets us produce two
-    // blocks in coarse order whose reconstructed exact keys are equal or descending.
-    let mut reversed = Vec::new();
-    SparsePrimaryKeyCodec::schemaless()
-        .encode_raw(
-            1,
-            7,
-            [(1, b"y".as_slice()), (0, b"x".as_slice())],
-            &mut reversed,
-        )
-        .unwrap();
+    let key = |id, tag| new_sparse_primary_key(&[tag, "y"], &meta, 1, id);
     let time = Timestamp::new_millisecond(0);
-    let key = |tag| new_sparse_primary_key(&[tag, "y"], &meta, 1, 7);
-    let source = |tag| {
-        [(
+    let inputs = [
+        (
             meta.clone(),
-            vec![(key(tag), 1, time, time), (reversed.clone(), 2, time, time)],
-        )]
-    };
+            vec![(key(1, "z"), 1, time, time), (key(2, "a"), 2, time, time)],
+        ),
+        (meta.clone(), vec![(key(2, "a"), 3, time, time)]),
+    ];
     assert_eq!(
-        merged_rows(&meta, &format, source("x")).await.unwrap(),
-        [(key("x"), 3, time, time)]
-    );
-    let error = merged_rows(&meta, &format, source("z")).await.unwrap_err();
-    assert!(
-        error.to_string().contains("not sorted by primary key"),
-        "{error}"
+        merged_rows(&meta, &format, inputs).await.unwrap(),
+        [(key(1, "z"), 1, time, time), (key(2, "a"), 5, time, time)]
     );
 }
 
@@ -2804,6 +2878,10 @@ async fn schema_evolution_rejects_non_nullable_and_renamed_tags() {
 /// the number of column chunks.
 #[tokio::test]
 async fn full_key_reader_reads_payload_windows_not_column_chunks() {
+    use std::sync::Mutex;
+
+    use object_store::layers::mock::MockLayerBuilder;
+
     let store = store();
     let meta = metadata();
     let format = ColumnarSeriesFormat {
@@ -2817,7 +2895,18 @@ async fn full_key_reader_reads_payload_windows_not_column_chunks() {
         .collect();
     let handle = build(&format, &store, &[batch(&keys, false, 0)]).await;
 
-    let (layer, reads) = recording_layer();
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            Box::new(RecordingRead {
+                inner,
+                path: path.to_owned(),
+                reads: observed.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
     let reader = super::reader::ColumnarReader::open(store.layer(layer), handle, &region_dir())
         .await
         .unwrap();
@@ -2845,6 +2934,10 @@ async fn full_key_reader_reads_payload_windows_not_column_chunks() {
 /// reused and only the missing tail is read.
 #[tokio::test]
 async fn full_key_reader_reads_a_straddling_chunk_once() {
+    use std::sync::Mutex;
+
+    use object_store::layers::mock::MockLayerBuilder;
+
     let store = store();
     let meta = metadata();
     // One block whose tag chunk is larger than the read window, stored uncompressed so the
@@ -2866,7 +2959,18 @@ async fn full_key_reader_reads_a_straddling_chunk_once() {
     // Well past the read window, so the tag chunk cannot fit in one fetch.
     assert!(payload > 1536 * 1024, "fixture payload is only {payload}");
 
-    let (layer, reads) = recording_layer();
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            Box::new(RecordingRead {
+                inner,
+                path: path.to_owned(),
+                reads: observed.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
     let reader = super::reader::ColumnarReader::open(store.layer(layer), handle, &region_dir())
         .await
         .unwrap();

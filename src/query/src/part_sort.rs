@@ -24,27 +24,21 @@ use std::task::{Context, Poll};
 
 use arrow::array::{Array, ArrayRef};
 use arrow::compute::{concat, concat_batches, take_record_batch};
-use arrow_schema::{DataType, SchemaRef, TimeUnit};
+use arrow_schema::SchemaRef;
 use common_recordbatch::{DfRecordBatch, DfSendableRecordBatchStream};
 use common_time::Timestamp;
 use datafusion::common::arrow::compute::sort_to_indices;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{RecordBatchStream, TaskContext};
 use datafusion::physical_plan::execution_plan::CardinalityEffect;
-use datafusion::physical_plan::filter_pushdown::{
-    ChildFilterDescription, FilterDescription, FilterPushdownPhase,
-};
+use datafusion::physical_plan::filter_pushdown::{FilterDescription, FilterPushdownPhase};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
     apply_expression_roots,
 };
 use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::{DataFusionError, ScalarValue, internal_err};
-use datafusion_expr::Operator;
-use datafusion_physical_expr::expressions::{
-    BinaryExpr, DynamicFilterPhysicalExpr, is_not_null, is_null, lit,
-};
+use datafusion_common::{DataFusionError, internal_err};
 use datafusion_physical_expr::{PhysicalExpr, PhysicalSortExpr};
 use futures::Stream;
 use itertools::Itertools;
@@ -67,7 +61,7 @@ fn get_primary_end(range: &PartitionRange, descending: bool) -> Timestamp {
 ///
 /// Returns a vector of (primary_end, start_idx_inclusive, end_idx_exclusive) tuples.
 /// Ranges with the same primary end MUST be processed together because they may
-/// overlap and contain values that belong to the same "top-k" result.
+/// overlap, so their rows must be sorted together.
 fn group_ranges_by_primary_end(
     ranges: &[PartitionRange],
     descending: bool,
@@ -107,19 +101,16 @@ fn group_ranges_by_primary_end(
 pub struct PartSortExec {
     /// Physical sort expressions(that is, sort by timestamp)
     expression: PhysicalSortExpr,
-    limit: Option<usize>,
     input: Arc<dyn ExecutionPlan>,
     /// Execution metrics
     metrics: ExecutionPlanMetricsSet,
     partition_ranges: Vec<Vec<PartitionRange>>,
     properties: Arc<PlanProperties>,
-    dynamic_filter: Option<Arc<DynamicFilterPhysicalExpr>>,
 }
 
 impl PartSortExec {
     pub fn try_new(
         expression: PhysicalSortExpr,
-        limit: Option<usize>,
         partition_ranges: Vec<Vec<PartitionRange>>,
         input: Arc<dyn ExecutionPlan>,
     ) -> Result<Self> {
@@ -134,28 +125,12 @@ impl PartSortExec {
             properties.boundedness,
         ));
 
-        let dynamic_filter = Self::new_dynamic_filter(&expression, limit);
-
         Ok(Self {
             expression,
-            limit,
             input,
             metrics,
             partition_ranges,
             properties,
-            dynamic_filter,
-        })
-    }
-
-    fn new_dynamic_filter(
-        expression: &PhysicalSortExpr,
-        limit: Option<usize>,
-    ) -> Option<Arc<DynamicFilterPhysicalExpr>> {
-        limit.map(|_| {
-            Arc::new(DynamicFilterPhysicalExpr::new(
-                vec![expression.expr.clone()],
-                lit(true),
-            ))
         })
     }
 
@@ -179,7 +154,6 @@ impl PartSortExec {
         let df_stream = Box::pin(PartSortStream::new(
             context,
             self,
-            self.limit,
             input_stream,
             self.partition_ranges[partition].clone(),
             partition,
@@ -196,11 +170,7 @@ impl DisplayAs for PartSortExec {
             "PartSortExec: expr={} num_ranges={}",
             self.expression,
             self.partition_ranges.len(),
-        )?;
-        if let Some(limit) = self.limit {
-            write!(f, " limit={}", limit)?;
-        }
-        Ok(())
+        )
     }
 }
 
@@ -225,21 +195,7 @@ impl ExecutionPlan for PartSortExec {
         &self,
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion_common::Result<TreeNodeRecursion>,
     ) -> datafusion_common::Result<TreeNodeRecursion> {
-        let dynamic_filter = self
-            .dynamic_filter
-            .as_ref()
-            .map(|filter| filter.clone() as Arc<dyn PhysicalExpr>);
-        apply_expression_roots(
-            std::iter::once(&self.expression.expr).chain(dynamic_filter.as_ref()),
-            f,
-        )
-    }
-
-    fn dynamic_expressions_produced(&self) -> Vec<Arc<dyn PhysicalExpr>> {
-        self.dynamic_filter
-            .iter()
-            .map(|filter| filter.clone() as Arc<dyn PhysicalExpr>)
-            .collect()
+        apply_expression_roots([&self.expression.expr], f)
     }
 
     fn with_new_children(
@@ -279,80 +235,24 @@ impl ExecutionPlan for PartSortExec {
     }
 
     fn cardinality_effect(&self) -> CardinalityEffect {
-        if self.limit.is_none() {
-            CardinalityEffect::Equal
-        } else {
-            CardinalityEffect::LowerEqual
-        }
+        CardinalityEffect::Equal
     }
 
     fn gather_filters_for_pushdown(
         &self,
-        phase: FilterPushdownPhase,
+        _phase: FilterPushdownPhase,
         parent_filters: Vec<Arc<dyn PhysicalExpr>>,
-        config: &datafusion::config::ConfigOptions,
+        _config: &datafusion::config::ConfigOptions,
     ) -> datafusion_common::Result<FilterDescription> {
-        if !matches!(phase, FilterPushdownPhase::Post) {
-            return FilterDescription::from_children(parent_filters, &self.children());
-        }
-
-        let mut child = ChildFilterDescription::from_child(&parent_filters, &self.input)?;
-        if let Some(filter) = &self.dynamic_filter
-            && config.optimizer.enable_topk_dynamic_filter_pushdown
-        {
-            let filter: Arc<dyn PhysicalExpr> = filter.clone();
-            child = child.with_self_filter(filter);
-        }
-        Ok(FilterDescription::new().with_child(child))
-    }
-
-    fn reset_state(self: Arc<Self>) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
-        let dynamic_filter = Self::new_dynamic_filter(&self.expression, self.limit);
-        Ok(Arc::new(Self {
-            expression: self.expression.clone(),
-            limit: self.limit,
-            input: self.input.clone(),
-            metrics: self.metrics.clone(),
-            partition_ranges: self.partition_ranges.clone(),
-            properties: self.properties.clone(),
-            dynamic_filter,
-        }))
-    }
-}
-
-enum PartSortBuffer {
-    All(Vec<DfRecordBatch>),
-    TopK(Vec<DfRecordBatch>),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum TopKThreshold {
-    Null,
-    Value(i64),
-}
-
-impl PartSortBuffer {
-    pub fn is_empty(&self) -> bool {
-        match self {
-            PartSortBuffer::All(v) => v.is_empty(),
-            PartSortBuffer::TopK(v) => v.is_empty(),
-        }
-    }
-
-    pub fn num_rows(&self) -> usize {
-        match self {
-            PartSortBuffer::All(v) => v.iter().map(|batch| batch.num_rows()).sum(),
-            PartSortBuffer::TopK(v) => v.iter().map(|batch| batch.num_rows()).sum(),
-        }
+        FilterDescription::from_children(parent_filters, &self.children())
     }
 }
 
 struct PartSortStream {
     /// Memory pool for this stream
     reservation: MemoryReservation,
-    buffer: PartSortBuffer,
+    buffer: Vec<DfRecordBatch>,
     expression: PhysicalSortExpr,
-    limit: Option<usize>,
     input: DfSendableRecordBatchStream,
     input_complete: bool,
     schema: SchemaRef,
@@ -362,8 +262,6 @@ struct PartSortStream {
     cur_part_idx: usize,
     evaluating_batch: Option<DfRecordBatch>,
     metrics: BaselineMetrics,
-    dynamic_filter: Option<Arc<DynamicFilterPhysicalExpr>>,
-    dynamic_filter_threshold: Option<TopKThreshold>,
     /// Groups of ranges by primary end: (primary_end, start_idx_inclusive, end_idx_exclusive).
     /// Ranges in the same group must be processed together before outputting results.
     range_groups: Vec<(Timestamp, usize, usize)>,
@@ -375,17 +273,10 @@ impl PartSortStream {
     fn new(
         context: Arc<TaskContext>,
         sort: &PartSortExec,
-        limit: Option<usize>,
         input: DfSendableRecordBatchStream,
         partition_ranges: Vec<PartitionRange>,
         partition: usize,
     ) -> datafusion_common::Result<Self> {
-        let buffer = if limit.is_some() {
-            PartSortBuffer::TopK(Vec::new())
-        } else {
-            PartSortBuffer::All(Vec::new())
-        };
-
         // Compute range groups by primary end
         let descending = sort.expression.options.descending;
         let range_groups = group_ranges_by_primary_end(&partition_ranges, descending);
@@ -393,9 +284,8 @@ impl PartSortStream {
         Ok(Self {
             reservation: MemoryConsumer::new("PartSortStream".to_string())
                 .register(&context.runtime_env().memory_pool),
-            buffer,
+            buffer: Vec::new(),
             expression: sort.expression.clone(),
-            limit,
             input,
             input_complete: false,
             schema: sort.input.schema(),
@@ -404,8 +294,6 @@ impl PartSortStream {
             cur_part_idx: 0,
             evaluating_batch: None,
             metrics: BaselineMetrics::new(&sort.metrics, partition),
-            dynamic_filter: sort.dynamic_filter.clone(),
-            dynamic_filter_threshold: None,
             range_groups,
             cur_group_idx: 0,
         })
@@ -446,20 +334,6 @@ macro_rules! array_check_helper {
                 cur_min,
                 cur_max
             )?;
-        }
-    }};
-}
-
-macro_rules! threshold_helper {
-    ($t:ty, $unit:expr, $arr:expr, $threshold_idx:expr) => {{
-        let arr = $arr
-            .as_any()
-            .downcast_ref::<arrow::array::PrimitiveArray<$t>>()
-            .unwrap();
-        if arr.is_null($threshold_idx) {
-            TopKThreshold::Null
-        } else {
-            TopKThreshold::Value(arr.value($threshold_idx))
         }
     }};
 }
@@ -540,272 +414,6 @@ impl PartSortStream {
         Ok(None)
     }
 
-    fn push_buffer(
-        &mut self,
-        batch: DfRecordBatch,
-        sort_data_type: &DataType,
-    ) -> datafusion_common::Result<()> {
-        let topk = matches!(self.buffer, PartSortBuffer::TopK(_));
-        match &mut self.buffer {
-            PartSortBuffer::All(v) => v.push(batch),
-            PartSortBuffer::TopK(v) => v.push(batch),
-        }
-
-        if topk {
-            let threshold = self.compact_topk_buffer(sort_data_type)?;
-            self.update_dynamic_filter(sort_data_type, threshold)?;
-        }
-
-        Ok(())
-    }
-
-    fn compact_topk_buffer(
-        &mut self,
-        sort_data_type: &DataType,
-    ) -> datafusion_common::Result<Option<TopKThreshold>> {
-        let Some(limit) = self.limit else {
-            return Ok(None);
-        };
-
-        let PartSortBuffer::TopK(buffer) =
-            std::mem::replace(&mut self.buffer, PartSortBuffer::TopK(Vec::new()))
-        else {
-            return Ok(None);
-        };
-
-        if limit == 0 || buffer.is_empty() {
-            self.buffer = PartSortBuffer::TopK(Vec::new());
-            return Ok(None);
-        }
-
-        let total_rows: usize = buffer.iter().map(|batch| batch.num_rows()).sum();
-        if total_rows <= limit {
-            self.buffer = PartSortBuffer::TopK(buffer);
-            return Ok(None);
-        }
-
-        let topk = self.sort_record_batches(&buffer, Some(limit), false)?;
-        let threshold = self.threshold_from_sorted_batch(&topk, sort_data_type)?;
-        self.buffer = if topk.num_rows() == 0 {
-            PartSortBuffer::TopK(Vec::new())
-        } else {
-            PartSortBuffer::TopK(vec![topk])
-        };
-
-        Ok(threshold)
-    }
-
-    fn threshold_from_sorted_batch(
-        &self,
-        batch: &DfRecordBatch,
-        sort_data_type: &DataType,
-    ) -> datafusion_common::Result<Option<TopKThreshold>> {
-        if batch.num_rows() == 0 {
-            return Ok(None);
-        }
-
-        let threshold_idx = batch.num_rows() - 1;
-        let sort_column = self.expression.evaluate_to_sort_column(batch)?.values;
-        let threshold = downcast_ts_array!(
-            sort_data_type => (threshold_helper, sort_column, threshold_idx),
-            _ => internal_err!(
-                "Unsupported data type for sort column: {:?}",
-                sort_data_type
-            )?,
-        );
-
-        Ok(Some(threshold))
-    }
-
-    fn topk_threshold(
-        &self,
-        sort_data_type: &arrow_schema::DataType,
-    ) -> datafusion_common::Result<Option<TopKThreshold>> {
-        let Some(limit) = self.limit else {
-            return Ok(None);
-        };
-
-        if limit == 0 || self.buffer.num_rows() < limit {
-            return Ok(None);
-        }
-
-        let buffer = match &self.buffer {
-            PartSortBuffer::All(buffer) | PartSortBuffer::TopK(buffer) => buffer,
-        };
-        let mut sort_columns = Vec::with_capacity(buffer.len());
-        let mut opt = None;
-        for batch in buffer {
-            let sort_column = self.expression.evaluate_to_sort_column(batch)?;
-            opt = opt.or(sort_column.options);
-            sort_columns.push(sort_column.values);
-        }
-
-        let sort_column =
-            concat(&sort_columns.iter().map(|a| a.as_ref()).collect_vec()).map_err(|e| {
-                DataFusionError::ArrowError(
-                    Box::new(e),
-                    Some(format!("Fail to concat sort columns at {}", location!())),
-                )
-            })?;
-
-        let indices = sort_to_indices(&sort_column, opt, Some(limit)).map_err(|e| {
-            DataFusionError::ArrowError(
-                Box::new(e),
-                Some(format!("Fail to sort to indices at {}", location!())),
-            )
-        })?;
-
-        if indices.len() < limit {
-            return Ok(None);
-        }
-
-        let threshold_idx = indices.value(indices.len() - 1) as usize;
-        let threshold = downcast_ts_array!(
-            sort_data_type => (threshold_helper, sort_column, threshold_idx),
-            _ => internal_err!(
-                "Unsupported data type for sort column: {:?}",
-                sort_data_type
-            )?,
-        );
-
-        Ok(Some(threshold))
-    }
-
-    fn threshold_scalar_value(
-        sort_data_type: &DataType,
-        threshold: &TopKThreshold,
-    ) -> datafusion_common::Result<ScalarValue> {
-        let value = match threshold {
-            TopKThreshold::Null => None,
-            TopKThreshold::Value(value) => Some(*value),
-        };
-
-        let scalar = match sort_data_type {
-            DataType::Timestamp(TimeUnit::Second, tz) => {
-                ScalarValue::TimestampSecond(value, tz.clone())
-            }
-            DataType::Timestamp(TimeUnit::Millisecond, tz) => {
-                ScalarValue::TimestampMillisecond(value, tz.clone())
-            }
-            DataType::Timestamp(TimeUnit::Microsecond, tz) => {
-                ScalarValue::TimestampMicrosecond(value, tz.clone())
-            }
-            DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
-                ScalarValue::TimestampNanosecond(value, tz.clone())
-            }
-            _ => internal_err!(
-                "Unsupported data type for sort column: {:?}",
-                sort_data_type
-            )?,
-        };
-
-        Ok(scalar)
-    }
-
-    fn build_dynamic_filter_expr(
-        &self,
-        sort_data_type: &DataType,
-        threshold: &TopKThreshold,
-    ) -> datafusion_common::Result<Arc<dyn PhysicalExpr>> {
-        let op = if self.expression.options.descending {
-            Operator::Gt
-        } else {
-            Operator::Lt
-        };
-        let value_null = matches!(threshold, TopKThreshold::Null);
-        let value = Self::threshold_scalar_value(sort_data_type, threshold)?;
-        let comparison: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-            self.expression.expr.clone(),
-            op,
-            lit(value),
-        ));
-
-        match (self.expression.options.nulls_first, value_null) {
-            (true, true) => Ok(lit(false)),
-            (true, false) => Ok(Arc::new(BinaryExpr::new(
-                is_null(self.expression.expr.clone())?,
-                Operator::Or,
-                comparison,
-            ))),
-            (false, true) => is_not_null(self.expression.expr.clone()),
-            (false, false) => Ok(comparison),
-        }
-    }
-
-    fn update_dynamic_filter(
-        &mut self,
-        sort_data_type: &DataType,
-        threshold: Option<TopKThreshold>,
-    ) -> datafusion_common::Result<()> {
-        let Some(filter) = &self.dynamic_filter else {
-            return Ok(());
-        };
-
-        let threshold = if let Some(threshold) = threshold {
-            threshold
-        } else {
-            let Some(threshold) = self.topk_threshold(sort_data_type)? else {
-                return Ok(());
-            };
-            threshold
-        };
-
-        if self.dynamic_filter_threshold.as_ref() == Some(&threshold) {
-            return Ok(());
-        }
-
-        let predicate = self.build_dynamic_filter_expr(sort_data_type, &threshold)?;
-        filter.update(predicate)?;
-        self.dynamic_filter_threshold = Some(threshold);
-
-        Ok(())
-    }
-
-    /// Returns true when all rows in the next group are guaranteed to be worse
-    /// than the current top-k threshold.
-    fn can_stop_before_group(
-        &self,
-        group_idx: usize,
-        sort_data_type: &arrow_schema::DataType,
-    ) -> datafusion_common::Result<bool> {
-        if group_idx >= self.range_groups.len() {
-            return Ok(false);
-        }
-
-        let threshold = if let Some(threshold) = &self.dynamic_filter_threshold {
-            threshold.clone()
-        } else {
-            let Some(threshold) = self.topk_threshold(sort_data_type)? else {
-                return Ok(false);
-            };
-            threshold
-        };
-
-        let (_, start_idx, _) = self.range_groups[group_idx];
-        let next_range =
-            project_partition_range_for_sort(self.partition_ranges[start_idx], sort_data_type)?;
-        let descending = self.expression.options.descending;
-        let next_primary = get_primary_end(&next_range, descending).value();
-
-        let can_stop = match threshold {
-            // When the k-th element is NULL:
-            // - nulls_first=true: nulls are the best values (Arrow sorts NULLs first
-            //   regardless of ASC/DESC), so top-k is already optimal → stop early.
-            // - nulls_first=false: nulls are the worst, non-null values from the
-            //   next group could displace them → continue reading.
-            TopKThreshold::Null => self.expression.options.nulls_first,
-            TopKThreshold::Value(value) => {
-                if descending {
-                    value >= next_primary
-                } else {
-                    value < next_primary
-                }
-            }
-        };
-
-        Ok(can_stop)
-    }
-
     /// Check if the given partition index is within the current group.
     fn is_in_current_group(&self, part_idx: usize) -> bool {
         if self.cur_group_idx >= self.range_groups.len() {
@@ -863,18 +471,7 @@ impl PartSortStream {
     ///
     /// this function will return a empty record batch if the buffer is empty
     fn sort_buffer(&mut self) -> datafusion_common::Result<DfRecordBatch> {
-        match &mut self.buffer {
-            PartSortBuffer::All(_) => self.sort_all_buffer(),
-            PartSortBuffer::TopK(_) => self.sort_topk_buffer(),
-        }
-    }
-
-    fn sort_record_batches(
-        &mut self,
-        buffer: &[DfRecordBatch],
-        limit: Option<usize>,
-        check_range: bool,
-    ) -> datafusion_common::Result<DfRecordBatch> {
+        let buffer = std::mem::take(&mut self.buffer);
         if buffer.is_empty() {
             return Ok(DfRecordBatch::new_empty(self.schema.clone()));
         }
@@ -895,7 +492,7 @@ impl PartSortStream {
                 )
             })?;
 
-        let indices = sort_to_indices(&sort_column, opt, limit).map_err(|e| {
+        let indices = sort_to_indices(&sort_column, opt, None).map_err(|e| {
             DataFusionError::ArrowError(
                 Box::new(e),
                 Some(format!("Fail to sort to indices at {}", location!())),
@@ -905,31 +502,29 @@ impl PartSortStream {
             return Ok(DfRecordBatch::new_empty(self.schema.clone()));
         }
 
-        if check_range {
-            self.check_in_range(
-                &sort_column,
-                (
-                    indices.value(0) as usize,
-                    indices.value(indices.len() - 1) as usize,
-                ),
-            )
-            .inspect_err(|_e| {
-                #[cfg(debug_assertions)]
-                common_telemetry::error!(
-                    "Fail to check sort column in range at {}, current_idx: {}, num_rows: {}, err: {}",
-                    self.partition,
-                    self.cur_part_idx,
-                    sort_column.len(),
-                    _e
-                );
-            })?;
-        }
+        self.check_in_range(
+            &sort_column,
+            (
+                indices.value(0) as usize,
+                indices.value(indices.len() - 1) as usize,
+            ),
+        )
+        .inspect_err(|_e| {
+            #[cfg(debug_assertions)]
+            common_telemetry::error!(
+                "Fail to check sort column in range at {}, current_idx: {}, num_rows: {}, err: {}",
+                self.partition,
+                self.cur_part_idx,
+                sort_column.len(),
+                _e
+            );
+        })?;
 
         // reserve memory for the concat input and sorted output
         let total_mem: usize = buffer.iter().map(|r| r.get_array_memory_size()).sum();
         self.reservation.try_grow(total_mem * 2)?;
 
-        let full_input = concat_batches(&self.schema, buffer).map_err(|e| {
+        let full_input = concat_batches(&self.schema, &buffer).map_err(|e| {
             DataFusionError::ArrowError(
                 Box::new(e),
                 Some(format!(
@@ -955,27 +550,6 @@ impl PartSortStream {
         Ok(sorted)
     }
 
-    /// Internal method for sorting `All` buffer (without limit).
-    fn sort_all_buffer(&mut self) -> datafusion_common::Result<DfRecordBatch> {
-        let PartSortBuffer::All(buffer) =
-            std::mem::replace(&mut self.buffer, PartSortBuffer::All(Vec::new()))
-        else {
-            unreachable!()
-        };
-
-        self.sort_record_batches(&buffer, self.limit, self.limit.is_none())
-    }
-
-    fn sort_topk_buffer(&mut self) -> datafusion_common::Result<DfRecordBatch> {
-        let PartSortBuffer::TopK(buffer) =
-            std::mem::replace(&mut self.buffer, PartSortBuffer::TopK(Vec::new()))
-        else {
-            unreachable!()
-        };
-
-        self.sort_record_batches(&buffer, self.limit, false)
-    }
-
     /// Sorts current buffer and returns `None` when there is nothing to emit.
     fn sorted_buffer_if_non_empty(&mut self) -> datafusion_common::Result<Option<DfRecordBatch>> {
         if self.buffer.is_empty() {
@@ -987,12 +561,6 @@ impl PartSortStream {
             Ok(None)
         } else {
             Ok(Some(sorted))
-        }
-    }
-
-    fn mark_dynamic_filter_complete(&self) {
-        if let Some(filter) = &self.dynamic_filter {
-            filter.mark_complete();
         }
     }
 
@@ -1009,90 +577,11 @@ impl PartSortStream {
     ///
     /// Returns `None` if the input batch is empty or fully within the current partition range
     /// (or we're still collecting data within the same group), and `Some(batch)` when we've
-    /// completed a group and have sorted output. When operating in limit mode, this
-    /// function will not emit intermediate batches; it only prepares state for a single final
-    /// output.
+    /// completed a group and have sorted output.
     fn split_batch(
         &mut self,
         batch: DfRecordBatch,
     ) -> datafusion_common::Result<Option<DfRecordBatch>> {
-        if self.limit.is_some() {
-            self.split_batch_topk(batch)?;
-            return Ok(None);
-        }
-
-        self.split_batch_all(batch)
-    }
-
-    /// Specialized splitting logic for limit mode.
-    ///
-    /// We only emit once when input is fully consumed.
-    /// When the buffer is fulfilled and we are about to enter a new group, we stop consuming
-    /// further ranges.
-    fn split_batch_topk(&mut self, batch: DfRecordBatch) -> datafusion_common::Result<()> {
-        if batch.num_rows() == 0 {
-            return Ok(());
-        }
-
-        let sort_column = self
-            .expression
-            .expr
-            .evaluate(&batch)?
-            .into_array(batch.num_rows())?;
-
-        let next_range_idx = self.try_find_next_range(&sort_column)?;
-        let Some(idx) = next_range_idx else {
-            self.push_buffer(batch, sort_column.data_type())?;
-            // keep polling input for next batch
-            return Ok(());
-        };
-
-        let this_range = batch.slice(0, idx);
-        let remaining_range = batch.slice(idx, batch.num_rows() - idx);
-        if this_range.num_rows() != 0 {
-            self.push_buffer(this_range, sort_column.data_type())?;
-        }
-
-        // Step to next proper PartitionRange
-        self.cur_part_idx += 1;
-
-        // If we've processed all partitions, mark completion.
-        if self.cur_part_idx >= self.partition_ranges.len() {
-            debug_assert!(remaining_range.num_rows() == 0);
-            self.input_complete = true;
-            return Ok(());
-        }
-
-        // Check if we're still in the same group
-        let in_same_group = self.is_in_current_group(self.cur_part_idx);
-
-        if !in_same_group {
-            let next_group_idx = self.cur_group_idx + 1;
-            if self.can_stop_before_group(next_group_idx, sort_column.data_type())? {
-                self.input_complete = true;
-                return Ok(());
-            }
-            self.advance_to_next_group();
-        }
-
-        let next_sort_column = sort_column.slice(idx, batch.num_rows() - idx);
-        if self.try_find_next_range(&next_sort_column)?.is_some() {
-            // remaining batch still contains data that exceeds the current partition range
-            // register the remaining batch for next polling
-            self.evaluating_batch = Some(remaining_range);
-        } else if remaining_range.num_rows() != 0 {
-            // remaining batch is within the current partition range
-            // push to the buffer and continue polling
-            self.push_buffer(remaining_range, sort_column.data_type())?;
-        }
-
-        Ok(())
-    }
-
-    fn split_batch_all(
-        &mut self,
-        batch: DfRecordBatch,
-    ) -> datafusion_common::Result<Option<DfRecordBatch>> {
         if batch.num_rows() == 0 {
             return Ok(None);
         }
@@ -1105,7 +594,7 @@ impl PartSortStream {
 
         let next_range_idx = self.try_find_next_range(&sort_column)?;
         let Some(idx) = next_range_idx else {
-            self.push_buffer(batch, sort_column.data_type())?;
+            self.buffer.push(batch);
             // keep polling input for next batch
             return Ok(None);
         };
@@ -1113,7 +602,7 @@ impl PartSortStream {
         let this_range = batch.slice(0, idx);
         let remaining_range = batch.slice(idx, batch.num_rows() - idx);
         if this_range.num_rows() != 0 {
-            self.push_buffer(this_range, sort_column.data_type())?;
+            self.buffer.push(this_range);
         }
 
         // Step to next proper PartitionRange
@@ -1138,7 +627,7 @@ impl PartSortStream {
             } else {
                 // remaining batch is within the current partition range
                 if remaining_range.num_rows() != 0 {
-                    self.push_buffer(remaining_range, sort_column.data_type())?;
+                    self.buffer.push(remaining_range);
                 }
             }
             // Return None to continue collecting within the same group
@@ -1158,7 +647,7 @@ impl PartSortStream {
             // remaining batch is within the current partition range
             // push to the buffer and continue polling
             if remaining_range.num_rows() != 0 {
-                self.push_buffer(remaining_range, sort_column.data_type())?;
+                self.buffer.push(remaining_range);
             }
         }
 
@@ -1172,10 +661,8 @@ impl PartSortStream {
         loop {
             if self.input_complete {
                 if let Some(sorted_batch) = self.sorted_buffer_if_non_empty()? {
-                    self.mark_dynamic_filter_complete();
                     return Poll::Ready(Some(Ok(sorted_batch)));
                 }
-                self.mark_dynamic_filter_complete();
                 return Poll::Ready(None);
             }
 
@@ -1188,10 +675,8 @@ impl PartSortStream {
                 if self.cur_part_idx >= self.partition_ranges.len() {
                     // All partitions processed, discard remaining data
                     if let Some(sorted_batch) = self.sorted_buffer_if_non_empty()? {
-                        self.mark_dynamic_filter_complete();
                         return Poll::Ready(Some(Ok(sorted_batch)));
                     }
-                    self.mark_dynamic_filter_complete();
                     return Poll::Ready(None);
                 }
 
@@ -1242,10 +727,6 @@ impl RecordBatchStream for PartSortStream {
 mod test {
     use std::sync::Arc;
 
-    use arrow::array::{
-        BooleanArray, TimestampMicrosecondArray, TimestampMillisecondArray,
-        TimestampNanosecondArray, TimestampSecondArray,
-    };
     use arrow::json::ArrayWriter;
     use arrow_schema::{DataType, Field, Schema, SortOptions, TimeUnit};
     use common_time::Timestamp;
@@ -1255,211 +736,6 @@ mod test {
 
     use super::*;
     use crate::test_util::{MockInputExec, new_ts_array};
-
-    #[ignore = "hard to gen expected data correctly here, TODO(discord9): fix it later"]
-    #[tokio::test]
-    async fn fuzzy_test() {
-        let test_cnt = 100;
-        // bound for total count of PartitionRange
-        let part_cnt_bound = 100;
-        // bound for timestamp range size and offset for each PartitionRange
-        let range_size_bound = 100;
-        let range_offset_bound = 100;
-        // bound for batch count and size within each PartitionRange
-        let batch_cnt_bound = 20;
-        let batch_size_bound = 100;
-
-        let mut rng = fastrand::Rng::new();
-        rng.seed(1337);
-
-        let mut test_cases = Vec::new();
-
-        for case_id in 0..test_cnt {
-            let mut bound_val: Option<i64> = None;
-            let descending = rng.bool();
-            let nulls_first = rng.bool();
-            let opt = SortOptions {
-                descending,
-                nulls_first,
-            };
-            let limit = if rng.bool() {
-                Some(rng.usize(1..batch_cnt_bound * batch_size_bound))
-            } else {
-                None
-            };
-            let unit = match rng.u8(0..3) {
-                0 => TimeUnit::Second,
-                1 => TimeUnit::Millisecond,
-                2 => TimeUnit::Microsecond,
-                _ => TimeUnit::Nanosecond,
-            };
-
-            let schema = Schema::new(vec![Field::new(
-                "ts",
-                DataType::Timestamp(unit, None),
-                false,
-            )]);
-            let schema = Arc::new(schema);
-
-            let mut input_ranged_data = vec![];
-            let mut output_ranges = vec![];
-            let mut output_data = vec![];
-            // generate each input `PartitionRange`
-            for part_id in 0..rng.usize(0..part_cnt_bound) {
-                // generate each `PartitionRange`'s timestamp range
-                let (start, end) = if descending {
-                    // Use 1..=range_offset_bound to ensure strictly decreasing end values
-                    let end = bound_val
-                        .map(
-                            |i| i
-                            .checked_sub(rng.i64(1..=range_offset_bound))
-                            .expect("Bad luck, fuzzy test generate data that will overflow, change seed and try again")
-                        )
-                        .unwrap_or_else(|| rng.i64(-100000000..100000000));
-                    bound_val = Some(end);
-                    let start = end - rng.i64(1..range_size_bound);
-                    let start = Timestamp::new(start, unit.into());
-                    let end = Timestamp::new(end, unit.into());
-                    (start, end)
-                } else {
-                    // Use 1..=range_offset_bound to ensure strictly increasing start values
-                    let start = bound_val
-                        .map(|i| i + rng.i64(1..=range_offset_bound))
-                        .unwrap_or_else(|| rng.i64(..));
-                    bound_val = Some(start);
-                    let end = start + rng.i64(1..range_size_bound);
-                    let start = Timestamp::new(start, unit.into());
-                    let end = Timestamp::new(end, unit.into());
-                    (start, end)
-                };
-                assert!(start < end);
-
-                let mut per_part_sort_data = vec![];
-                let mut batches = vec![];
-                for _batch_idx in 0..rng.usize(1..batch_cnt_bound) {
-                    let cnt = rng.usize(0..batch_size_bound) + 1;
-                    let iter = 0..rng.usize(0..cnt);
-                    let mut data_gen = iter
-                        .map(|_| rng.i64(start.value()..end.value()))
-                        .collect_vec();
-                    if data_gen.is_empty() {
-                        // current batch is empty, skip
-                        continue;
-                    }
-                    // mito always sort on ASC order
-                    data_gen.sort();
-                    per_part_sort_data.extend(data_gen.clone());
-                    let arr = new_ts_array(unit, data_gen.clone());
-                    let batch = DfRecordBatch::try_new(schema.clone(), vec![arr]).unwrap();
-                    batches.push(batch);
-                }
-
-                let range = PartitionRange {
-                    start,
-                    end,
-                    num_rows: batches.iter().map(|b| b.num_rows()).sum(),
-                    identifier: part_id,
-                };
-                input_ranged_data.push((range, batches));
-
-                output_ranges.push(range);
-                if per_part_sort_data.is_empty() {
-                    continue;
-                }
-                output_data.extend_from_slice(&per_part_sort_data);
-            }
-
-            // adjust output data with adjacent PartitionRanges
-            let mut output_data_iter = output_data.iter().peekable();
-            let mut output_data = vec![];
-            for range in output_ranges.clone() {
-                let mut cur_data = vec![];
-                while let Some(val) = output_data_iter.peek() {
-                    if **val < range.start.value() || **val >= range.end.value() {
-                        break;
-                    }
-                    cur_data.push(*output_data_iter.next().unwrap());
-                }
-
-                if cur_data.is_empty() {
-                    continue;
-                }
-
-                if descending {
-                    cur_data.sort_by(|a, b| b.cmp(a));
-                } else {
-                    cur_data.sort();
-                }
-                output_data.push(cur_data);
-            }
-
-            let expected_output = if let Some(limit) = limit {
-                let mut accumulated = Vec::new();
-                let mut seen = 0usize;
-                for mut range_values in output_data {
-                    seen += range_values.len();
-                    accumulated.append(&mut range_values);
-                    if seen >= limit {
-                        break;
-                    }
-                }
-
-                if accumulated.is_empty() {
-                    None
-                } else {
-                    if descending {
-                        accumulated.sort_by(|a, b| b.cmp(a));
-                    } else {
-                        accumulated.sort();
-                    }
-                    accumulated.truncate(limit.min(accumulated.len()));
-
-                    Some(
-                        DfRecordBatch::try_new(
-                            schema.clone(),
-                            vec![new_ts_array(unit, accumulated)],
-                        )
-                        .unwrap(),
-                    )
-                }
-            } else {
-                let batches = output_data
-                    .into_iter()
-                    .map(|a| {
-                        DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, a)]).unwrap()
-                    })
-                    .collect_vec();
-                if batches.is_empty() {
-                    None
-                } else {
-                    Some(concat_batches(&schema, &batches).unwrap())
-                }
-            };
-
-            test_cases.push((
-                case_id,
-                unit,
-                input_ranged_data,
-                schema,
-                opt,
-                limit,
-                expected_output,
-            ));
-        }
-
-        for (case_id, _unit, input_ranged_data, schema, opt, limit, expected_output) in test_cases {
-            run_test(
-                case_id,
-                input_ranged_data,
-                schema,
-                opt,
-                limit,
-                expected_output,
-                None,
-            )
-            .await;
-        }
-    }
 
     #[tokio::test]
     async fn simple_cases() {
@@ -1471,7 +747,6 @@ mod test {
                     ((5, 10), vec![vec![5, 6], vec![7, 8]]),
                 ],
                 false,
-                None,
                 vec![vec![1, 2, 3, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9]],
             ),
             // Case 1: Descending sort with overlapping ranges that have the same primary end (end=10).
@@ -1483,7 +758,6 @@ mod test {
                     ((0, 10), vec![vec![1, 2, 3], vec![4, 5, 6], vec![7, 8]]),
                 ],
                 true,
-                None,
                 vec![vec![9, 8, 8, 7, 7, 6, 6, 5, 5, 4, 3, 2, 1]],
             ),
             (
@@ -1493,7 +767,6 @@ mod test {
                     ((0, 10), vec![vec![1, 2, 3], vec![4, 5, 6], vec![7, 8]]),
                 ],
                 true,
-                None,
                 vec![vec![8, 7, 6, 5, 4, 3, 2, 1]],
             ),
             (
@@ -1505,7 +778,6 @@ mod test {
                     ((0, 10), vec![vec![1, 2, 3], vec![4, 5, 6], vec![7, 8]]),
                 ],
                 true,
-                None,
                 vec![vec![19, 18, 17], vec![8, 7, 6, 5, 4, 3, 2, 1]],
             ),
             (
@@ -1517,7 +789,6 @@ mod test {
                     ((0, 10), vec![]),
                 ],
                 true,
-                None,
                 vec![],
             ),
             // Case 5: Data from one batch spans multiple ranges. Ranges with same end are grouped.
@@ -1536,31 +807,15 @@ mod test {
                     ((0, 10), vec![]),
                 ],
                 true,
-                None,
                 vec![
                     vec![19, 17, 15],
                     vec![12, 11, 10],
                     vec![9, 8, 7, 6, 5, 4, 3, 2, 1],
                 ],
             ),
-            (
-                TimeUnit::Millisecond,
-                vec![
-                    (
-                        (15, 20),
-                        vec![vec![15, 17, 19, 10, 11, 12, 5, 6, 7, 8, 9, 1, 2, 3, 4]],
-                    ),
-                    ((10, 15), vec![]),
-                    ((5, 10), vec![]),
-                    ((0, 10), vec![]),
-                ],
-                true,
-                Some(2),
-                vec![vec![19, 17]],
-            ),
         ];
 
-        for (identifier, (unit, input_ranged_data, descending, limit, expected_output)) in
+        for (identifier, (unit, input_ranged_data, descending, expected_output)) in
             testcases.into_iter().enumerate()
         {
             let schema = Schema::new(vec![Field::new(
@@ -1612,9 +867,7 @@ mod test {
                 input_ranged_data,
                 schema.clone(),
                 opt,
-                limit,
                 expected_output,
-                None,
             )
             .await;
         }
@@ -1626,19 +879,8 @@ mod test {
         input_ranged_data: Vec<(PartitionRange, Vec<DfRecordBatch>)>,
         schema: SchemaRef,
         opt: SortOptions,
-        limit: Option<usize>,
         expected_output: Option<DfRecordBatch>,
-        expected_polled_rows: Option<usize>,
     ) {
-        if let (Some(limit), Some(rb)) = (limit, &expected_output) {
-            assert!(
-                rb.num_rows() <= limit,
-                "Expect row count in expected output({}) <= limit({})",
-                rb.num_rows(),
-                limit
-            );
-        }
-
         let mut data_partition = Vec::with_capacity(input_ranged_data.len());
         let mut ranges = Vec::with_capacity(input_ranged_data.len());
         for (part_range, batches) in input_ranged_data {
@@ -1653,33 +895,20 @@ mod test {
                 expr: Arc::new(Column::new("ts", 0)),
                 options: opt,
             },
-            limit,
             vec![ranges.clone()],
-            mock_input.clone(),
+            mock_input,
         )
         .unwrap();
 
         let exec_stream = exec.execute(0, Arc::new(TaskContext::default())).unwrap();
 
         let real_output = exec_stream.map(|r| r.unwrap()).collect::<Vec<_>>().await;
-        if limit.is_some() {
-            assert!(
-                real_output.len() <= 1,
-                "case_{case_id} expects a single output batch when limit is set, got {}",
-                real_output.len()
-            );
-        }
 
         let actual_output = if real_output.is_empty() {
             None
         } else {
             Some(concat_batches(&schema, &real_output).unwrap())
         };
-
-        if let Some(expected_polled_rows) = expected_polled_rows {
-            let input_pulled_rows = mock_input.metrics().unwrap().output_rows().unwrap();
-            assert_eq!(input_pulled_rows, expected_polled_rows);
-        }
 
         match (actual_output, expected_output) {
             (None, None) => {}
@@ -1696,7 +925,7 @@ mod test {
                     writer.finish().unwrap();
 
                     panic!(
-                        "case_{} failed (limit {limit:?}), opt: {:?},\nreal_output: {}\nexpected: {}",
+                        "case_{} failed, opt: {:?},\nreal_output: {}\nexpected: {}",
                         case_id,
                         opt,
                         String::from_utf8_lossy(&actual_json),
@@ -1705,1493 +934,17 @@ mod test {
                 }
             }
             (None, Some(expected)) => panic!(
-                "case_{} failed (limit {limit:?}), opt: {:?},\nreal output is empty, expected {} rows",
+                "case_{} failed, opt: {:?},\nreal output is empty, expected {} rows",
                 case_id,
                 opt,
                 expected.num_rows()
             ),
             (Some(actual), None) => panic!(
-                "case_{} failed (limit {limit:?}), opt: {:?},\nreal output has {} rows, expected empty",
+                "case_{} failed, opt: {:?},\nreal output has {} rows, expected empty",
                 case_id,
                 opt,
                 actual.num_rows()
             ),
         }
-    }
-
-    /// Test that verifies the limit is correctly applied per partition when
-    /// multiple batches are received for the same partition.
-    #[tokio::test]
-    async fn test_limit_with_multiple_batches_per_partition() {
-        let unit = TimeUnit::Millisecond;
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "ts",
-            DataType::Timestamp(unit, None),
-            false,
-        )]));
-
-        // Test case: Multiple batches in a single partition with limit=3
-        // Input: 3 batches with [1,2,3], [4,5,6], [7,8,9] all in partition (0,10)
-        // Expected: Only top 3 values [9,8,7] for descending sort
-        let input_ranged_data = vec![(
-            PartitionRange {
-                start: Timestamp::new(0, unit.into()),
-                end: Timestamp::new(10, unit.into()),
-                num_rows: 9,
-                identifier: 0,
-            },
-            vec![
-                DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![1, 2, 3])])
-                    .unwrap(),
-                DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![4, 5, 6])])
-                    .unwrap(),
-                DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![7, 8, 9])])
-                    .unwrap(),
-            ],
-        )];
-
-        let expected_output = Some(
-            DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![9, 8, 7])])
-                .unwrap(),
-        );
-
-        run_test(
-            1000,
-            input_ranged_data,
-            schema.clone(),
-            SortOptions {
-                descending: true,
-                ..Default::default()
-            },
-            Some(3),
-            expected_output,
-            None,
-        )
-        .await;
-
-        // Test case: Multiple batches across multiple partitions with limit=2
-        // Partition 0: batches [10,11,12], [13,14,15] -> top 2 descending = [15,14]
-        // Partition 1: batches [1,2,3], [4,5] -> top 2 descending = [5,4]
-        let input_ranged_data = vec![
-            (
-                PartitionRange {
-                    start: Timestamp::new(10, unit.into()),
-                    end: Timestamp::new(20, unit.into()),
-                    num_rows: 6,
-                    identifier: 0,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![10, 11, 12])],
-                    )
-                    .unwrap(),
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![13, 14, 15])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-            (
-                PartitionRange {
-                    start: Timestamp::new(0, unit.into()),
-                    end: Timestamp::new(10, unit.into()),
-                    num_rows: 5,
-                    identifier: 1,
-                },
-                vec![
-                    DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![1, 2, 3])])
-                        .unwrap(),
-                    DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![4, 5])])
-                        .unwrap(),
-                ],
-            ),
-        ];
-
-        let expected_output = Some(
-            DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![15, 14])]).unwrap(),
-        );
-
-        run_test(
-            1001,
-            input_ranged_data,
-            schema.clone(),
-            SortOptions {
-                descending: true,
-                ..Default::default()
-            },
-            Some(2),
-            expected_output,
-            None,
-        )
-        .await;
-
-        // Test case: Ascending sort with limit
-        // Partition: batches [7,8,9], [4,5,6], [1,2,3] -> top 2 ascending = [1,2]
-        let input_ranged_data = vec![(
-            PartitionRange {
-                start: Timestamp::new(0, unit.into()),
-                end: Timestamp::new(10, unit.into()),
-                num_rows: 9,
-                identifier: 0,
-            },
-            vec![
-                DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![7, 8, 9])])
-                    .unwrap(),
-                DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![4, 5, 6])])
-                    .unwrap(),
-                DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![1, 2, 3])])
-                    .unwrap(),
-            ],
-        )];
-
-        let expected_output = Some(
-            DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![1, 2])]).unwrap(),
-        );
-
-        run_test(
-            1002,
-            input_ranged_data,
-            schema.clone(),
-            SortOptions {
-                descending: false,
-                ..Default::default()
-            },
-            Some(2),
-            expected_output,
-            None,
-        )
-        .await;
-    }
-
-    #[test]
-    fn dynamic_expressions_produced_returns_topk_filter_arc() {
-        let unit = TimeUnit::Millisecond;
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "ts",
-            DataType::Timestamp(unit, None),
-            false,
-        )]));
-        let partition_range = PartitionRange {
-            start: Timestamp::new(0, unit.into()),
-            end: Timestamp::new(10, unit.into()),
-            num_rows: 0,
-            identifier: 0,
-        };
-        let sort_expr = PhysicalSortExpr {
-            expr: Arc::new(Column::new("ts", 0)),
-            options: SortOptions::default(),
-        };
-
-        let limited = PartSortExec::try_new(
-            sort_expr.clone(),
-            Some(1),
-            vec![vec![partition_range]],
-            Arc::new(MockInputExec::new(vec![vec![]], schema.clone())),
-        )
-        .unwrap();
-        let expected = limited.dynamic_filter.as_ref().unwrap().clone() as Arc<dyn PhysicalExpr>;
-        let produced = limited.dynamic_expressions_produced();
-        assert_eq!(produced.len(), 1);
-        assert!(Arc::ptr_eq(&produced[0], &expected));
-
-        let mut applied_dynamic_filter = None;
-        limited
-            .apply_expressions(&mut |expr| {
-                if expr.expression_id().is_some() {
-                    applied_dynamic_filter = Some(expr.clone());
-                }
-                Ok(TreeNodeRecursion::Continue)
-            })
-            .unwrap();
-        let applied_dynamic_filter = applied_dynamic_filter.unwrap();
-        assert!(Arc::ptr_eq(&produced[0], &applied_dynamic_filter));
-        assert_eq!(
-            produced[0].expression_id(),
-            applied_dynamic_filter.expression_id()
-        );
-
-        let unlimited = PartSortExec::try_new(
-            sort_expr,
-            None,
-            vec![vec![partition_range]],
-            Arc::new(MockInputExec::new(vec![vec![]], schema)),
-        )
-        .unwrap();
-        assert!(unlimited.dynamic_expressions_produced().is_empty());
-    }
-
-    #[test]
-    fn test_topk_buffer_is_bounded_and_updates_dynamic_filter() {
-        let unit = TimeUnit::Millisecond;
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "ts",
-            DataType::Timestamp(unit, None),
-            false,
-        )]));
-        let sort_data_type = DataType::Timestamp(unit, None);
-        let partition_range = PartitionRange {
-            start: Timestamp::new(0, unit.into()),
-            end: Timestamp::new(10, unit.into()),
-            num_rows: 9,
-            identifier: 0,
-        };
-        let mock_input = Arc::new(MockInputExec::new(vec![vec![]], schema.clone()));
-        let exec = PartSortExec::try_new(
-            PhysicalSortExpr {
-                expr: Arc::new(Column::new("ts", 0)),
-                options: SortOptions {
-                    descending: true,
-                    ..Default::default()
-                },
-            },
-            Some(3),
-            vec![vec![partition_range]],
-            mock_input.clone(),
-        )
-        .unwrap();
-        let input_stream = mock_input
-            .execute(0, Arc::new(TaskContext::default()))
-            .unwrap();
-        let mut stream = PartSortStream::new(
-            Arc::new(TaskContext::default()),
-            &exec,
-            Some(3),
-            input_stream,
-            vec![partition_range],
-            0,
-        )
-        .unwrap();
-
-        for batch in [vec![1, 2, 3], vec![4, 5, 6], vec![0, 7, 8]] {
-            stream
-                .push_buffer(
-                    DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, batch)])
-                        .unwrap(),
-                    &sort_data_type,
-                )
-                .unwrap();
-            assert_eq!(stream.buffer.num_rows(), 3);
-        }
-
-        let dynamic_filter = stream.dynamic_filter.as_ref().unwrap().clone();
-        let probe = DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![5, 6, 7])])
-            .unwrap();
-        let predicate = dynamic_filter.current().unwrap();
-        let result = predicate
-            .evaluate(&probe)
-            .unwrap()
-            .into_array(probe.num_rows())
-            .unwrap();
-        let result = result.as_any().downcast_ref::<BooleanArray>().unwrap();
-        assert_eq!(result, &BooleanArray::from(vec![false, false, true]));
-
-        let expected =
-            DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![8, 7, 6])])
-                .unwrap();
-        assert_eq!(stream.sort_buffer().unwrap(), expected);
-    }
-
-    #[test]
-    fn test_topk_limit_zero_clears_buffer_without_threshold() {
-        let unit = TimeUnit::Millisecond;
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "ts",
-            DataType::Timestamp(unit, None),
-            false,
-        )]));
-        let sort_data_type = DataType::Timestamp(unit, None);
-        let partition_range = PartitionRange {
-            start: Timestamp::new(0, unit.into()),
-            end: Timestamp::new(10, unit.into()),
-            num_rows: 3,
-            identifier: 0,
-        };
-        let mock_input = Arc::new(MockInputExec::new(vec![vec![]], schema.clone()));
-        let exec = PartSortExec::try_new(
-            PhysicalSortExpr {
-                expr: Arc::new(Column::new("ts", 0)),
-                options: SortOptions {
-                    descending: true,
-                    ..Default::default()
-                },
-            },
-            Some(0),
-            vec![vec![partition_range]],
-            mock_input.clone(),
-        )
-        .unwrap();
-        let input_stream = mock_input
-            .execute(0, Arc::new(TaskContext::default()))
-            .unwrap();
-        let mut stream = PartSortStream::new(
-            Arc::new(TaskContext::default()),
-            &exec,
-            Some(0),
-            input_stream,
-            vec![partition_range],
-            0,
-        )
-        .unwrap();
-
-        stream
-            .push_buffer(
-                DfRecordBatch::try_new(schema, vec![new_ts_array(unit, vec![1, 2, 3])]).unwrap(),
-                &sort_data_type,
-            )
-            .unwrap();
-
-        assert_eq!(stream.buffer.num_rows(), 0);
-        assert_eq!(stream.dynamic_filter_threshold, None);
-    }
-
-    /// Test that verifies early termination behavior.
-    /// Once we've produced limit * num_partitions rows, we should stop
-    /// pulling from input stream.
-    #[tokio::test]
-    async fn test_early_termination() {
-        let unit = TimeUnit::Millisecond;
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "ts",
-            DataType::Timestamp(unit, None),
-            false,
-        )]));
-
-        // Create 3 partitions, each with more data than the limit
-        // limit=2 per partition, so total expected output = 6 rows
-        // After producing 6 rows, early termination should kick in
-        // For descending sort, ranges must be ordered by (end DESC, start DESC)
-        let input_ranged_data = vec![
-            (
-                PartitionRange {
-                    start: Timestamp::new(20, unit.into()),
-                    end: Timestamp::new(30, unit.into()),
-                    num_rows: 10,
-                    identifier: 2,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![21, 22, 23, 24, 25])],
-                    )
-                    .unwrap(),
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![26, 27, 28, 29, 30])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-            (
-                PartitionRange {
-                    start: Timestamp::new(10, unit.into()),
-                    end: Timestamp::new(20, unit.into()),
-                    num_rows: 10,
-                    identifier: 1,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![11, 12, 13, 14, 15])],
-                    )
-                    .unwrap(),
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![16, 17, 18, 19, 20])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-            (
-                PartitionRange {
-                    start: Timestamp::new(0, unit.into()),
-                    end: Timestamp::new(10, unit.into()),
-                    num_rows: 10,
-                    identifier: 0,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![1, 2, 3, 4, 5])],
-                    )
-                    .unwrap(),
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![6, 7, 8, 9, 10])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-        ];
-
-        // PartSort won't reorder `PartitionRange` (it assumes it's already ordered), so it will not read other partitions.
-        // This case is just to verify that early termination works as expected.
-        // First partition [20, 30) produces top 2 values: 29, 28
-        let expected_output = Some(
-            DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![29, 28])]).unwrap(),
-        );
-
-        run_test(
-            1003,
-            input_ranged_data,
-            schema.clone(),
-            SortOptions {
-                descending: true,
-                ..Default::default()
-            },
-            Some(2),
-            expected_output,
-            Some(10),
-        )
-        .await;
-    }
-
-    /// Example:
-    /// - Range [70, 100) has data [80, 90, 95]
-    /// - Range [50, 100) has data [55, 65, 75, 85, 95]
-    #[tokio::test]
-    async fn test_primary_end_grouping_with_limit() {
-        let unit = TimeUnit::Millisecond;
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "ts",
-            DataType::Timestamp(unit, None),
-            false,
-        )]));
-
-        // Two ranges with the same end (100) - they should be grouped together
-        // For descending, ranges are ordered by (end DESC, start DESC)
-        // So [70, 100) comes before [50, 100) (70 > 50)
-        let input_ranged_data = vec![
-            (
-                PartitionRange {
-                    start: Timestamp::new(70, unit.into()),
-                    end: Timestamp::new(100, unit.into()),
-                    num_rows: 3,
-                    identifier: 0,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![80, 90, 95])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-            (
-                PartitionRange {
-                    start: Timestamp::new(50, unit.into()),
-                    end: Timestamp::new(100, unit.into()),
-                    num_rows: 5,
-                    identifier: 1,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![55, 65, 75, 85, 95])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-        ];
-
-        // With limit=4, descending: top 4 values from combined data
-        // Combined: [80, 90, 95, 55, 65, 75, 85, 95] -> sorted desc: [95, 95, 90, 85, 80, 75, 65, 55]
-        // Top 4: [95, 95, 90, 85]
-        let expected_output = Some(
-            DfRecordBatch::try_new(
-                schema.clone(),
-                vec![new_ts_array(unit, vec![95, 95, 90, 85])],
-            )
-            .unwrap(),
-        );
-
-        run_test(
-            2000,
-            input_ranged_data,
-            schema.clone(),
-            SortOptions {
-                descending: true,
-                ..Default::default()
-            },
-            Some(4),
-            expected_output,
-            None,
-        )
-        .await;
-    }
-
-    /// Test case with three ranges demonstrating the "keep pulling" behavior.
-    /// After processing ranges with end=100, the smallest value in top-k might still
-    /// be reachable by the next group.
-    ///
-    /// Ranges: [70, 100), [50, 100), [40, 95)
-    /// With descending sort and limit=4:
-    /// - Group 1 (end=100): [70, 100) and [50, 100) merged
-    /// - Group 2 (end=95): [40, 95)
-    /// After group 1, smallest in top-4 is 85. Range [40, 95) could have values >= 85,
-    /// so we continue to group 2.
-    #[tokio::test]
-    async fn test_three_ranges_keep_pulling() {
-        let unit = TimeUnit::Millisecond;
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "ts",
-            DataType::Timestamp(unit, None),
-            false,
-        )]));
-
-        // Three ranges, two with same end (100), one with different end (95)
-        let input_ranged_data = vec![
-            (
-                PartitionRange {
-                    start: Timestamp::new(70, unit.into()),
-                    end: Timestamp::new(100, unit.into()),
-                    num_rows: 3,
-                    identifier: 0,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![80, 90, 95])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-            (
-                PartitionRange {
-                    start: Timestamp::new(50, unit.into()),
-                    end: Timestamp::new(100, unit.into()),
-                    num_rows: 3,
-                    identifier: 1,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![55, 75, 85])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-            (
-                PartitionRange {
-                    start: Timestamp::new(40, unit.into()),
-                    end: Timestamp::new(95, unit.into()),
-                    num_rows: 3,
-                    identifier: 2,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![45, 65, 94])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-        ];
-
-        // All data: [80, 90, 95, 55, 75, 85, 45, 65, 94]
-        // Sorted descending: [95, 94, 90, 85, 80, 75, 65, 55, 45]
-        // With limit=4: should be top 4 largest values across all ranges: [95, 94, 90, 85]
-        let expected_output = Some(
-            DfRecordBatch::try_new(
-                schema.clone(),
-                vec![new_ts_array(unit, vec![95, 94, 90, 85])],
-            )
-            .unwrap(),
-        );
-
-        run_test(
-            2001,
-            input_ranged_data,
-            schema.clone(),
-            SortOptions {
-                descending: true,
-                ..Default::default()
-            },
-            Some(4),
-            expected_output,
-            None,
-        )
-        .await;
-    }
-
-    /// Test early termination based on threshold comparison with next group.
-    /// When the threshold (smallest value for descending) is >= next group's primary end,
-    /// we can stop early because the next group cannot have better values.
-    #[tokio::test]
-    async fn test_threshold_based_early_termination() {
-        let unit = TimeUnit::Millisecond;
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "ts",
-            DataType::Timestamp(unit, None),
-            false,
-        )]));
-
-        // Group 1 (end=100) has 6 rows, TopK will keep top 4
-        // Group 2 (end=90) has 3 rows - should NOT be processed because
-        // threshold (96) >= next_primary_end (90)
-        let input_ranged_data = vec![
-            (
-                PartitionRange {
-                    start: Timestamp::new(70, unit.into()),
-                    end: Timestamp::new(100, unit.into()),
-                    num_rows: 6,
-                    identifier: 0,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![94, 95, 96, 97, 98, 99])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-            (
-                PartitionRange {
-                    start: Timestamp::new(50, unit.into()),
-                    end: Timestamp::new(90, unit.into()),
-                    num_rows: 3,
-                    identifier: 1,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![85, 86, 87])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-        ];
-
-        // With limit=4, descending: top 4 from group 1 are [99, 98, 97, 96]
-        // Threshold is 96, next group's primary_end is 90
-        // Since 96 >= 90, we stop after group 1
-        let expected_output = Some(
-            DfRecordBatch::try_new(
-                schema.clone(),
-                vec![new_ts_array(unit, vec![99, 98, 97, 96])],
-            )
-            .unwrap(),
-        );
-
-        run_test(
-            2002,
-            input_ranged_data,
-            schema.clone(),
-            SortOptions {
-                descending: true,
-                ..Default::default()
-            },
-            Some(4),
-            expected_output,
-            Some(9), // Pull both batches since all rows fall within the first range
-        )
-        .await;
-    }
-
-    /// Test that we continue to next group when threshold is within next group's range.
-    /// Even after fulfilling limit, if threshold < next_primary_end (descending),
-    /// we would need to continue... but limit exhaustion stops us first.
-    #[tokio::test]
-    async fn test_continue_when_threshold_in_next_group_range() {
-        let unit = TimeUnit::Millisecond;
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "ts",
-            DataType::Timestamp(unit, None),
-            false,
-        )]));
-
-        // Group 1 (end=100) has 6 rows, TopK will keep top 4
-        // Group 2 (end=98) has 3 rows - threshold (96) < 98, so next group
-        // could theoretically have better values. Continue reading.
-        let input_ranged_data = vec![
-            (
-                PartitionRange {
-                    start: Timestamp::new(90, unit.into()),
-                    end: Timestamp::new(100, unit.into()),
-                    num_rows: 6,
-                    identifier: 0,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![94, 95, 96, 97, 98, 99])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-            (
-                PartitionRange {
-                    start: Timestamp::new(50, unit.into()),
-                    end: Timestamp::new(98, unit.into()),
-                    num_rows: 3,
-                    identifier: 1,
-                },
-                vec![
-                    // Values must be < 70 (outside group 1's range) to avoid ambiguity
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![55, 60, 65])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-        ];
-
-        // With limit=4, we get [99, 98, 97, 96] from group 1
-        // Threshold is 96, next group's primary_end is 98
-        // 96 < 98, so threshold check says "could continue"
-        // But limit is exhausted (0), so we stop anyway
-        let expected_output = Some(
-            DfRecordBatch::try_new(
-                schema.clone(),
-                vec![new_ts_array(unit, vec![99, 98, 97, 96])],
-            )
-            .unwrap(),
-        );
-
-        // Note: We pull 9 rows (both batches) because we need to read batch 2
-        // to detect the group boundary, even though we stop after outputting group 1.
-        run_test(
-            2003,
-            input_ranged_data,
-            schema.clone(),
-            SortOptions {
-                descending: true,
-                ..Default::default()
-            },
-            Some(4),
-            expected_output,
-            Some(9), // Pull both batches to detect boundary
-        )
-        .await;
-    }
-
-    /// Test ascending sort with threshold-based early termination.
-    #[tokio::test]
-    async fn test_ascending_threshold_early_termination() {
-        let unit = TimeUnit::Millisecond;
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "ts",
-            DataType::Timestamp(unit, None),
-            false,
-        )]));
-
-        // For ascending: primary_end is start, ranges sorted by (start ASC, end ASC)
-        // Group 1 (start=10) has 6 rows
-        // Group 2 (start=20) has 3 rows - should NOT be processed because
-        // threshold (13) < next_primary_end (20)
-        let input_ranged_data = vec![
-            (
-                PartitionRange {
-                    start: Timestamp::new(10, unit.into()),
-                    end: Timestamp::new(50, unit.into()),
-                    num_rows: 6,
-                    identifier: 0,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![10, 11, 12, 13, 14, 15])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-            (
-                PartitionRange {
-                    start: Timestamp::new(20, unit.into()),
-                    end: Timestamp::new(60, unit.into()),
-                    num_rows: 3,
-                    identifier: 1,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![25, 30, 35])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-            // still read this batch to detect group boundary(?)
-            (
-                PartitionRange {
-                    start: Timestamp::new(60, unit.into()),
-                    end: Timestamp::new(70, unit.into()),
-                    num_rows: 2,
-                    identifier: 1,
-                },
-                vec![
-                    DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![60, 61])])
-                        .unwrap(),
-                ],
-            ),
-            // after boundary detected, this following one should not be read
-            (
-                PartitionRange {
-                    start: Timestamp::new(61, unit.into()),
-                    end: Timestamp::new(70, unit.into()),
-                    num_rows: 2,
-                    identifier: 1,
-                },
-                vec![
-                    DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![71, 72])])
-                        .unwrap(),
-                ],
-            ),
-        ];
-
-        // With limit=4, ascending: top 4 (smallest) from group 1 are [10, 11, 12, 13]
-        // Threshold is 13 (largest in top-k), next group's primary_end is 20
-        // Since 13 < 20, we stop after group 1 (no value in group 2 can be < 13)
-        let expected_output = Some(
-            DfRecordBatch::try_new(
-                schema.clone(),
-                vec![new_ts_array(unit, vec![10, 11, 12, 13])],
-            )
-            .unwrap(),
-        );
-
-        run_test(
-            2004,
-            input_ranged_data,
-            schema.clone(),
-            SortOptions {
-                descending: false,
-                ..Default::default()
-            },
-            Some(4),
-            expected_output,
-            Some(11), // Pull first two batches to detect boundary
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    async fn test_ascending_threshold_early_termination_case_two() {
-        let unit = TimeUnit::Millisecond;
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "ts",
-            DataType::Timestamp(unit, None),
-            false,
-        )]));
-
-        // For ascending: primary_end is start, ranges sorted by (start ASC, end ASC)
-        // Group 1 (start=0) has 4 rows, Group 2 (start=4) has 1 row, Group 3 (start=5) has 4 rows
-        // After reading all data: [9,10,11,12, 21, 5,6,7,8]
-        // Sorted ascending: [5,6,7,8, 9,10,11,12, 21]
-        // With limit=4, output should be smallest 4: [5,6,7,8]
-        // Algorithm continues reading until start=42 > threshold=8, confirming no smaller values exist
-        let input_ranged_data = vec![
-            (
-                PartitionRange {
-                    start: Timestamp::new(0, unit.into()),
-                    end: Timestamp::new(20, unit.into()),
-                    num_rows: 4,
-                    identifier: 0,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![9, 10, 11, 12])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-            (
-                PartitionRange {
-                    start: Timestamp::new(4, unit.into()),
-                    end: Timestamp::new(25, unit.into()),
-                    num_rows: 1,
-                    identifier: 1,
-                },
-                vec![
-                    DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![21])])
-                        .unwrap(),
-                ],
-            ),
-            (
-                PartitionRange {
-                    start: Timestamp::new(5, unit.into()),
-                    end: Timestamp::new(25, unit.into()),
-                    num_rows: 4,
-                    identifier: 1,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![5, 6, 7, 8])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-            // This still will be read to detect boundary, but should not contribute to output
-            (
-                PartitionRange {
-                    start: Timestamp::new(42, unit.into()),
-                    end: Timestamp::new(52, unit.into()),
-                    num_rows: 2,
-                    identifier: 1,
-                },
-                vec![
-                    DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![42, 51])])
-                        .unwrap(),
-                ],
-            ),
-            // This following one should not be read after boundary detected
-            (
-                PartitionRange {
-                    start: Timestamp::new(48, unit.into()),
-                    end: Timestamp::new(53, unit.into()),
-                    num_rows: 2,
-                    identifier: 1,
-                },
-                vec![
-                    DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![48, 51])])
-                        .unwrap(),
-                ],
-            ),
-        ];
-
-        // With limit=4, ascending: after processing all ranges, smallest 4 are [5, 6, 7, 8]
-        // Threshold is 8 (4th smallest value), algorithm reads until start=42 > threshold=8
-        let expected_output = Some(
-            DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![5, 6, 7, 8])])
-                .unwrap(),
-        );
-
-        run_test(
-            2005,
-            input_ranged_data,
-            schema.clone(),
-            SortOptions {
-                descending: false,
-                ..Default::default()
-            },
-            Some(4),
-            expected_output,
-            Some(11), // Read first 4 ranges to confirm threshold boundary
-        )
-        .await;
-    }
-
-    /// Test early stop behavior with null values in sort column.
-    /// Verifies that nulls are handled correctly based on nulls_first option.
-    #[tokio::test]
-    async fn test_early_stop_with_nulls() {
-        let unit = TimeUnit::Millisecond;
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "ts",
-            DataType::Timestamp(unit, None),
-            true, // nullable
-        )]));
-
-        // Helper function to create nullable timestamp array
-        let new_nullable_ts_array = |unit: TimeUnit, arr: Vec<Option<i64>>| -> ArrayRef {
-            match unit {
-                TimeUnit::Second => Arc::new(TimestampSecondArray::from(arr)) as ArrayRef,
-                TimeUnit::Millisecond => Arc::new(TimestampMillisecondArray::from(arr)) as ArrayRef,
-                TimeUnit::Microsecond => Arc::new(TimestampMicrosecondArray::from(arr)) as ArrayRef,
-                TimeUnit::Nanosecond => Arc::new(TimestampNanosecondArray::from(arr)) as ArrayRef,
-            }
-        };
-
-        // Test case 1: nulls_first=true, null values should appear first
-        // Group 1 (end=100): [null, null, 99, 98, 97] -> with limit=3, top 3 are [null, null, 99]
-        // Threshold is 99, next group end=90, since 99 >= 90, we should stop early
-        let input_ranged_data = vec![
-            (
-                PartitionRange {
-                    start: Timestamp::new(70, unit.into()),
-                    end: Timestamp::new(100, unit.into()),
-                    num_rows: 5,
-                    identifier: 0,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_nullable_ts_array(
-                            unit,
-                            vec![Some(99), Some(98), None, Some(97), None],
-                        )],
-                    )
-                    .unwrap(),
-                ],
-            ),
-            (
-                PartitionRange {
-                    start: Timestamp::new(50, unit.into()),
-                    end: Timestamp::new(90, unit.into()),
-                    num_rows: 3,
-                    identifier: 1,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_nullable_ts_array(
-                            unit,
-                            vec![Some(89), Some(88), Some(87)],
-                        )],
-                    )
-                    .unwrap(),
-                ],
-            ),
-        ];
-
-        // With nulls_first=true, nulls sort before all values
-        // For descending, order is: null, null, 99, 98, 97
-        // With limit=3, we get: null, null, 99
-        let expected_output = Some(
-            DfRecordBatch::try_new(
-                schema.clone(),
-                vec![new_nullable_ts_array(unit, vec![None, None, Some(99)])],
-            )
-            .unwrap(),
-        );
-
-        run_test(
-            3000,
-            input_ranged_data,
-            schema.clone(),
-            SortOptions {
-                descending: true,
-                nulls_first: true,
-            },
-            Some(3),
-            expected_output,
-            Some(8), // Must read both batches to detect group boundary
-        )
-        .await;
-
-        // Test case 2: nulls_last=true, null values should appear last
-        // Group 1 (end=100): [99, 98, 97, null, null] -> with limit=3, top 3 are [99, 98, 97]
-        // Threshold is 97, next group end=90, since 97 >= 90, we should stop early
-        let input_ranged_data = vec![
-            (
-                PartitionRange {
-                    start: Timestamp::new(70, unit.into()),
-                    end: Timestamp::new(100, unit.into()),
-                    num_rows: 5,
-                    identifier: 0,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_nullable_ts_array(
-                            unit,
-                            vec![Some(99), Some(98), Some(97), None, None],
-                        )],
-                    )
-                    .unwrap(),
-                ],
-            ),
-            (
-                PartitionRange {
-                    start: Timestamp::new(50, unit.into()),
-                    end: Timestamp::new(90, unit.into()),
-                    num_rows: 3,
-                    identifier: 1,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_nullable_ts_array(
-                            unit,
-                            vec![Some(89), Some(88), Some(87)],
-                        )],
-                    )
-                    .unwrap(),
-                ],
-            ),
-        ];
-
-        // With nulls_last=false (equivalent to nulls_first=false), values sort before nulls
-        // For descending, order is: 99, 98, 97, null, null
-        // With limit=3, we get: 99, 98, 97
-        let expected_output = Some(
-            DfRecordBatch::try_new(
-                schema.clone(),
-                vec![new_nullable_ts_array(
-                    unit,
-                    vec![Some(99), Some(98), Some(97)],
-                )],
-            )
-            .unwrap(),
-        );
-
-        run_test(
-            3001,
-            input_ranged_data,
-            schema.clone(),
-            SortOptions {
-                descending: true,
-                nulls_first: false,
-            },
-            Some(3),
-            expected_output,
-            Some(8), // Must read both batches to detect group boundary
-        )
-        .await;
-    }
-
-    /// Test early stop behavior when there's only one group (no next group).
-    /// In this case, can_stop_early should return false and we should process all data.
-    #[tokio::test]
-    async fn test_early_stop_single_group() {
-        let unit = TimeUnit::Millisecond;
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "ts",
-            DataType::Timestamp(unit, None),
-            false,
-        )]));
-
-        // Only one group (all ranges have the same end), no next group to compare against
-        let input_ranged_data = vec![
-            (
-                PartitionRange {
-                    start: Timestamp::new(70, unit.into()),
-                    end: Timestamp::new(100, unit.into()),
-                    num_rows: 6,
-                    identifier: 0,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![94, 95, 96, 97, 98, 99])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-            (
-                PartitionRange {
-                    start: Timestamp::new(50, unit.into()),
-                    end: Timestamp::new(100, unit.into()),
-                    num_rows: 3,
-                    identifier: 1,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![85, 86, 87])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-        ];
-
-        // Even though we have enough data in first range, we must process all
-        // because there's no next group to compare threshold against
-        let expected_output = Some(
-            DfRecordBatch::try_new(
-                schema.clone(),
-                vec![new_ts_array(unit, vec![99, 98, 97, 96])],
-            )
-            .unwrap(),
-        );
-
-        run_test(
-            3002,
-            input_ranged_data,
-            schema.clone(),
-            SortOptions {
-                descending: true,
-                ..Default::default()
-            },
-            Some(4),
-            expected_output,
-            Some(9), // Must read all batches since no early stop is possible
-        )
-        .await;
-    }
-
-    /// Test early stop behavior when threshold exactly equals next group's boundary.
-    #[tokio::test]
-    async fn test_early_stop_exact_boundary_equality() {
-        let unit = TimeUnit::Millisecond;
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "ts",
-            DataType::Timestamp(unit, None),
-            false,
-        )]));
-
-        // Test case 1: Descending sort, threshold == next_group_end
-        // Group 1 (end=100): data up to 90, threshold = 90, next_group_end = 90
-        // Since 90 >= 90, we should stop early
-        let input_ranged_data = vec![
-            (
-                PartitionRange {
-                    start: Timestamp::new(70, unit.into()),
-                    end: Timestamp::new(100, unit.into()),
-                    num_rows: 4,
-                    identifier: 0,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![92, 91, 90, 89])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-            (
-                PartitionRange {
-                    start: Timestamp::new(50, unit.into()),
-                    end: Timestamp::new(90, unit.into()),
-                    num_rows: 3,
-                    identifier: 1,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![88, 87, 86])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-        ];
-
-        let expected_output = Some(
-            DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![92, 91, 90])])
-                .unwrap(),
-        );
-
-        run_test(
-            3003,
-            input_ranged_data,
-            schema.clone(),
-            SortOptions {
-                descending: true,
-                ..Default::default()
-            },
-            Some(3),
-            expected_output,
-            Some(7), // Must read both batches to detect boundary
-        )
-        .await;
-
-        // Test case 2: Ascending sort, threshold == next_group_start
-        // Group 1 (start=10): data from 10, threshold = 20, next_group_start = 20
-        // Since 20 < 20 is false, we should continue
-        let input_ranged_data = vec![
-            (
-                PartitionRange {
-                    start: Timestamp::new(10, unit.into()),
-                    end: Timestamp::new(50, unit.into()),
-                    num_rows: 4,
-                    identifier: 0,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![10, 15, 20, 25])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-            (
-                PartitionRange {
-                    start: Timestamp::new(20, unit.into()),
-                    end: Timestamp::new(60, unit.into()),
-                    num_rows: 3,
-                    identifier: 1,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![21, 22, 23])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-        ];
-
-        let expected_output = Some(
-            DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![10, 15, 20])])
-                .unwrap(),
-        );
-
-        run_test(
-            3004,
-            input_ranged_data,
-            schema.clone(),
-            SortOptions {
-                descending: false,
-                ..Default::default()
-            },
-            Some(3),
-            expected_output,
-            Some(7), // Must read both batches since 20 is not < 20
-        )
-        .await;
-    }
-
-    /// Test early stop behavior with empty partition groups.
-    #[tokio::test]
-    async fn test_early_stop_with_empty_partitions() {
-        let unit = TimeUnit::Millisecond;
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "ts",
-            DataType::Timestamp(unit, None),
-            false,
-        )]));
-
-        // Test case 1: First group is empty, second group has data
-        let input_ranged_data = vec![
-            (
-                PartitionRange {
-                    start: Timestamp::new(70, unit.into()),
-                    end: Timestamp::new(100, unit.into()),
-                    num_rows: 0,
-                    identifier: 0,
-                },
-                vec![
-                    // Empty batch for first range
-                    DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![])])
-                        .unwrap(),
-                ],
-            ),
-            (
-                PartitionRange {
-                    start: Timestamp::new(50, unit.into()),
-                    end: Timestamp::new(100, unit.into()),
-                    num_rows: 0,
-                    identifier: 1,
-                },
-                vec![
-                    // Empty batch for second range
-                    DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![])])
-                        .unwrap(),
-                ],
-            ),
-            (
-                PartitionRange {
-                    start: Timestamp::new(30, unit.into()),
-                    end: Timestamp::new(80, unit.into()),
-                    num_rows: 4,
-                    identifier: 2,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![74, 75, 76, 77])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-            (
-                PartitionRange {
-                    start: Timestamp::new(10, unit.into()),
-                    end: Timestamp::new(60, unit.into()),
-                    num_rows: 3,
-                    identifier: 3,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![58, 59, 60])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-        ];
-
-        // Group 1 (end=100) is empty, Group 2 (end=80) has data
-        // Should continue to Group 2 since Group 1 has no data
-        let expected_output = Some(
-            DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![77, 76])]).unwrap(),
-        );
-
-        run_test(
-            3005,
-            input_ranged_data,
-            schema.clone(),
-            SortOptions {
-                descending: true,
-                ..Default::default()
-            },
-            Some(2),
-            expected_output,
-            Some(7), // Must read until finding actual data
-        )
-        .await;
-
-        // Test case 2: Empty partitions between data groups
-        let input_ranged_data = vec![
-            (
-                PartitionRange {
-                    start: Timestamp::new(70, unit.into()),
-                    end: Timestamp::new(100, unit.into()),
-                    num_rows: 4,
-                    identifier: 0,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![96, 97, 98, 99])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-            (
-                PartitionRange {
-                    start: Timestamp::new(50, unit.into()),
-                    end: Timestamp::new(90, unit.into()),
-                    num_rows: 0,
-                    identifier: 1,
-                },
-                vec![
-                    // Empty range - should be skipped
-                    DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![])])
-                        .unwrap(),
-                ],
-            ),
-            (
-                PartitionRange {
-                    start: Timestamp::new(30, unit.into()),
-                    end: Timestamp::new(70, unit.into()),
-                    num_rows: 0,
-                    identifier: 2,
-                },
-                vec![
-                    // Another empty range
-                    DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![])])
-                        .unwrap(),
-                ],
-            ),
-            (
-                PartitionRange {
-                    start: Timestamp::new(10, unit.into()),
-                    end: Timestamp::new(50, unit.into()),
-                    num_rows: 3,
-                    identifier: 3,
-                },
-                vec![
-                    DfRecordBatch::try_new(
-                        schema.clone(),
-                        vec![new_ts_array(unit, vec![48, 49, 50])],
-                    )
-                    .unwrap(),
-                ],
-            ),
-        ];
-
-        // With limit=2 from group 1: [99, 98], threshold=98, next group end=50
-        // Since 98 >= 50, we should stop early
-        let expected_output = Some(
-            DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, vec![99, 98])]).unwrap(),
-        );
-
-        run_test(
-            3006,
-            input_ranged_data,
-            schema.clone(),
-            SortOptions {
-                descending: true,
-                ..Default::default()
-            },
-            Some(2),
-            expected_output,
-            Some(7), // Must read to detect early stop condition
-        )
-        .await;
     }
 }

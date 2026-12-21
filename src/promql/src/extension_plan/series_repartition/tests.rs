@@ -1029,11 +1029,14 @@ fn canonical_labels_except_routes_histogram_buckets_and_metadata_together() {
         )
         .unwrap()
     };
-    let owner = routing.output(&group("api", "1", "m", "seconds"));
-    assert_eq!(owner, routing.output(&group("api", "+Inf", "n", "bytes")));
+    let owner = routing.output_labels(&group("api", "1", "m", "seconds"));
+    assert_eq!(
+        owner,
+        routing.output_labels(&group("api", "+Inf", "n", "bytes"))
+    );
     // Hash partitions can collide, so compare a set of distinct jobs, not an arbitrary pair.
     assert!((0..100).any(|job| {
-        routing.output(&group(&format!("job-{job}"), "1", "m", "seconds")) != owner
+        routing.output_labels(&group(&format!("job-{job}"), "1", "m", "seconds")) != owner
     }));
 }
 
@@ -1210,7 +1213,7 @@ async fn aggregate_state_slice_wrappers_remain_charged_until_terminal_cleanup() 
         InputRead::Frames,
     )
     .unwrap();
-    let owner = Routing::new(2).output(&labels("many-slice-wrappers"));
+    let owner = Routing::new(2).output_labels(&labels("many-slice-wrappers"));
     let (receiver, lease) = SharedExecution::claim(&shared, owner).expect("claim output");
     let mut output = StateBatchOutputStream {
         schema: child_schema,
@@ -2161,10 +2164,10 @@ fn assert_output_contract(chunks: &[(Series, bool)], expected: &[(SeriesLabels, 
 
 /// A label set whose output is not `other`'s, found rather than assumed.
 fn labels_elsewhere(routing: &Routing, other: &SeriesLabels) -> SeriesLabels {
-    let taken = routing.output(other);
+    let taken = routing.output_labels(other);
     for index in 0..64 {
         let candidate = labels(&format!("elsewhere-{index}"));
-        if routing.output(&candidate) != taken {
+        if routing.output_labels(&candidate) != taken {
             return candidate;
         }
     }
@@ -2199,8 +2202,8 @@ async fn pieces_of_one_label_set_meet_on_one_output() {
     let shared = labels("web-1");
     let other = labels_elsewhere(&routing, &shared);
     assert_ne!(
-        routing.output(&shared),
-        routing.output(&other),
+        routing.output_labels(&shared),
+        routing.output_labels(&other),
         "the two label sets have to be able to land apart for this test to mean anything"
     );
     // One label set split over the child's two partitions: the first piece opens and closes on its
@@ -2228,7 +2231,7 @@ async fn pieces_of_one_label_set_meet_on_one_output() {
         .collect::<Vec<_>>();
 
     let other_piece = named(&other);
-    let shared_output = routing.output(&shared);
+    let shared_output = routing.output_labels(&shared);
     let shared_chunks = outputs[shared_output]
         .iter()
         .map(|summary| summary.2)
@@ -2246,7 +2249,7 @@ async fn pieces_of_one_label_set_meet_on_one_output() {
     );
     assert_eq!(
         vec![(other_piece, Some(0), 1, true)],
-        outputs[routing.output(&other)],
+        outputs[routing.output_labels(&other)],
         "another full identity lands on its own output"
     );
     let empty = outputs
@@ -2284,11 +2287,11 @@ async fn an_empty_close_from_one_input_adds_no_second_close() {
     let plan: Arc<dyn ExecutionPlan> = node(child, 2);
 
     let outputs = drain(&plan, &SessionContext::default().task_ctx()).await;
-    let shared_chunks = outputs[routing.output(&shared)]
+    let shared_chunks = outputs[routing.output_labels(&shared)]
         .as_ref()
         .expect("the output decodes");
     assert_output_contract(shared_chunks, &[(shared.clone(), vec![0, 1, 2, 3, 8, 9])]);
-    let other_chunks = outputs[routing.output(&other)]
+    let other_chunks = outputs[routing.output_labels(&other)]
         .as_ref()
         .expect("the output decodes");
     assert_output_contract(other_chunks, &[(other.clone(), vec![0])]);
@@ -2301,11 +2304,11 @@ async fn an_unread_owner_does_not_stall_routing_and_outputs_publish_incrementall
     let routing = Routing::new(2);
     let shared = labels("web-1");
     let other = labels_elsewhere(&routing, &shared);
-    let stalled = routing.output(&shared);
-    let moving = routing.output(&other);
+    let stalled = routing.output_labels(&shared);
+    let moving = routing.output_labels(&other);
     let completed = (0..6)
         .map(|index| labels(&format!("unread-{index}")))
-        .filter(|metric| routing.output(metric) == stalled)
+        .filter(|metric| routing.output_labels(metric) == stalled)
         .collect::<Vec<_>>();
     assert!(
         completed.len() > 1,
@@ -2568,7 +2571,7 @@ async fn completed_identity_is_published_before_inputs_finish() {
         Arc::new(AtomicUsize::new(0)),
     );
     let plan = node(child, 2);
-    let owner = routing.output(&metric);
+    let owner = routing.output_labels(&metric);
     let mut stream = output(&plan, owner, &context);
     // Each of the three held fragments is two float rows, so what they keep between them is six
     // values: that is the payload the charge has to cover once A is handed off.
@@ -3447,12 +3450,12 @@ async fn dropping_the_plan_leaves_the_read_to_its_streams() {
             (piece.clone(), Some(0), 2, false),
             (piece, Some(2), 1, true),
         ],
-        summaries(&outputs[routing.output(&shared)]),
+        summaries(&outputs[routing.output_labels(&shared)]),
         "both chunks of the chain that was held back arrive, in order"
     );
     assert_eq!(
         vec![(named(&other), Some(0), 1, true)],
-        summaries(&outputs[routing.output(&other)]),
+        summaries(&outputs[routing.output_labels(&other)]),
         "the other partition's chunk arrives too"
     );
 }
@@ -3661,8 +3664,8 @@ async fn an_unclaimed_output_delivers_its_whole_share_after_a_sibling_ended() {
     let routing = Routing::new(2);
     let shared = labels("web-1");
     let other = labels_elsewhere(&routing, &shared);
-    let ended_first = routing.output(&shared);
-    let claimed_later = routing.output(&other);
+    let ended_first = routing.output_labels(&shared);
+    let claimed_later = routing.output_labels(&other);
     assert_ne!(
         ended_first, claimed_later,
         "the two label sets have to land apart for this test to mean anything"
@@ -3715,8 +3718,8 @@ async fn an_unclaimed_output_keeps_the_producer_of_a_claimed_one_running() {
     let routing = Routing::new(2);
     let shared = labels("web-1");
     let other = labels_elsewhere(&routing, &shared);
-    let read_first = routing.output(&shared);
-    let claimed_later = routing.output(&other);
+    let read_first = routing.output_labels(&shared);
+    let claimed_later = routing.output_labels(&other);
     assert_ne!(
         read_first, claimed_later,
         "the two label sets have to land apart for this test to mean anything"
@@ -3816,7 +3819,7 @@ fn labels_routed_to(output: usize, count: usize) -> Vec<SeriesLabels> {
     let found = (0..)
         .filter_map(|index| {
             let candidate = labels(&format!("many-{index}"));
-            (routing.output(&candidate) == output).then_some(candidate)
+            (routing.output_labels(&candidate) == output).then_some(candidate)
         })
         .take(count)
         .collect::<Vec<_>>();
@@ -4006,7 +4009,7 @@ async fn multiple_producers_and_owners_merge_exact_full_label_identities() {
         let chunks = output.as_ref().expect("each owner succeeds");
         let expected = identities
             .iter()
-            .filter(|metric| routing.output(metric) == owner)
+            .filter(|metric| routing.output_labels(metric) == owner)
             .map(|metric| (metric.clone(), vec![0, 1, 10, 11, 20, 21]))
             .collect::<Vec<_>>();
         assert!(!expected.is_empty(), "each output receives a real identity");
@@ -4296,13 +4299,13 @@ async fn canonical_label_key_variants_route_consistently_without_merging_chains(
         );
         if expected_same_key {
             assert_eq!(
-                Routing::new(5).output(&left),
-                Routing::new(5).output(&right),
+                Routing::new(5).output_labels(&left),
+                Routing::new(5).output_labels(&right),
                 "equal canonical keys must share an owner: {description}"
             );
             assert_eq!(
-                Routing::new(3).output(&left),
-                Routing::new(3).output(&right),
+                Routing::new(3).output_labels(&left),
+                Routing::new(3).output_labels(&right),
                 "canonical equivalence holds for any output count: {description}"
             );
         }
@@ -4322,7 +4325,7 @@ async fn canonical_label_key_variants_route_consistently_without_merging_chains(
                     .expect("output decodes")
                     .iter()
                     .map(move |(series, is_last)| {
-                        let owner = Routing::new(5).output(&series.metric);
+                        let owner = Routing::new(5).output_labels(&series.metric);
                         assert_eq!(
                             partition, owner,
                             "each returned chain is on its computed owner: {description}"
@@ -4355,8 +4358,8 @@ async fn two_sources_keep_their_chains_whole_on_one_output() {
     let on_one = labels_routed_to(0, 2);
     let (held, closed) = (on_one[0].clone(), on_one[1].clone());
     assert_eq!(
-        Routing::new(2).output(&held),
-        Routing::new(2).output(&closed),
+        Routing::new(2).output_labels(&held),
+        Routing::new(2).output_labels(&closed),
         "two label sets of one output, found rather than assumed"
     );
     let switch = Arc::new(Switch::default());
@@ -4478,7 +4481,7 @@ async fn an_empty_closing_chunk_is_a_chunk_and_not_the_end() {
     for (owner, chunks) in outputs.iter().enumerate() {
         let expected = fixture
             .iter()
-            .filter(|(metric, _)| routing.output(metric) == owner)
+            .filter(|(metric, _)| routing.output_labels(metric) == owner)
             .cloned()
             .collect::<Vec<_>>();
         assert_output_contract(chunks, &expected);
@@ -4492,8 +4495,8 @@ async fn an_open_chain_on_one_output_does_not_hold_the_other_output_back() {
     let routing = Routing::new(2);
     let held = labels("web-1");
     let free = labels_elsewhere(&routing, &held);
-    let held_output = routing.output(&held);
-    let free_output = routing.output(&free);
+    let held_output = routing.output_labels(&held);
+    let free_output = routing.output_labels(&free);
     assert_ne!(
         held_output, free_output,
         "the two label sets have to land apart for this test to mean anything"
@@ -4611,8 +4614,8 @@ async fn two_inputs_are_routed_without_waiting_for_each_other() {
     let first = labels("web-1");
     let second = labels_elsewhere(&routing, &first);
     assert_ne!(
-        routing.output(&first),
-        routing.output(&second),
+        routing.output_labels(&first),
+        routing.output_labels(&second),
         "the two label sets have to land apart for this test to mean anything"
     );
     let child = together(vec![
@@ -4645,7 +4648,7 @@ async fn two_inputs_are_routed_without_waiting_for_each_other() {
             (named(&first), Some(0), 1, false),
             (named(&first), Some(1), 1, true),
         ],
-        summaries(&outputs[routing.output(&first)]),
+        summaries(&outputs[routing.output_labels(&first)]),
         "the first input's chain is routed, whole and in order, to the output its own labels name"
     );
     assert_eq!(
@@ -4653,7 +4656,7 @@ async fn two_inputs_are_routed_without_waiting_for_each_other() {
             (named(&second), Some(0), 1, false),
             (named(&second), Some(1), 1, true),
         ],
-        summaries(&outputs[routing.output(&second)]),
+        summaries(&outputs[routing.output_labels(&second)]),
         "and the second input's chain to its own output, neither decision waiting on the other"
     );
 }
@@ -7007,11 +7010,13 @@ async fn raw_matching_routing_groups_by_match_key() {
         let mut stream = unpack_raw_series(frames, Some(raw_schema())).expect("frame decodes");
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.expect("matching-routed raw stream succeeds");
-            identities.insert(chunk.primary_key.as_slice().to_vec());
+            identities.insert(chunk.identity.primary_key().unwrap().as_slice().to_vec());
             if !chunk.is_last {
                 continue;
             }
-            if [b"ka".to_vec(), b"kb".to_vec()].contains(&chunk.primary_key.as_slice().to_vec()) {
+            if [b"ka".to_vec(), b"kb".to_vec()]
+                .contains(&chunk.identity.primary_key().unwrap().as_slice().to_vec())
+            {
                 assert_eq!(
                     output, expected_owner,
                     "identity must use its match-key owner"
@@ -7309,11 +7314,11 @@ async fn an_ordered_frame_publishes_a_key_its_inputs_have_passed() {
             .expect("`a` publishes without EOF")
             .expect("`a` arrives")
             .expect("valid frame");
-        rows.entry(chunk.primary_key.to_vec())
+        rows.entry(chunk.identity.primary_key().unwrap().to_vec())
             .or_default()
             .extend(chunk.time.as_buffer().iter().copied());
         if chunk.is_last {
-            closed.insert(chunk.primary_key.to_vec());
+            closed.insert(chunk.identity.primary_key().unwrap().to_vec());
         }
     }
     assert_eq!(
@@ -7369,7 +7374,7 @@ async fn an_ordered_watermark_lets_an_identity_publish_without_input_eof() {
         .expect("`a` publishes although no input ended")
         .expect("`a` arrives")
         .expect("valid frame");
-    assert_eq!(b"a", first.primary_key.as_slice());
+    assert_eq!(b"a", first.identity.primary_key().unwrap().as_slice());
     switch.open();
     while stream.next().await.is_some() {}
 }
@@ -7411,7 +7416,7 @@ async fn an_ordered_identity_waits_for_an_input_that_has_not_passed_the_key() {
         .expect("the opened input lets the output proceed")
         .expect("`a` publishes")
         .expect("valid frame");
-    assert_eq!(b"a", chunk.primary_key.as_slice());
+    assert_eq!(b"a", chunk.identity.primary_key().unwrap().as_slice());
     assert!(chunk.is_last);
 }
 
@@ -7443,10 +7448,60 @@ async fn raw_identity_groups_by_primary_key_not_labels() {
     );
     let keys: std::collections::HashSet<Vec<u8>> = chunks
         .iter()
-        .map(|chunk| chunk.primary_key.as_slice().to_vec())
+        .map(|chunk| chunk.identity.primary_key().unwrap().as_slice().to_vec())
         .collect();
     assert_eq!(chunks.len(), 2, "one chunk is emitted per primary key");
     assert_eq!(keys, [b"k1".to_vec(), b"k2".to_vec()].into_iter().collect());
+}
+
+#[test]
+fn metric_collision_releases_discarded_chunks_and_counts_rows() {
+    use datatypes::series::raw::MetricSeriesId;
+    let pool = Arc::new(GreedyMemoryPool::new(1024));
+    let context = task_context(&pool);
+    let reserve = || MemoryConsumer::new("raw").register(&context.runtime_env().memory_pool);
+    let a = raw_chunk("k", Some(raw_metric("a")), &[1], vec![Some(1.0)], true);
+    let b = raw_chunk(
+        "k",
+        Some(raw_metric("b")),
+        &[1, 2, 3],
+        vec![Some(2.0); 3],
+        true,
+    );
+    let c = raw_chunk("k", Some(raw_metric("a")), &[4], vec![Some(4.0)], true);
+    for (chunks, kept, dropped) in [
+        (vec![a.clone(), b.clone(), c.clone()], "a", 3),
+        (vec![b, a.clone(), c.clone()], "b", 2),
+        (vec![a, c], "a", 0),
+    ] {
+        let mut group = PendingGroup {
+            fragments: vec![],
+            raw_chunks: vec![],
+            charges: vec![],
+            received: vec![],
+            metadata: reserve(),
+        };
+        let counter = &crate::metrics::TSID_COLLISION_SAMPLES_DROPPED;
+        let before = counter.get();
+        for mut chunk in chunks {
+            chunk.identity = SeriesIdentity::Metric(MetricSeriesId {
+                table_id: 42,
+                tsid: 7,
+            });
+            let charge = reserve();
+            charge.try_grow(1).unwrap();
+            group.push_raw(chunk, charge, false);
+        }
+        assert_eq!(counter.get() - before, dropped);
+        assert_eq!(group.raw_chunks.len(), if kept == "a" { 2 } else { 1 });
+        assert_eq!(pool.reserved(), group.raw_chunks.len());
+        assert!(
+            group
+                .raw_chunks
+                .iter()
+                .all(|chunk| chunk.metric == Some(raw_metric(kept)))
+        );
+    }
 }
 
 #[tokio::test]
@@ -7475,7 +7530,7 @@ async fn raw_pieces_of_one_key_must_agree_on_labels() {
     assert!(
         error
             .to_string()
-            .contains("disagree on their explicit labels")
+            .contains("raw identity chunks have different or missing labels")
     );
 }
 
@@ -7542,7 +7597,7 @@ async fn histogram_state_router_dispatches_each_row_of_a_packed_batch() {
     let first = group("api", "1");
     let other_job = (0..100)
         .map(|index| format!("other-{index}"))
-        .find(|job| routing.output(&group(job, "1")) != routing.output(&first))
+        .find(|job| routing.output_labels(&group(job, "1")) != routing.output_labels(&first))
         .unwrap();
     let groups = [
         first,
@@ -7606,7 +7661,7 @@ async fn histogram_state_router_dispatches_each_row_of_a_packed_batch() {
     for (partition, batches) in outputs.into_iter().enumerate() {
         for batch in batches {
             for metric in decoder.decode_aggregate_state_labels(&batch).unwrap() {
-                assert_eq!(partition, routing.output(&metric));
+                assert_eq!(partition, routing.output_labels(&metric));
                 seen += 1;
             }
         }
@@ -7807,4 +7862,18 @@ async fn a_merged_field_is_charged_what_the_queue_holds_once_the_merge_charge_is
     drop(receiver);
     drop(inner);
     assert_eq!(0, pool.reserved(), "the finished read holds nothing");
+}
+
+#[test]
+fn raw_identity_charges_only_its_slice_and_detaches_owner() {
+    let mut chunk = raw_chunk("k", Some(raw_metric("h")), &[1], vec![Some(1.)], true);
+    let compact = raw_chunk_slice_bytes(&chunk).unwrap();
+    let frame = Buffer::from(vec![b'k'; 64 * 1024]);
+    chunk.identity = SeriesIdentity::PrimaryKey(frame.slice_with_length(1024, 1));
+    assert_eq!(compact, raw_chunk_slice_bytes(&chunk).unwrap());
+    let OwnerKey::Raw(key) = raw_identity(&chunk, false).unwrap() else {
+        panic!("expected raw identity")
+    };
+    assert_eq!(key, chunk.identity);
+    assert!(key.retained_bytes() < frame.len());
 }

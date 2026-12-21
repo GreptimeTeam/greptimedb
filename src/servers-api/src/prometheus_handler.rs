@@ -159,6 +159,12 @@ pub trait PrometheusHandler {
         Ok(())
     }
 
+    /// Whether `query_ctx`'s statement is planned on the fused-series route. `false` keeps
+    /// per-metric evaluation.
+    async fn uses_fused_series_planner(&self, _query_ctx: &QueryContextRef) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Checks access to every table referenced by a batch of PromQL queries.
     ///
     /// An empty batch still checks the operation privilege.

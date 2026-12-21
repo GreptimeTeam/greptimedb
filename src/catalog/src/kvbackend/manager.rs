@@ -41,7 +41,7 @@ use moka::sync::Cache;
 use partition::manager::PartitionRuleManagerRef;
 use session::context::{Channel, QueryContext};
 use snafu::prelude::*;
-use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
+use store_api::metric_engine_consts::{LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME};
 use table::TableRef;
 use table::dist_table::DistTable;
 use table::metadata::{TableId, TableInfoRef};
@@ -56,6 +56,7 @@ use crate::error::{
 };
 use crate::information_schema::{
     InformationExtensionRef, InformationSchemaProvider, InformationSchemaTableFactoryRef,
+    QueryOptionValueProviderRef,
 };
 use crate::kvbackend::TableCacheRef;
 use crate::process_manager::ProcessManagerRef;
@@ -82,6 +83,10 @@ pub struct KvBackendCatalogManager {
     /// stays shared across `Clone`s of the manager (a plain `OnceLock` would
     /// fork on clone).
     pub(super) entity_graph_provider: Arc<OnceLock<EntityGraphProviderRef>>,
+    /// Resolves `query.*` options to their effective values for
+    /// `information_schema.session_variables`; set once the query engine
+    /// exists, until when the table omits those options.
+    pub(crate) query_option_value_provider: Arc<OnceLock<QueryOptionValueProviderRef>>,
     /// Narrows `information_schema` metadata rows to what the querying user
     /// may read. Injected by the frontend once the permission checker exists;
     /// `None` keeps the unfiltered enumeration (OSS default checker).
@@ -149,6 +154,19 @@ impl KvBackendCatalogManager {
     /// call is a no-op (the first binding wins).
     pub fn set_entity_graph_provider(&self, provider: EntityGraphProviderRef) {
         let _ = self.entity_graph_provider.set(provider);
+    }
+
+    /// Returns the query-option resolver, or `None` if it has not been injected
+    /// yet. `information_schema.session_variables` omits `query.*` options until
+    /// it is set.
+    pub fn query_option_value_provider(&self) -> Option<QueryOptionValueProviderRef> {
+        self.query_option_value_provider.get().cloned()
+    }
+
+    /// Injects the query-option resolver once the query engine exists. A second
+    /// call is a no-op (the first binding wins).
+    pub fn set_query_option_value_provider(&self, provider: QueryOptionValueProviderRef) {
+        let _ = self.query_option_value_provider.set(provider);
     }
 
     /// Returns the metadata-visibility provider, or `None` when none has been
@@ -220,8 +238,10 @@ impl KvBackendCatalogManager {
         self.procedure_manager.clone()
     }
 
-    // Override logical table's partition key indices with physical table's.
-    async fn override_logical_table_partition_key_indices(
+    // Rebuild the logical table view with the physical table's current info: override
+    // its partition key indices from the physical table, and refresh its stored
+    // `on_physical_table` option to the physical table's current name.
+    async fn override_logical_table_with_physical_info(
         table_route_cache: &TableRouteCacheRef,
         table_info_cache: &TableInfoCacheRef,
         table: TableRef,
@@ -303,6 +323,17 @@ impl KvBackendCatalogManager {
 
     fn logical_table(info: TableInfoRef, physical_table_info: &TableInfoRef) -> TableRef {
         let mut new_table_info = info.as_ref().clone();
+
+        // The stored `on_physical_table` is the CREATE-time physical table name; renaming
+        // the physical table does not update dependent logical tables' metadata.
+        if let Some(physical_table_name) = new_table_info
+            .meta
+            .options
+            .extra_options
+            .get_mut(LOGICAL_TABLE_METADATA_KEY)
+        {
+            *physical_table_name = physical_table_info.name.clone();
+        }
 
         let mut phy_part_cols_not_in_logical_table = vec![];
 
@@ -485,7 +516,7 @@ impl CatalogManager for KvBackendCatalogManager {
                 self.cache_registry.get().context(CacheNotFoundSnafu {
                     name: "table_info_cache",
                 })?;
-            return Self::override_logical_table_partition_key_indices(
+            return Self::override_logical_table_with_physical_info(
                 &table_route_cache,
                 &table_info_cache,
                 table,
@@ -816,9 +847,10 @@ impl SystemCatalog {
                         .with_extra_table_factories(self.extra_information_table_factories.clone());
                     Arc::new(provider)
                 });
-            // The caller-scoped tables (`tables`, `columns`, `views`, `schemata`)
-            // are built per resolution with the query context, so their scans
-            // can filter rows by the caller's grants. The rest are shared.
+            // The caller-scoped tables (`tables`, `columns`, `views`, `schemata`,
+            // `session_variables`) are built per resolution with the query
+            // context, so their scans can filter rows by the caller's grants or
+            // report the caller's session. The rest are shared.
             information_schema_provider
                 .table_for_query(table_name, query_ctx.cloned().map(Arc::new))
         } else if schema == PG_CATALOG_NAME && channel == Channel::Postgres {
@@ -1334,13 +1366,14 @@ mod tests {
             CacheIdent::table_id_key,
         ));
 
-        let logical_table = DistTable::table(Arc::new(metric_table_info(
-            LOGICAL_TABLE_ID,
-            "logical",
-            vec![],
-        )));
+        let mut logical_info = metric_table_info(LOGICAL_TABLE_ID, "logical", vec![]);
+        logical_info.meta.options.extra_options.insert(
+            LOGICAL_TABLE_METADATA_KEY.to_string(),
+            "stale_physical".to_string(),
+        );
+        let logical_table = DistTable::table(Arc::new(logical_info));
         for _ in 0..2 {
-            let table = KvBackendCatalogManager::override_logical_table_partition_key_indices(
+            let table = KvBackendCatalogManager::override_logical_table_with_physical_info(
                 &table_route_cache,
                 &table_info_cache,
                 logical_table.clone(),
@@ -1348,6 +1381,16 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(table.table_info().meta.partition_key_indices, vec![1]);
+            assert_eq!(
+                table
+                    .table_info()
+                    .meta
+                    .options
+                    .extra_options
+                    .get(LOGICAL_TABLE_METADATA_KEY)
+                    .map(String::as_str),
+                Some("physical")
+            );
         }
         assert_eq!(load_count.load(Ordering::Relaxed), 1);
     }
