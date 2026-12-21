@@ -58,7 +58,10 @@ use crate::sst::parquet::writer::{ParquetWriter, SstWriteContext};
 use crate::sst::parquet::{SstInfo, WriteOptions};
 use crate::sst::{DEFAULT_WRITE_CONCURRENCY, FormatType};
 
-pub use crate::sst::narthex::{NarthexSeriesWriter, write_narthex_pair, write_narthex_samples};
+pub use crate::sst::narthex::{
+    NarthexPairWriteOutput, NarthexSeriesCacheOptions, NarthexSeriesWriter, write_narthex_pair,
+    write_narthex_pair_with_cache, write_narthex_samples,
+};
 
 pub type AccessLayerRef = Arc<AccessLayer>;
 /// SST write results.
@@ -469,9 +472,9 @@ impl AccessLayer {
         }
         let context = context.unwrap_or_default();
         if request.sst_write_format == FormatType::Narthex {
-            return crate::sst::narthex::write_samples(self, request, context, false)
+            return crate::sst::narthex::write_samples(self, request, context, false, None)
                 .await
-                .map(|(samples, _)| samples);
+                .map(|output| output.samples);
         }
         let override_sequence = request.sequence_override();
         let guard = context.guard.clone();

@@ -2940,7 +2940,6 @@ async fn test_retry_narthex_ingest_after_series_index_removal() {
 
 #[tokio::test]
 async fn test_ingest_ssts_counts_narthex_sample_bytes() {
-    use crate::sst::file::{FileFormat, NarthexSamplePartMeta, NarthexSamplesMeta};
     use crate::test_util::sparse_metric_create_request;
 
     let mut env = TestEnv::new().await;
@@ -2958,31 +2957,82 @@ async fn test_ingest_ssts_counts_narthex_sample_bytes() {
         )
         .await
         .unwrap();
-    let file = FileMeta {
-        region_id,
-        file_id: FileId::random(),
-        file_size: 10,
-        format: FileFormat::NarthexSamples(Box::new(NarthexSamplesMeta {
-            parts: smallvec::smallvec![NarthexSamplePartMeta {
-                file_size: 10,
-                tail_size: 1,
-            }],
-        })),
-        ..Default::default()
-    };
+    // Samples enter only with the index that describes them.
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/compatibility/manifest/narthex/delta.json"
+    ))
+    .unwrap();
+    let edit = &fixture["actions"][0]["Edit"];
+    let mut file: FileMeta = serde_json::from_value(edit["files_to_add"][0].clone()).unwrap();
+    let mut index: FileMeta =
+        serde_json::from_value(edit["series_indexes_to_add"][0].clone()).unwrap();
+    file.region_id = region_id;
+    index.region_id = region_id;
+    let sample_bytes = file.file_size;
     let file_id = file.file_id;
-    engine.ingest_ssts(region_id, vec![file], 0).await.unwrap();
+    engine
+        .ingest_samples_with_series_index(region_id, file, index, 0)
+        .await
+        .unwrap();
     assert_eq!(
         Some(1),
         region_file_sequence(&engine.get_region(region_id).unwrap(), file_id)
     );
     assert_eq!(
-        10,
+        sample_bytes,
         engine
             .get_region_statistic(region_id)
             .unwrap()
             .ingested_parquet_bytes
     );
+}
+
+/// Samples alone may only enter a region that already holds an index overlapping them.
+#[tokio::test]
+async fn test_ingest_narthex_samples_requires_a_covering_index() {
+    use crate::test_util::sparse_metric_create_request;
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Create(sparse_metric_create_request("narthex")),
+        )
+        .await
+        .unwrap();
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/compatibility/manifest/narthex/delta.json"
+    ))
+    .unwrap();
+    let edit = &fixture["actions"][0]["Edit"];
+    let mut samples: FileMeta = serde_json::from_value(edit["files_to_add"][0].clone()).unwrap();
+    let mut index: FileMeta =
+        serde_json::from_value(edit["series_indexes_to_add"][0].clone()).unwrap();
+    samples.region_id = region_id;
+    index.region_id = region_id;
+
+    let error = engine
+        .ingest_narthex_samples(region_id, samples.clone(), None, 0)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+
+    engine
+        .ingest_samples_with_series_index(region_id, samples.clone(), index.clone(), 0)
+        .await
+        .unwrap();
+    // The index published above covers the same samples.
+    engine
+        .ingest_narthex_samples(region_id, samples, None, 0)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

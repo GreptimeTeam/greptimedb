@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use common_time::timestamp::TimeUnit;
 use datatypes::arrow::array::{
     Array, ArrayRef, AsArray, Float64Array, StructArray, UInt8Array, UInt64Array,
 };
@@ -36,6 +37,7 @@ use store_api::storage::{FileId, consts};
 use crate::cache::file_cache::FileType;
 use crate::error::{ComputeArrowSnafu, Result, SerdeJsonSnafu};
 use crate::series_index::artifact_writer::Outputs;
+use crate::series_index::cache::{SeriesSelection, SeriesWriteDecision};
 use crate::series_index::columnar::writer::{ColumnarWriter, timestamp_values};
 use crate::series_index::format::FormatWriter;
 use crate::series_index::identity::ExactSeriesKey;
@@ -256,6 +258,10 @@ pub(crate) struct SamplesWriter {
     /// Exact keys for the active group. Pending blocks reference offsets
     /// within this buffer until the final payload position is known.
     keys: Vec<u8>,
+    /// Cache decisions of the series index this writer feeds.
+    selection: SeriesSelection,
+    /// Rows appended to the series index, ignoring skipped ones.
+    index_rows: u64,
     failed: bool,
 }
 impl SamplesWriter {
@@ -386,6 +392,8 @@ impl SamplesWriter {
             group_rows: 0,
             group_blocks: 0,
             keys: Vec::new(),
+            selection: SeriesSelection::disabled(),
+            index_rows: 0,
             failed: false,
         })
     }
@@ -570,14 +578,17 @@ impl SamplesWriter {
                 let mut first = offset;
                 for run in &page.runs {
                     let end = offset + usize::from(run.end);
-                    index
-                        .append_samples(
-                            run.id,
-                            ids.bytes(first)?,
-                            &times.values()[first..end],
-                            unit,
-                        )
-                        .await?;
+                    let values = &times.values()[first..end];
+                    Self::append_index_run(
+                        &mut self.selection,
+                        &mut self.index_rows,
+                        index,
+                        run.id,
+                        ids.bytes(first)?,
+                        values,
+                        unit,
+                    )
+                    .await?;
                     first = end;
                 }
             }
@@ -615,6 +626,68 @@ impl SamplesWriter {
             }
         }
         Ok(())
+    }
+
+    /// Appends one series run to the index, or omits it when a published row covers it.
+    ///
+    /// The selection and the row counter are passed separately so the caller keeps its own
+    /// borrow of the encoder for the rest of the page.
+    async fn append_index_run(
+        selection: &mut SeriesSelection,
+        index_rows: &mut u64,
+        index: &mut ColumnarWriter,
+        id: MetricSeriesId,
+        key: &[u8],
+        times: &[i64],
+        unit: TimeUnit,
+    ) -> Result<()> {
+        if selection.bounds().is_none() {
+            index.append_samples(id, key, times, unit).await?;
+            *index_rows += 1;
+            return Ok(());
+        }
+        // The bounds of a run only need the two extrema, and the input is already sorted.
+        let (lower, upper) = times[1..]
+            .iter()
+            .fold((times[0], times[0]), |(lower, upper), &time| {
+                (lower.min(time), upper.max(time))
+            });
+        let range = (
+            common_time::Timestamp::new(lower, unit),
+            common_time::Timestamp::new(upper, unit),
+        );
+        match selection.decide(id, range) {
+            SeriesWriteDecision::Skip => {}
+            SeriesWriteDecision::WriteTight => {
+                index.append_samples(id, key, times, unit).await?;
+                *index_rows += 1;
+            }
+            SeriesWriteDecision::WriteCover => {
+                let bounds = selection
+                    .bounds()
+                    .ok_or_else(|| invalid("covering row without bucket bounds"))?;
+                index
+                    .append_covering_samples(id, key, times.len() as u64, bounds)
+                    .await?;
+                *index_rows += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Installs the cache decisions this writer applies to its index rows.
+    pub(crate) fn set_series_selection(&mut self, selection: SeriesSelection) {
+        self.selection = selection;
+    }
+
+    /// Index rows appended so far.
+    pub(crate) fn index_rows(&self) -> u64 {
+        self.index_rows
+    }
+
+    /// Takes the rows the finished file would publish.
+    pub(crate) fn take_selection(&mut self) -> SeriesSelection {
+        std::mem::replace(&mut self.selection, SeriesSelection::disabled())
     }
 
     async fn write_batch(
@@ -672,9 +745,17 @@ impl SamplesWriter {
         while row < batch.num_rows() {
             let (id, end) = ids.run(row, batch.num_rows())?;
             if let Some(index) = index.as_deref_mut() {
-                index
-                    .append_samples(id, ids.bytes(row)?, &times.values()[row..end], unit.into())
-                    .await?;
+                let values = &times.values()[row..end];
+                Self::append_index_run(
+                    &mut self.selection,
+                    &mut self.index_rows,
+                    index,
+                    id,
+                    ids.bytes(row)?,
+                    values,
+                    TimeUnit::from(unit),
+                )
+                .await?;
             }
             for i in row..end {
                 let time = times.value(i);

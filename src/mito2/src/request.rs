@@ -1426,6 +1426,8 @@ pub(crate) struct FlushFinished {
     pub(crate) _timer: HistogramTimer,
     /// Region edit to apply.
     pub(crate) edit: RegionEdit,
+    /// Rows the published series indexes claim, applied after the edit is visible.
+    pub(crate) deltas: Vec<Arc<crate::series_index::cache::WrittenSeriesDelta>>,
     /// Memtables to remove.
     pub(crate) memtables_to_remove: SmallVec<[MemtableId; 2]>,
 }

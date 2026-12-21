@@ -1106,6 +1106,32 @@ fn prepare_region_edit(
         file.dedup_marker_trusted = !external && file.dedup_marker_trusted;
         true
     });
+    if is_ingest && edit.series_indexes_to_add.is_empty() {
+        // A samples-only ingest relies on an index that is already visible. Rejecting the edit
+        // here keeps rows that no index describes out of the manifest.
+        for file in &edit.files_to_add {
+            let file = file.as_ref();
+            if !matches!(file.format, file::FileFormat::NarthexSamples(_)) {
+                continue;
+            }
+            let covered = current
+                .version
+                .ssts
+                .series_indexes()
+                .values()
+                .any(|index| file::overlaps(&index.time_range(), &file.time_range));
+            snafu::ensure!(
+                covered,
+                crate::error::InvalidRequestSnafu {
+                    region_id,
+                    reason: format!(
+                        "Narthex samples {} overlap no series index ({:?})",
+                        file.file_id, file.time_range
+                    ),
+                }
+            );
+        }
+    }
     if assigns_sequence {
         edit.committed_sequence =
             Some(next_sequence.context(crate::error::InvalidRequestSnafu {

@@ -549,6 +549,108 @@ async fn check_sparse_upsert_after_adding_nullable_tag(format: &str) -> Whatever
     Ok(())
 }
 
+/// The series index cache only omits a row a published index already covers.
+///
+/// The first flush writes the actual sample range, the second widens that row to the whole
+/// coverage bucket, and the third writes no index at all because the published one covers it.
+/// Every row stays visible, which is the invariant the cache exists to preserve.
+#[tokio::test]
+async fn test_narthex_series_cache_skips_covered_rows() -> WhateverResult<()> {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let id = RegionId::new(1024, 0);
+    let mut create = sparse_metric_create_request("narthex");
+    // A window is cached only while TTL reclamation cannot reach it.
+    create.options.insert("ttl".into(), "1d".into());
+    engine
+        .handle_request(id, RegionRequest::Create(create))
+        .await?;
+    let region = engine.find_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    // Start of the current hour keeps every sample in one coverage bucket.
+    let now = common_time::util::current_time_millis();
+    let base = now.div_euclid(3_600_000) * 3_600_000;
+    for offset in [1_000, 2_000, 3_000] {
+        engine
+            .handle_request(
+                id,
+                test_util::sparse_metric_put(key.clone(), base + offset, Some(1.0)),
+            )
+            .await?;
+        test_util::flush_region(&engine, id, None).await;
+    }
+
+    let version = region.version();
+    // Every flush wrote samples; only the first two wrote an index.
+    assert_eq!(version.ssts.levels()[0].files.len(), 3);
+    assert_eq!(version.ssts.series_indexes().len(), 2);
+    let bucket = base.div_euclid(6 * 3_600_000) * 6 * 3_600_000;
+    let covered = version
+        .ssts
+        .series_indexes()
+        .values()
+        .find(|file| file.meta_ref().num_series == 1 && file.time_range().0.value() == bucket)
+        .expect("the second flush covers the whole bucket");
+    assert_eq!(
+        covered.time_range().1,
+        Timestamp::new_millisecond(bucket + 6 * 3_600_000 - 1)
+    );
+
+    let rows = RecordBatches::try_collect(engine.scan_to_stream(id, ScanRequest::default()).await?)
+        .await?;
+    assert_eq!(3, rows.iter().map(|b| b.num_rows()).sum::<usize>());
+    engine.stop().await?;
+    Ok(())
+}
+
+/// A sample in the last index granularity of a bucket still covers the whole bucket.
+///
+/// The index stores bounds at 60 s granularity, so such a sample stores the bucket end as its
+/// upper bound. Treating that bound as "outside the bucket" would leave every series that ends
+/// near a bucket boundary on tight rows forever.
+#[tokio::test]
+async fn test_narthex_series_cache_covers_the_end_of_a_bucket() -> WhateverResult<()> {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let id = RegionId::new(1024, 0);
+    let mut create = sparse_metric_create_request("narthex");
+    create.options.insert("ttl".into(), "1d".into());
+    engine
+        .handle_request(id, RegionRequest::Create(create))
+        .await?;
+    let region = engine.find_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    let now = common_time::util::current_time_millis();
+    let bucket = now.div_euclid(6 * 3_600_000) * 6 * 3_600_000;
+    let last = bucket + 6 * 3_600_000 - 1;
+    for ts in [last - 2, last - 1, last] {
+        engine
+            .handle_request(id, test_util::sparse_metric_put(key.clone(), ts, Some(1.0)))
+            .await?;
+        test_util::flush_region(&engine, id, None).await;
+    }
+
+    let version = region.version();
+    assert_eq!(version.ssts.levels()[0].files.len(), 3);
+    assert_eq!(version.ssts.series_indexes().len(), 2);
+    let covered = version
+        .ssts
+        .series_indexes()
+        .values()
+        .find(|file| file.time_range().0.value() == bucket)
+        .expect("the second flush covers the whole bucket");
+    assert_eq!(
+        covered.time_range().1,
+        Timestamp::new_millisecond(bucket + 6 * 3_600_000 - 1)
+    );
+
+    let rows = RecordBatches::try_collect(engine.scan_to_stream(id, ScanRequest::default()).await?)
+        .await?;
+    assert_eq!(3, rows.iter().map(|b| b.num_rows()).sum::<usize>());
+    engine.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
     let mut env = TestEnv::new().await;

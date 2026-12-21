@@ -43,8 +43,8 @@ use store_api::storage::FileId;
 
 use crate::error::Result;
 use crate::series_index::columnar::{invalid, require, unsupported};
+use crate::series_index::samples::bulk::FlushedSeriesIndex;
 use crate::series_index::{MetricSeriesId, TABLE_ID_COLUMN, TSID_COLUMN};
-use crate::sst::file::FileMeta;
 use crate::sst::file::NarthexSamplePartMeta;
 
 /// Reject unsupported narthex schemas before accepting mutations that cannot flush.
@@ -330,8 +330,8 @@ impl From<&MemorySamplePart> for NarthexSamplePartMeta {
 #[derive(Debug)]
 struct MemoryArtifact {
     file_id: FileId,
-    /// Series file and sidecar published together on a retry of this encoded part.
-    flush_series_index: Mutex<Option<FileMeta>>,
+    /// Series file, sidecar and cache rows published together on a retry of this encoded part.
+    flush_series_index: Mutex<Option<FlushedSeriesIndex>>,
     parts: Vec<MemorySamplePart>,
     series: crate::series_index::columnar::writer::EncodedSeries,
     blocks: Vec<(usize, metadata::Block)>,

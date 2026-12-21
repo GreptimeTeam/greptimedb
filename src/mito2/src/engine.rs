@@ -754,6 +754,46 @@ impl MitoEngine {
             .await
     }
 
+    /// Publishes region-local Narthex samples and, unless a published index already covers
+    /// them, the series index that describes them.
+    ///
+    /// A missing index is accepted only while the current version holds a series index whose
+    /// time range overlaps the samples; the worker rejects the edit otherwise. Pass the
+    /// partition expression version the rows were routed with.
+    pub async fn ingest_narthex_samples(
+        &self,
+        region_id: RegionId,
+        samples: FileMeta,
+        series_index: Option<FileMeta>,
+        partition_expr_version: u64,
+    ) -> Result<()> {
+        let invalid = |reason: String| InvalidRequestSnafu { region_id, reason };
+        ensure!(
+            samples.region_id == region_id
+                && series_index
+                    .as_ref()
+                    .is_none_or(|index| index.region_id == region_id),
+            invalid(
+                "Region-local Narthex samples and series index must belong to the target region"
+                    .to_string(),
+            )
+        );
+        ensure!(
+            matches!(samples.format, FileFormat::NarthexSamples(_)),
+            invalid(format!(
+                "File {} is not a Narthex samples file",
+                samples.file_id
+            ))
+        );
+        let edit = RegionEdit {
+            files_to_add: vec![samples.into()],
+            series_indexes_to_add: series_index.into_iter().map(Into::into).collect(),
+            ..Default::default()
+        };
+        self.ingest_edit(region_id, edit, partition_expr_version)
+            .await
+    }
+
     /// Atomically ingests sample files under a single series index.
     /// The index time range must contain every sample range and may be wider.
     /// The caller supplies exact index coverage and retries with the same file IDs.

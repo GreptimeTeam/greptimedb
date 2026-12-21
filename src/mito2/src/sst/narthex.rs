@@ -41,6 +41,9 @@ use crate::error::{InvalidRecordBatchSnafu, Result};
 use crate::metrics::SERIES_INDEX_BUILD_ELAPSED;
 use crate::read::FlatSource;
 use crate::series_index::MetricSeriesId;
+use crate::series_index::cache::{
+    SeriesIndexCache, SeriesSelection, SeriesWriteDecision, SeriesWriteFilter, WrittenSeriesDelta,
+};
 use crate::series_index::columnar::reader::ColumnarReader;
 use crate::series_index::columnar::writer::MergeCursor;
 use crate::series_index::columnar::{ColumnarSeriesFormat, invalid, require};
@@ -207,6 +210,68 @@ struct SamplesWriteOptions<'a> {
     override_sequence: Option<SequenceNumber>,
     use_file_sequence: bool,
     context: SstWriteContext,
+    cache: Option<NarthexSeriesCacheOptions>,
+}
+
+/// Cache wiring of a direct Narthex pair write.
+#[derive(Clone)]
+pub struct NarthexSeriesCacheOptions {
+    /// Cache shared by this write path.
+    pub cache: std::sync::Arc<SeriesIndexCache>,
+    /// Owner key of the target region.
+    pub owner: u64,
+    /// Routing version of the target region.
+    pub version: u64,
+    /// Inclusive range of the source, when the caller already knows it.
+    pub time_range: Option<FileTimeRange>,
+}
+
+impl NarthexSeriesCacheOptions {
+    /// Runs the static gates and acquires the window of `range`.
+    ///
+    /// Returns `None` when the range spans two buckets or the path already holds as many
+    /// buckets as it keeps; the caller then writes every row with its actual range.
+    fn filter(
+        &self,
+        range: FileTimeRange,
+        unit: common_time::timestamp::TimeUnit,
+    ) -> Option<SeriesWriteFilter> {
+        let bounds = self.cache.bucket().single_bucket(range, unit)?;
+        let scope = self
+            .cache
+            .acquire_scope(self.owner, self.version, bounds.id)?;
+        Some(SeriesWriteFilter::new(self.cache.clone(), scope, bounds))
+    }
+
+    /// Selection for a source whose range the caller already knows.
+    ///
+    /// Returns a disabled selection when the range cannot be cached, so the caller can pass
+    /// the result unconditionally.
+    pub(crate) fn selection(&self, unit: common_time::timestamp::TimeUnit) -> SeriesSelection {
+        let Some(range) = self.time_range else {
+            return SeriesSelection::disabled();
+        };
+        self.filter(range, unit)
+            .map_or_else(SeriesSelection::disabled, SeriesSelection::new)
+    }
+}
+
+/// Artifacts and cache rows of one streamed Narthex write.
+#[derive(Default)]
+pub(crate) struct NarthexSamplesOutput {
+    pub(crate) samples: SstInfoArray,
+    pub(crate) series: Option<FileMeta>,
+    pub(crate) delta: Option<WrittenSeriesDelta>,
+}
+
+/// Artifacts and cache rows of a direct Narthex pair write.
+pub struct NarthexPairWriteOutput {
+    /// The sample file the caller owns.
+    pub samples: SstInfo,
+    /// The index that covers it, or `None` when every row was already covered.
+    pub series: Option<FileMeta>,
+    /// Rows to commit after the pair is published.
+    pub delta: Option<WrittenSeriesDelta>,
 }
 
 /// Streams sorted samples into one multipart file using the admission sequence.
@@ -237,8 +302,10 @@ pub async fn write_narthex_samples(
         override_sequence: None,
         use_file_sequence: true,
         context: SstWriteContext::default(),
+        cache: None,
     };
-    let (mut files, _) = write_samples_inner(target, metadata, source, options).await?;
+    let output = write_samples_inner(target, metadata, source, options).await?;
+    let mut files = output.samples;
     let Some(info) = files.pop() else {
         return crate::error::InvalidRequestSnafu {
             region_id,
@@ -354,6 +421,36 @@ pub async fn write_narthex_pair(
     use_file_sequence: bool,
 ) -> Result<(SstInfo, FileMeta)> {
     let region_id = metadata.region_id;
+    let output =
+        write_narthex_pair_with_cache(store, region_dir, metadata, source, use_file_sequence, None)
+            .await?;
+    match output.series {
+        Some(index) => Ok((output.samples, index)),
+        None => crate::error::InvalidRequestSnafu {
+            region_id,
+            reason: "expected a nonempty Narthex sample/index pair",
+        }
+        .fail(),
+    }
+}
+
+/// Writes a sample file and the series index that covers it.
+///
+/// With `cache` the index omits every row that a published index already covers, so the result
+/// may carry no index at all. The sample file is always returned; the caller publishes the two
+/// together and commits [`NarthexPairWriteOutput::delta`] only after that edit is applied.
+///
+/// Dropping the result before publishing leaves the cache untouched: the delta records rows a
+/// file is about to publish and is not applied on its own.
+pub async fn write_narthex_pair_with_cache(
+    store: &ObjectStore,
+    region_dir: &str,
+    metadata: RegionMetadataRef,
+    source: FlatSource,
+    use_file_sequence: bool,
+    cache: Option<NarthexSeriesCacheOptions>,
+) -> Result<NarthexPairWriteOutput> {
+    let region_id = metadata.region_id;
     let samples_id = FileId::random();
     let series_id = FileId::random();
     let target = NarthexTarget {
@@ -369,24 +466,39 @@ pub async fn write_narthex_pair(
         override_sequence: None,
         use_file_sequence,
         context: SstWriteContext::default(),
+        cache,
+    };
+    let cleanup = async {
+        for dir in [
+            location::narthex_samples_dir(region_dir, samples_id),
+            location::narthex_series_index_dir(region_dir, series_id),
+        ] {
+            if let Err(cleanup) = delete_narthex_dir(store, &dir).await {
+                common_telemetry::warn!(cleanup; "Failed to clean unpublished Narthex directory {dir}");
+            }
+        }
     };
     match write_samples_inner(target, metadata, source, options).await {
-        Ok((mut samples, Some(index))) if samples.len() == 1 => Ok((samples.remove(0), index)),
-        Ok(_) => crate::error::InvalidRequestSnafu {
-            region_id,
-            reason: "expected a nonempty Narthex sample/index pair",
+        Ok(NarthexSamplesOutput {
+            mut samples,
+            series,
+            delta,
+        }) if samples.len() == 1 => Ok(NarthexPairWriteOutput {
+            samples: samples.remove(0),
+            series,
+            delta,
+        }),
+        Ok(_) => {
+            cleanup.await;
+            crate::error::InvalidRequestSnafu {
+                region_id,
+                reason: "expected a nonempty Narthex sample/index pair",
+            }
+            .fail()
         }
-        .fail(),
         Err(error) => {
             // The samples may already be finalized when the series writer fails.
-            for dir in [
-                location::narthex_samples_dir(region_dir, samples_id),
-                location::narthex_series_index_dir(region_dir, series_id),
-            ] {
-                if let Err(cleanup) = delete_narthex_dir(store, &dir).await {
-                    common_telemetry::warn!(cleanup; "Failed to clean unpublished Narthex directory {dir}");
-                }
-            }
+            cleanup.await;
             Err(error)
         }
     }
@@ -407,7 +519,8 @@ pub(crate) async fn write_samples(
     request: SstWriteRequest,
     context: SstWriteContext,
     build_series: bool,
-) -> Result<(SstInfoArray, Option<FileMeta>)> {
+    cache: Option<NarthexSeriesCacheOptions>,
+) -> Result<NarthexSamplesOutput> {
     let target = NarthexTarget {
         store: layer.object_store(),
         region_dir: &layer.build_region_dir(request.metadata.region_id),
@@ -431,6 +544,7 @@ pub(crate) async fn write_samples(
         }),
         use_file_sequence: false,
         context,
+        cache,
     };
     write_samples_inner(target, request.metadata, request.source, options).await
 }
@@ -440,11 +554,12 @@ async fn write_samples_inner(
     metadata: RegionMetadataRef,
     mut source: FlatSource,
     options: SamplesWriteOptions<'_>,
-) -> Result<(SstInfoArray, Option<FileMeta>)> {
+) -> Result<NarthexSamplesOutput> {
     let SstWriteContext {
         guard,
         cancellation,
     } = options.context;
+    let cache = options.cache;
     let mut buffered = VecDeque::new();
     let mut exhausted = false;
     let mut sampled_rows = 0usize;
@@ -497,6 +612,30 @@ async fn write_samples_inner(
             cancellation.clone(),
         ));
     }
+    let time_column = metadata.time_index_column().column_schema.name.clone();
+    let selection = match &cache {
+        Some(wiring) => {
+            let unit = metadata.time_index_type().unit();
+            let range = wiring.time_range.or_else(|| {
+                buffered
+                    .front()
+                    .and_then(|batch| batch_time_range(batch, &time_column))
+            });
+            range
+                .and_then(|range| wiring.filter(range, unit))
+                .map_or_else(
+                    || {
+                        crate::metrics::NARTHEX_SERIES_CACHE_FILES_TOTAL
+                            .with_label_values(&[wiring.cache.role(), "bypass"])
+                            .inc();
+                        SeriesSelection::disabled()
+                    },
+                    SeriesSelection::new,
+                )
+        }
+        None => SeriesSelection::disabled(),
+    };
+    writer.set_series_selection(selection);
     let mut index = if let Some(series_id) = options.series_id {
         Some(
             SeriesSstWriter::new(
@@ -590,6 +729,8 @@ async fn write_samples_inner(
         return Ok(Default::default());
     }
     let series = writer.num_series();
+    let index_rows = writer.index_rows();
+    let selection = writer.take_selection();
     let (file_size, meta) = match writer.finish().await {
         Ok(result) => result,
         Err(error) => {
@@ -621,15 +762,62 @@ async fn write_samples_inner(
     if let Some(guard) = guard {
         guard.narthex_samples_written(&info);
     }
-    let index = match index {
-        Some(index) => {
-            let mut file = index.finish(time_range).await?;
+    let (series_index, delta) = match index {
+        Some(index) if index_rows > 0 => {
+            // A covering row stands for the whole bucket, so the file has to span it too; the
+            // rows written with their actual range still bound the file from both sides.
+            let range = if selection.covers_bucket() {
+                selection
+                    .bounds()
+                    .map_or(time_range, |bounds| bounds.union(time_range))
+            } else {
+                time_range
+            };
+            let mut file = index.finish(range).await?;
             series_indexes.finish().await.apply_to(&mut file)?;
-            Some(file)
+            (Some(file), selection.into_delta())
         }
-        None => None,
+        Some(index) => {
+            // Every row of the file is already covered by a published index.
+            index.writer.abort().await?;
+            series_indexes.abort().await;
+            (None, None)
+        }
+        None => (None, None),
     };
-    Ok((smallvec::smallvec![info], index))
+    if let Some(wiring) = &cache {
+        crate::metrics::NARTHEX_SERIES_CACHE_FILES_TOTAL
+            .with_label_values(&[
+                wiring.cache.role(),
+                if series_index.is_some() {
+                    "written"
+                } else {
+                    "skipped"
+                },
+            ])
+            .inc();
+    }
+    Ok(NarthexSamplesOutput {
+        samples: smallvec::smallvec![info],
+        series: series_index,
+        delta,
+    })
+}
+
+/// Inclusive timestamp range of one input batch.
+fn batch_time_range(batch: &RecordBatch, column: &str) -> Option<FileTimeRange> {
+    let (values, unit) =
+        crate::series_index::columnar::writer::timestamp_values(batch.column_by_name(column)?)
+            .ok()?;
+    let mut values = values.values().iter();
+    let first = *values.next()?;
+    let (lower, upper) = values.fold((first, first), |(lower, upper), &value| {
+        (lower.min(value), upper.max(value))
+    });
+    Some((
+        common_time::Timestamp::new(lower, unit),
+        common_time::Timestamp::new(upper, unit),
+    ))
 }
 
 /// Open an index and adapt its tags to the region's current schema.
@@ -710,7 +898,17 @@ impl SeriesSstWriter {
     }
 }
 
+/// Artifacts and cache rows of a direct flush from encoded bulk blocks.
+pub(crate) struct NarthexBulkOutput {
+    pub(crate) series: Option<FileMeta>,
+    pub(crate) delta: Option<WrittenSeriesDelta>,
+}
+
 /// Writes the series index for a direct flush from the encoded sample blocks.
+///
+/// The encoded blocks stay intact for memtable queries and retries; the filter only decides
+/// which rows reach the new index. A block whose rows are all skipped is not copied, and the
+/// file is omitted when nothing has to be written.
 pub(crate) async fn write_bulk_series(
     layer: &AccessLayer,
     cache: Option<&WriteCacheRef>,
@@ -718,7 +916,51 @@ pub(crate) async fn write_bulk_series(
     part: &crate::series_index::samples::bulk::NarthexBulkPart,
     time_range: FileTimeRange,
     guard: &dyn SstWriteGuard,
-) -> Result<FileMeta> {
+    mut selection: SeriesSelection,
+) -> Result<NarthexBulkOutput> {
+    let series = part.series();
+    let mut decisions = Vec::with_capacity(series.block_count());
+    let (mut any_tight, mut any_cover) = (false, false);
+    let mut all_tight = true;
+    let mut all_cover = true;
+    for block in 0..series.block_count() {
+        let rows = series.block_rows(block)?;
+        let mut decided = Vec::with_capacity(rows.len());
+        let (mut tight, mut cover, mut skip) = (0usize, 0usize, 0usize);
+        for row in &rows {
+            let id = MetricSeriesId {
+                table_id: row.table_id,
+                tsid: row.tsid,
+            };
+            // The block stores bounds already rounded outward, so a row in the last
+            // index granularity of the bucket reports the bucket end itself.
+            let decision = selection.decide_rounded(id, (row.min, row.max));
+            match decision {
+                SeriesWriteDecision::WriteTight => tight += 1,
+                SeriesWriteDecision::WriteCover => cover += 1,
+                SeriesWriteDecision::Skip => skip += 1,
+            }
+            decided.push(decision);
+        }
+        all_tight &= skip == 0 && cover == 0;
+        all_cover &= skip == 0 && tight == 0;
+        any_tight |= tight > 0;
+        any_cover |= cover > 0;
+        decisions.push(decided);
+    }
+    let role = selection.role();
+    if !(any_tight || any_cover) {
+        // Every row is already covered by a published index.
+        if let Some(role) = role {
+            crate::metrics::NARTHEX_SERIES_CACHE_FILES_TOTAL
+                .with_label_values(&[role, "skipped"])
+                .inc();
+        }
+        return Ok(NarthexBulkOutput {
+            series: None,
+            delta: None,
+        });
+    }
     let mut index = SeriesSstWriter::new(
         NarthexTarget {
             store: layer.object_store(),
@@ -732,10 +974,73 @@ pub(crate) async fn write_bulk_series(
         Some(guard),
     )
     .await?;
-    if let Err(error) = index.writer.append_blocks(part.series()).await {
+    let written = if all_tight {
+        index.writer.append_blocks(series).await
+    } else if all_cover {
+        match selection.bounds() {
+            Some(bounds) => index.writer.append_covered_blocks(series, bounds).await,
+            None => index.writer.append_blocks(series).await,
+        }
+    } else {
+        rebuild_bulk_series(&mut index.writer, series, &decisions, selection.bounds()).await
+    };
+    if let Err(error) = written {
         return Err(abort_narthex_write(index.writer, error).await);
     }
-    index.finish(time_range).await
+    let range = if selection.covers_bucket() {
+        selection
+            .bounds()
+            .map_or(time_range, |bounds| bounds.union(time_range))
+    } else {
+        time_range
+    };
+    let series_index = index.finish(range).await?;
+    if let Some(role) = role {
+        crate::metrics::NARTHEX_SERIES_CACHE_FILES_TOTAL
+            .with_label_values(&[role, "written"])
+            .inc();
+    }
+    Ok(NarthexBulkOutput {
+        series: Some(series_index),
+        delta: selection.into_delta(),
+    })
+}
+
+/// Rewrites the kept rows of every block through the sparse-key path.
+///
+/// A block keeps its order, so the destination still receives series IDs in ascending order.
+/// Rows that are skipped or that need their labels are rare in steady state: they appear only
+/// when a bucket gains new series.
+async fn rebuild_bulk_series(
+    writer: &mut crate::series_index::columnar::writer::ColumnarWriter,
+    series: &crate::series_index::columnar::writer::EncodedSeries,
+    decisions: &[Vec<SeriesWriteDecision>],
+    bounds: Option<crate::series_index::coverage::BucketBounds>,
+) -> Result<()> {
+    for (block, decided) in decisions.iter().enumerate() {
+        if decided
+            .iter()
+            .all(|decision| *decision == SeriesWriteDecision::Skip)
+        {
+            continue;
+        }
+        let decoded = series.block(block)?;
+        for (row, decision) in decided.iter().enumerate() {
+            let (lower, upper) = match decision {
+                SeriesWriteDecision::Skip => continue,
+                SeriesWriteDecision::WriteTight => decoded.time_range(row),
+                SeriesWriteDecision::WriteCover => match bounds {
+                    Some(bounds) => (bounds.start, bounds.end_inclusive),
+                    None => decoded.time_range(row),
+                },
+            };
+            let key = decoded.sparse_key(row)?;
+            writer
+                .append_key(&key, decoded.counts[row], lower, upper)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 /// Merge existing series indexes without secondary indexes.

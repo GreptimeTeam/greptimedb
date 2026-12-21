@@ -852,6 +852,14 @@ compress_manifest = false
 ## Interval for periodic series-index maintenance. Zero uses the default of 30 minutes.
 #+ experimental_series_index_maintenance_interval = "30m"
 
+## Memory budget of the exact cache that omits a series index row a published index
+## already covers. Zero disables the cache.
+#+ experimental_series_index_cache_size = "128MiB"
+
+## Time window one cached series index row stands for. Must be a multiple of 60 seconds
+## that divides the 5-day series-index merge window.
+#+ experimental_series_index_coverage_bucket = "6h"
+
 ## Max number of running background flush jobs (default: 1/2 of cpu cores).
 ## @toml2docs:none-default="Auto"
 #+ max_background_flushes = 4

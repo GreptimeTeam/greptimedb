@@ -247,6 +247,8 @@ struct SeriesTaskResources {
     plugins: Plugins,
     unknown_file_lingering_time: Duration,
     local_semaphore: Arc<Semaphore>,
+    /// Cache the flush path fills; an expired window can no longer admit a skip.
+    series_index_cache: Option<Arc<crate::series_index::cache::SeriesIndexCache>>,
     #[cfg(test)]
     periodic_maintenance_runs: AtomicUsize,
 }
@@ -266,6 +268,7 @@ pub(crate) fn spawn_series_index_tasks(
     plugins: Plugins,
     unknown_file_lingering_time: Duration,
     dispatch_semaphore: Arc<Semaphore>,
+    series_index_cache: Option<Arc<crate::series_index::cache::SeriesIndexCache>>,
 ) -> JoinHandle<()> {
     let resources = Arc::new(SeriesTaskResources {
         worker_id,
@@ -277,6 +280,7 @@ pub(crate) fn spawn_series_index_tasks(
         plugins,
         unknown_file_lingering_time,
         local_semaphore: Arc::new(Semaphore::new(1)),
+        series_index_cache,
         #[cfg(test)]
         periodic_maintenance_runs: AtomicUsize::new(0),
     });
@@ -1184,7 +1188,26 @@ impl SeriesIndexTask {
             None,
             None,
         )
-        .await
+        .await?;
+        // The evidence of a skip is the index file itself, so the windows it covered can no
+        // longer admit one.
+        if let Some(cache) = &self.resources.series_index_cache {
+            let end = expired
+                .iter()
+                .map(|file| file.time_range().1)
+                .max()
+                .unwrap_or(now);
+            cache.invalidate_buckets(
+                crate::series_index::cache::region_owner(region.region_id),
+                |bucket| {
+                    cache
+                        .bucket()
+                        .bounds(bucket, common_time::timestamp::TimeUnit::Second)
+                        .is_none_or(|bounds| bounds.end_inclusive <= end)
+                },
+            );
+        }
+        Ok(())
     }
 
     async fn maintain_all(&mut self) {
@@ -2112,6 +2135,7 @@ mod tests {
             plugins: Plugins::new(),
             unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
             local_semaphore: Arc::new(Semaphore::new(1)),
+            series_index_cache: None,
             periodic_maintenance_runs: AtomicUsize::new(0),
         });
         let mut task = test_series_index_task(resources, receiver, Duration::from_secs(60));
@@ -2223,6 +2247,7 @@ mod tests {
             plugins,
             unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
             local_semaphore: Arc::new(Semaphore::new(1)),
+            series_index_cache: None,
             periodic_maintenance_runs: AtomicUsize::new(0),
         });
         let mut task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
@@ -2353,6 +2378,7 @@ mod tests {
             plugins,
             unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
             local_semaphore: Arc::new(Semaphore::new(1)),
+            series_index_cache: None,
             periodic_maintenance_runs: AtomicUsize::new(0),
         });
         let mut task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
@@ -2388,6 +2414,7 @@ mod tests {
             plugins: Plugins::new(),
             unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
             local_semaphore: Arc::new(Semaphore::new(1)),
+            series_index_cache: None,
             periodic_maintenance_runs: AtomicUsize::new(0),
         });
         let task = test_series_index_task(resources.clone(), receiver, Duration::from_secs(30));

@@ -25,11 +25,19 @@ use crate::access_layer::OperationType;
 use crate::cache::file_cache::{FileType, IndexKey};
 use crate::cache::write_cache::{UploadOptions, WriteCache};
 use crate::error::{OpenDalSnafu, Result};
+use crate::series_index::cache::WrittenSeriesDelta;
 use crate::series_index::samples::metadata::{Block, Column};
 use crate::series_index::samples::{MemoryArtifact, MemorySamplePart, ValueColumn};
 use crate::sst::file::FileMeta;
 use crate::sst::location::narthex_part_path;
 use crate::sst::{DEFAULT_WRITE_BUFFER_SIZE, DEFAULT_WRITE_CONCURRENCY};
+
+/// Series index written for one encoded part, with the rows a retry still has to commit.
+#[derive(Debug)]
+pub(crate) struct FlushedSeriesIndex {
+    pub(crate) file: FileMeta,
+    pub(crate) delta: Option<Arc<WrittenSeriesDelta>>,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct NarthexBulkPart(pub(super) Arc<MemoryArtifact>, usize);
@@ -59,20 +67,30 @@ impl NarthexBulkPart {
         Self(Arc::new(artifact), retained_bytes)
     }
 
-    pub(crate) fn flush_series_index(&self) -> Option<FileMeta> {
+    /// Series index of a previous attempt at this encoded part.
+    pub(crate) fn take_flush_series_index(&self) -> Option<FlushedSeriesIndex> {
         self.0
             .flush_series_index
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .take()
     }
 
-    pub(crate) fn set_flush_series_index(&self, output: FileMeta) {
+    pub(crate) fn set_flush_series_index(&self, output: FlushedSeriesIndex) {
         *self
             .0
             .flush_series_index
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(output);
+    }
+
+    /// Drops the record of an attempt whose files were removed.
+    pub(crate) fn clear_flush_series_index(&self) {
+        *self
+            .0
+            .flush_series_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     pub(crate) async fn upload(

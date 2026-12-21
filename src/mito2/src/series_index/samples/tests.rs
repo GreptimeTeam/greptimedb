@@ -135,6 +135,123 @@ fn test_narthex_requires_one_value_field() {
     }
 }
 
+/// A row-level rewrite needs the counts, bounds and labels of a decoded block together.
+///
+/// Reading only the identities leaves `counts` empty and `bounds` absent, which panicked the
+/// first filtered bulk flush that had to rebuild a block.
+#[test]
+fn bulk_series_block_exposes_counts_bounds_and_labels() {
+    let metadata = metadata();
+    let keys = vec![
+        new_sparse_primary_key(&["a", "x"], &metadata, 1, 11),
+        new_sparse_primary_key(&["b", "y"], &metadata, 1, 12),
+    ];
+    let times = vec![3_600_000, 3_660_000];
+    let batch = keyed_batch(&metadata, &keys, &times, true);
+    let mut writer = writer::SamplesWriter::memory(metadata.clone(), Default::default()).unwrap();
+    writer.push_memory(&batch).unwrap();
+    let part = writer.finish_memory().unwrap();
+
+    let decoded = part.series().block(0).unwrap();
+    assert_eq!(vec![11, 12], decoded.tsids);
+    assert_eq!(vec![1, 1], decoded.counts);
+    assert_eq!(
+        (
+            common_time::Timestamp::new(3_600_000, common_time::timestamp::TimeUnit::Millisecond),
+            common_time::Timestamp::new(3_600_000, common_time::timestamp::TimeUnit::Millisecond)
+        ),
+        decoded.time_range(0)
+    );
+    assert_eq!(
+        (
+            common_time::Timestamp::new(3_660_000, common_time::timestamp::TimeUnit::Millisecond),
+            common_time::Timestamp::new(3_660_000, common_time::timestamp::TimeUnit::Millisecond)
+        ),
+        decoded.time_range(1)
+    );
+    assert_eq!(keys[0], decoded.sparse_key(0).unwrap());
+    assert_eq!(keys[1], decoded.sparse_key(1).unwrap());
+}
+
+/// A block that mixes a covered series with a new one is rebuilt row by row.
+#[tokio::test]
+async fn bulk_series_rewrites_a_mixed_part() {
+    use crate::access_layer::AccessLayer;
+    use crate::series_index::cache::{
+        SeriesIndexCache, SeriesSelection, SeriesWriteDecision, SeriesWriteFilter,
+    };
+    use crate::sst::file::UncommittedSsts;
+    use crate::test_util::TestEnv;
+    use store_api::region_request::PathType;
+
+    let mut env = TestEnv::new().await;
+    let layer = std::sync::Arc::new(AccessLayer::new(
+        "test",
+        PathType::Bare,
+        env.init_object_store_manager(),
+        env.get_puffin_manager(),
+        env.get_intermediate_manager(),
+    ));
+    let metadata = metadata();
+    let keys = vec![
+        new_sparse_primary_key(&["a", "x"], &metadata, 1, 11),
+        new_sparse_primary_key(&["b", "y"], &metadata, 1, 12),
+    ];
+    let base = 1_000;
+    let batch = keyed_batch(&metadata, &keys, &[base, base], true);
+    let mut writer = writer::SamplesWriter::memory(metadata.clone(), Default::default()).unwrap();
+    writer.push_memory(&batch).unwrap();
+    let part = writer.finish_memory().unwrap();
+    let time_range = (
+        common_time::Timestamp::new(base, common_time::timestamp::TimeUnit::Millisecond),
+        common_time::Timestamp::new(base, common_time::timestamp::TimeUnit::Millisecond),
+    );
+
+    // The first series already covers the bucket, so only the second one is written.
+    let cache = SeriesIndexCache::new(1 << 20, 21_600, "datanode").unwrap();
+    let bounds = cache
+        .bucket()
+        .bounds(0, common_time::timestamp::TimeUnit::Millisecond)
+        .unwrap();
+    let scope = cache.acquire_scope(7, 0, 0).unwrap();
+    let filter = SeriesWriteFilter::new(cache.clone(), scope, bounds);
+    let mut delta = filter.new_delta();
+    filter.record(
+        &mut delta,
+        crate::series_index::MetricSeriesId {
+            table_id: 1,
+            tsid: 11,
+        },
+        SeriesWriteDecision::WriteCover,
+    );
+    cache.commit_written(&delta);
+
+    let guard = UncommittedSsts::new(metadata.region_id, layer.clone(), None);
+    let output = crate::sst::narthex::write_bulk_series(
+        &layer,
+        None,
+        metadata,
+        &part,
+        time_range,
+        &guard,
+        SeriesSelection::new(filter),
+    )
+    .await
+    .unwrap();
+
+    let index = output.series.expect("the new series keeps an index");
+    assert_eq!(1, index.num_series);
+    let delta = output.delta.expect("the new series is recorded");
+    assert!(delta.covered().is_empty());
+    assert_eq!(
+        vec![crate::series_index::MetricSeriesId {
+            table_id: 1,
+            tsid: 12
+        }],
+        delta.tight()
+    );
+}
+
 #[test]
 fn bulk_part_skips_blocks_rejected_by_primary_key() {
     use crate::memtable::MemScanMetrics;

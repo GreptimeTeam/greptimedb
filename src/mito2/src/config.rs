@@ -34,6 +34,10 @@ use crate::sst::DEFAULT_WRITE_BUFFER_SIZE;
 
 const MULTIPART_UPLOAD_MINIMUM_SIZE: ReadableSize = ReadableSize::mb(5);
 const DEFAULT_SERIES_INDEX_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30 * 60);
+/// Default budget of the series index cache.
+const DEFAULT_SERIES_INDEX_CACHE_SIZE: ReadableSize = ReadableSize::mb(128);
+/// Default window a cached series index row stands for.
+const DEFAULT_SERIES_INDEX_COVERAGE_BUCKET: Duration = Duration::from_secs(6 * 60 * 60);
 /// Default maximum number of SST files to scan concurrently.
 pub(crate) const DEFAULT_MAX_CONCURRENT_SCAN_FILES: usize = 384;
 
@@ -93,6 +97,13 @@ pub struct MitoConfig {
     /// Interval for periodic series-index maintenance. Zero uses the default of 30 minutes.
     #[serde(with = "humantime_serde")]
     pub experimental_series_index_maintenance_interval: Duration,
+    /// Memory budget of the exact cache that omits series index rows already covered by a
+    /// published index. Zero disables the cache (default: 128MiB).
+    pub experimental_series_index_cache_size: ReadableSize,
+    /// Time window a cached series stands for (default: 6 hours). Must be a multiple of 60
+    /// seconds that divides the 5-day series-index merge window.
+    #[serde(with = "humantime_serde")]
+    pub experimental_series_index_coverage_bucket: Duration,
     /// Max number of running background flush jobs (default: 1/2 of cpu cores).
     pub max_background_flushes: usize,
     /// Max number of running background compaction jobs (default: 1/4 of cpu cores).
@@ -253,6 +264,8 @@ impl Default for MitoConfig {
 
             experimental_series_index_maintenance_interval:
                 DEFAULT_SERIES_INDEX_MAINTENANCE_INTERVAL,
+            experimental_series_index_cache_size: DEFAULT_SERIES_INDEX_CACHE_SIZE,
+            experimental_series_index_coverage_bucket: DEFAULT_SERIES_INDEX_COVERAGE_BUCKET,
 
             max_background_flushes: divide_num_cpus(2),
             max_background_compactions: divide_num_cpus(4),
@@ -361,6 +374,20 @@ impl MitoConfig {
             warn!("Sanitize series-index maintenance interval 0 to five minutes");
             self.experimental_series_index_maintenance_interval =
                 DEFAULT_SERIES_INDEX_MAINTENANCE_INTERVAL;
+        }
+
+        // An invalid bucket would either split a V2 time bound or cross a merge window.
+        if crate::series_index::coverage::CoverageBucketConfig::new(
+            self.experimental_series_index_coverage_bucket.as_secs() as i64,
+        )
+        .is_err()
+        {
+            warn!(
+                "Sanitize series index coverage bucket {} to {:?}",
+                self.experimental_series_index_coverage_bucket.as_secs(),
+                DEFAULT_SERIES_INDEX_COVERAGE_BUCKET
+            );
+            self.experimental_series_index_coverage_bucket = DEFAULT_SERIES_INDEX_COVERAGE_BUCKET;
         }
 
         if self.global_write_buffer_reject_size <= self.global_write_buffer_size {

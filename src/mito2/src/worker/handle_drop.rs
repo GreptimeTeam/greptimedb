@@ -119,6 +119,11 @@ where
         region.stop().await;
         // Removes this region from region map to prevent other requests from accessing this region
         self.regions.remove_region(region_id);
+        // A dropped region takes its index files with it, so no window of it may admit a skip,
+        // and the owner must not stay in the registry until the capacity runs out.
+        if let Some(cache) = &self.series_index_cache {
+            cache.invalidate_owner(crate::series_index::cache::region_owner(region_id));
+        }
         self.series_index_task_state.cancel_instance(&region);
         self.series_index_task_state.forget_wake(region_id);
         self.granted_leases.remove(region_id);

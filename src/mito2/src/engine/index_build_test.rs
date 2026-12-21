@@ -3351,7 +3351,7 @@ async fn test_narthex_flush_builds_series_sketch(#[case] direct: bool) {
             panic!("expected encoded samples");
         };
         assert_eq!(
-            &part.flush_series_index().unwrap().file_id,
+            &part.take_flush_series_index().unwrap().file.file_id,
             &series_file.meta_ref().file_id
         );
     }

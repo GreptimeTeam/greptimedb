@@ -531,6 +531,40 @@ lazy_static! {
         "greptime_mito_narthex_out_of_order_samples_skipped_total",
         "Narthex samples skipped for timestamp or sequence order violations",
     ).unwrap();
+    /// Series rows by the decision the series index cache returned for them.
+    pub static ref NARTHEX_SERIES_CACHE_SERIES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_narthex_series_cache_series_total",
+        "Narthex series index rows by cache decision",
+        &["role", "result"],
+    ).unwrap();
+    /// Series index files by the action the cache chose for them.
+    pub static ref NARTHEX_SERIES_CACHE_FILES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_narthex_series_cache_files_total",
+        "Narthex series index files by cache action",
+        &["role", "action"],
+    ).unwrap();
+    /// Series replaced in the cache before a bucket rolled over.
+    pub static ref NARTHEX_SERIES_CACHE_EVICTIONS: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_narthex_series_cache_evictions_total",
+        "Narthex series cache slot replacements",
+        &["role", "kind"],
+    ).unwrap();
+    /// Deltas that stopped recording because the pending budget was exhausted.
+    pub static ref NARTHEX_SERIES_CACHE_DROPPED_DELTAS: IntCounter = register_int_counter!(
+        "greptime_mito_narthex_series_cache_dropped_deltas_total",
+        "Narthex series cache deltas dropped for lack of pending budget",
+    ).unwrap();
+    /// Bytes held by series cache deltas that wait for their file to be published.
+    pub static ref NARTHEX_SERIES_CACHE_PENDING_BYTES: IntGauge = register_int_gauge!(
+        "greptime_mito_narthex_series_cache_pending_bytes",
+        "Narthex series cache bytes waiting for a published file",
+    ).unwrap();
+    /// Wall time of the series cache probe of one write.
+    pub static ref NARTHEX_SERIES_CACHE_PROBE_ELAPSED: Histogram = register_histogram!(
+        "greptime_mito_narthex_series_cache_probe_seconds",
+        "Narthex series cache probe wall time in seconds",
+        exponential_buckets(0.0001, 8.0, 6).unwrap(),
+    ).unwrap();
     /// Timer of index creation.
     pub static ref INDEX_CREATE_ELAPSED: HistogramVec = register_histogram_vec!(
         "greptime_index_create_elapsed",
