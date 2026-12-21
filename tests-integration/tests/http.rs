@@ -11206,16 +11206,16 @@ pub async fn test_prometheus_narthex_metadata_without_samples(store_type: Storag
     instance.guard.remove_all().await;
 }
 
-async fn setup_narthex_partitioned_metadata(client: &TestClient) {
-    let response = execute_sql(
-        client,
+async fn setup_narthex_partitioned_metadata(instance: &Instance, client: &TestClient) {
+    tests_integration::test_util::create_legacy_narthex_table(
+        instance,
         "CREATE TABLE nx_part_phy (greptime_timestamp TIMESTAMP(3) TIME INDEX, host STRING, \
          job STRING, pod STRING, greptime_value DOUBLE, PRIMARY KEY(host, job, pod)) \
          PARTITION ON COLUMNS (host) (host < 'm', host >= 'm') ENGINE=metric \
          WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+        session::context::QueryContext::arc(),
     )
     .await;
-    assert!(response.status().is_success(), "{}", response.text().await);
     let (status, ddl) = get(client, "/v1/sql?sql=SHOW CREATE TABLE nx_part_phy").await;
     assert_eq!(StatusCode::OK, status, "{ddl}");
     assert!(
@@ -11329,7 +11329,7 @@ pub async fn test_prometheus_narthex_partitioned_metadata(store_type: StorageTyp
     .await;
     let client = prom_client(&instance).await;
 
-    setup_narthex_partitioned_metadata(&client).await;
+    setup_narthex_partitioned_metadata(instance.fe_instance(), &client).await;
     check_narthex_partitioned_metadata(&client).await;
     flush_table(&client, "nx_part_phy").await;
     check_narthex_partitioned_metadata(&client).await;
@@ -11353,7 +11353,7 @@ async fn test_prometheus_narthex_partitioned_metadata_cluster() {
     let server = build_test_prom_server(instance.frontend(), false, None).build();
     let client = TestClient::new(server.build(server.make_app()).unwrap()).await;
 
-    setup_narthex_partitioned_metadata(&client).await;
+    setup_narthex_partitioned_metadata(&instance.frontend(), &client).await;
     check_narthex_partitioned_metadata(&client).await;
     flush_table(&client, "nx_part_phy").await;
 
