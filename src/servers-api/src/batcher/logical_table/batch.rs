@@ -375,22 +375,28 @@ pub(in crate::batcher::logical_table) fn notify_waiters(
 mod tests {
     use std::collections::HashMap;
     use std::future::poll_fn;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::task::Poll;
     use std::time::Duration;
 
     use api::v1::meta::Peer;
-    use api::v1::region::RegionRequest;
+    use api::v1::region::{RegionRequest, bulk_insert_request, region_request};
+    use arrow::array::UInt32Array;
     use arrow::record_batch::RecordBatch;
     use async_trait::async_trait;
     use catalog::error::Result as CatalogResult;
     use common_batcher::request_limiter::RequestLimiter;
+    use common_error::ext::BoxedError;
+    use common_grpc::flight::FlightDecoder;
     use common_meta::cache::TableFlownodeSetCacheRef;
     use common_meta::node_manager::NodeManagerRef;
+    use common_query::WriteProgress;
     use datatypes::schema::{ColumnSchema as DtColumnSchema, Schema as DtSchema};
+    use operator::write_dispatcher::TrackedWrite;
     use partition::error::Result as PartitionResult;
     use partition::partition::{PartitionRule, PartitionRuleRef, RegionMask};
+    use store_api::storage::RegionId;
     use table::metadata::TableId;
     use table::test_util::table_info::test_table_info;
     use tokio::sync::{mpsc, oneshot};
@@ -399,7 +405,7 @@ mod tests {
     use crate::batcher::logical_table::batch::{
         Batch, flush_batch, flush_batch_physical, notify_waiters,
     };
-    use crate::batcher::logical_table::batch_convert::TableBatch;
+    use crate::batcher::logical_table::batch_convert::{RecordBatchWithTsIdx, TableBatch};
     use crate::batcher::logical_table::pending_worker::FlushWaiter;
     use crate::batcher::logical_table::region_write::{
         PhysicalFlushCatalogProvider, PhysicalFlushPartitionProvider, PhysicalFlushWriteDispatcher,
@@ -414,116 +420,75 @@ mod tests {
     use crate::metrics::{self, FLOW_NOTIFICATION_DROPPED};
 
     #[tokio::test]
-    async fn test_flush_batch_notifies_flownode_after_successful_physical_write() {
+    async fn test_flush_batch_notifies_flownode_only_after_successful_physical_write() {
         let table_id = 42;
-        let peer = Peer {
-            id: 7,
-            addr: "flow-7".to_string(),
-        };
-        let cache = mock_table_flownode_cache(table_id, vec![(0, peer.clone()), (1, peer)]).await;
-        let (requests_tx, mut requests_rx) = mpsc::unbounded_channel();
-        let _requests_tx = requests_tx.clone();
-        let flow_node_manager: NodeManagerRef = Arc::new(FlowNotificationMockNodeManager {
-            flownode: Arc::new(RecordingFlownode { requests_tx }),
-        });
-        let flow_notification_tx = mock_flow_notification_sender(cache, flow_node_manager.clone());
-        let ctx = session::context::QueryContext::arc();
-        let table_batches = vec![TableBatch {
-            table_name: "cpu".to_string(),
-            table_id,
-            batches: vec![mock_aligned_tag_batch("tag1", "host-1", 1000, 1.0)],
-            row_count: 1,
-        }];
-        let writes = Arc::new(AtomicUsize::new(0));
-
-        flush_batch(
-            Batch {
-                table_batches,
-                total_row_count: 1,
-                db_string: ctx.get_db_string(),
-                ctx,
-                waiters: Vec::new(),
-            },
-            &MockFlushPartitionProvider {
-                partition_rule_calls: Arc::new(AtomicUsize::new(0)),
-            },
-            &MockFlushWriteDispatcher {
-                writes: writes.clone(),
-                fail: false,
-            },
-            &MockFlushCatalogProvider {
-                table: Some(mock_physical_table_metadata(1024)),
-            },
-            flow_notification_tx,
-        )
-        .await;
-
-        assert_eq!(1, writes.load(Ordering::SeqCst));
-        let requests = tokio::time::timeout(Duration::from_secs(1), requests_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            vec![api::v1::flow::DirtyWindowRequest {
+        for fail in [false, true] {
+            let peer = Peer {
+                id: 7,
+                addr: "flow-7".to_string(),
+            };
+            let cache =
+                mock_table_flownode_cache(table_id, vec![(0, peer.clone()), (1, peer)]).await;
+            let (requests_tx, mut requests_rx) = mpsc::unbounded_channel();
+            let _requests_tx = requests_tx.clone();
+            let flow_node_manager: NodeManagerRef = Arc::new(FlowNotificationMockNodeManager {
+                flownode: Arc::new(RecordingFlownode { requests_tx }),
+            });
+            let flow_notification_tx =
+                mock_flow_notification_sender(cache, flow_node_manager.clone());
+            let ctx = session::context::QueryContext::arc();
+            let table_batches = vec![TableBatch {
+                table_name: "cpu".to_string(),
                 table_id,
-                timestamps: vec![1000],
-                time_ranges: Vec::new(),
-            }],
-            requests.requests
-        );
-    }
+                batches: vec![mock_aligned_tag_batch("tag1", "host-1", 1000, 1.0)],
+                row_count: 1,
+            }];
+            let writes = Arc::new(AtomicUsize::new(0));
 
-    #[tokio::test]
-    async fn test_flush_batch_does_not_notify_flownode_after_physical_write_error() {
-        let table_id = 42;
-        let peer = Peer {
-            id: 7,
-            addr: "flow-7".to_string(),
-        };
-        let cache = mock_table_flownode_cache(table_id, vec![(0, peer.clone()), (1, peer)]).await;
-        let (requests_tx, mut requests_rx) = mpsc::unbounded_channel();
-        let _requests_tx = requests_tx.clone();
-        let flow_node_manager: NodeManagerRef = Arc::new(FlowNotificationMockNodeManager {
-            flownode: Arc::new(RecordingFlownode { requests_tx }),
-        });
-        let flow_notification_tx = mock_flow_notification_sender(cache, flow_node_manager.clone());
-        let ctx = session::context::QueryContext::arc();
-        let table_batches = vec![TableBatch {
-            table_name: "cpu".to_string(),
-            table_id,
-            batches: vec![mock_aligned_tag_batch("tag1", "host-1", 1000, 1.0)],
-            row_count: 1,
-        }];
-        let writes = Arc::new(AtomicUsize::new(0));
+            flush_batch(
+                Batch {
+                    table_batches,
+                    total_row_count: 1,
+                    db_string: ctx.get_db_string(),
+                    ctx,
+                    waiters: Vec::new(),
+                },
+                &MockFlushPartitionProvider {
+                    partition_rule_calls: Arc::new(AtomicUsize::new(0)),
+                },
+                &MockFlushWriteDispatcher {
+                    writes: writes.clone(),
+                    fail,
+                },
+                &MockFlushCatalogProvider {
+                    table: Some(mock_physical_table_metadata(1024)),
+                },
+                flow_notification_tx,
+            )
+            .await;
 
-        flush_batch(
-            Batch {
-                table_batches,
-                total_row_count: 1,
-                db_string: ctx.get_db_string(),
-                ctx,
-                waiters: Vec::new(),
-            },
-            &MockFlushPartitionProvider {
-                partition_rule_calls: Arc::new(AtomicUsize::new(0)),
-            },
-            &MockFlushWriteDispatcher {
-                writes: writes.clone(),
-                fail: true,
-            },
-            &MockFlushCatalogProvider {
-                table: Some(mock_physical_table_metadata(1024)),
-            },
-            flow_notification_tx,
-        )
-        .await;
-
-        assert_eq!(1, writes.load(Ordering::SeqCst));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), requests_rx.recv())
+            assert_eq!(1, writes.load(Ordering::SeqCst));
+            if fail {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), requests_rx.recv())
+                        .await
+                        .is_err()
+                );
+                continue;
+            }
+            let requests = tokio::time::timeout(Duration::from_secs(1), requests_rx.recv())
                 .await
-                .is_err()
-        );
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                vec![api::v1::flow::DirtyWindowRequest {
+                    table_id,
+                    timestamps: vec![1000],
+                    time_ranges: Vec::new(),
+                }],
+                requests.requests
+            );
+        }
     }
 
     #[tokio::test]
@@ -575,45 +540,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_flush_batch_physical_rejects_unattributable_affected_rows() {
-        let table_batches = vec![TableBatch {
-            table_name: "t1".to_string(),
-            table_id: 11,
-            batches: vec![mock_aligned_tag_batch("tag1", "host-1", 1000, 1.0)],
-            row_count: 1,
-        }];
-        let ctx = session::context::QueryContext::arc();
-
-        let error = flush_batch_physical(
-            &table_batches,
-            "phy",
-            &ctx,
-            &MockFlushPartitionProvider {
-                partition_rule_calls: Arc::new(AtomicUsize::new(0)),
-            },
-            &AffectedRowsFlushWriteDispatcher { affected_rows: 7 },
-            &MockFlushCatalogProvider {
-                table: Some(mock_physical_table_metadata(1024)),
-            },
-        )
-        .await
-        .unwrap_err();
-
-        assert!(format!("{error:?}").contains("Unattributable"));
-    }
-
-    #[tokio::test]
     async fn test_exemplar_coalesced_logical_flush_retains_each_requests_progress() {
-        use common_error::ext::BoxedError;
-        use common_query::WriteProgress;
-        use operator::write_dispatcher::TrackedWrite;
-
         struct ProgressDispatcher([(usize, bool); 2]);
         #[async_trait]
         impl PhysicalFlushWriteDispatcher for ProgressDispatcher {
-            async fn dispatch(&self, _: Vec<RegionRequest>) -> error::Result<usize> {
-                unreachable!()
-            }
             async fn dispatch_tracked(
                 &self,
                 requests: Vec<TrackedWrite>,
@@ -749,13 +679,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_flush_batch_physical_preserves_owners_with_sliced_masks() {
-        use std::sync::Mutex;
-
-        use api::v1::region::{bulk_insert_request, region_request};
         use arrow::array::{BooleanArray, Float64Array, StringArray, TimestampMillisecondArray};
-        use common_grpc::flight::FlightDecoder;
-        use common_query::WriteProgress;
-        use operator::write_dispatcher::TrackedWrite;
 
         #[derive(Clone)]
         struct MaskPartitions {
@@ -809,29 +733,6 @@ mod tests {
                 _: &table::metadata::TableInfo,
             ) -> PartitionResult<(PartitionRuleRef, HashMap<u32, Option<u64>>)> {
                 Ok((Arc::new(self.clone()), HashMap::new()))
-            }
-        }
-
-        #[derive(Default)]
-        struct RecordingDispatcher(Mutex<Vec<TrackedWrite>>);
-
-        #[async_trait]
-        impl PhysicalFlushWriteDispatcher for RecordingDispatcher {
-            async fn dispatch(&self, _: Vec<RegionRequest>) -> error::Result<usize> {
-                unreachable!()
-            }
-
-            async fn dispatch_tracked(
-                &self,
-                requests: Vec<TrackedWrite>,
-                inputs: usize,
-            ) -> Vec<WriteProgress> {
-                let mut progress = vec![WriteProgress::default(); inputs];
-                for owner in requests.iter().flat_map(|request| &request.owners) {
-                    progress[*owner].affected_rows += 1;
-                }
-                *self.0.lock().unwrap() = requests;
-                progress
             }
         }
 
@@ -892,17 +793,7 @@ mod tests {
                     assert_eq!(affected, expected.len());
                     let mut actual = Vec::new();
                     for write in dispatcher.0.into_inner().unwrap() {
-                        let Some(region_request::Body::BulkInsert(request)) = write.request.body
-                        else {
-                            panic!("expected bulk request")
-                        };
-                        let Some(bulk_insert_request::Body::ArrowIpc(ipc)) = request.body else {
-                            panic!("expected Arrow IPC")
-                        };
-                        let batch = FlightDecoder::try_from_schema_bytes(&ipc.schema)
-                            .unwrap()
-                            .try_decode_record_batch(&ipc.data_header, &ipc.payload)
-                            .unwrap();
+                        let (_, _, batch) = decode_bulk_insert(write.request);
                         assert_eq!(batch.num_rows(), write.owners.len());
                         let timestamps = batch
                             .column_by_name("greptime_timestamp")
@@ -998,6 +889,229 @@ mod tests {
         assert!(err.to_string().contains("unknown_tag"));
         assert_eq!(1, partition_calls.load(Ordering::SeqCst));
         assert_eq!(0, dispatcher.writes.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_flush_batch_physical_routes_each_logical_table_id() {
+        use datatypes::value::Value;
+        use partition::expr::col;
+        use partition::multi_dim::MultiDimPartitionRule;
+        use partition::partition::PartitionEvalContext;
+        use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
+
+        let tables = [10, 20].map(|table_id| TableBatch {
+            table_name: format!("metric_{table_id}"),
+            table_id,
+            batches: vec![mock_aligned_tag_batch("tag1", "node", 1000, 1.0)],
+            row_count: 1,
+        });
+        let rule = MultiDimPartitionRule::try_new(
+            vec![DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string()],
+            vec![1, 2],
+            vec![
+                col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).lt(Value::UInt32(15)),
+                col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).gt_eq(Value::UInt32(15)),
+            ],
+            true,
+        )
+        .unwrap();
+        assert_eq!(rule.eval_context(), PartitionEvalContext::FromPayload);
+        let dispatcher = RecordingDispatcher::default();
+        flush_batch_physical(
+            &tables,
+            "phy",
+            &session::context::QueryContext::arc(),
+            &RulePartitions(Arc::new(rule), HashMap::new()),
+            &dispatcher,
+            &MockFlushCatalogProvider {
+                table: Some(mock_physical_table_metadata(1024)),
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut routed = dispatcher
+            .0
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|write| {
+                let (region_id, _, batch) = decode_bulk_insert(write.request);
+                let ids = batch
+                    .column_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<UInt32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec();
+                (region_id, ids)
+            })
+            .collect::<Vec<_>>();
+        routed.sort_unstable();
+        assert_eq!(
+            routed,
+            vec![
+                (RegionId::new(1024, 1), vec![10]),
+                (RegionId::new(1024, 2), vec![20]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_flush_batch_physical_retains_partition_columns_through_encoding() {
+        use arrow::array::{Float64Array, StringArray, TimestampMillisecondArray};
+        use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+        use datatypes::value::Value;
+        use partition::expr::col;
+        use partition::multi_dim::MultiDimPartitionRule;
+
+        use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
+
+        use super::{HashSet, TsidHash, batch_convert};
+
+        let logical_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new(
+                    "greptime_timestamp",
+                    DataType::Timestamp(TimeUnit::Millisecond, None),
+                    false,
+                ),
+                Field::new("greptime_value", DataType::Float64, true),
+                Field::new("host", DataType::Utf8, true),
+                Field::new("zone", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(TimestampMillisecondArray::from(vec![1000_i64, 2000_i64])),
+                Arc::new(Float64Array::from(vec![1.0_f64, 2.0_f64])),
+                Arc::new(StringArray::from(vec!["node-1", "node-2"])),
+                Arc::new(StringArray::from(vec!["east", "west"])),
+            ],
+        )
+        .unwrap();
+        let table_batches = [TableBatch {
+            table_name: "metric".to_string(),
+            table_id: 2048,
+            batches: vec![RecordBatchWithTsIdx::try_new(logical_batch, 0).unwrap()],
+            row_count: 2,
+        }];
+        let rule = MultiDimPartitionRule::try_new(
+            vec!["host".to_string()],
+            vec![1, 2],
+            vec![
+                col("host").lt(Value::String("node-2".into())),
+                col("host").gt_eq(Value::String("node-2".into())),
+            ],
+            true,
+        )
+        .unwrap();
+        let dispatcher = RecordingDispatcher::default();
+        flush_batch_physical(
+            &table_batches,
+            "phy",
+            &session::context::QueryContext::arc(),
+            &RulePartitions(Arc::new(rule), HashMap::from([(1, Some(7)), (2, Some(8))])),
+            &dispatcher,
+            &MockFlushCatalogProvider {
+                table: Some(PhysicalTableMetadata {
+                    col_name_to_ids: Some(HashMap::from([
+                        ("host".to_string(), 1),
+                        ("zone".to_string(), 2),
+                    ])),
+                    ..mock_physical_table_metadata(1024)
+                }),
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut writes = dispatcher
+            .0
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|write| decode_bulk_insert(write.request))
+            .collect::<Vec<_>>();
+        writes.sort_unstable_by_key(|(region_id, _, _)| *region_id);
+        assert_eq!(writes.len(), 2);
+        // The physical rows before routing: `__primary_key` still encodes `zone`, which a later
+        // rule can route by, while only the partition column `host` stays a column.
+        let expected = batch_convert::concat_modified_batches(
+            &batch_convert::transform_logical_batches_to_physical(
+                &table_batches,
+                &HashMap::from([("host".to_string(), 1), ("zone".to_string(), 2)]),
+                &HashSet::from(["host"]),
+                TsidHash::from_sst_format(None),
+            )
+            .unwrap(),
+            &table_batches,
+        )
+        .unwrap();
+        assert!(expected.column_by_name("host").is_some());
+        assert!(expected.column_by_name("zone").is_none());
+        assert_eq!(
+            expected
+                .column_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .unwrap(),
+            &UInt32Array::from(vec![2048, 2048])
+        );
+        for (index, (region_id, version, batch)) in writes.into_iter().enumerate() {
+            assert_eq!(region_id, RegionId::new(1024, index as u32 + 1));
+            assert_eq!(version, Some(7 + index as u64));
+            assert_eq!(batch, expected.slice(index, 1));
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingDispatcher(Mutex<Vec<TrackedWrite>>);
+
+    #[async_trait]
+    impl PhysicalFlushWriteDispatcher for RecordingDispatcher {
+        async fn dispatch_tracked(
+            &self,
+            requests: Vec<TrackedWrite>,
+            inputs: usize,
+        ) -> Vec<WriteProgress> {
+            let mut progress = vec![WriteProgress::default(); inputs];
+            for owner in requests.iter().flat_map(|request| &request.owners) {
+                progress[*owner].affected_rows += 1;
+            }
+            *self.0.lock().unwrap() = requests;
+            progress
+        }
+    }
+
+    struct RulePartitions(PartitionRuleRef, HashMap<u32, Option<u64>>);
+
+    #[async_trait]
+    impl PhysicalFlushPartitionProvider for RulePartitions {
+        async fn find_table_partition_rule(
+            &self,
+            _: &table::metadata::TableInfo,
+        ) -> PartitionResult<(PartitionRuleRef, HashMap<u32, Option<u64>>)> {
+            Ok((self.0.clone(), self.1.clone()))
+        }
+    }
+
+    fn decode_bulk_insert(request: RegionRequest) -> (RegionId, Option<u64>, RecordBatch) {
+        let Some(region_request::Body::BulkInsert(request)) = request.body else {
+            panic!("expected bulk insert")
+        };
+        let Some(bulk_insert_request::Body::ArrowIpc(ipc)) = request.body else {
+            panic!("expected Arrow IPC")
+        };
+        let batch = FlightDecoder::try_from_schema_bytes(&ipc.schema)
+            .unwrap()
+            .try_decode_record_batch(&ipc.data_header, &ipc.payload)
+            .unwrap();
+        (
+            RegionId::from_u64(request.region_id),
+            request.partition_expr_version.map(|version| version.value),
+            batch,
+        )
     }
 
     fn mock_physical_table_metadata(table_id: TableId) -> PhysicalTableMetadata {
@@ -1107,14 +1221,23 @@ mod tests {
 
     #[async_trait]
     impl PhysicalFlushWriteDispatcher for MockFlushWriteDispatcher {
-        async fn dispatch(&self, _requests: Vec<RegionRequest>) -> error::Result<usize> {
+        async fn dispatch_tracked(
+            &self,
+            requests: Vec<TrackedWrite>,
+            inputs: usize,
+        ) -> Vec<WriteProgress> {
             self.writes.fetch_add(1, Ordering::SeqCst);
             if self.fail {
-                return Err(Error::Internal {
+                let error = Error::Internal {
                     err_msg: "physical write failed".to_string(),
-                });
+                };
+                return vec![WriteProgress::failed(BoxedError::new(error)); inputs];
             }
-            Ok(1)
+            let mut progress = vec![WriteProgress::default(); inputs];
+            for owner in requests.iter().flat_map(|request| &request.owners) {
+                progress[*owner].affected_rows += 1;
+            }
+            progress
         }
     }
 
@@ -1125,17 +1248,5 @@ mod tests {
         let (tx, rx) = FlowNotifier::try_new(16, FLOW_NOTIFICATION_DROPPED.clone()).unwrap();
         start_flow_notification_worker(rx, cache, node_manager);
         tx
-    }
-
-    #[derive(Default)]
-    struct AffectedRowsFlushWriteDispatcher {
-        affected_rows: usize,
-    }
-
-    #[async_trait]
-    impl PhysicalFlushWriteDispatcher for AffectedRowsFlushWriteDispatcher {
-        async fn dispatch(&self, _requests: Vec<RegionRequest>) -> error::Result<usize> {
-            Ok(self.affected_rows)
-        }
     }
 }

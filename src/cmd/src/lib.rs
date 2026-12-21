@@ -21,6 +21,11 @@ use common_mem_prof::activate_heap_profile;
 use common_stat::{get_total_cpu_millicores, get_total_memory_bytes};
 use common_telemetry::{error, info, warn};
 
+#[cfg(not(feature = "enterprise"))]
+use builtin::BuiltinApp;
+#[cfg(feature = "enterprise")]
+pub use builtin::BuiltinApp;
+
 use crate::error::Result;
 
 pub mod cli;
@@ -110,14 +115,34 @@ pub trait App: Send {
     }
 }
 
-// Keep the public App trait object-safe. Only the built-in implementations
-// use static dispatch, with a single adapter at the App boundary.
-trait BuiltinApp: Send {
-    fn name(&self) -> &str;
-    fn start(&mut self) -> impl Future<Output = Result<()>> + Send;
-    fn stop(&mut self) -> impl Future<Output = Result<()>> + Send;
-    fn wait_signal(&self) -> bool {
-        true
+mod builtin {
+    use crate::error::Result;
+
+    /// Statically dispatched lifecycle for commands exposed through [`App`](super::App).
+    ///
+    /// Callers of concrete commands should import [`cmd::App`](super::App) alone.
+    /// A glob import (`use cmd::*`) brings both traits into scope and makes calls ambiguous.
+    /// When implementing a wrapper, import only `cmd::BuiltinApp` and use `dyn cmd::App`
+    /// at the trait object boundary, or qualify calls such as `BuiltinApp::start(&mut self.inner)`.
+    pub trait BuiltinApp: Send {
+        /// Returns the command name used in lifecycle logs.
+        fn name(&self) -> &str;
+
+        /// Runs before startup. Commands without a preparation step can use the default.
+        fn pre_start(&mut self) -> impl Future<Output = Result<()>> + Send {
+            std::future::ready(Ok(()))
+        }
+
+        /// Starts the command after preparation succeeds.
+        fn start(&mut self) -> impl Future<Output = Result<()>> + Send;
+
+        /// Shuts down the running command.
+        fn stop(&mut self) -> impl Future<Output = Result<()>> + Send;
+
+        /// Whether to wait for a shutdown signal before stopping.
+        fn wait_signal(&self) -> bool {
+            true
+        }
     }
 }
 
@@ -125,6 +150,10 @@ trait BuiltinApp: Send {
 impl<T: BuiltinApp> App for T {
     fn name(&self) -> &str {
         BuiltinApp::name(self)
+    }
+
+    async fn pre_start(&mut self) -> Result<()> {
+        BuiltinApp::pre_start(self).await
     }
 
     async fn start(&mut self) -> Result<()> {
