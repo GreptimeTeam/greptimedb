@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use arrow_schema::DataType;
-use catalog::table_source::DfTableSourceProvider;
+use catalog_api::table_source::DfTableSourceProvider;
 use common_function::utils::escape_like_pattern;
 use datafusion::datasource::DefaultTableSource;
 use datafusion::execution::SessionState;

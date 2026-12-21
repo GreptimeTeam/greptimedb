@@ -41,7 +41,10 @@ use session::Session;
 use session::context::{Channel, QueryContext, QueryContextRef};
 use sqlx::Row;
 use store_api::codec::PrimaryKeyEncoding;
-use store_api::metric_engine_consts::{DATA_SCHEMA_TABLE_ID_COLUMN_NAME, METRIC_DATA_REGION_GROUP};
+use store_api::metric_engine_consts::{
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, METRIC_DATA_REGION_GROUP,
+};
+use store_api::region_engine::RegionEngine;
 use store_api::storage::{RegionId, TableId};
 use tests_integration::cluster::partition::{
     assert_partition_expression, check_partition_column_change, create_on_columns_test_table,
@@ -377,6 +380,113 @@ async fn partition_expressions_of(
         }
     }
     expressions
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_narthex_partition_keys_before_first_logical_table() {
+    let (cluster, _home) = repartition_cluster("narthex_partition_keys").await;
+    let instance = cluster.fe_instance();
+    let ctx = QueryContext::arc();
+    run_sql(
+        instance,
+        "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
+        ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex')",
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    let id = get_table_id(&cluster.metasrv, "phy").await;
+    let manager = cluster.metasrv.table_metadata_manager();
+    let keys = [
+        DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+        DATA_SCHEMA_TSID_COLUMN_NAME,
+    ];
+    let mut initial = None;
+    let steps = [
+        (1, &keys[..0], None),
+        (
+            2,
+            &keys[..1],
+            Some(
+                "ALTER TABLE phy PARTITION ON COLUMNS (__table_id)
+                  (__table_id < 100, __table_id >= 100)",
+            ),
+        ),
+        (
+            3,
+            &keys[..],
+            Some(
+                "ALTER TABLE phy SPLIT PARTITION (__table_id >= 100)
+                  ON COLUMNS (__table_id, __tsid) INTO (
+                      __table_id >= 100 AND __tsid < 500,
+                      __table_id >= 100 AND __tsid >= 500)",
+            ),
+        ),
+    ];
+    for (count, partition_keys, ddl) in steps {
+        if let Some(sql) = ddl {
+            run_sql(instance, sql, ctx.clone()).await.unwrap();
+        }
+        let info = manager.table_info_manager().get(id).await.unwrap().unwrap();
+        let meta = &info.table_info.meta;
+        assert_eq!(
+            meta.partition_column_names()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            partition_keys
+        );
+        let catalog = keys.map(|key| meta.schema.column_schema_by_name(key).unwrap().clone());
+        let index = catalog[0].skipping_index_options().unwrap().unwrap();
+        assert_eq!(
+            index.index_type,
+            datatypes::schema::SkippingIndexType::BloomFilter
+        );
+        let expected = initial.get_or_insert_with(|| catalog.clone());
+        assert_eq!(&catalog, expected);
+        let (_, route) = manager
+            .table_route_manager()
+            .get_physical_table_route(id)
+            .await
+            .unwrap();
+        assert_eq!(route.region_routes.len(), count);
+        for region in route.region_routes {
+            let leader = &cluster.datanode_instances[&region.leader_peer.unwrap().id];
+            let data_id = RegionId::with_group_and_seq(
+                id,
+                METRIC_DATA_REGION_GROUP,
+                region.region.id.region_sequence(),
+            );
+            let metadata = leader
+                .region_server()
+                .mito_engine()
+                .unwrap()
+                .get_metadata(data_id)
+                .await
+                .unwrap();
+            let actual = keys.map(|key| &metadata.column_by_name(key).unwrap().column_schema);
+            assert_eq!(actual, catalog.each_ref(), "region {data_id}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_narthex_rejects_explicit_partition_columns() {
+    let (cluster, _home) = repartition_cluster("narthex_explicit_partition").await;
+    let err = run_sql(
+        cluster.fe_instance(),
+        "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, host STRING PRIMARY KEY, val DOUBLE)
+         PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+         ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex')",
+        QueryContext::arc(),
+    )
+    .await
+    .unwrap_err();
+    let root = root_source(&err).unwrap_or(&err);
+    assert!(
+        root.to_string()
+            .contains("Narthex does not support explicit partition columns"),
+        "{root}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

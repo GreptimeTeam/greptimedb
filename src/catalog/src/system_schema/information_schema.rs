@@ -33,7 +33,6 @@ mod session_variables;
 mod ssts;
 pub mod statistics;
 mod table_constraints;
-mod table_names;
 mod table_semantics;
 pub mod tables;
 mod views;
@@ -44,8 +43,11 @@ mod recycle_bin_test;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
+use catalog_api::information_schema::table_names;
+pub use catalog_api::information_schema::{
+    DatanodeInspectKind, DatanodeInspectRequest, InformationExtension, InformationExtensionRef,
+};
 use common_catalog::consts::{self, DEFAULT_CATALOG_NAME, INFORMATION_SCHEMA_NAME};
-use common_error::ext::ErrorExt;
 use common_meta::cluster::NodeInfo;
 use common_meta::datanode::RegionStat;
 use common_meta::key::flow::FlowMetadataManager;
@@ -53,22 +55,14 @@ use common_meta::key::flow::flow_state::FlowStat;
 use common_meta::kv_backend::KvBackendRef;
 use common_procedure::ProcedureInfo;
 use common_recordbatch::SendableRecordBatchStream;
-use datafusion::error::DataFusionError;
-use datafusion::logical_expr::LogicalPlan;
-use datafusion::physical_plan::ExecutionPlan;
-use datatypes::schema::SchemaRef;
 use lazy_static::lazy_static;
 use paste::paste;
 use process_list::InformationSchemaProcessList;
 use region_info::InformationSchemaRegionInfo;
 use session::context::QueryContextRef;
-use store_api::compaction_task::CompactionTaskEntry;
 use store_api::metric_engine_consts::{
     MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING, PRIMARY_KEY_ENCODING,
 };
-use store_api::region_info::RegionInfoEntry;
-use store_api::sst_entry::{ManifestSstEntry, PuffinIndexMetaEntry, StorageSstEntry};
-use store_api::storage::ScanRequest;
 use table::TableRef;
 use table::metadata::FilterPushDownType;
 use table::requests::{SEMANTIC_TABLE_SCOPE, TableOptions};
@@ -536,95 +530,6 @@ pub trait InformationTable: SystemTable {
 
 pub type InformationTableRef = Arc<dyn InformationTable + Send + Sync>;
 
-pub type InformationExtensionRef = Arc<dyn InformationExtension<Error = Error> + Send + Sync>;
-
-/// The `InformationExtension` trait provides the extension methods for the `information_schema` tables.
-#[async_trait::async_trait]
-pub trait InformationExtension {
-    type Error: ErrorExt;
-
-    /// Gets the nodes information.
-    async fn nodes(&self) -> std::result::Result<Vec<NodeInfo>, Self::Error>;
-
-    /// Gets the procedures information.
-    async fn procedures(&self) -> std::result::Result<Vec<(String, ProcedureInfo)>, Self::Error>;
-
-    /// Gets the region statistics.
-    async fn region_stats(&self) -> std::result::Result<Vec<RegionStat>, Self::Error>;
-
-    /// Get the flow statistics. If no flownode is available, return `None`.
-    async fn flow_stats(&self) -> std::result::Result<Option<FlowStat>, Self::Error>;
-
-    /// Inspects the datanode.
-    async fn inspect_datanode(
-        &self,
-        request: DatanodeInspectRequest,
-    ) -> std::result::Result<SendableRecordBatchStream, Self::Error>;
-
-    /// Whether this extension can execute an inspection query on every datanode.
-    fn supports_inspect_query_plan(&self) -> bool {
-        false
-    }
-
-    /// Builds a plan that executes an inspection query independently on each datanode.
-    /// The caller supplies a plan over reserved inspection tables and retains any
-    /// required global aggregation. The returned schema is the query output schema.
-    fn inspect_datanode_query_plan(
-        &self,
-        _plan: LogicalPlan,
-    ) -> std::result::Result<Option<Arc<dyn ExecutionPlan>>, Self::Error> {
-        Ok(None)
-    }
-
-    /// Builds a physical plan for datanode inspect if the extension can expose
-    /// the distributed fan-in semantics to DataFusion.
-    fn inspect_datanode_plan(
-        &self,
-        _request: DatanodeInspectRequest,
-        _schema: SchemaRef,
-    ) -> std::result::Result<Option<Arc<dyn ExecutionPlan>>, Self::Error> {
-        Ok(None)
-    }
-}
-
-/// The request to inspect the datanode.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DatanodeInspectRequest {
-    /// Kind to fetch from datanode.
-    pub kind: DatanodeInspectKind,
-
-    /// Pushdown scan configuration (projection/predicate/limit) for the returned stream.
-    /// This allows server-side filtering to reduce I/O and network costs.
-    pub scan: ScanRequest,
-}
-
-/// The kind of the datanode inspect request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DatanodeInspectKind {
-    /// Live compaction cycles.
-    CompactionTasks,
-    /// List SST entries recorded in manifest
-    SstManifest,
-    /// List SST entries discovered in storage layer
-    SstStorage,
-    /// List index metadata collected from manifest
-    SstIndexMeta,
-    /// List region runtime and manifest info
-    RegionInfo,
-}
-
-impl DatanodeInspectRequest {
-    /// Builds a logical plan for the datanode inspect request.
-    pub fn build_plan(self) -> std::result::Result<LogicalPlan, DataFusionError> {
-        match self.kind {
-            DatanodeInspectKind::CompactionTasks => CompactionTaskEntry::build_plan(self.scan),
-            DatanodeInspectKind::SstManifest => ManifestSstEntry::build_plan(self.scan),
-            DatanodeInspectKind::SstStorage => StorageSstEntry::build_plan(self.scan),
-            DatanodeInspectKind::SstIndexMeta => PuffinIndexMetaEntry::build_plan(self.scan),
-            DatanodeInspectKind::RegionInfo => RegionInfoEntry::build_plan(self.scan),
-        }
-    }
-}
 pub struct NoopInformationExtension;
 
 #[async_trait::async_trait]
@@ -665,9 +570,12 @@ mod tests {
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_meta::kv_backend::txn::TxnService;
     use common_meta::wal_provider::RegionWalOptions;
+    use datafusion::logical_expr::LogicalPlan;
     use datatypes::schema::Schema;
+    use datatypes::schema::SchemaRef;
     use futures_util::TryStreamExt;
     use store_api::region_info::RegionInfoEntry;
+    use store_api::storage::ScanRequest;
     use store_api::storage::TableId;
 
     use super::*;
