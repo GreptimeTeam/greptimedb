@@ -14,6 +14,7 @@
 
 //! prom supply the prometheus HTTP API Server compliance
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -33,7 +34,48 @@ pub const PROMETHEUS_API_VERSION: &str = "v1";
 
 const PROMQL_SCHEMA_MATCHERS: [&str; 2] = ["__database__", "__schema__"];
 
+/// Whether `name` selects a schema in ordinary PromQL.
+pub fn is_promql_schema_matcher(name: &str) -> bool {
+    PROMQL_SCHEMA_MATCHERS.contains(&name)
+}
+
 pub type PrometheusHandlerRef = Arc<dyn PrometheusHandler + Send + Sync>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetadataPurpose {
+    Labels,
+    LabelValues(String),
+    Series,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MetadataSelector {
+    pub schema: String,
+    pub name_matchers: Vec<Matcher>,
+    pub matchers: Vec<Matcher>,
+    pub exact_metric: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetadataQueryTime {
+    pub start: Option<SystemTime>,
+    pub end: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MetadataQueryResult {
+    pub values: Vec<String>,
+    pub series: Vec<(String, BTreeMap<String, String>)>,
+}
+
+pub fn metric_name_matches(table_name: &str, matchers: &[Matcher]) -> bool {
+    matchers.iter().all(|matcher| match &matcher.op {
+        MatchOp::Equal => table_name == matcher.value,
+        MatchOp::NotEqual => table_name != matcher.value,
+        MatchOp::Re(re) => re.is_match(table_name),
+        MatchOp::NotRe(re) => !re.is_match(table_name),
+    })
+}
 
 /// A Prometheus query paired with its parsed statement.
 #[derive(Debug, Clone)]
@@ -105,12 +147,13 @@ impl ParsedPromQuery {
 
 /// Resolves the optional schema selector shared by Prometheus query paths.
 ///
-/// Like the PromQL planner, the last equality matcher selects the schema.
+/// Only `__database__` and `__schema__` select a schema, as in the PromQL
+/// planner; the last equality matcher selects the schema.
 pub fn resolve_schema_from_matchers(matchers: &[Matcher]) -> Result<Option<String>> {
     let mut schema = None;
     for matcher in matchers
         .iter()
-        .filter(|matcher| PROMQL_SCHEMA_MATCHERS.contains(&matcher.name.as_str()))
+        .filter(|matcher| is_promql_schema_matcher(&matcher.name))
     {
         if matcher.op != MatchOp::Equal || matcher.value.is_empty() {
             return Err(InvalidQuerySnafu {
@@ -194,6 +237,11 @@ pub trait PrometheusHandler {
         query_ctx: &QueryContextRef,
     ) -> Result<()>;
 
+    /// Whether the effective native PromQL route is enabled for `query_ctx`.
+    fn native_promql_enabled(&self, _query_ctx: &QueryContextRef) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Removes inaccessible names from non-physical table metadata enumeration results.
     async fn filter_metadata_metric_names(
         &self,
@@ -245,6 +293,20 @@ pub trait PrometheusHandler {
         end: SystemTime,
         ctx: &QueryContextRef,
     ) -> Result<Vec<String>>;
+
+    /// Runs one batch metadata query over normalized selectors.
+    async fn query_metadata(
+        &self,
+        _selectors: Vec<MetadataSelector>,
+        _purpose: MetadataPurpose,
+        _time: MetadataQueryTime,
+        _ctx: &QueryContextRef,
+    ) -> Result<MetadataQueryResult> {
+        crate::error::NotSupportedSnafu {
+            feat: "query_metadata",
+        }
+        .fail()
+    }
 
     async fn query_label_values(
         &self,

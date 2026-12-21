@@ -287,15 +287,6 @@ impl KvBackendCatalogManager {
             .context(TableMetadataManagerSnafu)
     }
 
-    /// Resolves the physical table backing a logical table by its table route.
-    pub(crate) async fn physical_table_info(
-        &self,
-        table_id: TableId,
-    ) -> Result<Option<TableInfoRef>> {
-        let (table_info_cache, table_route_cache) = self.table_caches()?;
-        Self::logical_table_physical_info(&table_route_cache, &table_info_cache, table_id).await
-    }
-
     async fn load_tables(
         ids: Vec<TableId>,
         infos: &TableInfoCacheRef,
@@ -408,6 +399,18 @@ impl KvBackendCatalogManager {
 impl CatalogManager for KvBackendCatalogManager {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn partition_rule_manager(&self) -> Option<PartitionRuleManagerRef> {
+        Some(self.partition_manager())
+    }
+
+    fn information_extension(&self) -> Option<InformationExtensionRef> {
+        Some(KvBackendCatalogManager::information_extension(self))
+    }
+
+    fn view_info_cache(&self) -> Result<ViewInfoCacheRef> {
+        KvBackendCatalogManager::view_info_cache(self)
     }
 
     async fn catalog_names(&self) -> Result<Vec<String>> {
@@ -662,6 +665,11 @@ impl CatalogManager for KvBackendCatalogManager {
             .get_by_ref(&table_id)
             .await
             .context(GetTableCacheSnafu)
+    }
+
+    async fn physical_table_info(&self, table_id: TableId) -> Result<Option<TableInfoRef>> {
+        let (table_info_cache, table_route_cache) = self.table_caches()?;
+        Self::logical_table_physical_info(&table_route_cache, &table_info_cache, table_id).await
     }
 
     async fn tables_by_ids(
