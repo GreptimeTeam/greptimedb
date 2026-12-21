@@ -64,6 +64,11 @@ pub enum JsonNativeType {
     /// "lifted" type of two conflicting JSON types. For example, when merging JSON types of "Bool"
     /// and "Number".
     Variant,
+    /// Scan-only hint: return a binary document containing just this top-level
+    /// member, preserving absence and JSON null. Never a stored schema type.
+    /// Unlike a typed object, merging with any different hint requires Variant.
+    #[serde(skip)]
+    ProjectedVariant(String),
 }
 
 impl JsonNativeType {
@@ -143,7 +148,7 @@ impl JsonNativeType {
                     .collect::<Vec<_>>();
                 ArrowDataType::Struct(Fields::from(fields))
             }
-            JsonNativeType::Variant => ArrowDataType::Binary,
+            JsonNativeType::Variant | JsonNativeType::ProjectedVariant(_) => ArrowDataType::Binary,
         }
     }
 
@@ -268,6 +273,7 @@ impl Display for JsonNativeType {
                 )
             }
             JsonNativeType::Variant => write!(f, r#""<Variant>""#),
+            JsonNativeType::ProjectedVariant(key) => write!(f, "ProjectedVariant({key:?})"),
         }
     }
 }

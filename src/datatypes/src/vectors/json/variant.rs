@@ -217,17 +217,34 @@ fn append_large_u64(
 
 /// Decodes an unshredded Parquet Variant array into JSON values.
 pub fn variant_to_json_values(array: &ArrayRef) -> Result<Vec<Option<serde_json::Value>>> {
+    project_variant_values(array, None)
+}
+
+/// Select a remainder member before converting its subtree to JSON. Keep the
+/// enclosing object so a present null is distinct from an absent member.
+pub(super) fn project_variant_values(
+    array: &ArrayRef,
+    member: Option<&str>,
+) -> Result<Vec<Option<serde_json::Value>>> {
     let variants = VariantArray::try_new(array.as_ref()).context(ArrowComputeSnafu)?;
     (0..variants.len())
         .map(|i| {
             if variants.is_null(i) {
                 Ok(None)
             } else {
-                variants
-                    .try_value(i)
-                    .and_then(|x| x.to_json_value())
-                    .context(ArrowComputeSnafu)
-                    .map(Some)
+                let value = variants.try_value(i).context(ArrowComputeSnafu)?;
+                if let Some(key) = member
+                    && value.as_object().is_some()
+                {
+                    let Some(child) = value.get_object_field(key) else {
+                        return Ok(None);
+                    };
+                    let child = child.to_json_value().context(ArrowComputeSnafu)?;
+                    let object = [(key.to_string(), child)].into_iter().collect();
+                    Ok(Some(serde_json::Value::Object(object)))
+                } else {
+                    value.to_json_value().context(ArrowComputeSnafu).map(Some)
+                }
             }
         })
         .collect()

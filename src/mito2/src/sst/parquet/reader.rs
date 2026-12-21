@@ -82,7 +82,9 @@ use crate::sst::parquet::file_range::{
 };
 use crate::sst::parquet::flat_format::{FlatReadFormat, primary_key_column_index};
 use crate::sst::parquet::format::{INTERNAL_COLUMN_NUM, need_override_sequence};
-use crate::sst::parquet::json_align::{AlignMode, JsonSchemaAligner, ProjectedRecordBatchStream};
+use crate::sst::parquet::json_align::{
+    AlignMode, JsonSchemaAligner, ProjectedRecordBatchStream, projected_members,
+};
 use crate::sst::parquet::metadata::{FooterReads, MetadataLoader};
 use crate::sst::parquet::prefilter::{
     PrefilterContextBuilder, build_reader_filter_plan, execute_prefilter,
@@ -667,6 +669,10 @@ impl ParquetReaderBuilder {
             parquet_metadata_size,
             arrow_metadata,
             output_schema,
+            json2_projected_members: Arc::new(projected_members(
+                &region_meta,
+                read_format.json_target_types(),
+            )),
             json2_rewrite_targets,
             object_store: self.object_store.clone(),
             projection: projection_plan,
@@ -1830,6 +1836,7 @@ pub(crate) struct RowGroupReaderBuilder {
     output_schema: SchemaRef,
     /// JSON2 columns that must be semantically rewritten into the projected target layout.
     json2_rewrite_targets: HashMap<String, Json2TargetLayout>,
+    json2_projected_members: Arc<HashMap<String, String>>,
     /// Object store as an Operator.
     object_store: ObjectStore,
     /// Projection mask.
@@ -1972,6 +1979,7 @@ impl RowGroupReaderBuilder {
             self.output_schema.clone(),
             mode,
         )?
+        .with_projected_members(self.json2_projected_members.clone())
         .boxed())
     }
 
@@ -3400,6 +3408,7 @@ mod tests {
                 arrow_metadata,
                 output_schema,
                 json2_rewrite_targets: HashMap::new(),
+                json2_projected_members: Arc::default(),
                 object_store,
                 projection,
                 has_nested_projection: false,

@@ -30,9 +30,9 @@ Start with `$`, `.key`, `."quoted key"`, `.*`, `[*]`, a single zero-based index 
 ## How this fits GreptimeDB
 
 1. **Storage.** `src/datatypes/src/vectors/json/builder.rs` splits v2 objects between typed Arrow children and a Parquet Variant remainder. An invalid Arrow child does not establish absence: explicit JSON nulls are preserved in the remainder. `JsonArray::project_to_v2` in `src/datatypes/src/vectors/json/array.rs` reconstructs the logical document. A path must not expose the reserved remainder field or invent JSON nulls for absent keys. The input is the **stored logical document**, not the original SQL string: `fill_missing_type_hints` in `src/datatypes/src/json.rs` inserts JSON nulls for absent declared paths on ingestion. Given `JSON2(meta.id BIGINT)` and `{"meta":{}}`, `$.meta.id` therefore matches JSON null while `$.meta.tag` matches nothing.
-2. **Planning.** `src/query/src/datafusion/json_expr_planner.rs` lowers dot access to `json_get` and infers scalar types. That is useful for a single typed projection, but loses presence and cardinality for a general path. Keep the new calls as ordinary scalar UDFs registered in `src/common/function/src/scalars/json.rs`. Accept the unresolved JSON2 struct during planning. `JsonTypeConcretizeRule` requests the whole column as `JsonNativeType::Variant` for a direct column argument outside `json_get`. `JsonSchemaConcretizeRule` describes complete JSON2 values crossing MergeScan as `Binary`.
+2. **Planning.** `src/query/src/datafusion/json_expr_planner.rs` lowers dot access to `json_get` and infers scalar types. That is useful for a single typed projection, but loses presence and cardinality for a general path. Keep the new calls as ordinary scalar UDFs registered in `src/common/function/src/scalars/json.rs`. Accept the unresolved JSON2 struct during planning. `JsonTypeConcretizeRule` defaults to the whole column as `JsonNativeType::Variant` for a direct column argument outside `json_get`. Milestone 8 narrows this for eligible constant paths. `JsonSchemaConcretizeRule` describes complete JSON2 values crossing MergeScan as `Binary`.
 3. **Execution.** Evaluate over this existing logical binary input, not the physical storage struct. Use `jsonb` for binary traversal and item construction. The SQL/JSON expression parser handles accessors, filters, predicates and variables together so that a subscript can refer to its enclosing filter. Compile a constant path once per batch. Keep the ordered sequence separate from its consumer. Do not round-trip through JSON text or change the behavior of the two-argument JSONB `json_path_exists` and `json_path_match` functions.
-4. **Tradeoff.** A full-document scan has a cost, but a projected scalar alone cannot distinguish missing keys from JSON null or implement implicit unwrapping. Optimize only after establishing correctness. The earlier `feature/sql-json-path` prototype used `sql-json-path` with a text conversion to SIMD JSON. Reconsider an external evaluator for predicates only after checking numeric precision, error handling and the effects of workspace-wide serde features.
+4. **Tradeoff.** A full-document scan has a cost, but a projected scalar alone cannot distinguish missing keys from JSON null or implement implicit unwrapping. Project a complete subtree instead. The earlier `feature/sql-json-path` prototype used `sql-json-path` with a text conversion to SIMD JSON. Reconsider an external evaluator for predicates only after checking numeric precision, error handling and the effects of workspace-wide serde features.
 
 ## Second milestone: filters and predicates
 
@@ -95,7 +95,7 @@ FROM json_path_samples;
 
 Numeric methods unwrap one array level in lax mode; `.type()` and `.size()` never do. Invalid conversions, non-singleton binary operands, division by zero and numeric overflow fail the query, but become **unknown** inside a predicate. A filter therefore skips an invalid sample rather than failing the entire row. A member named `size` remains accessible as `$.size`; only `$.size()` invokes the method.
 
-In lax mode `exists(path)` and the three-argument `json_path_exists` stop after the first complete match. On `[1,"bad"]`, `exists($.number())` is true, but `exists($.number() ? (@ > 5))` is unknown: the first number fails the filter and the second conversion fails. Strict checks and both query functions still evaluate the full sequence. When testing a terminal unary sign, lax existence looks for any numeric operand item.
+In lax mode `exists(path)` and the three-argument `json_path_exists` stop after the first complete match. On `[1,"bad"]`, `exists($.number())` is true, but `exists($.number() ? (@ > 5))` is unknown: the first number fails the filter and the second conversion fails. Strict checks and queries must still report later evaluation errors. When testing a terminal unary sign, lax existence looks for any numeric operand item.
 
 Arithmetic uses the workspace's `rust_decimal` with checked operations, a 96-bit coefficient and up to 28 fractional digits, not PostgreSQL's arbitrary-precision `numeric`. Inexact operations such as division can round differently. Stored floats enter arithmetic through their shortest round-tripping decimal representation. Results use existing binary JSON numbers; trailing decimal zeroes are not preserved. The existing `json_to_string` serializer converts decimals to `f64`, which can lose precision: `9007199254740993 / 2` is exactly `4503599627370496.5` in binary JSON but displays as `4503599627370497.0`. Pass the binary result directly into subsequent queries. No global precision feature is enabled.
 
@@ -131,9 +131,62 @@ ORDER BY ts;
 - Within a document, path order and duplicate positions are preserved. For example, `$[2,0,1,2]` on `[null,[1,2],3]` produces `3`, `null`, `[1,2]`, `3`. Use `ORDER BY` when ordering results across documents.
 - `JsonExprPlanner` lowers the function to DataFusion's non-outer `UNNEST` over an Arrow list of binary JSON values. The evaluator builds this list from the sequence directly, without serializing and reparsing a JSON array. It still materializes the sequence and propagates evaluation errors. Direct `FROM json_path_query(...)` and correlated `LATERAL` table functions are separate planner work.
 
+## Eighth milestone: project a subtree and avoid unnecessary match materialization
+
+For `json_path_query_first(j, '$.meta.name')` a scan can return `{"meta": ...}` instead of rebuilding unrelated members. Keep the entire `meta` value, including its shape: it might be an array that lax member access must unwrap. A missing member yields `{}`, a present null yields `{"meta":null}`, and an SQL null document stays SQL `NULL`.
+
+- `JsonTypeConcretizeRule` uses the SQL/JSON parser to recognize a direct column and a literal path starting with a named root member in two-argument first, array and row queries. Member steps, wildcards, literal subscripts, methods and descent within the subtree are safe. Filters and computed subscripts can refer back to `$`; these, dynamic paths, variables and Boolean checks keep full input. Multiple consumers may share a projection of the same member. A different member, `json_get` or a whole-document consumer on that column forces the original full `Variant` scan.
+- `ProjectedVariant` is a scan-only hint, not a new encoded type. Cache keys distinguish the member; Arrow output and `MergeScan` still use binary JSON. Mito reads the selected typed branch **and** the remainder, even for a typed scalar. The remainder can carry an explicit null or additional children. Look up the member in the Parquet Variant before converting to JSON, then use the same merge as whole-document reconstruction. The remainder bytes still have to be read. Legacy layouts without a remainder retain whole-root reads.
+- `json_path_query_first` tries the leftmost branch for lax named members, single nonnegative literal indexes and `[*]`. A miss, implicit wrapping/unwrapping, strict mode or any potentially failing later step falls back to ordinary evaluation. Lax existence probes read a bounded array prefix by index, then switch to linear traversal on long misses because `jsonb` index lookups scan from the beginning. Array and row queries still materialize all matches.
+
+### Measurement
+
+`cargo bench -p common-function --bench json_path` measures the UDF on batches of 128 binary documents with 8 or 128 spans. It includes argument conversion and Arrow result construction, **not** JSON2 reconstruction or DataFusion `UNNEST`. To compare revisions with the same benchmark source and a shorter local build, run this on the baseline, then replace `--save-baseline before` with `--baseline before` on the new code:
+
+```sh
+cargo bench --profile dev -p common-function --bench json_path \
+  --config 'profile.dev.package.common-function.opt-level=2' \
+  --config 'profile.dev.package.jsonb.opt-level=2' -- \
+  --noplot --sample-size 15 --warm-up-time 0.5 --measurement-time 1 --save-baseline before
+```
+
+Local Criterion estimates in microseconds per batch against `cd25ff7337` with the same harness, rounded. These are development-profile comparisons, not release throughput guarantees.
+
+| Workload | 8 spans, before → after | 128 spans, before → after |
+| --- | ---: | ---: |
+| First, `$.resource.service.name` | 31.5 → 25.5 | 31.7 → 25.6 |
+| First, alternating paths | 63.5 → 50.9 | 70.3 → 55.7 |
+| First, `$.spans[0].name` | 35.2 → 26.1 | 47.2 → 37.0 |
+| First, `$.spans[*].name` | 100 → 26.1 | 1,631 → 42.8 |
+| Exists, second span matches | 195 → 158 | 866 → 180 |
+| Boolean match | 205 → 218 | 1,879 → 1,786 |
+| Array, `strict $.**.name` | 451 → 456 | 5,703 → 5,780 |
+| Array, all span names | 126 → 135 | 1,869 → 1,784 |
+| Row lists, all span names | 102 → 110 | 1,780 → 1,737 |
+| Row lists, filtered names | 363 → 337 | 5,880 → 5,372 |
+
+The largest gains require an early match. Small unfiltered row lists and arrays were slower in this run. The full sequence remains necessary for those consumers; there is no general expansion speedup.
+
+For a separate end-to-end check, start a standalone debug server and create `trace8(ts TIMESTAMP TIME INDEX, j JSON2(max_auto_expanded_paths=0, service STRING))`. Insert 512 documents at distinct millisecond timestamps. Each contains `service` cycling through `svc0`–`svc3`, `meta.name` set to `server`, and `spans` containing 128 objects with `name` = `span-i`, `duration` = `i` and `status` = `ok` for `i` from 0 to 127. Time these SQL requests before and after `ADMIN FLUSH_TABLE('trace8')` (one warmup, median of five local HTTP requests):
+
+```sql
+SELECT count(json_path_query_first(j, '$.service')) FROM trace8;
+SELECT count(json_path_query_first(j, '$.meta.name')) FROM trace8;
+SELECT count(x) FROM (SELECT json_path_query(j, '$.spans[*].name') AS x FROM trace8) t;
+```
+
+End-to-end median milliseconds on a Ryzen AI 9 HX 370, with both server and HTTP client pinned to CPUs 0–3 to avoid mixing fast and slow cores:
+
+| Counted result | Before flush, old → new | After flush, old → new |
+| --- | ---: | ---: |
+| Typed `service` (512) | 359 → 16.9 | 361 → 16.3 |
+| Remainder `meta.name` (512) | 359 → 17.8 | 363 → 17.0 |
+| Expanded span names (65,536) | 418 → 415 | 416 → 412 |
+
+This fixture favors pruning for the two small fields. Selecting `spans` still requires reconstructing almost the entire document. Use `EXPLAIN ANALYZE VERBOSE` to check `json_target_types`: `{"ProjectedVariant":"meta"}` selects one subtree, while `"Variant"` reads the whole value. The list projection can run below `MergeScan` even when `UNNEST` stays above it.
+
 ## Follow-up milestones
 
-8. Benchmark and optimize exact paths, streaming first-match evaluation where safe, and typed projection plus remainder lookup. Measure expansion on representative logs and traces. Check projection pruning, mixed `json_get` expressions and distributed execution before enabling pushdown.
 9. Add optional `silent` as a fourth argument. Preserve the completed prefix, not just the error: on `[1,"bad",2]`, PostgreSQL 18.7 with `strict $[*].number()` and `silent => true` returns `[1]` for the array query, `1` for first and SQL `NULL` for existence. This requires ordered evaluation through the final step before visiting the next item. Invalid variables, syntax and resource limits must still fail.
 10. Add `@?` and `@@` with PostgreSQL's operator-specific error suppression.
 11. Add `.keyvalue()` after defining object identity across duplicate selections and generated objects. On `[{"x":1},{"x":1}]`, `$[1,0,1].keyvalue().id` must repeat the first ID in the third position and use a different second ID. PostgreSQL uses storage-specific offsets; content equality alone cannot distinguish identical siblings. Treat timezone-dependent date/time conversions separately from immutable functions.
@@ -142,7 +195,7 @@ Address SQL-standard `JSON_EXISTS`, `JSON_VALUE`, `JSON_QUERY` and `JSON_TABLE` 
 
 ## Verification
 
-Run `cargo nextest run -p common-function -p query` and `cargo sqlness bare -t 'json_path_(query|filter|check|methods|rows)'`. Verify typed and remainder fields before and after flush, SQL nulls, explicit JSON nulls, missing fields, array and object traversal, and strict errors. Keep legacy JSON cases passing. No storage format, protocol or configuration changes are required.
+Run `RUST_MIN_STACK=8388608 cargo nextest run -p common-function -p query -p datatypes -p mito2` and `cargo sqlness bare -t 'json_path_(query|filter|check|methods|rows|projection)'`. Verify typed and remainder fields before and after flush, SQL nulls, explicit JSON nulls, missing fields, array and object traversal, and strict errors. Keep legacy JSON cases passing. No storage format, protocol or configuration changes are required.
 
 For a PostgreSQL reference use `jsonb_path_query`, `jsonb_path_query_array`, `jsonb_path_query_first`, `jsonb_path_exists` and `jsonb_path_match` with equivalent `jsonb` documents and variables. Compare JSON values rather than serialized whitespace. Keep SQL `NULL` distinct from JSON `null`, and compare errors separately. For example, this PostgreSQL 18.7 query demonstrates why testing for a match is different from testing for an item:
 

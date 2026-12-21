@@ -241,7 +241,7 @@ fn map_paths<T>(
             return datafusion_common::exec_err!("{name} expects two or three arguments");
         }
     };
-    // JsonTypeConcretizeRule requests a complete Variant for a bare JSON2 column.
+    // Both whole and member-projected JSON2 documents arrive as binary JSON.
     let docs = compute::cast(docs, &DataType::BinaryView)?;
     let paths = compute::cast(paths, &DataType::Utf8View)?;
     let vars = vars
@@ -274,6 +274,37 @@ fn map_paths<T>(
         output.extend([value?]);
     }
     Ok(ColumnarValue::Array(output.finish()))
+}
+
+/// A named first step can read just that subtree if no later expression
+/// can refer back to `$`. Leave validation and errors to normal execution.
+pub fn projected_json_path_member(function: &str, path: &str) -> Option<String> {
+    if !matches!(
+        function,
+        JSON_PATH_QUERY | "json_path_query_first" | "json_path_query_array"
+    ) {
+        return None;
+    }
+    let Expression::Path(Source::Root, steps) = QueryPath::parse(path).ok()?.expression else {
+        return None;
+    };
+    let mut steps = steps.into_iter();
+    let Accessor::Member(Some(key)) = steps.next()? else {
+        return None;
+    };
+    steps
+        .all(|step| match step {
+            Accessor::Member(_)
+            | Accessor::Array(None)
+            | Accessor::Method(_)
+            | Accessor::Descendants(_) => true,
+            Accessor::Array(Some(indices)) => indices.iter().all(|i| {
+                matches!(i.start, Index::Position(_))
+                    && matches!(i.end, None | Some(Index::Position(_)))
+            }),
+            Accessor::Filter(_) => false,
+        })
+        .then_some(key)
 }
 
 struct QueryPath {
@@ -429,7 +460,14 @@ impl QueryPath {
         vars: Option<RawJsonb<'_>>,
         result: JsonPathQuery,
     ) -> EvalResult<Option<OwnedJsonb>> {
-        let items = self.items(root, vars)?;
+        let (mut eval, scope) = self.context(root, vars)?;
+        if matches!(result, JsonPathQuery::First)
+            && let Expression::Path(Source::Root, steps) = &self.expression
+            && let Some(first) = eval.first_branch(steps)?
+        {
+            return Ok(Some(first));
+        }
+        let items = eval.evaluate(&self.expression, scope)?;
         match result {
             JsonPathQuery::First => Ok(items.into_iter().next()),
             JsonPathQuery::Array => Ok(Some(OwnedJsonb::build_array(
@@ -445,6 +483,50 @@ impl Evaluation<'_> {
     fn charge(&mut self, units: usize) -> EvalResult<()> {
         self.remaining = self.remaining.checked_sub(units).ok_or(PathError::Limit)?;
         Ok(())
+    }
+
+    /// Follow just the leftmost branch of a simple lax path. A miss (including
+    /// implicit array unwrapping) needs the general evaluator to find later
+    /// matches. Never skip a step that can raise a deferred evaluation error.
+    fn first_branch(&mut self, steps: &[Accessor]) -> EvalResult<Option<OwnedJsonb>> {
+        if self.strict || steps.is_empty() {
+            return Ok(None);
+        }
+        let mut value: Option<OwnedJsonb> = None;
+        let mut cost = 1 + self.root.len() / 64;
+        for step in steps {
+            let item = value.as_ref().map(OwnedJsonb::as_raw).unwrap_or(self.root);
+            cost += 1;
+            if cost > self.remaining {
+                return Err(PathError::Limit);
+            }
+            value = match step {
+                Accessor::Member(Some(key)) => item.get_by_name(key, false)?,
+                Accessor::Array(None) => item.get_by_index(0)?,
+                Accessor::Array(Some(indices)) => {
+                    let [
+                        Subscript {
+                            start: Index::Position(i),
+                            end: None,
+                        },
+                    ] = indices.as_slice()
+                    else {
+                        return Ok(None);
+                    };
+                    if *i < 0 {
+                        return Ok(None);
+                    }
+                    cost += 1;
+                    item.get_by_index(*i as usize)?
+                }
+                _ => return Ok(None),
+            };
+            if value.is_none() {
+                return Ok(None);
+            }
+        }
+        self.charge(cost)?;
+        Ok(value)
     }
 
     fn evaluate(&mut self, expr: &Expression, scope: Scope<'_>) -> EvalResult<Vec<OwnedJsonb>> {
@@ -508,6 +590,10 @@ impl Evaluation<'_> {
             // Even query_first must check later items for structural errors in strict mode.
             let mut next = Vec::new();
             for step in rest {
+                // A named member commonly yields one result per input object.
+                if matches!(step, Accessor::Member(Some(_))) {
+                    next.reserve(items.len());
+                }
                 for item in items.drain(..) {
                     self.apply(step, item.as_raw(), scope, &mut next)?;
                 }
@@ -578,14 +664,15 @@ impl Evaluation<'_> {
         strict: bool,
         out: &mut Vec<OwnedJsonb>,
     ) -> EvalResult<()> {
-        if !item.is_object()? {
-            if strict {
-                return StructuralSnafu {
-                    reason: "expected an object",
-                }
-                .fail();
+        // Both jsonb accessors already return None for a non-object. Only
+        // strict mode needs to distinguish that from a missing member.
+        if strict && !item.is_object()? {
+            return StructuralSnafu {
+                reason: "expected an object",
             }
-        } else if let Some(name) = name {
+            .fail();
+        }
+        if let Some(name) = name {
             if let Some(value) = item.get_by_name(name, false)? {
                 out.push(value);
             } else if strict {
@@ -660,6 +747,40 @@ mod tests {
             query("[1,2,3]", "$[1 to last]", JsonPathQuery::First).as_deref(),
             Some("2")
         );
+    }
+
+    #[test]
+    fn test_first_branch_matches_full_evaluation() {
+        for (doc, path) in [
+            (r#"{"a":[{"x":null},{"x":2}]}"#, "$.a[*].x"),
+            (r#"{"a":[{}, {"x":2}]}"#, "$.a[*].x"),
+            (r#"{"a":[{"x":2}]}"#, "$.a.x"),
+            (r#"{"a":{"x":3}}"#, "$.a[0].x"),
+            (r#"{"a":{"0":"key"}}"#, "$.a[0]"),
+            (r#"{"a":[[1,2],[3]]}"#, "$.a[0][*]"),
+            (r#"{"a":[1,2]}"#, "$.a[-1]"),
+            ("[]", "$"),
+        ] {
+            let doc = doc.parse::<OwnedJsonb>().unwrap();
+            let path = QueryPath::parse(path).unwrap();
+            let full = path.items(doc.as_raw(), None).unwrap();
+            let first = path
+                .query(doc.as_raw(), None, JsonPathQuery::First)
+                .unwrap();
+            assert_eq!(full.first(), first.as_ref());
+        }
+        for (doc, path) in [
+            (r#"[{"x":1},{}]"#, "strict $[*].x"),
+            (r#"[1,"bad"]"#, "$[*].number()"),
+            ("[1]", "$[0,1/0]"),
+        ] {
+            let doc = doc.parse::<OwnedJsonb>().unwrap();
+            let path = QueryPath::parse(path).unwrap();
+            assert!(
+                path.query(doc.as_raw(), None, JsonPathQuery::First)
+                    .is_err()
+            );
+        }
     }
 
     #[test]
@@ -1152,6 +1273,16 @@ mod tests {
             assert!(exists(path).is_err(), "{path}");
         }
         assert_eq!(exists("-$[1]").unwrap(), Some(false));
+        let long = r#"[0,1,2,3,4,5,6,"bad"]"#.parse::<OwnedJsonb>().unwrap();
+        for path in ["$[*].number() ? (@ == 4)", "$.number() ? (@ == 6)"] {
+            let path = QueryPath::parse(path).unwrap();
+            assert_eq!(
+                JsonPathCheck::Exists
+                    .check(&path, long.as_raw(), None)
+                    .unwrap(),
+                Some(true)
+            );
+        }
         for (path, expected) in [
             ("exists($.number())", "true"),
             ("strict exists($[*].number())", "null"),

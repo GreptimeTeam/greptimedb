@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use common_function::scalars::json::json_get::{JsonGetWithType, parse_json_get_path};
+use common_function::scalars::json::projected_json_path_member;
 use datafusion::datasource::{DefaultTableSource, TableProvider, provider_as_source};
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion_common::{Column, Result, plan_datafusion_err, plan_err};
@@ -184,6 +185,18 @@ fn projected_column(expr: &Expr) -> Option<&Column> {
 fn deduce_json_type(expr: &Expr) -> Result<Option<(&Column, JsonNativeType)>> {
     let f = match expr {
         Expr::ScalarFunction(f) if f.name().eq_ignore_ascii_case(JsonGetWithType::NAME) => f,
+        Expr::ScalarFunction(f) => {
+            // Jump over children only for a direct column and a literal. In
+            // particular a variables column must still get its own full hint.
+            if let [doc, path] = f.args.as_slice()
+                && let Some(column) = projected_column(doc)
+                && let Some(path) = path.as_literal().and_then(|v| v.try_as_str()).flatten()
+                && let Some(key) = projected_json_path_member(f.name(), path)
+            {
+                return Ok(Some((column, JsonNativeType::ProjectedVariant(key))));
+            }
+            return Ok(None);
+        }
         Expr::Column(c) => return Ok(Some((c, JsonNativeType::Variant))),
         _ => return Ok(None),
     };
@@ -366,6 +379,60 @@ mod tests {
             Ok(TreeNodeRecursion::Continue)
         })?;
         Ok(hints)
+    }
+
+    #[test]
+    fn test_sql_json_member_hints() -> Result<()> {
+        let query = |name: &str, path: Expr| {
+            let func = common_function::function_registry::FUNCTION_REGISTRY
+                .get_function(name)
+                .unwrap()
+                .provide(Default::default());
+            Expr::ScalarFunction(ScalarFunction::new_udf(
+                Arc::new(func),
+                vec![col("j"), path],
+            ))
+        };
+        let hint = |exprs| -> Result<JsonNativeType> {
+            let (_, plan) = build_json2_plan(exprs)?;
+            Ok(scan_hints(plan)?[0]["j"].clone())
+        };
+        let first = query("json_path_query_first", path_expr("$.a[0].b"));
+        let rows = query("json_path_query", path_expr("$.a[*]"));
+        assert_eq!(
+            hint(vec![first.clone(), rows])?,
+            JsonNativeType::ProjectedVariant("a".into())
+        );
+        assert_eq!(
+            hint(vec![query(
+                "json_path_query_array",
+                path_expr(r#"strict $."a.b".x"#)
+            )])?,
+            JsonNativeType::ProjectedVariant("a.b".into())
+        );
+        for path in [
+            "$",
+            "$.*",
+            "$.**.x",
+            "$.a[$.b]",
+            "$.a ? (@ > $.b)",
+            "$.a == 1",
+            "$.a[",
+        ] {
+            assert_eq!(
+                hint(vec![query("json_path_query_array", path_expr(path))])?,
+                JsonNativeType::Variant,
+                "{path}"
+            );
+        }
+        for other in [
+            col("j"),
+            json_get_expr(col("j"), path_expr("b"), None)?,
+            query("json_path_query_array", path_expr("$.b")),
+        ] {
+            assert_eq!(hint(vec![first.clone(), other])?, JsonNativeType::Variant);
+        }
+        Ok(())
     }
 
     #[test]

@@ -1169,7 +1169,11 @@ pub(crate) fn align_query_source_batch(
     batch: RecordBatch,
 ) -> Result<RecordBatch> {
     let query_schema = context.input.mapper.input_arrow_schema(false);
-    json_align::align_query_batch(batch, &query_schema)
+    let members = json_align::projected_members(
+        context.input.region_metadata(),
+        context.input.read_cols.json_target_types(),
+    );
+    json_align::align_query_batch(batch, &query_schema, &members)
 }
 
 /// Scans memtable ranges at `index` using flat format that returns RecordBatch.
