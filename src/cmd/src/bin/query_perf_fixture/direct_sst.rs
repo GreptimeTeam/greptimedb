@@ -191,8 +191,8 @@ fn tag_value(col: &ColumnConfig, series: usize) -> String {
 
 fn series_for_row(layout: &LayoutConfig, sst_idx: usize, base_row: usize, row: usize) -> usize {
     match layout.series_layout.as_str() {
-        "round_robin" | "timestamp_major" => (base_row + row) % layout.series_count.get(),
-        "per_sst" => sst_idx % layout.series_count.get(),
+        "round_robin" | "timestamp_major" => (base_row + row) % layout.series_count,
+        "per_sst" => sst_idx % layout.series_count,
         other => panic!("unsupported series_layout {other}"),
     }
 }
@@ -200,7 +200,7 @@ fn series_for_row(layout: &LayoutConfig, sst_idx: usize, base_row: usize, row: u
 fn timestamp_for_row(layout: &LayoutConfig, base_row: usize, row: usize) -> i64 {
     let logical_row = base_row + row;
     let timestamp_step = if layout.series_layout == "timestamp_major" {
-        logical_row / layout.series_count.get()
+        logical_row / layout.series_count
     } else {
         logical_row
     };

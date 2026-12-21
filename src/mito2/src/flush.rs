@@ -186,11 +186,7 @@ impl WriteBufferManager for WriteBufferManagerImpl {
         }
 
         let memory_usage = self.memory_used.load(Ordering::Relaxed);
-        if memory_usage >= self.global_write_buffer_size {
-            return true;
-        }
-
-        false
+        memory_usage >= self.global_write_buffer_size
     }
 
     fn should_stall(&self) -> bool {
