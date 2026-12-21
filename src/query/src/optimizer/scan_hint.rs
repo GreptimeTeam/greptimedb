@@ -70,10 +70,10 @@ impl OptimizerRule for ScanHintRule {
 /// Returns the scan under `[empty projection] -> filter -> [projection]`
 /// when the filter is a conjunction of `matches_term` calls, negated calls,
 /// and disjunctions of calls, with at least one conjunct not negated. The
-/// projection under the filter may only hold
-/// columns and `lower(column)`, which common subexpression elimination
-/// extracts from several calls on one column. The engine and the physical
-/// rule check the exact shape of each call.
+/// projection under the filter may only hold columns and `lower(column)`,
+/// which common subexpression elimination extracts from several calls on one
+/// column. The engine and the physical rule check the exact shape of each
+/// call.
 fn scan_under_term_filter(input: &LogicalPlan) -> Option<&datafusion_expr::TableScan> {
     let input = match input {
         LogicalPlan::Projection(projection) if projection.expr.is_empty() => {

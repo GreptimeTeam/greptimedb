@@ -694,6 +694,8 @@ async fn check_fulltext_term_counts(frontend: &Instance) {
              AND NOT matches_term(lower(msg), 'full')",
             true,
         ),
+        // The simplifier rewrites the negated disjunction into two negated
+        // terms before it reaches the scan.
         (
             "matches_term(lower(msg), 'terror') \
              AND NOT (matches_term(lower(msg), 'disk') OR matches_term(lower(msg), 'ok'))",

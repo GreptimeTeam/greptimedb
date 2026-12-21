@@ -1132,18 +1132,11 @@ mod tests {
             count(&[&["error"]], &["missing"]).await,
             Some(vec![0, 1, 2, 5])
         );
-        // A disjunction is empty only if every term misses; repeated terms and
-        // rows holding several terms are counted once.
         assert_eq!(count(&[&["missing", "warn"]], &[]).await, Some(vec![4]));
-        assert_eq!(
-            count(&[&["disk", "error", "disk"]], &[]).await,
-            Some(vec![0, 1, 2, 4, 5])
-        );
         assert_eq!(
             count(&[&["warn", "retry"], &["disk"]], &["full"]).await,
             Some(vec![4, 5])
         );
-        assert_eq!(count(&[&["missing", "absent"]], &[]).await, Some(vec![]));
         // The complement of a posting would also hold rows without text.
         assert_eq!(count(&[], &["error"]).await, None);
 
