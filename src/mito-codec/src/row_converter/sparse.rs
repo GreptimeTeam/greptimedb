@@ -162,6 +162,11 @@ pub fn sparse_key_size(label_lens: impl Iterator<Item = usize>) -> (usize, usize
     let mut bytes = TAGS_START_OFFSET;
     let mut count = 0;
     for label_len in label_lens {
+        // Every label encodes to at least its own length; checking first keeps
+        // `encoded_label_len` from overflowing on huge lengths.
+        if label_len > MAX_SPARSE_KEY_BYTES - bytes {
+            break;
+        }
         let len = encoded_label_len(label_len);
         if len > MAX_SPARSE_KEY_BYTES - bytes {
             break;

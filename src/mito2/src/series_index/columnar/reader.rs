@@ -1044,17 +1044,23 @@ pub(super) fn decode_column_bytes(
         Ok(Decoded::Integers(values))
     } else {
         let dictionary = codec::decode_dictionary(&bytes, rows)?;
-        let mut referenced = vec![false; dictionary.len()];
+        // Blocks whose metadata would overflow a page omit bounds for every tag.
+        let mut referenced = column
+            .bounds
+            .as_ref()
+            .map(|_| vec![false; dictionary.len()]);
         let mut nulls = 0;
         for &code in &dictionary.codes {
             nulls += usize::from(code == 0);
-            referenced[code as usize] = true;
+            if let Some(referenced) = &mut referenced {
+                referenced[code as usize] = true;
+            }
         }
         require(
             nulls == column.null_count as usize,
             "series dictionary null count mismatch",
         )?;
-        if let Some((lower, upper)) = &column.bounds {
+        if let (Some((lower, upper)), Some(referenced)) = (&column.bounds, &referenced) {
             // Bounds cover referenced values only, so compare each distinct value once.
             let mut present = (1..dictionary.len() as u32)
                 .filter(|&code| referenced[code as usize])
