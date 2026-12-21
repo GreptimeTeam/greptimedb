@@ -864,88 +864,6 @@ mod tests {
         RegionId::new(1024, 1)
     }
 
-    /// Returns the read policy of the region scan for a query context received by a datanode.
-    fn read_policy_from_wire(wire: api::v1::QueryContext) -> ScanReadPolicy {
-        let query_ctx = QueryContext::try_from(wire).unwrap();
-        query_ctx.effective_query_options().unwrap();
-        let request = scan_request_from_query_context(test_region_id(), &query_ctx);
-        request.unwrap().read_policy
-    }
-
-    #[test]
-    fn test_scan_read_policy_wire_roundtrip() {
-        let query_ctx = QueryContext::with("greptime", "public");
-        let bulk_once = with_bulk_once_scans(&query_ctx);
-        assert_eq!(
-            ScanReadPolicy::BulkOnce,
-            read_policy_from_wire(bulk_once.as_ref().into())
-        );
-        assert_eq!(
-            ScanReadPolicy::Default,
-            read_policy_from_wire((&query_ctx).into())
-        );
-
-        // Standalone scans read the context in process.
-        let request = scan_request_from_query_context(test_region_id(), &bulk_once).unwrap();
-        assert_eq!(ScanReadPolicy::BulkOnce, request.read_policy);
-    }
-
-    #[test]
-    fn test_scan_read_policy_ignores_client_extension_from_old_frontend() {
-        use session::hints::{REMOTE_QUERY_ID_EXTENSION_KEY, SCAN_READ_POLICY_EXTENSION_KEY};
-
-        let other_query = with_bulk_once_scans(&QueryContext::with("greptime", "public"));
-        let replayed = other_query
-            .extension(SCAN_READ_POLICY_EXTENSION_KEY)
-            .unwrap();
-        for client_value in ["bulk_once", "bulk_once:", replayed] {
-            // An old frontend assigns the query ID and forwards the unknown extension as is.
-            let mut wire = api::v1::QueryContext::from(&QueryContext::with("greptime", "public"));
-            wire.extensions.insert(
-                SCAN_READ_POLICY_EXTENSION_KEY.to_string(),
-                client_value.to_string(),
-            );
-            assert_eq!(
-                ScanReadPolicy::Default,
-                read_policy_from_wire(wire.clone()),
-                "{client_value}"
-            );
-
-            wire.extensions.remove(REMOTE_QUERY_ID_EXTENSION_KEY);
-            assert_eq!(
-                ScanReadPolicy::Default,
-                read_policy_from_wire(wire),
-                "{client_value} without a query ID"
-            );
-        }
-
-        // Empty or non-UUID remote query IDs must never enable BulkOnce even when
-        // the policy extension matches the raw string.
-        for invalid_id in ["", "not-a-uuid"] {
-            let mut wire = api::v1::QueryContext::from(&QueryContext::with("greptime", "public"));
-            wire.extensions.insert(
-                REMOTE_QUERY_ID_EXTENSION_KEY.to_string(),
-                invalid_id.to_string(),
-            );
-            wire.extensions.insert(
-                SCAN_READ_POLICY_EXTENSION_KEY.to_string(),
-                format!("bulk_once:{invalid_id}"),
-            );
-            assert_eq!(
-                ScanReadPolicy::Default,
-                read_policy_from_wire(wire.clone()),
-                "invalid remote_query_id={invalid_id:?}"
-            );
-
-            let invalid_ctx = QueryContext::try_from(wire).unwrap();
-            assert_eq!(
-                ScanReadPolicy::Default,
-                scan_read_policy(&with_bulk_once_scans(&invalid_ctx)),
-                "with_bulk_once_scans with invalid remote_query_id={invalid_id:?}"
-            );
-        }
-    }
-
     fn marked_logical_metric_provider(
         region_id: RegionId,
         marker: Option<&str>,
@@ -1215,6 +1133,88 @@ mod tests {
         let recorded = unmarked_engine.request.lock().unwrap().clone().unwrap();
         assert_eq!(recorded.projection, Some(vec![0, 1]));
         assert_eq!(recorded.metadata_tag_scan, None);
+    }
+
+    /// Returns the read policy of the region scan for a query context received by a datanode.
+    fn read_policy_from_wire(wire: api::v1::QueryContext) -> ScanReadPolicy {
+        let query_ctx = QueryContext::try_from(wire).unwrap();
+        query_ctx.effective_query_options().unwrap();
+        let request = scan_request_from_query_context(test_region_id(), &query_ctx);
+        request.unwrap().read_policy
+    }
+
+    #[test]
+    fn test_scan_read_policy_wire_roundtrip() {
+        let query_ctx = QueryContext::with("greptime", "public");
+        let bulk_once = with_bulk_once_scans(&query_ctx);
+        assert_eq!(
+            ScanReadPolicy::BulkOnce,
+            read_policy_from_wire(bulk_once.as_ref().into())
+        );
+        assert_eq!(
+            ScanReadPolicy::Default,
+            read_policy_from_wire((&query_ctx).into())
+        );
+
+        // Standalone scans read the context in process.
+        let request = scan_request_from_query_context(test_region_id(), &bulk_once).unwrap();
+        assert_eq!(ScanReadPolicy::BulkOnce, request.read_policy);
+    }
+
+    #[test]
+    fn test_scan_read_policy_ignores_client_extension_from_old_frontend() {
+        use session::hints::{REMOTE_QUERY_ID_EXTENSION_KEY, SCAN_READ_POLICY_EXTENSION_KEY};
+
+        let other_query = with_bulk_once_scans(&QueryContext::with("greptime", "public"));
+        let replayed = other_query
+            .extension(SCAN_READ_POLICY_EXTENSION_KEY)
+            .unwrap();
+        for client_value in ["bulk_once", "bulk_once:", replayed] {
+            // An old frontend assigns the query ID and forwards the unknown extension as is.
+            let mut wire = api::v1::QueryContext::from(&QueryContext::with("greptime", "public"));
+            wire.extensions.insert(
+                SCAN_READ_POLICY_EXTENSION_KEY.to_string(),
+                client_value.to_string(),
+            );
+            assert_eq!(
+                ScanReadPolicy::Default,
+                read_policy_from_wire(wire.clone()),
+                "{client_value}"
+            );
+
+            wire.extensions.remove(REMOTE_QUERY_ID_EXTENSION_KEY);
+            assert_eq!(
+                ScanReadPolicy::Default,
+                read_policy_from_wire(wire),
+                "{client_value} without a query ID"
+            );
+        }
+
+        // Empty or non-UUID remote query IDs must never enable BulkOnce even when
+        // the policy extension matches the raw string.
+        for invalid_id in ["", "not-a-uuid"] {
+            let mut wire = api::v1::QueryContext::from(&QueryContext::with("greptime", "public"));
+            wire.extensions.insert(
+                REMOTE_QUERY_ID_EXTENSION_KEY.to_string(),
+                invalid_id.to_string(),
+            );
+            wire.extensions.insert(
+                SCAN_READ_POLICY_EXTENSION_KEY.to_string(),
+                format!("bulk_once:{invalid_id}"),
+            );
+            assert_eq!(
+                ScanReadPolicy::Default,
+                read_policy_from_wire(wire.clone()),
+                "invalid remote_query_id={invalid_id:?}"
+            );
+
+            let invalid_ctx = QueryContext::try_from(wire).unwrap();
+            assert_eq!(
+                ScanReadPolicy::Default,
+                scan_read_policy(&with_bulk_once_scans(&invalid_ctx)),
+                "with_bulk_once_scans with invalid remote_query_id={invalid_id:?}"
+            );
+        }
     }
 
     #[test]

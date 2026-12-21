@@ -1466,7 +1466,7 @@ impl super::writer::EncodedSeries {
                         return Ok(Arc::clone(column));
                     }
                     let value = if name == TABLE_ID_COLUMN {
-                        Decoded::Table(block.table_id, block.rows as usize)
+                        Decoded::Table(block.table_id)
                     } else if let Some((column, bytes)) = block
                         .columns
                         .iter()

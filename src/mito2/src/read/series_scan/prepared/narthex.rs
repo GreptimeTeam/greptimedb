@@ -30,8 +30,8 @@ use mito_codec::row_converter::{CompositeValues, PrimaryKeyCodec, SparsePrimaryK
 use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::PartitionRange;
+use store_api::storage::MetadataTagScan;
 use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME, is_internal_column};
-use store_api::storage::{ColumnId, MetadataTagScan};
 
 use crate::error::{
     ComputeArrowSnafu, DecodeSnafu, NewRecordBatchSnafu, RecordBatchSnafu, Result,
@@ -100,7 +100,6 @@ pub(crate) fn file_indices(
 /// approximate superset. Accepted tag and `__table_id` predicates are evaluated
 /// exactly by the index reader and decoded memtable keys. Each live index file and
 /// memtable source is streamed by exactly one partition.
-/// Validated per-partition plan for a hinted metadata tag scan.
 pub(crate) struct MetadataTagPlan {
     context: Arc<StreamContext>,
     output_schema: datatypes::schema::SchemaRef,
@@ -110,7 +109,7 @@ pub(crate) struct MetadataTagPlan {
     index_files: Vec<usize>,
     mem_ranges: Vec<crate::memtable::MemtableRange>,
     meta_schema: SchemaRef,
-    metadata_tags: Vec<(ColumnId, String)>,
+    metadata_tags: Vec<u32>,
     partition_filter: Option<Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
 }
 
@@ -284,19 +283,19 @@ impl MetadataTagPlan {
             })
             .transpose()?;
 
-        let mut meta_fields = vec![
+        let mut all_meta_fields = vec![
             Field::new(TABLE_ID_COLUMN, DataType::UInt32, false),
             Field::new(TSID_COLUMN, DataType::UInt64, false),
             Field::new(ROW_COUNT_COLUMN, DataType::UInt64, false),
         ];
-        meta_fields.extend(metadata_tags.iter().map(|(id, name)| {
+        all_meta_fields.extend(metadata_tags.iter().map(|(id, name)| {
             crate::sst::with_field_id(Field::new(name, DataType::Utf8, true), *id)
         }));
-        let meta_schema = Arc::new(Schema::new(meta_fields));
+        let all_meta_schema = Arc::new(Schema::new(all_meta_fields));
 
         let conjuncts =
             super::predicate_conjuncts(input.predicate_group().predicate_without_region());
-        let (mut request, accepted) = super::series_read_request(&meta_schema, &conjuncts);
+        let (mut request, accepted) = super::series_read_request(&all_meta_schema, &conjuncts);
         let expected_table_id = match hint {
             MetadataTagScan::Logical(table_id) => Some(*table_id),
             MetadataTagScan::Physical => None,
@@ -381,6 +380,35 @@ impl MetadataTagPlan {
             .iter()
             .map(|field| field.name().clone())
             .collect();
+        request.time_range = input.time_range;
+        let mut needed_tags = raw_schema
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<HashSet<_>>();
+        needed_tags.extend(
+            request
+                .filters
+                .iter()
+                .map(|filter| filter.column_name().to_string()),
+        );
+        let metadata_tags = metadata_tags
+            .into_iter()
+            .filter(|(_, name)| needed_tags.contains(name))
+            .collect::<Vec<_>>();
+        let mut meta_fields = vec![
+            Field::new(TABLE_ID_COLUMN, DataType::UInt32, false),
+            Field::new(TSID_COLUMN, DataType::UInt64, false),
+            Field::new(ROW_COUNT_COLUMN, DataType::UInt64, false),
+        ];
+        meta_fields.extend(metadata_tags.iter().map(|(id, name)| {
+            crate::sst::with_field_id(Field::new(name, DataType::Utf8, true), *id)
+        }));
+        let meta_schema = Arc::new(Schema::new(meta_fields));
+        let metadata_tags = metadata_tags
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>();
 
         let mut selected_files = BTreeSet::new();
         for range in ranges {
@@ -445,11 +473,6 @@ impl MetadataTagPlan {
                 index,
                 row_group_index: -1,
             }) {
-                if range.primary_keys().is_none() {
-                    return Err(invalid(
-                        "Narthex metadata scan requires memtable key metadata",
-                    ));
-                }
                 mem_ranges.push(range);
             }
         }
@@ -1107,53 +1130,6 @@ mod tests {
         TestEnv, flush_region, sparse_metric_create_request, sparse_metric_put,
     };
 
-    #[test]
-    fn sparse_projection_keeps_filter_tags_only_until_filtering() {
-        use common_recordbatch::filter::SimpleFilterEvaluator;
-        use datafusion_expr::{col, lit};
-        let tag = |name, id| crate::sst::with_field_id(Field::new(name, DataType::Utf8, true), id);
-        let schema = Schema::new(vec![
-            Field::new(TABLE_ID_COLUMN, DataType::UInt32, false),
-            Field::new(TSID_COLUMN, DataType::UInt64, false),
-            Field::new(ROW_COUNT_COLUMN, DataType::UInt64, false),
-            tag("unused", 0),
-            tag("host", 1),
-            tag("zone", 2),
-        ]);
-        let request = SeriesReadRequest {
-            projection: vec!["host".into(), TSID_COLUMN.into()],
-            filters: vec![SimpleFilterEvaluator::try_new(&col("zone").eq(lit("west"))).unwrap()],
-            ..Default::default()
-        };
-        let (schema, tags) = sparse_projection(&schema, &request).unwrap();
-        assert_eq!(tags, [1, 2]);
-        assert!(schema.index_of("unused").is_err());
-        let keys = ["east", "west"]
-            .into_iter()
-            .enumerate()
-            .map(|(i, zone)| {
-                let mut bytes = Vec::new();
-                SparsePrimaryKeyCodec::schemaless()
-                    .encode_raw(
-                        10,
-                        i as u64,
-                        [(1, b"api".as_slice()), (2, zone.as_bytes())],
-                        &mut bytes,
-                    )
-                    .unwrap();
-                ExactSeriesKey::from_sparse_key(
-                    &bytes,
-                    &mut mito_codec::row_converter::SparseOffsetsCache::new(),
-                )
-                .unwrap()
-            })
-            .collect::<Vec<_>>();
-        let batch = series_batch(&schema, &tags, &keys, &request).unwrap();
-        assert_eq!(batch.num_columns(), 2);
-        assert_eq!(batch.num_rows(), 1);
-        assert_eq!(batch.column(1).as_primitive::<UInt64Type>().value(0), 1);
-    }
-
     async fn collect_metadata_tags(
         context: Arc<StreamContext>,
         hint: &MetadataTagScan,
@@ -1261,102 +1237,6 @@ mod tests {
             }
         }
         batches
-    }
-
-    #[tokio::test]
-    async fn narthex_prepared_raw_reader_applies_admission_sequence_to_both_output_forms() {
-        let mut env = TestEnv::new().await;
-        let engine = env.create_engine(MitoConfig::default()).await;
-        let region_id = RegionId::new(10835, 0);
-        let mut create = sparse_metric_create_request("narthex");
-        create
-            .options
-            .insert("memtable.bulk.encode_row_threshold".into(), "1000".into());
-        create.options.insert(
-            "memtable.bulk.encode_bytes_threshold".into(),
-            "1000000".into(),
-        );
-        engine
-            .handle_request(region_id, RegionRequest::Create(create))
-            .await
-            .unwrap();
-        let region = engine.get_region(region_id).unwrap();
-        let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
-        let RegionRequest::Put(mut put) = sparse_metric_put(key, 0, Some(-0.0)) else {
-            unreachable!();
-        };
-        let template = put.rows.rows.pop().unwrap();
-        put.rows.rows.extend((0..32).map(|millis| {
-            let mut row = template.clone();
-            row.values[1].value_data = Some(ValueData::TimestampMillisecondValue(millis));
-            row
-        }));
-        engine
-            .handle_request(region_id, RegionRequest::Put(put))
-            .await
-            .unwrap();
-        flush_region(&engine, region_id, None).await;
-
-        let version = region.version();
-        let file = version.ssts.levels()[0].files().next().unwrap().clone();
-        let reader = SamplesReader::open(
-            region.access_layer.object_store().clone(),
-            file,
-            &region.access_layer.build_region_dir(region_id),
-        )
-        .await
-        .unwrap();
-        let reader = NarthexSamplesReader {
-            reader,
-            sequence: Some(200),
-        };
-        let request = SamplesReadRequest {
-            projection: vec![
-                "ts".to_string(),
-                SEQUENCE_COLUMN_NAME.to_string(),
-                OP_TYPE_COLUMN_NAME.to_string(),
-                "field_0".to_string(),
-            ],
-            start: Some(3),
-            end: Some(28),
-            ..Default::default()
-        };
-
-        let mut scalar = reader.read_for_merge(request.clone(), true).unwrap();
-        let Some(MergeSamples::FloatPut { block, .. }) = scalar.try_next().await.unwrap() else {
-            panic!("expected a float Put block from the dense SST");
-        };
-        assert!(matches!(block.sequence, PutSequence::Constant(200)));
-        assert!(matches!(
-            &block.time,
-            crate::series_index::format::SampleTimestamps::Regular(_)
-        ));
-        let mut timestamps = Vec::new();
-        block
-            .time
-            .view()
-            .append(0..block.time.len(), &mut timestamps);
-        assert_eq!(timestamps, (3..28).collect::<Vec<_>>());
-        assert!(
-            block
-                .values
-                .iter()
-                .all(|value| value.to_bits() == (-0.0_f64).to_bits())
-        );
-        assert!(scalar.try_next().await.unwrap().is_none());
-
-        let mut generic = reader.read(request).unwrap();
-        let batch = generic.try_next().await.unwrap().unwrap();
-        assert_eq!(
-            batch
-                .column(1)
-                .as_primitive::<UInt64Type>()
-                .values()
-                .as_ref(),
-            &[200; 25]
-        );
-        assert!(generic.try_next().await.unwrap().is_none());
-        engine.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -2299,5 +2179,311 @@ mod tests {
                 "test guard denies .samples reads",
             ))
         }
+    }
+
+    #[test]
+    fn sparse_projection_keeps_filter_tags_only_until_filtering() {
+        use common_recordbatch::filter::SimpleFilterEvaluator;
+        use datafusion_expr::{col, lit};
+        let tag = |name, id| crate::sst::with_field_id(Field::new(name, DataType::Utf8, true), id);
+        let schema = Schema::new(vec![
+            Field::new(TABLE_ID_COLUMN, DataType::UInt32, false),
+            Field::new(TSID_COLUMN, DataType::UInt64, false),
+            Field::new(ROW_COUNT_COLUMN, DataType::UInt64, false),
+            tag("unused", 0),
+            tag("host", 1),
+            tag("zone", 2),
+        ]);
+        let request = SeriesReadRequest {
+            projection: vec!["host".into(), TSID_COLUMN.into()],
+            filters: vec![SimpleFilterEvaluator::try_new(&col("zone").eq(lit("west"))).unwrap()],
+            ..Default::default()
+        };
+        let (schema, tags) = sparse_projection(&schema, &request).unwrap();
+        assert_eq!(tags, [1, 2]);
+        assert!(schema.index_of("unused").is_err());
+        let keys = ["east", "west"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, zone)| {
+                let mut bytes = Vec::new();
+                SparsePrimaryKeyCodec::schemaless()
+                    .encode_raw(
+                        10,
+                        i as u64,
+                        [(1, b"api".as_slice()), (2, zone.as_bytes())],
+                        &mut bytes,
+                    )
+                    .unwrap();
+                ExactSeriesKey::from_sparse_key(
+                    &bytes,
+                    &mut mito_codec::row_converter::SparseOffsetsCache::new(),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let batch = series_batch(&schema, &tags, &keys, &request).unwrap();
+        assert_eq!(batch.num_columns(), 2);
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(batch.column(1).as_primitive::<UInt64Type>().value(0), 1);
+    }
+
+    #[tokio::test]
+    async fn narthex_prepared_raw_reader_applies_admission_sequence_to_both_output_forms() {
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(MitoConfig::default()).await;
+        let region_id = RegionId::new(10835, 0);
+        let mut create = sparse_metric_create_request("narthex");
+        create
+            .options
+            .insert("memtable.bulk.encode_row_threshold".into(), "1000".into());
+        create.options.insert(
+            "memtable.bulk.encode_bytes_threshold".into(),
+            "1000000".into(),
+        );
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+        let RegionRequest::Put(mut put) = sparse_metric_put(key, 0, Some(-0.0)) else {
+            unreachable!();
+        };
+        let template = put.rows.rows.pop().unwrap();
+        put.rows.rows.extend((0..32).map(|millis| {
+            let mut row = template.clone();
+            row.values[1].value_data = Some(ValueData::TimestampMillisecondValue(millis));
+            row
+        }));
+        engine
+            .handle_request(region_id, RegionRequest::Put(put))
+            .await
+            .unwrap();
+        flush_region(&engine, region_id, None).await;
+
+        let version = region.version();
+        let file = version.ssts.levels()[0].files().next().unwrap().clone();
+        let reader = SamplesReader::open(
+            region.access_layer.object_store().clone(),
+            file,
+            &region.access_layer.build_region_dir(region_id),
+        )
+        .await
+        .unwrap();
+        let reader = NarthexSamplesReader {
+            reader,
+            sequence: Some(200),
+        };
+        let request = SamplesReadRequest {
+            projection: vec![
+                "ts".to_string(),
+                SEQUENCE_COLUMN_NAME.to_string(),
+                OP_TYPE_COLUMN_NAME.to_string(),
+                "field_0".to_string(),
+            ],
+            start: Some(3),
+            end: Some(28),
+            ..Default::default()
+        };
+
+        let mut scalar = reader.read_for_merge(request.clone(), true).unwrap();
+        let Some(MergeSamples::FloatPut { block, .. }) = scalar.try_next().await.unwrap() else {
+            panic!("expected a float Put block from the dense SST");
+        };
+        assert!(matches!(block.sequence, PutSequence::Constant(200)));
+        assert!(matches!(
+            &block.time,
+            crate::series_index::format::SampleTimestamps::Regular(_)
+        ));
+        let mut timestamps = Vec::new();
+        block
+            .time
+            .view()
+            .append(0..block.time.len(), &mut timestamps);
+        assert_eq!(timestamps, (3..28).collect::<Vec<_>>());
+        assert!(
+            block
+                .values
+                .iter()
+                .all(|value| value.to_bits() == (-0.0_f64).to_bits())
+        );
+        assert!(scalar.try_next().await.unwrap().is_none());
+
+        let mut generic = reader.read(request).unwrap();
+        let batch = generic.try_next().await.unwrap().unwrap();
+        assert_eq!(
+            batch
+                .column(1)
+                .as_primitive::<UInt64Type>()
+                .values()
+                .as_ref(),
+            &[200; 25]
+        );
+        assert!(generic.try_next().await.unwrap().is_none());
+        engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn metadata_only_tags_prune_v2_index_by_scan_time_range() {
+        use common_time::Timestamp;
+        use common_time::range::TimestampRange;
+        use datafusion_expr::{col, lit};
+
+        use crate::read::flat_projection::FlatProjectionMapper;
+        use crate::read::scan_region::{PredicateGroup, ScanInput};
+
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                experimental_series_index_maintenance_interval: std::time::Duration::from_secs(
+                    3600,
+                ),
+                min_compaction_interval: std::time::Duration::from_secs(3600),
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(10838, 0);
+        let mut create = sparse_metric_create_request("narthex");
+        create
+            .options
+            .insert("memtable.bulk.encode_row_threshold".into(), "1000".into());
+        create.options.insert(
+            "memtable.bulk.encode_bytes_threshold".into(),
+            "1000000".into(),
+        );
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        let metadata = region.version().metadata.clone();
+        let put = |table: u32, tsid: u64, tag: &str, ts: i64| {
+            let key = new_sparse_primary_key(&[tag], &metadata, table, tsid);
+            let RegionRequest::Put(put) = sparse_metric_put(key, ts, Some(1.0)) else {
+                unreachable!();
+            };
+            put
+        };
+        for (table, tsid, tag, ts) in [
+            (10u32, 1u64, "old_same_bucket", 1_000i64),
+            (10, 2, "recent_same_bucket", 5_000),
+            (10, 3, "older_bucket", -120_000),
+            (10, 4, "future_bucket", 120_000),
+        ] {
+            let put = put(table, tsid, tag, ts);
+            engine
+                .handle_request(region_id, RegionRequest::Put(put))
+                .await
+                .unwrap();
+        }
+        flush_region(&engine, region_id, None).await;
+        let version = region.version();
+        let files = version
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files())
+            .cloned()
+            .collect::<Vec<_>>();
+        let indexes = version
+            .ssts
+            .series_indexes()
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        let time_range = TimestampRange::new_inclusive(
+            Some(Timestamp::new_millisecond(1_000)),
+            Some(Timestamp::new_millisecond(6_000)),
+        );
+        let table_index = metadata.column_index_by_name(TABLE_ID_COLUMN).unwrap();
+        let tag_index = metadata.column_index_by_name("tag_0").unwrap();
+        let predicates = vec![col(TABLE_ID_COLUMN).eq(lit(10u32))];
+        let mapper = FlatProjectionMapper::new(&metadata, vec![table_index, tag_index]).unwrap();
+        let input = ScanInput::builder(region.access_layer.clone(), mapper)
+            .with_files(files)
+            .with_merge_mode(version.options.merge_mode())
+            .with_narthex_format(true)
+            .with_narthex_series_indexes(indexes)
+            .with_time_range(Some(time_range))
+            .with_predicate(PredicateGroup::new(&metadata, &predicates).unwrap())
+            .build();
+        let context = Arc::new(StreamContext::seq_scan_ctx(input));
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let batches =
+            collect_single_partition(context, MetadataTagScan::Physical, false, pool.clone())
+                .await
+                .unwrap();
+        let mut rows = physical_tag_rows(&batches);
+        rows.sort();
+        assert_eq!(
+            vec![
+                (10, Some("old_same_bucket".to_string())),
+                (10, Some("recent_same_bucket".to_string()))
+            ],
+            rows
+        );
+        assert_eq!(0, pool.reserved());
+        engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn metadata_time_range_keeps_v1_series_without_bounds() {
+        use common_time::Timestamp;
+        use common_time::range::TimestampRange;
+        use datatypes::arrow::array::UInt64Array;
+
+        use crate::sst::file::{FileHandle, FileMeta};
+        use crate::test_util::new_noop_file_purger;
+
+        let store =
+            object_store::ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        let handle = FileHandle::new(
+            serde_json::from_str::<FileMeta>(include_str!(
+                "../../../../../../tests/compatibility/manifest/narthex/series-v1-meta.json"
+            ))
+            .unwrap(),
+            new_noop_file_purger(),
+        );
+        let dir = "compat-v1-series";
+        let (path, _) = handle
+            .meta_ref()
+            .narthex_objects(dir)
+            .unwrap()
+            .swap_remove(0);
+        store
+            .write(
+                &path,
+                include_bytes!(
+                    "../../../../../../tests/compatibility/manifest/narthex/series-v1.part"
+                )
+                .to_vec(),
+            )
+            .await
+            .unwrap();
+        let reader = ColumnarReader::open(store, handle, dir).await.unwrap();
+        let request = SeriesReadRequest {
+            projection: vec![TSID_COLUMN.to_string()],
+            time_range: TimestampRange::new(
+                Timestamp::new_millisecond(70_000),
+                Timestamp::new_millisecond(80_000),
+            ),
+            ..Default::default()
+        };
+        let mut stream = reader.read(request).unwrap();
+        let mut tsids = Vec::new();
+        while let Some(batch) = stream.try_next().await.unwrap() {
+            tsids.extend(
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied(),
+            );
+        }
+        assert_eq!(tsids, [1, 2]);
     }
 }
