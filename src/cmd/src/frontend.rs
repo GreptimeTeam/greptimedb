@@ -44,7 +44,7 @@ use frontend::heartbeat::{
     FrontendHeartbeatExtensions, HeartbeatTask, heartbeat_response_handler_executor,
 };
 use frontend::instance::builder::FrontendBuilder;
-use frontend::server::Services;
+use frontend_server::FrontendServerBuilder;
 use meta_client::{MetaClientOptions, MetaClientRef, MetaClientType};
 use plugins::PluginOptions;
 use plugins::frontend::context::{
@@ -558,7 +558,7 @@ impl StartCommand {
             heartbeat_extensions,
         ));
 
-        let servers = Services::new(opts, instance.clone(), plugins)
+        let servers = FrontendServerBuilder::new(opts, instance.clone(), plugins)
             .build()
             .context(error::StartFrontendSnafu)?;
 

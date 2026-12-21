@@ -81,8 +81,7 @@ async fn test_partial_truncate_retires_only_unused_narthex_indexes() {
 
     use crate::test_util::sst_util::new_sparse_primary_key;
     use crate::test_util::{
-        build_series_index_request, flush_region, reopen_region, sparse_metric_create_request,
-        sparse_metric_put,
+        flush_region, reopen_region, sparse_metric_create_request, sparse_metric_put,
     };
 
     let mut env = TestEnv::new().await;
@@ -112,10 +111,7 @@ async fn test_partial_truncate_retires_only_unused_narthex_indexes() {
             .unwrap();
         flush_region(&engine, id, None).await;
     }
-    engine
-        .handle_request(id, build_series_index_request())
-        .await
-        .unwrap();
+    crate::test_util::reconcile_series_indexes(&engine, id).await;
 
     let before = region.manifest_ctx.manifest().await;
     assert_eq!(before.files.len(), 5);

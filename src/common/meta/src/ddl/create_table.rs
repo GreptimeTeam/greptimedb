@@ -15,6 +15,9 @@
 pub mod executor;
 pub mod template;
 
+#[cfg(feature = "enterprise")]
+use std::sync::LazyLock;
+
 use api::v1::CreateTableExpr;
 use async_trait::async_trait;
 use common_error::ext::BoxedError;
@@ -30,6 +33,8 @@ use common_telemetry::info;
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ResultExt};
 use store_api::metadata::ColumnMetadata;
+#[cfg(feature = "enterprise")]
+use store_api::metric_engine_consts::METRIC_INTERNAL_KLL_KEY;
 use strum::AsRefStr;
 use table::metadata::{TableId, TableInfo};
 use table::table_name::TableName;
@@ -53,6 +58,24 @@ use crate::wal_provider::{
     RegionWalOptions, acquire_remote_wal_read_locks, optional_region_wal_options_serde,
     refresh_initial_pruned_entry_ids,
 };
+
+#[cfg(feature = "enterprise")]
+const DISABLE_METRIC_INTERNAL_KLL_ENV: &str = "GREPTIME_DISABLE_METRIC_INTERNAL_KLL";
+
+#[cfg(feature = "enterprise")]
+static DISABLE_METRIC_INTERNAL_KLL: LazyLock<bool> = LazyLock::new(|| {
+    let value = std::env::var(DISABLE_METRIC_INTERNAL_KLL_ENV).ok();
+    match value.as_deref() {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => {
+            common_telemetry::warn!(
+                "Invalid {DISABLE_METRIC_INTERNAL_KLL_ENV}: expected true or false; internal KLL remains enabled"
+            );
+            false
+        }
+    }
+});
 
 pub struct CreateTableProcedure {
     pub context: DdlContext,
@@ -93,6 +116,27 @@ impl CreateTableProcedure {
         query_context: QueryContext,
         context: DdlContext,
     ) -> Result<Self> {
+        // Record the decision once in the procedure's CREATE expression, not TableInfo.
+        // Recovery reuses the same region options even if the new leader's env differs.
+        #[cfg(feature = "enterprise")]
+        let task = {
+            let mut task = task;
+            task.table_info
+                .meta
+                .options
+                .extra_options
+                .remove(METRIC_INTERNAL_KLL_KEY);
+            if task.table_info.is_physical_table() && !*DISABLE_METRIC_INTERNAL_KLL {
+                task.create_table
+                    .table_options
+                    .insert(METRIC_INTERNAL_KLL_KEY.into(), String::new());
+            } else {
+                task.create_table
+                    .table_options
+                    .remove(METRIC_INTERNAL_KLL_KEY);
+            }
+            task
+        };
         let executor = build_executor_from_create_table_data(&task.create_table)?;
 
         Ok(Self {

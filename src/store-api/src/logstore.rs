@@ -23,9 +23,13 @@ use std::pin::Pin;
 
 use common_error::ext::ErrorExt;
 use entry::Entry;
-use futures::Stream;
+use futures::{Stream, StreamExt, stream};
 
 pub type SendableEntryStream<'a, I, E> = Pin<Box<dyn Stream<Item = Result<Vec<I>, E>> + Send + 'a>>;
+
+/// The entries of several regions, see [`LogStore::read_regions`].
+pub type SendableRegionEntryStream<'a, I, E> =
+    Pin<Box<dyn Stream<Item = (RegionId, Result<Vec<I>, E>)> + Send + 'a>>;
 
 /// Completes with the outcome of a batch submitted through [`LogStore::submit_batch`].
 /// It is `Sync` so that a task can keep pending tickets in its state and borrow
@@ -116,6 +120,35 @@ pub trait LogStore: Send + Sync + 'static + std::fmt::Debug {
         provider: &Provider,
         id: EntryId,
     ) -> Result<SendableEntryStream<'static, Entry, Self::Error>, Self::Error>;
+
+    /// Reads distinct regions, each from its provider and the entry id next to it. An item holds
+    /// entries of the region it names, and the entries of a region come in id order. An error
+    /// concerns only the region it names. The region missed entries then, so the caller ignores
+    /// its later items.
+    ///
+    /// The default starts a [`LogStore::read`] for every region, then yields their entries one
+    /// region after another.
+    async fn read_regions(
+        &self,
+        regions: Vec<(RegionId, Provider, EntryId)>,
+    ) -> Result<SendableRegionEntryStream<'static, Entry, Self::Error>, Self::Error> {
+        let mut reads = Vec::with_capacity(regions.len());
+        for (region_id, provider, id) in regions {
+            let entries = match self.read(&provider, id).await {
+                Ok(entries) => entries,
+                Err(error) => stream::iter([Err(error)]).boxed(),
+            };
+            reads.push(entries.map(move |entries| {
+                // A log that regions share also yields the entries of the other regions.
+                let entries = entries.map(|mut entries| {
+                    entries.retain(|entry| entry.region_id() == region_id);
+                    entries
+                });
+                (region_id, entries)
+            }));
+        }
+        Ok(stream::iter(reads).flatten().boxed())
+    }
 
     /// Creates a new `Namespace` from the given ref.
     async fn create_namespace(&self, ns: &Provider) -> Result<(), Self::Error>;

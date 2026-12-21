@@ -1356,8 +1356,8 @@ mod test {
             let chunks = stream.try_collect::<Vec<_>>().await.unwrap();
             for chunk in chunks {
                 assert!(chunk.metric.is_none());
-                assert!(!chunk.primary_key.is_empty());
-                let key_bytes = chunk.primary_key.as_slice();
+                assert!(!chunk.identity.primary_key().unwrap().is_empty());
+                let key_bytes = chunk.identity.primary_key().unwrap().as_slice();
                 let key_codec = SparsePrimaryKeyCodec::new(&physical_metadata);
                 let (table_id, _) = key_codec.decode_ids(key_bytes).unwrap();
                 assert_eq!(table_id, logical_a.table_id());

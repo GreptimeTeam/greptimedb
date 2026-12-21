@@ -272,10 +272,11 @@ pub(crate) async fn hand_over<S: LogStore>(
         Ok((manager, edit))
     }
     .await;
-    let (mut manager, edit) = match prepared {
+    let (mut manager, mut edit) = match prepared {
         Ok(prepared) => prepared,
         Err(e) => return Err(discard(uncommitted, e).await),
     };
+    region.manifest_ctx.intern_edit_partition_exprs(&mut edit);
     let committed = region
         .manifest_ctx
         .commit_catchup_locked(&mut manager, edit.clone(), abandoned)
@@ -636,7 +637,7 @@ fn replayed_handover_edit(
     files: crate::flush::FlushedSsts,
     last_entry_id: Option<EntryId>,
 ) -> RegionEdit {
-    let flushed_sequence = max_sequence(&files.samples);
+    let flushed_sequence = max_sequence(files.samples.iter().map(AsRef::as_ref));
     RegionEdit {
         files_to_add: files.samples,
         series_indexes_to_add: files.series_indexes,
@@ -797,7 +798,7 @@ mod tests {
             sequence: NonZeroU64::new(sequence),
             ..Default::default()
         };
-        let files = vec![file(30), file(40)];
+        let files = vec![file(30).into(), file(40).into()];
         let edit = replayed_handover_edit(
             &manifest,
             12,

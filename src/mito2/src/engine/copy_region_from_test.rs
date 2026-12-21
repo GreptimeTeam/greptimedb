@@ -181,7 +181,7 @@ async fn test_reimport_of_copied_file_id_replaces_the_copy_handle() {
         .edit_region(
             target_id,
             RegionEdit {
-                files_to_add: vec![source_file.clone()],
+                files_to_add: vec![source_file.clone().into()],
                 ..Default::default()
             },
         )
@@ -215,7 +215,7 @@ async fn test_reimport_of_copied_file_id_replaces_the_copy_handle() {
         .edit_region(
             target_id,
             RegionEdit {
-                files_to_add: vec![copy.clone()],
+                files_to_add: vec![copy.clone().into()],
                 ..Default::default()
             },
         )
@@ -847,9 +847,9 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
             .handle_request(peer, RegionRequest::Create(request.clone()))
             .await
             .unwrap();
-        let partitions = [(target, "api"), (peer, "worker")].map(|(id, tag)| {
-            let expression = col("tag_0")
-                .eq(Value::String(tag.into()))
+        let partitions = [(target, 7), (peer, 8)].map(|(id, tsid)| {
+            let expression = col(store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME)
+                .eq(Value::UInt64(tsid))
                 .as_json_str()
                 .unwrap();
             (id, expression)
@@ -857,6 +857,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
         let result = engine
             .remap_manifests(RemapManifestsRequest {
                 validate_only: false,
+                use_remap_staging_blob: false,
                 region_id: source,
                 input_regions: vec![source],
                 region_mapping: HashMap::from([(source, vec![target, peer])]),
@@ -950,7 +951,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
                 .edit_region(
                     target,
                     RegionEdit {
-                        series_indexes_to_add: vec![incoming.as_ref().clone()],
+                        series_indexes_to_add: vec![incoming.clone()],
                         series_indexes_to_remove: vec![previous.file_id()],
                         ..Default::default()
                     },
@@ -1112,7 +1113,12 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
         }
     };
     assert_target_indexes();
+    reads.lock().unwrap().clear();
     crate::engine::compaction_test::compact(&engine, target).await;
+    assert!(
+        reads.lock().unwrap().is_empty(),
+        "sample compaction read a series file"
+    );
     assert_target_indexes();
     let compacted = engine.get_region(target).unwrap();
     assert!(
@@ -1185,7 +1191,12 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
             &compacted.access_layer,
             None,
             version.metadata.clone(),
-            std::slice::from_ref(sample),
+            &version
+                .ssts
+                .series_indexes()
+                .values()
+                .cloned()
+                .collect::<Vec<_>>(),
         )
         .await
         .unwrap();
@@ -1194,7 +1205,7 @@ async fn test_narthex_copy_and_remap(#[case] remap: bool, #[case] fail_copy: boo
             .edit_region(
                 target,
                 RegionEdit {
-                    series_indexes_to_add: vec![index],
+                    series_indexes_to_add: vec![index.into()],
                     ..Default::default()
                 },
             )
@@ -1408,11 +1419,14 @@ async fn test_region_storage_format_admission(
         .edit_region(
             target,
             RegionEdit {
-                files_to_add: vec![FileMeta {
-                    region_id: target,
-                    format: foreign_format,
-                    ..Default::default()
-                }],
+                files_to_add: vec![
+                    FileMeta {
+                        region_id: target,
+                        format: foreign_format,
+                        ..Default::default()
+                    }
+                    .into(),
+                ],
                 ..Default::default()
             },
         )
@@ -1438,11 +1452,14 @@ async fn test_region_storage_format_admission(
         .edit_region(
             target,
             RegionEdit {
-                series_indexes_to_add: vec![FileMeta {
-                    region_id: target,
-                    format: invalid_index_format,
-                    ..Default::default()
-                }],
+                series_indexes_to_add: vec![
+                    FileMeta {
+                        region_id: target,
+                        format: invalid_index_format,
+                        ..Default::default()
+                    }
+                    .into(),
+                ],
                 ..Default::default()
             },
         )

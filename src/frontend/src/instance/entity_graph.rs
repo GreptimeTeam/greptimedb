@@ -229,7 +229,7 @@ impl EntityGraphProviderImpl {
             table_info,
             &conventions.otel_info_metrics,
             SOURCE_OPENTELEMETRY,
-            Some(servers::semantic::METRIC_TYPE_INFO),
+            Some(servers_api::semantic::METRIC_TYPE_INFO),
             &mut declarations,
             &mut supersessions,
         );
