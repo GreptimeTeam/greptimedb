@@ -696,7 +696,7 @@ pub enum AnnotationValidationError {
         value: String,
     },
     InvalidColumnList,
-    MetricPhysicalTableConflict,
+    NarthexMetricPhysicalTableConflict,
     PartitionMetadataConflict,
     TimeIndexConflict,
 }
@@ -722,7 +722,7 @@ impl fmt::Display for AnnotationValidationError {
                 f,
                 "{REPARTITION_COLUMN_HINT_KEY} expects distinct, non-empty column names"
             ),
-            Self::MetricPhysicalTableConflict => write!(
+            Self::NarthexMetricPhysicalTableConflict => write!(
                 f,
                 "cannot set {REPARTITION_COLUMN_HINT_KEY} on a Narthex metric physical table: \
                  the system manages its partition columns"
@@ -794,7 +794,7 @@ pub(crate) fn validate_and_normalize_annotation(
         }
         AnnotationFamily::RepartitionHint => {
             if cx.options.is_narthex_physical_table() {
-                return Err(AnnotationValidationError::MetricPhysicalTableConflict);
+                return Err(AnnotationValidationError::NarthexMetricPhysicalTableConflict);
             }
             let columns: Vec<_> = value.split(',').map(str::trim).collect();
             let mut seen = HashSet::new();

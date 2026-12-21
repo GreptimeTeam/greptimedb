@@ -3002,7 +3002,7 @@ fn validate_and_normalize_annotations(
         }
         .build(),
         e @ (CheckError::InvalidColumnList
-        | CheckError::MetricPhysicalTableConflict
+        | CheckError::NarthexMetricPhysicalTableConflict
         | CheckError::PartitionMetadataConflict
         | CheckError::TimeIndexConflict) => InvalidPartitionRuleSnafu {
             reason: e.to_string(),
