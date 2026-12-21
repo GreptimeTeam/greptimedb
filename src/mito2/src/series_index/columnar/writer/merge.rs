@@ -47,9 +47,14 @@ impl ColumnarWriter {
             let group = minimum_group(&inputs);
             let first = group[0];
             let head = inputs[first].head;
+            // Only the input that writes a row needs its label sizes. Duplicates
+            // contribute counts and bounds, so this skips the label walk for most
+            // inputs of a merge.
+            let (key_len, labels) =
+                sparse_key_size(inputs[first].block.labels(head.row).map(|(_, label)| label));
             if let Some((block, chunks)) =
                 self.block
-                    .prepare_row(&self.tags, &self.options, head.id.table_id, head.key_len)?
+                    .prepare_row(&self.tags, &self.options, head.id.table_id, key_len)?
             {
                 // Every output dictionary restarted, even for inputs that have not advanced.
                 for input in &mut inputs {
@@ -58,7 +63,7 @@ impl ColumnarWriter {
                 self.write_block(block, chunks).await?;
             }
             let row = self.block.tsids.len();
-            inputs[first].append_labels(self)?;
+            inputs[first].append_labels(self, labels)?;
             self.block
                 .push(head.id.tsid, inputs[first].stats(self.time_bounds)?);
 
@@ -101,22 +106,18 @@ fn minimum_group(inputs: &[MergeCursor]) -> SmallVec<[usize; 4]> {
 struct Head {
     row: usize,
     id: MetricSeriesId,
-    key_len: usize,
-    labels: usize,
 }
 
 impl Head {
+    /// Label sizes stay out of the per-row head: a merge only needs them for the
+    /// rows it writes, not for every input row it compares.
     fn new(block: &MergeBlock, row: usize) -> Self {
-        let (key_len, labels) = sparse_key_size(block.labels(row).map(|(_, label)| label));
-        let id = MetricSeriesId {
-            table_id: block.table_id,
-            tsid: block.tsids[row],
-        };
         Self {
             row,
-            id,
-            key_len,
-            labels,
+            id: MetricSeriesId {
+                table_id: block.table_id,
+                tsid: block.tsids[row],
+            },
         }
     }
 }
@@ -197,12 +198,12 @@ impl MergeCursor {
         Ok(())
     }
 
-    fn append_labels(&mut self, writer: &mut ColumnarWriter) -> Result<()> {
+    fn append_labels(&mut self, writer: &mut ColumnarWriter, labels: usize) -> Result<()> {
         if self.columns.is_empty() {
             self.map_columns(writer)?;
         }
         let row = writer.block.tsids.len();
-        let mut remaining = self.head.labels;
+        let mut remaining = labels;
         for (column, (_, dict)) in self.columns.iter_mut().zip(&self.block.tags) {
             if remaining == 0 {
                 break;
