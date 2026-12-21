@@ -69,7 +69,7 @@ use crate::manifest::action::{
     PendingTail, RegionChange, RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList,
     RegionTruncate, TruncateKind,
 };
-use crate::manifest::manager::RegionManifestManager;
+use crate::manifest::manager::{ManifestTarget, RegionManifestManager};
 use crate::memtable::MemtableId;
 use crate::memtable::version::MemtableVersion;
 use crate::metrics::manifest_size::RegionManifestSizeMetric;
@@ -1232,7 +1232,7 @@ impl MitoRegion {
         let action_list = RegionMetaActionList::with_action(action);
         match self
             .manifest_ctx
-            .update_locked(manager, action_list, false)
+            .update_locked(manager, action_list, ManifestTarget::Committed)
             .await
         {
             Ok(pending) => {
@@ -2274,7 +2274,12 @@ impl ManifestContext {
         action_list: RegionMetaActionList,
         is_staging: bool,
     ) -> Result<ManifestVersion> {
-        self.update_manifest_with_state_check(action_list, is_staging, |current_state, region_id| {
+        let target = if is_staging {
+            ManifestTarget::Staged
+        } else {
+            ManifestTarget::Committed
+        };
+        self.update_manifest_with_state_check(action_list, target, |current_state, region_id| {
             // If expect_state is not downgrading, the current state must be either `expect_state` or downgrading.
             //
             // A downgrading leader rejects user writes but still allows
@@ -2367,7 +2372,8 @@ impl ManifestContext {
                 ..Default::default()
             }));
         }
-        self.update_and_fire(manager, actions, false).await?;
+        self.update_and_fire(manager, actions, ManifestTarget::Committed)
+            .await?;
         Ok(indexes)
     }
 
@@ -2380,7 +2386,7 @@ impl ManifestContext {
     /// safe because publication happens under the manifest write lock and compaction
     /// rechecks that its input files are still valid before committing.
     ///
-    /// This intentionally writes to the normal manifest path (`is_staging = false`).
+    /// This intentionally writes to the committed manifest.
     /// Entering staging cancels or waits for active compactions before switching the
     /// region to `Staging`, so a compaction that started before staging still finishes
     /// against the normal manifest. Even if a manual compaction is requested while the
@@ -2391,8 +2397,12 @@ impl ManifestContext {
         &self,
         action_list: RegionMetaActionList,
     ) -> Result<ManifestVersion> {
-        self.update_manifest_with_state_check(action_list, false, Self::check_compaction_state)
-            .await
+        self.update_manifest_with_state_check(
+            action_list,
+            ManifestTarget::Committed,
+            Self::check_compaction_state,
+        )
+        .await
     }
 
     /// Checks the proposal against the current manifest under the same write lock as
@@ -2412,7 +2422,10 @@ impl ManifestContext {
         self.intern_edit_partition_exprs(&mut edit);
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         Self::validate_edit_actions(&manifest, &action_list)?;
-        let pending = match self.update_locked(&mut manager, action_list, false).await {
+        let pending = match self
+            .update_locked(&mut manager, action_list, ManifestTarget::Committed)
+            .await
+        {
             Ok(pending) => pending,
             Err(err) => {
                 // Legacy storage allocates a version before saving the delta. If it
@@ -2631,7 +2644,10 @@ impl ManifestContext {
             return Err(crate::region::SeriesIndexPublishFailure::Rejected(error));
         }
         let actions = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
-        match self.update_locked(&mut manager, actions, false).await {
+        match self
+            .update_locked(&mut manager, actions, ManifestTarget::Committed)
+            .await
+        {
             Ok(pending) => {
                 self.unlock_and_fire(manager, pending).await;
             }
@@ -2705,7 +2721,9 @@ impl ManifestContext {
             ..Default::default()
         };
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
-        let manifest_version = self.update_and_fire(manager, action_list, false).await?;
+        let manifest_version = self
+            .update_and_fire(manager, action_list, ManifestTarget::Committed)
+            .await?;
 
         Ok(IndexPublication::Committed {
             manifest_version,
@@ -2757,12 +2775,18 @@ impl ManifestContext {
         // A region that awaits its Leader lease commits a replay of its tails, not a discard.
         let result = match editor {
             TailsEditor::Replay => {
-                match self.write_locked(&mut manager, action_list, false).await {
+                match self
+                    .write_locked(&mut manager, action_list, ManifestTarget::Committed)
+                    .await
+                {
                     Ok(pending) => Ok(self.unlock_and_fire(manager, pending).await),
                     Err(e) => Err(e),
                 }
             }
-            TailsEditor::Discard => self.update_and_fire(manager, action_list, false).await,
+            TailsEditor::Discard => {
+                self.update_and_fire(manager, action_list, ManifestTarget::Committed)
+                    .await
+            }
         };
         if editor == TailsEditor::Replay && tracks_uncertainty {
             match &result {
@@ -2841,7 +2865,7 @@ impl ManifestContext {
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
         let action_list_for_hook = self.hook.as_ref().map(|_| action_list.clone());
         let version = manager
-            .update_with_verification(action_list, false, false, || true)
+            .update_with_verification(action_list, ManifestTarget::Committed, false, || true)
             .await?;
         let pending = PendingManifestHook::new(
             region_id,
@@ -2864,16 +2888,16 @@ impl ManifestContext {
     /// validate state or edit applicability — the caller must do so while still
     /// holding the lock (see `update_manifest_with_state_check` and
     /// `MitoRegion::persist_backfilled_metadata_locked`).
-    pub(crate) async fn update_locked(
+    async fn update_locked(
         &self,
         manager: &mut RegionManifestManager,
         action_list: RegionMetaActionList,
-        is_staging: bool,
+        target: ManifestTarget,
     ) -> Result<PendingManifestHook> {
-        if !is_staging {
+        if target == ManifestTarget::Committed {
             self.ensure_leader_lease_or_downgrading(manager.manifest().metadata.region_id)?;
         }
-        self.write_locked(manager, action_list, is_staging).await
+        self.write_locked(manager, action_list, target).await
     }
 
     /// Performs the manifest write of [Self::update_locked] without its Leader lease check.
@@ -2881,7 +2905,7 @@ impl ManifestContext {
         &self,
         manager: &mut RegionManifestManager,
         action_list: RegionMetaActionList,
-        is_staging: bool,
+        target: ManifestTarget,
     ) -> Result<PendingManifestHook> {
         let region_id = manager.manifest().metadata.region_id;
         // Clone before `action_list` is moved into `update_with_verification`
@@ -2892,13 +2916,13 @@ impl ManifestContext {
         // The final flush of a downgrading leader must not start cleanup after the downgrade
         // checkpoint barrier, nor may a region that awaits its Leader lease and may not own the
         // region yet.
-        let allow_checkpoint = !is_staging
+        let allow_checkpoint = target == ManifestTarget::Committed
             && self.current_state() != RegionRoleState::Leader(RegionLeaderState::Downgrading)
             && !awaited_leader_lease;
         let version = self
             .commit_locked(manager, async |manager| {
                 manager
-                    .update_with_verification(action_list, is_staging, allow_checkpoint, || {
+                    .update_with_verification(action_list, target, allow_checkpoint, || {
                         awaited_leader_lease || self.must_verify_commit()
                     })
                     .await
@@ -2910,7 +2934,7 @@ impl ManifestContext {
             action_list_for_hook,
             version,
             self.hook.clone(),
-            is_staging,
+            target == ManifestTarget::Staged,
         ))
     }
 
@@ -3040,10 +3064,10 @@ impl ManifestContext {
         &self,
         mut manager: RwLockWriteGuard<'_, RegionManifestManager>,
         action_list: RegionMetaActionList,
-        is_staging: bool,
+        target: ManifestTarget,
     ) -> Result<ManifestVersion> {
         let pending = self
-            .update_locked(&mut manager, action_list, is_staging)
+            .update_locked(&mut manager, action_list, target)
             .await?;
         Ok(self.unlock_and_fire(manager, pending).await)
     }
@@ -3075,7 +3099,7 @@ impl ManifestContext {
     async fn update_manifest_with_state_check(
         &self,
         action_list: RegionMetaActionList,
-        is_staging: bool,
+        target: ManifestTarget,
         check_state: impl FnOnce(RegionRoleState, RegionId) -> Result<()>,
     ) -> Result<ManifestVersion> {
         let manager = self.manifest_manager.write().await;
@@ -3084,7 +3108,7 @@ impl ManifestContext {
         // after `set_readonly_gracefully()` is called.
         check_state(self.current_state(), manifest.metadata.region_id)?;
         Self::validate_edit_actions(&manifest, &action_list)?;
-        self.update_and_fire(manager, action_list, is_staging).await
+        self.update_and_fire(manager, action_list, target).await
     }
 
     fn validate_edit_actions(
