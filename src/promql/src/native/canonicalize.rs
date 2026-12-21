@@ -54,7 +54,7 @@ pub fn merge_label_rewrites(
     source_tags: &[Vec<String>],
     source_metrics: &[Option<Arc<str>>],
 ) -> DfResult<NativeTree> {
-    let root = rewrite(tree.root(), source_tags, source_metrics)?;
+    let root = rewrite(tree.root(), source_tags, source_metrics);
     NativeTree::try_new(canonical(root, source_tags, source_metrics))
 }
 
@@ -83,11 +83,17 @@ fn canonical(
     }
 }
 
+/// Rebuilds `node` with a [`canonical`] merge over each child its consumer reads as whole label
+/// sets.
+///
+/// `Instant`, `Timestamp` and `VectorOf` keep each sample's position, so no occupancy is lost by
+/// not collecting below them, and a `Merge` is already canonical. Scalar children (parameters, a
+/// broadcast's scalar side) carry no label set, which `canonical` leaves alone.
 fn rewrite(
     node: &NativeNode,
     source_tags: &[Vec<String>],
     source_metrics: &[Option<Arc<str>>],
-) -> DfResult<NativeNode> {
+) -> NativeNode {
     stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
         rewrite_within_stack(node, source_tags, source_metrics)
     })
@@ -97,187 +103,29 @@ fn rewrite_within_stack(
     node: &NativeNode,
     source_tags: &[Vec<String>],
     source_metrics: &[Option<Arc<str>>],
-) -> DfResult<NativeNode> {
-    let expr = match &node.expr {
-        NativeExpr::Input(_) | NativeExpr::Scalar(_) | NativeExpr::EvalTime { .. } => {
-            node.expr.clone()
-        }
-        // Both keep each sample's position, so no occupancy is lost by not collecting here.
-        NativeExpr::Instant { input, op } => NativeExpr::Instant {
-            input: Box::new(rewrite(input, source_tags, source_metrics)?),
-            op: op.clone(),
-        },
-        NativeExpr::Timestamp { input } => NativeExpr::Timestamp {
-            input: Box::new(rewrite(input, source_tags, source_metrics)?),
-        },
-        NativeExpr::Merge { input } => NativeExpr::Merge {
-            input: Box::new(rewrite(input, source_tags, source_metrics)?),
-        },
-        NativeExpr::Window { input, op } => NativeExpr::Window {
-            input: Box::new(canonical(
-                rewrite(input, source_tags, source_metrics)?,
-                source_tags,
-                source_metrics,
-            )),
-            op: op.clone(),
-        },
-        NativeExpr::Map { input, op } => NativeExpr::Map {
-            input: Box::new(canonical(
-                rewrite(input, source_tags, source_metrics)?,
-                source_tags,
-                source_metrics,
-            )),
-            op: op.clone(),
-        },
-        // Scalar parameters carry no label set, so only the input is collected.
-        NativeExpr::ParameterizedMap {
-            input,
-            op,
-            parameters,
-        } => NativeExpr::ParameterizedMap {
-            input: Box::new(canonical(
-                rewrite(input, source_tags, source_metrics)?,
-                source_tags,
-                source_metrics,
-            )),
-            op: *op,
-            parameters: parameters
-                .iter()
-                .map(|parameter| rewrite(parameter, source_tags, source_metrics))
-                .collect::<DfResult<Vec<_>>>()?,
-        },
-        NativeExpr::Aggregate { input, op } => NativeExpr::Aggregate {
-            input: Box::new(canonical(
-                rewrite(input, source_tags, source_metrics)?,
-                source_tags,
-                source_metrics,
-            )),
-            op: op.clone(),
-        },
-        NativeExpr::ParameterizedAggregate {
-            input,
-            op,
-            parameter,
-        } => NativeExpr::ParameterizedAggregate {
-            input: Box::new(canonical(
-                rewrite(input, source_tags, source_metrics)?,
-                source_tags,
-                source_metrics,
-            )),
-            op: op.clone(),
-            parameter: Box::new(rewrite(parameter, source_tags, source_metrics)?),
-        },
-        NativeExpr::ParameterizedWindow {
-            input,
-            op,
-            parameter,
-        } => NativeExpr::ParameterizedWindow {
-            input: Box::new(canonical(
-                rewrite(input, source_tags, source_metrics)?,
-                source_tags,
-                source_metrics,
-            )),
-            op: op.clone(),
-            parameter: Box::new(rewrite(parameter, source_tags, source_metrics)?),
-        },
-        NativeExpr::Vector { input, op } => NativeExpr::Vector {
-            input: Box::new(canonical(
-                rewrite(input, source_tags, source_metrics)?,
-                source_tags,
-                source_metrics,
-            )),
-            op: op.clone(),
-        },
-        // `canonical` leaves a scalar side alone.
-        NativeExpr::Binary {
-            left,
-            right,
-            matching,
-        } => NativeExpr::Binary {
-            left: Box::new(canonical(
-                rewrite(left, source_tags, source_metrics)?,
-                source_tags,
-                source_metrics,
-            )),
-            right: Box::new(canonical(
-                rewrite(right, source_tags, source_metrics)?,
-                source_tags,
-                source_metrics,
-            )),
-            matching: matching.clone(),
-        },
-        NativeExpr::Set { left, right, op } => NativeExpr::Set {
-            left: Box::new(canonical(
-                rewrite(left, source_tags, source_metrics)?,
-                source_tags,
-                source_metrics,
-            )),
-            right: Box::new(canonical(
-                rewrite(right, source_tags, source_metrics)?,
-                source_tags,
-                source_metrics,
-            )),
-            op: op.clone(),
-        },
-        NativeExpr::Info {
-            base,
-            info,
-            selector,
-        } => NativeExpr::Info {
-            base: Box::new(canonical(
-                rewrite(base, source_tags, source_metrics)?,
-                source_tags,
-                source_metrics,
-            )),
-            info: Box::new(canonical(
-                rewrite(info, source_tags, source_metrics)?,
-                source_tags,
-                source_metrics,
-            )),
-            selector: selector.clone(),
-        },
-        NativeExpr::VectorOf { input } => NativeExpr::VectorOf {
-            input: Box::new(rewrite(input, source_tags, source_metrics)?),
-        },
-        NativeExpr::ScalarOf { input } => NativeExpr::ScalarOf {
-            input: Box::new(canonical(
-                rewrite(input, source_tags, source_metrics)?,
-                source_tags,
-                source_metrics,
-            )),
-        },
-        NativeExpr::ParameterizedTopK {
-            input,
-            op,
-            parameter,
-        } => NativeExpr::ParameterizedTopK {
-            input: Box::new(canonical(
-                rewrite(input, source_tags, source_metrics)?,
-                source_tags,
-                source_metrics,
-            )),
-            op: op.clone(),
-            parameter: Box::new(rewrite(parameter, source_tags, source_metrics)?),
-        },
-        NativeExpr::ParameterizedHistogram {
-            input,
-            op,
-            parameters,
-        } => NativeExpr::ParameterizedHistogram {
-            input: Box::new(canonical(
-                rewrite(input, source_tags, source_metrics)?,
-                source_tags,
-                source_metrics,
-            )),
-            op: op.clone(),
-            parameters: parameters
-                .iter()
-                .map(|parameter| rewrite(parameter, source_tags, source_metrics))
-                .collect::<DfResult<Vec<_>>>()?,
-        },
-    };
-    Ok(NativeNode {
-        expr,
+) -> NativeNode {
+    let collects = !matches!(
+        node.expr,
+        NativeExpr::Instant { .. }
+            | NativeExpr::Timestamp { .. }
+            | NativeExpr::Merge { .. }
+            | NativeExpr::VectorOf { .. }
+    );
+    let children = node
+        .expr
+        .children()
+        .into_iter()
+        .map(|child| {
+            let child = rewrite(child, source_tags, source_metrics);
+            if collects {
+                canonical(child, source_tags, source_metrics)
+            } else {
+                child
+            }
+        })
+        .collect();
+    NativeNode {
+        expr: node.expr.with_children(children),
         output: node.output.clone(),
-    })
+    }
 }

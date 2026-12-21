@@ -117,9 +117,7 @@ use crate::native::plan::{
 use crate::native::state::{StateChunk, state_row_from_frame_row};
 use crate::raw_time::RawTimeUnit;
 use crate::source::materialize_raw_labels;
-use crate::vector_match::{
-    BinaryMatching, BinaryOp, DuplicateCandidate, DuplicateEvidence, MatchingLabels,
-};
+use crate::vector_match::{BinaryMatching, DuplicateCandidate, DuplicateEvidence, MatchingLabels};
 
 #[cfg(test)]
 mod tests;
@@ -1364,8 +1362,7 @@ fn preserves_matching_key(node: &NativeNode, matching: &MatchingLabels) -> bool 
             right,
             matching: binary,
         } if matches!(left.output, NativeType::Scalar(_)) => {
-            let drops_labels = binary.return_bool || !binary.op.is_comparison();
-            (!drops_labels || !labels_removed(&COMPUTED_LABELS))
+            (!binary.drops_metric_name() || !labels_removed(&COMPUTED_LABELS))
                 && preserves_matching_key(right, matching)
         }
         NativeExpr::Binary {
@@ -1373,8 +1370,7 @@ fn preserves_matching_key(node: &NativeNode, matching: &MatchingLabels) -> bool 
             right,
             matching: binary,
         } if matches!(right.output, NativeType::Scalar(_)) => {
-            let drops_labels = binary.return_bool || !binary.op.is_comparison();
-            (!drops_labels || !labels_removed(&COMPUTED_LABELS))
+            (!binary.drops_metric_name() || !labels_removed(&COMPUTED_LABELS))
                 && preserves_matching_key(left, matching)
         }
         // These operations can change labels or select/merge series; absent a node-specific
@@ -1591,7 +1587,8 @@ pub fn input_locality(root: &NativeNode) -> InputLocality {
 
 /// The owner count and routing policy required by a Final aggregate and its suffix.
 ///
-/// State rows already carry the cut's full group labels. Histogram suffixes need a coarser key:
+/// State rows already carry the cut's full group labels. A `without` Final drops `__type__` and
+/// `__unit__` from its results, so its rows route without them. Histogram suffixes need a coarser key:
 /// every bound of one histogram and every histogram whose metadata-free outputs collide must
 /// meet, while the Final kernel still folds separately by the original group labels.
 ///
@@ -1684,7 +1681,19 @@ fn state_routing(root: &NativeNode) -> Option<(StateGroup, SeriesRouting)> {
             Grouping::By(labels) if labels.is_empty() => StateGroup::Single,
             _ => StateGroup::Grouped,
         };
-        Some((owners, SeriesRouting::CanonicalLabels))
+        let routing = match group {
+            // The Final keeps groups apart by these labels and then drops them, so groups whose
+            // results share a label set must meet on one owner to be merged or refused there.
+            Grouping::Without(_) => SeriesRouting::CanonicalLabelsExcept(
+                ["__type__", "__unit__"]
+                    .into_iter()
+                    .map(Arc::from)
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+            Grouping::By(_) => SeriesRouting::CanonicalLabels,
+        };
+        Some((owners, routing))
     }
 }
 
@@ -2340,12 +2349,8 @@ fn broadcast_preserves_partition_identity(
     if !matches!(scalar.output, NativeType::Scalar(_)) || !scalar.is_data_free() {
         return false;
     }
-    let keeps_labels = !matching.return_bool
-        && matches!(
-            matching.op,
-            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Gt | BinaryOp::Lt | BinaryOp::Ge | BinaryOp::Le
-        );
-    (keeps_labels || labels.is_some_and(|labels| labels.keys_survive_metadata_drop))
+    (!matching.drops_metric_name()
+        || labels.is_some_and(|labels| labels.keys_survive_metadata_drop))
         && preserves_partition_identity(vector, labels)
 }
 

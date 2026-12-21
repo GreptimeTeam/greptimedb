@@ -20,7 +20,7 @@ pub use catalog_api::information_schema::statistics::{
     INDEX_NAME, INDEX_SCHEMA, INDEX_TYPE, IS_VISIBLE, NON_UNIQUE, NULLABLE, PACKED, SEQ_IN_INDEX,
     SUB_PART, TABLE_CATALOG, TABLE_NAME, TABLE_SCHEMA,
 };
-use common_catalog::consts::INFORMATION_SCHEMA_STATISTICS_TABLE_ID;
+use common_catalog::consts::{INFORMATION_SCHEMA_NAME, INFORMATION_SCHEMA_STATISTICS_TABLE_ID};
 use common_error::ext::BoxedError;
 use common_recordbatch::adapter::RecordBatchStreamAdapter;
 use common_recordbatch::{RecordBatch, SendableRecordBatchStream};
@@ -33,6 +33,7 @@ use datatypes::schema::{ColumnSchema, FulltextBackend, Schema, SchemaRef};
 use datatypes::value::Value;
 use datatypes::vectors::{Int64VectorBuilder, StringVectorBuilder};
 use futures::TryStreamExt;
+use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt};
 use store_api::sst_entry::{
     PUFFIN_INDEX_TYPE_BLOOM_FILTER, PUFFIN_INDEX_TYPE_FULLTEXT_BLOOM,
@@ -53,6 +54,7 @@ use crate::system_schema::information_schema::{
     InformationSchemaTableScope, InformationTable, Predicates, STATISTICS,
     primary_key_encoding_index_type,
 };
+use crate::system_schema::visibility::{MetadataObject, RowVisibility};
 
 const INIT_CAPACITY: usize = 42;
 const MYSQL_DEFAULT_CATALOG: &str = "def";
@@ -73,14 +75,20 @@ pub(super) struct InformationSchemaStatistics {
     schema: SchemaRef,
     catalog_name: String,
     catalog_manager: Weak<dyn CatalogManager>,
+    query_ctx: Option<QueryContextRef>,
 }
 
 impl InformationSchemaStatistics {
-    pub(super) fn new(catalog_name: String, catalog_manager: Weak<dyn CatalogManager>) -> Self {
+    pub(super) fn with_query_ctx(
+        catalog_name: String,
+        catalog_manager: Weak<dyn CatalogManager>,
+        query_ctx: Option<QueryContextRef>,
+    ) -> Self {
         Self {
             schema: Self::schema(),
             catalog_name,
             catalog_manager,
+            query_ctx,
         }
     }
 
@@ -117,6 +125,7 @@ impl InformationSchemaStatistics {
             self.schema.clone(),
             self.catalog_name.clone(),
             self.catalog_manager.clone(),
+            self.query_ctx.clone(),
         )
     }
 }
@@ -165,6 +174,7 @@ struct InformationSchemaStatisticsBuilder {
     schema: SchemaRef,
     catalog_name: String,
     catalog_manager: Weak<dyn CatalogManager>,
+    query_ctx: Option<QueryContextRef>,
 
     table_catalogs: StringVectorBuilder,
     table_schemas: StringVectorBuilder,
@@ -192,11 +202,13 @@ impl InformationSchemaStatisticsBuilder {
         schema: SchemaRef,
         catalog_name: String,
         catalog_manager: Weak<dyn CatalogManager>,
+        query_ctx: Option<QueryContextRef>,
     ) -> Self {
         Self {
             schema,
             catalog_name,
             catalog_manager,
+            query_ctx,
             table_catalogs: StringVectorBuilder::with_capacity(INIT_CAPACITY),
             table_schemas: StringVectorBuilder::with_capacity(INIT_CAPACITY),
             table_names: StringVectorBuilder::with_capacity(INIT_CAPACITY),
@@ -225,6 +237,12 @@ impl InformationSchemaStatisticsBuilder {
             .catalog_manager
             .upgrade()
             .context(UpgradeWeakCatalogManagerRefSnafu)?;
+        let visibility = RowVisibility::for_scan(
+            catalog_manager.as_ref(),
+            self.query_ctx.as_ref(),
+            &catalog_name,
+            INFORMATION_SCHEMA_NAME,
+        )?;
         let predicates = Predicates::from_scan_request(&request);
 
         for schema_name in catalog_manager.schema_names(&catalog_name, None).await? {
@@ -232,6 +250,13 @@ impl InformationSchemaStatisticsBuilder {
 
             while let Some(table) = stream.try_next().await? {
                 let table_info = table.table_info();
+                if !visibility.is_visible(MetadataObject::table(
+                    &catalog_name,
+                    &schema_name,
+                    &table_info,
+                ))? {
+                    continue;
+                }
                 let table_name = &table_info.name;
                 let keys = &table_info.meta.primary_key_indices;
                 let schema = table.schema();

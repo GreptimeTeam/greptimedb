@@ -21204,24 +21204,22 @@ async fn setup_time_split_database(instance: &Arc<Instance>, db: &str, narthex: 
     )
     .await;
     let ctx = Arc::new(QueryContext::with_db_name(Some(db)));
-    let (partition, storage) = if narthex {
-        (
-            "PARTITION ON COLUMNS (job) (iceberg_hash(job) < 0, iceberg_hash(job) >= 0) ",
-            ", 'sst_format'='narthex'",
-        )
+    let create = "CREATE TABLE phy (job STRING, instance STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(job, instance))";
+    if narthex {
+        crate::test_util::create_legacy_narthex_table(
+            instance,
+            &format!("{create} PARTITION ON COLUMNS (ts) (ts < '1970-01-01 00:05:00', ts >= '1970-01-01 00:05:00') \
+                      ENGINE=metric WITH ('physical_metric_table'='true', 'sst_format'='narthex')"),
+            ctx.clone(),
+        ).await;
     } else {
-        ("", "")
-    };
-    execute_all(
-        instance,
-        &format!(
-            "CREATE TABLE phy (job STRING, instance STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, \
-             PRIMARY KEY(job, instance)) {partition}ENGINE=metric \
-             WITH ('physical_metric_table'='true'{storage})"
-        ),
-        ctx.clone(),
-    )
-    .await;
+        execute_all(
+            instance,
+            &format!("{create} ENGINE=metric WITH ('physical_metric_table'='true')"),
+            ctx.clone(),
+        )
+        .await;
+    }
     for metric in ["split_a", "split_b"] {
         execute_all(
             instance,
@@ -21409,7 +21407,7 @@ async fn setup_narthex_ratio_database(instance: &Arc<Instance>, db: &str) {
     )
     .await;
     let ctx = Arc::new(QueryContext::with_db_name(Some(db)));
-    execute_all(
+    crate::test_util::create_legacy_narthex_table(
         instance,
         "CREATE TABLE phy (job STRING, instance STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, \
          PRIMARY KEY(job, instance)) \
@@ -21750,7 +21748,7 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
         .build(false)
         .await;
     let instance = cluster.fe_instance().clone();
-    execute_all(
+    crate::test_util::create_legacy_narthex_table(
         &instance,
         "CREATE TABLE rate_probe_phy (job STRING, instance STRING, ts TIMESTAMP TIME INDEX, \
          val DOUBLE, PRIMARY KEY(job, instance)) \
@@ -22086,10 +22084,15 @@ async fn native_promql_reports_conflicting_samples_across_regions() {
         .await;
     let instance = standalone.fe_instance();
     let ctx = QueryContext::arc();
-    for sql in [
+    crate::test_util::create_legacy_narthex_table(
+        instance,
         "CREATE TABLE phy (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(job)) \
          PARTITION ON COLUMNS (val) (val < 0, val >= 0) ENGINE=metric \
          WITH ('physical_metric_table'='true', 'sst_format'='narthex', 'append_mode'='true')",
+        ctx.clone(),
+    )
+    .await;
+    for sql in [
         "CREATE TABLE value_split (job STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, \
          PRIMARY KEY(job)) ENGINE=metric WITH ('on_physical_table'='phy')",
         "INSERT INTO value_split (job, ts, val) VALUES ('api', 0, 5), ('api', 60000, -1)",
@@ -23182,10 +23185,10 @@ fn merge_scan_region_counts(plan: &Arc<dyn ExecutionPlan>) -> Vec<usize> {
 }
 
 /// Holds SQL, legacy and native plans over one unpartitioned Narthex table, splits that table by
-/// value through the repartition DDL, and checks every held plan is refused as `RequestOutdated`
+/// series identity through the repartition DDL, and checks every held plan is refused as `RequestOutdated`
 /// while fresh SQL and native plans answer both regions.
 #[tokio::test(flavor = "multi_thread")]
-async fn distributed_narthex_value_repartition_rejects_stale_plans() {
+async fn distributed_narthex_repartition_rejects_stale_plans() {
     common_telemetry::init_default_ut_logging();
     let (store_config, _store_guard) =
         crate::test_util::get_test_store_config(&crate::test_util::StorageType::File);
@@ -23272,9 +23275,18 @@ async fn distributed_narthex_value_repartition_rejects_stale_plans() {
         );
     }
 
-    execute_all(
+    let error = crate::test_util::try_execute_sql(
         &instance,
         "ALTER TABLE nx_route_phy PARTITION ON COLUMNS (val) (val < 150, val >= 150)",
+    )
+    .await
+    .unwrap_err();
+    let root = common_error::root_source(&error).unwrap_or(&error);
+    assert!(root.to_string().contains("Narthex requires"), "{root}");
+
+    execute_all(
+        &instance,
+        "ALTER TABLE nx_route_phy PARTITION ON COLUMNS (__table_id, __tsid) (__tsid < 100, __tsid >= 100)",
         QueryContext::arc(),
     )
     .await;
@@ -23286,13 +23298,13 @@ async fn distributed_narthex_value_repartition_rejects_stale_plans() {
             (240_000, "h0".to_string(), 240.0),
         ],
         fresh_sql,
-        "a fresh SQL plan reads both value-partitioned rows"
+        "a fresh SQL plan reads both rows after repartition"
     );
     let fresh_native = fresh_rows_until_split(&instance, &native_topk, native_ctx.clone()).await;
     assert_eq!(
         vec![(300_000, "h0".to_string(), 1.0)],
         fresh_native,
-        "a fresh native plan rates the split series at 1.0"
+        "a fresh native plan rates the series after repartition at 1.0"
     );
 
     for (label, plan, context) in [

@@ -106,7 +106,7 @@ impl InformationSchemaRegionPeers {
 
 impl InformationTable for InformationSchemaRegionPeers {
     fn scope(&self) -> InformationSchemaTableScope {
-        InformationSchemaTableScope::Catalog
+        InformationSchemaTableScope::Global
     }
 }
 
