@@ -64,9 +64,9 @@ use crate::manifest::action::{PendingTail, RegionEdit, TruncateKind};
 use crate::memtable::MemtableId;
 use crate::memtable::bulk::part::BulkPart;
 use crate::metrics::COMPACTION_ELAPSED_TOTAL;
-use crate::region::MitoRegionRef;
 use crate::region::catchup::TakeoverPrepared;
 use crate::region::options::RegionOptions;
+use crate::region::{LeaderState, MitoRegionRef};
 use crate::sst::file::{FileMeta, FileMetaRef};
 use crate::sst::index::{IndexBuildType, ResultMpscSender};
 use crate::wal::EntryId;
@@ -1304,7 +1304,7 @@ pub(crate) enum BackgroundNotify {
     RegionEdit(RegionEditResult),
     /// Enter staging result.
     EnterStaging(EnterStagingResult),
-    /// The region left [RegionLeaderState::EndingStaging](crate::region::RegionLeaderState::EndingStaging),
+    /// The region left [LeaderState::ENDING_STAGING](crate::region::LeaderState::ENDING_STAGING),
     /// so writes stalled meanwhile can be handled. The sender is notified once they are.
     StagingEnded(oneshot::Sender<()>),
     /// Copy region result.
@@ -1712,10 +1712,9 @@ pub(crate) struct RegionEditResult {
     pub(crate) result: std::result::Result<RegionEditOutcome, Arc<Error>>,
     /// Whether to preload files added by the edit into the write cache after applying it.
     pub(crate) preload_sst_cache: bool,
-    /// Whether region state need to be set to Writable after handling this request.
-    pub(crate) update_region_state: bool,
-    /// The region is in staging mode before handling this request.
-    pub(crate) is_staging: bool,
+    /// State acquired by the worker. Series-index publication runs without
+    /// acquiring an edit and must not finish another operation or drain its writes.
+    pub(crate) editing: Option<LeaderState>,
 }
 
 #[derive(Debug)]

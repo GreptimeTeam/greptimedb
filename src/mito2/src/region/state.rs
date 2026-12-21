@@ -1,0 +1,449 @@
+// Copyright 2023 Greptime Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! A single atomic snapshot for role transitions, operation completion and write admission.
+
+use crossbeam_utils::atomic::AtomicCell;
+use store_api::region_engine::RegionRole;
+
+/// A region is either a follower or a leader with its own [LeaderState].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RegionState {
+    Follower,
+    Leader(LeaderState),
+}
+
+// Keep the existing state labels in errors and diagnostics.
+impl std::fmt::Debug for RegionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The mode an idle leader occupies or a temporary operation returns to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeaderMode {
+    Normal,
+    Staging,
+    Downgrading,
+}
+
+/// Exclusive operations. Flush and compaction have their own schedulers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegionOperation {
+    Edit,
+    Drop,
+    Alter,
+    Truncate,
+    EnterStaging,
+    EndStaging,
+}
+
+/// A leader retains its mode while a worker operation is in progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaderState {
+    mode: LeaderMode,
+    operation: Option<RegionOperation>,
+}
+
+impl LeaderState {
+    pub(crate) const NORMAL: Self = Self::idle(LeaderMode::Normal);
+    pub(crate) const STAGING: Self = Self::idle(LeaderMode::Staging);
+    pub(crate) const DOWNGRADING: Self = Self::idle(LeaderMode::Downgrading);
+
+    pub(crate) const ALTERING: Self = Self::NORMAL.start(RegionOperation::Alter);
+    pub(crate) const TRUNCATING: Self = Self::NORMAL.start(RegionOperation::Truncate);
+    pub(crate) const ENTERING_STAGING: Self = Self::NORMAL.start(RegionOperation::EnterStaging);
+    pub(crate) const ENDING_STAGING: Self = Self::STAGING.start(RegionOperation::EndStaging);
+
+    /// Creates a leader with no operation in progress.
+    pub(crate) const fn idle(mode: LeaderMode) -> Self {
+        Self {
+            mode,
+            operation: None,
+        }
+    }
+
+    const fn start(self, operation: RegionOperation) -> Self {
+        Self {
+            operation: Some(operation),
+            ..self
+        }
+    }
+
+    /// Starts an edit in the current writable mode.
+    pub(crate) fn editing(self) -> Self {
+        assert!(matches!(self, Self::NORMAL | Self::STAGING));
+        self.start(RegionOperation::Edit)
+    }
+
+    /// Remembers the mode to restore if writing the drop marker fails.
+    pub(crate) fn dropping(self) -> Self {
+        assert!(matches!(self, Self::NORMAL | Self::STAGING));
+        self.start(RegionOperation::Drop)
+    }
+
+    /// Returns the underlying leader mode.
+    pub(crate) fn mode(self) -> LeaderMode {
+        self.mode
+    }
+
+    /// Returns the exclusive worker operation, if present.
+    pub(crate) fn operation(self) -> Option<RegionOperation> {
+        self.operation
+    }
+
+    /// Preloading stops when the region is leaving or its files are being retired.
+    pub(crate) fn can_preload(self) -> bool {
+        self.mode() != LeaderMode::Downgrading
+            && !matches!(
+                self.operation(),
+                Some(RegionOperation::Drop | RegionOperation::Truncate)
+            )
+    }
+
+    /// Only temporary operations resume the mode they started in.
+    /// Staging transitions have their own completion rules.
+    pub(crate) fn resume(self) -> Option<Self> {
+        match self.operation()? {
+            RegionOperation::Edit
+            | RegionOperation::Drop
+            | RegionOperation::Alter
+            | RegionOperation::Truncate => Some(Self::idle(self.mode)),
+            RegionOperation::EnterStaging | RegionOperation::EndStaging => None,
+        }
+    }
+}
+
+impl RegionState {
+    /// Returns whether the leader admits writes before lease and partition checks.
+    pub(crate) fn is_writable(self) -> bool {
+        matches!(
+            self,
+            Self::Leader(LeaderState::NORMAL | LeaderState::STAGING)
+        )
+    }
+
+    /// Returns the exclusive worker operation, if present.
+    pub(crate) fn operation(self) -> Option<RegionOperation> {
+        self.into_leader_state().and_then(LeaderState::operation)
+    }
+
+    /// Returns whether DDL must wait for the current operation.
+    pub(crate) fn blocks_ddl(self) -> bool {
+        matches!(
+            self.operation(),
+            Some(RegionOperation::Edit | RegionOperation::Alter | RegionOperation::EnterStaging)
+        )
+    }
+
+    /// A staged edit belongs to the session but does not expose the staging role.
+    pub(crate) fn is_staging_or_ending(self) -> bool {
+        matches!(
+            self,
+            Self::Leader(LeaderState::STAGING | LeaderState::ENDING_STAGING)
+        )
+    }
+
+    /// Heartbeats and engine consumers historically see a regular leader
+    /// during an edit or drop, including one started in staging.
+    pub(crate) fn reported_role(self) -> RegionRole {
+        match self {
+            Self::Follower => RegionRole::Follower,
+            _ if self.is_staging_or_ending() => RegionRole::StagingLeader,
+            Self::Leader(LeaderState::DOWNGRADING) => RegionRole::DowngradingLeader,
+            Self::Leader(_) => RegionRole::Leader,
+        }
+    }
+
+    /// Dropping remembers the mode only for recovery on marker failure.
+    pub(crate) fn in_staging_session(self) -> bool {
+        self.is_staging_or_ending() || self.is_staged_edit()
+    }
+
+    /// Returns whether an edit belongs to the staging session.
+    pub(crate) fn is_staged_edit(self) -> bool {
+        matches!(
+            self,
+            Self::Leader(LeaderState {
+                mode: LeaderMode::Staging,
+                operation: Some(RegionOperation::Edit)
+            })
+        )
+    }
+
+    /// Allows series index maintenance only on an idle or editing normal leader.
+    pub(crate) fn can_run_series_index_maintenance(self) -> bool {
+        matches!(
+            self,
+            Self::Leader(LeaderState {
+                mode: LeaderMode::Normal,
+                operation: None | Some(RegionOperation::Edit)
+            })
+        )
+    }
+
+    /// Allows local compaction to publish against the committed manifest.
+    pub(crate) fn can_publish_compaction(self) -> bool {
+        matches!(
+            self,
+            Self::Leader(LeaderState::NORMAL | LeaderState::DOWNGRADING)
+        ) || self.operation() == Some(RegionOperation::Edit)
+    }
+
+    /// Remote publication revalidates the captured schema and inputs under the manifest lock.
+    pub(crate) fn can_publish_remote_compaction(self) -> bool {
+        self.can_publish_compaction() || self == Self::Leader(LeaderState::ALTERING)
+    }
+
+    /// A region with pending tails cannot enter staging.
+    pub(crate) fn can_replay_tails(self) -> bool {
+        self == Self::Leader(LeaderState::NORMAL)
+            || matches!(
+                self.operation(),
+                Some(RegionOperation::Alter | RegionOperation::Edit)
+            )
+    }
+
+    /// Returns the leader state, or [None] for a follower.
+    pub fn into_leader_state(self) -> Option<LeaderState> {
+        match self {
+            Self::Leader(leader) => Some(leader),
+            Self::Follower => None,
+        }
+    }
+
+    /// Returns whether a leader has no exclusive operation in progress.
+    pub(crate) fn is_flushable(self) -> bool {
+        matches!(self, Self::Leader(leader) if leader.operation().is_none())
+    }
+
+    /// Preserves the state labels used in diagnostics.
+    pub(crate) fn as_str(&self) -> &'static str {
+        let Self::Leader(leader) = self else {
+            return "Follower";
+        };
+        match leader.operation() {
+            Some(RegionOperation::EnterStaging) => "Leader(EnteringStaging)",
+            Some(RegionOperation::EndStaging) => "Leader(EndingStaging)",
+            Some(RegionOperation::Alter) => "Leader(Altering)",
+            Some(RegionOperation::Drop) => "Leader(Dropping)",
+            Some(RegionOperation::Truncate) => "Leader(Truncating)",
+            Some(RegionOperation::Edit) => "Leader(Editing)",
+            None => match leader.mode() {
+                LeaderMode::Normal => "Leader(Writable)",
+                LeaderMode::Staging => "Leader(Staging)",
+                LeaderMode::Downgrading => "Leader(Downgrading)",
+            },
+        }
+    }
+}
+
+/// Stores the complete [RegionState] in one lock-free [AtomicCell].
+pub(crate) struct AtomicRegionState(AtomicCell<Snapshot>);
+
+impl std::fmt::Debug for AtomicRegionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.load().fmt(f)
+    }
+}
+
+impl AtomicRegionState {
+    /// Creates a cell with the supplied initial state.
+    pub(crate) fn new(state: RegionState) -> Self {
+        Self(AtomicCell::new(state.into()))
+    }
+
+    /// Reads the mode and operation together.
+    pub(crate) fn load(&self) -> RegionState {
+        self.0.load().state()
+    }
+
+    /// Replaces the entire state.
+    pub(crate) fn store(&self, state: RegionState) {
+        self.0.store(state.into());
+    }
+
+    /// Replaces the state only if the mode and operation still match.
+    pub(crate) fn compare_exchange(
+        &self,
+        expected: RegionState,
+        next: RegionState,
+    ) -> Result<RegionState, RegionState> {
+        self.0
+            .compare_exchange(expected.into(), next.into())
+            .map(Snapshot::state)
+            .map_err(Snapshot::state)
+    }
+
+    /// Retries the transition against the latest state after a concurrent change.
+    pub(crate) fn fetch_update(
+        &self,
+        mut update: impl FnMut(RegionState) -> Option<RegionState>,
+    ) -> Result<RegionState, RegionState> {
+        self.0
+            .fetch_update(|snapshot| update(snapshot.state()).map(Snapshot::from))
+            .map(Snapshot::state)
+            .map_err(Snapshot::state)
+    }
+}
+
+/// Result of applying a role notification to the current [RegionState].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoleTransition {
+    To(RegionState),
+    /// The region already has the role, or the operation in progress keeps it.
+    Keep,
+    /// The state cannot take the role. The caller logs a warning.
+    Refuse,
+}
+
+/// The role transition table of [super::ManifestContext::set_role].
+/// A role notification cannot enter staging. EndStaging owns the decision
+/// until the commit result, lease and any concurrent downgrade are known.
+pub(crate) fn next_state(current: RegionState, role: RegionRole) -> RoleTransition {
+    match role {
+        RegionRole::Follower => match current {
+            RegionState::Follower => RoleTransition::Keep,
+            RegionState::Leader(LeaderState::ENDING_STAGING) => RoleTransition::Refuse,
+            RegionState::Leader(_) => RoleTransition::To(RegionState::Follower),
+        },
+        RegionRole::Leader => match current {
+            RegionState::Follower
+            | RegionState::Leader(LeaderState::STAGING | LeaderState::DOWNGRADING) => {
+                RoleTransition::To(RegionState::Leader(LeaderState::NORMAL))
+            }
+            RegionState::Leader(_) => RoleTransition::Keep,
+        },
+        RegionRole::DowngradingLeader => match current {
+            RegionState::Leader(LeaderState::NORMAL | LeaderState::STAGING) => {
+                RoleTransition::To(RegionState::Leader(LeaderState::DOWNGRADING))
+            }
+            RegionState::Leader(LeaderState::DOWNGRADING) => RoleTransition::Keep,
+            RegionState::Follower | RegionState::Leader(_) => RoleTransition::Refuse,
+        },
+        RegionRole::StagingLeader => RoleTransition::Keep,
+    }
+}
+
+/// Both bytes are initialized even for a follower. Two-byte alignment lets
+/// [AtomicCell] use a single atomic load or compare-exchange for the pair.
+#[repr(align(2))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Snapshot {
+    mode: Option<LeaderMode>,
+    operation: Option<RegionOperation>,
+}
+
+impl From<RegionState> for Snapshot {
+    fn from(state: RegionState) -> Self {
+        Self {
+            mode: state.into_leader_state().map(LeaderState::mode),
+            operation: state.operation(),
+        }
+    }
+}
+
+impl Snapshot {
+    fn state(self) -> RegionState {
+        match self.mode {
+            None => RegionState::Follower,
+            Some(mode) => RegionState::Leader(LeaderState {
+                mode,
+                operation: self.operation,
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_role_transition_table() {
+        let keep = RoleTransition::Keep;
+        let refuse = RoleTransition::Refuse;
+
+        let leader = RegionState::Leader;
+        let follower = RoleTransition::To(RegionState::Follower);
+        let writable = RoleTransition::To(leader(LeaderState::NORMAL));
+        let downgrading = RoleTransition::To(leader(LeaderState::DOWNGRADING));
+        let roles = [
+            RegionRole::Follower,
+            RegionRole::Leader,
+            RegionRole::StagingLeader,
+            RegionRole::DowngradingLeader,
+        ];
+        // Expected transitions per state, in the order of `roles`.
+        let table = [
+            (RegionState::Follower, [keep, writable, keep, refuse]),
+            (
+                leader(LeaderState::NORMAL),
+                [follower, keep, keep, downgrading],
+            ),
+            (
+                leader(LeaderState::STAGING),
+                [follower, writable, keep, downgrading],
+            ),
+            (
+                leader(LeaderState::ENTERING_STAGING),
+                [follower, keep, keep, refuse],
+            ),
+            (
+                leader(LeaderState::ENDING_STAGING),
+                [refuse, keep, keep, refuse],
+            ),
+            (
+                leader(LeaderState::ALTERING),
+                [follower, keep, keep, refuse],
+            ),
+            (
+                leader(LeaderState::NORMAL.dropping()),
+                [follower, keep, keep, refuse],
+            ),
+            (
+                leader(LeaderState::STAGING.dropping()),
+                [follower, keep, keep, refuse],
+            ),
+            (
+                leader(LeaderState::TRUNCATING),
+                [follower, keep, keep, refuse],
+            ),
+            (
+                leader(LeaderState::NORMAL.editing()),
+                [follower, keep, keep, refuse],
+            ),
+            (
+                leader(LeaderState::STAGING.editing()),
+                [follower, keep, keep, refuse],
+            ),
+            (
+                leader(LeaderState::DOWNGRADING),
+                [follower, writable, keep, keep],
+            ),
+        ];
+        for (current, expected) in table {
+            for (role, expected) in roles.into_iter().zip(expected) {
+                assert_eq!(next_state(current, role), expected, "{current:?} -> {role}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_region_state_lock_free() {
+        assert!(AtomicCell::<Snapshot>::is_lock_free());
+        assert_eq!(size_of::<Snapshot>(), 2);
+    }
+}

@@ -2010,7 +2010,7 @@ mod tests {
     use crate::config::{FulltextIndexConfig, IndexBuildMode, MitoConfig, Mode};
     use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
     use crate::memtable::time_partition::TimePartitions;
-    use crate::region::RegionLeaderState;
+    use crate::region::LeaderState;
     use crate::region::version::{VersionBuilder, VersionControl};
     use crate::schedule::scheduler::{LocalScheduler, Scheduler};
     use crate::sst::file::{FileMeta, RegionFileId};
@@ -2045,7 +2045,7 @@ mod tests {
     async fn seed_manifest_file(manifest_ctx: &ManifestContextRef, file_meta: &FileMeta) {
         manifest_ctx
             .update_manifest(
-                RegionLeaderState::Writable,
+                LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
                     files_to_add: vec![file_meta.clone().into()],
                     files_to_remove: Vec::new(),

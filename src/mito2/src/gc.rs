@@ -51,7 +51,7 @@ use crate::metrics::{
     GC_DELETE_FILE_CNT, GC_DURATION_SECONDS, GC_ERRORS_TOTAL, GC_FILES_DELETED_TOTAL,
     GC_ORPHANED_INDEX_FILES, GC_RUNS_TOTAL, GC_SKIPPED_UNPARSABLE_FILES,
 };
-use crate::region::{MitoRegionRef, RegionRoleState};
+use crate::region::{MitoRegionRef, RegionState};
 use crate::sst::file::{RegionFileId, RegionIndexId, delete_files, delete_indexes};
 use crate::sst::location::SstObjectType;
 use crate::sst::location::{self};
@@ -369,7 +369,7 @@ impl LocalGcWorker {
         for (region_id, region) in &self.regions {
             let per_region_time = std::time::Instant::now();
             if region.as_ref().map(|r| r.manifest_ctx.current_state())
-                == Some(RegionRoleState::Follower)
+                == Some(RegionState::Follower)
             {
                 return UnexpectedSnafu {
                     reason: format!(
@@ -675,7 +675,7 @@ impl LocalGcWorker {
                 let manifest_guard = region.manifest_ctx.manifest_manager.read().await;
                 manifest_guard.is_stopped()
                     || manifest_guard.manifest().manifest_version != snapshot.manifest_version
-                    || !matches!(region.state(), RegionRoleState::Leader(_))
+                    || !matches!(region.state(), RegionState::Leader(_))
             } else {
                 false
             };

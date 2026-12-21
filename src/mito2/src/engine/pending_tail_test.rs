@@ -48,7 +48,7 @@ use crate::manifest::action::{
     HandoffFloor, PendingTail, RegionEdit, RegionMetaAction, RegionMetaActionList, UptoKind,
 };
 use crate::manifest::storage::{LAST_CHECKPOINT_FILE, delta_file, manifest_dir};
-use crate::region::RegionLeaderState;
+use crate::region::LeaderState;
 use crate::sst::location::region_dir_from_table_dir;
 use crate::test_util::{
     CreateRequestBuilder, LogStoreImpl, TestEnv, build_rows, encode_delta, flush_region,
@@ -85,7 +85,7 @@ pub(crate) async fn commit_edit(engine: &MitoEngine, region_id: RegionId, edit: 
     region
         .manifest_ctx
         .update_manifest(
-            RegionLeaderState::Writable,
+            LeaderState::NORMAL,
             RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
             false,
         )

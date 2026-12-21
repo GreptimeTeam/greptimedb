@@ -70,7 +70,7 @@ use crate::metrics::{CACHE_FILL_DOWNLOADED_FILES, CACHE_FILL_PENDING_FILES};
 use crate::region::options::RegionOptions;
 use crate::region::version::{Version, VersionBuilder, VersionControl, VersionControlRef};
 use crate::region::{
-    ManifestContext, ManifestStats, MitoRegion, MitoRegionRef, RegionLeaderState, RegionRoleState,
+    LeaderState, ManifestContext, ManifestStats, MitoRegion, MitoRegionRef, RegionState,
     RegionStats, StorageStatsSnapshot,
 };
 use crate::region_write_ctx::{RegionWriteCtx, WriteSource};
@@ -477,7 +477,7 @@ impl RegionOpener {
             // Region is writable after it is created.
             manifest_ctx: Arc::new(ManifestContext::new(
                 manifest_manager,
-                RegionRoleState::Leader(RegionLeaderState::Writable),
+                RegionState::Leader(LeaderState::NORMAL),
                 self.hook.clone(),
                 self.node_lease.clone(),
             )),
@@ -734,7 +734,7 @@ impl RegionOpener {
             // Region is always opened in read only mode.
             manifest_ctx: Arc::new(ManifestContext::new(
                 manifest_manager,
-                RegionRoleState::Follower,
+                RegionState::Follower,
                 self.hook.clone(),
                 self.node_lease.clone(),
             )),
@@ -1669,20 +1669,11 @@ fn maybe_preload_sst_meta_cache(
     });
 }
 
-fn can_load_cache(state: RegionRoleState) -> bool {
-    match state {
-        RegionRoleState::Leader(RegionLeaderState::Writable)
-        | RegionRoleState::Leader(RegionLeaderState::Staging)
-        | RegionRoleState::Leader(RegionLeaderState::EndingStaging)
-        | RegionRoleState::Leader(RegionLeaderState::Altering)
-        | RegionRoleState::Leader(RegionLeaderState::EnteringStaging)
-        | RegionRoleState::Leader(RegionLeaderState::Editing)
-        | RegionRoleState::Follower => true,
-        // The region will be closed soon if it is downgrading.
-        RegionRoleState::Leader(RegionLeaderState::Downgrading)
-        | RegionRoleState::Leader(RegionLeaderState::Dropping)
-        | RegionRoleState::Leader(RegionLeaderState::Truncating) => false,
-    }
+fn can_load_cache(state: RegionState) -> bool {
+    // A follower may warm the cache while opening.
+    state
+        .into_leader_state()
+        .is_none_or(LeaderState::can_preload)
 }
 
 #[cfg(test)]

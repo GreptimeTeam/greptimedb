@@ -42,7 +42,7 @@ use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::listener::EventListener;
 use crate::manifest::action::RegionEdit;
-use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
+use crate::region::{LeaderState, MitoRegionRef, RegionState};
 use crate::request::{RegionEditRequest, WorkerRequest};
 use crate::sst::file::{ColumnIndexMetadata, FileMeta, IndexType};
 use crate::sst::location;
@@ -118,9 +118,8 @@ async fn test_delayed_series_index_notification_after_removal() -> WhateverResul
                         },
                         waiters: crate::request::Waiters::one(tx),
                         result: Ok(crate::request::RegionEditOutcome::Written),
-                        is_staging: false,
                         preload_sst_cache: false,
-                        update_region_state: false,
+                        editing: None,
                     },
                 ),
             },
@@ -1215,7 +1214,7 @@ async fn test_failed_region_edit_preserves_sequence() {
     );
     assert_eq!(
         region.state(),
-        RegionRoleState::Leader(RegionLeaderState::Editing)
+        RegionState::Leader(LeaderState::NORMAL.editing())
     );
     assert_eq!(region.version_control.current().last_sequence, 3);
     assert_eq!(region.version_control.committed_sequence(), 0);
@@ -1414,7 +1413,7 @@ async fn test_reimport_of_own_l0_meta_keeps_the_visible_proof() {
 
 async fn wait_until_region_is_in_editing(region: &MitoRegionRef) {
     tokio::time::timeout(Duration::from_secs(3), async {
-        while region.state() != RegionRoleState::Leader(RegionLeaderState::Editing) {
+        while region.state() != RegionState::Leader(LeaderState::NORMAL.editing()) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -2494,7 +2493,7 @@ async fn test_deferred_flush_queue_is_bounded_and_drains_after_role_change() {
                 .is_err()
         );
     }
-    assert_eq!(RegionRoleState::Follower, region.state());
+    assert_eq!(RegionState::Follower, region.state());
     engine.stop().await.unwrap();
 }
 

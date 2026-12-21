@@ -38,7 +38,7 @@ use crate::metrics::{
     WRITE_DRAIN_ELAPSED, WRITE_REJECT_TOTAL, WRITE_ROWS_TOTAL, WRITE_STAGE_ELAPSED,
     WRITE_STALL_TOTAL,
 };
-use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
+use crate::region::{LeaderState, MitoRegionRef, RegionOperation, RegionState};
 use crate::region_write_ctx::{RegionWriteCtx, WriteSource};
 use crate::request::{
     SenderBulkRequest, SenderWriteRequest, WriteRequest, check_bulk_insert_batch,
@@ -499,8 +499,8 @@ impl<S> RegionWorkerLoop<S> {
                     region.state()
                 );
                 match region.state() {
-                    RegionRoleState::Leader(RegionLeaderState::Writable)
-                    | RegionRoleState::Leader(RegionLeaderState::Staging) => {
+                    RegionState::Leader(LeaderState::NORMAL)
+                    | RegionState::Leader(LeaderState::STAGING) => {
                         let leader_deadline = region.manifest_ctx.leader_deadline.get();
                         if lease_now.is_some_and(|now| now >= leader_deadline) {
                             sender_req
@@ -526,9 +526,16 @@ impl<S> RegionWorkerLoop<S> {
 
                         e.insert(region_ctx);
                     }
-                    state @ (RegionRoleState::Leader(RegionLeaderState::Altering)
-                    | RegionRoleState::Leader(RegionLeaderState::Editing)
-                    | RegionRoleState::Leader(RegionLeaderState::EndingStaging)) => {
+                    state
+                        if matches!(
+                            state.operation(),
+                            Some(
+                                RegionOperation::Alter
+                                    | RegionOperation::Edit
+                                    | RegionOperation::EndStaging
+                            )
+                        ) =>
+                    {
                         // Editing is transient: queue the write so edit completion can drain it
                         // before starting the next queued edit.
                         debug!(
@@ -539,13 +546,13 @@ impl<S> RegionWorkerLoop<S> {
                         self.stalling_count.add(1);
                         WRITE_STALL_TOTAL.inc();
                         self.stalled_requests.push(sender_req);
-                        if state == RegionRoleState::Leader(RegionLeaderState::EndingStaging) {
+                        if state == RegionState::Leader(LeaderState::ENDING_STAGING) {
                             self.stalled_requests.add_staging_drain(region_id);
                             self.listener.on_write_stall();
                         }
                         continue;
                     }
-                    RegionRoleState::Leader(RegionLeaderState::EnteringStaging) => {
+                    RegionState::Leader(LeaderState::ENTERING_STAGING) => {
                         debug!(
                             "Region {} is entering staging, add request to pending writes",
                             region.region_id
@@ -561,7 +568,7 @@ impl<S> RegionWorkerLoop<S> {
                             RegionStateSnafu {
                                 region_id,
                                 state,
-                                expect: RegionRoleState::Leader(RegionLeaderState::Writable),
+                                expect: RegionState::Leader(LeaderState::NORMAL),
                             }
                             .fail(),
                         );
@@ -691,8 +698,8 @@ impl<S> RegionWorkerLoop<S> {
                     continue;
                 };
                 match region.state() {
-                    RegionRoleState::Leader(RegionLeaderState::Writable)
-                    | RegionRoleState::Leader(RegionLeaderState::Staging) => {
+                    RegionState::Leader(LeaderState::NORMAL)
+                    | RegionState::Leader(LeaderState::STAGING) => {
                         let leader_deadline = region.manifest_ctx.leader_deadline.get();
                         if lease_now.is_some_and(|now| now >= leader_deadline) {
                             bulk_req
@@ -717,10 +724,17 @@ impl<S> RegionWorkerLoop<S> {
 
                         e.insert(region_ctx);
                     }
-                    state @ (RegionRoleState::Leader(RegionLeaderState::Altering)
-                    | RegionRoleState::Leader(RegionLeaderState::Editing)
-                    | RegionRoleState::Leader(RegionLeaderState::EnteringStaging)
-                    | RegionRoleState::Leader(RegionLeaderState::EndingStaging)) => {
+                    state
+                        if matches!(
+                            state.operation(),
+                            Some(
+                                RegionOperation::Alter
+                                    | RegionOperation::Edit
+                                    | RegionOperation::EnterStaging
+                                    | RegionOperation::EndStaging
+                            )
+                        ) =>
+                    {
                         // Editing is transient: queue the bulk write so edit completion can drain
                         // it before starting the next queued edit.
                         debug!(
@@ -731,7 +745,7 @@ impl<S> RegionWorkerLoop<S> {
                         self.stalling_count.add(1);
                         WRITE_STALL_TOTAL.inc();
                         self.stalled_requests.push_bulk(bulk_req);
-                        if state == RegionRoleState::Leader(RegionLeaderState::EndingStaging) {
+                        if state == RegionState::Leader(LeaderState::ENDING_STAGING) {
                             self.stalled_requests.add_staging_drain(region_id);
                             self.listener.on_write_stall();
                         }
@@ -743,7 +757,7 @@ impl<S> RegionWorkerLoop<S> {
                             RegionStateSnafu {
                                 region_id,
                                 state,
-                                expect: RegionRoleState::Leader(RegionLeaderState::Writable),
+                                expect: RegionState::Leader(LeaderState::NORMAL),
                             }
                             .fail(),
                         );

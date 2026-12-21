@@ -33,7 +33,7 @@ use crate::error::{
 use crate::manifest::action::RegionEdit;
 use crate::metrics::INDEX_PUBLICATION_STALE_TOTAL;
 use crate::region::options::IndexOptions;
-use crate::region::{IndexBuildSource, MitoRegionRef, RegionLeaderState, RegionRoleState};
+use crate::region::{IndexBuildSource, LeaderState, MitoRegionRef, RegionState};
 use crate::request::{BuildIndexRequest, IndexBuildFinished, IndexBuildStopped, OptionOutputTx};
 use crate::sst::file::{FileHandle, FileMeta, FileMetaRef, RegionFileId, RegionIndexId};
 use crate::sst::index::handler::{IndexKindProviderRef, PlanContext};
@@ -260,7 +260,7 @@ impl<S> RegionWorkerLoop<S> {
                 RegionStateSnafu {
                     region_id,
                     state: region.state(),
-                    expect: RegionRoleState::Leader(RegionLeaderState::Writable),
+                    expect: RegionState::Leader(LeaderState::NORMAL),
                 }
                 .fail(),
             );

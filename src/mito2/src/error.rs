@@ -36,7 +36,7 @@ use store_api::storage::{FileId, RegionId};
 use tokio::time::error::Elapsed;
 
 use crate::cache::file_cache::FileType;
-use crate::region::RegionRoleState;
+use crate::region::RegionState;
 use crate::schedule::remote_job_scheduler::JobId;
 use crate::worker::WorkerId;
 
@@ -931,7 +931,7 @@ pub enum Error {
     ))]
     UpdateManifest {
         region_id: RegionId,
-        state: RegionRoleState,
+        state: RegionState,
         #[snafu(implicit)]
         location: Location,
     },
@@ -939,8 +939,8 @@ pub enum Error {
     #[snafu(display("Region {} is in {:?} state, expect: {:?}", region_id, state, expect))]
     RegionState {
         region_id: RegionId,
-        state: RegionRoleState,
-        expect: RegionRoleState,
+        state: RegionState,
+        expect: RegionState,
         #[snafu(implicit)]
         location: Location,
     },
@@ -1675,7 +1675,7 @@ pub enum Error {
     ))]
     FlushableRegionState {
         region_id: RegionId,
-        state: RegionRoleState,
+        state: RegionState,
         #[snafu(implicit)]
         location: Location,
     },
@@ -1980,7 +1980,7 @@ impl ErrorExt for Error {
             | CandidateLeaseNotReceived { .. }
             | UnacknowledgedWrite { .. }
             | RegionState {
-                state: RegionRoleState::Follower,
+                state: crate::region::RegionState::Follower,
                 ..
             } => RetryHint::RetryAfterRouteRefresh,
             ReadParquet { .. }
@@ -2083,7 +2083,7 @@ mod tests {
     use snafu::IntoError;
 
     use super::*;
-    use crate::region::RegionLeaderState;
+    use crate::region::LeaderState;
 
     #[test]
     fn test_partition_version_mismatch_retry_hint() {
@@ -2100,10 +2100,10 @@ mod tests {
     #[test]
     fn test_region_state_retry_hint() {
         let region_id = RegionId::new(1, 1);
-        let writable = RegionRoleState::Leader(RegionLeaderState::Writable);
+        let writable = RegionState::Leader(LeaderState::NORMAL);
         let follower_error = RegionStateSnafu {
             region_id,
-            state: RegionRoleState::Follower,
+            state: RegionState::Follower,
             expect: writable,
         }
         .build();
@@ -2115,7 +2115,7 @@ mod tests {
         let leader_error = RegionStateSnafu {
             region_id,
             state: writable,
-            expect: RegionRoleState::Follower,
+            expect: RegionState::Follower,
         }
         .build();
         assert_eq!(leader_error.retry_hint(), RetryHint::Retryable);

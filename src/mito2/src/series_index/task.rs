@@ -50,8 +50,7 @@ use crate::manifest::action::RegionEdit;
 use crate::metrics::SERIES_INDEX_FAILURES_TOTAL;
 use crate::region::options::{IndexOptions, RegionOptions};
 use crate::region::{
-    MitoRegion, MitoRegionRef, RegionLeaderState, RegionMapRef, RegionRoleState,
-    SeriesIndexPublishFailure,
+    LeaderState, MitoRegion, MitoRegionRef, RegionMapRef, RegionState, SeriesIndexPublishFailure,
 };
 use crate::request::{
     BackgroundNotify, RegionEditOutcome, RegionEditResult, Waiters, WorkerRequest,
@@ -787,7 +786,7 @@ impl SeriesIndexTask {
                         Ok(()) => RegionStateSnafu {
                             region_id,
                             state: region.state(),
-                            expect: RegionRoleState::Leader(RegionLeaderState::Writable),
+                            expect: RegionState::Leader(LeaderState::NORMAL),
                         }
                         .build(),
                         Err(error) => error,
@@ -1722,9 +1721,8 @@ async fn publish_series_index_edit(
             .map(|()| RegionEditOutcome::Written)
             .map_err(Arc::new),
         waiters: Waiters::one(tx),
-        is_staging: false,
         preload_sst_cache: false,
-        update_region_state: false,
+        editing: None,
     });
     worker
         .send(WorkerRequestWithTime::new(WorkerRequest::Background {
@@ -1772,7 +1770,7 @@ fn ensure_live_attempt(resources: &SeriesTaskResources, attempt: &MergeAttempt) 
         RegionStateSnafu {
             region_id,
             state: current.state(),
-            expect: RegionRoleState::Leader(RegionLeaderState::Writable),
+            expect: RegionState::Leader(LeaderState::NORMAL),
         }
     );
     let version = current.version();
@@ -1844,7 +1842,7 @@ mod tests {
     use crate::config::MitoConfig;
     use crate::engine::MitoEngine;
     use crate::manifest::action::{RegionMetaAction, RegionMetaActionList};
-    use crate::region::{RegionLeaderState, RegionMap};
+    use crate::region::{LeaderState, RegionMap};
     use crate::sst::file::FileMeta;
     use crate::sst::index::registry::IndexRegistry;
     use crate::test_util::sst_util::new_sparse_primary_key;
@@ -2090,7 +2088,7 @@ mod tests {
         region
             .manifest_ctx
             .update_manifest(
-                RegionLeaderState::Writable,
+                LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
                 false,
             )
@@ -2201,7 +2199,7 @@ mod tests {
         old_region
             .manifest_ctx
             .update_manifest(
-                RegionLeaderState::Writable,
+                LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
                 false,
             )
@@ -2318,7 +2316,7 @@ mod tests {
         region
             .manifest_ctx
             .update_manifest(
-                RegionLeaderState::Writable,
+                LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
                 false,
             )
