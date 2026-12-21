@@ -55,7 +55,7 @@ pub struct TraceSpan {
 impl TraceSpan {
     /// Returns the start and end timestamps as the signed nanoseconds stored
     /// in trace tables, rejecting values beyond `i64::MAX`.
-    pub(super) fn timestamps_nano(&self) -> Result<(i64, i64)> {
+    pub fn timestamps_nano(&self) -> Result<(i64, i64)> {
         let start =
             i64::try_from(self.start_in_nanosecond)
                 .ok()
