@@ -214,15 +214,12 @@ impl BatchScanBoundsWireRequest {
     }
 
     /// Deserializes and version-checks a wire request from `FlightDescriptor::cmd`.
+    ///
+    /// Probes the top-level `version` field before decoding the v1 schema so requests from
+    /// newer protocol versions with changed fields are rejected with an unsupported-version error.
     pub fn from_slice(bytes: &[u8]) -> Result<Self, String> {
-        let decoded: Self = serde_json::from_slice(bytes).map_err(|err| err.to_string())?;
-        if decoded.version != BATCH_SCAN_BOUNDS_WIRE_VERSION {
-            return Err(format!(
-                "Unsupported batch scan bounds wire version: {}",
-                decoded.version
-            ));
-        }
-        Ok(decoded)
+        check_wire_version(bytes, "request")?;
+        serde_json::from_slice(bytes).map_err(|err| err.to_string())
     }
 
     /// Returns whether payload sizes fit within receiver decode budgets.
@@ -355,14 +352,12 @@ impl BatchScanBoundsWireResponse {
     }
 
     /// Deserializes and version-checks a wire response from `FlightInfo::app_metadata`.
+    ///
+    /// Probes the top-level `version` field before decoding the v1 schema so responses from
+    /// newer protocol versions with changed fields are rejected with an unsupported-version error.
     pub fn decode_response(bytes: &[u8]) -> Result<BatchScanBoundsResponse, String> {
+        check_wire_version(bytes, "response")?;
         let decoded: Self = serde_json::from_slice(bytes).map_err(|err| err.to_string())?;
-        if decoded.version != BATCH_SCAN_BOUNDS_WIRE_VERSION {
-            return Err(format!(
-                "Unsupported batch scan bounds response wire version: {}",
-                decoded.version
-            ));
-        }
         Ok(BatchScanBoundsResponse {
             regions: decoded
                 .regions
@@ -375,6 +370,22 @@ impl BatchScanBoundsWireResponse {
             consumed_work_units: decoded.consumed_work_units,
         })
     }
+}
+
+#[derive(Deserialize)]
+struct WireVersion {
+    version: u32,
+}
+
+fn check_wire_version(bytes: &[u8], kind: &str) -> Result<(), String> {
+    let header: WireVersion = serde_json::from_slice(bytes).map_err(|err| err.to_string())?;
+    if header.version != BATCH_SCAN_BOUNDS_WIRE_VERSION {
+        return Err(format!(
+            "Unsupported batch scan bounds {kind} wire version: {}",
+            header.version
+        ));
+    }
+    Ok(())
 }
 
 fn encode_arrow_schema_ipc(schema: &ArrowSchema) -> Result<Vec<u8>, String> {
@@ -481,12 +492,26 @@ mod tests {
         };
         let wire_resp = BatchScanBoundsWireResponse::from_response(&resp);
         let resp_bytes = wire_resp.to_bytes().unwrap();
+        let resp_json = std::str::from_utf8(&resp_bytes).unwrap();
+        assert!(resp_json.contains("\"scan_cost_bytes\":65536"));
+        assert!(!resp_json.contains("max_storage_bytes"));
         let decoded_resp = BatchScanBoundsWireResponse::decode_response(&resp_bytes).unwrap();
         assert_eq!(decoded_resp, resp);
 
-        // Reject unsupported future wire versions cleanly.
-        let bad_version = br#"{"version":99,"regions":[],"consumed_work_units":0}"#;
-        assert!(BatchScanBoundsWireResponse::decode_response(bad_version).is_err());
+        // Reject unsupported future wire versions cleanly even when non-v1 fields change shape.
+        let bad_req_version = br#"{"version":2,"future_field":true}"#;
+        let bad_req_err = BatchScanBoundsWireRequest::from_slice(bad_req_version).unwrap_err();
+        assert!(
+            bad_req_err.contains("Unsupported batch scan bounds request wire version: 2"),
+            "{bad_req_err}"
+        );
+        let bad_resp_version = br#"{"version":99,"future_field":true}"#;
+        let bad_resp_err =
+            BatchScanBoundsWireResponse::decode_response(bad_resp_version).unwrap_err();
+        assert!(
+            bad_resp_err.contains("Unsupported batch scan bounds response wire version: 99"),
+            "{bad_resp_err}"
+        );
 
         // Verify frozen compatibility fixtures under tests/compatibility/wire/flight_scan_bounds/.
         let dir = fixture_dir();

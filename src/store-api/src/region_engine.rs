@@ -1860,8 +1860,6 @@ pub struct RegionScanBounds {
     /// Upper bound on physical rows across non-disjoint SSTs and time-intersecting memtables.
     pub max_rows: u64,
     /// Compressed SST bytes plus estimated memtable allocation, used only for costing.
-    // Keep the original field name on the version 1 Flight wire.
-    #[serde(rename = "max_storage_bytes")]
     pub scan_cost_bytes: u64,
 }
 

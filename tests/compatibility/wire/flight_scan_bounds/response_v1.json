@@ -5,7 +5,7 @@
       "region_id": 4398046511104,
       "bounds": {
         "max_rows": 8192,
-        "max_storage_bytes": 65536
+        "scan_cost_bytes": 65536
       }
     },
     {

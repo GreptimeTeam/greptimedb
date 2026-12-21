@@ -905,10 +905,14 @@ pub fn merge_all_or_nothing_region_bounds(
     entries: impl IntoIterator<Item = (RegionId, Option<RegionScanBounds>)>,
 ) -> Option<RegionScanBounds> {
     if selected_regions.is_empty() {
-        return Some(RegionScanBounds {
-            max_rows: 0,
-            scan_cost_bytes: 0,
-        });
+        return entries
+            .into_iter()
+            .next()
+            .is_none()
+            .then_some(RegionScanBounds {
+                max_rows: 0,
+                scan_cost_bytes: 0,
+            });
     }
 
     let expected: HashSet<RegionId> = selected_regions.iter().copied().collect();
@@ -1763,11 +1767,24 @@ mod tests {
             max_rows: u64::MAX,
             scan_cost_bytes: 1,
         });
+        assert_eq!(
+            merge_all_or_nothing_region_bounds(&[], Vec::new()),
+            Some(RegionScanBounds {
+                max_rows: 0,
+                scan_cost_bytes: 0,
+            })
+        );
+        assert_eq!(
+            merge_all_or_nothing_region_bounds(&[], vec![(a, bound)]),
+            None
+        );
         for entries in [
             vec![(a, bound)],
             vec![(a, bound), (b, None)],
             vec![(a, bound), (a, bound)],
+            vec![(a, bound), (b, bound), (a, bound)],
             vec![(a, bound), (c, bound)],
+            vec![(a, bound), (b, bound), (c, bound)],
             vec![(a, bound), (b, overflow)],
         ] {
             assert_eq!(merge_all_or_nothing_region_bounds(&[a, b], entries), None);

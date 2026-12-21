@@ -312,6 +312,22 @@ mod tests {
         let fenced_resp = server.handle_scan_bounds(fenced_req).await;
         assert_eq!(fenced_resp.regions[0].bounds, None::<RegionScanBounds>);
 
+        // Unknown request wire versions are rejected cleanly before v1 schema decoding.
+        let unknown_version_err = server
+            .get_flight_info(Request::new(FlightDescriptor::new_cmd(
+                br#"{"version":2,"future_field":true}"#.to_vec(),
+            )))
+            .await
+            .unwrap_err();
+        assert_eq!(unknown_version_err.code(), tonic::Code::InvalidArgument);
+        assert!(
+            unknown_version_err
+                .message()
+                .contains("Unsupported batch scan bounds request wire version: 2"),
+            "{}",
+            unknown_version_err.message()
+        );
+
         server.stop().await.unwrap();
     }
 }
