@@ -1,0 +1,19 @@
+src/standalone/adapter/src/datanode_manager.rs
+  s_65c3d8db9d2f8f::t_2f138334eddf5f 130,143-146,152,187
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "526b6826020a2dd7c7f5c65d777479c7d86b55d2",
+  "prompts": {},
+  "sessions": {
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
