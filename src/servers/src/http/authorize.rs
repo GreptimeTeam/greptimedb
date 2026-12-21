@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Cow;
+
 use ::auth::{
     AuthMethod, DefaultPermissionChecker, METASRV_ADMIN, PermissionCheckerRef, PermissionReq,
     PermissionResp, UserProviderRef,
@@ -628,25 +630,38 @@ fn extract_bucket_from_query(query: &str) -> Option<&str> {
     extract_param_from_query(query, "bucket")
 }
 
-/// Decodes names and values like InfluxDB's Go `url.ParseQuery`, where `+` is a space.
+/// Decodes like InfluxDB's Go `url.ParseQuery`, where `+` is a space, allocating
+/// only when the input is escaped. Returns `None` if it does not decode to UTF-8.
+fn decode_query_component(s: &str) -> Option<Cow<'_, str>> {
+    if !s.contains('+') {
+        return urlencoding::decode(s).ok();
+    }
+    let spaced = s.replace('+', " ");
+    match urlencoding::decode(&spaced).ok()? {
+        Cow::Borrowed(_) => Some(Cow::Owned(spaced)),
+        Cow::Owned(decoded) => Some(Cow::Owned(decoded)),
+    }
+}
+
 /// A pair that does not decode to UTF-8 is skipped rather than lossily replaced.
 fn extract_influxdb_user_from_query(query: &str) -> (Option<String>, Option<String>) {
-    let decode = |s: &str| urlencoding::decode(&s.replace('+', " ")).map(|s| s.into_owned());
     let mut username = None;
     let mut password = None;
 
     for pair in query.split('&') {
         let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-        let (Ok(name), Ok(value)) = (decode(name), decode(value)) else {
+        let Some(name) = decode_query_component(name) else {
             continue;
         };
-        if value.is_empty() {
-            continue;
-        }
-        match name.as_str() {
-            "u" => username = Some(value),
-            "p" => password = Some(value),
-            _ => {}
+        let slot = match name.as_ref() {
+            "u" => &mut username,
+            "p" => &mut password,
+            _ => continue,
+        };
+        if let Some(value) = decode_query_component(value)
+            && !value.is_empty()
+        {
+            *slot = Some(value.into_owned());
         }
     }
     (username, password)
