@@ -31,7 +31,7 @@ TQL EXPLAIN (0, 10, '5s') test;
 |               | native_tree=[                                                                                                           |
 |               | Input: evaluated samples source=0, contiguous                                                                           |
 |               | ]                                                                                                                       |
-|               |   SeriesRepartitionExec: outputs=4, input_partitions=1                                                                  |
+|               |   CooperativeExec                                                                                                       |
 |               |     MergeScanExec: REDACTED
 |               |                                                                                                                         |
 +---------------+-------------------------------------------------------------------------------------------------------------------------+
@@ -61,7 +61,7 @@ TQL EXPLAIN (0, 10, '1s', '2s') test;
 |               | native_tree=[                                                                                                         |
 |               | Input: evaluated samples source=0, contiguous                                                                         |
 |               | ]                                                                                                                     |
-|               |   SeriesRepartitionExec: outputs=4, input_partitions=1                                                                |
+|               |   CooperativeExec                                                                                                     |
 |               |     MergeScanExec: REDACTED
 |               |                                                                                                                       |
 +---------------+-----------------------------------------------------------------------------------------------------------------------+
@@ -90,7 +90,7 @@ TQL EXPLAIN ('1970-01-01T00:00:00'::timestamp, '1970-01-01T00:00:00'::timestamp 
 |               | native_tree=[                                                                                                           |
 |               | Input: evaluated samples source=0, contiguous                                                                           |
 |               | ]                                                                                                                       |
-|               |   SeriesRepartitionExec: outputs=4, input_partitions=1                                                                  |
+|               |   CooperativeExec                                                                                                       |
 |               |     MergeScanExec: REDACTED
 |               |                                                                                                                         |
 +---------------+-------------------------------------------------------------------------------------------------------------------------+
@@ -188,21 +188,18 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test;
 |_| native_tree=[_|
 |_| Input: evaluated samples source=0, contiguous_|
 |_| ]_|
-|_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
 |_|_|
 | initial_physical_plan_with_stats_| FusedSeriesExec_|
 |_| native_tree=[_|
 |_| Input: evaluated samples source=0, contiguous_|
 |_| ], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:)]]_|
-|_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
 |_|_|
 | initial_physical_plan_with_schema_| FusedSeriesExec_|
 |_| native_tree=[_|
 |_| Input: evaluated samples source=0, contiguous_|
 |_| ], schema=[j:Timestamp(ms), test:Float64;N, k:Utf8;N, __name__:Utf8;N]_|
-|_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
 |_|_|
 | physical_plan after OutputRequirements_| OutputRequirementExec: order_by=[], dist_by=Unspecified_|
@@ -210,7 +207,6 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test;
 |_| native_tree=[_|
 |_| Input: evaluated samples source=0, contiguous_|
 |_| ]_|
-|_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
 |_|_|
 | physical_plan after aggregate_statistics_| SAME TEXT AS ABOVE_|
@@ -230,7 +226,6 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test;
 |_| native_tree=[_|
 |_| Input: evaluated samples source=0, contiguous_|
 |_| ]_|
-|_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
 |_|_|
 | physical_plan after LimitAggregation_| SAME TEXT AS ABOVE_|
@@ -240,7 +235,13 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test;
 | physical_plan after TopKRepartition_| SAME TEXT AS ABOVE_|
 | physical_plan after ProjectionPushdown_| SAME TEXT AS ABOVE_|
 | physical_plan after PushdownSort_| SAME TEXT AS ABOVE_|
-| physical_plan after EnsureCooperative_| SAME TEXT AS ABOVE_|
+| physical_plan after EnsureCooperative_| FusedSeriesExec_|
+|_| native_tree=[_|
+|_| Input: evaluated samples source=0, contiguous_|
+|_| ]_|
+|_|_CooperativeExec_|
+|_|_MergeScanExec: REDACTED
+|_|_|
 | physical_plan after FilterPushdown(Post)_| SAME TEXT AS ABOVE_|
 | physical_plan after WindowedSortRule_| SAME TEXT AS ABOVE_|
 | physical_plan after MatchesConstantTerm_| SAME TEXT AS ABOVE_|
@@ -255,21 +256,21 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test;
 |_| native_tree=[_|
 |_| Input: evaluated samples source=0, contiguous_|
 |_| ]_|
-|_|_SeriesRepartitionExec: REDACTED
+|_|_CooperativeExec_|
 |_|_MergeScanExec: REDACTED
 |_|_|
 | physical_plan_with_stats_| FusedSeriesExec_|
 |_| native_tree=[_|
 |_| Input: evaluated samples source=0, contiguous_|
 |_| ], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:)]]_|
-|_|_SeriesRepartitionExec: REDACTED
+|_|_CooperativeExec, statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:),(Col[5]:)]]_|
 |_|_MergeScanExec: REDACTED
 |_|_|
 | physical_plan_with_schema_| FusedSeriesExec_|
 |_| native_tree=[_|
 |_| Input: evaluated samples source=0, contiguous_|
 |_| ], schema=[j:Timestamp(ms), test:Float64;N, k:Utf8;N, __name__:Utf8;N]_|
-|_|_SeriesRepartitionExec: REDACTED
+|_|_CooperativeExec, schema=[read_key:Binary;N, is_last:Boolean, time:Struct("spans": non-null List(non-null Struct("start": non-null UInt64, "len": non-null UInt64))), fields:Struct("i": non-null Struct("float_values": List(Float64), "histogram": Struct("indices": non-null List(UInt32), "table": non-null List(non-null Struct("schema": non-null Int32, "zero_threshold": non-null Float64, "sum": non-null Float64, "count": non-null Float64, "zero_count": non-null Float64, "reset_hint": non-null Int32, "start_timestamp": Int64, "custom_values": non-null List(non-null Float64), "positive_span_offsets": non-null List(non-null Int32), "positive_span_lengths": non-null List(non-null Int32), "positive_buckets": non-null List(non-null Float64), "negative_span_offsets": non-null List(non-null Int32), "negative_span_lengths": non-null List(non-null Int32), "negative_buckets": non-null List(non-null Float64)))))), name:Utf8;N, labels:List(non-null Struct("name": non-null Utf8, "value": non-null Utf8))]_|
 |_|_MergeScanExec: REDACTED
 |_|_|
 +-+-+
@@ -319,7 +320,7 @@ TQL EXPLAIN (0, 10, '5s') test_nano;
 |               | native_tree=[                                                                                                                          |
 |               | Input: evaluated samples source=0, contiguous                                                                                          |
 |               | ]                                                                                                                                      |
-|               |   SeriesRepartitionExec: REDACTED
+|               |   CooperativeExec                                                                                                                      |
 |               |     MergeScanExec: REDACTED
 |               |                                                                                                                                        |
 +---------------+----------------------------------------------------------------------------------------------------------------------------------------+
@@ -416,21 +417,18 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test_nano;
 |_| native_tree=[_|
 |_| Input: evaluated samples source=0, contiguous_|
 |_| ]_|
-|_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
 |_|_|
 | initial_physical_plan_with_stats_| FusedSeriesExec_|
 |_| native_tree=[_|
 |_| Input: evaluated samples source=0, contiguous_|
 |_| ], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:)]]_|
-|_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
 |_|_|
 | initial_physical_plan_with_schema_| FusedSeriesExec_|
 |_| native_tree=[_|
 |_| Input: evaluated samples source=0, contiguous_|
 |_| ], schema=[j:Timestamp(ms), test_nano:Float64;N, k:Utf8;N, __name__:Utf8;N]_|
-|_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
 |_|_|
 | physical_plan after OutputRequirements_| OutputRequirementExec: order_by=[], dist_by=Unspecified_|
@@ -438,7 +436,6 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test_nano;
 |_| native_tree=[_|
 |_| Input: evaluated samples source=0, contiguous_|
 |_| ]_|
-|_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
 |_|_|
 | physical_plan after aggregate_statistics_| SAME TEXT AS ABOVE_|
@@ -458,7 +455,6 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test_nano;
 |_| native_tree=[_|
 |_| Input: evaluated samples source=0, contiguous_|
 |_| ]_|
-|_|_SeriesRepartitionExec: REDACTED
 |_|_MergeScanExec: REDACTED
 |_|_|
 | physical_plan after LimitAggregation_| SAME TEXT AS ABOVE_|
@@ -468,7 +464,13 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test_nano;
 | physical_plan after TopKRepartition_| SAME TEXT AS ABOVE_|
 | physical_plan after ProjectionPushdown_| SAME TEXT AS ABOVE_|
 | physical_plan after PushdownSort_| SAME TEXT AS ABOVE_|
-| physical_plan after EnsureCooperative_| SAME TEXT AS ABOVE_|
+| physical_plan after EnsureCooperative_| FusedSeriesExec_|
+|_| native_tree=[_|
+|_| Input: evaluated samples source=0, contiguous_|
+|_| ]_|
+|_|_CooperativeExec_|
+|_|_MergeScanExec: REDACTED
+|_|_|
 | physical_plan after FilterPushdown(Post)_| SAME TEXT AS ABOVE_|
 | physical_plan after WindowedSortRule_| SAME TEXT AS ABOVE_|
 | physical_plan after MatchesConstantTerm_| SAME TEXT AS ABOVE_|
@@ -483,21 +485,21 @@ TQL EXPLAIN VERBOSE (0, 10, '5s') test_nano;
 |_| native_tree=[_|
 |_| Input: evaluated samples source=0, contiguous_|
 |_| ]_|
-|_|_SeriesRepartitionExec: REDACTED
+|_|_CooperativeExec_|
 |_|_MergeScanExec: REDACTED
 |_|_|
 | physical_plan_with_stats_| FusedSeriesExec_|
 |_| native_tree=[_|
 |_| Input: evaluated samples source=0, contiguous_|
 |_| ], statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:)]]_|
-|_|_SeriesRepartitionExec: REDACTED
+|_|_CooperativeExec, statistics=[Rows=Absent, Bytes=Absent, [(Col[0]:),(Col[1]:),(Col[2]:),(Col[3]:),(Col[4]:),(Col[5]:)]]_|
 |_|_MergeScanExec: REDACTED
 |_|_|
 | physical_plan_with_schema_| FusedSeriesExec_|
 |_| native_tree=[_|
 |_| Input: evaluated samples source=0, contiguous_|
 |_| ], schema=[j:Timestamp(ms), test_nano:Float64;N, k:Utf8;N, __name__:Utf8;N]_|
-|_|_SeriesRepartitionExec: REDACTED
+|_|_CooperativeExec, schema=[read_key:Binary;N, is_last:Boolean, time:Struct("spans": non-null List(non-null Struct("start": non-null UInt64, "len": non-null UInt64))), fields:Struct("i": non-null Struct("float_values": List(Float64), "histogram": Struct("indices": non-null List(UInt32), "table": non-null List(non-null Struct("schema": non-null Int32, "zero_threshold": non-null Float64, "sum": non-null Float64, "count": non-null Float64, "zero_count": non-null Float64, "reset_hint": non-null Int32, "start_timestamp": Int64, "custom_values": non-null List(non-null Float64), "positive_span_offsets": non-null List(non-null Int32), "positive_span_lengths": non-null List(non-null Int32), "positive_buckets": non-null List(non-null Float64), "negative_span_offsets": non-null List(non-null Int32), "negative_span_lengths": non-null List(non-null Int32), "negative_buckets": non-null List(non-null Float64)))))), name:Utf8;N, labels:List(non-null Struct("name": non-null Utf8, "value": non-null Utf8))]_|
 |_|_MergeScanExec: REDACTED
 |_|_|
 +-+-+

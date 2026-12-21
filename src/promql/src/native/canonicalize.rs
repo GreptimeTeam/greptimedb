@@ -29,9 +29,6 @@
 //! | `Map`, `ParameterizedMap` | yes, below it: a map can empty a point (histogram functions drop floats, math skips histograms), so a merge above it would judge occupancy the map already erased |
 //! | `Timestamp`, `Instant`, `VectorOf` | no |
 //!
-//! The `NULL`/`''` key-column pair is not collected; see
-//! [`leaves_a_drop_to_the_storage_keys`](crate::native::plan::leaves_a_drop_to_the_storage_keys).
-//!
 //! The pass is idempotent: a merge answers `false` to [`duplicates_canonical_labels`], so it is
 //! safe to run at every segment boundary. Placement of the merge is the lowering's decision.
 

@@ -64,7 +64,7 @@ TQL ANALYZE (180, 180, '1m') rate(delta_temporality[3m]);
 |_|_|_native_tree=[_|
 |_|_|_Input: evaluated samples source=0, contiguous, REDACTED
 |_|_|_]_|
-|_|_|_SeriesRepartitionExec REDACTED
+|_|_|_CooperativeExec REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_SeriesRepartitionExec REDACTED

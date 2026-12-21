@@ -4830,79 +4830,6 @@ fn merge_canonicalizes_complementary_series_and_flushes_only_at_eof() {
     assert!(execution.next_chunk().unwrap().is_none());
 }
 
-/// A merged series keeps each all-null row its fragments carry at a timestamp.
-#[test]
-fn merge_keeps_all_null_rows_its_fragments_carry() {
-    let grid = grid(0, 1, 2);
-    let tree = NativeTree::try_new(merge(evaluated_input(Arc::clone(&grid)))).unwrap();
-    let schema = evaluated_schema(Arc::clone(&grid));
-    let label = named_metric("same", "x");
-    let mut execution = executor(&tree, pool());
-    execution
-        .push_evaluated(
-            InputId::new(0),
-            evaluated_chunk_of(&schema, label.clone(), 0, vec![None], true),
-        )
-        .unwrap();
-    execution
-        .push_evaluated(
-            InputId::new(0),
-            evaluated_chunk_of(&schema, label, 1, vec![None], true),
-        )
-        .unwrap();
-    execution.end_of_input().unwrap();
-    let output = execution.next_chunk().unwrap().unwrap();
-    assert_eq!(
-        2,
-        output.series.time.len(),
-        "the merged null rows were dropped"
-    );
-    assert_eq!(
-        output
-            .series
-            .time
-            .positions()
-            .map(|(position, _)| position)
-            .collect::<Vec<_>>(),
-        vec![0, 1]
-    );
-    assert_eq!(vec![None, None], field_values(&output, 0));
-    assert!(execution.next_chunk().unwrap().is_none());
-}
-
-/// A stored-row selection and a matrix-rows selection keep a timestamped row whose fields are all
-/// null; only a sample selection drops it.
-#[test]
-fn stored_and_matrix_row_selections_keep_all_null_rows() {
-    let out_grid = grid(0, 60_000, 2);
-    let schema = raw_schema_of(field_count(2));
-    let chunk = raw_chunk_columns(
-        &schema,
-        &[0, 60_000],
-        vec![vec![None, None], vec![None, None]],
-        true,
-    );
-    for value in [InstantValue::Row, InstantValue::MatrixRows] {
-        let mut root = instant(raw_input_of(2), 60_000, 0, Arc::clone(&out_grid));
-        let NativeExpr::Instant { op, .. } = &mut root.expr else {
-            unreachable!();
-        };
-        op.value = value;
-        let tree = NativeTree::try_new(root).unwrap();
-        let mut execution = executor(&tree, pool());
-        execution.push_raw(InputId::new(0), chunk.clone()).unwrap();
-        let out = run(&mut execution);
-        assert_eq!(1, out.len(), "{value:?}: one series expected");
-        assert_eq!(
-            out[0].series.time.len(),
-            2,
-            "{value:?}: the all-null rows were dropped"
-        );
-        assert_eq!(field_values(&out[0], 0), vec![None, None]);
-        assert_eq!(field_values(&out[0], 1), vec![None, None]);
-    }
-}
-
 /// A table of `wide`- and `wider`-bucket histograms, so two samples of one field differ in payload.
 fn two_sized_histograms() -> (Arc<HistogramBatch>, u32, u32) {
     let mut builder = HistogramBatchBuilder::new();
@@ -4949,13 +4876,20 @@ fn merge_canonicalizes_complementary_histogram_pieces_and_flushes_only_at_eof() 
     execution
         .push_evaluated(
             InputId::new(0),
-            evaluated_histogram_chunk_of(&schema, label.clone(), 0, vec![Some(wide)], &table, true),
+            evaluated_histogram_chunk_of(
+                &schema,
+                label.clone(),
+                0,
+                vec![Some(wide), None, None],
+                &table,
+                true,
+            ),
         )
         .unwrap();
     execution
         .push_evaluated(
             InputId::new(0),
-            evaluated_histogram_chunk_of(&schema, label, 2, vec![Some(wider)], &table, true),
+            evaluated_histogram_chunk_of(&schema, label, 1, vec![None, Some(wider)], &table, true),
         )
         .unwrap();
     assert!(

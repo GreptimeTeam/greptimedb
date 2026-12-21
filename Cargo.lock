@@ -2439,6 +2439,7 @@ dependencies = [
 name = "common-datasource"
 version = "1.4.0-beta.1"
 dependencies = [
+ "ahash 0.8.12",
  "arrow 59.2.0",
  "arrow-schema 59.2.0",
  "async-compression",
@@ -2472,6 +2473,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+ "zstd",
 ]
 
 [[package]]
@@ -14288,6 +14290,7 @@ dependencies = [
  "common-session",
  "common-telemetry",
  "common-time",
+ "common-version",
  "datafusion-common",
  "datafusion-execution",
  "derive_builder 0.20.2",

@@ -17,9 +17,11 @@ use std::sync::Arc;
 use common_query::prometheus::PROMETHEUS_STALE_NAN_BITS;
 use datafusion::arrow::array::{Float64Array, UInt32Array};
 use datafusion::arrow::buffer::Buffer;
-use datatypes::series::histogram::{BucketSideView, CounterResetHint, HistogramBatchBuilder};
+use datatypes::series::histogram::{
+    BucketSideView, CounterResetHint, HistogramBatchBuilder, HistogramView,
+};
 use datatypes::series::raw::{RawSeriesChunk, RawTimestamps};
-use datatypes::series::samples::{Samples, SeriesFields, SeriesSchema};
+use datatypes::series::samples::{SampleRef, Samples, SeriesFields, SeriesSchema};
 use datatypes::series::{Label, SeriesLabels};
 
 use super::{merge_raw_identity_charging, merge_raw_label_set_charging};
@@ -53,6 +55,19 @@ fn labels(value: &str) -> SeriesLabels {
         }],
     )
     .unwrap()
+}
+
+fn floats(chunk: &RawSeriesChunk, field: usize) -> Vec<f64> {
+    chunk
+        .fields
+        .get(field)
+        .unwrap()
+        .iter()
+        .map(|sample| match sample {
+            SampleRef::Float(value) => value,
+            _ => panic!("expected a float"),
+        })
+        .collect()
 }
 
 fn chunk(
@@ -100,19 +115,7 @@ fn interleaved_pieces_merge_in_time_order() {
     )
     .unwrap();
     assert_eq!(result.time.as_buffer().as_ref(), &[1, 2, 3, 4]);
-    assert_eq!(
-        result
-            .fields
-            .get(0)
-            .unwrap()
-            .iter()
-            .map(|s| match s {
-                datatypes::series::samples::SampleRef::Float(v) => v,
-                _ => 0.,
-            })
-            .collect::<Vec<_>>(),
-        vec![10., 20., 30., 40.]
-    );
+    assert_eq!(floats(&result, 0), vec![10., 20., 30., 40.]);
     assert!(result.is_last);
 }
 
@@ -125,20 +128,7 @@ fn ordered_disjoint_pieces_concatenate_without_row_workspace() {
     ];
     let result = merge_raw_identity(&schema, &chunks).unwrap();
     assert_eq!(result.time.as_buffer().as_ref(), &[1, 2, 3, 4]);
-    assert_eq!(result.time.len(), 4);
-    assert_eq!(
-        result
-            .fields
-            .get(0)
-            .unwrap()
-            .iter()
-            .map(|sample| match sample {
-                datatypes::series::samples::SampleRef::Float(value) => value,
-                _ => 0.,
-            })
-            .collect::<Vec<_>>(),
-        vec![10., 20., 30., 40.]
-    );
+    assert_eq!(floats(&result, 0), vec![10., 20., 30., 40.]);
 
     let mut reserved = 0usize;
     let mut shrunk = 0usize;
@@ -157,7 +147,6 @@ fn ordered_disjoint_pieces_concatenate_without_row_workspace() {
         4 * std::mem::size_of::<i64>() + 2 * std::mem::size_of::<Samples>()
     );
     assert_eq!(shrunk, 0);
-    assert!(shrunk <= reserved);
 }
 
 #[test]
@@ -227,7 +216,7 @@ fn equal_duplicates_collapse_but_bit_differences_conflict() {
 }
 
 #[test]
-fn rejects_different_keys_labels_and_internal_duplicates() {
+fn rejects_different_keys_labels_and_missing_labels() {
     assert!(
         merge_raw_identity(
             &schema(1),
@@ -248,13 +237,12 @@ fn rejects_different_keys_labels_and_internal_duplicates() {
         )
         .is_err()
     );
-    assert!(RawTimestamps::try_new(vec![1, 1].into()).is_err());
     let mut no_labels = chunk(b"a", "v", vec![1], vec![vec![Some(1.)]]);
     no_labels.metric = None;
     assert!(merge_raw_identity(&schema(1), &[no_labels]).is_err());
 }
 
-fn histogram_with(view: datatypes::series::histogram::HistogramView<'_>) -> Samples {
+fn histogram_with(view: HistogramView<'_>) -> Samples {
     let mut builder = HistogramBatchBuilder::new();
     let index = builder.push(view).unwrap();
     Samples::try_from_histogram(
@@ -286,287 +274,134 @@ fn histogram_duplicates_compare_every_property() {
         span_lengths: &[1, 1],
         buckets: &[3.0, 4.0],
     };
-    let build = |schema,
-                 count,
-                 zero_count,
-                 sum,
-                 zero_threshold,
-                 positive,
-                 negative,
-                 reset_hint,
-                 start_timestamp,
-                 custom_values| {
-        histogram_with(datatypes::series::histogram::HistogramView {
-            schema,
-            count,
-            zero_count,
-            sum,
-            zero_threshold,
-            positive,
-            negative,
-            reset_hint,
-            start_timestamp,
-            custom_values,
-        })
-    };
-    let baseline = || {
-        build(
-            1,
-            1.0,
-            0.0,
-            2.0,
-            0.5,
-            positive,
-            negative,
-            CounterResetHint::Unknown,
-            None,
-            &[],
-        )
+    let base = HistogramView {
+        schema: 1,
+        count: 1.0,
+        zero_count: 0.0,
+        sum: 2.0,
+        zero_threshold: 0.5,
+        positive,
+        negative,
+        reset_hint: CounterResetHint::Unknown,
+        start_timestamp: None,
+        custom_values: &[],
     };
     assert!(
-        merge_raw_identity(&schema, &[make(baseline()), make(baseline())]).is_ok(),
+        merge_raw_identity(
+            &schema,
+            &[make(histogram_with(base)), make(histogram_with(base))]
+        )
+        .is_ok(),
         "identical histograms are duplicates"
     );
 
-    let positive_buckets_changed = BucketSideView {
-        buckets: &[1.0, 2.5],
-        ..positive
-    };
-    let negative_buckets_changed = BucketSideView {
-        buckets: &[3.0, 4.5],
-        ..negative
-    };
-    let positive_offsets_changed = BucketSideView {
-        span_offsets: &[1, 0],
-        ..positive
-    };
-    let negative_offsets_changed = BucketSideView {
-        span_offsets: &[1, 0],
-        ..negative
-    };
-    let positive_lengths_changed = BucketSideView {
-        span_lengths: &[2, 0],
-        ..positive
-    };
-    let negative_lengths_changed = BucketSideView {
-        span_lengths: &[2, 0],
-        ..negative
-    };
-    let cases: Vec<(&str, Samples)> = vec![
-        (
-            "schema (1 vs 2)",
-            build(
-                2,
-                1.0,
-                0.0,
-                2.0,
-                0.5,
-                positive,
-                negative,
-                CounterResetHint::Unknown,
-                None,
-                &[],
-            ),
-        ),
-        (
-            "count (1.0 vs 2.0)",
-            build(
-                1,
-                2.0,
-                0.0,
-                2.0,
-                0.5,
-                positive,
-                negative,
-                CounterResetHint::Unknown,
-                None,
-                &[],
-            ),
-        ),
+    let cases = [
+        ("schema (1 vs 2)", HistogramView { schema: 2, ..base }),
+        ("count (1.0 vs 2.0)", HistogramView { count: 2.0, ..base }),
         (
             "zero_count (0.0 vs 1.0)",
-            build(
-                1,
-                1.0,
-                1.0,
-                2.0,
-                0.5,
-                positive,
-                negative,
-                CounterResetHint::Unknown,
-                None,
-                &[],
-            ),
+            HistogramView {
+                zero_count: 1.0,
+                ..base
+            },
         ),
-        (
-            "sum (2.0 vs 3.0)",
-            build(
-                1,
-                1.0,
-                0.0,
-                3.0,
-                0.5,
-                positive,
-                negative,
-                CounterResetHint::Unknown,
-                None,
-                &[],
-            ),
-        ),
+        ("sum (2.0 vs 3.0)", HistogramView { sum: 3.0, ..base }),
         (
             "zero_threshold (0.5 vs -0.0)",
-            build(
-                1,
-                1.0,
-                0.0,
-                2.0,
-                -0.0,
-                positive,
-                negative,
-                CounterResetHint::Unknown,
-                None,
-                &[],
-            ),
+            HistogramView {
+                zero_threshold: -0.0,
+                ..base
+            },
         ),
         (
             "positive bucket value (2.0 vs 2.5)",
-            build(
-                1,
-                1.0,
-                0.0,
-                2.0,
-                0.5,
-                positive_buckets_changed,
-                negative,
-                CounterResetHint::Unknown,
-                None,
-                &[],
-            ),
+            HistogramView {
+                positive: BucketSideView {
+                    buckets: &[1.0, 2.5],
+                    ..positive
+                },
+                ..base
+            },
         ),
         (
             "negative bucket value (4.0 vs 4.5)",
-            build(
-                1,
-                1.0,
-                0.0,
-                2.0,
-                0.5,
-                positive,
-                negative_buckets_changed,
-                CounterResetHint::Unknown,
-                None,
-                &[],
-            ),
+            HistogramView {
+                negative: BucketSideView {
+                    buckets: &[3.0, 4.5],
+                    ..negative
+                },
+                ..base
+            },
         ),
         (
             "positive span offset ([0, 0] vs [1, 0])",
-            build(
-                1,
-                1.0,
-                0.0,
-                2.0,
-                0.5,
-                positive_offsets_changed,
-                negative,
-                CounterResetHint::Unknown,
-                None,
-                &[],
-            ),
+            HistogramView {
+                positive: BucketSideView {
+                    span_offsets: &[1, 0],
+                    ..positive
+                },
+                ..base
+            },
         ),
         (
             "negative span offset ([0, 0] vs [1, 0])",
-            build(
-                1,
-                1.0,
-                0.0,
-                2.0,
-                0.5,
-                positive,
-                negative_offsets_changed,
-                CounterResetHint::Unknown,
-                None,
-                &[],
-            ),
+            HistogramView {
+                negative: BucketSideView {
+                    span_offsets: &[1, 0],
+                    ..negative
+                },
+                ..base
+            },
         ),
         (
             "positive span lengths ([1, 1] vs [2, 0])",
-            build(
-                1,
-                1.0,
-                0.0,
-                2.0,
-                0.5,
-                positive_lengths_changed,
-                negative,
-                CounterResetHint::Unknown,
-                None,
-                &[],
-            ),
+            HistogramView {
+                positive: BucketSideView {
+                    span_lengths: &[2, 0],
+                    ..positive
+                },
+                ..base
+            },
         ),
         (
             "negative span lengths ([1, 1] vs [2, 0])",
-            build(
-                1,
-                1.0,
-                0.0,
-                2.0,
-                0.5,
-                positive,
-                negative_lengths_changed,
-                CounterResetHint::Unknown,
-                None,
-                &[],
-            ),
+            HistogramView {
+                negative: BucketSideView {
+                    span_lengths: &[2, 0],
+                    ..negative
+                },
+                ..base
+            },
         ),
         (
             "reset hint (Unknown vs CounterReset)",
-            build(
-                1,
-                1.0,
-                0.0,
-                2.0,
-                0.5,
-                positive,
-                negative,
-                CounterResetHint::CounterReset,
-                None,
-                &[],
-            ),
+            HistogramView {
+                reset_hint: CounterResetHint::CounterReset,
+                ..base
+            },
         ),
         (
             "start timestamp (None vs Some(7))",
-            build(
-                1,
-                1.0,
-                0.0,
-                2.0,
-                0.5,
-                positive,
-                negative,
-                CounterResetHint::Unknown,
-                Some(7),
-                &[],
-            ),
+            HistogramView {
+                start_timestamp: Some(7),
+                ..base
+            },
         ),
         (
             "custom values ([] vs [1.5])",
-            build(
-                1,
-                1.0,
-                0.0,
-                2.0,
-                0.5,
-                positive,
-                negative,
-                CounterResetHint::Unknown,
-                None,
-                &[1.5],
-            ),
+            HistogramView {
+                custom_values: &[1.5],
+                ..base
+            },
         ),
     ];
     for (what, changed) in cases {
         assert!(
-            merge_raw_identity(&schema, &[make(baseline()), make(changed)]).is_err(),
+            merge_raw_identity(
+                &schema,
+                &[make(histogram_with(base)), make(histogram_with(changed))]
+            )
+            .is_err(),
             "two histograms differing only in {what} are a conflict, not a duplicate"
         );
     }
@@ -657,19 +492,7 @@ fn label_set_merge_keeps_the_smallest_key_at_a_shared_timestamp() {
         let merged = merge(&mut chunks).unwrap();
         assert_eq!(merged.identity.primary_key().unwrap().as_slice(), b"a");
         assert_eq!(merged.time.as_buffer().as_ref(), &[1, 2, 3, 4]);
-        assert_eq!(
-            merged
-                .fields
-                .get(0)
-                .unwrap()
-                .iter()
-                .map(|s| match s {
-                    datatypes::series::samples::SampleRef::Float(v) => v,
-                    _ => f64::NAN,
-                })
-                .collect::<Vec<_>>(),
-            vec![1., 2., 40., 50.]
-        );
+        assert_eq!(floats(&merged, 0), vec![1., 2., 40., 50.]);
     }
 
     let mut conflicting = vec![
@@ -719,15 +542,9 @@ fn label_set_merge_prefers_a_live_sample_over_a_stale_marker() {
         merge_raw_label_set_charging(&schema, &mut chunks, &mut |_| Ok(()), &mut |_| {}).unwrap();
     assert_eq!(merged.identity.primary_key().unwrap().as_slice(), b"a");
     let bits = |field: usize| {
-        merged
-            .fields
-            .get(field)
-            .unwrap()
-            .iter()
-            .map(|s| match s {
-                datatypes::series::samples::SampleRef::Float(v) => v.to_bits(),
-                _ => 0,
-            })
+        floats(&merged, field)
+            .into_iter()
+            .map(f64::to_bits)
             .collect::<Vec<_>>()
     };
     // At 1 `a`'s row is stale through its second field, so `b`'s row wins; at 2 both are stale

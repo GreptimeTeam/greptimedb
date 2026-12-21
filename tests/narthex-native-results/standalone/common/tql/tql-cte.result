@@ -74,7 +74,7 @@ SELECT * FROM tql;
 |               | native_tree=[                                                                                                               |
 |               | Input: evaluated samples source=0, contiguous                                                                               |
 |               | ]                                                                                                                           |
-|               |     SeriesRepartitionExec: outputs=4, input_partitions=1                                                                    |
+|               |     CooperativeExec                                                                                                         |
 |               |       MergeScanExec: REDACTED
 |               |                                                                                                                             |
 +---------------+-----------------------------------------------------------------------------------------------------------------------------+
@@ -124,7 +124,7 @@ SELECT * FROM tql;
 |               | native_tree=[                                                                                                               |
 |               | Input: evaluated samples source=0, contiguous                                                                               |
 |               | ]                                                                                                                           |
-|               |     SeriesRepartitionExec: outputs=4, input_partitions=1                                                                    |
+|               |     CooperativeExec                                                                                                         |
 |               |       MergeScanExec: REDACTED
 |               |                                                                                                                             |
 +---------------+-----------------------------------------------------------------------------------------------------------------------------+
@@ -158,7 +158,7 @@ EXPLAIN WITH tql AS (
 |               | native_tree=[                                                                                                               |
 |               | Input: evaluated samples source=0, contiguous                                                                               |
 |               | ]                                                                                                                           |
-|               |     SeriesRepartitionExec: outputs=4, input_partitions=1                                                                    |
+|               |     CooperativeExec                                                                                                         |
 |               |       MergeScanExec: REDACTED
 |               |                                                                                                                             |
 +---------------+-----------------------------------------------------------------------------------------------------------------------------+
@@ -209,12 +209,12 @@ SELECT count(*) FROM filtered;
 |               |     CoalescePartitionsExec                                                                                                  |
 |               |       AggregateExec: mode=Partial, gby=[], aggr=[count(filtered.ts) as count(Int64(1))]                                     |
 |               |         FilterExec: metric@1 > 5, projection=[ts@0]                                                                         |
-|               |           ProjectionExec: expr=[ts@0 as ts, metric@1 as metric]                                                             |
-|               |             FusedSeriesExec                                                                                                 |
+|               |           RepartitionExec: REDACTED
+|               |             ProjectionExec: expr=[ts@0 as ts, metric@1 as metric]                                                           |
+|               |               FusedSeriesExec                                                                                               |
 |               | native_tree=[                                                                                                               |
 |               | Input: evaluated samples source=0, contiguous                                                                               |
 |               | ]                                                                                                                           |
-|               |               SeriesRepartitionExec: outputs=4, input_partitions=1                                                          |
 |               |                 MergeScanExec: REDACTED
 |               |                                                                                                                             |
 +---------------+-----------------------------------------------------------------------------------------------------------------------------+
@@ -265,12 +265,12 @@ SELECT sum(val) FROM filtered;
 |               |     AggregateExec: mode=Partial, gby=[], aggr=[sum(filtered.val)]                                                          |
 |               |       ProjectionExec: expr=[rate(metric[20s])@0 as val]                                                                    |
 |               |         FilterExec: rate(metric[20s])@0 > 0                                                                                |
-|               |           ProjectionExec: expr=[rate(metric[20s])@1 as rate(metric[20s])]                                                  |
-|               |             FusedSeriesExec                                                                                                |
+|               |           RepartitionExec: REDACTED
+|               |             ProjectionExec: expr=[rate(metric[20s])@1 as rate(metric[20s])]                                                |
+|               |               FusedSeriesExec                                                                                              |
 |               | native_tree=[                                                                                                              |
 |               | Input: evaluated samples source=0, contiguous                                                                              |
 |               | ]                                                                                                                          |
-|               |               SeriesRepartitionExec: outputs=4, input_partitions=1                                                         |
 |               |                 MergeScanExec: REDACTED
 |               |                                                                                                                            |
 +---------------+----------------------------------------------------------------------------------------------------------------------------+
@@ -372,12 +372,12 @@ SELECT count(*) as host1_points FROM host_metrics;
 |               |   AggregateExec: mode=Final, gby=[], aggr=[count(host_metrics.ts) as count(Int64(1))]                                                             |
 |               |     CoalescePartitionsExec                                                                                                                        |
 |               |       AggregateExec: mode=Partial, gby=[], aggr=[count(host_metrics.ts) as count(Int64(1))]                                                       |
-|               |         ProjectionExec: expr=[ts@0 as ts]                                                                                                         |
-|               |           FusedSeriesExec                                                                                                                         |
+|               |         RepartitionExec: REDACTED
+|               |           ProjectionExec: expr=[ts@0 as ts]                                                                                                       |
+|               |             FusedSeriesExec                                                                                                                       |
 |               | native_tree=[                                                                                                                                     |
 |               | Input: evaluated samples source=0, contiguous                                                                                                     |
 |               | ]                                                                                                                                                 |
-|               |             SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                  |
 |               |               MergeScanExec: REDACTED
 |               |                                                                                                                                                   |
 +---------------+---------------------------------------------------------------------------------------------------------------------------------------------------+
@@ -423,11 +423,11 @@ SELECT host_metrics.ts, host_metrics.host FROM host_metrics;
 |               |   TableScan: labels, partial_filters=[host = Utf8("host1"), ts > TimestampMillisecond(-300000, None) AND ts <= TimestampMillisecond(40000, None)] |
 |               | ]]                                                                                                                                                |
 | physical_plan | ProjectionExec: expr=[ts@0 as ts, CAST(host@2 AS Dictionary(UInt32, Utf8)) as host]                                                               |
-|               |   FusedSeriesExec                                                                                                                                 |
+|               |   RepartitionExec: REDACTED
+|               |     FusedSeriesExec                                                                                                                               |
 |               | native_tree=[                                                                                                                                     |
 |               | Input: evaluated samples source=0, contiguous                                                                                                     |
 |               | ]                                                                                                                                                 |
-|               |     SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                          |
 |               |       MergeScanExec: REDACTED
 |               |                                                                                                                                                   |
 +---------------+---------------------------------------------------------------------------------------------------------------------------------------------------+
@@ -513,16 +513,14 @@ LIMIT 3;
 |               | native_tree=[                                                                                                                                     |
 |               | Input: evaluated samples source=0, contiguous                                                                                                     |
 |               | ]                                                                                                                                                 |
-|               |                 SeriesRepartitionExec: outputs=4, input_partitions=1                                                                              |
-|               |                   MergeScanExec: REDACTED
+|               |                 MergeScanExec: REDACTED
 |               |           RepartitionExec: REDACTED
 |               |             ProjectionExec: expr=[ts@0 as ts, labels{host="host2"}@1 as cpu]                                                                      |
 |               |               FusedSeriesExec                                                                                                                     |
 |               | native_tree=[                                                                                                                                     |
 |               | Input: evaluated samples source=0, contiguous                                                                                                     |
 |               | ]                                                                                                                                                 |
-|               |                 SeriesRepartitionExec: outputs=4, input_partitions=1                                                                              |
-|               |                   MergeScanExec: REDACTED
+|               |                 MergeScanExec: REDACTED
 |               |                                                                                                                                                   |
 +---------------+---------------------------------------------------------------------------------------------------------------------------------------------------+
 
@@ -572,12 +570,12 @@ SELECT min(val) as min_computed, max(val) as max_computed FROM computed;
 |               |   AggregateExec: mode=Final, gby=[], aggr=[min(computed.val), max(computed.val)]                                            |
 |               |     CoalescePartitionsExec                                                                                                  |
 |               |       AggregateExec: mode=Partial, gby=[], aggr=[min(computed.val), max(computed.val)]                                      |
-|               |         ProjectionExec: expr=[metric * 2 + 1@1 as val]                                                                      |
-|               |           FusedSeriesExec                                                                                                   |
+|               |         RepartitionExec: REDACTED
+|               |           ProjectionExec: expr=[metric * 2 + 1@1 as val]                                                                    |
+|               |             FusedSeriesExec                                                                                                 |
 |               | native_tree=[                                                                                                               |
 |               | Input: evaluated samples source=0, contiguous                                                                               |
 |               | ]                                                                                                                           |
-|               |             SeriesRepartitionExec: outputs=4, input_partitions=1                                                            |
 |               |               MergeScanExec: REDACTED
 |               |                                                                                                                             |
 +---------------+-----------------------------------------------------------------------------------------------------------------------------+
@@ -637,15 +635,14 @@ ORDER BY ts;
 |               | ]]                                                                                                                                                                                                                                                                                                                                                                          |
 | physical_plan | ProjectionExec: expr=[ts@0 as ts, val@1 as val, lag(tql_base.val,Int64(1)) ORDER BY [tql_base.ts ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW@2 as prev_value]                                                                                                                                                                                         |
 |               |   BoundedWindowAggExec: wdw=[lag(tql_base.val,Int64(1)) ORDER BY [tql_base.ts ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW: Field { "lag(tql_base.val,Int64(1)) ORDER BY [tql_base.ts ASC NULLS LAST] RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW": nullable Float64 }, frame: RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW], mode=[Sorted] |
-|               |     SortPreservingMergeExec: [ts@0 ASC NULLS LAST]                                                                                                                                                                                                                                                                                                                          |
-|               |       SortExec: expr=[ts@0 ASC NULLS LAST], preserve_REDACTED
-|               |         ProjectionExec: expr=[ts@0 as ts, metric@1 as val]                                                                                                                                                                                                                                                                                                                  |
-|               |           FusedSeriesExec                                                                                                                                                                                                                                                                                                                                                   |
+|               |     SortExec: expr=[ts@0 ASC NULLS LAST], preserve_REDACTED
+|               |       ProjectionExec: expr=[ts@0 as ts, metric@1 as val]                                                                                                                                                                                                                                                                                                                    |
+|               |         FusedSeriesExec                                                                                                                                                                                                                                                                                                                                                     |
 |               | native_tree=[                                                                                                                                                                                                                                                                                                                                                               |
 |               | Input: evaluated samples source=0, contiguous                                                                                                                                                                                                                                                                                                                               |
 |               | ]                                                                                                                                                                                                                                                                                                                                                                           |
-|               |             SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                                                                                                                                                                                                                                            |
-|               |               MergeScanExec: REDACTED
+|               |           CooperativeExec                                                                                                                                                                                                                                                                                                                                                   |
+|               |             MergeScanExec: REDACTED
 |               |                                                                                                                                                                                                                                                                                                                                                                             |
 +---------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
 
@@ -703,12 +700,12 @@ HAVING count(*) > 1;
 |               |     AggregateExec: mode=FinalPartitioned, gby=[date_trunc(Utf8("minute"),tql_grouped.ts)@0 as date_trunc(Utf8("minute"),tql_grouped.ts)], aggr=[count(tql_grouped.ts) as count(Int64(1))] |
 |               |       RepartitionExec: REDACTED
 |               |         AggregateExec: mode=Partial, gby=[date_trunc(minute, ts@0) as date_trunc(Utf8("minute"),tql_grouped.ts)], aggr=[count(tql_grouped.ts) as count(Int64(1))]                         |
-|               |           ProjectionExec: expr=[ts@0 as ts]                                                                                                                                               |
-|               |             FusedSeriesExec                                                                                                                                                               |
+|               |           RepartitionExec: REDACTED
+|               |             ProjectionExec: expr=[ts@0 as ts]                                                                                                                                             |
+|               |               FusedSeriesExec                                                                                                                                                             |
 |               | native_tree=[                                                                                                                                                                             |
 |               | Input: evaluated samples source=0, contiguous                                                                                                                                             |
 |               | ]                                                                                                                                                                                         |
-|               |               SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                                                        |
 |               |                 MergeScanExec: REDACTED
 |               |                                                                                                                                                                                           |
 +---------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
@@ -786,14 +783,14 @@ SELECT 'host2' as source, ts, cpu FROM host2_data;
 |               | native_tree=[                                                                                                                                     |
 |               | Input: evaluated samples source=0, contiguous                                                                                                     |
 |               | ]                                                                                                                                                 |
-|               |       SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                        |
+|               |       CooperativeExec                                                                                                                             |
 |               |         MergeScanExec: REDACTED
 |               |   ProjectionExec: expr=[host2 as source, ts@0 as ts, labels{host="host2"}@1 as cpu]                                                               |
 |               |     FusedSeriesExec                                                                                                                               |
 |               | native_tree=[                                                                                                                                     |
 |               | Input: evaluated samples source=0, contiguous                                                                                                     |
 |               | ]                                                                                                                                                 |
-|               |       SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                        |
+|               |       CooperativeExec                                                                                                                             |
 |               |         MergeScanExec: REDACTED
 |               |                                                                                                                                                   |
 +---------------+---------------------------------------------------------------------------------------------------------------------------------------------------+
@@ -861,12 +858,12 @@ SELECT count(*) as high_values FROM final;
 |               |     CoalescePartitionsExec                                                                                                  |
 |               |       AggregateExec: mode=Partial, gby=[], aggr=[count(final.ts) as count(Int64(1))]                                        |
 |               |         FilterExec: metric@1 > 0 AND metric@1 * 100 > 200, projection=[ts@0]                                                |
-|               |           ProjectionExec: expr=[ts@0 as ts, metric@1 as metric]                                                             |
-|               |             FusedSeriesExec                                                                                                 |
+|               |           RepartitionExec: REDACTED
+|               |             ProjectionExec: expr=[ts@0 as ts, metric@1 as metric]                                                           |
+|               |               FusedSeriesExec                                                                                               |
 |               | native_tree=[                                                                                                               |
 |               | Input: evaluated samples source=0, contiguous                                                                               |
 |               | ]                                                                                                                           |
-|               |               SeriesRepartitionExec: outputs=4, input_partitions=1                                                          |
 |               |                 MergeScanExec: REDACTED
 |               |                                                                                                                             |
 +---------------+-----------------------------------------------------------------------------------------------------------------------------+
@@ -911,7 +908,7 @@ SELECT * FROM time_shifted;
 |               | native_tree=[                                                                                                                |
 |               | Input: evaluated samples source=0, contiguous                                                                                |
 |               | ]                                                                                                                            |
-|               |     SeriesRepartitionExec: outputs=4, input_partitions=1                                                                     |
+|               |     CooperativeExec                                                                                                          |
 |               |       MergeScanExec: REDACTED
 |               |                                                                                                                              |
 +---------------+------------------------------------------------------------------------------------------------------------------------------+
@@ -989,11 +986,11 @@ LIMIT 5;
 |               |       HashJoinExec: mode=Partitioned, join_type=Inner, on=[(date_trunc(Utf8("second"),t.ts)@2, date_trunc(Utf8("second"),l.ts)@2)], projection=[ts@0, cpu@1, host@4] |
 |               |         RepartitionExec: REDACTED
 |               |           ProjectionExec: expr=[ts@0 as ts, CAST(host@2 AS Dictionary(UInt32, Utf8)) as cpu, date_trunc(second, ts@0) as date_trunc(Utf8("second"),t.ts)]            |
-|               |             FusedSeriesExec                                                                                                                                          |
+|               |             RepartitionExec: REDACTED
+|               |               FusedSeriesExec                                                                                                                                        |
 |               | native_tree=[                                                                                                                                                        |
 |               | Input: evaluated samples source=0, contiguous                                                                                                                        |
 |               | ]                                                                                                                                                                    |
-|               |               SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                                   |
 |               |                 MergeScanExec: REDACTED
 |               |         RepartitionExec: REDACTED
 |               |           ProjectionExec: expr=[ts@0 as ts, host@1 as host, date_trunc(second, ts@0) as date_trunc(Utf8("second"),l.ts)]                                             |
@@ -1074,13 +1071,14 @@ LIMIT 5;
 |               |     ProjectionExec: expr=[ts@0 as ts, cpu@1 as avg_value, host@2 as host]                                                                                            |
 |               |       HashJoinExec: mode=Partitioned, join_type=Inner, on=[(date_trunc(Utf8("second"),t.ts)@2, date_trunc(Utf8("second"),l.ts)@2)], projection=[ts@1, cpu@0, host@4] |
 |               |         RepartitionExec: REDACTED
-|               |           ProjectionExec: expr=[avg_over_time(labels[30s])@1 as cpu, ts@0 as ts, date_trunc(second, ts@0) as date_trunc(Utf8("second"),t.ts)]                        |
-|               |             FusedSeriesExec                                                                                                                                          |
+|               |           ProjectionExec: expr=[cpu@0 as cpu, ts@1 as ts, date_trunc(second, ts@1) as date_trunc(Utf8("second"),t.ts)]                                               |
+|               |             RepartitionExec: REDACTED
+|               |               ProjectionExec: expr=[avg_over_time(labels[30s])@1 as cpu, ts@0 as ts]                                                                                 |
+|               |                 FusedSeriesExec                                                                                                                                      |
 |               | native_tree=[                                                                                                                                                        |
 |               | Input: evaluated samples source=0, contiguous                                                                                                                        |
 |               | ]                                                                                                                                                                    |
-|               |               SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                                   |
-|               |                 MergeScanExec: REDACTED
+|               |                   MergeScanExec: REDACTED
 |               |         RepartitionExec: REDACTED
 |               |           ProjectionExec: expr=[ts@0 as ts, host@1 as host, date_trunc(second, ts@0) as date_trunc(Utf8("second"),l.ts)]                                             |
 |               |             RepartitionExec: REDACTED
@@ -1164,12 +1162,12 @@ SELECT count(*) FROM tql_lookback;
 |               |   AggregateExec: mode=Final, gby=[], aggr=[count(tql_lookback.ts) as count(Int64(1))]                                      |
 |               |     CoalescePartitionsExec                                                                                                 |
 |               |       AggregateExec: mode=Partial, gby=[], aggr=[count(tql_lookback.ts) as count(Int64(1))]                                |
-|               |         ProjectionExec: expr=[ts@0 as ts]                                                                                  |
-|               |           FusedSeriesExec                                                                                                  |
+|               |         RepartitionExec: REDACTED
+|               |           ProjectionExec: expr=[ts@0 as ts]                                                                                |
+|               |             FusedSeriesExec                                                                                                |
 |               | native_tree=[                                                                                                              |
 |               | Input: evaluated samples source=0, contiguous                                                                              |
 |               | ]                                                                                                                          |
-|               |             SeriesRepartitionExec: outputs=4, input_partitions=1                                                           |
 |               |               MergeScanExec: REDACTED
 |               |                                                                                                                            |
 +---------------+----------------------------------------------------------------------------------------------------------------------------+

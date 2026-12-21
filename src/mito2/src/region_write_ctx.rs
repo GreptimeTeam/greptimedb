@@ -21,6 +21,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use snafu::ResultExt;
 use store_api::logstore::LogStore;
 use store_api::logstore::provider::Provider;
+use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{RegionId, SequenceNumber};
 
 use crate::error::{Error, Result, UnexpectedSnafu, WriteGroupSnafu};
@@ -28,6 +29,7 @@ use crate::memtable::KeyValues;
 use crate::memtable::bulk::part::BulkPart;
 use crate::metrics;
 use crate::region::MitoRegionRef;
+use crate::region::options::MergeMode;
 use crate::region::version::{VersionControlData, VersionControlRef, VersionRef};
 use crate::request::OptionOutputTx;
 use crate::wal::{EntryId, WalWriter};
@@ -328,8 +330,12 @@ impl RegionWriteCtx {
             .written_bytes
             .as_ref()
             .map(|_| mutable_memtable.decoded_bytes());
-        self.write_mutations().await;
-        self.write_bulk().await;
+        if self.needs_sequence_order() {
+            self.write_in_sequence_order().await;
+        } else {
+            self.write_mutations().await;
+            self.write_bulk().await;
+        }
         if let (Some(written_bytes), Some(prev_decoded_bytes)) =
             (&self.written_bytes, prev_decoded_bytes)
         {
@@ -348,6 +354,79 @@ impl RegionWriteCtx {
                 || self.version.options.skip_wal)
     }
 
+    /// Returns whether the writes must enter the memtables one by one, in sequence order.
+    ///
+    /// A bulk memtable can merge the parts it holds at any time. With `last_non_null`, merging the
+    /// writes before and after a missing one gives an older value the later sequence, which hides
+    /// the value of the missing write.
+    fn needs_sequence_order(&self) -> bool {
+        let num_writes =
+            self.wal_entry.mutations.len() + self.memtable_mutations.len() + self.bulk_parts.len();
+        self.version.options.merge_mode() == MergeMode::LastNonNull && num_writes > 1
+    }
+
+    /// Consumes mutations and bulk parts and writes them into mutable memtables one by one.
+    async fn write_in_sequence_order(&mut self) {
+        #[cfg(test)]
+        if !self.bulk_parts.is_empty() {
+            test_hooks::pause_before_bulk_install(self.region_id, &self.version_control).await;
+        }
+        let only_bulk = self.wal_entry.mutations.is_empty() && self.memtable_mutations.is_empty();
+        let stage = if only_bulk {
+            "write_bulk"
+        } else {
+            "write_in_sequence_order"
+        };
+        let _timer = metrics::REGION_WORKER_HANDLE_WRITE_ELAPSED
+            .with_label_values(&[stage])
+            .start_timer();
+
+        enum Write {
+            Mutation(KeyValues),
+            Bulk(BulkPart),
+        }
+
+        let mutations = take_mutations(
+            &self.version.metadata,
+            &mut self.wal_entry.mutations,
+            &mut self.wal_notifiers,
+            &mut self.memtable_mutations,
+        )
+        .map(|(notify, kvs)| (kvs.mutation.sequence, notify, Write::Mutation(kvs)));
+        let bulk_parts = self
+            .bulk_parts
+            .drain(..)
+            .zip(&mut self.bulk_notifiers)
+            .map(|(part, notify)| (part.sequence, notify, Write::Bulk(part)));
+        let mut writes = mutations.chain(bulk_parts).collect::<Vec<_>>();
+        writes.sort_by_key(|(sequence, ..)| *sequence);
+
+        let (notifiers, writes): (Vec<_>, Vec<_>) = writes
+            .into_iter()
+            .map(|(_, notify, write)| (notify, write))
+            .unzip();
+        let mutable = self.version.memtables.mutable.clone();
+        // Returns the number of put rows that `push_mutation` has not counted.
+        let write_one = move |write| match write {
+            Write::Mutation(kvs) => mutable.write(&kvs).map(|_| 0),
+            Write::Bulk(part) => {
+                let num_rows = part.num_rows();
+                mutable.write_bulk(part).map(|_| num_rows)
+            }
+        };
+        let results = common_runtime::spawn_blocking_global(move || {
+            writes.into_iter().map(write_one).collect::<Vec<_>>()
+        })
+        .await
+        .unwrap();
+        for (notify, result) in notifiers.into_iter().zip(results) {
+            match result {
+                Ok(num_rows) => self.put_num += num_rows,
+                Err(err) => notify.err = Some(Arc::new(err)),
+            }
+        }
+    }
+
     /// Consumes mutations and writes them into mutable memtables.
     async fn write_mutations(&mut self) {
         debug_assert_eq!(self.wal_notifiers.len(), self.wal_entry.mutations.len());
@@ -358,20 +437,13 @@ impl RegionWriteCtx {
 
         let mutable_memtable = self.version.memtables.mutable.clone();
 
-        let mut mutations = mem::take(&mut self.wal_entry.mutations)
-            .into_iter()
-            .zip(&mut self.wal_notifiers)
-            .chain(
-                self.memtable_mutations
-                    .iter_mut()
-                    // Keep notifiers in the context until all writes complete.
-                    .map(|(mutation, notify)| (mem::take(mutation), notify)),
-            )
-            .filter_map(|(mutation, notify)| {
-                let kvs = KeyValues::new(&self.version.metadata, mutation)?;
-                Some((notify, kvs))
-            })
-            .collect::<Vec<_>>();
+        let mut mutations = take_mutations(
+            &self.version.metadata,
+            &mut self.wal_entry.mutations,
+            &mut self.wal_notifiers,
+            &mut self.memtable_mutations,
+        )
+        .collect::<Vec<_>>();
 
         if mutations.len() == 1 {
             if let Err(err) = mutable_memtable.write(&mutations[0].1) {
@@ -486,9 +558,8 @@ impl RegionWriteCtx {
     }
 
     /// Publishes the assigned sequences and entry id to the region's committed
-    /// watermark. Only call after both [`write_mutations`](Self::write_mutations)
-    /// and [`write_bulk`](Self::write_bulk) have completed; a failed context
-    /// must not publish.
+    /// watermark. Only call after all memtable writes have completed; a failed
+    /// context must not publish.
     fn publish_sequence_and_entry_id(&self) {
         if self.failed {
             return;
@@ -501,6 +572,25 @@ impl RegionWriteCtx {
             self.version_control.set_entry_id(self.next_entry_id - 1);
         }
     }
+}
+
+/// Takes the mutations out of the context and extracts their key values. The notifiers stay in the
+/// context until all writes complete.
+fn take_mutations<'a>(
+    metadata: &'a RegionMetadataRef,
+    wal_mutations: &mut Vec<Mutation>,
+    wal_notifiers: &'a mut [WriteNotify],
+    memtable_mutations: &'a mut [(Mutation, WriteNotify)],
+) -> impl Iterator<Item = (&'a mut WriteNotify, KeyValues)> + use<'a> {
+    mem::take(wal_mutations)
+        .into_iter()
+        .zip(wal_notifiers)
+        .chain(
+            memtable_mutations
+                .iter_mut()
+                .map(|(mutation, notify)| (mem::take(mutation), notify)),
+        )
+        .filter_map(|(mutation, notify)| Some((notify, KeyValues::new(metadata, mutation)?)))
 }
 
 /// Test-only hooks to make write ordering races deterministic.
@@ -628,8 +718,11 @@ mod tests {
     use std::sync::Arc;
 
     use common_recordbatch::DfRecordBatch;
-    use datatypes::arrow::array::{ArrayRef, TimestampMillisecondArray};
-    use datatypes::arrow::datatypes::{DataType, Field, Schema};
+    use datatypes::arrow::array::{
+        ArrayRef, AsArray, Float64Array, Int64Array, StringArray, TimestampMillisecondArray,
+        UInt32Array,
+    };
+    use datatypes::arrow::datatypes::{DataType, Field, Float64Type, Schema};
     use prost::Message;
     use store_api::logstore::provider::Provider;
     use tokio::sync::oneshot;
@@ -637,7 +730,13 @@ mod tests {
     use super::*;
     use crate::error::UnexpectedSnafu;
     use crate::memtable::bulk::part::BulkPart;
+    use crate::memtable::bulk::{BulkMemtable, BulkMemtableConfig};
+    use crate::memtable::time_partition::TimePartitions;
     use crate::memtable::time_series::TimeSeriesMemtableBuilder;
+    use crate::memtable::{MemtableBuilder, MemtableId, MemtableRef, RangesOptions};
+    use crate::region::options::RegionOptions;
+    use crate::region::version::{VersionBuilder, VersionControl};
+    use crate::test_util::memtable_util::{build_key_values_with_ts_seq_values, metadata_for_test};
     use crate::test_util::version_util::VersionControlBuilder;
 
     #[test]
@@ -1211,5 +1310,199 @@ mod tests {
         ctx.write_memtables().await;
         assert_eq!(vc.committed_sequence(), 0);
         assert_eq!(vc.current().last_sequence, 100);
+    }
+
+    /// Builds `last_non_null` bulk memtables that merge their parts during a write once they have
+    /// two.
+    #[derive(Debug)]
+    struct MergingMemtableBuilder;
+
+    impl MemtableBuilder for MergingMemtableBuilder {
+        fn build(&self, id: MemtableId, metadata: &RegionMetadataRef) -> MemtableRef {
+            let config = BulkMemtableConfig {
+                merge_threshold: 2,
+                encode_row_threshold: 1024,
+                encode_bytes_threshold: 1024 * 1024,
+                max_merge_groups: 1,
+            };
+            let mode = MergeMode::LastNonNull;
+            let memtable = BulkMemtable::new(id, config, metadata.clone(), None, None, false, mode);
+            memtable.set_unordered_part_threshold(0);
+            Arc::new(memtable)
+        }
+
+        fn use_bulk_insert(&self, _metadata: &RegionMetadataRef) -> bool {
+            true
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Via {
+        Wal,
+        SkipWal,
+        Bulk,
+    }
+
+    fn new_last_non_null_region() -> VersionControlRef {
+        let metadata = metadata_for_test();
+        let builder = Arc::new(MergingMemtableBuilder);
+        let mutable = TimePartitions::new(metadata.clone(), builder, 0, None);
+        let options = RegionOptions {
+            merge_mode: Some(MergeMode::LastNonNull),
+            ..Default::default()
+        };
+        let version = VersionBuilder::new(metadata, mutable)
+            .options(options)
+            .build();
+        Arc::new(VersionControl::new(version))
+    }
+
+    fn new_write_ctx(region: &VersionControlRef) -> RegionWriteCtx {
+        let region_id = region.current().version.metadata.region_id;
+        RegionWriteCtx::new(
+            region_id,
+            region,
+            Provider::raft_engine_provider(region_id.as_u64()),
+            None,
+            WriteSource::Request,
+        )
+    }
+
+    /// Adds a write that sets the field `v1` of the rows at `timestamps` to `value`.
+    fn push_value(
+        ctx: &mut RegionWriteCtx,
+        via: Via,
+        timestamps: &[i64],
+        value: Option<f64>,
+    ) -> oneshot::Receiver<Result<usize>> {
+        let num_rows = timestamps.len();
+        let ts = timestamps.iter().copied();
+        let (tx, rx) = oneshot::channel();
+        let tx = OptionOutputTx::from(tx);
+        if let Via::Bulk = via {
+            let columns: [(&str, ArrayRef); 5] = [
+                ("k0", Arc::new(StringArray::from(vec!["a"; num_rows]))),
+                ("k1", Arc::new(UInt32Array::from(vec![0; num_rows]))),
+                (
+                    "ts",
+                    Arc::new(TimestampMillisecondArray::from_iter_values(ts)),
+                ),
+                ("v0", Arc::new(Int64Array::from(vec![0; num_rows]))),
+                ("v1", Arc::new(Float64Array::from(vec![value; num_rows]))),
+            ];
+            let part = BulkPart {
+                batch: DfRecordBatch::try_from_iter(columns).unwrap(),
+                min_timestamp: timestamps[0],
+                max_timestamp: timestamps[num_rows - 1],
+                sequence: 0,
+                min_sequence: 0,
+                timestamp_index: 2,
+                raw_data: None,
+            };
+            assert!(ctx.push_bulk(tx, part, None, false));
+        } else {
+            let values = std::iter::repeat_n(value, num_rows);
+            let metadata = &ctx.version.metadata;
+            let kvs = build_key_values_with_ts_seq_values(metadata, "a".into(), 0, ts, values, 0);
+            let (put, skip_wal) = (OpType::Put as i32, matches!(via, Via::SkipWal));
+            ctx.push_mutation(put, kvs.mutation.rows, None, tx, None, skip_wal);
+        }
+        rx
+    }
+
+    /// Returns the field `v1` of each row in the memtable, in the order of the timestamps.
+    fn merged_values(ctx: &RegionWriteCtx) -> Vec<Option<f64>> {
+        let memtable = &ctx.version.memtables.list_memtables()[0];
+        let ranges = memtable.ranges(None, RangesOptions::default()).unwrap();
+        assert_eq!(1, ranges.ranges.len());
+        let batches = ranges.ranges[&0]
+            .build_record_batch_iter(None, None)
+            .unwrap();
+        let mut values = Vec::new();
+        for batch in batches {
+            let batch = batch.unwrap();
+            let v1 = batch.column_by_name("v1").unwrap();
+            values.extend(v1.as_primitive::<Float64Type>());
+        }
+        values
+    }
+
+    /// A merge must not combine the writes before and after one that is still missing.
+    #[tokio::test]
+    async fn test_last_non_null_writes_keep_sequence_order() {
+        for vias in [
+            &[Via::Wal, Via::Wal, Via::Wal][..],
+            &[Via::Wal, Via::SkipWal, Via::Wal],
+            &[Via::SkipWal, Via::Wal, Via::SkipWal],
+            &[Via::Wal, Via::Bulk, Via::Wal],
+            &[Via::Bulk, Via::Wal, Via::Bulk],
+            &[Via::Bulk, Via::Bulk, Via::Bulk],
+            &[Via::SkipWal, Via::Wal],
+            &[Via::Bulk, Via::Wal],
+        ] {
+            let region = new_last_non_null_region();
+            let mut ctx = new_write_ctx(&region);
+            let _waiter = push_value(&mut ctx, Via::Wal, &[0], Some(0.0));
+            ctx.write_memtables().await;
+            assert_eq!([Some(0.0)], merged_values(&ctx)[..]);
+
+            let mut ctx = new_write_ctx(&region);
+            // The last write leaves the field null.
+            let mut waiters = Vec::new();
+            for (i, via) in vias.iter().enumerate() {
+                let value = (i + 1 < vias.len()).then_some(i as f64 + 1.0);
+                waiters.push(push_value(&mut ctx, *via, &[0], value));
+            }
+            ctx.write_memtables().await;
+            let expected = Some(vias.len() as f64 - 1.0);
+            assert_eq!([expected], merged_values(&ctx)[..], "{vias:?}");
+            assert_eq!(vias.len(), ctx.put_num);
+            assert_eq!(vias.len() as u64 + 1, region.committed_sequence());
+            drop(ctx);
+            for waiter in waiters {
+                assert_eq!(1, waiter.await.unwrap().unwrap());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_failed_last_non_null_write_leaves_the_others() {
+        let mut ctx = new_write_ctx(&new_last_non_null_region());
+        let waiters = [
+            (Via::Wal, &[0][..], 1.0),
+            // Fails, as no time partition can hold the timestamp.
+            (Via::Bulk, &[i64::MAX], 2.0),
+            (Via::Wal, &[1], 3.0),
+            (Via::Wal, &[0], 4.0),
+            (Via::Bulk, &[0, 2], 5.0),
+        ]
+        .map(|(via, ts, value)| push_value(&mut ctx, via, ts, Some(value)));
+        // The fourth write fails, as `k0` is a string.
+        let rows = ctx.wal_entry.mutations[2].rows.as_mut().unwrap();
+        rows.rows[0].values[0] = crate::test_util::ts_ms_value(0);
+
+        ctx.write_memtables().await;
+        assert_eq!([Some(5.0), Some(3.0), Some(5.0)], merged_values(&ctx)[..]);
+        // Mutations are counted when they enter the context, also the failed one.
+        assert_eq!(5, ctx.put_num);
+        drop(ctx);
+        let mut written = Vec::new();
+        for waiter in waiters {
+            written.push(waiter.await.unwrap().ok());
+        }
+        assert_eq!([Some(1), None, Some(1), None, Some(2)], written[..]);
+    }
+
+    #[test]
+    fn test_only_last_non_null_batches_need_sequence_order() {
+        for via in [Via::Wal, Via::SkipWal, Via::Bulk] {
+            let mut ctx = new_write_ctx(&new_last_non_null_region());
+            let _first = push_value(&mut ctx, via, &[0], None);
+            assert!(!ctx.needs_sequence_order(), "{via:?}");
+            let _second = push_value(&mut ctx, via, &[0], None);
+            assert!(ctx.needs_sequence_order(), "{via:?}");
+            Arc::make_mut(&mut ctx.version).options.merge_mode = Some(MergeMode::LastRow);
+            assert!(!ctx.needs_sequence_order(), "{via:?}");
+        }
     }
 }

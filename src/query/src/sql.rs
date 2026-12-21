@@ -423,7 +423,7 @@ pub async fn show_columns_dataframe(
     query_ctx: QueryContextRef,
 ) -> Result<DataFrame> {
     let schema_name = if let Some(database) = &stmt.database {
-        database.clone()
+        database.value.clone()
     } else {
         query_ctx.current_schema()
     };
@@ -454,7 +454,7 @@ pub async fn show_columns_dataframe(
     };
 
     let filters = vec![
-        col(columns::TABLE_NAME).eq(lit(&stmt.table)),
+        col(columns::TABLE_NAME).eq(lit(&stmt.table.value)),
         col(columns::TABLE_SCHEMA).eq(lit(schema_name.clone())),
         col(columns::TABLE_CATALOG).eq(lit(query_ctx.current_catalog())),
     ];
@@ -495,7 +495,7 @@ pub async fn show_index_dataframe(
     query_ctx: QueryContextRef,
 ) -> Result<DataFrame> {
     let schema_name = if let Some(database) = &stmt.database {
-        database.clone()
+        database.value.clone()
     } else {
         query_ctx.current_schema()
     };
@@ -537,7 +537,7 @@ pub async fn show_index_dataframe(
     ];
 
     let filters = vec![
-        col(statistics::TABLE_NAME).eq(lit(&stmt.table)),
+        col(statistics::TABLE_NAME).eq(lit(&stmt.table.value)),
         col(statistics::TABLE_SCHEMA).eq(lit(schema_name.clone())),
     ];
     let like_field = None;
@@ -580,13 +580,13 @@ pub async fn show_region_dataframe(
     query_ctx: QueryContextRef,
 ) -> Result<DataFrame> {
     let schema_name = if let Some(database) = &stmt.database {
-        database.clone()
+        database.value.clone()
     } else {
         query_ctx.current_schema()
     };
 
     let filters = vec![
-        col(region_peers::TABLE_NAME).eq(lit(&stmt.table)),
+        col(region_peers::TABLE_NAME).eq(lit(&stmt.table.value)),
         col(region_peers::TABLE_SCHEMA).eq(lit(schema_name.clone())),
         col(region_peers::TABLE_CATALOG).eq(lit(query_ctx.current_catalog())),
     ];
@@ -637,7 +637,7 @@ pub async fn show_tables_dataframe(
     query_ctx: QueryContextRef,
 ) -> Result<DataFrame> {
     let schema_name = if let Some(database) = &stmt.database {
-        database.clone()
+        database.value.clone()
     } else {
         query_ctx.current_schema()
     };
@@ -705,7 +705,7 @@ pub async fn show_table_status_dataframe(
     query_ctx: QueryContextRef,
 ) -> Result<DataFrame> {
     let schema_name = if let Some(database) = &stmt.database {
-        database.clone()
+        database.value.clone()
     } else {
         query_ctx.current_schema()
     };
@@ -848,19 +848,23 @@ pub async fn show_charsets_dataframe(
     .await
 }
 
-/// Shows one supported query optimizer option, returning `None` for legacy SHOW handling.
-pub fn show_query_option(
-    stmt: ShowVariables,
+/// Resolves the value `SHOW <name>` would report for a supported query option.
+///
+/// Returns `Ok(None)` when `name` is not a query option at all, so callers can
+/// fall through to the legacy `SHOW` handling. The value comes from the
+/// engine's effective configuration, so an option the session never set reports
+/// the engine default rather than nothing.
+pub fn effective_query_option_value(
+    name: &str,
     query_ctx: QueryContextRef,
     engine: &dyn crate::QueryEngine,
-) -> Result<Option<Output>> {
-    let name = sql::ast::object_name_to_string_unquoted(&stmt.variable);
-    let Some(canonical) = session::query_options::canonical_query_option_name(&name) else {
+) -> Result<Option<String>> {
+    let Some(canonical) = session::query_options::canonical_query_option_name(name) else {
         if name.to_ascii_lowercase().starts_with("query.")
             || name.to_ascii_lowercase().starts_with("datafusion.")
         {
             session::query_options::parse_query_option(
-                &name,
+                name,
                 "",
                 session::query_options::MAX_PUBLIC_PARALLELISM,
             )
@@ -873,8 +877,25 @@ pub fn show_query_option(
         }
         return Ok(None);
     };
-    let context = engine.engine_context(query_ctx.clone())?;
-    let value = match canonical.as_str() {
+    let context = engine.engine_context(query_ctx)?;
+    query_option_value(&context, &canonical).map(Some)
+}
+
+/// Resolves every option `information_schema.session_variables` reports, in
+/// report order, sharing one engine context.
+pub fn reported_query_option_values(
+    query_ctx: QueryContextRef,
+    engine: &dyn crate::QueryEngine,
+) -> Result<Vec<(&'static str, String)>> {
+    let context = engine.engine_context(query_ctx)?;
+    session::query_options::reported_query_options()
+        .map(|name| Ok((name, query_option_value(&context, name)?)))
+        .collect()
+}
+
+/// Reads a canonical query option's effective value from `context`.
+fn query_option_value(context: &crate::QueryEngineContext, canonical: &str) -> Result<String> {
+    let value = match canonical {
         "query.allow_query_fallback" => context
             .state()
             .config_options()
@@ -942,8 +963,21 @@ pub fn show_query_option(
                 .build()
             })?,
     };
+    Ok(value)
+}
+
+/// Shows one supported query optimizer option, returning `None` for legacy SHOW handling.
+pub fn show_query_option(
+    stmt: ShowVariables,
+    query_ctx: QueryContextRef,
+    engine: &dyn crate::QueryEngine,
+) -> Result<Option<Output>> {
+    let name = sql::ast::object_name_to_string_unquoted(&stmt.variable);
+    let Some(value) = effective_query_option_value(&name, query_ctx, engine)? else {
+        return Ok(None);
+    };
     let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
-        name.clone(),
+        name,
         ConcreteDataType::string_datatype(),
         false,
     )]));
@@ -1188,7 +1222,7 @@ pub async fn show_views_dataframe(
     query_ctx: QueryContextRef,
 ) -> Result<DataFrame> {
     let schema_name = if let Some(database) = &stmt.database {
-        database.clone()
+        database.value.clone()
     } else {
         query_ctx.current_schema()
     };

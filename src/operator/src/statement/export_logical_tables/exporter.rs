@@ -37,7 +37,7 @@
 //! The export waits for others to release batch memory only after it has encoded or
 //! spilled all of its own buffers. See [`ExportMemory`] for the other pools.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::task::Poll;
 use std::vec;
@@ -51,7 +51,7 @@ use common_telemetry::warn;
 use datafusion::execution::DiskManager;
 use datafusion_common::config::SpillCompression;
 use futures::StreamExt;
-use futures::stream::FuturesUnordered;
+use futures::stream::{FuturesOrdered, FuturesUnordered};
 use parking_lot::Mutex;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME as TABLE_ID;
@@ -60,7 +60,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{self, Result};
-use crate::statement::export_logical_tables::demux::{PartitionDemuxer, RowGroupSize, TableRows};
+use crate::statement::export_logical_tables::demux::{
+    DemuxedBatch, PartitionDemuxer, RowGroupSize, TableRows,
+};
 use crate::statement::export_logical_tables::memory::{
     ChargedBatch, CompletedRowGroup, EncodeEstimate, EncodeInput, EncodeJob, EncodeReservation,
     ExportMemory, OutputBufferCharge, RowGroupEncoderPool, SharedBatchPermit, batch_memory_size,
@@ -174,6 +176,12 @@ pub(crate) struct TableExporter {
     retiring_buckets: Vec<Arc<SpillBucket>>,
     /// Deletions of retired buckets.
     deletions: FuturesUnordered<JoinHandle<()>>,
+    /// Splits of scan batches, with the table watermark of the scan after each batch.
+    splits: FuturesOrdered<JoinHandle<Result<(DemuxedBatch, TableId)>>>,
+    /// The scan has returned all rows of the tables below.
+    watermark: TableId,
+    /// Tables that have no rows so far.
+    empty: BTreeSet<TableId>,
     /// Tables that have rows and whose file is not being closed yet.
     progress: HashMap<TableId, TableProgress>,
     encoders: RowGroupEncoderPool,
@@ -218,6 +226,7 @@ impl TableExporter {
                 row_group,
                 memory.clone(),
             )),
+            empty: tables.keys().copied().collect(),
             tables,
             destination,
             input_batch_bytes: limits.input_batch_bytes,
@@ -226,6 +235,8 @@ impl TableExporter {
             spill: SpillBuckets::new(disk, compression, memory.clone(), spill_fds),
             retiring_buckets: Vec::new(),
             deletions: FuturesUnordered::new(),
+            splits: FuturesOrdered::new(),
+            watermark: 0,
             progress: HashMap::new(),
             encoders: RowGroupEncoderPool::new(memory.clone(), memory.encode_workers(), &token),
             writes: FuturesUnordered::new(),
@@ -260,12 +271,7 @@ impl TableExporter {
 
     async fn write_tables(&mut self, stream: SendableRecordBatchStream) -> Result<()> {
         self.scan(stream).await?;
-        let empty = self
-            .tables
-            .keys()
-            .filter(|table_id| !self.progress.contains_key(table_id))
-            .copied()
-            .collect::<Vec<_>>();
+        let empty = std::mem::take(&mut self.empty);
         // Tables in memory go first, which frees the pool for reading spilled tables.
         self.close_buffered_tables().await?;
         for table_id in empty {
@@ -293,7 +299,7 @@ impl TableExporter {
                 .context(error::UnexpectedSnafu {
                     violated: "physical query omitted __table_id",
                 })?;
-        while let Some(batch) = self.next_batch(&mut stream).await? {
+        while let Some((batch, watermark)) = self.next_batch(&mut stream).await? {
             let bytes = batch_memory_size(&batch);
             ensure!(
                 bytes <= self.input_batch_bytes,
@@ -302,39 +308,133 @@ impl TableExporter {
                 }
             );
             let permit = self.admit(bytes).await?;
-            let (demuxer, token) = (self.demuxer.clone(), self.token.clone());
-            let demuxed = self
-                .run_blocking(move || demuxer.split(batch, id_index, permit, &token))
-                .await?;
-            self.summary.skipped_rows += demuxed.skipped_rows;
-            for rows in demuxed.tables {
-                self.summary.rows += rows.size.rows;
-                self.append(rows).await?;
+            while self.splits.len() >= self.memory.encode_workers() {
+                self.finish_split().await?;
             }
+            let (demuxer, token) = (self.demuxer.clone(), self.token.clone());
+            // A split is too short for the blocking pool, whose lock all threads share.
+            self.splits
+                .push_back(common_runtime::spawn_global(async move {
+                    let rows = demuxer.split(batch, id_index, permit, &token)?;
+                    Ok((rows, watermark))
+                }));
+        }
+        while !self.splits.is_empty() {
+            self.finish_split().await?;
         }
         Ok(())
     }
 
+    /// Returns the next batch with the table watermark of the scan after it.
     async fn next_batch(
         &mut self,
         stream: &mut SendableRecordBatchStream,
-    ) -> Result<Option<RecordBatch>> {
+    ) -> Result<Option<(RecordBatch, TableId)>> {
+        enum Event<B, S> {
+            Cancelled,
+            Split(S),
+            Finished(Result<bool>),
+            Batch(B),
+        }
+
         loop {
             let token = self.token.clone();
-            let batch = tokio::select! {
+            let mut splits = std::mem::take(&mut self.splits);
+            let event = tokio::select! {
                 biased;
-                _ = token.cancelled() => return error::LogicalTableExportCancelledSnafu.fail(),
-                finished = self.finish_one(), if self.is_busy() => {
+                _ = token.cancelled() => Event::Cancelled,
+                split = splits.next(), if !splits.is_empty() => Event::Split(split),
+                finished = self.finish_one(), if self.is_busy() => Event::Finished(finished),
+                batch = stream.next() => Event::Batch(batch),
+            };
+            self.splits = splits;
+            let batch = match event {
+                Event::Cancelled => return error::LogicalTableExportCancelledSnafu.fail(),
+                Event::Split(split) => {
+                    self.append_split(split).await?;
+                    continue;
+                }
+                Event::Finished(finished) => {
                     finished?;
                     continue;
                 }
-                batch = stream.next() => batch,
+                Event::Batch(batch) => batch,
             };
-            return batch
-                .map(|batch| batch.map(|batch| batch.into_df_record_batch()))
-                .transpose()
-                .context(error::BuildRecordBatchSnafu);
+            let Some(batch) = batch.transpose().context(error::BuildRecordBatchSnafu)? else {
+                return Ok(None);
+            };
+            let watermark = stream.metrics().and_then(|metrics| metrics.table_watermark);
+            return Ok(Some((batch.into_df_record_batch(), watermark.unwrap_or(0))));
         }
+    }
+
+    /// Waits for the oldest split, and buffers its rows.
+    async fn finish_split(&mut self) -> Result<()> {
+        let mut splits = std::mem::take(&mut self.splits);
+        let split = self.finish_while(async { Ok(splits.next().await) }).await;
+        self.splits = splits;
+        self.append_split(split?).await
+    }
+
+    async fn append_split(
+        &mut self,
+        split: Option<std::result::Result<Result<(DemuxedBatch, TableId)>, tokio::task::JoinError>>,
+    ) -> Result<()> {
+        let Some(split) = split else {
+            return Ok(());
+        };
+        let (demuxed, watermark) = split.context(error::JoinTaskSnafu)??;
+        self.summary.skipped_rows += demuxed.skipped_rows;
+        for rows in demuxed.tables {
+            ensure!(
+                rows.table_id >= self.watermark,
+                error::UnexpectedSnafu {
+                    violated: "scan returned rows of a table that it had passed"
+                }
+            );
+            self.summary.rows += rows.size.rows;
+            self.empty.remove(&rows.table_id);
+            self.append(rows).await?;
+        }
+        if watermark > self.watermark {
+            self.watermark = watermark;
+            self.close_passed_tables().await?;
+        }
+        Ok(())
+    }
+
+    /// Closes the files of the tables that the scan has passed. Buffered tables without
+    /// room for a file stay in memory, and spilled tables are read back after the scan.
+    async fn close_passed_tables(&mut self) -> Result<()> {
+        let (mut streaming, mut accumulating) = (Vec::new(), Vec::new());
+        for (&table_id, table) in &self.progress {
+            match &table.state {
+                _ if table_id >= self.watermark => {}
+                TableState::Streaming(table) if !table.complete => streaming.push(table_id),
+                TableState::Accumulating => accumulating.push(table_id),
+                _ => {}
+            }
+        }
+        streaming.sort_unstable();
+        for table_id in streaming {
+            self.complete(table_id).await?;
+        }
+        accumulating.sort_unstable();
+        for table_id in accumulating {
+            let Some(table) = self.progress.get(&table_id) else {
+                continue;
+            };
+            let bytes = self.small_file_bytes(table_id, &table.buffer.size)?;
+            let Some(output) = self.reserve_output_while_closing(bytes).await? else {
+                break;
+            };
+            if let Some(table) = self.progress.remove(&table_id) {
+                let input = EncodeInput::Memory(table.buffer.rows);
+                self.write_reserved_table(table_id, input, table.buffer.size, output)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     /// Buffers rows of one table, and hands on the buffer whenever it is full.
@@ -358,11 +458,44 @@ impl TableExporter {
 
     /// Writes or spills the buffer of a table, depending on its state.
     async fn flush(&mut self, table_id: TableId) -> Result<()> {
-        if self.try_stream(table_id).await? {
+        let state = self.progress.get(&table_id).map(|table| &table.state);
+        if matches!(state, Some(TableState::Accumulating))
+            && let Some(output) = self.reserve_output_while_closing(self.file_bytes).await?
+        {
+            self.start_streaming(table_id, output).await?;
+        }
+        if self.streaming(table_id).is_ok() {
             self.submit(table_id).await
         } else {
             self.spill_buffers(vec![table_id]).await
         }
+    }
+
+    /// Reserves a file during the scan. This waits only while files of passed tables are
+    /// being closed, since all other files may stay open until the scan ends.
+    async fn reserve_output_while_closing(
+        &mut self,
+        bytes: usize,
+    ) -> Result<Option<OutputBufferCharge>> {
+        loop {
+            let output = self.try_reserve_output(bytes);
+            if output.is_some() || !self.is_closing() {
+                return Ok(output);
+            }
+            self.finish_one().await?;
+        }
+    }
+
+    fn try_reserve_output(&mut self, bytes: usize) -> Option<OutputBufferCharge> {
+        self.memory
+            .try_reserve_output(bytes)
+            .or_else(|| self.spare_output.take())
+    }
+
+    /// Returns whether files of passed tables are being closed.
+    fn is_closing(&self) -> bool {
+        let complete = |table: &TableProgress| matches!(&table.state, TableState::Streaming(table) if table.complete);
+        !self.closes.is_empty() || self.progress.values().any(complete)
     }
 
     /// Returns whether the table has an open file, and opens one for an `Accumulating`
@@ -371,11 +504,7 @@ impl TableExporter {
         match self.progress.get(&table_id).map(|table| &table.state) {
             Some(TableState::Streaming(_)) => Ok(true),
             Some(TableState::Accumulating) => {
-                let output = self
-                    .memory
-                    .try_reserve_output(self.file_bytes)
-                    .or_else(|| self.spare_output.take());
-                let Some(output) = output else {
+                let Some(output) = self.try_reserve_output(self.file_bytes) else {
                     return Ok(false);
                 };
                 self.start_streaming(table_id, output).await?;
@@ -548,7 +677,10 @@ impl TableExporter {
             if let Poll::Ready(permit) = futures::poll!(&mut admission) {
                 return permit;
             }
-            if self.is_busy() && !self.should_spill() {
+            if !self.splits.is_empty() {
+                // The rows of finished splits count as buffers that can be released.
+                self.finish_split().await?;
+            } else if self.is_busy() && !self.should_spill() {
                 tokio::select! {
                     biased;
                     permit = &mut admission => return permit,
@@ -643,6 +775,8 @@ impl TableExporter {
         let (mut streaming, mut accumulating) = (Vec::new(), Vec::new());
         for (&table_id, table) in &self.progress {
             match table.state {
+                // A table that the scan has passed is closed once its rows are written.
+                TableState::Streaming(StreamingTable { complete: true, .. }) => {}
                 TableState::Streaming(_) => streaming.push(table_id),
                 TableState::Accumulating => accumulating.push(table_id),
                 TableState::Spilled(_) => {}
@@ -767,13 +901,29 @@ impl TableExporter {
         input: EncodeInput,
         size: RowGroupSize,
     ) -> Result<()> {
+        let bytes = self.small_file_bytes(table_id, &size)?;
+        let output = self.reserve_output(bytes).await?;
+        self.write_reserved_table(table_id, input, size, output)
+            .await
+    }
+
+    /// Bytes that the file of a table of at most one row group retains.
+    fn small_file_bytes(&self, table_id: TableId, size: &RowGroupSize) -> Result<usize> {
+        let estimate = size.encode_estimate(&self.table(table_id)?.schema);
+        Ok(estimate.output_bytes.min(self.file_bytes))
+    }
+
+    async fn write_reserved_table(
+        &mut self,
+        table_id: TableId,
+        input: EncodeInput,
+        size: RowGroupSize,
+        output: OutputBufferCharge,
+    ) -> Result<()> {
         while self.closes.len() >= self.memory.encode_workers() {
             self.finish_one().await?;
         }
         let estimate = encode_estimate(&input, &size, &self.table(table_id)?.schema);
-        let output = self
-            .reserve_output(estimate.output_bytes.min(self.file_bytes))
-            .await?;
         let encode = if size.rows > 0 {
             Some(self.reserve_encode(estimate).await?)
         } else {
@@ -798,11 +948,7 @@ impl TableExporter {
     /// spare reservation is back once all own files are closed.
     async fn reserve_output(&mut self, bytes: usize) -> Result<OutputBufferCharge> {
         loop {
-            let output = self
-                .memory
-                .try_reserve_output(bytes)
-                .or_else(|| self.spare_output.take());
-            if let Some(output) = output {
+            if let Some(output) = self.try_reserve_output(bytes) {
                 return Ok(output);
             }
             ensure!(
@@ -875,21 +1021,17 @@ impl TableExporter {
         }
     }
 
-    async fn run_blocking<T: Send + 'static>(
-        &mut self,
-        work: impl FnOnce() -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let work = common_runtime::spawn_blocking_global(work);
-        self.finish_while(async move { work.await.context(error::JoinTaskSnafu)? })
-            .await
-    }
-
     /// Cancels and awaits all tasks, then aborts the open files and deletes the spill
     /// files, which no task reads anymore. Returns the first error that is not a
     /// cancellation.
     async fn abort(mut self, error: error::Error) -> error::Error {
         self.token.cancel();
         let mut first_error = Some(error);
+        while let Some(result) = self.splits.next().await {
+            if let Err(error) = result.context(error::JoinTaskSnafu).flatten() {
+                retain_error(&mut first_error, error);
+            }
+        }
         for error in self.encoders.abort().await {
             retain_error(&mut first_error, error);
         }
@@ -1468,6 +1610,54 @@ mod tests {
         Box::pin(RecordBatchStreamAdapter::try_new(Box::pin(batches)).unwrap())
     }
 
+    /// A scan that reports the table watermark after each batch.
+    struct WatermarkedScan {
+        inner: SendableRecordBatchStream,
+        watermarks: vec::IntoIter<TableId>,
+        watermark: TableId,
+    }
+
+    impl Stream for WatermarkedScan {
+        type Item = common_recordbatch::error::Result<common_recordbatch::RecordBatch>;
+
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> Poll<Option<Self::Item>> {
+            let poll = self.inner.poll_next_unpin(cx);
+            if let Poll::Ready(Some(_)) = poll {
+                self.watermark = self.watermarks.next().unwrap();
+            }
+            poll
+        }
+    }
+
+    impl common_recordbatch::RecordBatchStream for WatermarkedScan {
+        fn schema(&self) -> datatypes::schema::SchemaRef {
+            self.inner.schema()
+        }
+
+        fn output_ordering(&self) -> Option<&[common_recordbatch::OrderOption]> {
+            None
+        }
+
+        fn metrics(&self) -> Option<common_recordbatch::adapter::RecordBatchMetrics> {
+            Some(common_recordbatch::adapter::RecordBatchMetrics {
+                table_watermark: Some(self.watermark),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn watermarked(scan: Vec<RecordBatch>, watermarks: Vec<TableId>) -> SendableRecordBatchStream {
+        assert_eq!(scan.len(), watermarks.len());
+        Box::pin(WatermarkedScan {
+            inner: stream(scan),
+            watermarks: watermarks.into_iter(),
+            watermark: 0,
+        })
+    }
+
     /// A batch pool for a few batches, and an output pool for two files.
     fn tight(batch: &RecordBatch) -> ExportMemoryLimits {
         let batch = batch_memory_size(batch);
@@ -1655,6 +1845,132 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn passed_tables_are_closed_during_the_scan() {
+        let unit = unit(40);
+        // Each batch has rows of two neighboring tables. The last two tables are empty.
+        let mut random = Random(29);
+        let scan = (1..38)
+            .map(|table| {
+                let ids = (0..500).map(|_| PHYSICAL_TABLE + table + random.below(2) as u32);
+                let ids = ids.collect();
+                scan_batch(&mut random, ids)
+            })
+            .collect::<Vec<_>>();
+        let watermarks = (1..38).map(|table| PHYSICAL_TABLE + table + 1);
+        let watermarks = watermarks.collect::<Vec<_>>();
+        let disabled = || DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled);
+        // Two tables have an open file at a time, and another export could open one.
+        let memory = ExportMemoryLimits {
+            output_bytes: 3 * MAX_RETAINED_BYTES,
+            ..tight(&scan[0])
+        };
+        for packed in [false, true] {
+            let resources = TestResources::new(memory, disabled());
+            let token = CancellationToken::new();
+            let output = Output::in_memory(packed);
+            let input = watermarked(scan.clone(), watermarks.clone());
+            let summary = export(&resources, &unit, &output, input, &token)
+                .await
+                .unwrap();
+            assert_eq!(summary.files, 40);
+            resources.assert_idle();
+            output.assert_tables(&unit, &scan).await;
+
+            // The rows do not fit in memory if the tables are closed after the scan.
+            let output = Output::in_memory(packed);
+            let result = export(&resources, &unit, &output, stream(scan.clone()), &token).await;
+            assert!(is_resource_error(&result), "{result:?}");
+            resources.assert_idle();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn full_row_groups_wait_for_closing_files() {
+        let unit = unit(12);
+        let mut random = Random(41);
+        let scan = (1..12)
+            .map(|table| scan_batch(&mut random, vec![PHYSICAL_TABLE + table; 300]))
+            .collect::<Vec<_>>();
+        let watermarks = (1..12).map(|table| PHYSICAL_TABLE + table + 1);
+        // Two tables have an open file at a time, and none can spill.
+        let memory = ExportMemoryLimits {
+            output_bytes: 2 * MAX_RETAINED_BYTES,
+            ..AMPLE
+        };
+        let limits = LogicalTableExportLimits {
+            row_group_rows: 100,
+            ..Default::default()
+        };
+        for packed in [false, true] {
+            let disabled = DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled);
+            let resources = TestResources::new(memory, disabled);
+            let token = CancellationToken::new();
+            // The scan is faster than the files.
+            let (store, _) = counted_store(|| std::thread::sleep(Duration::from_millis(5)));
+            let output = Output::new(store, packed);
+            let input = watermarked(scan.clone(), watermarks.clone().collect());
+            let export = resources.export(&unit, input, output.destination(), limits, &token);
+            let summary = tokio::time::timeout(TIMEOUT, export).await.unwrap();
+            assert_eq!(summary.unwrap().files, 12);
+            resources.assert_idle();
+            output.assert_tables(&unit, &scan).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn passed_tables_wait_for_the_only_file() {
+        let unit = unit(6);
+        let mut random = Random(37);
+        // Table 2 takes the only file that other exports leave, and is still scanned when
+        // tables 1 and 3 could be closed.
+        let mut batch = |tables: [(u32, usize); 2]| {
+            let ids = tables.map(|(table, rows)| vec![PHYSICAL_TABLE + table; rows]);
+            scan_batch(&mut random, ids.concat())
+        };
+        let scan = vec![
+            batch([(2, 490), (1, 10)]),
+            batch([(2, 490), (3, 10)]),
+            batch([(4, 490), (5, 10)]),
+        ];
+        let watermarks = [2, 2, 4].map(|table| PHYSICAL_TABLE + table).to_vec();
+        let memory = ExportMemoryLimits {
+            output_bytes: MAX_RETAINED_BYTES,
+            ..tight(&scan[0])
+        };
+        for packed in [false, true] {
+            let resources = TestResources::new(memory, DiskManagerBuilder::default());
+            let output = Output::in_memory(packed);
+            let input = watermarked(scan.clone(), watermarks.clone());
+            let summary = export(&resources, &unit, &output, input, &CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(summary.files, 6);
+            resources.assert_idle();
+            output.assert_tables(&unit, &scan).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rows_of_a_passed_table_fail_the_export() {
+        let unit = unit(4);
+        let mut random = Random(31);
+        let mut batch = |table| scan_batch(&mut random, vec![PHYSICAL_TABLE + table; 10]);
+        let scan = vec![batch(1), batch(3), batch(2)];
+        let watermarks = [1, 3, 3].map(|table| PHYSICAL_TABLE + table).to_vec();
+        let resources = TestResources::default();
+        let (store, writers) = counted_store(|| {});
+        let output = Output::new(store, false);
+        let token = CancellationToken::new();
+        let input = watermarked(scan, watermarks);
+        let error = export(&resources, &unit, &output, input, &token)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("had passed"), "{error}");
+        resources.assert_idle();
+        assert_eq!(writers.open.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2508,13 +2824,11 @@ mod tests {
             let reader = ParquetRecordBatchReaderBuilder::try_new(bytes.to_bytes()).unwrap();
             let row_groups = reader.metadata().row_groups();
             assert!((1..=2).contains(&row_groups.len()), "{}", row_groups.len());
-            // The dictionary of the values outgrows its page, so later pages are plain.
+            // Distinct values have no dictionary.
             let values = table.schema.index_of("value").unwrap();
             let encodings = row_groups[0].column(values).page_encoding_stats_mask();
             let encodings = encodings.unwrap();
-            assert!(
-                encodings.is_set(Encoding::RLE_DICTIONARY) && encodings.is_set(Encoding::PLAIN)
-            );
+            assert!(encodings.is_only(Encoding::BYTE_STREAM_SPLIT));
         }
     }
 

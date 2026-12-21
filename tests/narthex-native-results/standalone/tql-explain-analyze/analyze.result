@@ -25,7 +25,7 @@ TQL ANALYZE (0, 10, '5s') test;
 |_|_|_native_tree=[_|
 |_|_|_Input: evaluated samples source=0, contiguous, REDACTED
 |_|_|_]_|
-|_|_|_SeriesRepartitionExec REDACTED
+|_|_|_CooperativeExec REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_SeriesRepartitionExec REDACTED
@@ -59,7 +59,7 @@ TQL ANALYZE (0, 10, '1s', '2s') test;
 |_|_|_native_tree=[_|
 |_|_|_Input: evaluated samples source=0, contiguous, REDACTED
 |_|_|_]_|
-|_|_|_SeriesRepartitionExec REDACTED
+|_|_|_CooperativeExec REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_SeriesRepartitionExec REDACTED
@@ -92,7 +92,7 @@ TQL ANALYZE ('1970-01-01T00:00:00'::timestamp, '1970-01-01T00:00:00'::timestamp 
 |_|_|_native_tree=[_|
 |_|_|_Input: evaluated samples source=0, contiguous, REDACTED
 |_|_|_]_|
-|_|_|_SeriesRepartitionExec REDACTED
+|_|_|_CooperativeExec REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_SeriesRepartitionExec REDACTED
@@ -128,7 +128,7 @@ TQL ANALYZE VERBOSE (0, 10, '5s') test;
 |_|_|_native_tree=[_|
 |_|_|_Input: evaluated samples source=0, contiguous, REDACTED
 |_|_|_]_|
-|_|_|_SeriesRepartitionExec REDACTED
+|_|_|_CooperativeExec REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_SeriesRepartitionExec REDACTED
@@ -169,7 +169,7 @@ TQL ANALYZE (0, 10, '5s') test;
 |_|_|_native_tree=[_|
 |_|_|_Input: evaluated samples source=0, contiguous_|
 |_|_|_]_|
-|_|_|_SeriesRepartitionExec REDACTED
+|_|_|_CooperativeExec REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_SeriesRepartitionExec REDACTED
@@ -210,7 +210,7 @@ TQL ANALYZE (0, 10, '5s') rate(test[10s]);
 |_|_|_native_tree=[_|
 |_|_|_Input: evaluated samples source=0, contiguous_|
 |_|_|_]_|
-|_|_|_SeriesRepartitionExec REDACTED
+|_|_|_CooperativeExec REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_SeriesRepartitionExec REDACTED
@@ -295,7 +295,7 @@ TQL ANALYZE FORMAT TEXT (0, 10, '5s') test;
 |_|_|_native_tree=[_|
 |_|_|_Input: evaluated samples source=0, contiguous_|
 |_|_|_]_|
-|_|_|_SeriesRepartitionExec REDACTED
+|_|_|_CooperativeExec REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_SeriesRepartitionExec REDACTED
