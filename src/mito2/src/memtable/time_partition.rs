@@ -1762,15 +1762,18 @@ mod tests {
         let group = [0, 1].map(|ts| {
             memtable_util::build_key_values(&metadata, "host".into(), 0, &[ts, ts + 1, ts + 2], 0)
         });
-        let writes_per_part = |max_variable_bytes| {
+        // Returns the writes and the rows of each prepared part.
+        let parts = |max_variable_bytes| {
             let prepared = partitions.prepare_mutations_within(&group, schema, max_variable_bytes);
-            prepared
-                .0
-                .iter()
-                .map(|(num_writes, _)| *num_writes)
-                .collect::<Vec<_>>()
+            let rows = |(num_writes, parts): (usize, Result<SplitParts>)| {
+                let [(_, part)] = &parts.unwrap()[..] else {
+                    panic!("expects one part");
+                };
+                (num_writes, part.num_rows())
+            };
+            prepared.0.into_iter().map(rows).collect::<Vec<_>>()
         };
-        assert_eq!(vec![2], writes_per_part(24));
-        assert_eq!(vec![1, 1], writes_per_part(23));
+        assert_eq!(vec![(2, 6)], parts(24));
+        assert_eq!(vec![(1, 3), (1, 3)], parts(23));
     }
 }

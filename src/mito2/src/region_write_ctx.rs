@@ -1017,8 +1017,8 @@ pub(crate) mod test_hooks {
     }
 
     /// The memtables whose next bulk part waits before it is converted, and what releases it.
-    static HELD_BULK_PREPARE: Mutex<Option<(usize, std::sync::mpsc::Receiver<()>)>> =
-        Mutex::new(None);
+    static HELD_BULK_PREPARE: Mutex<Vec<(usize, std::sync::mpsc::Receiver<()>)>> =
+        Mutex::new(Vec::new());
 
     /// Makes the next bulk part converted for `memtables` wait until the returned sender sends or
     /// is dropped.
@@ -1027,7 +1027,7 @@ pub(crate) mod test_hooks {
     ) -> std::sync::mpsc::Sender<()> {
         let (tx, rx) = std::sync::mpsc::channel();
         let key = std::sync::Arc::as_ptr(memtables) as usize;
-        *HELD_BULK_PREPARE.lock().unwrap() = Some((key, rx));
+        HELD_BULK_PREPARE.lock().unwrap().push((key, rx));
         tx
     }
 
@@ -1035,7 +1035,8 @@ pub(crate) mod test_hooks {
         let key = std::sync::Arc::as_ptr(memtables) as usize;
         let held = {
             let mut held = HELD_BULK_PREPARE.lock().unwrap();
-            held.take_if(|(held_key, _)| *held_key == key)
+            let position = held.iter().position(|(held_key, _)| *held_key == key);
+            position.map(|position| held.swap_remove(position))
         };
         if let Some((_, release)) = held {
             let _ = release.recv();
