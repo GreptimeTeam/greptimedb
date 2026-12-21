@@ -1817,8 +1817,8 @@ type PromqlRow = (Vec<(String, String)>, i64, f64);
 /// Checks that a native result plans one fused node, that a constant plans no scan and a vector one
 /// scan exposing `scan_partitions` partitions, and returns the plan's view of the fused node.
 ///
-/// `exec` is the fused node that really ran. For a vector it is the region-side node, which the JSON
-/// view reports as a separate stage, so it is passed in rather than found in `plan`.
+/// `exec` is the fused node that really ran. For a vector it is the frontend node, whose tree the
+/// JSON view flattens into children, so it is passed in rather than read from `plan`.
 fn assert_native_plan(
     plan: &Arc<dyn ExecutionPlan>,
     exec: &Arc<dyn ExecutionPlan>,
@@ -1920,39 +1920,45 @@ fn assert_native_plan(
     fused
 }
 
-/// Checks that the fused node that actually ran answered the whole result, and that the values its
-/// partitions published add up to the rows the result holds.
+/// Checks that the fused node that actually ran answered the whole result with the expected
+/// fused and child partition widths, and that the values its partitions published add up to the
+/// rows the result holds.
 ///
 /// The JSON drops `metric.partition()`, so the per-partition figures are only on the captured node.
-/// Which partition produced which value is the canonical router's hash over the series it was
+/// Which partition produced which value is the execution's routing over the series it was
 /// delivered, so the total is the assertion; the split is reported in the failure messages, never
 /// asserted.
 fn assert_native_partition_output(
     fused: &Arc<dyn ExecutionPlan>,
-    scan_partitions: Option<usize>,
+    partitions: usize,
+    child_partitions: Option<usize>,
     expected_rows: usize,
     context: &str,
 ) {
-    // A constant answers on the one partition it has.
-    let partitions = scan_partitions.unwrap_or(1);
     let output_partitions = fused.output_partitioning().partition_count();
     assert_eq!(
         output_partitions, partitions,
         "{context}: the fused node runs {output_partitions} partitions, not {partitions}"
     );
-    if scan_partitions.is_some() {
-        let children = fused.children();
+    let children = fused.children();
+    if let Some(expected_child) = child_partitions {
         assert_eq!(
             children.len(),
             1,
             "{context}: the fused node reads {} children, not one",
             children.len()
         );
-        let child_partitions = children[0].output_partitioning().partition_count();
+        let child_width = children[0].output_partitioning().partition_count();
         assert_eq!(
-            child_partitions, partitions,
-            "{context}: the fused node's one child runs {child_partitions} partitions, not \
-             {partitions}"
+            child_width, expected_child,
+            "{context}: the fused node's one child runs {child_width} partitions, not \
+             {expected_child}"
+        );
+    } else {
+        assert!(
+            children.is_empty(),
+            "{context}: the fused node reads {} children, not none",
+            children.len()
         );
     }
     let metrics = node_metric_set(fused);
@@ -2173,10 +2179,10 @@ async fn assert_raw_scan_fused_formats(observer: &NativeFusedObserver, frontend:
 
     observer.clear();
     let (_, row_schema, _) = promql_output(frontend, "native_demo", Some(true), "0", "2").await;
-    let origin = observer.take("native_demo");
+    let origin = observer.take_statement("native_demo");
     let children = origin.children();
     assert_eq!(children.len(), 1, "the fused origin has exactly one child");
-    // The fused node's child is the router over the statement's dispatched raw read, so the raw
+    // The fused node reads the statement's dispatched raw read through its one child, so the raw
     // scan is the one the region planned: it is observed on its own rather than nested here.
     let scan_plan = observer.take_scan("native_demo");
     let scan = scan_plan
@@ -2377,7 +2383,7 @@ async fn assert_raw_scan_fused_formats(observer: &NativeFusedObserver, frontend:
         }
         actual.sort_unstable_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
         assert_rows_eq(&actual, &expected, context);
-        assert_native_partition_output(&exec, Some(4), 24, context);
+        assert_native_partition_output(&exec, 4, Some(4), 24, context);
     }
 }
 
@@ -3329,7 +3335,10 @@ pub async fn test_native_promql_route_plans_the_query(store_type: StorageType) {
         // per-partition figures.
         let exec = observer.take_statement(query);
         assert_native_plan(&plan, &exec, scan_partitions, query);
-        assert_native_partition_output(&exec, scan_partitions, expected.len(), query);
+        // The fixture scans in four partitions; a vector's frontend fused node and its one child
+        // each run one partition, while a constant has no child.
+        let child_partitions = scan_partitions.map(|_| 1);
+        assert_native_partition_output(&exec, 1, child_partitions, expected.len(), query);
 
         // A request that turns the route off runs the legacy pipeline, which must answer with the
         // same rows. The engine default is on here, so the request value is what selects the route.
@@ -5458,6 +5467,8 @@ write_cache_size = "5GiB"
 preload_index_cache = true
 index_cache_percent = 20
 enable_refill_cache_on_read = true
+ingested_file_preload_concurrency = 16
+ingested_file_preload_max_bandwidth = "0KiB"
 manifest_cache_size = "256MiB"
 sst_write_buffer_size = "8MiB"
 max_concurrent_scan_files = 384

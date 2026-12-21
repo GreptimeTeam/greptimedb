@@ -567,6 +567,18 @@ impl FileRangeBuilder {
         }
     }
 
+    /// Returns whether [Self::build_ranges] builds nothing for `row_group_index`.
+    pub(crate) fn is_pruned(&self, row_group_index: i64) -> bool {
+        if self.context.is_none() {
+            return true;
+        }
+        if row_group_index >= 0 {
+            !self.selection.contains_row_group(row_group_index as usize)
+        } else {
+            self.selection.is_empty()
+        }
+    }
+
     /// Returns the estimated memory size of this builder.
     pub(crate) fn memory_size(&self) -> usize {
         let context_size = self

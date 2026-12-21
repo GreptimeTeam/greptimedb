@@ -124,15 +124,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to parse float number `{}`", raw))]
-    ParseFloat {
-        raw: String,
-        #[snafu(source)]
-        error: std::num::ParseFloatError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(transparent)]
     DataFusion {
         #[snafu(source)]
@@ -428,7 +419,6 @@ impl ErrorExt for Error {
             | UnknownTable { .. }
             | TimeIndexNotFound { .. }
             | ParseTimestamp { .. }
-            | ParseFloat { .. }
             | MissingRequiredField { .. }
             | BuildRegex { .. }
             | ConvertSchema { .. }

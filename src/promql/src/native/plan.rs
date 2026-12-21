@@ -1211,6 +1211,40 @@ impl NativeNode {
     }
 }
 
+/// The operand whose partitioning passes through this operation. A scalar read from a
+/// different series is a dependency, not a broadcast available on every partition.
+pub fn pointwise_input(
+    expr: &NativeExpr,
+    data_free: impl Fn(usize, &NativeNode) -> bool,
+) -> Option<(usize, &NativeNode)> {
+    match expr {
+        NativeExpr::Map { input, .. } | NativeExpr::Timestamp { input } => Some((0, input)),
+        NativeExpr::ParameterizedMap {
+            input, parameters, ..
+        } if parameters
+            .iter()
+            .enumerate()
+            .all(|(index, child)| data_free(index + 1, child)) =>
+        {
+            Some((0, input))
+        }
+        NativeExpr::Binary {
+            left,
+            right,
+            matching,
+        } if matching.cardinality == Cardinality::OneToOne => match (&left.output, &right.output) {
+            (NativeType::Scalar(_), NativeType::Samples(_)) if data_free(0, left) => {
+                Some((1, right))
+            }
+            (NativeType::Samples(_), NativeType::Scalar(_)) if data_free(1, right) => {
+                Some((0, left))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Whether this tree can hand over two series that share one canonical label set (the metric name
 /// plus the ordinary labels, which is what [`NativeExpr::Merge`] groups by).
 ///
@@ -1229,6 +1263,16 @@ impl NativeNode {
 /// makes [`merge_label_rewrites`](crate::native::canonicalize::merge_label_rewrites) idempotent.
 /// Nodes that pass their input's series through propagate the input's answer.
 pub fn duplicates_canonical_labels(
+    node: &NativeNode,
+    source_tags: &[Vec<String>],
+    source_metrics: &[Option<Arc<str>>],
+) -> bool {
+    stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+        duplicates_canonical_labels_within_stack(node, source_tags, source_metrics)
+    })
+}
+
+fn duplicates_canonical_labels_within_stack(
     node: &NativeNode,
     source_tags: &[Vec<String>],
     source_metrics: &[Option<Arc<str>>],
@@ -1333,6 +1377,24 @@ fn map_writes_existing_label(
     Some(existing)
 }
 
+/// Whether a point-wise map at a regional placement boundary writes only fresh ordinary labels.
+///
+/// A fresh ordinary destination cannot make two series equal. A metadata destination
+/// (`__name__`, `__type__`, `__unit__`), a destination the input may already carry, a histogram
+/// operation that drops metadata labels, or an input whose labels are not derivable proves
+/// nothing.
+pub(crate) fn map_writes_only_fresh_ordinary_labels(
+    input: &NativeNode,
+    op: &crate::native::plan::BoundMap,
+    source_tags: &[Vec<String>],
+) -> bool {
+    op.ops.iter().all(|operation| match operation {
+        MapOp::Math(_) => true,
+        MapOp::Label(rewrite) => !PROMQL_METADATA_LABELS.contains(&rewrite.destination()),
+        MapOp::Histogram(_) => false,
+    }) && map_writes_existing_label(input, op, source_tags) == Some(false)
+}
+
 /// Whether dropping [`PROMQL_METADATA_LABELS`] from `node`'s series keeps them distinct.
 ///
 /// - If `node` reports `__type__` or `__unit__`, nothing is proved.
@@ -1344,10 +1406,6 @@ fn map_writes_existing_label(
 ///
 /// `false` when `node`'s labels are not derivable. [`duplicates_canonical_labels`] and
 /// [`unifies_its_own_contributions`] both use this, so planning and runtime agree on a merge.
-///
-/// A key column holding `NULL` in one series and `''` in another is deliberately outside the proof:
-/// every metric-engine tag column is nullable, so counting it would put a merge over every
-/// name-dropping statement. [`leaves_a_drop_to_the_storage_keys`] reports those statements instead.
 fn metadata_labels_keep_series_apart(
     node: &NativeNode,
     source_tags: &[Vec<String>],
@@ -1395,88 +1453,6 @@ fn answers_one_series_per_label_set(node: &NativeNode) -> bool {
         ),
         _ => false,
     }
-}
-
-/// Whether a [`NativeExpr::Merge`] sits at or below `node` on its sample-carrying path.
-///
-/// A merge's output is unique under Prometheus' `label_set` comparison, which treats an empty value
-/// as absent, so the `NULL`/`''` key pair cannot collide above it. Parameter children are skipped:
-/// their series are not the ones `node` hands over.
-fn canonical_below(node: &NativeNode) -> bool {
-    matches!(node.expr, NativeExpr::Merge { .. })
-        || node
-            .expr
-            .children()
-            .into_iter()
-            .filter(|child| matches!(child.output, NativeType::Samples(_)))
-            .any(canonical_below)
-}
-
-/// Whether `node` or a descendant drops [`PROMQL_METADATA_LABELS`] where the labels prove the drop
-/// ([`metadata_labels_keep_series_apart`]) but the storage keys may not: `keys_survive` is `false`
-/// and no merge sits below the drop ([`canonical_below`]).
-fn drops_metadata_labels_over_one_metric(
-    node: &NativeNode,
-    source_tags: &[Vec<String>],
-    source_metrics: &[Option<Arc<str>>],
-    keys_survive: bool,
-) -> bool {
-    let decided_by_the_keys = |carried: &NativeNode| {
-        !keys_survive
-            && metadata_labels_keep_series_apart(carried, source_tags, source_metrics)
-            && !canonical_below(carried)
-    };
-    let dropped = match &node.expr {
-        NativeExpr::Instant { input, op } => {
-            op.value == InstantValue::Timestamp && decided_by_the_keys(input)
-        }
-        NativeExpr::Timestamp { input } => decided_by_the_keys(input),
-        NativeExpr::Window { input, op } | NativeExpr::ParameterizedWindow { input, op, .. } => {
-            op.function.drops_metric_name() && decided_by_the_keys(input)
-        }
-        NativeExpr::ParameterizedMap { input, .. } => decided_by_the_keys(input),
-        NativeExpr::Map { input, op } => {
-            op.ops
-                .iter()
-                .any(|operation| matches!(operation, MapOp::Math(_) | MapOp::Histogram(_)))
-                && decided_by_the_keys(input)
-        }
-        NativeExpr::Binary {
-            left,
-            right,
-            matching,
-        } => {
-            let carried = match (
-                left.output.samples().is_some(),
-                right.output.samples().is_some(),
-            ) {
-                (true, false) => Some(left.as_ref()),
-                (false, true) => Some(right.as_ref()),
-                _ => None,
-            };
-            carried.is_some_and(|carried| {
-                (!matching.op.is_comparison() || matching.return_bool)
-                    && decided_by_the_keys(carried)
-            })
-        }
-        _ => false,
-    };
-    dropped
-        || node.expr.children().into_iter().any(|child| {
-            drops_metadata_labels_over_one_metric(child, source_tags, source_metrics, keys_survive)
-        })
-}
-
-/// Whether `tree` drops the metadata labels where the labels prove the drop but a key column that
-/// can hold both `NULL` and `''` may not (`keys_survive` is `false`). Nothing is merged for that
-/// case; the caller reports it.
-pub fn leaves_a_drop_to_the_storage_keys(
-    tree: &NativeTree,
-    source_tags: &[Vec<String>],
-    source_metrics: &[Option<Arc<str>>],
-    keys_survive: bool,
-) -> bool {
-    drops_metadata_labels_over_one_metric(tree.root(), source_tags, source_metrics, keys_survive)
 }
 
 /// The one metric every source below `node` is bound to, or `None` when they are not all one.
@@ -1583,15 +1559,14 @@ fn single_metric_name(node: &NativeNode, source_metrics: &[Option<Arc<str>>]) ->
 }
 
 /// Whether `node` is a `topk` or `bottomk` with a fixed finite `k` below the int64 overflow ceiling
-/// over one bare instant selection of a raw source.
+/// whose evaluated single-field result can be a regional candidate.
 ///
 /// A per-partition ranking of disjoint whole series composes with a global ranking of the
 /// candidates: `topk(k, A ∪ B)` is `topk(k, topk(k, A) ∪ topk(k, B))`, and the same composition
-/// holds for `bottomk`, any grouping, a fractional `k` and a `k` below 1. This recognizes the
-/// candidate's expression shape only; commuting it needs the paired global ranking proved by
-/// [`paired_candidate_ranking`] as well. The shape carries no field kind, so the planner also
-/// checks the source and the statement's kind before placing it.
-pub fn isolated_candidate_ranking(node: &NativeNode) -> bool {
+/// holds for `bottomk`, any grouping, a fractional `k` and a `k` below 1. Only the operation's own
+/// type is checked here; [`isolated_candidate_ranking`] adds the per-series input shape and
+/// [`paired_candidate_ranking`] the global ranking the candidate needs.
+pub fn candidate_ranking(node: &NativeNode) -> bool {
     let NativeExpr::Vector {
         input,
         op: BoundVectorOp::TopK { k, .. },
@@ -1602,34 +1577,74 @@ pub fn isolated_candidate_ranking(node: &NativeNode) -> bool {
     if !k.is_finite() || *k >= 9_223_372_036_854_774_784.0 {
         return false;
     }
-    let NativeExpr::Instant { input: raw, op } = &input.expr else {
-        return false;
-    };
-    let NativeExpr::Input(bound) = &raw.expr else {
-        return false;
-    };
-    op.value == InstantValue::Sample
-        && bound.source_index == 0
-        && raw
-            .output
-            .samples()
-            .is_some_and(|schema| schema.eval_grid.is_none())
-        && input
-            .output
-            .samples()
-            .is_some_and(|schema| schema.eval_grid.is_some() && schema.fields.len() == 1)
+    input
+        .output
+        .samples()
+        .is_some_and(|schema| schema.eval_grid.is_some() && schema.fields.len() == 1)
         && node
             .output
             .samples()
             .is_some_and(|schema| schema.eval_grid.is_some() && schema.fields.len() == 1)
 }
 
+/// Whether `node` reads one raw source as a directly placeable per-series input: an instant
+/// selection, a window, or a pointwise operation over one of those and constants only.
+fn direct_series_input(node: &NativeNode) -> bool {
+    fn raw_source(node: &NativeNode) -> bool {
+        matches!(
+            &node.expr,
+            NativeExpr::Input(input)
+                if input.source_index == 0
+                    && input
+                        .output
+                        .samples()
+                        .is_some_and(|schema| schema.eval_grid.is_none())
+        )
+    }
+    let mut node = node;
+    loop {
+        match &node.expr {
+            NativeExpr::Instant { input, op } => {
+                return op.value != InstantValue::InfoTimestamp && raw_source(input);
+            }
+            NativeExpr::Window { input, op } if op.input_grid.is_none() => {
+                return raw_source(input);
+            }
+            NativeExpr::Map { op, .. } if !op.ops.iter().all(|op| matches!(op, MapOp::Math(_))) => {
+                return false;
+            }
+            _ => {}
+        }
+        let Some((_, input)) = pointwise_input(&node.expr, |_, child| child.is_data_free()) else {
+            return false;
+        };
+        node = input;
+    }
+}
+
+/// Whether `node` is a fixed-`k` `topk` or `bottomk` over a directly placeable per-series input of
+/// one raw source.
+///
+/// The shape carries no field kind or routing proof, so the planner also checks the source's
+/// complete-series route, the statement's kind and the key safety of any label drop before placing
+/// it. Commuting it needs the paired global ranking proved by [`paired_candidate_ranking`].
+pub fn isolated_candidate_ranking(node: &NativeNode) -> bool {
+    if !candidate_ranking(node) {
+        return false;
+    }
+    let NativeExpr::Vector { input, .. } = &node.expr else {
+        return false;
+    };
+    direct_series_input(input)
+}
+
 /// Whether `final_node` is the global ranking of the isolated candidate `candidate`.
 ///
-/// The final ranking must be the same fixed `topk` or `bottomk` over the evaluated vector the
-/// candidate answers, consuming that vector through its only direct source input, so ranking the
-/// candidates gives `topk(k, topk(k, x))` or `bottomk(k, bottomk(k, x))` and keeps the query's
-/// ranking. Expression shape or output format alone does not establish this pairing.
+/// The candidate's evaluated frame must be the only source `final_node` reads, and the ranking
+/// consuming it must read that frame directly with the candidate's own fixed `topk` or `bottomk`
+/// and publish the candidate's output. Operations above that ranking, such as a `sum` over it, may
+/// stay in the same frontend tree. Expression shape or output format alone does not establish this
+/// pairing.
 pub fn paired_candidate_ranking(candidate: &NativeNode, final_node: &NativeNode) -> bool {
     if !isolated_candidate_ranking(candidate) {
         return false;
@@ -1640,22 +1655,26 @@ pub fn paired_candidate_ranking(candidate: &NativeNode, final_node: &NativeNode)
     else {
         return false;
     };
-    let NativeExpr::Vector {
-        input,
-        op: final_op,
-    } = &final_node.expr
-    else {
+    let inputs = final_node.inputs();
+    let [bound] = inputs.as_slice() else {
         return false;
     };
-    if candidate_op != final_op {
+    if bound.source_index != 0 || bound.output != candidate.output {
         return false;
     }
-    let NativeExpr::Input(bound) = &input.expr else {
-        return false;
-    };
-    bound.source_index == 0
-        && bound.output == candidate.output
-        && final_node.output == candidate.output
+    final_node.any(&|node| {
+        matches!(
+            &node.expr,
+            NativeExpr::Vector { input, op }
+                if op == candidate_op
+                    && node.output == candidate.output
+                    && matches!(
+                        &input.expr,
+                        NativeExpr::Input(bound)
+                            if bound.source_index == 0 && bound.output == candidate.output
+                    )
+        )
+    })
 }
 
 /// Whether `node` reads the whole input vector at a point rather than one series at a time.

@@ -381,14 +381,16 @@ mod tests {
     use std::time::Duration;
 
     use api::v1::meta::Peer;
-    use api::v1::region::RegionRequest;
     use arrow::record_batch::RecordBatch;
     use async_trait::async_trait;
     use catalog::error::Result as CatalogResult;
     use common_batcher::request_limiter::RequestLimiter;
+    use common_error::ext::BoxedError;
     use common_meta::cache::TableFlownodeSetCacheRef;
     use common_meta::node_manager::NodeManagerRef;
+    use common_query::WriteProgress;
     use datatypes::schema::{ColumnSchema as DtColumnSchema, Schema as DtSchema};
+    use operator::write_dispatcher::TrackedWrite;
     use partition::error::Result as PartitionResult;
     use partition::partition::{PartitionRule, PartitionRuleRef, RegionMask};
     use table::metadata::TableId;
@@ -575,45 +577,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_flush_batch_physical_rejects_unattributable_affected_rows() {
-        let table_batches = vec![TableBatch {
-            table_name: "t1".to_string(),
-            table_id: 11,
-            batches: vec![mock_aligned_tag_batch("tag1", "host-1", 1000, 1.0)],
-            row_count: 1,
-        }];
-        let ctx = session::context::QueryContext::arc();
-
-        let error = flush_batch_physical(
-            &table_batches,
-            "phy",
-            &ctx,
-            &MockFlushPartitionProvider {
-                partition_rule_calls: Arc::new(AtomicUsize::new(0)),
-            },
-            &AffectedRowsFlushWriteDispatcher { affected_rows: 7 },
-            &MockFlushCatalogProvider {
-                table: Some(mock_physical_table_metadata(1024)),
-            },
-        )
-        .await
-        .unwrap_err();
-
-        assert!(format!("{error:?}").contains("Unattributable"));
-    }
-
-    #[tokio::test]
     async fn test_exemplar_coalesced_logical_flush_retains_each_requests_progress() {
-        use common_error::ext::BoxedError;
-        use common_query::WriteProgress;
-        use operator::write_dispatcher::TrackedWrite;
-
         struct ProgressDispatcher([(usize, bool); 2]);
         #[async_trait]
         impl PhysicalFlushWriteDispatcher for ProgressDispatcher {
-            async fn dispatch(&self, _: Vec<RegionRequest>) -> error::Result<usize> {
-                unreachable!()
-            }
             async fn dispatch_tracked(
                 &self,
                 requests: Vec<TrackedWrite>,
@@ -754,8 +721,6 @@ mod tests {
         use api::v1::region::{bulk_insert_request, region_request};
         use arrow::array::{BooleanArray, Float64Array, StringArray, TimestampMillisecondArray};
         use common_grpc::flight::FlightDecoder;
-        use common_query::WriteProgress;
-        use operator::write_dispatcher::TrackedWrite;
 
         #[derive(Clone)]
         struct MaskPartitions {
@@ -817,10 +782,6 @@ mod tests {
 
         #[async_trait]
         impl PhysicalFlushWriteDispatcher for RecordingDispatcher {
-            async fn dispatch(&self, _: Vec<RegionRequest>) -> error::Result<usize> {
-                unreachable!()
-            }
-
             async fn dispatch_tracked(
                 &self,
                 requests: Vec<TrackedWrite>,
@@ -1107,14 +1068,23 @@ mod tests {
 
     #[async_trait]
     impl PhysicalFlushWriteDispatcher for MockFlushWriteDispatcher {
-        async fn dispatch(&self, _requests: Vec<RegionRequest>) -> error::Result<usize> {
+        async fn dispatch_tracked(
+            &self,
+            requests: Vec<TrackedWrite>,
+            inputs: usize,
+        ) -> Vec<WriteProgress> {
             self.writes.fetch_add(1, Ordering::SeqCst);
             if self.fail {
-                return Err(Error::Internal {
+                let error = Error::Internal {
                     err_msg: "physical write failed".to_string(),
-                });
+                };
+                return vec![WriteProgress::failed(BoxedError::new(error)); inputs];
             }
-            Ok(1)
+            let mut progress = vec![WriteProgress::default(); inputs];
+            for owner in requests.iter().flat_map(|request| &request.owners) {
+                progress[*owner].affected_rows += 1;
+            }
+            progress
         }
     }
 
@@ -1125,17 +1095,5 @@ mod tests {
         let (tx, rx) = FlowNotifier::try_new(16, FLOW_NOTIFICATION_DROPPED.clone()).unwrap();
         start_flow_notification_worker(rx, cache, node_manager);
         tx
-    }
-
-    #[derive(Default)]
-    struct AffectedRowsFlushWriteDispatcher {
-        affected_rows: usize,
-    }
-
-    #[async_trait]
-    impl PhysicalFlushWriteDispatcher for AffectedRowsFlushWriteDispatcher {
-        async fn dispatch(&self, _requests: Vec<RegionRequest>) -> error::Result<usize> {
-            Ok(self.affected_rows)
-        }
     }
 }

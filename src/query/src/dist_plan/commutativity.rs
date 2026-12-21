@@ -272,11 +272,7 @@ impl Categorizer {
                 // one-to-one case. This classification is for region-local execution only.
                 let children = fused.children();
                 if children.len() == 1 {
-                    let proven = matches!(&children[0], LogicalPlan::TableScan(_))
-                        || raw_series_scan(&children[0]).is_some_and(|source| {
-                            source.whole_series_routes() && !source.merges_label_sets()
-                        });
-                    if !proven {
+                    if !matches!(children[0], LogicalPlan::TableScan(_)) {
                         return Commutativity::NonCommutative;
                     }
                 } else if !(same_table_scans(children)
@@ -733,13 +729,8 @@ pub(crate) mod tests {
         LogicalPlan::TableScan(scan)
     }
 
-    /// A `RawSeriesSource` adapter over `input`, with the native planner's route proof and the
-    /// label-set merge chosen by the caller.
-    pub(crate) fn raw_source_plan(
-        input: LogicalPlan,
-        whole_series_routes: bool,
-        merges_label_sets: bool,
-    ) -> LogicalPlan {
+    /// A `RawSeriesSource` adapter over `input`, with the label-set merge chosen by the caller.
+    pub(crate) fn raw_source_plan(input: LogicalPlan, merges_label_sets: bool) -> LogicalPlan {
         let mut source = RawSeriesSource::try_new(
             Arc::from("some_metric"),
             vec!["host".to_string()],
@@ -747,9 +738,6 @@ pub(crate) mod tests {
             input,
         )
         .unwrap();
-        if whole_series_routes {
-            source = source.with_whole_series_routes();
-        }
         if merges_label_sets {
             source = source.with_label_set_merge();
         }
@@ -968,61 +956,37 @@ pub(crate) mod tests {
         );
     }
 
-    /// A single adapter over one table scan is as eligible as the bare scan only when the native
-    /// planner proved its routes keep whole series in one region and the source does not merge
-    /// label sets.
+    /// A fused node over a raw source stays above the regions: only a bare scan is a
+    /// region-local input, whatever the source's label-set merge.
     #[test]
-    fn fused_series_over_raw_source_is_placed_only_by_route_proof() {
-        for (whole_series_routes, merges_label_sets, in_region) in [
-            (true, false, true),
-            (false, false, false),
-            (true, true, false),
-        ] {
-            let plan = fused_series_plan(raw_source_plan(
-                table_scan_plan(),
-                whole_series_routes,
-                merges_label_sets,
-            ));
-
-            let commutativity = Categorizer::check_plan(&plan, None).unwrap();
-            assert_eq!(
-                matches!(commutativity, Commutativity::Commutative),
-                in_region,
-                "whole_series_routes={whole_series_routes}, merges_label_sets={merges_label_sets}"
-            );
-            let analyzed_plan = analyze(DistPlannerAnalyzer::default(), plan);
-            assert_eq!(
-                any_remote_input_holds(&analyzed_plan, holds_fused_series),
-                in_region,
-                "whole_series_routes={whole_series_routes}, merges_label_sets={merges_label_sets}: \
-                 {analyzed_plan}"
-            );
-        }
-    }
-
-    /// The route proof admits only an adapter over one table scan, and only the same tree shapes
-    /// the bare scan admits.
-    #[test]
-    fn fused_series_over_proven_raw_source_keeps_the_bare_scan_limits() {
-        let filtered = LogicalPlanBuilder::from(table_scan_plan())
-            .filter(datafusion_expr::col("k0").eq(datafusion_expr::lit("a")))
-            .unwrap()
-            .build()
-            .unwrap();
-        let canonical = raw_source_plan(table_scan_plan(), true, false);
-        for plan in [
-            fused_series_plan(raw_source_plan(filtered, true, false)),
-            canonical_producer_plan(canonical),
-        ] {
+    fn fused_series_over_raw_source_is_not_commutative() {
+        for merges_label_sets in [false, true] {
+            let plan = fused_series_plan(raw_source_plan(table_scan_plan(), merges_label_sets));
             assert!(matches!(
                 Categorizer::check_plan(&plan, None).unwrap(),
                 Commutativity::NonCommutative
             ));
+            let analyzed_plan = analyze(DistPlannerAnalyzer::default(), plan);
+            assert!(
+                !any_remote_input_holds(&analyzed_plan, holds_fused_series),
+                "merges_label_sets={merges_label_sets}: {analyzed_plan}"
+            );
         }
+    }
+
+    /// A canonical producer over a raw source stays above the regions, and a fused pair reads
+    /// only bare scans.
+    #[test]
+    fn canonical_producer_and_fused_pair_over_raw_sources_stay_on_the_frontend() {
+        let canonical = canonical_producer_plan(raw_source_plan(table_scan_plan(), false));
+        assert!(matches!(
+            Categorizer::check_plan(&canonical, None).unwrap(),
+            Commutativity::NonCommutative
+        ));
 
         let pair = fused_pair_plan(
-            raw_source_plan(table_scan_plan(), true, false),
-            raw_source_plan(table_scan_plan(), true, false),
+            raw_source_plan(table_scan_plan(), false),
+            raw_source_plan(table_scan_plan(), false),
         );
         let LogicalPlan::Extension(extension) = pair else {
             unreachable!();

@@ -125,6 +125,12 @@ impl RangeResultCache {
         &self.concat_memory
     }
 
+    /// Returns the number of cached range-scan entries after applying pending tasks.
+    pub(crate) fn entry_count(&self) -> u64 {
+        self.cache.run_pending_tasks();
+        self.cache.entry_count()
+    }
+
     /// Replays a cached result or subscribes to one reader-owned streaming scan.
     #[tracing::instrument(name = "range_result_lookup", skip_all)]
     pub(crate) async fn read<F, Fut>(
@@ -288,6 +294,12 @@ impl RangeResultCache {
                 }
             }
         }
+    }
+
+    /// Counts the scans registered on a miss plus the results published.
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.state.lock().unwrap().generation
     }
 
     #[cfg(test)]

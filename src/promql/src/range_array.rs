@@ -66,7 +66,7 @@ pub struct RangeArray {
 }
 
 impl RangeArray {
-    pub const fn key_type() -> DataType {
+    const fn key_type() -> DataType {
         DataType::Int64
     }
 
@@ -211,13 +211,6 @@ impl RangeArray {
 
     pub fn values(&self) -> &ArrayRef {
         self.array.values()
-    }
-
-    pub fn ranges(&self) -> impl Iterator<Item = Option<RangeTuple>> + '_ {
-        self.array
-            .keys()
-            .into_iter()
-            .map(|compound| compound.map(unpack))
     }
 }
 

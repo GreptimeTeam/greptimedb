@@ -26,7 +26,6 @@
 //! scan partition is re-labelled independently, keeping its place in the partition layout and
 //! each series contiguous within its scan partition.
 
-use std::any::Any;
 use std::fmt::{self, Formatter};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -80,7 +79,7 @@ const ORDERING: SeriesOrdering = SeriesOrdering::Contiguous;
 const WIRE_VERSION: u32 = 1;
 
 /// The logical node: one table scan bound to one metric's raw series.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct RawSeriesSource {
     metric_name: Arc<str>,
     /// The logical tags the scan decodes, without `__name__`, which is the metric name.
@@ -95,12 +94,6 @@ pub struct RawSeriesSource {
     /// arrives; standalone passes the logical plan to the region without serializing it, so the
     /// flag would otherwise reach the region too.
     merges_label_sets: bool,
-    /// Whether the native planner proved this source's table routes keep every series in one
-    /// region, so a `FusedSeries` over it may run in the region like one over a bare scan.
-    ///
-    /// Frontend-only: not part of the wire binding, and dropped when the source is rebuilt over
-    /// another table's scan.
-    whole_series_routes: bool,
     input: LogicalPlan,
     schema: DFSchemaRef,
 }
@@ -122,7 +115,6 @@ impl RawSeriesSource {
             tags,
             fields,
             merges_label_sets: false,
-            whole_series_routes: false,
             input,
             schema,
         })
@@ -142,26 +134,14 @@ impl RawSeriesSource {
         self.merges_label_sets
     }
 
-    /// Marks this source as one whose routes keep every series in one region, admitting a
-    /// `FusedSeries` over it to regional evaluation like one over a bare scan.
-    pub fn with_whole_series_routes(mut self) -> Self {
-        self.whole_series_routes = true;
-        self
-    }
-
-    pub fn whole_series_routes(&self) -> bool {
-        self.whole_series_routes
-    }
-
     /// This source as a region runs it: the region answers its own stored series, and the label-set
-    /// merge and frontend route proof stay with the planner above the regions.
+    /// merge stays with the planner above the regions.
     pub fn for_regions(&self) -> Self {
         Self {
             metric_name: Arc::clone(&self.metric_name),
             tags: self.tags.clone(),
             fields: self.fields.clone(),
             merges_label_sets: false,
-            whole_series_routes: false,
             input: self.input.clone(),
             schema: Arc::clone(&self.schema),
         }
@@ -273,14 +253,12 @@ impl PartialOrd for RawSeriesSource {
             &self.tags,
             &self.fields,
             self.merges_label_sets,
-            self.whole_series_routes,
         )
             .partial_cmp(&(
                 &other.metric_name,
                 &other.tags,
                 &other.fields,
                 other.merges_label_sets,
-                other.whole_series_routes,
             ))
             .and_then(|ordering| match ordering {
                 std::cmp::Ordering::Equal => self.input.partial_cmp(&other.input),
@@ -330,19 +308,12 @@ impl UserDefinedLogicalNodeCore for RawSeriesSource {
                 "RawSeriesSource should have exactly one input".to_string(),
             ));
         }
-        let input = inputs.swap_remove(0);
-        let keeps_route_proof = matches!(
-            (&self.input, &input),
-            (LogicalPlan::TableScan(old), LogicalPlan::TableScan(new))
-                if old.table_name == new.table_name && Arc::ptr_eq(&old.source, &new.source)
-        );
         Ok(Self {
             metric_name: Arc::clone(&self.metric_name),
             tags: self.tags.clone(),
             fields: self.fields.clone(),
             merges_label_sets: self.merges_label_sets,
-            whole_series_routes: self.whole_series_routes && keeps_route_proof,
-            input,
+            input: inputs.swap_remove(0),
             schema: Arc::clone(&self.schema),
         })
     }
@@ -358,6 +329,7 @@ impl UserDefinedLogicalNodeCore for RawSeriesSource {
 /// one the scan states, because the node fixed its schema at plan time and cannot repeat the scan's
 /// promise.
 struct DeclaredSeries {
+    identity: datatypes::series::frame::SeriesIdentityEncoding,
     /// The chunks this node hands over in process.
     chunks: SendableSeriesStream,
     /// The raw schema every chunk of that stream is bound to.
@@ -390,6 +362,9 @@ impl Stream for DeclaredSeries {
 }
 
 impl RawSeriesStream for DeclaredSeries {
+    fn identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        self.identity
+    }
     fn schema(&self) -> &Arc<SeriesSchema> {
         &self.schema
     }
@@ -502,7 +477,9 @@ fn pass_through_frame(
     // after it was decoded and re-encoded.
     let canonical =
         frame_schema_with(series_schema, FrameLabelMode::Explicit, None, ordering).ok()?;
-    (*canonical == **child).then(|| Arc::clone(child))
+    (*datatypes::series::frame::SeriesIdentityEncoding::from_schema(child).declare(canonical)
+        == **child)
+        .then(|| Arc::clone(child))
 }
 
 impl RawSeriesSourceExec {
@@ -529,7 +506,9 @@ impl RawSeriesSourceExec {
             )),
             Some(Arc::clone(&series_schema)),
         )?;
-        let published_frame = frame_schema(&fields)?;
+        let published_frame =
+            datatypes::series::frame::SeriesIdentityEncoding::from_schema(&input.schema())
+                .declare(frame_schema(&fields)?);
         // That preflight is all this node validates before it runs; a child that already writes
         // this node's frame then needs nothing but a re-declaration per batch.
         let pass_through = pass_through_frame(&input, &input.schema(), &series_schema);
@@ -678,6 +657,9 @@ impl ExecutionPlan for RawSeriesSourceExec {
         // time driver, so the packer may hold a partially filled batch across a pending period.
         pack_raw_series_with(
             Box::pin(DeclaredSeries {
+                identity: datatypes::series::frame::SeriesIdentityEncoding::from_schema(
+                    &self.frame_schema,
+                ),
                 chunks: self.execute_series(partition, context)?,
                 schema: Arc::clone(&self.series_schema),
             }),
@@ -687,10 +669,6 @@ impl ExecutionPlan for RawSeriesSourceExec {
 }
 
 impl SeriesExecutionPlan for RawSeriesSourceExec {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     /// Hands over validated raw chunks with complete labels. Frame inputs use the same label
     /// materialization after decoding.
     fn execute_series(
@@ -818,72 +796,6 @@ pub(crate) mod tests {
                 .with_exprs_and_inputs(vec![], vec![child.clone(), child])
                 .is_err()
         );
-    }
-
-    fn test_table_scan(table: &str) -> LogicalPlan {
-        let schema = Arc::new(ArrowSchema::new(vec![
-            datafusion::arrow::datatypes::Field::new("host", DataType::Utf8, true),
-            datafusion::arrow::datatypes::Field::new("value", DataType::Float64, true),
-        ]));
-        let provider =
-            Arc::new(datafusion::datasource::MemTable::try_new(schema, vec![vec![]]).unwrap());
-        datafusion_expr::LogicalPlanBuilder::scan(
-            table,
-            Arc::new(datafusion::datasource::DefaultTableSource::new(provider)),
-            None,
-        )
-        .unwrap()
-        .build()
-        .unwrap()
-    }
-
-    #[test]
-    fn whole_series_routes_opt_in_survives_a_rebuild_only_for_the_proven_scan() {
-        let scan = test_table_scan("some_metric");
-        let source = RawSeriesSource::try_new(
-            Arc::from("some_metric"),
-            vec!["host".to_string()],
-            declared_fields(),
-            scan.clone(),
-        )
-        .unwrap();
-        let unproven_bytes = source.serialize();
-        assert!(!source.whole_series_routes());
-        let proven = source.with_whole_series_routes();
-        assert!(proven.whole_series_routes());
-
-        let rebuilt =
-            |input: LogicalPlan| proven.with_exprs_and_inputs(vec![], vec![input]).unwrap();
-        assert!(rebuilt(scan.clone()).whole_series_routes());
-
-        let LogicalPlan::TableScan(mut filtered) = scan.clone() else {
-            unreachable!()
-        };
-        filtered
-            .filters
-            .push(datafusion_expr::col("host").eq(datafusion_expr::lit("a")));
-        filtered.fetch = Some(1);
-        assert!(rebuilt(LogicalPlan::TableScan(filtered)).whole_series_routes());
-
-        let LogicalPlan::TableScan(mut renamed) = scan.clone() else {
-            unreachable!()
-        };
-        renamed.table_name = datafusion::common::TableReference::bare("other_metric");
-        let filter = datafusion_expr::LogicalPlanBuilder::from(scan)
-            .filter(datafusion_expr::col("host").eq(datafusion_expr::lit("a")))
-            .unwrap()
-            .build()
-            .unwrap();
-        for changed in [
-            LogicalPlan::TableScan(renamed),
-            test_table_scan("some_metric"),
-            filter,
-        ] {
-            assert!(!rebuilt(changed).whole_series_routes());
-        }
-
-        assert!(!proven.for_regions().whole_series_routes());
-        assert_eq!(proven.serialize(), unproven_bytes);
     }
 
     #[test]
