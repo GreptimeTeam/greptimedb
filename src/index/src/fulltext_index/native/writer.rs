@@ -24,7 +24,7 @@ use crate::fulltext_index::error::{
 };
 use crate::fulltext_index::native::{
     BLOCK_BYTES, DIRECT, DIRECT_MIN_ROWS, FORMAT_VERSION, MAX_FRAME_BYTES, MODE_LOWERED,
-    MODE_LOWERED_REGULAR, MODE_SENSITIVE, invalid, seal_frame, u32_len, write_varint,
+    MODE_LOWERED_REGULAR, MODE_SENSITIVE, seal_frame, too_large, u32_len, write_varint,
 };
 
 /// Estimated bytes a new term reserves in the term map before it is inserted,
@@ -123,7 +123,7 @@ impl NativeIndexWriter {
         self.rows = self
             .rows
             .checked_add(1)
-            .ok_or_else(|| invalid("row count exceeds u32"))?;
+            .ok_or_else(|| too_large("row count exceeds u32"))?;
         Ok(())
     }
 
@@ -255,7 +255,7 @@ fn compress_frame(
     base: u64,
 ) -> Result<u64> {
     if raw.len() > MAX_FRAME_BYTES {
-        return Err(invalid("frame too large"));
+        return Err(too_large("frame too large"));
     }
     let start = out.len();
     out.extend_from_slice(&u32_len(raw.len())?.to_le_bytes());
