@@ -154,6 +154,7 @@ async fn test_metric_kll_recovery_preserves_create_options() {
         (true, None, false),
         (true, Some("flat"), false),
         (true, Some("narthex"), true),
+        (true, Some("Narthex"), false),
         (false, Some("narthex"), false),
     ] {
         let mut task = if physical {
