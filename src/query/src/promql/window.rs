@@ -72,18 +72,19 @@ pub fn windowed_eval_stmt(
 /// a window cannot split `expr`.
 ///
 /// A window keeps every point's evaluation time and the history its lookback can reach,
-/// so a value that depends on nothing else survives being split off. Every expression
-/// shape that preserves this is admitted — named selectors, matrix selectors, calls,
-/// aggregates with their parameters, unary and binary operators with any vector
-/// matching, parentheses, and literal arguments — and only what demonstrably breaks it
-/// fails closed:
-/// - a selector with an `@` or `offset` modifier, without a name, with an `or` matcher,
-///   or with a `__name__`, `__schema__`, or `__database__` matcher: none of them pins
-///   down the table the selector reads;
+/// so a value that depends on nothing else survives being split off. The shapes it
+/// admits include named selectors, matrix selectors, calls, aggregates with their
+/// parameters, unary and binary operators with any vector matching, parentheses, and
+/// literal arguments. It fails closed on:
+/// - a selector with an `@` modifier, which can name the query's `start()`/`end()`
+///   bounds that a window changes;
+/// - a selector with an `offset` modifier, whose negative offset reads beyond its point,
+///   defeating the tail cutoff;
+/// - a selector that does not pin down the table it reads: an unnamed selector, an `or`
+///   matcher, or a `__name__`, `__schema__`, or `__database__` matcher;
 /// - a subquery, whose own step a window would have to keep;
-/// - a call to a function outside [`WINDOWABLE_FUNCTIONS`], which admits every function
-///   the parser defines except those reading the query's parameters or series the
-///   expression does not select, and refuses a name it does not define;
+/// - a call to a function outside [`WINDOWABLE_FUNCTIONS`], the reviewed list of
+///   functions a window evaluates;
 /// - an expression naming no source at all.
 ///
 /// An admitted expression reads at least one table, every one of which has to be tracked
@@ -93,8 +94,9 @@ pub fn windowed_source_tables(expr: &PromExpr) -> Result<Vec<&str>, WindowError>
     Ok(WindowInputs::of(expr)?.sources.into_iter().collect())
 }
 
-/// The functions a window can evaluate, sorted: every function promql-parser defines
-/// except `end`, `info`, `range` and `start`.
+/// The functions a window can evaluate, sorted. This is a reviewed list rather than an
+/// exhaustive snapshot of the functions promql-parser defines: `end`, `info`, `range`
+/// and `start` are left out.
 ///
 /// `start`, `end` and `range` read the query's own parameters, which a window changes;
 /// `info` joins an info metric that none of the expression's selectors names. `step`
@@ -246,9 +248,9 @@ impl<'a> WindowInputs<'a> {
     }
 }
 
-/// The table `selector` names, or `None` for `@`/`offset`, an unnamed selector, `or`
-/// matchers, or a `__name__`/`__schema__`/`__database__` matcher (see
-/// [`windowed_source_tables`]).
+/// The table `selector` names, or `None` for an `@` or `offset` modifier, or for a
+/// selector that does not pin down its table (unnamed, `or` matchers, or a `__name__`,
+/// `__schema__`, or `__database__` matcher); see [`windowed_source_tables`].
 fn named_selector(selector: &VectorSelector) -> Option<&str> {
     if selector.at.is_some()
         || selector.offset.is_some()
@@ -663,6 +665,7 @@ mod tests {
             ("sum(x)", vec!["x"]),
             ("sum by (host) (rate(x[5m]))", vec!["x"]),
             ("topk(5, x)", vec!["x"]),
+            ("topk(scalar(n), m)", vec!["m", "n"]),
             ("abs(cpu)", vec!["cpu"]),
             ("-rate(m[5m])", vec!["m"]),
             ("cpu + memory", vec!["cpu", "memory"]),
@@ -693,11 +696,10 @@ mod tests {
         }
     }
 
-    /// Everything a window fails closed on: modifiers, subqueries, dynamic metric
-    /// discovery, a selector that qualifies the table it reads (`__name__` names it,
-    /// `__schema__`/`__database__` move it, so the table name alone would not be the table
-    /// the selector reads), the functions that read the query or an unnamed source, and an
-    /// expression with no source at all.
+    /// Everything a window fails closed on: `@` and `offset` modifiers, subqueries,
+    /// dynamic metric discovery (an unnamed selector, an `or` matcher, or a `__name__`,
+    /// `__schema__`, or `__database__` matcher that qualifies the table the selector
+    /// reads), a call outside the list, and an expression with no source at all.
     #[test]
     fn rejects_modifiers_dynamic_selectors_and_unsafe_functions() {
         for query in [
@@ -717,6 +719,7 @@ mod tests {
             "{__schema__=\"archive\"}",
             "{__database__=\"other\"}",
             "quantile_over_time(scalar({host=\"a\"}), cpu[5m])",
+            "topk(scalar({host=\"a\"}), m)",
             "quantile_over_time(0.9, cpu[5m] offset 1m)",
             "range()",
             "cpu + range()",
@@ -743,8 +746,8 @@ mod tests {
         );
     }
 
-    /// The allowlist is strictly increasing, so sorted and free of duplicates, and holds
-    /// `step` while leaving out the four functions a window cannot evaluate.
+    /// The reviewed list is strictly increasing, so sorted and free of duplicates, and
+    /// holds `step` while leaving out the four functions a window cannot evaluate.
     #[test]
     fn windowable_functions_are_sorted_and_unique() {
         assert!(

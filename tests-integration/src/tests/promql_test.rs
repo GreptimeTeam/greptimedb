@@ -22030,34 +22030,21 @@ async fn windowed_promql_evaluation_matches_full_range_evaluation() {
                         );
                     }
                 }
-                DifferentialShape::Rate => {
-                    // `rate` answers at the split index even though the window starts there: the reset
-                    // sample and the increments before it are history the second window has to read.
-                    assert!(
-                        full.iter().any(|(timestamp, host, _)| host == "a"
-                            && differential_index(*timestamp) == DIFFERENTIAL_SPLIT as i64),
-                        "{}",
-                        what("rate did not answer at the split index")
-                    );
-                    // Its range still answers through the lookback holes of the selector.
-                    for index in [24, 25] {
-                        assert!(
-                            full.iter().any(|(timestamp, host, _)| host == "a"
-                                && differential_index(*timestamp) == index),
-                            "{}",
-                            what(&format!("rate at index {index}"))
-                        );
-                    }
-                }
                 // Compared by `full == merged` above: the split does not split a point's vector,
                 // and an aggregate folds to at most one row per point either way.
                 DifferentialShape::SumRate
                 | DifferentialShape::SumSelector
                 | DifferentialShape::AvgRate
                 | DifferentialShape::ScaledSumRate
-                | DifferentialShape::MultiSourceBinary
-                | DifferentialShape::VectorMatching => {}
-                DifferentialShape::Increase
+                | DifferentialShape::MultiSourceBinary => {}
+                // Unlike the aggregates, the vector match retains its `host` label; its
+                // rows are compared by `full == merged` above too.
+                DifferentialShape::VectorMatching => {}
+                // A range fold answers at the split index even though the second window starts
+                // there: its range reaches before its point, history the second window has to
+                // read, and it still answers through the lookback holes of the selector.
+                DifferentialShape::Rate
+                | DifferentialShape::Increase
                 | DifferentialShape::AvgOverTime
                 | DifferentialShape::AbsRate => {
                     assert!(
