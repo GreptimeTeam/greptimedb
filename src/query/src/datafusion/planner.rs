@@ -17,7 +17,7 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use arrow_schema::DataType;
-use catalog::table_source::DfTableSourceProvider;
+use catalog_api::table_source::DfTableSourceProvider;
 use common_function::function::FunctionContext;
 use datafusion::catalog::TableFunctionArgs;
 use datafusion::common::{DFSchema, TableReference};

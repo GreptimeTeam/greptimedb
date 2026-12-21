@@ -42,9 +42,8 @@ use common_telemetry::tracing::Span;
 use common_telemetry::tracing_context::TracingContext;
 use futures_util::Stream;
 use prost::Message;
-use query::query_engine::DefaultSerializer;
 use snafu::{OptionExt, ResultExt, location};
-use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
+use substrait::{DFLogicalSubstraitConvertor, DefaultSerializer, SubstraitPlan};
 use tokio_stream::StreamExt;
 use tonic::codec::CompressionEncoding;
 

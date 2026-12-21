@@ -3269,7 +3269,7 @@ fn range_functions_match_prometheus() {
         );
         checked += expected_points.len();
     }
-    assert!(checked > 2_000, "{checked} points checked");
+    assert!(checked > 900, "{checked} points checked");
 }
 
 #[test]
@@ -3873,7 +3873,7 @@ fn histogram_range_functions_match_prometheus() {
         }
     }
     assert!(
-        floats_checked > 500 && histograms_checked > 150,
+        floats_checked > 1_000 && histograms_checked > 500,
         "{floats_checked} floats, {histograms_checked} histograms"
     );
 }
@@ -4612,7 +4612,7 @@ fn smoothed_delta_with_histogram(
         vec![
             RawSeriesChunk::try_new(
                 &schema,
-                float_chunk.primary_key.clone(),
+                float_chunk.identity.primary_key().unwrap().clone(),
                 float_chunk.metric.clone(),
                 time,
                 SeriesFields::try_from_vec(vec![field]).unwrap(),

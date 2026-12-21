@@ -332,19 +332,18 @@ pub fn build_aux_table_requests(
 }
 
 /// Computes the span duration as the signed `duration_nano` value written by
-/// the v1 data model.
+/// the v1 data model from the timestamps returned by
+/// [`TraceSpan::timestamps_nano`].
 ///
 /// A span whose end precedes its start carries no meaningful duration; it
-/// clamps to 0 instead of wrapping — a negative `duration_nano` would fail
-/// the checked Int64→UInt64 coercion into pre-existing unsigned tables and
-/// would break unsigned readers such as the Jaeger query API. A duration
-/// that does not fit `i64` saturates at `i64::MAX`. Clamping at the source
-/// keeps new Int64 tables and existing UInt64 tables behaving identically:
-/// the written value is always a non-negative, in-range `i64`.
-pub(super) fn span_duration_nano(span: &TraceSpan) -> i64 {
-    span.end_in_nanosecond
-        .saturating_sub(span.start_in_nanosecond)
-        .min(i64::MAX as u64) as i64
+/// clamps to 0 instead of going negative — a negative `duration_nano` would
+/// fail the checked Int64→UInt64 coercion into pre-existing unsigned tables
+/// and would break unsigned readers such as the Jaeger query API. Clamping at
+/// the source keeps new Int64 tables and existing UInt64 tables behaving
+/// identically.
+pub(super) fn span_duration_nano(start: i64, end: i64) -> i64 {
+    // Both timestamps are non-negative, so the subtraction cannot overflow.
+    (end - start).max(0)
 }
 
 /// Writes one span and optionally records its dynamic columns for reconciliation.
@@ -355,24 +354,21 @@ fn write_span_to_row_inner(
     fixed_columns: &FixedTraceColumnIndexes,
     mut batch_schema: Option<&mut TraceBatchSchema>,
 ) -> Result<()> {
+    let (start, end) = span.timestamps_nano()?;
     let mut row = writer.alloc_one_row();
 
     for (index, value) in [
         (
             fixed_columns.timestamp,
-            Some(ValueData::TimestampNanosecondValue(
-                span.start_in_nanosecond as i64,
-            )),
+            Some(ValueData::TimestampNanosecondValue(start)),
         ),
         (
             fixed_columns.timestamp_end,
-            Some(ValueData::TimestampNanosecondValue(
-                span.end_in_nanosecond as i64,
-            )),
+            Some(ValueData::TimestampNanosecondValue(end)),
         ),
         (
             fixed_columns.duration_nano,
-            Some(ValueData::I64Value(span_duration_nano(&span))),
+            Some(ValueData::I64Value(span_duration_nano(start, end))),
         ),
         (
             fixed_columns.parent_span_id,
@@ -765,25 +761,18 @@ mod tests {
     }
 
     #[test]
-    fn test_span_duration_above_i64_max_saturates() {
-        // The companion clamp: a duration that fits u64 but not i64 saturates
-        // at i64::MAX rather than wrapping to a negative number.
-        let mut span = make_span("svc", "trace", "span");
-        span.start_in_nanosecond = 0;
-        span.end_in_nanosecond = u64::MAX;
+    fn test_span_timestamp_above_i64_max_is_rejected() {
+        for (start, end) in [(0, u64::MAX), (i64::MAX as u64 + 1, i64::MAX as u64 + 2)] {
+            let mut span = make_span("svc", "trace", "span");
+            span.start_in_nanosecond = start;
+            span.end_in_nanosecond = end;
 
-        let (schema, rows) = build_trace_table_data(&[span])
-            .unwrap()
-            .into_schema_and_rows();
-
-        let idx = schema
-            .iter()
-            .position(|c| c.column_name == DURATION_NANO_COLUMN)
-            .unwrap();
-        assert_eq!(
-            rows[0].values[idx].value_data,
-            Some(ValueData::I64Value(i64::MAX))
-        );
+            let result = build_trace_table_data(&[span]);
+            assert!(
+                matches!(result, Err(crate::error::Error::TimestampOverflow { .. })),
+                "start={start}, end={end}"
+            );
+        }
     }
 
     #[test]

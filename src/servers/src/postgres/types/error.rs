@@ -18,22 +18,15 @@ use snafu::Snafu;
 use strum::{AsRefStr, Display, EnumIter, EnumMessage};
 
 #[derive(Display, Debug, PartialEq)]
-#[allow(dead_code)]
 pub enum PgErrorSeverity {
     #[strum(serialize = "INFO")]
     Info,
-    #[strum(serialize = "DEBUG")]
-    Debug,
-    #[strum(serialize = "NOTICE")]
-    Notice,
     #[strum(serialize = "WARNING")]
     Warning,
     #[strum(serialize = "ERROR")]
     Error,
     #[strum(serialize = "FATAL")]
     Fatal,
-    #[strum(serialize = "PANIC")]
-    Panic,
 }
 
 // refer to: https://www.postgresql.org/docs/16/errcodes-appendix.html
@@ -456,13 +449,10 @@ mod tests {
     fn test_error_severity() {
         // test for ErrorSeverity enum
         assert_eq!("INFO", PgErrorSeverity::Info.to_string());
-        assert_eq!("DEBUG", PgErrorSeverity::Debug.to_string());
-        assert_eq!("NOTICE", PgErrorSeverity::Notice.to_string());
         assert_eq!("WARNING", PgErrorSeverity::Warning.to_string());
 
         assert_eq!("ERROR", PgErrorSeverity::Error.to_string());
         assert_eq!("FATAL", PgErrorSeverity::Fatal.to_string());
-        assert_eq!("PANIC", PgErrorSeverity::Panic.to_string());
 
         // test for severity method
         for code in PgErrorCode::iter() {

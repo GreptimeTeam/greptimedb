@@ -18,13 +18,14 @@
 //! planner, a cache, a materialized sink, or Flow. It only turns a span of
 //! indices on an already parsed statement's grid into a smaller [`EvalStmt`].
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use datatypes::series::time::GridSpec;
 use promql_parser::parser::{
-    AggregateExpr, Call, EvalStmt, Expr as PromExpr, MatrixSelector, ParenExpr, VectorSelector,
-    token,
+    AggregateExpr, BinaryExpr, Call, EvalStmt, Expr as PromExpr, MatrixSelector, ParenExpr,
+    UnaryExpr, VectorSelector,
 };
 
 use crate::promql::label_values::signed_millis_since_epoch;
@@ -32,7 +33,7 @@ use crate::promql::label_values::signed_millis_since_epoch;
 /// A statement span that cannot be turned into an evaluation window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowError {
-    /// The expression is outside the deliberately small v1 allowlist.
+    /// The expression cannot be evaluated one grid point at a time.
     NotEligible,
     /// The requested grid span is empty or lies outside the original grid.
     InvalidSpan,
@@ -67,92 +68,189 @@ pub fn windowed_eval_stmt(
     WindowGrid::of(original)?.window(original, first, last)
 }
 
-/// Whether `expr` is in the deliberately small v1 allowlist:
-/// - a named instant vector selector with no `@`, no `offset`, and no `__name__`,
-///   `__schema__`, or `__database__` matcher;
-/// - `rate(<named matrix selector>)` with no `@` and no `offset`;
-/// - `sum(<admitted expr>)`, with or without a `by (...)`/`without (...)` grouping
-///   clause.
+/// The tables `expr` reads, sorted and deduplicated, or [`WindowError::NotEligible`] when
+/// a window cannot split `expr`.
 ///
-/// Parentheses are transparent. Everything else fails closed: every other
-/// aggregate, binaries, subqueries, other functions, dynamic metric discovery, and
-/// any `@`/`offset` modifier.
-pub fn is_windowable(expr: &PromExpr) -> bool {
-    admit(expr).is_some()
-}
-
-/// The named source table of an expression admitted by the window allowlist.
+/// A window keeps every point's evaluation time and the history its lookback can reach,
+/// so a value that depends on nothing else survives being split off. The shapes it
+/// admits include named selectors, matrix selectors, calls, aggregates with their
+/// parameters, unary and binary operators with any vector matching, parentheses, and
+/// literal arguments. It fails closed on:
+/// - a selector with an `@` modifier, which can name the query's `start()`/`end()`
+///   bounds that a window changes;
+/// - a selector with an `offset` modifier, whose negative offset reads beyond its point,
+///   defeating the tail cutoff;
+/// - a selector that does not pin down the table it reads: an unnamed selector, an `or`
+///   matcher, or a `__name__`, `__schema__`, or `__database__` matcher;
+/// - a subquery, whose own step a window would have to keep;
+/// - a call to a function outside [`WINDOWABLE_FUNCTIONS`], the reviewed list of
+///   functions a window evaluates;
+/// - an expression naming no source at all.
 ///
-/// Selectors name the table directly; `rate` uses its matrix selector's name,
-/// `sum` uses its child's name, and parentheses are transparent. Multi-input,
-/// unnamed, and other expressions outside the allowlist fail closed, and so does a
-/// selector that qualifies its table with a `__name__`, `__schema__`, or
-/// `__database__` matcher: only the table name comes back, and a window tracking a
-/// differently-qualified table than the selector reads would answer for the wrong
-/// one.
-pub fn windowed_source_table(expr: &PromExpr) -> Result<&str, WindowError> {
-    admit(expr)
-        .map(|admitted| admitted.source_table)
-        .ok_or(WindowError::NotEligible)
+/// An admitted expression reads at least one table, every one of which has to be tracked
+/// by a window, and every matrix selector's range must narrow to a positive millisecond
+/// count.
+pub fn windowed_source_tables(expr: &PromExpr) -> Result<Vec<&str>, WindowError> {
+    Ok(WindowInputs::of(expr)?.sources.into_iter().collect())
 }
 
-/// The range of an admitted `rate`'s matrix selector in milliseconds, or zero for a selector.
+/// The functions a window can evaluate, sorted. This is a reviewed list rather than an
+/// exhaustive snapshot of the functions promql-parser defines: `end`, `info`, `range`
+/// and `start` are left out.
 ///
-/// [`WindowGrid::of`] runs this to refuse what planning refuses; the frontend's sequence-probe
-/// cache also reads the value to bound the input a chunk depends on.
-pub fn max_input_range_ms(expr: &PromExpr) -> Result<i64, WindowError> {
-    let admitted = admit(expr).ok_or(WindowError::NotEligible)?;
-    match admitted.matrix {
-        Some(matrix) => range_millis(matrix.range),
-        None => Ok(0),
-    }
+/// `start`, `end` and `range` read the query's own parameters, which a window changes;
+/// `info` joins an info metric that none of the expression's selectors names. `step`
+/// reads the interval, which a window keeps, so it is admitted. A call to a name this
+/// list does not hold is refused, whether the parser defines it or not.
+const WINDOWABLE_FUNCTIONS: &[&str] = &[
+    "abs",
+    "absent",
+    "absent_over_time",
+    "acos",
+    "acosh",
+    "asin",
+    "asinh",
+    "atan",
+    "atanh",
+    "avg_over_time",
+    "ceil",
+    "changes",
+    "clamp",
+    "clamp_max",
+    "clamp_min",
+    "cos",
+    "cosh",
+    "count_over_time",
+    "day_of_month",
+    "day_of_week",
+    "day_of_year",
+    "days_in_month",
+    "deg",
+    "delta",
+    "deriv",
+    "double_exponential_smoothing",
+    "exp",
+    "first_over_time",
+    "floor",
+    "histogram_avg",
+    "histogram_count",
+    "histogram_fraction",
+    "histogram_quantile",
+    "histogram_quantiles",
+    "histogram_stddev",
+    "histogram_stdvar",
+    "histogram_sum",
+    "hour",
+    "idelta",
+    "increase",
+    "irate",
+    "label_join",
+    "label_replace",
+    "last_over_time",
+    "ln",
+    "log10",
+    "log2",
+    "mad_over_time",
+    "max_of",
+    "max_over_time",
+    "min_of",
+    "min_over_time",
+    "minute",
+    "month",
+    "pi",
+    "predict_linear",
+    "present_over_time",
+    "quantile_over_time",
+    "rad",
+    "rate",
+    "resets",
+    "round",
+    "scalar",
+    "sgn",
+    "sin",
+    "sinh",
+    "sort",
+    "sort_by_label",
+    "sort_by_label_desc",
+    "sort_desc",
+    "sqrt",
+    "stddev_over_time",
+    "stdvar_over_time",
+    "step",
+    "sum_over_time",
+    "tan",
+    "tanh",
+    "time",
+    "timestamp",
+    "ts_of_first_over_time",
+    "ts_of_last_over_time",
+    "ts_of_max_over_time",
+    "ts_of_min_over_time",
+    "vector",
+    "year",
+];
+
+/// What a windowed expression reads: every source it names.
+struct WindowInputs<'a> {
+    sources: BTreeSet<&'a str>,
 }
 
-/// What the v1 allowlist admits, beyond the expression being windowable at all.
-struct Admitted<'a> {
-    /// The named selector's source table.
-    source_table: &'a str,
-    /// The range of an admitted `rate`'s matrix selector, which planning narrows
-    /// to milliseconds before it folds a window of them.
-    matrix: Option<&'a MatrixSelector>,
-}
-
-/// The allowlist, in one place: `None` outside it.
-fn admit(expr: &PromExpr) -> Option<Admitted<'_>> {
-    match expr {
-        PromExpr::Paren(ParenExpr { expr }) => admit(expr),
-        PromExpr::VectorSelector(selector) => Some(Admitted {
-            source_table: named_selector(selector)?,
-            matrix: None,
-        }),
-        PromExpr::Call(Call { func, args }) if func.name == "rate" && args.args.len() == 1 => {
-            match unparen(&args.args[0]) {
-                PromExpr::MatrixSelector(selector) => Some(Admitted {
-                    source_table: named_selector(&selector.vs)?,
-                    matrix: Some(selector),
-                }),
-                _ => None,
-            }
+impl<'a> WindowInputs<'a> {
+    /// The inputs of `expr`, or the error that prevents windowing it.
+    fn of(expr: &'a PromExpr) -> Result<Self, WindowError> {
+        let mut inputs = Self {
+            sources: BTreeSet::new(),
+        };
+        inputs.visit(expr)?;
+        if inputs.sources.is_empty() {
+            return Err(WindowError::NotEligible);
         }
-        PromExpr::Aggregate(AggregateExpr {
-            op,
-            expr,
-            param: None,
-            ..
-        }) if op.id() == token::T_SUM => admit(expr),
-        _ => None,
+        Ok(inputs)
+    }
+
+    /// Visits every subexpression, failing closed on what a window cannot split.
+    fn visit(&mut self, expr: &'a PromExpr) -> Result<(), WindowError> {
+        match expr {
+            PromExpr::NumberLiteral(_) | PromExpr::StringLiteral(_) => Ok(()),
+            PromExpr::Paren(ParenExpr { expr }) | PromExpr::Unary(UnaryExpr { expr }) => {
+                self.visit(expr)
+            }
+            PromExpr::Aggregate(AggregateExpr { expr, param, .. }) => {
+                self.visit(expr)?;
+                if let Some(param) = param {
+                    self.visit(param)?;
+                }
+                Ok(())
+            }
+            PromExpr::Binary(BinaryExpr { lhs, rhs, .. }) => {
+                self.visit(lhs)?;
+                self.visit(rhs)
+            }
+            PromExpr::Call(Call { func, args }) => {
+                if WINDOWABLE_FUNCTIONS.binary_search(&func.name).is_err() {
+                    return Err(WindowError::NotEligible);
+                }
+                args.args.iter().try_for_each(|arg| self.visit(arg))
+            }
+            PromExpr::VectorSelector(selector) => {
+                let table = named_selector(selector).ok_or(WindowError::NotEligible)?;
+                self.sources.insert(table);
+                Ok(())
+            }
+            PromExpr::MatrixSelector(MatrixSelector { vs, range }) => {
+                let table = named_selector(vs).ok_or(WindowError::NotEligible)?;
+                self.sources.insert(table);
+                range_millis(*range)?;
+                Ok(())
+            }
+            PromExpr::Subquery(_) | PromExpr::Extension(_) => Err(WindowError::NotEligible),
+        }
     }
 }
 
-fn unparen(mut expr: &PromExpr) -> &PromExpr {
-    while let PromExpr::Paren(ParenExpr { expr: inner }) = expr {
-        expr = inner;
-    }
-    expr
-}
-
-/// The table `selector` names, or `None` for `@`/`offset`, `or` matchers, or a
-/// `__name__`/`__schema__`/`__database__` matcher (see [`windowed_source_table`]).
+/// The table `selector` names, or `None` for an `@` or `offset` modifier, or for a
+/// selector that does not pin down its table (unnamed, `or` matchers, or a `__name__`,
+/// `__schema__`, or `__database__` matcher); see [`windowed_source_tables`].
 fn named_selector(selector: &VectorSelector) -> Option<&str> {
     if selector.at.is_some()
         || selector.offset.is_some()
@@ -202,23 +300,18 @@ fn range_millis(duration: Duration) -> Result<i64, WindowError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowGrid {
     spec: GridSpec,
-    /// Last grid point, in milliseconds since the epoch.
-    last_ms: i64,
 }
 
 impl WindowGrid {
     /// The grid `stmt` is evaluated on, refusing what planning refuses.
     pub fn of(stmt: &EvalStmt) -> Result<Self, WindowError> {
-        max_input_range_ms(&stmt.expr)?;
+        WindowInputs::of(&stmt.expr)?;
         let step_ms = step_millis(stmt.interval)?;
         // Planning keeps the lookback in i64 milliseconds.
         i64::try_from(stmt.lookback_delta.as_millis()).map_err(|_| WindowError::Overflow)?;
 
         let spec = grid_spec(millis(stmt.start)?, millis(stmt.end)?, step_ms)?;
-        Ok(Self {
-            spec,
-            last_ms: grid_last_ms(&spec)?,
-        })
+        Ok(Self { spec })
     }
 
     /// First grid point, in milliseconds since the epoch.
@@ -234,21 +327,6 @@ impl WindowGrid {
     /// How many points the grid holds.
     pub fn points(&self) -> u64 {
         self.spec.len
-    }
-
-    /// Last grid point, in milliseconds since the epoch.
-    pub fn last_ms(&self) -> i64 {
-        self.last_ms
-    }
-
-    /// The phase of the grid, in milliseconds: the distance from the last
-    /// step-aligned instant at or before its first point.
-    ///
-    /// Two statements with the same step evaluate on the same grid exactly when
-    /// their phases are equal, so this is what makes spans laid out from one
-    /// statement's grid reusable by another.
-    pub fn phase_ms(&self) -> i64 {
-        self.spec.start_ms.rem_euclid(self.spec.step_ms)
     }
 
     /// The timestamp of grid index `index`, in milliseconds since the epoch.
@@ -291,12 +369,6 @@ fn grid_spec(start_ms: i64, end_ms: i64, step_ms: i64) -> Result<GridSpec, Windo
         return Err(WindowError::InvalidSpan);
     }
     GridSpec::try_from_range(start_ms, end_ms, step_ms).map_err(|_| WindowError::Overflow)
-}
-
-/// The last point of `spec`, in milliseconds since the epoch.
-fn grid_last_ms(spec: &GridSpec) -> Result<i64, WindowError> {
-    let offset = i128::from(spec.len - 1) * i128::from(spec.step_ms);
-    i64::try_from(i128::from(spec.start_ms) + offset).map_err(|_| WindowError::Overflow)
 }
 
 /// A time as the millisecond the planners read for it.
@@ -521,16 +593,6 @@ mod tests {
                 i64::try_from(millis(window.start)).unwrap()
             );
         }
-
-        // A start below the epoch keeps its residue as the phase: `-1.5s` at a `1s` step is
-        // the grid `-2s, -1s, 0s, ...`, whose phase is `500ms`.
-        let pre_epoch = stmt_between(
-            "x",
-            UNIX_EPOCH - Duration::from_millis(1_500),
-            UNIX_EPOCH + Duration::from_millis(1_500),
-            Duration::from_secs(1),
-        );
-        assert_eq!(WindowGrid::of(&pre_epoch).unwrap().phase_ms(), 500);
     }
 
     #[test]
@@ -538,110 +600,104 @@ mod tests {
         for range in [Duration::ZERO, Duration::from_micros(999)] {
             let original = stmt_with_range("rate(x[10m])", range);
             assert_eq!(
-                max_input_range_ms(&original.expr),
-                Err(WindowError::InvalidSpan)
+                WindowGrid::of(&original).unwrap_err(),
+                WindowError::InvalidSpan
             );
         }
         let overflow = stmt_with_range("rate(x[10m])", Duration::from_millis(i64::MAX as u64 + 1));
         assert_eq!(
-            max_input_range_ms(&overflow.expr),
-            Err(WindowError::Overflow)
+            WindowGrid::of(&overflow).unwrap_err(),
+            WindowError::Overflow
         );
 
         let largest = stmt_with_range("rate(x[10m])", Duration::from_millis(i64::MAX as u64));
-        assert_eq!(max_input_range_ms(&largest.expr), Ok(i64::MAX));
+        assert!(WindowGrid::of(&largest).is_ok());
         let fractional = stmt_with_range("rate(x[10m])", Duration::from_micros(1_500));
-        assert_eq!(max_input_range_ms(&fractional.expr), Ok(1));
+        assert!(WindowGrid::of(&fractional).is_ok());
     }
 
-    /// The v1 allowlist, row by row: what each admitted expression reads and how far back
-    /// it has to read it.
+    /// What each admitted expression reads: one case per expression shape, plus parameter
+    /// expressions, several sources, and vector matching.
     #[test]
-    fn source_table_follows_the_window_allowlist() {
-        for (query, table, range_ms) in [
-            ("x", "x", 0),
-            ("((x))", "x", 0),
-            ("cpu{host=\"a\"}", "cpu", 0),
-            ("rate(x[5m])", "x", 300_000),
-            ("rate((x[5m]))", "x", 300_000),
-            ("rate(((x[5m])))", "x", 300_000),
-            ("((rate((x[5m]))))", "x", 300_000),
-            ("rate(cpu{host=\"a\"}[5m])", "cpu", 300_000),
-            ("rate(requests_total[5m])", "requests_total", 300_000),
-            ("rate(x[10m])", "x", 600_000),
-            ("sum(x)", "x", 0),
-            ("sum((sum(x)))", "x", 0),
-            ("sum(rate(x[5m]))", "x", 300_000),
-            ("sum((rate(x[5m])))", "x", 300_000),
-            ("sum(((rate((x[5m])))))", "x", 300_000),
-            ("sum(rate(cpu{host=\"a\"}[5m]))", "cpu", 300_000),
-            ("sum(rate(x[10m]))", "x", 600_000),
-            ("sum by (host) (rate(x[10m]))", "x", 600_000),
+    fn source_tables_follow_the_expression() {
+        for (query, tables) in [
+            ("x", vec!["x"]),
+            ("cpu{host=\"a\"}", vec!["cpu"]),
+            ("((x))", vec!["x"]),
+            ("rate(x[5m])", vec!["x"]),
+            ("rate((x[5m]))", vec!["x"]),
+            ("sum(x)", vec!["x"]),
+            ("sum by (host) (rate(x[5m]))", vec!["x"]),
+            ("topk(5, x)", vec!["x"]),
+            ("topk(scalar(n), m)", vec!["m", "n"]),
+            ("abs(cpu)", vec!["cpu"]),
+            ("-rate(m[5m])", vec!["m"]),
+            ("cpu + memory", vec!["cpu", "memory"]),
             (
-                "sum by (host) (rate(requests_total[5m]))",
-                "requests_total",
-                300_000,
+                "rate(m[5m]) > on (host) group_left (zone) rate(n[5m])",
+                vec!["m", "n"],
             ),
-            ("sum without (host) (rate(x[5m]))", "x", 300_000),
-            ("((sum by (host) ((rate(x[5m])))))", "x", 300_000),
-            ("((sum((sum(rate(((cpu[5m]))))))))", "cpu", 300_000),
+            (
+                "rate(m[5m]) > bool ignoring (job) rate(n[5m])",
+                vec!["m", "n"],
+            ),
+            ("rate(m[5m]) and rate(n[5m])", vec!["m", "n"]),
+            (
+                "label_replace(rate(m[5m]), \"a\", \"$1\", \"b\", \"(.*)\")",
+                vec!["m"],
+            ),
+            ("round(rate(m[5m]), scalar(x))", vec!["m", "x"]),
+            ("quantile_over_time(scalar(x), cpu[5m])", vec!["cpu", "x"]),
+            ("quantile_over_time(0.9, cpu[5m])", vec!["cpu"]),
+            ("quantile_over_time(step(), cpu[5m])", vec!["cpu"]),
+            ("rate(m[1m]) + rate(n[5m])", vec!["m", "n"]),
         ] {
             assert_eq!(
-                windowed_source_table(&stmt(query).expr),
-                Ok(table),
-                "{query}"
-            );
-            assert_eq!(
-                max_input_range_ms(&stmt(query).expr),
-                Ok(range_ms),
+                windowed_source_tables(&stmt(query).expr),
+                Ok(tables),
                 "{query}"
             );
         }
     }
 
-    /// Everything the allowlist fails closed on: modifiers, other aggregates, binaries,
-    /// subqueries, other functions, dynamic metric discovery, and a selector that qualifies
-    /// the table it reads (`__name__` names it, `__schema__`/`__database__` move it, so the
-    /// table name alone would not be the table the selector reads).
+    /// Everything a window fails closed on: `@` and `offset` modifiers, subqueries,
+    /// dynamic metric discovery (an unnamed selector, an `or` matcher, or a `__name__`,
+    /// `__schema__`, or `__database__` matcher that qualifies the table the selector
+    /// reads), a call outside the list, and an expression with no source at all.
     #[test]
-    fn rejects_modifiers_and_non_allowlisted_expressions() {
+    fn rejects_modifiers_dynamic_selectors_and_unsafe_functions() {
         for query in [
             "x @ 123",
             "x offset 1m",
             "rate(x[5m] @ end())",
             "rate(x[5m] offset 1m)",
-            "rate((x[5m] @ end()))",
-            "rate((x[5m] offset 1m))",
-            "sum(x @ 123)",
-            "sum(x offset 1m)",
-            "sum(rate(x[5m] @ end()))",
             "sum(rate(x[5m] offset 1m))",
             "rate(x[5m:30s])",
-            "avg(rate(x[5m]))",
-            "min(rate(x[5m]))",
-            "max(rate(x[5m]))",
-            "count(rate(x[5m]))",
-            "quantile(0.9, rate(x[5m]))",
-            "sum(topk(5, x))",
-            "topk(5, x)",
-            "avg(cpu)",
-            "abs(cpu)",
-            "cpu + memory",
-            "sum(rate(x[5m])) + 1",
-            "sum(rate(cpu[5m]) + rate(memory[5m]))",
+            "sum(irate(x[5m] offset 1m))",
+            "rate(x{a=\"a\" or b=\"b\"}[5m])",
             "{host=\"a\"}",
             "{__name__=\"x\"}",
             "cpu{__schema__=\"archive\"}",
             "cpu{__database__=\"other\"}",
-            "((cpu{__schema__=\"archive\"}))",
-            "rate(cpu{__schema__=\"archive\"}[5m])",
             "sum(rate(cpu{__database__=\"other\"}[5m]))",
-            "sum((rate(cpu{__schema__=\"archive\"}[5m])))",
             "{__schema__=\"archive\"}",
             "{__database__=\"other\"}",
+            "quantile_over_time(scalar({host=\"a\"}), cpu[5m])",
+            "topk(scalar({host=\"a\"}), m)",
+            "quantile_over_time(0.9, cpu[5m] offset 1m)",
+            "range()",
+            "cpu + range()",
+            "info(cpu)",
+            // `step()` is safe, but names no source.
+            "step()",
+            "1",
+            "1 + 2",
+            "pi()",
+            "time()",
+            "vector(1)",
         ] {
             assert_eq!(
-                windowed_source_table(&stmt(query).expr),
+                windowed_source_tables(&stmt(query).expr),
                 Err(WindowError::NotEligible),
                 "{query}"
             );
@@ -649,8 +705,53 @@ mod tests {
 
         // The statement entry point refuses them too, not only the table reader.
         assert_eq!(
-            windowed_eval_stmt(&stmt("avg(rate(x[5m]))"), 0, 1).unwrap_err(),
+            windowed_eval_stmt(&stmt("sum(rate(x[5m] offset 1m))"), 0, 1).unwrap_err(),
             WindowError::NotEligible
+        );
+    }
+
+    /// The reviewed list is strictly increasing, so sorted and free of duplicates, and
+    /// holds `step` while leaving out the four functions a window cannot evaluate.
+    #[test]
+    fn windowable_functions_are_sorted_and_unique() {
+        assert!(
+            WINDOWABLE_FUNCTIONS
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+        );
+        for name in ["end", "info", "range", "start"] {
+            assert!(!WINDOWABLE_FUNCTIONS.contains(&name), "{name}");
+        }
+        assert!(WINDOWABLE_FUNCTIONS.contains(&"step"));
+    }
+
+    /// A call the allowlist does not name is refused at any depth, even though the parser
+    /// produced it.
+    #[test]
+    fn rejects_a_call_outside_the_allowlist() {
+        let mut statement = stmt("rate(x[5m])");
+        assert_eq!(windowed_source_tables(&statement.expr), Ok(vec!["x"]));
+
+        let PromExpr::Call(call) = &mut statement.expr else {
+            panic!("the expression is a call")
+        };
+        call.func.name = "not_a_promql_function";
+        assert_eq!(
+            windowed_source_tables(&statement.expr),
+            Err(WindowError::NotEligible)
+        );
+
+        let mut nested = stmt("sum(rate(x[5m]))");
+        let PromExpr::Aggregate(aggregate) = &mut nested.expr else {
+            panic!("the expression is an aggregate")
+        };
+        let PromExpr::Call(call) = &mut *aggregate.expr else {
+            panic!("the aggregate folds a call")
+        };
+        call.func.name = "not_a_promql_function";
+        assert_eq!(
+            windowed_source_tables(&nested.expr),
+            Err(WindowError::NotEligible)
         );
     }
 }
