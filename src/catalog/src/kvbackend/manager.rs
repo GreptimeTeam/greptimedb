@@ -383,6 +383,18 @@ impl CatalogManager for KvBackendCatalogManager {
         self
     }
 
+    fn partition_rule_manager(&self) -> Option<PartitionRuleManagerRef> {
+        Some(self.partition_manager())
+    }
+
+    fn information_extension(&self) -> Option<InformationExtensionRef> {
+        Some(KvBackendCatalogManager::information_extension(self))
+    }
+
+    fn view_info_cache(&self) -> Result<ViewInfoCacheRef> {
+        KvBackendCatalogManager::view_info_cache(self)
+    }
+
     async fn catalog_names(&self) -> Result<Vec<String>> {
         let stream = self
             .table_metadata_manager

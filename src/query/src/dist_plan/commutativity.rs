@@ -75,18 +75,6 @@ pub fn step_aggr_to_upper_aggr(
     })
 }
 
-/// The `RawSeriesSource` directly over one table scan that `plan` is, if any.
-pub(crate) fn raw_series_scan(plan: &LogicalPlan) -> Option<&RawSeriesSource> {
-    let LogicalPlan::Extension(extension) = plan else {
-        return None;
-    };
-    extension
-        .node
-        .as_any()
-        .downcast_ref::<RawSeriesSource>()
-        .filter(|source| matches!(source.inputs().as_slice(), [LogicalPlan::TableScan(_)]))
-}
-
 pub enum Commutativity {
     Commutative,
     PartialCommutative,

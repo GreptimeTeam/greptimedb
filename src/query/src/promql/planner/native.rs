@@ -55,7 +55,7 @@ use promql::extension_plan::{
     matching_operands_drop_key,
 };
 use promql::native::plan::{
-    BoundInput, InstantValue, MapOp, NativeExpr, NativeNode, NativeTree, NativeType,
+    BoundInput, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
     binary_output_field_kind, fused_output_tags, native_tree_supported, pointwise_input,
     uniform_field_kind,
 };
@@ -217,31 +217,6 @@ fn native_planned(
         }),
         None => NativePlanned::Rows(plan),
     }
-}
-
-/// Whether `tree` is one direct native histogram map operation over one raw scan input.
-fn direct_histogram_map(tree: &NativeTree) -> bool {
-    let NativeType::Samples(schema) = &tree.root().output else {
-        return false;
-    };
-    if schema.eval_grid.is_none() {
-        return false;
-    }
-    matches!(
-        &tree.root().expr,
-        NativeExpr::Map { input, op }
-            if matches!(op.ops.as_ref(), [MapOp::Histogram(_)])
-                && matches!(
-                    &input.expr,
-                    NativeExpr::Instant { input, op }
-                        if op.value == InstantValue::Sample
-                            && matches!(&input.expr, NativeExpr::Input(_))
-                            && input
-                                .output
-                                .samples()
-                                .is_some_and(|schema| schema.eval_grid.is_none())
-                )
-    )
 }
 
 thread_local! {
@@ -1879,63 +1854,52 @@ impl PromPlanner {
                 .await?;
         // The compiler assigns a distinct source index to each selector occurrence. Fetch
         // the routing fact once per table, before folding the tree from those occurrences.
-        let placement =
-            if spans_regions && !partial_candidate && statement_kind == Some(FieldKind::Float) {
-                let mut routes = vec![SelectorRoute::default(); prepared.len()];
-                let mut tables = HashMap::new();
-                for (input, (scan, _, metric, _, tags, _, split)) in
-                    compiled.inputs.iter().zip(&prepared)
-                {
-                    let LogicalPlan::TableScan(table) = scan else {
-                        continue;
-                    };
-                    if *split || metric.is_none() {
-                        continue;
-                    }
-                    let proved = if let Some(proved) = tables.get(&table.table_name) {
-                        *proved
-                    } else {
-                        let proved = self
-                            .routes_keep_series_in_one_region(scan, query_engine_state)
-                            .await?;
-                        tables.insert(table.table_name.clone(), proved);
-                        proved
-                    };
-                    routes[input.source_index] = SelectorRoute {
-                        whole_series: proved,
-                        keys_survive_metadata_drop: keys_survive_metadata_drop(
-                            tags.iter().map(String::as_str),
-                        ),
-                    };
+        let placement = if spans_regions
+            && !partial_candidate
+            && let Some(kind) = statement_kind
+            && (kind == FieldKind::Float || subquery_root.is_none())
+        {
+            let mut routes = vec![SelectorRoute::default(); prepared.len()];
+            let mut tables = HashMap::new();
+            for (input, (scan, _, metric, _, tags, _, split)) in
+                compiled.inputs.iter().zip(&prepared)
+            {
+                let LogicalPlan::TableScan(table) = scan else {
+                    continue;
+                };
+                if *split || metric.is_none() {
+                    continue;
                 }
-                let candidates = single_bare_scan && subquery_root.is_none();
-                if routes.iter().any(|route| route.whole_series) {
-                    regional_placement(&tree, &routes, &runtime_source_tags, candidates)
-                        .context(DataFusionPlanningSnafu)?
+                let proved = if let Some(proved) = tables.get(&table.table_name) {
+                    *proved
                 } else {
-                    None
-                }
+                    let proved = self
+                        .routes_keep_series_in_one_region(scan, query_engine_state)
+                        .await?;
+                    tables.insert(table.table_name.clone(), proved);
+                    proved
+                };
+                routes[input.source_index] = SelectorRoute {
+                    whole_series: proved,
+                    keys_survive_metadata_drop: keys_survive_metadata_drop(
+                        tags.iter().map(String::as_str),
+                    ),
+                };
+            }
+            let candidates =
+                single_bare_scan && subquery_root.is_none() && kind == FieldKind::Float;
+            if routes.iter().any(|route| route.whole_series) {
+                regional_placement(&tree, &routes, kind, &runtime_source_tags, candidates)
+                    .context(DataFusionPlanningSnafu)?
             } else {
                 None
-            };
-        let window_on_regions = single_bare_scan
+            }
+        } else {
+            None
+        };
+        let evaluated_on_regions = single_bare_scan
             && !required_placement
             && placement.as_ref().is_some_and(RegionalPlacement::at_root);
-        let histogram_on_regions = single_bare_scan
-            && !required_placement
-            && subquery_root.is_none()
-            && format == FusedOutputFormat::PlainRows
-            && statement_kind == Some(FieldKind::Histogram)
-            && prepared.len() == 1
-            && prepared[0].2.is_some()
-            && !prepared[0].6
-            && keys_survive_metadata_drop(prepared[0].4.iter().map(String::as_str))
-            && matches!(prepared[0].0, LogicalPlan::TableScan(_))
-            && direct_histogram_map(&tree)
-            && self
-                .routes_keep_series_in_one_region(&prepared[0].0, query_engine_state)
-                .await?;
-        let evaluated_on_regions = window_on_regions || histogram_on_regions;
         let per_source_inputs = cross_table
             || (spans_regions && !partial_on_regions && !evaluated_on_regions)
             || (any_partitioned && canonical_merge)
@@ -2193,8 +2157,7 @@ impl PromPlanner {
             let direct_scans = !placed_operands
                 && !any_split_series
                 && !(per_source_inputs
-                    && ((spans_regions && statement_kind == Some(FieldKind::Float))
-                        || any_partitioned));
+                    && ((spans_regions && statement_kind.is_some()) || any_partitioned));
             let segment_bare_scans = if direct_scans {
                 Some(bare_scans.as_slice())
             } else {
@@ -4004,7 +3967,7 @@ mod tests {
                 whole_series: true,
                 keys_survive_metadata_drop: true,
             }];
-            let placement = regional_placement(&tree, &routes, &[], true)
+            let placement = regional_placement(&tree, &routes, FieldKind::Float, &[], true)
                 .unwrap()
                 .unwrap_or_else(|| panic!("`{query}` has a proven instant prefix"));
             assert!(

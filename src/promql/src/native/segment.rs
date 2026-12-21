@@ -116,34 +116,37 @@ fn identity_preserving_placement(placement: Placement, routes: &[SelectorRoute])
     }
 }
 
-/// Places a float tree, cutting each safe per-series prefix into a regional producer. A canonical
-/// merge keeps to the frontend over the prefix it reads. `routes` is indexed by selector
-/// occurrence, and `source_tags` gives each occurrence's runtime labels, including `__name__` for
-/// a named scan. `allow_candidates` admits a fixed-`k` `topk` or `bottomk` over a placed per-series
-/// prefix as a candidate: the region ranks its own whole series and the frontend keeps the same
-/// ranking over the frames it publishes. Returns `None` if there is no safe export; construction
-/// failures are errors.
+/// Places a float or native histogram tree, cutting each safe per-series prefix into a regional
+/// producer. A canonical merge keeps to the frontend over the prefix it reads. `routes` is indexed
+/// by selector occurrence, `kind` is what the statement's value fields carry, and `source_tags`
+/// gives each occurrence's runtime labels, including `__name__` for a named scan. `allow_candidates`
+/// admits a fixed-`k` `topk` or `bottomk` over a placed per-series prefix as a candidate: the
+/// region ranks its own whole series and the frontend keeps the same ranking over the frames it
+/// publishes. Returns `None` if there is no safe export; construction failures are errors.
 pub fn regional_placement(
     tree: &NativeTree,
     routes: &[SelectorRoute],
+    kind: FieldKind,
     source_tags: &[Vec<String>],
     allow_candidates: bool,
 ) -> datafusion::common::Result<Option<RegionalPlacement>> {
     fn fold(
         node: &NativeNode,
         routes: &[SelectorRoute],
+        kind: FieldKind,
         source_tags: &[Vec<String>],
         cuts: &mut Vec<(usize, NativeNode)>,
         allow_candidates: bool,
     ) -> (NativeNode, Placement) {
         stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
-            fold_within_stack(node, routes, source_tags, cuts, allow_candidates)
+            fold_within_stack(node, routes, kind, source_tags, cuts, allow_candidates)
         })
     }
 
     fn fold_within_stack(
         node: &NativeNode,
         routes: &[SelectorRoute],
+        kind: FieldKind,
         source_tags: &[Vec<String>],
         cuts: &mut Vec<(usize, NativeNode)>,
         allow_candidates: bool,
@@ -158,7 +161,7 @@ pub fn regional_placement(
             .expr
             .children()
             .into_iter()
-            .map(|child| fold(child, routes, source_tags, cuts, child_candidates))
+            .map(|child| fold(child, routes, kind, source_tags, cuts, child_candidates))
             .collect::<Vec<_>>();
         if allow_candidates
             && routes.len() == 1
@@ -223,6 +226,13 @@ pub fn regional_placement(
                 }
                 _ => Placement::NotRegionLocal,
             },
+            // A histogram range window that records warnings and infos does so through the
+            // process-local annotation collector; keep it where the response reads that collector.
+            NativeExpr::Window { op, .. }
+                if kind == FieldKind::Histogram && op.function.records_histogram_annotations() =>
+            {
+                Placement::NotRegionLocal
+            }
             NativeExpr::Window { op, .. } if op.input_grid.is_none() => match children[0].1 {
                 Placement::Raw(source)
                     if !op.function.drops_metric_name() || keys_survive(routes, source) =>
@@ -233,10 +243,14 @@ pub fn regional_placement(
             },
             // A label rewrite that writes a carried or metadata label can collapse two series onto
             // one canonical label set, so the canonical boundary that judges that overlap stays
-            // above it.
+            // above it. A native histogram map drops only `__name__`; the key proof stays
+            // conservative.
             NativeExpr::Map { input, op } => {
                 let child = child_placement(0);
-                if op.ops.iter().all(|op| matches!(op, MapOp::Math(_)))
+                if op
+                    .ops
+                    .iter()
+                    .all(|op| matches!(op, MapOp::Math(_) | MapOp::Histogram(_)))
                     || (matches!(child, Placement::Evaluated(_))
                         && map_writes_only_fresh_ordinary_labels(input, op, source_tags))
                 {
@@ -256,6 +270,9 @@ pub fn regional_placement(
             {
                 identity_preserving_placement(child_placement(0), routes)
             }
+            // A histogram binary records dropped-sample annotations in the process that runs it;
+            // keep it on the frontend and cut its operands only.
+            NativeExpr::Binary { .. } if kind == FieldKind::Histogram => Placement::NotRegionLocal,
             NativeExpr::Binary { matching, .. }
                 if !matching.op.is_comparison() || matching.return_bool =>
             {
@@ -305,6 +322,7 @@ pub fn regional_placement(
     let (root, placement) = fold(
         tree.root(),
         routes,
+        kind,
         source_tags,
         &mut cuts,
         allow_candidates,
@@ -459,6 +477,7 @@ fn is_global_consumer(node: &NativeNode) -> bool {
         node.expr,
         NativeExpr::Aggregate { .. }
             | NativeExpr::ParameterizedAggregate { .. }
+            | NativeExpr::ParameterizedHistogram { .. }
             | NativeExpr::Vector { .. }
     ) && matches!(input_locality(node), InputLocality::SinglePartition)
 }
@@ -1521,11 +1540,13 @@ mod tests {
     use datatypes::series::time::{EvalGrid, GridSpec};
 
     use super::*;
+    use crate::histogram_eval::{HistogramFunction, NativeHistogramFunction};
     use crate::map::MathOp;
     use crate::native::plan::{
         AggregateKind, AggregateStage, BoundAggregate, BoundInput, BoundInstant, BoundMap,
-        Grouping, InstantValue, MapOp,
+        BoundVectorOp, BoundWindow, Grouping, InstantValue, MapOp,
     };
+    use crate::range_eval::{RangeFunction, RangeWindow};
 
     fn grid() -> Arc<EvalGrid> {
         Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1, 4).unwrap()).unwrap())
@@ -1819,25 +1840,156 @@ mod tests {
         }
     }
 
+    fn window_over_raw(grid: &Arc<EvalGrid>, function: RangeFunction) -> NativeNode {
+        NativeNode {
+            expr: NativeExpr::Window {
+                input: Box::new(raw_input_node(0)),
+                op: BoundWindow {
+                    function,
+                    window: RangeWindow {
+                        range_ms: 60_000,
+                        offset_ms: 0,
+                        anchor_ms: None,
+                        modifier: None,
+                    },
+                    input_grid: None,
+                    output_grid: Arc::clone(grid),
+                },
+            },
+            output: evaluated(grid),
+        }
+    }
+
+    fn proven(keys_survive_metadata_drop: bool) -> SelectorRoute {
+        SelectorRoute {
+            whole_series: true,
+            keys_survive_metadata_drop,
+        }
+    }
+
     #[test]
     fn regional_placement_evaluates_an_instant_prefix_over_proven_raw_input() {
         let grid = grid();
         let instant = selection(raw_input_node(0), evaluated(&grid));
         let tree = NativeTree::try_new(instant).unwrap();
-        let placement = regional_placement(
-            &tree,
-            &[SelectorRoute {
-                whole_series: true,
-                keys_survive_metadata_drop: true,
-            }],
-            &[],
-            true,
-        )
-        .unwrap()
-        .expect("an instant selection over a proven raw input places in the region");
+        let placement = regional_placement(&tree, &[proven(true)], FieldKind::Float, &[], true)
+            .unwrap()
+            .expect("an instant selection over a proven raw input places in the region");
         assert!(
             placement.at_root(),
             "the whole per-series instant prefix is one regional producer"
+        );
+    }
+
+    #[test]
+    fn regional_placement_keeps_histogram_prefixes_under_its_safe_boundaries() {
+        let grid = grid();
+        let raw_selection = selection(raw_input_node(0), evaluated(&grid));
+
+        // A histogram range window that records annotations stays on the frontend even when its
+        // key and route proofs would allow a regional prefix.
+        for function in [
+            RangeFunction::Rate,
+            RangeFunction::Increase,
+            RangeFunction::Delta,
+            RangeFunction::Irate,
+            RangeFunction::Idelta,
+            RangeFunction::AvgOverTime,
+            RangeFunction::MinOverTime,
+            RangeFunction::MaxOverTime,
+            RangeFunction::SumOverTime,
+            RangeFunction::StddevOverTime,
+            RangeFunction::StdvarOverTime,
+            RangeFunction::QuantileOverTime(0.5),
+            RangeFunction::Deriv,
+            RangeFunction::PredictLinear(1.0),
+            RangeFunction::DoubleExponentialSmoothing {
+                smoothing: 0.5,
+                trend: 0.5,
+            },
+        ] {
+            let tree = NativeTree::try_new(window_over_raw(&grid, function)).unwrap();
+            let placement =
+                regional_placement(&tree, &[proven(true)], FieldKind::Histogram, &[], false)
+                    .unwrap();
+            assert!(
+                placement.is_none(),
+                "{function:?} records histogram annotations and stays on the frontend"
+            );
+        }
+
+        // A histogram window that drops the metric name needs the key proof.
+        for function in [
+            RangeFunction::CountOverTime,
+            RangeFunction::PresentOverTime,
+            RangeFunction::Resets,
+            RangeFunction::Changes,
+        ] {
+            let tree = NativeTree::try_new(window_over_raw(&grid, function)).unwrap();
+            let placement =
+                regional_placement(&tree, &[proven(false)], FieldKind::Histogram, &[], false)
+                    .unwrap();
+            assert!(
+                placement.is_none(),
+                "{function:?} drops the metric name and needs a key proof"
+            );
+        }
+
+        // A native histogram map drops only `__name__`; it still relies on the scan's conservative
+        // metadata-drop proof, and an unproved key still places the instant prefix below it.
+        let histogram_map = NativeNode {
+            expr: NativeExpr::Map {
+                input: Box::new(raw_selection),
+                op: BoundMap {
+                    ops: vec![MapOp::Histogram(NativeHistogramFunction::Count)].into(),
+                },
+            },
+            output: evaluated(&grid),
+        };
+        let map = NativeTree::try_new(histogram_map).unwrap();
+        let placement = regional_placement(&map, &[proven(true)], FieldKind::Histogram, &[], false)
+            .unwrap()
+            .expect("a proved histogram map places regionally");
+        assert!(placement.at_root(), "the map runs as the regional producer");
+        let placement =
+            regional_placement(&map, &[proven(false)], FieldKind::Histogram, &[], false)
+                .unwrap()
+                .expect("the instant prefix under an unproved map is still placed");
+        assert!(!placement.at_root());
+        assert_eq!(1, placement.cuts.len());
+    }
+
+    #[test]
+    fn a_parameterized_histogram_consumer_is_a_global_consumer() {
+        let grid = grid();
+        let output = evaluated(&grid);
+        let source = NativeNode {
+            expr: NativeExpr::Input(BoundInput {
+                output: output.clone(),
+                source_index: 0,
+                ordering: SeriesOrdering::Contiguous,
+                time_unit: Default::default(),
+            }),
+            output: output.clone(),
+        };
+        let parameterized = NativeNode {
+            expr: NativeExpr::ParameterizedHistogram {
+                input: Box::new(selection(source, output.clone())),
+                op: BoundVectorOp::Histogram(HistogramFunction::Quantile(0.0)),
+                parameters: vec![NativeNode {
+                    expr: NativeExpr::EvalTime { date: None },
+                    output: NativeType::Scalar(Arc::clone(&grid)),
+                }],
+            },
+            output,
+        };
+        assert!(
+            contains_global_consumer(&parameterized),
+            "a histogram function with a per-point parameter reads the whole vector"
+        );
+        assert!(
+            contains_global_consumer(&map_over(parameterized)),
+            "a pointwise parent must not hide the histogram consumer's gather"
         );
     }
 
