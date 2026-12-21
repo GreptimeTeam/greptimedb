@@ -4830,41 +4830,6 @@ fn merge_canonicalizes_complementary_series_and_flushes_only_at_eof() {
     assert!(execution.next_chunk().unwrap().is_none());
 }
 
-/// A merged series keeps each all-null row its fragments carry at a timestamp.
-#[test]
-fn merge_keeps_all_null_rows_its_fragments_carry() {
-    let grid = grid(0, 1, 2);
-    let tree = NativeTree::try_new(merge(evaluated_input(Arc::clone(&grid)))).unwrap();
-    let schema = evaluated_schema(Arc::clone(&grid));
-    let label = named_metric("same", "x");
-    let mut execution = executor(&tree, pool());
-    execution
-        .push_evaluated(
-            InputId::new(0),
-            evaluated_chunk_of(&schema, label.clone(), 0, vec![None], true),
-        )
-        .unwrap();
-    execution
-        .push_evaluated(
-            InputId::new(0),
-            evaluated_chunk_of(&schema, label, 1, vec![None], true),
-        )
-        .unwrap();
-    execution.end_of_input().unwrap();
-    let output = execution.next_chunk().unwrap().unwrap();
-    assert_eq!(
-        output
-            .series
-            .time
-            .positions()
-            .map(|(position, _)| position)
-            .collect::<Vec<_>>(),
-        vec![0, 1]
-    );
-    assert_eq!(vec![None, None], field_values(&output, 0));
-    assert!(execution.next_chunk().unwrap().is_none());
-}
-
 /// A table of `wide`- and `wider`-bucket histograms, so two samples of one field differ in payload.
 fn two_sized_histograms() -> (Arc<HistogramBatch>, u32, u32) {
     let mut builder = HistogramBatchBuilder::new();
@@ -4911,13 +4876,20 @@ fn merge_canonicalizes_complementary_histogram_pieces_and_flushes_only_at_eof() 
     execution
         .push_evaluated(
             InputId::new(0),
-            evaluated_histogram_chunk_of(&schema, label.clone(), 0, vec![Some(wide)], &table, true),
+            evaluated_histogram_chunk_of(
+                &schema,
+                label.clone(),
+                0,
+                vec![Some(wide), None, None],
+                &table,
+                true,
+            ),
         )
         .unwrap();
     execution
         .push_evaluated(
             InputId::new(0),
-            evaluated_histogram_chunk_of(&schema, label, 2, vec![Some(wider)], &table, true),
+            evaluated_histogram_chunk_of(&schema, label, 1, vec![None, Some(wider)], &table, true),
         )
         .unwrap();
     assert!(

@@ -2705,6 +2705,63 @@ async fn native_promql_physical_table_merges_equal_label_sets() {
     }
 }
 
+/// A rate over one logical table of a shared physical metric table stays complete-disjoint: the
+/// sibling `job` tag in the physical primary key is not one of its bound tags and must not force
+/// the buffering `MergeInputs` router.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_shared_physical_table_rate_keeps_complete_disjoint_routing() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_shared_physical_rate",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    physical_table_fixture(&instance, "native_shared_rate", "").await;
+    let sql = "TQL EVAL (60, 120, '60s') rate(native_shared_rate_a[5m])";
+    observer.clear();
+    let native = native_result_rows(native_tql_output(&instance, sql, true).await).await;
+    let region_plans = observer.region_plans();
+    let mut routers = Vec::new();
+    for plan in &region_plans {
+        routers.extend(find_plan_nodes_over(
+            plan,
+            "SeriesRepartitionExec",
+            "FusedSeriesExec",
+        ));
+    }
+    let rate_routers = routers
+        .iter()
+        .filter(|router| {
+            router
+                .children()
+                .iter()
+                .any(|child| fused_node_tree(child).contains("Window: rate "))
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        !rate_routers.is_empty(),
+        "{sql}: no router over the rate frame root:\n{}",
+        region_plans
+            .iter()
+            .map(display_plan_tree)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    for router in rate_routers {
+        assert_eq!(
+            promql::extension_plan::IdentityCompletion::CompleteDisjoint,
+            router
+                .downcast_ref::<promql::extension_plan::SeriesRepartitionExec>()
+                .expect("the rate router is a series router")
+                .identity_completion(),
+            "{sql}: the sibling physical tag must not force the buffering MergeInputs router"
+        );
+    }
+    assert!(!native.is_empty(), "{sql}: {native:?}");
+    let legacy = native_result_rows(native_tql_output(&instance, sql, false).await).await;
+    assert_eq!(native, legacy, "{sql}");
+}
+
 /// TQL answers a selector that names no metric as the Prometheus handler does, with no scope
 /// supplied by the caller: authorizing the statement prepares it.
 #[tokio::test(flavor = "multi_thread")]
@@ -5013,7 +5070,7 @@ fn assert_four_native_partitions(
     );
 }
 
-/// Inspect the actual logical FusedSeries tree before executing a representative deep query.
+/// Inspect the actual logical FusedSeries trees before executing a representative deep query.
 async fn assert_deep_native_plan(instance: &Arc<Instance>, query: &PromQuery) {
     use promql::extension_plan::FusedSeries;
     use promql::native::plan::{NativeExpr, NativeNode};
@@ -5029,13 +5086,18 @@ async fn assert_deep_native_plan(instance: &Arc<Instance>, query: &PromQuery) {
             other => panic!("unexpected node in deep expression: {other:?}"),
         }
     }
-    fn fused(plan: &datafusion::logical_expr::LogicalPlan) -> Option<&FusedSeries> {
+    fn fused_nodes<'a>(
+        plan: &'a datafusion::logical_expr::LogicalPlan,
+        found: &mut Vec<&'a FusedSeries>,
+    ) {
         if let datafusion::logical_expr::LogicalPlan::Extension(extension) = plan
             && let Some(node) = extension.node.as_any().downcast_ref::<FusedSeries>()
         {
-            return Some(node);
+            found.push(node);
         }
-        plan.inputs().into_iter().find_map(fused)
+        for input in plan.inputs() {
+            fused_nodes(input, found);
+        }
     }
     let ctx = native_query_context(true, 2);
     let statement = QueryLanguageParser::parse_promql(query, &ctx).unwrap();
@@ -5046,10 +5108,16 @@ async fn assert_deep_native_plan(instance: &Arc<Instance>, query: &PromQuery) {
         .await
         .unwrap();
     let display = plan.display_indent().to_string();
-    let tree = fused(&plan)
-        .unwrap_or_else(|| panic!("native deep tree: {display}"))
-        .tree();
-    assert!(depth(tree.root()) > 64, "{display}");
+    let mut fused = Vec::new();
+    fused_nodes(&plan, &mut fused);
+    let depths = fused
+        .iter()
+        .map(|node| depth(node.tree().root()))
+        .collect::<Vec<_>>();
+    assert!(
+        depths.iter().any(|depth| *depth > 64),
+        "no fused tree deeper than 64: {depths:?}\n{display}"
+    );
     assert!(!display.contains("Join:"), "{display}");
 }
 
@@ -15557,12 +15625,46 @@ async fn native_promql_binary_inside_scalar_and_quantile() {
         ]
     );
     let binary = observer.two_input_fused();
-    let display = datafusion::physical_plan::displayable(binary.as_ref())
-        .indent(true)
-        .to_string();
+    let binary_tree = fused_node_tree(&binary);
     assert!(
-        display.contains("Binary") && display.contains("clamp"),
-        "{query}: {display}"
+        binary_tree.contains("Binary")
+            && [0usize, 1].into_iter().all(|source| {
+                binary_tree.contains(&format!("Input: evaluated samples source={source}"))
+            }),
+        "{query}: the frontend binary consumes both evaluated operands: {binary_tree}"
+    );
+    assert!(
+        !binary_tree.contains("clamp"),
+        "{query}: clamp belongs to the region, not the frontend binary: {binary_tree}"
+    );
+    let clamped = observer
+        .region_plans()
+        .into_iter()
+        .flat_map(|plan| fused_nodes_in_root(&plan))
+        .find(|node| fused_node_tree(node).contains("clamp"))
+        .unwrap_or_else(|| {
+            panic!(
+                "{query}: a region executes clamp; regions: {}",
+                observer
+                    .region_plans()
+                    .iter()
+                    .map(display_plan_tree)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        });
+    let clamped_tree = fused_node_tree(&clamped);
+    assert!(
+        clamped_tree.contains("Map: clamp"),
+        "{query}: the region evaluates clamp: {clamped_tree}"
+    );
+    let clamp_values = output_values_per_partition(&clamped).unwrap_or_else(|| {
+        panic!("{query}: the region's clamp records native.root.output_values: {clamped_tree}")
+    });
+    assert!(
+        clamp_values.iter().sum::<u64>() > 0,
+        "{query}: the region must have executed clamp before the frontend divides: \
+         {clamp_values:?}"
     );
 }
 
