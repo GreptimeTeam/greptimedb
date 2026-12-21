@@ -1870,6 +1870,50 @@ mod tests {
         assert_eq!([Some(1), None, Some(1), None, Some(2)], written[..]);
     }
 
+    /// A bulk part that can't be converted fails alone, also if it is the only write.
+    #[tokio::test]
+    async fn test_failed_bulk_conversion_leaves_the_others() {
+        // Pushes a bulk part without the field `v0`.
+        let push_invalid = |ctx: &mut RegionWriteCtx| {
+            let (tx, rx) = oneshot::channel();
+            let columns: [(&str, ArrayRef); 4] = [
+                ("k0", Arc::new(StringArray::from(vec!["a"]))),
+                ("k1", Arc::new(UInt32Array::from(vec![0]))),
+                ("ts", Arc::new(TimestampMillisecondArray::from(vec![1]))),
+                ("v1", Arc::new(Float64Array::from(vec![Some(9.0)]))),
+            ];
+            let part = BulkPart {
+                batch: DfRecordBatch::try_from_iter(columns).unwrap(),
+                min_timestamp: 1,
+                max_timestamp: 1,
+                sequence: 0,
+                min_sequence: 0,
+                timestamp_index: 2,
+                raw_data: None,
+            };
+            assert!(ctx.push_bulk(OptionOutputTx::from(tx), part, None, false));
+            rx
+        };
+
+        let mut ctx = new_write_ctx(&new_last_non_null_region());
+        let invalid = push_invalid(&mut ctx);
+        ctx.write_memtables().await;
+        assert!(merged_values(&ctx).is_empty());
+        drop(ctx);
+        assert!(invalid.await.unwrap().is_err());
+
+        let mut ctx = new_write_ctx(&new_last_non_null_region());
+        let first = push_value(&mut ctx, Via::Wal, &[0], Some(1.0));
+        let invalid = push_invalid(&mut ctx);
+        let last = push_value(&mut ctx, Via::Bulk, &[2], Some(3.0));
+        ctx.write_memtables().await;
+        assert_eq!([Some(1.0), Some(3.0)], merged_values(&ctx)[..]);
+        drop(ctx);
+        assert_eq!(1, first.await.unwrap().unwrap());
+        assert!(invalid.await.unwrap().is_err());
+        assert_eq!(1, last.await.unwrap().unwrap());
+    }
+
     #[tokio::test]
     async fn test_prepare_and_install() {
         for in_order in [false, true] {
