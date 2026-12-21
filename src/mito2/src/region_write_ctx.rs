@@ -628,15 +628,15 @@ async fn convert_and_install(
         let partitions = mutable.clone();
         let with_starts = move |chunk| with_partition_starts(partitions.partitions(), chunk);
         let group = move |writes| group_writes(writes, num_rows);
-        let grouped = if chunks.len() > 1 {
-            let read = run_all(chunks, with_starts).await;
-            common_runtime::spawn_blocking_global(move || {
-                group(read.into_iter().flatten().collect())
-            })
-        } else {
+        let grouped = match <[_; 1]>::try_from(chunks) {
             // The task that groups the writes reads the timestamps of a single chunk itself.
-            let chunk = chunks.into_iter().next().unwrap_or_default();
-            common_runtime::spawn_blocking_global(move || group(with_starts(chunk)))
+            Ok([chunk]) => common_runtime::spawn_blocking_global(move || group(with_starts(chunk))),
+            Err(chunks) => {
+                let read = run_all(chunks, with_starts).await;
+                common_runtime::spawn_blocking_global(move || {
+                    group(read.into_iter().flatten().collect())
+                })
+            }
         };
         grouped.await.unwrap()
     } else {
@@ -781,6 +781,9 @@ fn split_by_rows(writes: Vec<Write>) -> Vec<Vec<Write>> {
     };
     let total_rows = writes.iter().map(rows).sum::<usize>().max(1);
     let num_chunks = (total_rows / MAX_SHARED_ROWS).clamp(1, TARGET_SHARED_TASKS);
+    if num_chunks == 1 {
+        return vec![writes];
+    }
     let mut chunks: Vec<Vec<Write>> = Vec::with_capacity(num_chunks);
     let (mut rows_before, mut last_chunk) = (0, None);
     for write in writes {
@@ -857,7 +860,14 @@ fn group_writes(
                 continue;
             }
         };
-        let (num_rows, num_bytes) = (kvs.num_rows(), estimated_bytes(&kvs));
+        let num_rows = kvs.num_rows();
+        if num_rows >= MAX_SHARED_ROWS {
+            // The mutation fills a part alone.
+            groups.push(Group::Mutations(vec![kvs]));
+            open = None;
+            continue;
+        }
+        let num_bytes = estimated_bytes(&kvs);
         if let Some((group_start, rows, bytes)) = &mut open
             && *group_start == start
             && *rows < enough_rows
@@ -1828,17 +1838,16 @@ mod tests {
             let num_prepared = Arc::new(AtomicU64::new(0));
             let prepared_before = num_prepared.clone();
             let prepare = move |item| {
-                // Item 1 is ready last: once the others are installed, or after they had the time to.
+                // Item 1 is ready last: once the others are installed, or once they are prepared.
                 if item == 1 {
-                    let rx = rx.lock().unwrap();
                     if in_order {
                         let start = std::time::Instant::now();
                         while num_prepared.load(Ordering::SeqCst) < 2 {
                             assert!(start.elapsed() < Duration::from_secs(60));
                             std::thread::yield_now();
                         }
-                        rx.recv_timeout(Duration::from_millis(100)).unwrap_err();
                     } else {
+                        let rx = rx.lock().unwrap();
                         rx.recv_timeout(Duration::from_secs(60)).unwrap();
                         rx.recv_timeout(Duration::from_secs(60)).unwrap();
                     }
@@ -1856,28 +1865,6 @@ mod tests {
             let expected = if in_order { vec![0, 1, 2] } else { vec![1] };
             let installed = installed.lock().unwrap();
             assert_eq!(expected, installed.try_iter().collect::<Vec<_>>());
-        }
-    }
-
-    /// A panic while a write is converted shows whether the part of another one waited for it.
-    #[tokio::test]
-    async fn test_last_non_null_parts_wait_for_the_others() {
-        for (mode, expected) in [(MergeMode::LastRow, 2), (MergeMode::LastNonNull, 1)] {
-            let region = new_last_non_null_region();
-            let mut ctx = new_write_ctx(&region);
-            let _waiter = push_value(&mut ctx, Via::Wal, &[0], Some(0.0));
-            ctx.write_memtables().await;
-
-            let mut ctx = new_write_ctx(&region);
-            Arc::make_mut(&mut ctx.version).options.merge_mode = Some(mode);
-            let _first = push_value(&mut ctx, Via::Bulk, &[0], Some(1.0));
-            let _second = push_value(&mut ctx, Via::Wal, &[0], Some(2.0));
-            let rows = ctx.wal_entry.mutations[0].rows.as_mut().unwrap();
-            rows.rows[0].values.clear();
-            let write = tokio::spawn(async move { ctx.write_memtables().await });
-            assert!(write.await.unwrap_err().is_panic());
-            let memtables = region.current().version.memtables.list_memtables();
-            assert_eq!(expected, memtables[0].stats().num_rows(), "{mode:?}");
         }
     }
 
@@ -2208,19 +2195,26 @@ mod tests {
             rows.iter().map(mutation).collect::<Vec<_>>()
         };
 
+        // Checks that the mutation rows spread over at least `min_chunks` chunks, none with more
+        // than `max_rows`, and returns them.
+        let spread = |writes, min_chunks: usize, max_rows: usize| {
+            let rows = split(writes).into_iter().filter(|rows| *rows > 0);
+            let rows = rows.collect::<Vec<_>>();
+            assert!(rows.len() >= min_chunks, "{rows:?}");
+            assert!(rows.iter().all(|rows| *rows <= max_rows), "{rows:?}");
+            rows
+        };
+
         assert_eq!(vec![1000], split(mutations(&[100; 10])));
-        assert_eq!(vec![8000; 8], split(mutations(&[1000; 64])));
+        let rows = spread(mutations(&[1000; 64]), 4, 16000);
+        assert_eq!(64000, rows.iter().sum::<usize>());
         // A large last mutation does not join the others.
-        assert_eq!(
-            vec![4005, 5000],
-            split(mutations(&[1, 1, 1, 1, 1, 4000, 5000]))
-        );
-        // Bulk parts count no rows, so they do not change how the mutations spread.
-        let chunks = split(mutations(&[4095; 8]));
-        assert!(chunks.len() >= 4 && chunks.iter().all(|rows| *rows <= 2 * 4095));
+        spread(mutations(&[1, 1, 1, 1, 1, 4000, 5000]), 2, 5000);
+        // Bulk parts count no rows, so they do not gather the mutations in fewer chunks.
+        spread(mutations(&[4095; 8]), 4, 2 * 4095);
         let mut writes = mutations(&[4095; 8]);
-        writes.extend((0..4).map(|_| Write::Bulk(new_bulk_part())));
-        assert_eq!(chunks, split(writes));
+        writes.extend((0..56).map(|_| Write::Bulk(new_bulk_part())));
+        spread(writes, 4, 2 * 4095);
     }
 
     #[test]

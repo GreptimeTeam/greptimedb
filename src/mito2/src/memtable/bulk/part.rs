@@ -818,6 +818,12 @@ impl BulkPartConverter {
         Ok(())
     }
 
+    /// Drops the buffered content without converting it.
+    pub fn discard(self) {
+        let num_field_builders = self.value_builder.num_field_builders();
+        crate::metrics::MEMTABLE_ACTIVE_FIELD_BUILDER_COUNT.sub(num_field_builders as i64);
+    }
+
     /// Converts buffered content into a [BulkPart].
     ///
     /// It sorts the record batch by (primary key, timestamp, sequence desc).

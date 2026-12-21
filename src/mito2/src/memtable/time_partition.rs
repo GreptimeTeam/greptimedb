@@ -357,7 +357,10 @@ impl TimePartitions {
             true,
         );
         for kvs in writes {
-            converter.append_key_values(kvs)?;
+            if let Err(e) = converter.append_key_values(kvs) {
+                converter.discard();
+                return Err(e);
+            }
         }
         converter.convert()
     }
