@@ -15,6 +15,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use bytes::Bytes;
 use common_base::range_read::RangeReader;
@@ -34,7 +35,7 @@ use crate::fulltext_index::native::{
 /// Rows of the words of a phrase that positions are checked against per
 /// candidate row at most. Checking walks every occurrence of the words, so
 /// with rarer candidates scanning their text is cheaper. 64 is a rough bound,
-/// not tuned: 16 and 64 measured the same on the phrase benchmark.
+/// not tuned.
 const MAX_WALK_ROWS_PER_CANDIDATE: u64 = 64;
 
 /// Looks up terms in a native postings blob.
@@ -54,10 +55,36 @@ pub struct NativeIndexReader<'a, R> {
 pub(super) struct PositionIndex {
     /// Positions FST of each segment, aligned with `directories`.
     pub(super) directories: Vec<Map<Bytes>>,
-    pub(super) separator_ids: HashMap<Bytes, u32>,
+    /// The separator dictionary, parsed by the first phrase that needs it.
+    separators: Bytes,
+    separator_count: u32,
+    separator_ids: OnceLock<Option<HashMap<Bytes, u32>>>,
     has_unknown: bool,
     /// Which word pairs each segment has, aligned with `directories`.
     pairs: Vec<PairBounds>,
+}
+
+impl PositionIndex {
+    /// Returns the id of each separator, or `None` if one is listed twice.
+    pub(super) fn separator_ids(&self) -> Option<&HashMap<Bytes, u32>> {
+        self.separator_ids
+            .get_or_init(|| {
+                let mut content = self.separators.as_ref();
+                let mut ids = HashMap::with_capacity(self.separator_count as usize);
+                for id in SEPARATOR_FIRST_ID.. {
+                    let Some((&len, rest)) = content.split_first() else {
+                        break;
+                    };
+                    let (separator, rest) = rest.split_at(len as usize);
+                    content = rest;
+                    if ids.insert(self.separators.slice_ref(separator), id).is_some() {
+                        return None;
+                    }
+                }
+                Some(ids)
+            })
+            .as_ref()
+    }
 }
 
 /// A segment has the pairs of words with at least `pair_rows` rows each and
@@ -131,18 +158,20 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
                 _ => return Err(invalid("unknown separator flag")),
             };
             let count = read_u32(&mut content)?;
-            let mut separator_ids = HashMap::new();
-            for id in (0..count).map(|i| i.checked_add(SEPARATOR_FIRST_ID)) {
-                let id = id.ok_or_else(|| invalid("too many separators"))?;
-                let len = take(&mut content, 1)?[0] as usize;
-                let separator = footer.slice_ref(take(&mut content, len)?);
-                if separator_ids.insert(separator, id).is_some() {
-                    return Err(invalid("duplicate separator"));
-                }
+            if count.checked_add(SEPARATOR_FIRST_ID).is_none() {
+                return Err(invalid("too many separators"));
             }
+            let start = content;
+            for _ in 0..count {
+                let len = take(&mut content, 1)?[0] as usize;
+                take(&mut content, len)?;
+            }
+            let separators = footer.slice_ref(&start[..start.len() - content.len()]);
             positions = Some(PositionIndex {
                 directories: Vec::new(),
-                separator_ids,
+                separators,
+                separator_count: count,
+                separator_ids: OnceLock::new(),
                 has_unknown,
                 pairs: Vec::new(),
             });
@@ -216,18 +245,19 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             return Ok(None);
         }
         let words = tokenize(phrase);
+        let separator_ids = index
+            .separator_ids()
+            .ok_or_else(|| invalid("duplicate separator"))?;
         let mut separators = Vec::with_capacity(words.len() - 1);
-        let mut pair_keys = Vec::with_capacity(words.len() - 1);
+        // A separator that was dropped may be one missing from the dictionary,
+        // which leaves the phrase undecided unless a word is absent.
+        let mut unknown_separator = false;
         for pair in words.windows(2) {
             let start = pair[0].as_ptr() as usize - phrase.as_ptr() as usize + pair[0].len();
             let end = pair[1].as_ptr() as usize - phrase.as_ptr() as usize;
-            match index.separator_ids.get(&phrase.as_bytes()[start..end]) {
-                Some(&id) => {
-                    separators.push(id);
-                    pair_keys.push((pair[0], &phrase[start..end], pair[1]));
-                }
-                // A separator that was dropped may be this one.
-                None if index.has_unknown => return Ok(None),
+            match separator_ids.get(&phrase.as_bytes()[start..end]) {
+                Some(&id) => separators.push(id),
+                None if index.has_unknown => unknown_separator = true,
                 // No row has this separator.
                 None => return Ok(Some(RoaringBitmap::new())),
             }
@@ -258,6 +288,9 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             }
             word_rows.push(rows);
         }
+        if unknown_separator {
+            return Ok(None);
+        }
         if words.len() == 1 {
             return Ok(Some(candidates));
         }
@@ -265,7 +298,11 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
         // A segment that has the pair of a two-word phrase decides it. Other
         // segments are checked by positions unless that walks more than
         // `max_walk_rows_per_candidate` word rows per row with all the words.
-        let pair = (words.len() == 2).then(|| pair_keys[0]);
+        let pair = (words.len() == 2).then(|| {
+            let start = words[0].as_ptr() as usize - phrase.as_ptr() as usize + words[0].len();
+            let end = words[1].as_ptr() as usize - phrase.as_ptr() as usize;
+            (words[0], &phrase[start..end], words[1])
+        });
         let mut pair_rows: Option<Vec<RoaringBitmap>> = None;
         let mut found = RoaringBitmap::new();
         let mut unchecked = RoaringBitmap::new();
@@ -314,7 +351,7 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             return Ok(None);
         }
 
-        let separator_end = SEPARATOR_FIRST_ID + index.separator_ids.len() as u32;
+        let separator_end = SEPARATOR_FIRST_ID + index.separator_count;
         let mut occurrences_of = Vec::with_capacity(distinct.len());
         for word in &distinct {
             let postings = self
@@ -324,21 +361,43 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
                 .await?;
             occurrences_of.push(occurrences(&postings, &unchecked, separator_end)?);
         }
+        // With distinct words, a start's searches find occurrences of later
+        // words that no other start finds, plus at most one miss, so they
+        // never exceed the occurrences read. Twice that only stops repeated
+        // words, whose searches per start grow with the phrase length.
+        let mut searches_left = 2 * occurrences_of
+            .iter()
+            .map(|occurrences| occurrences.entries.len())
+            .sum::<usize>();
         for (k, row) in unchecked.iter().enumerate() {
             let at = |word: usize| occurrences_of[slots[word]].row(k);
-            let matched = at(0).iter().any(|&(start, separator)| {
-                separator == separators[0]
-                    && (1..words.len()).all(|i| {
-                        let Some(ordinal) = start.checked_add(i as u32) else {
-                            return false;
-                        };
+            let mut matched = false;
+            for &(start, separator) in at(0) {
+                if separator != separators[0] {
+                    continue;
+                }
+                matched = true;
+                for i in 1..words.len() {
+                    if searches_left == 0 {
+                        return Ok(None);
+                    }
+                    searches_left -= 1;
+                    let next = start.checked_add(i as u32).and_then(|ordinal| {
                         at(i)
                             .binary_search_by_key(&ordinal, |&(ordinal, _)| ordinal)
-                            .is_ok_and(|found| {
-                                i + 1 == words.len() || at(i)[found].1 == separators[i]
-                            })
-                    })
-            });
+                            .ok()
+                    });
+                    if !next.is_some_and(|found| {
+                        i + 1 == words.len() || at(i)[found].1 == separators[i]
+                    }) {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched {
+                    break;
+                }
+            }
             if matched {
                 found.insert(row);
             }
