@@ -97,12 +97,7 @@ use crate::request_memory_limiter::ServerMemoryLimiter;
 /// the per-batch fixed costs negligible.
 pub(crate) const COPY_IN_FLUSH_ROWS: usize = 32768;
 
-/// Default upper bound of a table-less COPY FROM STDIN payload (influxdb
-/// line protocol, OTLP, Prometheus Remote Write). One COPY statement is one
-/// bounded ingestion request (the whole payload is buffered like one HTTP
-/// request body); a larger import is multiple COPY statements. Deployments
-/// override it with `postgres.max_copy_in_payload` (0 disables the bound).
-pub const COPY_IN_MAX_PAYLOAD_BYTES: u64 = 64 * 1024 * 1024;
+pub use servers_api::postgres::COPY_IN_MAX_PAYLOAD_BYTES;
 
 /// Builds a format from the format-neutral option set.
 type FormatBuilder = fn(options::CopyOptionSet) -> PgWireResult<CopyFormat>;
@@ -1183,6 +1178,7 @@ impl PostgresServerHandlerInner {
                     with_metric_engine: self.otlp_with_metric_engine,
                     // Set by the frontend from its config.
                     resource_info: false,
+                    store_exemplars: false,
                     metric_type: MetricType::Init,
                     metric_translation_strategy: translation_strategy,
                 }));
@@ -1318,10 +1314,11 @@ impl PostgresServerHandlerInner {
         // Same context extensions the HTTP endpoint stamps (physical
         // table, semantic identity); the channel stays this
         // connection's postgres channel.
-        // Capture pipeline presence BEFORE the options are moved: the
-        // v2 core rejects pipelines combined with exemplars, exactly
-        // like the HTTP route, so the same payload+options cannot be
-        // silently ingested without the pipeline over COPY.
+        // Capture pipeline presence BEFORE the options are moved: when
+        // `prom_store.store_exemplars` is enabled, the v2 core rejects
+        // pipelines combined with retained exemplars, exactly like the
+        // HTTP route, so the same payload+options cannot be silently
+        // ingested without the pipeline over COPY.
         let has_pipeline = options.pipeline_name.is_some();
         let mut ctx = (*query_ctx).clone();
         stamp_remote_write_extensions(&mut ctx, options.physical_table.as_deref(), version_str);

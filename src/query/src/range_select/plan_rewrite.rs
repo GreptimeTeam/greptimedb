@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_schema::DataType;
-use catalog::table_source::DfTableSourceProvider;
+use catalog_api::table_source::DfTableSourceProvider;
 use chrono::{DateTime, Utc};
 use common_function::aggrs::aggr_wrapper::get_aggr_func;
 use common_time::interval::{MS_PER_DAY, NANOS_PER_MILLI};
@@ -46,7 +46,6 @@ use table::table::adapter::DfTableProviderAdapter;
 use crate::error::{
     CatalogSnafu, RangeQuerySnafu, Result, TimeIndexNotFoundSnafu, UnknownTableSnafu,
 };
-use crate::plan::ExtractExpr;
 use crate::range_select::plan::{Fill, RangeFn, RangeSelect};
 
 /// `RangeExprRewriter` will recursively search certain `Expr`, find all `range_fn` scalar udf contained in `Expr`,
@@ -243,7 +242,7 @@ fn evaluate_expr_to_millisecond(
 /// 1. NOW: align to current execute time
 /// 2. Timestamp string: align to specific timestamp
 /// 3. An expr can be evaluated at the logical plan stage (e.g. `now() - INTERVAL '1' day`)
-/// 4. leave empty (as Default Option): align to unix epoch 0 (timezone aware)
+/// 4. leave empty (as Default Option): align to local midnight in the zone's standard time
 fn parse_align_to(
     args: &[Expr],
     i: usize,
@@ -260,9 +259,14 @@ fn parse_align_to(
                 .map(|dt| dt.timestamp_millis())
                 .unwrap_or_else(|| Timestamp::current_millis().value()));
         }
-        // default align to unix epoch 0 (timezone aware): 1970-01-01T00:00:00 in the session
-        // timezone, which is `-local_minus_utc` in UTC.
-        "" => return Ok(timezone.map(|tz| -tz.local_minus_utc() * 1000).unwrap_or(0)),
+        // default align to local midnight in the zone's standard time
+        "" => {
+            let Some(timezone) = timezone else {
+                return Ok(0);
+            };
+            let now = scheduled_time.unwrap_or_else(Utc::now);
+            return Ok(-timezone.standard_offset_at(now) * 1000);
+        }
         _ => (),
     }
 
@@ -559,7 +563,7 @@ impl RangePlanRewriter {
                                 )?
                                 .build()
                         }
-                        _ => plan.with_new_exprs(plan.expressions_consider_join(), inputs),
+                        _ => plan.with_new_exprs(plan.expressions(), inputs),
                     }?;
                     Ok(Some(plan))
                 } else {
@@ -612,7 +616,7 @@ impl RangePlanRewriter {
                         // `TableNotExist` here usually means the qualifier now refers to a derived
                         // input instead of a base table. Skip it and let the checks below take the
                         // time index from field metadata or report `TimeIndexNotFound`.
-                        if matches!(&error, catalog::error::Error::TableNotExist { .. }) {
+                        if matches!(&error, catalog_api::error::Error::TableNotExist { .. }) {
                             continue;
                         }
                         return Err(error).context(CatalogSnafu);
@@ -1787,7 +1791,7 @@ mod test {
         // test default
         let args = vec!["".lit()];
         assert_eq!(0, parse_align_to(&args, 0, None, None).unwrap());
-        // test default with timezone: local midnight of 1970-01-01 in the session timezone
+        // test default with timezone: local midnight in the session timezone
         let args = vec!["".lit()];
         assert_eq!(
             36000 * 1000,
@@ -1806,6 +1810,17 @@ mod test {
                 0,
                 Some(&Timezone::from_tz_string("Asia/Shanghai").unwrap()),
                 None
+            )
+            .unwrap()
+        );
+        // Almaty was +06:00 at the scheduled time and has been +05:00 since 2024-03-01
+        assert_eq!(
+            -21600 * 1000,
+            parse_align_to(
+                &args,
+                0,
+                Some(&Timezone::from_tz_string("Asia/Almaty").unwrap()),
+                Some(scheduled_time)
             )
             .unwrap()
         );

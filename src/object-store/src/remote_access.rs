@@ -424,10 +424,10 @@ mod tests {
             .skip_signature();
         let store = ObjectStore::new(builder).unwrap().with_context(ctx);
 
-        // Conditional writes use resumable uploads, whose later requests go to
-        // the session URL from the `Location` header.
+        // GCS sends a single-chunk conditional write directly. Exceed its 8 MiB
+        // chunk to exercise the upload session URL from the Location header.
         let result = store
-            .write_with("key", vec![0u8; 1024])
+            .write_with("key", vec![0u8; 8 * 1024 * 1024 + 1])
             .if_not_exists(true)
             .await;
         assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);

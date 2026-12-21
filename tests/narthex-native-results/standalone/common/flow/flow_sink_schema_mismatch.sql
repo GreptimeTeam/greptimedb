@@ -1,0 +1,1 @@
+../../../../cases/standalone/common/flow/flow_sink_schema_mismatch.sql

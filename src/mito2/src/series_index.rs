@@ -16,11 +16,11 @@
 //!
 //! Narthex index artifacts are owned and published by the region manifest.
 
-pub(crate) mod artifact;
 mod artifact_writer;
 pub(crate) mod columnar;
 pub(crate) mod format;
 pub(crate) mod identity;
+mod remote;
 pub(crate) mod samples;
 mod task;
 #[cfg(test)]
@@ -38,22 +38,22 @@ use store_api::metric_engine_consts::{
 };
 use store_api::storage::consts::ReservedColumnId;
 
+pub use crate::series_index::remote::{
+    SeriesIndexMergeInput, SeriesIndexMergeJob, SeriesIndexMergeOutput, SeriesIndexMergeRegion,
+    merge_series_indexes_for_compaction,
+};
+pub(crate) use crate::series_index::remote::{
+    validate_merged_series_index, validate_remote_removed,
+};
 pub(crate) use crate::series_index::task::{SeriesIndexTaskState, spawn_series_index_tasks};
+
+pub(crate) const MERGE_FAN_IN: usize = 4;
 
 pub(crate) const MIN_TS_COLUMN: &str = "__series_min_ts";
 pub(crate) const MAX_TS_COLUMN: &str = "__series_max_ts";
 pub(crate) const ROW_COUNT_COLUMN: &str = "__series_row_count";
 
-/// Identifies one series in a physical metric region.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
-)]
-pub struct MetricSeriesId {
-    /// Logical table ID inside the physical metric region.
-    pub table_id: u32,
-    /// Time-series ID inside the logical table.
-    pub tsid: u64,
-}
+pub use datatypes::series::raw::MetricSeriesId;
 
 pub(crate) fn is_sparse_metric_metadata(metadata: &store_api::metadata::RegionMetadataRef) -> bool {
     let valid_prefix = metadata

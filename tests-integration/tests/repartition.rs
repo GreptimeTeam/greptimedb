@@ -26,7 +26,7 @@ use common_telemetry::info;
 use common_test_util::recordbatch::check_output_stream;
 use common_test_util::temp_dir::{TempDir, create_temp_dir};
 use common_wal::config::DatanodeWalConfig;
-use datatypes::arrow::array::AsArray;
+use datatypes::arrow::array::{Array, AsArray};
 use datatypes::value::Value;
 use frontend::instance::Instance;
 use frontend::service_config::BatcherOptions;
@@ -234,6 +234,151 @@ async fn test_repartition_procedure_id_session() {
         .unwrap();
 }
 
+/// A repartition must not build a partition rule that `CREATE TABLE` refuses: for a table that
+/// deduplicates, the target partition columns have to come from the primary key or the time index.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_repartition_rejects_partition_columns_outside_the_dedup_key() {
+    common_telemetry::init_default_ut_logging();
+    let (cluster, _home_guard) = repartition_cluster("repartition_dedup_key_check").await;
+    let instance = cluster.fe_instance();
+    let ctx = QueryContext::arc();
+
+    for sql in [
+        "CREATE TABLE repart_dedup_plain (device_id INT, city STRING, ts TIMESTAMP TIME INDEX, \
+         val DOUBLE, PRIMARY KEY(device_id))",
+        "CREATE TABLE repart_dedup_range (device_id INT, city STRING, ts TIMESTAMP TIME INDEX, \
+         val DOUBLE, PRIMARY KEY(device_id)) \
+         PARTITION ON COLUMNS (device_id) (device_id < 10, device_id >= 10)",
+        "CREATE TABLE repart_keeps_duplicates (device_id INT, city STRING, \
+         ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(device_id)) \
+         WITH (append_mode = 'true')",
+    ] {
+        run_sql(instance, sql, ctx.clone())
+            .await
+            .unwrap_or_else(|err| panic!("failed to run `{sql}`: {err:?}"));
+    }
+
+    // Partitioning an existing table on a value column is refused.
+    let err = run_sql(
+        instance,
+        "ALTER TABLE repart_dedup_plain PARTITION ON COLUMNS (val) (val < 0, val >= 0)",
+        ctx.clone(),
+    )
+    .await
+    .unwrap_err();
+    let root = root_source(&err).unwrap_or(&err);
+    assert!(
+        root.to_string()
+            .contains("Invalid partition columns for table 'repart_dedup_plain'"),
+        "{root}"
+    );
+
+    // Repartitioning onto a value column is refused as well, and the original rule survives.
+    let err = run_sql(
+        instance,
+        "ALTER TABLE repart_dedup_range \
+         REPARTITION (device_id >= 10) ON COLUMNS (val) INTO (val < 0, val >= 0)",
+        ctx.clone(),
+    )
+    .await
+    .unwrap_err();
+    let root = root_source(&err).unwrap_or(&err);
+    assert!(
+        root.to_string()
+            .contains("Invalid partition columns for table 'repart_dedup_range'"),
+        "{root}"
+    );
+    let expressions = partition_expressions_of(instance, "repart_dedup_range", ctx.clone()).await;
+    assert_eq!(expressions.len(), 2, "{expressions:?}");
+    assert!(
+        expressions.iter().all(|expr| !expr.contains("val")),
+        "a refused repartition must keep the original rule: {expressions:?}"
+    );
+
+    // The refused `PARTITION ON COLUMNS` left the table unpartitioned: partitioning it on a key
+    // column only works while the table has no partition rule.
+    run_sql(
+        instance,
+        "ALTER TABLE repart_dedup_plain PARTITION ON COLUMNS (device_id) \
+         (device_id < 10, device_id >= 10)",
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+
+    // Key columns and the time index stay legal targets.
+    run_sql(
+        instance,
+        "ALTER TABLE repart_dedup_range \
+         REPARTITION (device_id >= 10) ON COLUMNS (device_id, ts) \
+         INTO (device_id >= 10 AND ts < '2024-01-01 00:00:00', \
+               device_id >= 10 AND ts >= '2024-01-01 00:00:00')",
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        partition_expressions_of(instance, "repart_dedup_range", ctx.clone())
+            .await
+            .len(),
+        3
+    );
+
+    // A table that keeps duplicate rows may be partitioned on any column.
+    run_sql(
+        instance,
+        "ALTER TABLE repart_keeps_duplicates PARTITION ON COLUMNS (val) (val < 0, val >= 0)",
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        partition_expressions_of(instance, "repart_keeps_duplicates", ctx.clone())
+            .await
+            .len(),
+        2
+    );
+}
+
+/// Returns the partition expressions `information_schema.partitions` reports for `table_name`.
+async fn partition_expressions_of(
+    instance: &Arc<Instance>,
+    table_name: &str,
+    ctx: QueryContextRef,
+) -> Vec<String> {
+    let output = run_sql(
+        instance,
+        &format!(
+            "SELECT partition_expression FROM information_schema.partitions \
+             WHERE table_name = '{table_name}' ORDER BY partition_ordinal_position"
+        ),
+        ctx,
+    )
+    .await
+    .unwrap();
+    let batches = match output.data {
+        OutputData::Stream(stream) => common_recordbatch::util::collect_batches(stream)
+            .await
+            .unwrap(),
+        OutputData::RecordBatches(batches) => batches,
+        _ => panic!("unexpected output data for {table_name}"),
+    };
+
+    let mut expressions = Vec::new();
+    for batch in batches.iter() {
+        let column = batch
+            .column_by_name("partition_expression")
+            .expect("partition_expression column");
+        let column = column.as_string::<i32>();
+        for index in 0..column.len() {
+            if column.is_valid(index) {
+                expressions.push(column.value(index).to_string());
+            }
+        }
+    }
+    expressions
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_repartition_physical_metric_without_logical_table() {
     common_telemetry::init_default_ut_logging();
@@ -359,7 +504,8 @@ async fn test_split_append_count_file() {
         "PARTITION ON COLUMNS (device_id) (device_id < 50, device_id >= 50)",
     )
     .await;
-    assert_append_count(instance, table, 100, 2).await;
+    // The memtable bounds cannot prove that the partition predicate on device_id retains all rows.
+    assert_append_count(instance, table, 100, 0).await;
     flush_append_count_table(instance, table).await;
     assert_append_count(instance, table, 100, 2).await;
 
@@ -447,7 +593,7 @@ async fn flush_append_count_table(instance: &Arc<Instance>, table: &str) {
 async fn check_append_count_after_write(
     instance: &Arc<Instance>,
     table: &str,
-    statistics_regions: usize,
+    flushed_statistics_regions: usize,
 ) {
     run_sql(
         instance,
@@ -456,9 +602,9 @@ async fn check_append_count_after_write(
     )
     .await
     .unwrap();
-    assert_append_count(instance, table, 101, statistics_regions).await;
+    assert_append_count(instance, table, 101, 0).await;
     flush_append_count_table(instance, table).await;
-    assert_append_count(instance, table, 101, statistics_regions).await;
+    assert_append_count(instance, table, 101, flushed_statistics_regions).await;
 }
 
 async fn wait_for_append_count_regions(instance: &Arc<Instance>, table: &str, expected: usize) {
@@ -609,7 +755,7 @@ async fn create_partitioned_sparse_write_table(
         &format!(
             "CREATE TABLE sparse_writes (
             __table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL,
-            host STRING DEFAULT 'a', site STRING, ts TIMESTAMP TIME INDEX, val INT,
+            host STRING, site STRING, ts TIMESTAMP TIME INDEX, val INT,
             PRIMARY KEY (__table_id, __tsid, site, host)
          ) PARTITION ON COLUMNS(host) ({partitions})
          WITH ('primary_key_encoding'='sparse', 'append_mode'='false')"
@@ -657,10 +803,10 @@ async fn test_sparse_write_with_an_unavailable_partition() {
         .await
         .unwrap();
 
-    // The omitted partition column defaults to 'a', routing only to the healthy partition.
+    // The partition column is supplied explicitly, routing only to the healthy partition.
     for value in [1, 2] {
         let sql = format!(
-            "INSERT INTO sparse_writes (__table_id,__tsid,site,ts,val) VALUES (1,7,'east',1000,{value})"
+            "INSERT INTO sparse_writes (__table_id,__tsid,host,site,ts,val) VALUES (1,7,'a','east',1000,{value})"
         );
         run_sql(&instance, &sql, QueryContext::arc()).await.unwrap();
     }
@@ -742,6 +888,7 @@ async fn test_cold_sparse_write_after_region_migration() {
 async fn test_cold_sparse_write_after_partition_column_change(#[case] batch_with_new_routes: bool) {
     use common_meta::instruction::CacheIdent;
     use servers::batcher::BatchingProtocol;
+    use table::table_name::TableName;
 
     let (cluster, _home) = repartition_cluster_with_batcher(
         "cold_sparse_write_after_repartition",
@@ -797,6 +944,22 @@ async fn test_cold_sparse_write_after_partition_column_change(#[case] batch_with
     assert!(matches!(output.data, OutputData::AffectedRows(3)));
     for completion in output.meta.write_completions {
         completion.wait().await.unwrap();
+    }
+    if batch_with_new_routes {
+        // The stopped heartbeat missed the repartition's TableName invalidation; refresh the
+        // name-keyed cache so the readback sees the new site layout, not the stale host one.
+        instance
+            .cache_invalidator()
+            .invalidate(
+                &Default::default(),
+                &[CacheIdent::TableName(TableName::new(
+                    &table.catalog_name,
+                    &table.schema_name,
+                    &table.name,
+                ))],
+            )
+            .await
+            .unwrap();
     }
     let output = run_sql(
         instance,
@@ -887,13 +1050,13 @@ async fn test_sparse_alter_first_after_split_and_compaction() {
     for sql in [
         "CREATE TABLE sparse_alter_repartition (
             __table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL,
-            host STRING, site STRING DEFAULT 'east', ts TIMESTAMP TIME INDEX, val DOUBLE,
+            host STRING, site STRING, ts TIMESTAMP TIME INDEX, val DOUBLE,
             PRIMARY KEY (__table_id, __tsid, host, site)
          ) PARTITION ON COLUMNS(host) (host < 'm', host >= 'm')
          WITH ('primary_key_encoding'='SpArSe', 'append_mode'='true')",
-        "INSERT INTO sparse_alter_repartition (__table_id, __tsid, host, ts, val) VALUES
-            (1, 10, 'b', 1, 1.0),
-            (2, 20, 'z', 2, 2.0)",
+        "INSERT INTO sparse_alter_repartition (__table_id, __tsid, host, site, ts, val) VALUES
+            (1, 10, 'b', 'east', 1, 1.0),
+            (2, 20, 'z', 'east', 2, 2.0)",
         "ADMIN FLUSH_TABLE('sparse_alter_repartition')",
         "ALTER TABLE sparse_alter_repartition ADD COLUMN env STRING PRIMARY KEY FIRST",
         "ALTER TABLE sparse_alter_repartition ADD COLUMN az STRING PRIMARY KEY AFTER host",
@@ -908,10 +1071,10 @@ async fn test_sparse_alter_first_after_split_and_compaction() {
     }
     instance.cache_invalidator().invalidate_all().unwrap();
     for sql in [
-        "INSERT INTO sparse_alter_repartition (__table_id, __tsid, host, ts, val, env) VALUES
-            (4, 40, 'b', 5, 5.0, 'prod'),
-            (5, 50, 'j', 6, 6.0, 'prod'),
-            (6, 60, 'z', 7, 7.0, 'prod')",
+        "INSERT INTO sparse_alter_repartition (__table_id, __tsid, host, site, ts, val, env) VALUES
+            (4, 40, 'b', 'east', 5, 5.0, 'prod'),
+            (5, 50, 'j', 'east', 6, 6.0, 'prod'),
+            (6, 60, 'z', 'east', 7, 7.0, 'prod')",
         "ADMIN FLUSH_TABLE('sparse_alter_repartition')",
     ] {
         run_sql(instance, sql, ctx.clone()).await.unwrap();

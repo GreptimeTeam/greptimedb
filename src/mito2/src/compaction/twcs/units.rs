@@ -257,6 +257,22 @@ pub(crate) fn pick_small_l1(
     })
 }
 
+/// A candidate admitted on a partial conflict graph is safe if no excluded
+/// peer intrudes on its output box. Checking only pairwise input overlaps
+/// would miss peers in the gaps between the inputs.
+pub(crate) fn avoids_excluded_peers<'a>(
+    inputs: &[FileHandle],
+    mut excluded: impl Iterator<Item = &'a FileHandle>,
+    mapper: &PrimaryKeyRangeMapper,
+) -> bool {
+    let bounds = inputs
+        .iter()
+        .map(|file| Extent::of_file(file, mapper))
+        .reduce(|a, b| a.union(&b));
+    bounds
+        .is_some_and(|bounds| !excluded.any(|file| Extent::of_file(file, mapper).intrudes(&bounds)))
+}
+
 /// Thresholds of the closed merge pick.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ClosedMergeOptions {

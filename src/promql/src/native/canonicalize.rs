@@ -29,9 +29,6 @@
 //! | `Map`, `ParameterizedMap` | yes, below it: a map can empty a point (histogram functions drop floats, math skips histograms), so a merge above it would judge occupancy the map already erased |
 //! | `Timestamp`, `Instant`, `VectorOf` | no |
 //!
-//! The `NULL`/`''` key-column pair is not collected; see
-//! [`leaves_a_drop_to_the_storage_keys`](crate::native::plan::leaves_a_drop_to_the_storage_keys).
-//!
 //! The pass is idempotent: a merge answers `false` to [`duplicates_canonical_labels`], so it is
 //! safe to run at every segment boundary. Placement of the merge is the lowering's decision.
 
@@ -87,6 +84,16 @@ fn canonical(
 }
 
 fn rewrite(
+    node: &NativeNode,
+    source_tags: &[Vec<String>],
+    source_metrics: &[Option<Arc<str>>],
+) -> DfResult<NativeNode> {
+    stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+        rewrite_within_stack(node, source_tags, source_metrics)
+    })
+}
+
+fn rewrite_within_stack(
     node: &NativeNode,
     source_tags: &[Vec<String>],
     source_metrics: &[Option<Arc<str>>],
@@ -152,6 +159,19 @@ fn rewrite(
             op,
             parameter,
         } => NativeExpr::ParameterizedAggregate {
+            input: Box::new(canonical(
+                rewrite(input, source_tags, source_metrics)?,
+                source_tags,
+                source_metrics,
+            )),
+            op: op.clone(),
+            parameter: Box::new(rewrite(parameter, source_tags, source_metrics)?),
+        },
+        NativeExpr::ParameterizedWindow {
+            input,
+            op,
+            parameter,
+        } => NativeExpr::ParameterizedWindow {
             input: Box::new(canonical(
                 rewrite(input, source_tags, source_metrics)?,
                 source_tags,

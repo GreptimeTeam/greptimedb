@@ -102,7 +102,7 @@ SELECT * FROM ts_widen_multi WHERE ts IN ('2024-01-01 00:00:02', '2024-01-01 00:
 
 DROP TABLE ts_widen_multi;
 
-CREATE TABLE ts_widen_part (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX)
+CREATE TABLE ts_widen_part (host STRING, val DOUBLE, ts TIMESTAMP TIME INDEX, PRIMARY KEY (host))
 PARTITION ON COLUMNS (host) (
   host < 'b',
   host >= 'b'
@@ -146,3 +146,22 @@ ALTER TABLE ts_overflow MODIFY COLUMN ts TIMESTAMP_NS;
 DESCRIBE ts_overflow;
 
 DROP TABLE ts_overflow;
+
+-- Filters after a type change that does not keep the value order.
+CREATE TABLE change_order (ts TIMESTAMP TIME INDEX, n BIGINT NULL, s STRING NULL);
+
+INSERT INTO change_order VALUES (1, 9, '10'), (2, 10, '9');
+
+ADMIN flush_table('change_order');
+
+ALTER TABLE change_order MODIFY COLUMN n STRING;
+
+ALTER TABLE change_order MODIFY COLUMN s BIGINT;
+
+SELECT ts, n FROM change_order WHERE n = '9';
+
+SELECT ts, n FROM change_order WHERE n < '5';
+
+SELECT ts, s FROM change_order WHERE s = 9;
+
+DROP TABLE change_order;

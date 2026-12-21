@@ -22,7 +22,7 @@ pub use snafu;
 use crate::status_code::StatusCode;
 
 // HACK - these headers are here for shared in gRPC services. For common HTTP headers,
-// please define in `src/servers/src/http/header.rs`.
+// please define in `src/servers-api/src/http/header.rs`.
 pub const GREPTIME_DB_HEADER_ERROR_CODE: &str = "x-greptime-err-code";
 pub const GREPTIME_DB_HEADER_ERROR_MSG: &str = "x-greptime-err-msg";
 pub const GREPTIME_DB_HEADER_ERROR_RETRY_HINT: &str = "x-greptime-err-retry-hint";

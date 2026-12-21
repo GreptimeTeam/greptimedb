@@ -93,7 +93,7 @@ CREATE TABLE edge_events (
     host STRING,
     rack INT,
     cpu DOUBLE,
-    PRIMARY KEY (host)
+    PRIMARY KEY (host, rack)
 )
 PARTITION ON COLUMNS (rack) (
     rack < 10,

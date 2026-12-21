@@ -428,15 +428,20 @@ impl IntervalFormat {
         if self.is_zero() {
             return "PT0S".to_string();
         }
-        let fract_str = match self.microseconds {
-            0 => String::default(),
-            _ => format!(".{:06}", self.microseconds)
-                .trim_end_matches('0')
-                .to_string(),
+        // For a negative fraction with no whole seconds, the sign belongs before zero.
+        let sign = if self.seconds == 0 && self.microseconds < 0 {
+            "-"
+        } else {
+            ""
         };
+        let fraction = match self.microseconds {
+            0 => String::new(),
+            _ => format!(".{:06}", self.microseconds.unsigned_abs()),
+        };
+        let fraction = fraction.trim_end_matches('0');
         format!(
-            "P{}Y{}M{}DT{}H{}M{}{}S",
-            self.years, self.months, self.days, self.hours, self.minutes, self.seconds, fract_str
+            "P{}Y{}M{}DT{}H{}M{sign}{}{fraction}S",
+            self.years, self.months, self.days, self.hours, self.minutes, self.seconds
         )
     }
 
@@ -655,6 +660,18 @@ mod tests {
 
         let interval = IntervalMonthDayNano::new(14, 31, 23210200000000);
         assert_eq!(interval.to_iso8601_string(), "P1Y2M31DT6H26M50.2S");
+    }
+
+    #[test]
+    fn test_to_iso8601_string_negative_fractional_seconds() {
+        let interval = IntervalDayTime::new(0, -500);
+        assert_eq!(interval.to_iso8601_string(), "P0Y0M0DT0H0M-0.5S");
+
+        let interval = IntervalMonthDayNano::new(0, 0, -1_250_000_000);
+        assert_eq!(interval.to_iso8601_string(), "P0Y0M0DT0H0M-1.25S");
+
+        let interval = IntervalMonthDayNano::new(0, 1, -1_000);
+        assert_eq!(interval.to_iso8601_string(), "P0Y0M1DT0H0M-0.000001S");
     }
 
     #[test]

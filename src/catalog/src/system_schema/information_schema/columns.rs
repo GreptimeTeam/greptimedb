@@ -15,9 +15,14 @@
 use std::sync::{Arc, Weak};
 
 use arrow_schema::SchemaRef as ArrowSchemaRef;
+pub use catalog_api::information_schema::columns::{
+    COLLATION_NAME, COLUMN_COMMENT, COLUMN_DEFAULT, COLUMN_KEY, COLUMN_NAME, DATA_TYPE, EXTRA,
+    GREPTIME_DATA_TYPE, IS_NULLABLE, PEER_ID, PRIVILEGES, REGION_ID, SEMANTIC_TYPE, TABLE_CATALOG,
+    TABLE_NAME, TABLE_SCHEMA,
+};
 use common_catalog::consts::{
-    INFORMATION_SCHEMA_COLUMNS_TABLE_ID, SEMANTIC_TYPE_FIELD, SEMANTIC_TYPE_PRIMARY_KEY,
-    SEMANTIC_TYPE_TIME_INDEX,
+    INFORMATION_SCHEMA_COLUMNS_TABLE_ID, INFORMATION_SCHEMA_NAME, SEMANTIC_TYPE_FIELD,
+    SEMANTIC_TYPE_PRIMARY_KEY, SEMANTIC_TYPE_TIME_INDEX,
 };
 use common_error::ext::BoxedError;
 use common_recordbatch::adapter::RecordBatchStreamAdapter;
@@ -34,6 +39,7 @@ use datatypes::vectors::{
     Int64Vector, Int64VectorBuilder, StringVector, StringVectorBuilder, VectorRef,
 };
 use futures::TryStreamExt;
+use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt};
 use sql::statements;
 use store_api::storage::{ScanRequest, TableId};
@@ -47,20 +53,17 @@ use crate::system_schema::SystemTable;
 use crate::system_schema::information_schema::{
     COLUMNS, InformationSchemaTableScope, InformationTable,
 };
+use crate::system_schema::visibility::{MetadataObject, RowVisibility};
 
 #[derive(Debug)]
 pub(super) struct InformationSchemaColumns {
     schema: SchemaRef,
     catalog_name: String,
     catalog_manager: Weak<dyn CatalogManager>,
+    /// The resolving query's context; see `InformationSchemaTables`.
+    query_ctx: Option<QueryContextRef>,
 }
 
-pub const TABLE_CATALOG: &str = "table_catalog";
-pub const TABLE_SCHEMA: &str = "table_schema";
-pub const TABLE_NAME: &str = "table_name";
-pub const COLUMN_NAME: &str = "column_name";
-pub const REGION_ID: &str = "region_id";
-pub const PEER_ID: &str = "peer_id";
 const ORDINAL_POSITION: &str = "ordinal_position";
 const CHARACTER_MAXIMUM_LENGTH: &str = "character_maximum_length";
 const CHARACTER_OCTET_LENGTH: &str = "character_octet_length";
@@ -68,19 +71,8 @@ const NUMERIC_PRECISION: &str = "numeric_precision";
 const NUMERIC_SCALE: &str = "numeric_scale";
 const DATETIME_PRECISION: &str = "datetime_precision";
 const CHARACTER_SET_NAME: &str = "character_set_name";
-pub const COLLATION_NAME: &str = "collation_name";
-pub const COLUMN_KEY: &str = "column_key";
-pub const EXTRA: &str = "extra";
-pub const PRIVILEGES: &str = "privileges";
 const GENERATION_EXPRESSION: &str = "generation_expression";
-// Extension field to keep greptime data type name
-pub const GREPTIME_DATA_TYPE: &str = "greptime_data_type";
-pub const DATA_TYPE: &str = "data_type";
-pub const SEMANTIC_TYPE: &str = "semantic_type";
-pub const COLUMN_DEFAULT: &str = "column_default";
-pub const IS_NULLABLE: &str = "is_nullable";
 const COLUMN_TYPE: &str = "column_type";
-pub const COLUMN_COMMENT: &str = "column_comment";
 const SRS_ID: &str = "srs_id";
 const INIT_CAPACITY: usize = 42;
 
@@ -96,11 +88,16 @@ const YES: &str = "YES";
 const NO: &str = "NO";
 
 impl InformationSchemaColumns {
-    pub(super) fn new(catalog_name: String, catalog_manager: Weak<dyn CatalogManager>) -> Self {
+    pub(super) fn with_query_ctx(
+        catalog_name: String,
+        catalog_manager: Weak<dyn CatalogManager>,
+        query_ctx: Option<QueryContextRef>,
+    ) -> Self {
         Self {
             schema: Self::schema(),
             catalog_name,
             catalog_manager,
+            query_ctx,
         }
     }
 
@@ -158,6 +155,7 @@ impl InformationSchemaColumns {
             self.schema.clone(),
             self.catalog_name.clone(),
             self.catalog_manager.clone(),
+            self.query_ctx.clone(),
         )
     }
 }
@@ -206,6 +204,7 @@ struct InformationSchemaColumnsBuilder {
     schema: SchemaRef,
     catalog_name: String,
     catalog_manager: Weak<dyn CatalogManager>,
+    query_ctx: Option<QueryContextRef>,
 
     catalog_names: StringVectorBuilder,
     schema_names: StringVectorBuilder,
@@ -234,11 +233,13 @@ impl InformationSchemaColumnsBuilder {
         schema: SchemaRef,
         catalog_name: String,
         catalog_manager: Weak<dyn CatalogManager>,
+        query_ctx: Option<QueryContextRef>,
     ) -> Self {
         Self {
             schema,
             catalog_name,
             catalog_manager,
+            query_ctx,
             catalog_names: StringVectorBuilder::with_capacity(INIT_CAPACITY),
             schema_names: StringVectorBuilder::with_capacity(INIT_CAPACITY),
             table_names: StringVectorBuilder::with_capacity(INIT_CAPACITY),
@@ -269,15 +270,31 @@ impl InformationSchemaColumnsBuilder {
             .catalog_manager
             .upgrade()
             .context(UpgradeWeakCatalogManagerRefSnafu)?;
+        let visibility = RowVisibility::for_scan(
+            catalog_manager.as_ref(),
+            self.query_ctx.as_ref(),
+            &catalog_name,
+            INFORMATION_SCHEMA_NAME,
+        )?;
         let predicates = Predicates::from_scan_request(&request);
 
         for schema_name in catalog_manager.schema_names(&catalog_name, None).await? {
             let mut stream = catalog_manager.tables(&catalog_name, &schema_name, None);
 
             while let Some(table) = stream.try_next().await? {
-                let keys = &table.table_info().meta.primary_key_indices;
+                let info = table.table_info();
+                if !visibility.is_visible(MetadataObject::Table {
+                    catalog: &catalog_name,
+                    schema: &schema_name,
+                    table: &info.name,
+                    is_physical_metric_table: info.is_physical_table(),
+                    is_system_object: common_catalog::consts::system_schema_name(&schema_name)
+                        .is_some(),
+                })? {
+                    continue;
+                }
+                let keys = &info.meta.primary_key_indices;
                 let schema = table.schema();
-
                 for (idx, column) in schema.column_schemas().iter().enumerate() {
                     let semantic_type = if column.is_time_index() {
                         SEMANTIC_TYPE_TIME_INDEX
@@ -292,7 +309,7 @@ impl InformationSchemaColumnsBuilder {
                         idx,
                         &catalog_name,
                         &schema_name,
-                        &table.table_info().name,
+                        &info.name,
                         semantic_type,
                         column,
                     );

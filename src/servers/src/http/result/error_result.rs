@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::status_code_to_http_status;
 
-#[derive(Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct ErrorResponse {
     code: u32,
     error: String,
@@ -62,16 +62,16 @@ impl ErrorResponse {
         self
     }
 
-    pub fn execution_time_ms(&self) -> u64 {
-        self.execution_time_ms
-    }
-
     pub fn code(&self) -> u32 {
         self.code
     }
 
     pub fn error(&self) -> &str {
         &self.error
+    }
+
+    pub(crate) fn into_message(self) -> String {
+        self.error
     }
 }
 

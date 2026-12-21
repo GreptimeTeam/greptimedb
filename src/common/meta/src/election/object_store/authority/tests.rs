@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::task::Poll;
 
 use common_error::ext::{ErrorExt, RetryHint};
@@ -22,14 +21,14 @@ use object_store::{Error as StorageError, ErrorKind};
 use tokio::time::advance;
 
 use super::*;
-use crate::election::object_store::tests::{Backend, Call, store};
+use crate::election::object_store::test_util::{Backend, Call, TestClock, store};
 
 const CAPACITY: usize = 2;
 
 struct Fixture {
     backend: Backend,
     store: Arc<HeadStore>,
-    wall_ns: Arc<AtomicI64>,
+    clock: TestClock,
 }
 
 impl Fixture {
@@ -40,18 +39,18 @@ impl Fixture {
         let fixture = Self {
             backend,
             store,
-            wall_ns: Arc::new(AtomicI64::new(0)),
+            clock: TestClock::default(),
         };
         fixture.clear_calls();
         fixture
     }
 
     fn node(&self, addr: &str) -> Arc<Authority> {
-        let wall = self.wall_ns.clone();
+        let clock = self.clock.reader();
         Arc::new(Authority::start(
             Arc::new(store(&self.backend)),
             NodeIdentity::new(addr.into()),
-            move || i128::from(wall.load(Ordering::Relaxed)),
+            move || clock(),
             CAPACITY,
             tokio::spawn,
         ))
@@ -98,8 +97,7 @@ impl Fixture {
             .into_inner()
             .as_nanosecond();
         let at = modified + (LEASE + CLOCK_GUARD).as_nanos() as i128;
-        self.wall_ns
-            .store(i64::try_from(at).unwrap() + extra_ns, Ordering::Relaxed);
+        self.clock.set_ns(i64::try_from(at).unwrap() + extra_ns);
     }
 
     async fn replace_remotely(&self, update: impl FnOnce(AuthorityHead) -> AuthorityHead) {

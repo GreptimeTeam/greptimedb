@@ -1,5 +1,4 @@
 node_id = 1
-mode = 'distributed'
 require_lease_before_startup = true
 rpc_runtime_size = 8
 
@@ -34,13 +33,3 @@ overwrite_entry_start_id = true
 type = 'File'
 data_home = '{data_home}'
 probe_on_startup = false
-
-[meta_client_options]
-metasrv_addrs = ['{addrs.metasrv_addr}']
-timeout_millis = 3000
-connect_timeout_millis = 5000
-tcp_nodelay = false
-
-[procedure]
-max_retry_times = 3
-retry_delay = "500ms"

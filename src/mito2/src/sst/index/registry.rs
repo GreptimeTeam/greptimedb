@@ -23,6 +23,7 @@ use store_api::metadata::RegionMetadataRef;
 
 use crate::config::{BloomFilterConfig, FulltextIndexConfig, InvertedIndexConfig, MitoConfig};
 use crate::error::{Error, ExternalSnafu, InvalidConfigSnafu};
+use crate::region::options::IndexOptions;
 use crate::sst::file::{FileMeta, IndexType};
 use crate::sst::index::IndexBuildType;
 use crate::sst::index::handler::builtin::BuiltinIndexHandler;
@@ -180,12 +181,39 @@ impl IndexRegistry {
     /// for the caller to check before publishing rebuilt indexes. Required-provider
     /// validation belongs to the operation entry point, before calling this method.
     pub fn plan(&self, context: &PlanContext<'_>) -> IndexBuildPlan {
+        self.plan_matching(context, |kinds| {
+            context.build_type != IndexBuildType::Flush
+                || kinds.iter().all(|kind| kind.is_builtin())
+        })
+    }
+
+    /// Plans extension sidecars for a Narthex series file.
+    pub(crate) fn plan_series_indexes(
+        &self,
+        metadata: &RegionMetadataRef,
+        index_options: &IndexOptions,
+        build_type: IndexBuildType,
+    ) -> IndexBuildPlan {
+        let context = PlanContext {
+            metadata,
+            index_options,
+            build_type,
+            existing_indexes: &[],
+        };
+        self.plan_matching(&context, |kinds| {
+            kinds.iter().all(|kind| !kind.is_builtin())
+        })
+    }
+
+    fn plan_matching(
+        &self,
+        context: &PlanContext<'_>,
+        include: impl Fn(&[IndexKind]) -> bool,
+    ) -> IndexBuildPlan {
         let mut planned = Vec::new();
         let mut failure = None;
         for handler in &self.handlers {
-            if context.build_type == IndexBuildType::Flush
-                && !handler.kinds().iter().all(|kind| kind.is_builtin())
-            {
+            if !include(handler.kinds()) {
                 continue;
             }
             let result = handler.plan(context).and_then(|plan| {
@@ -352,6 +380,11 @@ impl IndexBuildPlan {
         self.planned.is_empty()
     }
 
+    /// Without input reuse, only creators that understand weighted keys can run.
+    pub(crate) fn retain_series_updates(&mut self) {
+        self.planned.retain(|plan| plan.supports_series_updates());
+    }
+
     /// All requested column formats.
     pub fn entries(&self) -> impl Iterator<Item = &PlanEntry> {
         self.planned.iter().flat_map(|plan| plan.entries())
@@ -364,41 +397,57 @@ impl IndexBuildPlan {
 
     /// Whether every handler considers the published file current.
     pub fn is_current(&self, file: &FileMeta, context: &PlanContext<'_>) -> bool {
-        let has_removed_extensions = matches!(
+        let rebuilding = matches!(
             context.build_type,
             IndexBuildType::Manual | IndexBuildType::SchemaChange
-        ) && ExtensionIndexKind::ALL.iter().any(|kind| {
-            let index_type = IndexKind::Extension(*kind).index_type();
-            let configured = |column_id| {
-                context
-                    .metadata
-                    .column_by_id(column_id)
-                    .is_some_and(|column| {
+        );
+        // After the last JSON path index is disabled, the SST may still contain it.
+        // With no built-in plan to check the file, rebuild checks it here.
+        if rebuilding
+            && !self
+                .planned
+                .iter()
+                .any(|plan| plan.kinds().iter().any(|kind| kind.is_builtin()))
+            && !file.is_index_consistent_with_region(
+                &context.metadata.column_metadatas,
+                context.index_options,
+            )
+        {
+            return false;
+        }
+        let has_removed_extensions = rebuilding
+            && ExtensionIndexKind::ALL.iter().any(|kind| {
+                let index_type = IndexKind::Extension(*kind).index_type();
+                let configured = |column_id| {
+                    context
+                        .metadata
+                        .column_by_id(column_id)
+                        .is_some_and(|column| {
+                            column
+                                .column_schema
+                                .metadata()
+                                .contains_key(kind.required_metadata_key())
+                        })
+                };
+                let mut has_column_descriptor = false;
+                for column in &file.indexes {
+                    if column.created_indexes.contains(&index_type) {
+                        has_column_descriptor = true;
+                        if !configured(column.column_id) {
+                            return true;
+                        }
+                    }
+                }
+                // Legacy file-level descriptors cannot identify individual columns.
+                !has_column_descriptor
+                    && file.available_indexes.contains(&index_type)
+                    && !context.metadata.column_metadatas.iter().any(|column| {
                         column
                             .column_schema
                             .metadata()
                             .contains_key(kind.required_metadata_key())
                     })
-            };
-            let mut has_column_descriptor = false;
-            for column in &file.indexes {
-                if column.created_indexes.contains(&index_type) {
-                    has_column_descriptor = true;
-                    if !configured(column.column_id) {
-                        return true;
-                    }
-                }
-            }
-            // Legacy file-level descriptors cannot identify individual columns.
-            !has_column_descriptor
-                && file.available_indexes.contains(&index_type)
-                && !context.metadata.column_metadatas.iter().any(|column| {
-                    column
-                        .column_schema
-                        .metadata()
-                        .contains_key(kind.required_metadata_key())
-                })
-        });
+            });
         self.failure.is_none()
             && !has_removed_extensions
             && self
@@ -507,6 +556,40 @@ mod tests {
         fn plan(&self, _: &PlanContext<'_>) -> Result<Option<Arc<dyn PlannedIndex>>, BoxedError> {
             Ok(Some(self.plan.clone()))
         }
+    }
+
+    #[test]
+    fn flush_plans_extensions_only_for_sample_files() {
+        let kind = IndexKind::Extension(ExtensionIndexKind::Kll);
+        let mut registry = IndexRegistry { handlers: vec![] };
+        registry
+            .register(Arc::new(PlannedHandler {
+                owned: vec![kind],
+                plan: Arc::new(TestPlan {
+                    kinds: vec![kind],
+                    entries: vec![PlanEntry {
+                        column_id: 0,
+                        kind,
+                        format_version: 1,
+                    }],
+                }),
+            }))
+            .unwrap();
+        let metadata = Arc::new(crate::test_util::sst_util::sst_region_metadata());
+        let options = IndexOptions::default();
+        let context = PlanContext {
+            metadata: &metadata,
+            index_options: &options,
+            build_type: IndexBuildType::Flush,
+            existing_indexes: &[],
+        };
+        assert!(registry.plan(&context).is_empty());
+        let plan = registry.plan_series_indexes(&metadata, &options, IndexBuildType::Flush);
+        plan.check_success().unwrap();
+        assert_eq!(
+            plan.entries().map(|entry| entry.kind).collect::<Vec<_>>(),
+            [kind]
+        );
     }
 
     #[test]
