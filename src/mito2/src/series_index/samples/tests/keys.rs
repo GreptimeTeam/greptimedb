@@ -39,8 +39,8 @@ use crate::sst::file::FileHandle;
 use crate::test_util::sst_util::new_sparse_primary_key;
 
 use super::{
-    REGION_DIR, RecordingRead, build, exact, keyed_batch, request, rewrite_part, root_page,
-    sample_batch, store,
+    REGION_DIR, RecordingRead, build_legacy as build, exact, keyed_batch, request, rewrite_part,
+    root_page, sample_batch, store,
 };
 
 /// `(table_id, tsid, timestamp)` of every returned row, in output order.

@@ -43,19 +43,16 @@ use promql::extension_plan::{FusedSeries, SeriesDivide};
 use table::metadata::TableType;
 use table::table::adapter::DfTableProviderAdapter;
 
-use crate::dist_plan::RemoteDynFilterProducerId;
 use crate::dist_plan::analyzer::utils::{
-    PatchOptimizerContext, PlanTreeExpressionSimplifier, aliased_columns_for,
-    rewrite_merge_sort_exprs,
+    PlanTreeExpressionSimplifier, aliased_columns_for, rewrite_merge_sort_exprs,
 };
 use crate::dist_plan::commutativity::{Categorizer, Commutativity, paired_isolated_candidate};
-use crate::dist_plan::merge_scan::MergeScanLogicalPlan;
 use crate::dist_plan::merge_sort::MergeSortLogicalPlan;
+use crate::dist_plan::{MergeScanLogicalPlan, RemoteDynFilterProducerId};
 use crate::metrics::PUSH_DOWN_FALLBACK_ERRORS_TOTAL;
 use crate::optimizer::expr_depth;
 use crate::optimizer::infer_aggregate_input_bounds::InferAggregateInputBoundsRule;
 use crate::options::ScheduledTimeExtension;
-use crate::plan::ExtractExpr;
 use crate::query_engine::DefaultSerializer;
 
 #[cfg(test)]
@@ -148,14 +145,19 @@ impl AnalyzerRule for DistPlannerAnalyzer {
             .get::<ScheduledTimeExtension>()
             .and_then(|ext| ext.scheduled_time);
 
-        let optimizer_context = PatchOptimizerContext {
-            inner: datafusion_optimizer::OptimizerContext::new(),
-            config: config.clone(),
-            scheduled_time,
+        // The session `ConfigOptions` must reach UDFs that `SimplifyExpressions` evaluates early,
+        // such as `database()`.
+        let optimizer_context = || {
+            let context =
+                datafusion_optimizer::OptimizerContext::new_with_config_options(config.clone());
+            match scheduled_time {
+                Some(time) => context.with_query_execution_start_time(time),
+                None => context,
+            }
         };
 
         let plan = plan
-            .rewrite_with_subqueries(&mut PlanTreeExpressionSimplifier::new(optimizer_context))?
+            .rewrite_with_subqueries(&mut PlanTreeExpressionSimplifier::new(optimizer_context()))?
             .data;
         expr_depth::validate_plan(&plan)?;
         let fallback_plan = allow_fallback.then(|| plan.clone());
@@ -166,12 +168,8 @@ impl AnalyzerRule for DistPlannerAnalyzer {
         // DataFusion's PushDownFilter to put side-local predicates into scans.
         // Keep this narrow: rules like PushDownLimit, OptimizeProjections, and
         // DISTINCT rewrites can change global distributed-planning boundaries.
-        let optimizer_context = PatchOptimizerContext {
-            inner: datafusion_optimizer::OptimizerContext::new(),
-            config: config.clone(),
-            scheduled_time,
-        };
-        let plan = match pre_merge_scan_optimizer().optimize(plan, &optimizer_context, |_, _| {}) {
+        let plan = match pre_merge_scan_optimizer().optimize(plan, &optimizer_context(), |_, _| {})
+        {
             Ok(plan) => plan,
             Err(err) => {
                 let Some(fallback_plan) = fallback_plan else {
@@ -286,7 +284,7 @@ impl DistPlannerAnalyzer {
         }
 
         let exprs = plan
-            .expressions_consider_join()
+            .expressions()
             .into_iter()
             .map(|e| e.transform(Self::transform_subquery).map(|x| x.data))
             .collect::<DfResult<Vec<_>>>()?;
@@ -887,8 +885,7 @@ impl PlanRewriter {
             } else {
                 new_stage
             };
-            node = new_stage
-                .with_new_exprs(new_stage.expressions_consider_join(), vec![node.clone()])?;
+            node = new_stage.with_new_exprs(new_stage.expressions(), vec![node.clone()])?;
         }
         self.set_expanded();
 
@@ -1216,8 +1213,7 @@ impl TreeNodeRewriter for PlanRewriter {
             return Ok(Transformed::no(node));
         }
 
-        // only expand when the leaf is table scan
-        if node.inputs().is_empty() && !matches!(node, LogicalPlan::TableScan(_)) {
+        if node.inputs().is_empty() && !is_distributable_scan(&node) {
             self.set_expanded();
             self.pop_stack();
             return Ok(Transformed::no(node));
@@ -1264,4 +1260,8 @@ impl TreeNodeRewriter for PlanRewriter {
         self.pop_stack();
         Ok(Transformed::no(node))
     }
+}
+
+fn is_distributable_scan(plan: &LogicalPlan) -> bool {
+    matches!(plan, LogicalPlan::TableScan(scan) if !crate::plan::is_bound_table_scan(scan))
 }
