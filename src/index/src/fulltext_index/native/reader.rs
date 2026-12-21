@@ -204,6 +204,11 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
         })
     }
 
+    /// Whether the blob records positions, without which no phrase is decided.
+    pub fn has_positions(&self) -> bool {
+        self.positions.is_some()
+    }
+
     /// Whether terms were indexed without lowercasing.
     pub fn case_sensitive(&self) -> bool {
         self.case_sensitive
