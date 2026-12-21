@@ -445,6 +445,9 @@ async fn write_samples_inner(
         guard,
         cancellation,
     } = options.context;
+    if options.op_type == OperationType::Compact {
+        source = crate::series_index::samples::writer::coalesce_compaction_batches(source);
+    }
     let mut buffered = VecDeque::new();
     let mut exhausted = false;
     let mut sampled_rows = 0usize;

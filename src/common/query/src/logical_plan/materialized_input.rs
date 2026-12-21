@@ -16,15 +16,16 @@ use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use arrow::array::RecordBatch;
-use arrow::ipc::reader::StreamReader;
-use arrow::ipc::writer::StreamWriter;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{DFSchemaRef, Result};
 use datafusion_expr::{Extension, LogicalPlan, UserDefinedLogicalNodeCore};
+use datatypes::arrow::array::RecordBatch;
+use datatypes::arrow::datatypes::SchemaRef;
+use datatypes::arrow::ipc::reader::StreamReader;
+use datatypes::arrow::ipc::writer::StreamWriter;
 
 /// The data slot of a remote join: the receiving end of the local
-/// [`MaterializeExec`](crate::dist_plan::MaterializeExec) stage.
+/// `MaterializeExec` stage.
 ///
 /// It is a leaf of the remote plan, so it carries the schema of the build side and the
 /// batches the frontend sends along with the plan. Before the frontend binds the data the
@@ -82,8 +83,10 @@ impl PartialOrd for MaterializedInput {
 }
 
 impl MaterializedInput {
+    /// Extension name used in Substrait plans.
     pub const NAME: &'static str = "greptime.materialized_input";
 
+    /// Creates a data slot with the given schema and batches.
     pub fn new(schema: DFSchemaRef, batches: Vec<RecordBatch>) -> Self {
         Self::with_batches(schema, Arc::new(batches))
     }
@@ -98,13 +101,17 @@ impl MaterializedInput {
         }
     }
 
+    /// Returns the batches bound to this slot.
     pub fn batches(&self) -> &[RecordBatch] {
         &self.batches
     }
-    pub fn arrow_schema(&self) -> arrow_schema::SchemaRef {
+
+    /// Returns the Arrow schema of this slot.
+    pub fn arrow_schema(&self) -> SchemaRef {
         Arc::new(self.schema.as_arrow().clone())
     }
 
+    /// Encodes the batches as an Arrow IPC stream, preserving the schema for empty inputs.
     pub fn encode_batches(&self) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         {
@@ -126,6 +133,7 @@ impl MaterializedInput {
         Ok(bytes)
     }
 
+    /// Reads the batches from an Arrow IPC stream.
     pub fn decode_batches(bytes: &[u8]) -> Result<Vec<RecordBatch>> {
         let reader = StreamReader::try_new(std::io::Cursor::new(bytes), None)?;
         reader
@@ -133,6 +141,7 @@ impl MaterializedInput {
             .map_err(Into::into)
     }
 
+    /// Wraps the slot in a [`LogicalPlan::Extension`].
     pub fn into_logical_plan(self) -> LogicalPlan {
         LogicalPlan::Extension(Extension {
             node: Arc::new(self),
@@ -143,7 +152,7 @@ impl MaterializedInput {
     ///
     /// The remote join template is built by the analyzer with a schema-only slot; the
     /// physical layer fills it with the batches the local
-    /// [`MaterializeExec`](crate::dist_plan::MaterializeExec) stage produced. Only the node
+    /// `MaterializeExec` stage produced. Only the node
     /// payload changes, so no re-planning happens here.
     pub fn bind_batches(plan: LogicalPlan, batches: Vec<RecordBatch>) -> Result<LogicalPlan> {
         let batches = Arc::new(batches);
@@ -158,6 +167,24 @@ impl MaterializedInput {
             Ok(Transformed::yes(slot.into_logical_plan()))
         })?;
         Ok(bound.data)
+    }
+
+    /// The first data slot anywhere in `plan`.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn find_slot(plan: &LogicalPlan) -> Option<&MaterializedInput> {
+        use datafusion_common::tree_node::TreeNodeRecursion;
+
+        let mut slots = Vec::new();
+        let _ = plan.apply(|node| {
+            if let LogicalPlan::Extension(extension) = node
+                && let Some(slot) = extension.node.as_any().downcast_ref::<MaterializedInput>()
+            {
+                slots.push(slot);
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        slots.into_iter().next()
     }
 }
 
@@ -186,37 +213,19 @@ impl UserDefinedLogicalNodeCore for MaterializedInput {
     }
 }
 
-/// The first data slot anywhere in `plan`.
-#[cfg(test)]
-pub(crate) fn find_slot(plan: &LogicalPlan) -> Option<&MaterializedInput> {
-    use datafusion_common::tree_node::TreeNodeRecursion;
-
-    let mut slots = Vec::new();
-    let _ = plan.apply(|node| {
-        if let LogicalPlan::Extension(extension) = node
-            && let Some(slot) = extension.node.as_any().downcast_ref::<MaterializedInput>()
-        {
-            slots.push(slot);
-            return Ok(TreeNodeRecursion::Stop);
-        }
-        Ok(TreeNodeRecursion::Continue)
-    });
-    slots.into_iter().next()
-}
-
 #[cfg(test)]
 mod tests {
     use std::hash::DefaultHasher;
 
-    use arrow::array::{Int64Array, StringArray};
-    use arrow::datatypes::{DataType, Field, Schema};
     use datafusion::functions_aggregate::expr_fn::max;
+    use datafusion::optimizer::simplify_expressions::ExprSimplifier;
     use datafusion_common::DFSchema;
     use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion_expr::expr::BinaryExpr;
     use datafusion_expr::simplify::SimplifyContext;
     use datafusion_expr::{Expr, JoinType, LogicalPlanBuilder, Operator, Subquery, col, lit};
-    use datafusion_optimizer::simplify_expressions::ExprSimplifier;
+    use datatypes::arrow::array::{Int64Array, StringArray};
+    use datatypes::arrow::datatypes::{DataType, Field, Schema};
 
     use super::*;
 
@@ -269,11 +278,11 @@ mod tests {
             bound.schema(),
             "the shape is unchanged"
         );
-        let bound_slot = find_slot(&bound).expect("the slot survives binding");
+        let bound_slot = MaterializedInput::find_slot(&bound).expect("the slot survives binding");
         assert_eq!(&[batch], bound_slot.batches());
         assert_eq!(df_schema, *bound_slot.schema());
         assert!(
-            find_slot(&remote_input)
+            MaterializedInput::find_slot(&remote_input)
                 .expect("the template starts with a slot")
                 .batches()
                 .is_empty()

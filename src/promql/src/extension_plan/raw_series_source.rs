@@ -1485,7 +1485,7 @@ pub(crate) mod tests {
     }
 
     /// The dense key bytes of `{host=host}`.
-    fn key_of(host: &str) -> Buffer {
+    pub(crate) fn key_of(host: &str) -> Buffer {
         let mut bytes = Vec::new();
         DensePrimaryKeyCodec::with_fields(vec![(
             1,
@@ -2012,7 +2012,7 @@ pub(crate) mod tests {
         assert_eq!(vec![expected], published);
     }
 
-    /// A child that is not a raw frame is refused while the plan is built, as it always was.
+    /// A child that is not a raw frame is refused while the plan is built.
     #[test]
     fn a_non_raw_child_is_refused_before_the_plan_runs() {
         let evaluated = Arc::new(SeriesSchema {
