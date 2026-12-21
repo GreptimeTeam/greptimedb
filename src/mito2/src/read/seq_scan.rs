@@ -149,7 +149,7 @@ impl SeqScan {
             residual: match plan.residual {
                 ResidualInput::Seq(input) => Self::part_of(properties, Self::new(input)),
                 ResidualInput::Unordered(stream_ctx) => {
-                    UnorderedScan::part_of(properties, UnorderedScan::new(*stream_ctx))
+                    UnorderedScan::part_of(properties, *stream_ctx)
                 }
             },
         }
@@ -747,7 +747,7 @@ impl RegionScanner for SeqScan {
             let stats = self.statistics_split.take()?.stats;
             return Some(StatisticsSplit {
                 stats,
-                residual: UnorderedScan::part_of(&self.properties, UnorderedScan::new(*stream_ctx)),
+                residual: UnorderedScan::part_of(&self.properties, *stream_ctx),
             });
         }
         let mut residual =

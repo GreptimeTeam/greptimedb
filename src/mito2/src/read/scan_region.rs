@@ -458,6 +458,7 @@ impl ScanRegion {
             let keep_fixed_columns = self.keep_fixed_columns;
             let mut input = self.scan_input().await?;
             if input.statistics_split.is_none() && input.term_selection.is_none() {
+                READ_SST_COUNT.observe(input.num_files() as f64);
                 let stream_ctx = unordered_stream_ctx(input, keep_fixed_columns).await;
                 return Ok(Box::new(UnorderedScan::new(stream_ctx)));
             }
@@ -480,6 +481,7 @@ impl ScanRegion {
     pub(crate) async fn unordered_scan(self) -> Result<UnorderedScan> {
         let keep_fixed_columns = self.keep_fixed_columns;
         let input = self.scan_input().await?;
+        READ_SST_COUNT.observe(input.num_files() as f64);
         Ok(UnorderedScan::new(
             unordered_stream_ctx(input, keep_fixed_columns).await,
         ))
@@ -1213,7 +1215,6 @@ async fn unordered_stream_ctx(mut input: ScanInput, keep_fixed_columns: bool) ->
             .any(|id| id == input.region_metadata().time_index_column().column_id);
     let query_start = input.query_start.unwrap_or_else(Instant::now);
     let ranges = RangeMeta::unordered_scan_ranges(&input).await;
-    READ_SST_COUNT.observe(input.num_files() as f64);
     StreamContext::with_ranges(input, ranges, query_start)
 }
 

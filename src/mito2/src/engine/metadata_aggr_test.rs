@@ -4476,6 +4476,8 @@ async fn test_term_selection_keeps_failed_file_residual() {
         .unwrap();
     let text = displayable(plan.as_ref()).indent(true).to_string();
     assert!(text.contains("UnionExec"), "{text}");
+    // The append-only residual is read without a merge.
+    assert!(text.contains("UnorderedScan"), "{text}");
     let batches = collect(plan, ctx.task_ctx()).await.unwrap();
     assert!(fail_next.lock().unwrap().is_none());
     let ts: Vec<_> = batches

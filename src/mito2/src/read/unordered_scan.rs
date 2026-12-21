@@ -34,6 +34,7 @@ use store_api::region_engine::{
 };
 
 use crate::error::{PartitionOutOfRangeSnafu, Result};
+use crate::metrics::READ_SST_COUNT;
 use crate::read::pruner::{PartitionPruner, Pruner};
 use crate::read::read_ahead::read_ahead_enabled;
 #[cfg(test)]
@@ -77,8 +78,13 @@ pub struct UnorderedScan {
 }
 
 impl UnorderedScan {
-    /// Returns `part` as a scan of some sources of a scan with `properties`.
-    pub(crate) fn part_of(properties: &ScannerProperties, mut part: Self) -> RegionScannerRef {
+    /// Returns a scan of `stream_ctx`, some sources of a scan with `properties`.
+    pub(crate) fn part_of(
+        properties: &ScannerProperties,
+        stream_ctx: StreamContext,
+    ) -> RegionScannerRef {
+        READ_SST_COUNT.observe(stream_ctx.input.num_files() as f64);
+        let mut part = Self::new(stream_ctx);
         part.properties = part_properties(properties, part.properties);
         Box::new(part)
     }
