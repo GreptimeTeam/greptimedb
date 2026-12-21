@@ -201,16 +201,49 @@ struct CoalescingBatcher {
     recordbatch_schema: SchemaRef,
     /// The table watermark that was sent last, if the receiver wants them.
     table_watermark: Option<u32>,
+    /// Emit a metrics snapshot right before forwarding ready batches when
+    /// `EXPLAIN ANALYZE` runs against a client that accepts pre-batch metrics.
+    send_metrics_before_batch: bool,
 }
 
 impl CoalescingBatcher {
-    fn new(recordbatch_schema: SchemaRef, send_table_watermarks: bool) -> Self {
+    fn new(
+        recordbatch_schema: SchemaRef,
+        send_table_watermarks: bool,
+        send_metrics_before_batch: bool,
+    ) -> Self {
         Self {
             acc: BatchAccumulator::new(),
             sent_first_batch: false,
             recordbatch_schema,
             table_watermark: send_table_watermarks.then_some(0),
+            send_metrics_before_batch,
         }
+    }
+
+    async fn send_pre_batch_metrics(
+        &mut self,
+        recordbatches: &mut SendableRecordBatchStream,
+        tx: &mut Sender<TonicResult<FlightMessage>>,
+        metrics: &mut StreamMetrics,
+        last_metrics_str: &mut Option<String>,
+    ) -> bool {
+        if !self.send_metrics_before_batch {
+            return true;
+        }
+        let Some(current) = recordbatches.metrics() else {
+            return true;
+        };
+        if let Some(last_watermark) = self.table_watermark
+            && current.table_watermark > Some(last_watermark)
+        {
+            self.table_watermark = current.table_watermark;
+        }
+        let Ok(metrics_str) = serde_json::to_string(&current) else {
+            return true;
+        };
+        FlightRecordBatchStream::send_metrics_if_changed(tx, metrics, last_metrics_str, metrics_str)
+            .await
     }
 
     /// Sends the table watermark of a bulk scan if it has changed. All batches that the
@@ -244,6 +277,7 @@ impl CoalescingBatcher {
         recordbatches: &mut SendableRecordBatchStream,
         tx: &mut Sender<TonicResult<FlightMessage>>,
         metrics: &mut StreamMetrics,
+        last_metrics_str: &mut Option<String>,
     ) -> bool {
         loop {
             let start = Instant::now();
@@ -277,6 +311,12 @@ impl CoalescingBatcher {
             // encountered inside a group are appended first and the budgets are
             // checked afterwards.
             if !self.sent_first_batch || BatchAccumulator::reaches_budget(batch_rows, batch_bytes) {
+                if !self
+                    .send_pre_batch_metrics(recordbatches, tx, metrics, last_metrics_str)
+                    .await
+                {
+                    return false;
+                }
                 let start = Instant::now();
                 if let Err(e) = tx
                     .send(Ok(FlightMessage::RecordBatch(
@@ -349,6 +389,13 @@ impl CoalescingBatcher {
                 batches.clear();
                 batches.push(merged);
             }
+            if (!batches.is_empty() || pending_oversized.is_some())
+                && !self
+                    .send_pre_batch_metrics(recordbatches, tx, metrics, last_metrics_str)
+                    .await
+            {
+                return false;
+            }
             for recordbatch in batches {
                 let start = Instant::now();
                 if let Err(e) = tx
@@ -399,6 +446,15 @@ impl CoalescingBatcher {
         }
         true
     }
+}
+
+/// Per-stream framing controls derived from the request's [`QueryContext`].
+#[derive(Default, Clone, Copy)]
+struct FlightStreamOptions {
+    should_send_partial_metrics: bool,
+    send_metrics_before_batch: bool,
+    can_send_pending_metrics_before_batch: bool,
+    send_table_watermarks: bool,
 }
 
 #[pin_project(PinnedDrop)]
@@ -479,23 +535,35 @@ impl FlightRecordBatchStream {
                     Ok(FlightRecordBatchSource::RecordBatches(recordbatches)) => {
                         // Verbose responses preserve their existing per-batch metrics behavior.
                         let should_send_partial_metrics = query_ctx.explain_verbose();
-                        let can_send_metrics_before_batch =
-                            query_ctx.explain_verbose()
-                                && query_ctx.live_analyze_metrics_enabled()
-                                && query_ctx
-                                    .remote_query_id()
-                                    .zip(query_ctx.extension(
-                                        SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
-                                    ))
-                                    .is_some_and(|(remote_query_id, capability)| {
-                                        capability == remote_query_id
-                                    });
+                        let supports_metrics_before_batch = query_ctx
+                            .remote_query_id()
+                            .zip(
+                                query_ctx
+                                    .extension(SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY),
+                            )
+                            .is_some_and(|(remote_query_id, capability)| {
+                                capability == remote_query_id
+                            });
+                        // When a client advertises pre-batch metrics support for EXPLAIN ANALYZE,
+                        // emit the live metrics snapshot before forwarding each ready batch so an
+                        // early-stopping parent (such as a Frontend LIMIT) still receives Stage 1
+                        // metrics and row estimates. Older clients omit the capability and receive
+                        // the legacy batch-before-metrics framing.
+                        let send_metrics_before_batch =
+                            query_ctx.is_explain_analyze() && supports_metrics_before_batch;
+                        let can_send_pending_metrics_before_batch = should_send_partial_metrics
+                            && query_ctx.live_analyze_metrics_enabled()
+                            && supports_metrics_before_batch;
                         Self::flight_data_stream(
                             recordbatches,
                             tx,
-                            should_send_partial_metrics,
-                            can_send_metrics_before_batch,
-                            scan_read_policy(&query_ctx) == ScanReadPolicy::BulkOnce,
+                            FlightStreamOptions {
+                                should_send_partial_metrics,
+                                send_metrics_before_batch,
+                                can_send_pending_metrics_before_batch,
+                                send_table_watermarks: scan_read_policy(&query_ctx)
+                                    == ScanReadPolicy::BulkOnce,
+                            },
                         )
                         .await;
                     }
@@ -528,11 +596,9 @@ impl FlightRecordBatchStream {
     async fn flight_data_stream(
         mut recordbatches: SendableRecordBatchStream,
         mut tx: Sender<TonicResult<FlightMessage>>,
-        should_send_partial_metrics: bool,
-        can_send_metrics_before_batch: bool,
-        send_table_watermarks: bool,
+        options: FlightStreamOptions,
     ) {
-        let mut metrics = StreamMetrics::new(should_send_partial_metrics);
+        let mut metrics = StreamMetrics::new(options.should_send_partial_metrics);
         let mut last_metrics_str = None;
         let recordbatch_schema = recordbatches.schema();
         let schema = recordbatch_schema.arrow_schema().clone();
@@ -546,19 +612,29 @@ impl FlightRecordBatchStream {
         // Each path reports whether it reached normal EOF. On any error or failed
         // send the path stops early and the final-metrics tail must be skipped:
         // final metrics are only sent after a cleanly completed stream.
-        let reached_eof = if should_send_partial_metrics {
+        let reached_eof = if options.should_send_partial_metrics {
             Self::verbose_metrics_stream(
                 &mut recordbatches,
                 &mut tx,
                 &mut metrics,
                 &mut last_metrics_str,
-                can_send_metrics_before_batch,
+                options.send_metrics_before_batch,
+                options.can_send_pending_metrics_before_batch,
             )
             .await
         } else {
-            CoalescingBatcher::new(recordbatch_schema.clone(), send_table_watermarks)
-                .run(&mut recordbatches, &mut tx, &mut metrics)
-                .await
+            CoalescingBatcher::new(
+                recordbatch_schema.clone(),
+                options.send_table_watermarks,
+                options.send_metrics_before_batch,
+            )
+            .run(
+                &mut recordbatches,
+                &mut tx,
+                &mut metrics,
+                &mut last_metrics_str,
+            )
+            .await
         };
         if !reached_eof {
             return;
@@ -582,11 +658,12 @@ impl FlightRecordBatchStream {
         tx: &mut Sender<TonicResult<FlightMessage>>,
         metrics: &mut StreamMetrics,
         last_metrics_str: &mut Option<String>,
-        can_send_metrics_before_batch: bool,
+        send_metrics_before_batch: bool,
+        can_send_pending_metrics_before_batch: bool,
     ) -> bool {
         loop {
             let start = Instant::now();
-            let batch_or_err = if can_send_metrics_before_batch {
+            let batch_or_err = if can_send_pending_metrics_before_batch {
                 match time::timeout(
                     FLIGHT_METRICS_HEARTBEAT_INTERVAL,
                     recordbatches.next().in_current_span(),
@@ -624,6 +701,20 @@ impl FlightRecordBatchStream {
                     metrics.total_rows += recordbatch.num_rows();
                     metrics.record_batch_count += 1;
                     metrics.total_bytes += recordbatch.df_record_batch().get_array_memory_size();
+                    if send_metrics_before_batch
+                        && let Some(metrics_str) = recordbatches
+                            .metrics()
+                            .and_then(|m| serde_json::to_string(&m).ok())
+                        && !Self::send_metrics_if_changed(
+                            tx,
+                            metrics,
+                            last_metrics_str,
+                            metrics_str,
+                        )
+                        .await
+                    {
+                        return false;
+                    }
                     let start = Instant::now();
                     if let Err(e) = tx
                         .send(Ok(FlightMessage::RecordBatch(
@@ -635,9 +726,10 @@ impl FlightRecordBatchStream {
                         return false;
                     }
                     metrics.send_record_batch_duration += start.elapsed();
-                    if let Some(metrics_str) = recordbatches
-                        .metrics()
-                        .and_then(|m| serde_json::to_string(&m).ok())
+                    if !send_metrics_before_batch
+                        && let Some(metrics_str) = recordbatches
+                            .metrics()
+                            .and_then(|m| serde_json::to_string(&m).ok())
                         && {
                             *last_metrics_str = Some(metrics_str.clone());
                             !Self::send_metrics(tx, metrics, metrics_str).await
@@ -1020,9 +1112,7 @@ mod test {
         let handle = tokio::spawn(FlightRecordBatchStream::flight_data_stream(
             recordbatches,
             tx,
-            false,
-            false,
-            false,
+            FlightStreamOptions::default(),
         ));
         tokio::time::timeout(Duration::from_secs(1), async {
             while poll_count.load(std::sync::atomic::Ordering::Relaxed) < 1 {
@@ -1129,9 +1219,7 @@ mod test {
         let handle = tokio::spawn(FlightRecordBatchStream::flight_data_stream(
             recordbatches,
             tx,
-            false,
-            false,
-            false,
+            FlightStreamOptions::default(),
         ));
         assert!(matches!(
             rx.next().await.unwrap().unwrap(),
@@ -1185,9 +1273,7 @@ mod test {
         let handle = tokio::spawn(FlightRecordBatchStream::flight_data_stream(
             recordbatches,
             tx,
-            false,
-            false,
-            false,
+            FlightStreamOptions::default(),
         ));
 
         assert!(matches!(
@@ -1436,8 +1522,17 @@ mod test {
         });
         let (tx, mut rx) = mpsc::channel::<TonicResult<FlightMessage>>(8);
         // should_send_partial_metrics = true selects the verbose path;
-        // can_send_metrics_before_batch = false disables the heartbeat arm.
-        FlightRecordBatchStream::flight_data_stream(recordbatches, tx, true, false, false).await;
+        // send_metrics_before_batch = false preserves legacy batch-before-metrics order;
+        // can_send_pending_metrics_before_batch = false disables the heartbeat arm.
+        FlightRecordBatchStream::flight_data_stream(
+            recordbatches,
+            tx,
+            FlightStreamOptions {
+                should_send_partial_metrics: true,
+                ..Default::default()
+            },
+        )
+        .await;
         // Producer fully returned. Exactly one metrics() call (the per-batch one).
         // If the error path fell through to the EOF final-metrics tail, this
         // would be 2.
@@ -1962,5 +2057,149 @@ mod test {
             .is_err(),
             "pre-batch Metrics must be gated by explain verbose even when capability is set"
         );
+    }
+
+    #[tokio::test]
+    async fn test_flight_non_verbose_analyze_pre_batch_metrics_gating() {
+        use common_recordbatch::adapter::{EstimatedRows, PlanMetrics};
+
+        struct MultiBatchMetricsStream {
+            schema: SchemaRef,
+            batches: VecDeque<RecordBatch>,
+            yielded: usize,
+        }
+
+        impl RecordBatchStream for MultiBatchMetricsStream {
+            fn schema(&self) -> SchemaRef {
+                self.schema.clone()
+            }
+
+            fn output_ordering(&self) -> Option<&[OrderOption]> {
+                None
+            }
+
+            fn metrics(&self) -> Option<RecordBatchMetrics> {
+                Some(RecordBatchMetrics {
+                    elapsed_compute: self.yielded * 10,
+                    plan_metrics: vec![PlanMetrics {
+                        plan: "RegionScanExec".to_string(),
+                        plan_name: "RegionScanExec".to_string(),
+                        level: 0,
+                        metrics: vec![("output_rows".to_string(), self.yielded)],
+                        native: None,
+                        estimated_rows: Some(EstimatedRows::Exact(2)),
+                    }],
+                    ..Default::default()
+                })
+            }
+        }
+
+        impl Stream for MultiBatchMetricsStream {
+            type Item = common_recordbatch::error::Result<RecordBatch>;
+
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                match self.batches.pop_front() {
+                    Some(batch) => {
+                        self.yielded += batch.num_rows();
+                        Poll::Ready(Some(Ok(batch)))
+                    }
+                    None => Poll::Ready(None),
+                }
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+            "a",
+            ConcreteDataType::int32_datatype(),
+            false,
+        )]));
+        let mk_stream = || -> SendableRecordBatchStream {
+            Box::pin(MultiBatchMetricsStream {
+                schema: schema.clone(),
+                batches: VecDeque::from([
+                    int_batch(schema.clone(), [1]),
+                    int_batch(schema.clone(), [2]),
+                ]),
+                yielded: 0,
+            })
+        };
+
+        // 1. Non-verbose EXPLAIN ANALYZE with matching capability emits Metrics BEFORE batch 1.
+        let capable_ctx = query_context_with_matching_capability();
+        capable_ctx.set_explain_verbose(false);
+        assert!(capable_ctx.is_explain_analyze());
+        let messages = flight_messages_with_context(mk_stream(), capable_ctx).await;
+        assert!(matches!(messages[0], Ok(FlightMessage::Schema(_))));
+        match &messages[1] {
+            Ok(FlightMessage::Metrics(payload)) => {
+                let metrics: RecordBatchMetrics = serde_json::from_str(payload).unwrap();
+                assert_eq!(
+                    metrics.plan_metrics[0].estimated_rows,
+                    Some(EstimatedRows::Exact(2))
+                );
+                assert_eq!(
+                    metrics.plan_metrics[0].metrics,
+                    vec![("output_rows".to_string(), 1)]
+                );
+            }
+            other => panic!("expected pre-batch Metrics before first batch, got {other:?}"),
+        }
+        assert!(matches!(messages[2], Ok(FlightMessage::RecordBatch(_))));
+
+        // 2. Non-verbose EXPLAIN ANALYZE WITHOUT capability preserves legacy batch-before-metrics framing.
+        let legacy_ctx = QueryContext::arc();
+        legacy_ctx.set_explain_verbose(false);
+        let legacy_messages = flight_messages_with_context(mk_stream(), legacy_ctx).await;
+        assert!(matches!(legacy_messages[0], Ok(FlightMessage::Schema(_))));
+        assert!(matches!(
+            legacy_messages[1],
+            Ok(FlightMessage::RecordBatch(_))
+        ));
+        assert!(matches!(
+            legacy_messages[2],
+            Ok(FlightMessage::RecordBatch(_))
+        ));
+        assert!(matches!(legacy_messages[3], Ok(FlightMessage::Metrics(_))));
+        assert_eq!(legacy_messages.len(), 4);
+
+        // 3. Verbose EXPLAIN ANALYZE with capability emits Metrics before each batch (no duplicate post-batch frame).
+        let verbose_ctx = query_context_with_matching_capability();
+        verbose_ctx.set_explain_verbose(true);
+        let verbose_messages = flight_messages_with_context(mk_stream(), verbose_ctx).await;
+        assert!(matches!(verbose_messages[0], Ok(FlightMessage::Schema(_))));
+        assert!(matches!(verbose_messages[1], Ok(FlightMessage::Metrics(_))));
+        assert!(matches!(
+            verbose_messages[2],
+            Ok(FlightMessage::RecordBatch(_))
+        ));
+        assert!(matches!(verbose_messages[3], Ok(FlightMessage::Metrics(_))));
+        assert!(matches!(
+            verbose_messages[4],
+            Ok(FlightMessage::RecordBatch(_))
+        ));
+        assert!(matches!(verbose_messages[5], Ok(FlightMessage::Metrics(_))));
+        assert_eq!(verbose_messages.len(), 6);
+
+        // 4. Ordinary non-ANALYZE query ignores capability and sends Metrics only at EOF.
+        let ordinary_ctx = query_context_with_matching_capability();
+        assert!(!ordinary_ctx.is_explain_analyze());
+        let ordinary_messages = flight_messages_with_context(mk_stream(), ordinary_ctx).await;
+        assert!(matches!(ordinary_messages[0], Ok(FlightMessage::Schema(_))));
+        assert!(matches!(
+            ordinary_messages[1],
+            Ok(FlightMessage::RecordBatch(_))
+        ));
+        assert!(matches!(
+            ordinary_messages[2],
+            Ok(FlightMessage::RecordBatch(_))
+        ));
+        assert!(matches!(
+            ordinary_messages[3],
+            Ok(FlightMessage::Metrics(_))
+        ));
+        assert_eq!(ordinary_messages.len(), 4);
     }
 }
