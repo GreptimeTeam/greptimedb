@@ -530,6 +530,17 @@ impl FulltextIndexApplier {
         if reader.case_sensitive() {
             return Ok(None);
         }
+        // Without positions no phrase is decided; don't look up the words
+        // before it first.
+        if !reader.has_positions()
+            && clauses
+                .iter()
+                .flatten()
+                .chain(negatives)
+                .any(|term| !is_native_token(term))
+        {
+            return Ok(None);
+        }
         let mut rows: Option<RoaringBitmap> = None;
         for clause in clauses {
             let mut hits = RoaringBitmap::new();
@@ -1184,6 +1195,9 @@ mod tests {
         // Phrases are decided only from positions, in any clause or negation.
         assert_eq!(count(&[&["disk full"]], &[]).await, None);
         assert_eq!(count(&[&["error"]], &["disk full"]).await, None);
+        // Without positions the file is undecided before any word is looked
+        // up, even one that would leave no row.
+        assert_eq!(count(&[&["missing"], &["disk full"]], &[]).await, None);
         let phrase = async |clauses: &[&[&str]], negatives: &[&str]| {
             rows_of(&positioned, clauses, negatives).await
         };
