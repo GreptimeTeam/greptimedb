@@ -97,6 +97,7 @@ use query::parser::{PromQuery, QueryLanguageParser, QueryStatement};
 use query::physical_wrapper::{PhysicalPlanWrapper, PhysicalPlanWrapperRef};
 use servers::query_handler::sql::SqlQueryHandler;
 use session::context::{QueryContext, QueryContextRef};
+use store_api::region_engine::RawLabelSource;
 use table::table::scan::SeriesScanExec;
 
 use crate::standalone::GreptimeDbStandaloneBuilder;
@@ -972,15 +973,26 @@ async fn check_hybrid_binary_cases(instance: &Arc<Instance>, observer: &NativePl
         let scan_tables = region_plans
             .iter()
             .map(|plan| {
-                let text = displayable(plan.as_ref()).indent(false).to_string();
-                if text.contains("native_agg_gauge") {
-                    GAUGE_TABLE
-                } else if text.contains(COUNTER_RHS_TABLE) {
-                    COUNTER_RHS_TABLE
-                } else if text.contains(COUNTER_TABLE) {
-                    COUNTER_TABLE
-                } else {
-                    panic!("{promql}: unable to identify scan table: {text}")
+                let scan = find_execution_node(plan, "SeriesScanExec").unwrap_or_else(|| {
+                    panic!(
+                        "{promql}: plan without a series scan: {}",
+                        displayable(plan.as_ref()).indent(false)
+                    )
+                });
+                let scan = scan
+                    .downcast_ref::<SeriesScanExec>()
+                    .unwrap_or_else(|| panic!("{promql}: SeriesScanExec cannot be downcast"));
+                let RawLabelSource::PrimaryKey { metric_name, .. } = scan.scan_binding() else {
+                    panic!(
+                        "{promql}: series scan has no primary-key binding: {}",
+                        displayable(plan.as_ref()).indent(false)
+                    )
+                };
+                match metric_name.as_ref() {
+                    GAUGE_TABLE => GAUGE_TABLE,
+                    COUNTER_RHS_TABLE => COUNTER_RHS_TABLE,
+                    COUNTER_TABLE => COUNTER_TABLE,
+                    other => panic!("{promql}: unexpected scan table `{other}`"),
                 }
             })
             .collect::<Vec<_>>();

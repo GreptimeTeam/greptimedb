@@ -17,20 +17,24 @@
 
 pub mod overlap;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use common_telemetry::{debug, warn};
 use common_time::Timestamp;
 use common_time::range::TimestampRange;
+use common_time::timestamp::TimeUnit;
 use datafusion_common::ScalarValue;
 use datafusion_expr::{Expr, Operator};
+use datatypes::arrow::datatypes::DataType as ArrowDataType;
 use datatypes::data_type::DataType;
 use datatypes::schema::FulltextBackend;
 use datatypes::value::{Value, timestamp_to_scalar_value};
 use futures::future::BoxFuture;
 use futures::{FutureExt, StreamExt, TryStreamExt};
-use mito_codec::row_converter::{PrimaryKeyCodec, build_primary_key_codec};
+use mito_codec::row_converter::{
+    DensePrimaryKeyCodec, PrimaryKeyCodec, PrimaryKeyCodecExt, SortField, build_primary_key_codec,
+};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
 use roaring::RoaringBitmap;
 use store_api::codec::PrimaryKeyEncoding;
@@ -814,11 +818,147 @@ fn overlapping_files(input: &ScanInput, files: &[(usize, bool)]) -> Vec<bool> {
     overlaps
 }
 
-/// Static scan predicates a metadata count can absorb.
-struct AggrFilters {
+/// Three-way key-bound classification for leftmost primary-key predicates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyBoundMatch {
+    /// Every row within the key bounds satisfies all leftmost-key predicates.
+    AllMatch,
+    /// No row within the key bounds can satisfy all leftmost-key predicates.
+    Disjoint,
+    /// Bounds may partially match or cannot be decoded/ordered conclusively.
+    PartialOrUnknown,
+}
+
+/// Inclusive discrete tick interval `[low, high]` in the time-index column's [`TimeUnit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiscreteTimeWindow {
+    low: i128,
+    high: i128,
+}
+
+impl Default for DiscreteTimeWindow {
+    fn default() -> Self {
+        Self {
+            low: i128::from(i64::MIN),
+            high: i128::from(i64::MAX),
+        }
+    }
+}
+
+impl DiscreteTimeWindow {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.low > self.high
+    }
+
+    pub(crate) fn intersects_inclusive(&self, start: i64, end: i64) -> bool {
+        !self.is_empty()
+            && start <= end
+            && i128::from(start) <= self.high
+            && i128::from(end) >= self.low
+    }
+
+    pub(crate) fn apply_conjunct(
+        &mut self,
+        expr: &Expr,
+        col_name: &str,
+        col_arrow_type: &ArrowDataType,
+    ) -> bool {
+        let Expr::BinaryExpr(binary) = expr else {
+            return false;
+        };
+        let (op, value) = match (binary.left.as_ref(), binary.right.as_ref()) {
+            (Expr::Column(col), Expr::Literal(val, _)) if col.name == col_name => (binary.op, val),
+            (Expr::Literal(val, _), Expr::Column(col)) if col.name == col_name => {
+                let Some(flipped) = flip_comparison_op(binary.op) else {
+                    return false;
+                };
+                (flipped, val)
+            }
+            _ => return false,
+        };
+        if !matches!(
+            op,
+            Operator::Eq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
+        ) {
+            return false;
+        }
+        if value.is_null() || &value.data_type() != col_arrow_type {
+            return false;
+        }
+        let Some(tick) = extract_timestamp_tick(value) else {
+            return false;
+        };
+        let v = i128::from(tick);
+        match op {
+            Operator::Eq => {
+                self.low = self.low.max(v);
+                self.high = self.high.min(v);
+            }
+            Operator::GtEq => {
+                self.low = self.low.max(v);
+            }
+            Operator::Gt => {
+                self.low = self.low.max(v + 1);
+            }
+            Operator::LtEq => {
+                self.high = self.high.min(v);
+            }
+            Operator::Lt => {
+                self.high = self.high.min(v - 1);
+            }
+            _ => unreachable!(),
+        }
+        true
+    }
+
+    pub(crate) fn pruning_time_range(&self, time_unit: TimeUnit) -> Option<TimestampRange> {
+        if self.is_empty() {
+            return None;
+        }
+        let start =
+            (self.low > i128::from(i64::MIN)).then(|| Timestamp::new(self.low as i64, time_unit));
+        let end =
+            (self.high < i128::from(i64::MAX)).then(|| Timestamp::new(self.high as i64, time_unit));
+        Some(TimestampRange::new_inclusive(start, end))
+    }
+}
+
+fn flip_comparison_op(op: Operator) -> Option<Operator> {
+    match op {
+        Operator::Eq => Some(Operator::Eq),
+        Operator::Lt => Some(Operator::Gt),
+        Operator::LtEq => Some(Operator::GtEq),
+        Operator::Gt => Some(Operator::Lt),
+        Operator::GtEq => Some(Operator::LtEq),
+        _ => None,
+    }
+}
+
+fn extract_timestamp_tick(scalar: &ScalarValue) -> Option<i64> {
+    match scalar {
+        ScalarValue::TimestampSecond(Some(v), _)
+        | ScalarValue::TimestampMillisecond(Some(v), _)
+        | ScalarValue::TimestampMicrosecond(Some(v), _)
+        | ScalarValue::TimestampNanosecond(Some(v), _) => Some(*v),
+        _ => None,
+    }
+}
+
+/// Static scan predicates a metadata count or pruning-bound pass can evaluate.
+pub(crate) struct AggrFilters {
+    time_unit: TimeUnit,
+    time_window: DiscreteTimeWindow,
     /// Values the leftmost primary key column must equal.
     leftmost_values: Vec<Value>,
+    /// Single-field memcomparable encodings of required leftmost primary-key values.
+    encoded_targets: Vec<Vec<u8>>,
+    /// Single-field memcomparable encoder for the leftmost primary-key column.
+    compare_codec: Option<DensePrimaryKeyCodec>,
     codec: Option<Arc<dyn PrimaryKeyCodec>>,
+    leftmost_not_null: bool,
+    contradictory: bool,
+    required_not_null_col_ids: BTreeSet<ColumnId>,
+    required_null_col_ids: BTreeSet<ColumnId>,
     terms: Option<TermFormula>,
 }
 
@@ -931,30 +1071,47 @@ fn term_call(expr: &Expr) -> Option<(&str, &str)> {
 }
 
 impl AggrFilters {
-    /// Returns `None` if any conjunct is neither a time-index comparison, an
-    /// equality between the leftmost primary key column and a literal, nor a
-    /// term clause (see [`term_clause`]). Term clauses must share one string
-    /// column and include a positive one.
+    /// Strict mode for metadata counts: returns `None` if any conjunct is neither a
+    /// time-index comparison, an equality between the leftmost primary key column
+    /// and a literal, nor a term clause (see [`term_clause`]). Term clauses must
+    /// share one string column and include a positive one.
     fn new(metadata: &RegionMetadata, filters: &[Expr]) -> Option<Self> {
-        let time_index = &metadata.time_index_column().column_schema;
+        let time_col = metadata.time_index_column();
+        let time_unit = time_col.column_schema.data_type.as_timestamp()?.unit();
+        let time_index = &time_col.column_schema;
         let time_type = time_index.data_type.as_arrow_type();
         let mut conjuncts = Vec::new();
         for expr in filters {
             split_and(expr, &mut conjuncts);
         }
+        let mut time_window = DiscreteTimeWindow::default();
         let mut leftmost_values = Vec::new();
+        let mut encoded_targets = Vec::new();
+        let mut compare_codec: Option<DensePrimaryKeyCodec> = None;
+        let mut contradictory = false;
         let mut terms = TermFormula::default();
         for expr in conjuncts {
             if time_filter(expr, &time_index.name, &time_type) {
+                let _ = time_window.apply_conjunct(expr, &time_index.name, &time_type);
                 continue;
             }
             if let Some(clause) = term_clause(expr) {
                 terms.push(clause)?;
                 continue;
             }
-            let column = &leftmost_primary_key(metadata)?.column_schema;
+            let pk0 = leftmost_primary_key(metadata)?;
+            let column = &pk0.column_schema;
             let value = eq_literal(expr, &column.name, &column.data_type.as_arrow_type())?;
-            leftmost_values.push(Value::try_from(value.clone()).ok()?);
+            let val = Value::try_from(value.clone()).ok()?;
+            let cmp = compare_codec.get_or_insert_with(|| build_leftmost_compare_codec(pk0));
+            let enc = cmp.encode([val.as_value_ref()].into_iter()).ok()?;
+            if encoded_targets.iter().any(|existing| existing != &enc) {
+                contradictory = true;
+            }
+            if !encoded_targets.contains(&enc) {
+                encoded_targets.push(enc);
+            }
+            leftmost_values.push(val);
         }
         let terms = if terms.column.is_empty() {
             None
@@ -963,10 +1120,219 @@ impl AggrFilters {
         };
         let codec = (!leftmost_values.is_empty()).then(|| build_primary_key_codec(metadata));
         Some(Self {
+            time_unit,
+            time_window,
             leftmost_values,
+            encoded_targets,
+            compare_codec,
             codec,
+            leftmost_not_null: false,
+            contradictory,
+            required_not_null_col_ids: BTreeSet::new(),
+            required_null_col_ids: BTreeSet::new(),
             terms,
         })
+    }
+
+    /// Permissive conjunction mode for pruning upper bounds: captures supported
+    /// time-index comparisons, leftmost primary-key equalities, and column
+    /// `IS [NOT] NULL` predicates while safely ignoring unrecognized top-level
+    /// `AND` conjuncts by intersection monotonicity.
+    pub(crate) fn for_pruning(metadata: &RegionMetadata, filters: &[Expr]) -> Option<Self> {
+        let time_col = metadata.time_index_column();
+        let time_unit = time_col.column_schema.data_type.as_timestamp()?.unit();
+        let time_index = &time_col.column_schema;
+        let time_type = time_index.data_type.as_arrow_type();
+        let pk0 = leftmost_primary_key(metadata);
+
+        let mut conjuncts = Vec::new();
+        for expr in filters {
+            split_and(expr, &mut conjuncts);
+        }
+
+        let mut time_window = DiscreteTimeWindow::default();
+        let mut leftmost_values = Vec::new();
+        let mut encoded_targets: Vec<Vec<u8>> = Vec::new();
+        let mut compare_codec: Option<DensePrimaryKeyCodec> = None;
+        let mut leftmost_not_null = false;
+        let mut contradictory = false;
+        let mut required_not_null_col_ids = BTreeSet::new();
+        let mut required_null_col_ids = BTreeSet::new();
+
+        for expr in conjuncts {
+            if time_window.apply_conjunct(expr, &time_index.name, &time_type) {
+                continue;
+            }
+            if let Some(pk0) = pk0
+                && let Some(scalar) = eq_literal(
+                    expr,
+                    &pk0.column_schema.name,
+                    &pk0.column_schema.data_type.as_arrow_type(),
+                )
+                && let Ok(val) = Value::try_from(scalar.clone())
+            {
+                let cmp = compare_codec.get_or_insert_with(|| build_leftmost_compare_codec(pk0));
+                if let Ok(enc) = cmp.encode([val.as_value_ref()].into_iter()) {
+                    if encoded_targets.iter().any(|existing| existing != &enc) {
+                        contradictory = true;
+                    }
+                    if !encoded_targets.contains(&enc) {
+                        encoded_targets.push(enc);
+                    }
+                    leftmost_values.push(val);
+                    if required_null_col_ids.contains(&pk0.column_id) {
+                        contradictory = true;
+                    }
+                }
+                continue;
+            }
+            if let Expr::IsNotNull(inner) = expr {
+                if let Expr::Column(col) = inner.as_ref()
+                    && let Some(col_meta) = metadata.column_by_name(&col.name)
+                {
+                    if required_null_col_ids.contains(&col_meta.column_id) {
+                        contradictory = true;
+                    }
+                    if col_meta.column_schema.is_nullable() {
+                        required_not_null_col_ids.insert(col_meta.column_id);
+                        if pk0.is_some_and(|pk| pk.column_id == col_meta.column_id)
+                            && metadata.primary_key_encoding == PrimaryKeyEncoding::Dense
+                        {
+                            leftmost_not_null = true;
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Expr::IsNull(inner) = expr {
+                if let Expr::Column(col) = inner.as_ref()
+                    && let Some(col_meta) = metadata.column_by_name(&col.name)
+                {
+                    if !col_meta.column_schema.is_nullable()
+                        || required_not_null_col_ids.contains(&col_meta.column_id)
+                    {
+                        contradictory = true;
+                    } else {
+                        required_null_col_ids.insert(col_meta.column_id);
+                        if let Some(pk0) = pk0
+                            && pk0.column_id == col_meta.column_id
+                        {
+                            if !leftmost_values.is_empty() {
+                                contradictory = true;
+                            } else if metadata.primary_key_encoding == PrimaryKeyEncoding::Dense {
+                                let cmp = compare_codec
+                                    .get_or_insert_with(|| build_leftmost_compare_codec(pk0));
+                                if let Ok(enc) =
+                                    cmp.encode([Value::Null.as_value_ref()].into_iter())
+                                {
+                                    if encoded_targets.iter().any(|existing| existing != &enc) {
+                                        contradictory = true;
+                                    }
+                                    if !encoded_targets.contains(&enc) {
+                                        encoded_targets.push(enc);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            // Unrecognized conjuncts narrow the intersection; ignore safely.
+        }
+
+        let need_key_codec = !encoded_targets.is_empty() || leftmost_not_null;
+        if need_key_codec
+            && compare_codec.is_none()
+            && let Some(pk0) = pk0
+        {
+            compare_codec = Some(build_leftmost_compare_codec(pk0));
+        }
+        let codec = need_key_codec.then(|| build_primary_key_codec(metadata));
+
+        Some(Self {
+            time_unit,
+            time_window,
+            leftmost_values,
+            encoded_targets,
+            compare_codec,
+            codec,
+            leftmost_not_null,
+            contradictory,
+            required_not_null_col_ids,
+            required_null_col_ids,
+            terms: None,
+        })
+    }
+
+    pub(crate) fn time_unit(&self) -> TimeUnit {
+        self.time_unit
+    }
+
+    pub(crate) fn time_window(&self) -> &DiscreteTimeWindow {
+        &self.time_window
+    }
+
+    pub(crate) fn pruning_time_range(&self) -> Option<TimestampRange> {
+        self.time_window.pruning_time_range(self.time_unit)
+    }
+
+    pub(crate) fn has_key_filters(&self) -> bool {
+        self.codec.is_some()
+    }
+
+    pub(crate) fn is_contradictory(&self) -> bool {
+        self.contradictory
+    }
+
+    pub(crate) fn required_not_null_col_ids(&self) -> &BTreeSet<ColumnId> {
+        &self.required_not_null_col_ids
+    }
+
+    pub(crate) fn required_null_col_ids(&self) -> &BTreeSet<ColumnId> {
+        &self.required_null_col_ids
+    }
+
+    /// Classifies schema-mapped `[min, max]` encoded primary-key bounds against
+    /// leftmost primary-key predicates.
+    pub(crate) fn classify_mapped_key_bounds(&self, min: &[u8], max: &[u8]) -> KeyBoundMatch {
+        if self.contradictory {
+            return KeyBoundMatch::Disjoint;
+        }
+        let (Some(codec), Some(compare_codec)) = (&self.codec, &self.compare_codec) else {
+            return KeyBoundMatch::AllMatch;
+        };
+        let (Ok(Some(low)), Ok(Some(high))) =
+            (codec.decode_leftmost(min), codec.decode_leftmost(max))
+        else {
+            return KeyBoundMatch::PartialOrUnknown;
+        };
+        let (Ok(enc_low), Ok(enc_high)) = (
+            compare_codec.encode([low.as_value_ref()].into_iter()),
+            compare_codec.encode([high.as_value_ref()].into_iter()),
+        ) else {
+            return KeyBoundMatch::PartialOrUnknown;
+        };
+        if enc_low > enc_high {
+            return KeyBoundMatch::PartialOrUnknown;
+        }
+        if self.leftmost_not_null && low.is_null() && high.is_null() {
+            return KeyBoundMatch::Disjoint;
+        }
+        if self
+            .encoded_targets
+            .iter()
+            .any(|t| t.as_slice() < enc_low.as_slice() || t.as_slice() > enc_high.as_slice())
+        {
+            return KeyBoundMatch::Disjoint;
+        }
+        if !self.encoded_targets.is_empty()
+            && enc_low == enc_high
+            && self.encoded_targets.iter().all(|t| t == &enc_low)
+        {
+            return KeyBoundMatch::AllMatch;
+        }
+        KeyBoundMatch::PartialOrUnknown
     }
 
     /// Whether the leftmost key equalities hold for every row of the file.
@@ -988,8 +1354,15 @@ impl AggrFilters {
     }
 }
 
+fn build_leftmost_compare_codec(pk0: &ColumnMetadata) -> DensePrimaryKeyCodec {
+    DensePrimaryKeyCodec::with_fields(vec![(
+        pk0.column_id,
+        SortField::new(pk0.column_schema.data_type.clone()),
+    )])
+}
+
 /// The column `PrimaryKeyCodec::decode_leftmost` decodes.
-fn leftmost_primary_key(metadata: &RegionMetadata) -> Option<&ColumnMetadata> {
+pub(crate) fn leftmost_primary_key(metadata: &RegionMetadata) -> Option<&ColumnMetadata> {
     match metadata.primary_key_encoding {
         // Sparse keys always start with the metric engine table id, so the
         // table-id filter of a logical region scan can be absorbed.
@@ -998,7 +1371,7 @@ fn leftmost_primary_key(metadata: &RegionMetadata) -> Option<&ColumnMetadata> {
     }
 }
 
-fn split_and<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+pub(crate) fn split_and<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     match expr {
         Expr::BinaryExpr(binary) if binary.op == Operator::And => {
             split_and(&binary.left, out);
@@ -1011,10 +1384,8 @@ fn split_and<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
 fn matching_column<'a>(
     expr: &'a Expr,
     name: &str,
-    data_type: &datatypes::arrow::datatypes::DataType,
+    data_type: &ArrowDataType,
 ) -> Option<&'a datafusion_common::Column> {
-    use datatypes::arrow::datatypes::DataType as ArrowDataType;
-
     let column = match expr {
         Expr::Column(column) => column,
         Expr::Cast(cast)
@@ -1043,13 +1414,11 @@ fn matching_column<'a>(
 /// Returns the literal of a non-null, same-type `column = literal` equality,
 /// normalizing dictionary string literals and lossless `Utf8` column casts when
 /// the target column's logical type is `Utf8`.
-fn eq_literal<'a>(
+pub(crate) fn eq_literal<'a>(
     expr: &'a Expr,
     name: &str,
-    data_type: &datatypes::arrow::datatypes::DataType,
+    data_type: &ArrowDataType,
 ) -> Option<&'a ScalarValue> {
-    use datatypes::arrow::datatypes::DataType as ArrowDataType;
-
     let Expr::BinaryExpr(binary) = expr else {
         return None;
     };

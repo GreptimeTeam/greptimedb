@@ -16,6 +16,12 @@ use core::pin::pin;
 use std::sync::{Arc, Weak};
 
 use arrow_schema::SchemaRef as ArrowSchemaRef;
+pub use catalog_api::information_schema::tables::{
+    AUTO_INCREMENT, AVG_ROW_LENGTH, CHECK_TIME, CHECKSUM, CREATE_OPTIONS, CREATE_TIME, DATA_FREE,
+    DATA_LENGTH, ENGINE, INDEX_LENGTH, MAX_DATA_LENGTH, MAX_INDEX_LENGTH, ROW_FORMAT,
+    TABLE_CATALOG, TABLE_COLLATION, TABLE_COMMENT, TABLE_NAME, TABLE_ROWS, TABLE_SCHEMA,
+    TABLE_TYPE, TEMPORARY, UPDATE_TIME, VERSION,
+};
 use common_catalog::consts::{INFORMATION_SCHEMA_NAME, INFORMATION_SCHEMA_TABLES_TABLE_ID};
 use common_error::ext::BoxedError;
 use common_meta::datanode::RegionStat;
@@ -53,30 +59,7 @@ use crate::system_schema::information_schema::{
 use crate::system_schema::utils;
 use crate::system_schema::visibility::{MetadataObject, RowVisibility};
 
-pub const TABLE_CATALOG: &str = "table_catalog";
-pub const TABLE_SCHEMA: &str = "table_schema";
-pub const TABLE_NAME: &str = "table_name";
-pub const TABLE_TYPE: &str = "table_type";
-pub const VERSION: &str = "version";
-pub const ROW_FORMAT: &str = "row_format";
-pub const TABLE_ROWS: &str = "table_rows";
-pub const DATA_LENGTH: &str = "data_length";
-pub const INDEX_LENGTH: &str = "index_length";
-pub const MAX_DATA_LENGTH: &str = "max_data_length";
-pub const AVG_ROW_LENGTH: &str = "avg_row_length";
-pub const DATA_FREE: &str = "data_free";
-pub const AUTO_INCREMENT: &str = "auto_increment";
-pub const CREATE_TIME: &str = "create_time";
-pub const UPDATE_TIME: &str = "update_time";
-pub const CHECK_TIME: &str = "check_time";
-pub const TABLE_COLLATION: &str = "table_collation";
-pub const CHECKSUM: &str = "checksum";
-pub const CREATE_OPTIONS: &str = "create_options";
-pub const TABLE_COMMENT: &str = "table_comment";
-pub const MAX_INDEX_LENGTH: &str = "max_index_length";
-pub const TEMPORARY: &str = "temporary";
 const TABLE_ID: &str = "table_id";
-pub const ENGINE: &str = "engine";
 const INIT_CAPACITY: usize = 42;
 
 #[derive(Debug)]

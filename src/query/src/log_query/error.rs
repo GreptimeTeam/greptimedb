@@ -29,7 +29,7 @@ pub enum Error {
     Catalog {
         #[snafu(implicit)]
         location: Location,
-        source: catalog::error::Error,
+        source: catalog_api::error::Error,
     },
 
     #[snafu(display("Internal error during building DataFusion plan"))]

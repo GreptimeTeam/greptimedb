@@ -16,6 +16,7 @@ mod remote_publication;
 
 use std::collections::HashSet;
 use std::num::NonZeroU64;
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -57,6 +58,7 @@ use crate::region::options::{MergeMode, RegionOptions};
 use crate::region::version::VersionRef;
 use crate::region::{ManifestContext, RegionLeaderState, RegionRoleState};
 use crate::schedule::scheduler::LocalScheduler;
+use crate::series_index::SeriesIndexMergeRegion;
 use crate::sst::FormatType;
 use crate::sst::file::{
     FileFormat, FileHandle, FileMeta, RegionFileId, RowSequenceProvenance, UncommittedSsts,
@@ -112,19 +114,47 @@ impl From<VersionRef> for CompactionVersion {
     }
 }
 
+/// Shared manifest-backed region resources for compaction and series-index merge execution.
+#[derive(Clone)]
+pub struct CompactionRegionBase {
+    pub region_id: RegionId,
+    pub region_options: RegionOptions,
+    pub(crate) engine_config: Arc<MitoConfig>,
+    pub(crate) region_metadata: RegionMetadataRef,
+    /// Access layer to get the table path and path type.
+    pub access_layer: AccessLayerRef,
+    pub(crate) manifest_ctx: Arc<ManifestContext>,
+    pub(crate) plugins: Plugins,
+}
+
+impl CompactionRegionBase {
+    pub(crate) fn new(
+        region_id: RegionId,
+        region_options: RegionOptions,
+        engine_config: Arc<MitoConfig>,
+        region_metadata: RegionMetadataRef,
+        access_layer: AccessLayerRef,
+        manifest_ctx: Arc<ManifestContext>,
+        plugins: Plugins,
+    ) -> Self {
+        Self {
+            region_id,
+            region_options,
+            engine_config,
+            region_metadata,
+            access_layer,
+            manifest_ctx,
+            plugins,
+        }
+    }
+}
+
 /// CompactionRegion represents a region that needs to be compacted.
 /// It's the subset of MitoRegion.
 #[derive(Clone)]
 pub struct CompactionRegion {
-    pub region_id: RegionId,
-    pub region_options: RegionOptions,
-
-    pub(crate) engine_config: Arc<MitoConfig>,
-    pub(crate) region_metadata: RegionMetadataRef,
+    pub base: CompactionRegionBase,
     pub(crate) cache_manager: CacheManagerRef,
-    /// Access layer to get the table path and path type.
-    pub access_layer: AccessLayerRef,
-    pub(crate) manifest_ctx: Arc<ManifestContext>,
     pub(crate) current_version: CompactionVersion,
     pub(crate) file_purger: Option<Arc<LocalFilePurger>>,
     pub(crate) ttl: Option<TimeToLive>,
@@ -136,8 +166,20 @@ pub struct CompactionRegion {
     /// The parallel is inside this compaction task, not across different compaction tasks.
     /// It can be different windows of the same compaction task or something like this.
     pub max_parallelism: usize,
+}
 
-    pub(crate) plugins: Plugins,
+impl Deref for CompactionRegion {
+    type Target = CompactionRegionBase;
+
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
+}
+
+impl DerefMut for CompactionRegion {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.base
+    }
 }
 
 /// Execution resources for compaction, without a region-wide SST snapshot.
@@ -210,13 +252,16 @@ pub(crate) async fn test_compaction_region_in(
     Arc::make_mut(&mut metadata).region_id = RegionId::new(1, 1);
     let manifest_ctx = env.mock_manifest_context(metadata.clone()).await;
     CompactionRegion {
-        region_id: metadata.region_id,
-        region_options: RegionOptions::default(),
-        engine_config: Arc::new(MitoConfig::default()),
-        region_metadata: metadata.clone(),
+        base: CompactionRegionBase {
+            region_id: metadata.region_id,
+            region_options: RegionOptions::default(),
+            engine_config: Arc::new(MitoConfig::default()),
+            region_metadata: metadata.clone(),
+            access_layer: env.access_layer.clone(),
+            manifest_ctx,
+            plugins: Plugins::new(),
+        },
         cache_manager: Arc::new(CacheManager::default()),
-        access_layer: env.access_layer.clone(),
-        manifest_ctx,
         current_version: CompactionVersion {
             metadata: metadata.clone(),
             options: RegionOptions::default(),
@@ -228,7 +273,6 @@ pub(crate) async fn test_compaction_region_in(
         ttl: None,
         remote_publication: None,
         max_parallelism: 1,
-        plugins: Plugins::new(),
     }
 }
 
@@ -284,12 +328,16 @@ impl CompactionRegionOpener {
         })
     }
 
-    /// Opens a region without reinitializing or cleaning shared index resources.
-    pub async fn open(
+    /// Opens the access layer and manifest shared by region-opening entry points.
+    async fn open_manifest(
         &self,
         req: &OpenCompactionRegionRequest,
-        ttl_provider: Either<TimeToLive, SchemaMetadataManagerRef>,
-    ) -> Result<CompactionRegion> {
+    ) -> Result<(
+        AccessLayerRef,
+        RegionManifestManager,
+        RegionMetadataRef,
+        RegionOptions,
+    )> {
         let mito_config = &self.mito_config;
         let object_store = {
             let name = &req.region_options.storage;
@@ -338,6 +386,50 @@ impl CompactionRegionOpener {
         let mut region_options = req.region_options.clone();
         crate::region::opener::sanitize_region_options(&manifest, &mut region_options);
         let region_metadata = manifest.metadata.clone();
+        Ok((
+            access_layer,
+            manifest_manager,
+            region_metadata,
+            region_options,
+        ))
+    }
+
+    /// Opens a minimal target for one remote series-index merge without loading samples.
+    pub async fn open_series_index_merge(
+        &self,
+        req: &OpenCompactionRegionRequest,
+    ) -> Result<SeriesIndexMergeRegion> {
+        let (access_layer, manifest_manager, region_metadata, region_options) =
+            self.open_manifest(req).await?;
+        let hook: Option<RegionHookRef> = req.plugins.get();
+        let manifest_ctx = Arc::new(ManifestContext::new(
+            manifest_manager,
+            RegionRoleState::Leader(RegionLeaderState::Writable),
+            hook,
+            Default::default(),
+        ));
+        Ok(SeriesIndexMergeRegion::new(CompactionRegionBase::new(
+            req.region_id,
+            region_options,
+            self.mito_config.clone(),
+            region_metadata,
+            access_layer,
+            manifest_ctx,
+            req.plugins.clone(),
+        )))
+    }
+
+    /// Opens a region without reinitializing or cleaning shared index resources.
+    pub async fn open(
+        &self,
+        req: &OpenCompactionRegionRequest,
+        ttl_provider: Either<TimeToLive, SchemaMetadataManagerRef>,
+    ) -> Result<CompactionRegion> {
+        let mito_config = &self.mito_config;
+        let (access_layer, manifest_manager, region_metadata, region_options) =
+            self.open_manifest(req).await?;
+        let manifest = manifest_manager.manifest();
+        let compaction_time_window = manifest.compaction_time_window;
         let hook: Option<RegionHookRef> = req.plugins.get();
         let manifest_ctx = Arc::new(ManifestContext::new(
             manifest_manager,
@@ -365,7 +457,7 @@ impl CompactionRegionOpener {
                 // Remote execution uses an already picked output. A manifest-only
                 // opener cannot prove that a new LastNonNull pick is memtable-safe.
                 memtable_min_sequence: Some(0),
-                compaction_time_window: manifest.compaction_time_window,
+                compaction_time_window,
             }
         };
 
@@ -388,11 +480,17 @@ impl CompactionRegionOpener {
             }
         };
 
+        let base = CompactionRegionBase::new(
+            req.region_id,
+            region_options,
+            self.mito_config.clone(),
+            region_metadata,
+            access_layer,
+            manifest_ctx,
+            req.plugins.clone(),
+        );
         Ok(CompactionRegion {
-            region_id: req.region_id,
-            region_options: region_options.clone(),
-            engine_config: self.mito_config.clone(),
-            region_metadata: region_metadata.clone(),
+            base,
             // Lets the scan reuse the input footers read while planning the merge.
             cache_manager: Arc::new(
                 CacheManager::builder()
@@ -401,14 +499,11 @@ impl CompactionRegionOpener {
                     .disable_sst_meta_cache_on_write()
                     .build(),
             ),
-            access_layer,
-            manifest_ctx,
             current_version,
             file_purger: Some(file_purger),
             ttl: Some(ttl),
             remote_publication: None,
             max_parallelism: req.max_parallelism,
-            plugins: req.plugins.clone(),
         })
     }
 }
@@ -1958,22 +2053,24 @@ mod tests {
             files[0] = FileHandle::new(meta, Arc::new(NoopFilePurger));
         }
         let compaction_region = CompactionRegion {
-            region_id,
-            region_options: version.options.clone(),
-            engine_config: Arc::new(MitoConfig {
-                default_flat_format: flat_format,
-                ..Default::default()
-            }),
-            region_metadata: version.metadata.clone(),
+            base: CompactionRegionBase {
+                region_id,
+                region_options: version.options.clone(),
+                engine_config: Arc::new(MitoConfig {
+                    default_flat_format: flat_format,
+                    ..Default::default()
+                }),
+                region_metadata: version.metadata.clone(),
+                access_layer: region.access_layer.clone(),
+                manifest_ctx: region.manifest_ctx.clone(),
+                plugins: common_base::Plugins::new(),
+            },
             cache_manager: engine.cache_manager(),
-            access_layer: region.access_layer.clone(),
-            manifest_ctx: region.manifest_ctx.clone(),
             current_version: version.into(),
             file_purger: None,
             ttl: None,
             remote_publication: None,
             max_parallelism: 2,
-            plugins: common_base::Plugins::new(),
         };
         let puts = vec![files[0].clone(), files[2].clone()];
         let deletes = vec![files[1].clone()];

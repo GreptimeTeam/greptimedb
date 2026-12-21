@@ -171,6 +171,19 @@ pub fn sparse_key_size<'a>(labels: impl Iterator<Item = &'a str>) -> (usize, usi
     (bytes, count)
 }
 
+/// Order-preserving sparse key containing only the reserved series columns.
+pub fn encode_series_prefix(table_id: u32, tsid: u64) -> [u8; TAGS_START_OFFSET] {
+    let mut prefix = [0; TAGS_START_OFFSET];
+    let mut out = prefix.as_mut_slice();
+    out.put_u32(RESERVED_COLUMN_ID_TABLE_ID);
+    out.put_u8(1);
+    out.put_u32(table_id);
+    out.put_u32(RESERVED_COLUMN_ID_TSID);
+    out.put_u8(1);
+    out.put_u64(tsid);
+    prefix
+}
+
 /// Reads IDs from a sparse key whose encoding has already been established.
 pub fn read_prevalidated_series_ids(key: &[u8]) -> Option<(u32, u64)> {
     let prefix = key.first_chunk::<TAGS_START_OFFSET>()?;
@@ -459,13 +472,7 @@ impl SparsePrimaryKeyCodec {
 
     /// Encodes the given bytes into a [`SparseValues`].
     pub fn encode_internal(&self, table_id: u32, tsid: u64, buffer: &mut Vec<u8>) -> Result<()> {
-        buffer.reserve_exact(22);
-        buffer.put_u32(RESERVED_COLUMN_ID_TABLE_ID);
-        buffer.put_u8(1);
-        buffer.put_u32(table_id);
-        buffer.put_u32(RESERVED_COLUMN_ID_TSID);
-        buffer.put_u8(1);
-        buffer.put_u64(tsid);
+        buffer.extend_from_slice(&encode_series_prefix(table_id, tsid));
         Ok(())
     }
 
