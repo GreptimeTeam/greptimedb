@@ -43,7 +43,7 @@ use crate::go_sort;
 use crate::grid_series::{
     GridSeriesBuilder, LabelSet, METADATA_LABELS, external, label_set, merge_same_labelset,
 };
-use crate::map::validate_grid_series;
+use crate::map::{drop_metric_name, validate_grid_series};
 
 pub(crate) const BUCKET_LABEL: &str = "le";
 
@@ -326,8 +326,9 @@ pub enum NativeHistogramFunction {
 }
 
 /// Applies `function` to the native histogram samples of `series`; float samples are dropped and
-/// so is `__name__`. `None` when the series has no histogram sample. Series that share a label
-/// set once their names are dropped must then go through [`merge_same_labelset`].
+/// so are `__name__`, `__type__` and `__unit__`. `None` when the series has no histogram sample.
+/// Series that share a label set once these labels are dropped must then go through
+/// [`merge_same_labelset`].
 pub fn map_native_histogram(
     function: NativeHistogramFunction,
     schema: &Arc<SeriesSchema>,
@@ -351,10 +352,7 @@ pub fn map_native_histogram(
         }
         builder.push(point, &values)?;
     }
-    let mut metric = series.metric.clone();
-    // Prometheus `simpleHistogramFunc` drops only `__name__`, unlike `histogram_quantile`.
-    metric.remove("__name__");
-    builder.finish(metric)
+    builder.finish(drop_metric_name(&series.metric)?)
 }
 
 impl NativeHistogramFunction {

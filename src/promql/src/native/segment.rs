@@ -243,8 +243,7 @@ pub fn regional_placement(
             },
             // A label rewrite that writes a carried or metadata label can collapse two series onto
             // one canonical label set, so the canonical boundary that judges that overlap stays
-            // above it. A native histogram map drops only `__name__`; the key proof stays
-            // conservative.
+            // above it. Histogram maps drop metadata labels, so the remaining keys must be unique.
             NativeExpr::Map { input, op } => {
                 let child = child_placement(0);
                 if op
@@ -1935,8 +1934,7 @@ mod tests {
             );
         }
 
-        // A native histogram map drops only `__name__`; it still relies on the scan's conservative
-        // metadata-drop proof, and an unproved key still places the instant prefix below it.
+        // Without the metadata-drop proof, only the instant prefix below the map is safe.
         let histogram_map = NativeNode {
             expr: NativeExpr::Map {
                 input: Box::new(raw_selection),

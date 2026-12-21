@@ -8929,6 +8929,58 @@ fn a_ranking_above_the_final_gathers_the_state_it_ranks() {
     );
 }
 
+/// A `without` Final keys its groups by `__type__` and `__unit__` and drops them from its results,
+/// so groups apart only by them have to meet on one owner, where their shared label set is merged
+/// or refused instead of answered twice.
+#[test]
+fn a_without_final_routes_its_state_without_type_and_unit() {
+    let out = grid();
+    let group = Grouping::Without(Arc::new([Arc::from(HOST)]));
+    let state = NativeType::AggregateState(Arc::new(AggregateStateSchema {
+        group: group.clone(),
+        kind: AggregateStateKind::Sum,
+        components: Arc::from([StateComponent::Value, StateComponent::Compensation]),
+        accumulators: raw_schema().fields.clone(),
+        grid: Arc::clone(&out),
+    }));
+    let final_over_state = NativeNode {
+        expr: NativeExpr::Aggregate {
+            input: Box::new(NativeNode {
+                expr: NativeExpr::Input(BoundInput {
+                    output: state.clone(),
+                    source_index: 0,
+                    ordering: SeriesOrdering::Contiguous,
+                    time_unit: Default::default(),
+                }),
+                output: state,
+            }),
+            op: BoundAggregate {
+                kind: AggregateKind::Sum,
+                group,
+                stage: AggregateStage::Final,
+                field_kind: FieldKind::Float,
+            },
+        },
+        output: NativeType::Samples(Arc::new(SeriesSchema {
+            fields: raw_schema().fields.clone(),
+            eval_grid: Some(out),
+        })),
+    };
+    assert_eq!(
+        Some((
+            super::StateGroup::Grouped,
+            SeriesRouting::CanonicalLabelsExcept(
+                ["__type__", "__unit__"]
+                    .into_iter()
+                    .map(Arc::from)
+                    .collect::<Vec<_>>()
+                    .into()
+            )
+        )),
+        super::state_routing(&final_over_state)
+    );
+}
+
 #[test]
 fn histogram_final_replaces_incompatible_state_router() {
     for (group, old_width, target_width, required_width, old_policy, reuse) in [

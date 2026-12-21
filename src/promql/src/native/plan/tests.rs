@@ -2830,6 +2830,60 @@ fn count_values_reports_its_grouping_and_the_label_it_writes() {
     );
 }
 
+/// The planner reports what the kernel's Prometheus v0.317 `generateGroupingLabels` answers:
+/// `without` drops `__type__` and `__unit__` with the name, for an aggregate and `count_values`
+/// alike; `by` keeps the ones it names.
+#[test]
+fn a_without_grouping_reports_no_metadata_labels() {
+    let out = grid(0, 60_000, 4);
+    let source_tags = vec![
+        ["instance", "job", "__type__", "__unit__", "__name__"]
+            .map(String::from)
+            .to_vec(),
+    ];
+    let input = || Box::new(evaluated_field_input(0, Arc::clone(&out)));
+    let aggregate = |group| NativeNode {
+        expr: NativeExpr::Aggregate {
+            input: input(),
+            op: BoundAggregate {
+                kind: AggregateKind::Sum,
+                group,
+                stage: AggregateStage::Complete,
+                field_kind: FieldKind::Float,
+            },
+        },
+        output: evaluated(fields(1), Arc::clone(&out)),
+    };
+    let count_values = |group| NativeNode {
+        expr: NativeExpr::Vector {
+            input: input(),
+            op: BoundVectorOp::CountValues {
+                label: Arc::from("value"),
+                group,
+            },
+        },
+        output: evaluated(fields(1), Arc::clone(&out)),
+    };
+    let without_instance = || Grouping::Without(Arc::new([Arc::from("instance")]));
+    let tags = |names: &[&str]| Some(names.iter().map(|name| name.to_string()).collect());
+
+    assert_eq!(
+        tags(&["job"]),
+        fused_output_tags(&aggregate(without_instance()), &source_tags)
+    );
+    assert_eq!(
+        tags(&["__type__"]),
+        fused_output_tags(
+            &aggregate(Grouping::By(Arc::new([Arc::from("__type__")]))),
+            &source_tags
+        )
+    );
+    assert_eq!(
+        tags(&["job", "value"]),
+        fused_output_tags(&count_values(without_instance()), &source_tags)
+    );
+}
+
 #[test]
 fn a_merge_answers_one_series_per_set() {
     let out = grid(0, 60_000, 4);

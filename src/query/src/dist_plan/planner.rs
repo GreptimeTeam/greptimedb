@@ -52,6 +52,7 @@ use table::table::adapter::DfTableProviderAdapter;
 use table::table_name::TableName;
 
 use crate::dist_plan::PredicateExtractor;
+use crate::dist_plan::commutativity::requires_single_region_route;
 use crate::dist_plan::materialize_broadcast_join::MaterializeBroadcastJoin;
 use crate::dist_plan::materialize_exec::MaterializeExec;
 use crate::dist_plan::merge_scan::{
@@ -552,6 +553,11 @@ impl DistExtensionPlanner {
             .find_physical_table_route_with_id(table_info.table_id())
             .await
             .context(PartitionRuleManagerSnafu)?;
+        if requires_single_region_route(logical_plan)?
+            && !physical_route_single_region(physical_table_id, &physical_table_route.region_routes)
+        {
+            return Err(routes_changed_error(table_name));
+        }
         let all_regions = physical_table_route
             .region_routes
             .iter()
@@ -1090,6 +1096,14 @@ fn physical_regions_disjoint(
         }
     }
     true
+}
+
+/// Whether the complete physical route has exactly one region, which owns every row.
+fn physical_route_single_region(physical_table_id: TableId, routes: &[RegionRoute]) -> bool {
+    let [route] = routes else {
+        return false;
+    };
+    route.region.id.table_id() == physical_table_id
 }
 
 fn partition_column_types(table_info: &TableInfo) -> Vec<(String, ConcreteDataType)> {
