@@ -1156,17 +1156,26 @@ pub(crate) mod test_support {
         }
     }
 
-    /// Fails instead of producing rows, and counts every execution like [`CountingBuild`].
+    /// Emits `batches` and then fails, counting every execution like [`CountingBuild`].
     #[derive(Debug)]
     pub(crate) struct FailingBuild {
         schema: SchemaRef,
         properties: Arc<PlanProperties>,
         executions: Arc<AtomicUsize>,
+        batches: Vec<RecordBatch>,
         message: String,
     }
 
     impl FailingBuild {
         pub(crate) fn new(schema: SchemaRef, message: &str) -> (Arc<Self>, Arc<AtomicUsize>) {
+            Self::new_after_batches(schema, Vec::new(), message)
+        }
+
+        pub(crate) fn new_after_batches(
+            schema: SchemaRef,
+            batches: Vec<RecordBatch>,
+            message: &str,
+        ) -> (Arc<Self>, Arc<AtomicUsize>) {
             let executions = Arc::new(AtomicUsize::new(0));
             let build = Arc::new(Self {
                 properties: Arc::new(PlanProperties::new(
@@ -1177,6 +1186,7 @@ pub(crate) mod test_support {
                 )),
                 schema,
                 executions: executions.clone(),
+                batches,
                 message: message.to_string(),
             });
             (build, executions)
@@ -1226,10 +1236,12 @@ pub(crate) mod test_support {
             _context: Arc<TaskContext>,
         ) -> Result<SendableRecordBatchStream> {
             self.executions.fetch_add(1, Ordering::SeqCst);
-            let message = self.message.clone();
+            let mut items: Vec<Result<RecordBatch>> =
+                self.batches.iter().cloned().map(Ok).collect();
+            items.push(Err(DataFusionError::Execution(self.message.clone())));
             Ok(Box::pin(RecordBatchStreamAdapter::new(
                 self.schema.clone(),
-                futures::stream::once(async move { Err(DataFusionError::Execution(message)) }),
+                futures::stream::iter(items),
             )))
         }
     }
@@ -1972,99 +1984,11 @@ mod tests {
         assert!(batches.is_empty(), "an empty build side yields no rows");
     }
 
-    /// Yields its batches and then fails, so a test can assert what a failed stream never appends.
-    struct FailingAfterBatches {
-        schema: SchemaRef,
-        batches: Vec<RecordBatch>,
-        message: &'static str,
-        properties: Arc<PlanProperties>,
-    }
-
-    impl FailingAfterBatches {
-        fn new(schema: SchemaRef, batches: Vec<RecordBatch>, message: &'static str) -> Arc<Self> {
-            Arc::new(Self {
-                properties: Arc::new(PlanProperties::new(
-                    EquivalenceProperties::new(schema.clone()),
-                    Partitioning::UnknownPartitioning(1),
-                    EmissionType::Incremental,
-                    Boundedness::Bounded,
-                )),
-                schema,
-                batches,
-                message,
-            })
-        }
-    }
-
-    impl std::fmt::Debug for FailingAfterBatches {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("FailingAfterBatches").finish()
-        }
-    }
-
-    impl DisplayAs for FailingAfterBatches {
-        fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            write!(f, "FailingAfterBatches")
-        }
-    }
-
-    impl ExecutionPlan for FailingAfterBatches {
-        fn name(&self) -> &str {
-            "FailingAfterBatches"
-        }
-
-        fn properties(&self) -> &Arc<PlanProperties> {
-            &self.properties
-        }
-
-        fn schema(&self) -> SchemaRef {
-            self.schema.clone()
-        }
-
-        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-            vec![]
-        }
-
-        fn apply_expressions(
-            &self,
-            _f: &mut dyn FnMut(
-                &Arc<dyn datafusion_physical_expr::PhysicalExpr>,
-            ) -> Result<TreeNodeRecursion>,
-        ) -> Result<TreeNodeRecursion> {
-            Ok(TreeNodeRecursion::Continue)
-        }
-
-        fn with_new_children(
-            self: Arc<Self>,
-            _children: Vec<Arc<dyn ExecutionPlan>>,
-        ) -> Result<Arc<dyn ExecutionPlan>> {
-            Ok(self)
-        }
-
-        fn execute(
-            &self,
-            _partition: usize,
-            _context: Arc<TaskContext>,
-        ) -> Result<SendableRecordBatchStream> {
-            let mut items = self
-                .batches
-                .iter()
-                .cloned()
-                .map(Ok)
-                .collect::<Vec<Result<RecordBatch>>>();
-            items.push(Err(DataFusionError::Execution(self.message.to_string())));
-            Ok(Box::pin(RecordBatchStreamAdapter::new(
-                self.schema.clone(),
-                futures::stream::iter(items),
-            )))
-        }
-    }
-
     /// A failed probe stream must never append the unmatched build rows: only a successful global
     /// end of the probe stream finalizes the join.
     #[tokio::test]
     async fn preserved_build_join_never_finalizes_after_a_stream_error() {
-        let child = FailingAfterBatches::new(
+        let (child, _) = FailingBuild::new_after_batches(
             preserved_remote_schema(),
             vec![match_batch_of(&[(1, 10, 0, 100)])],
             "region stream failed",
