@@ -1750,6 +1750,19 @@ mod tests {
         let rows = &mut kvs.mutation.rows.as_mut().unwrap().rows;
         rows[0].values[4].value_data = Some(ValueData::BinaryValue(vec![0; 5]));
         assert_eq!(17, variable_bytes(&kvs));
+        // A nested value counts its encoded size.
+        let item = api::v1::Value {
+            value_data: Some(ValueData::StringValue("x".repeat(100))),
+        };
+        let list = api::v1::Value {
+            value_data: Some(ValueData::ListValue(api::v1::ListValue {
+                items: vec![item],
+            })),
+        };
+        let list_bytes = list.encoded_len();
+        assert!(list_bytes > 100);
+        kvs.mutation.rows.as_mut().unwrap().rows[1].values[4] = list;
+        assert_eq!(17 + list_bytes, variable_bytes(&kvs));
     }
 
     #[test]
