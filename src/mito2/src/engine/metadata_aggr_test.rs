@@ -4009,15 +4009,20 @@ async fn test_metadata_aggr_counts_term_postings() {
     .await
     .unwrap();
     let selection = input.term_selection.unwrap();
-    assert_eq!(selection.proven.files.len(), 3);
+    assert_eq!(selection.proven.seq().files.len(), 3);
     assert!(
-        !selection.proven.read_cols.column_ids().contains(&text_id),
+        !selection
+            .proven
+            .seq()
+            .read_cols
+            .column_ids()
+            .contains(&text_id),
         "{:?}",
-        selection.proven.read_cols.column_ids()
+        selection.proven.seq().read_cols.column_ids()
     );
     assert!(input.read_cols.column_ids().contains(&text_id));
     let Some(crate::read::scan_region::aggr::TermRole::Proven(decision)) =
-        &selection.proven.term_role
+        &selection.proven.seq().term_role
     else {
         unreachable!()
     };
@@ -4054,22 +4059,28 @@ async fn test_metadata_aggr_counts_term_postings() {
     let [remaining] = split.remaining_file_indices[..] else {
         unreachable!("{:?}", split.remaining_file_indices)
     };
-    let selection = split.term_selection.unwrap();
+    let crate::read::scan_region::SplitResidual::Selection(selection) = split.residual else {
+        unreachable!()
+    };
     let file_id = |file: &crate::sst::file::FileHandle| file.file_id();
     assert_eq!(
         selection
             .proven
+            .seq()
             .files
             .iter()
             .map(file_id)
             .collect::<Vec<_>>(),
         vec![input.files[remaining].file_id()]
     );
-    let crate::read::scan_region::ResidualInput::Seq(residual) = &selection.residual else {
-        unreachable!()
-    };
     assert_eq!(
-        residual.files.iter().map(file_id).collect::<Vec<_>>(),
+        selection
+            .residual
+            .seq()
+            .files
+            .iter()
+            .map(file_id)
+            .collect::<Vec<_>>(),
         vec![input.files[remaining].file_id()]
     );
 }
@@ -4231,7 +4242,7 @@ async fn test_metadata_aggr_phrase_in_mixed_files() {
     .unwrap();
     let selection = input.term_selection.unwrap();
     let Some(crate::read::scan_region::aggr::TermRole::Proven(decision)) =
-        &selection.proven.term_role
+        &selection.proven.seq().term_role
     else {
         unreachable!()
     };
@@ -4449,7 +4460,7 @@ async fn test_term_selection_keeps_failed_file_residual() {
     let input = scan_region().scan_input().await.unwrap();
     let selection = input.term_selection.unwrap();
     let Some(crate::read::scan_region::aggr::TermRole::Proven(decision)) =
-        &selection.proven.term_role
+        &selection.proven.seq().term_role
     else {
         unreachable!()
     };

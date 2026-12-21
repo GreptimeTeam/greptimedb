@@ -75,11 +75,17 @@ pub(crate) struct StatisticsSplitPlan {
     /// Indexes into `ScanInput::files` of the other files intersecting the query
     /// time range. Memtable ranges always stay in the residual scan.
     pub(crate) remaining_file_indices: Vec<usize>,
-    /// Term selection of the residual scan, over the remaining files only.
-    pub(crate) term_selection: Option<Box<TermSelectionPlan>>,
-    /// The residual prepared for an unordered scan, when the region allows
-    /// one and the residual holds no term selection.
-    pub(crate) unordered_residual: Option<Box<StreamContext>>,
+    pub(crate) residual: SplitResidual,
+}
+
+/// How the residual of a [StatisticsSplitPlan] reads the remaining sources.
+pub(crate) enum SplitResidual {
+    /// By a seq scan built from the scan that holds the split.
+    Remaining,
+    /// By a seq scan that splits them again by a term selection.
+    Selection(Box<TermSelectionPlan>),
+    /// By an unordered scan, when the region allows one.
+    Unordered(Box<StreamContext>),
 }
 
 /// Classifies sources once. Candidates whose footers are read verify physical
@@ -507,8 +513,7 @@ fn resolve(
     Some(MetadataAggr::Split(StatisticsSplitPlan {
         stats,
         remaining_file_indices: classification.remaining,
-        term_selection: None,
-        unordered_residual: None,
+        residual: SplitResidual::Remaining,
     }))
 }
 
@@ -1003,8 +1008,8 @@ impl TermFormula {
         if self.clauses.is_empty() || !column.column_schema.data_type.is_string() {
             return None;
         }
-        // Only lowered native postings can count, and counting forces a
-        // sequential scan, so don't ask for it without them.
+        // Only lowered native postings can count, and counting moves the scan
+        // onto the split path, so don't ask for it without them.
         let options = column.column_schema.fulltext_options().ok()??;
         let has_phrase = self
             .clauses

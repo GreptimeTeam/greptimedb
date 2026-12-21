@@ -32,6 +32,7 @@ use futures::{Stream, StreamExt};
 use prometheus::IntGauge;
 use smallvec::SmallVec;
 use snafu::ResultExt;
+use store_api::region_engine::ScannerProperties;
 use store_api::storage::{RegionId, SequenceRange, TimeSeriesRowSelector};
 
 use crate::cache::range_cache::RangeCacheMetricsReport;
@@ -1810,6 +1811,22 @@ pub(crate) fn split_record_batch(record_batch: RecordBatch, batches: &mut VecDeq
         let rows_in_batch = end - start;
         batches.push_back(record_batch.slice(start, rows_in_batch));
     }
+}
+
+/// Returns `part`'s properties as a scan of some sources of a scan with
+/// `properties`.
+pub(crate) fn part_properties(
+    properties: &ScannerProperties,
+    part: ScannerProperties,
+) -> ScannerProperties {
+    let mut part = part
+        .with_total_rows_is_exact(false)
+        .with_metadata_aggr_stats(None);
+    part.set_logical_region(properties.is_logical_region());
+    if let Some(region_id) = properties.query_load_region_id() {
+        part.set_query_load_region_id(region_id);
+    }
+    part
 }
 
 #[cfg(test)]

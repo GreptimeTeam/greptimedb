@@ -881,6 +881,10 @@ async fn test_fulltext_term_selection_disabled() {
 /// filters must return the rows of the same table without an index, with
 /// rows coming from files the postings prove, an unindexed file and
 /// memtables.
+fn is_scan(line: &str) -> bool {
+    line.contains("SeqScan:") || line.contains("UnorderedScan:")
+}
+
 async fn check_fulltext_term_selection(frontend: &Instance) {
     for (table, indexed) in [("ft_sel", true), ("ft_sel_truth", false)] {
         let skipping = if indexed {
@@ -1061,7 +1065,7 @@ async fn check_fulltext_term_selection(frontend: &Instance) {
         // The proven scan reads neither the text column nor the term filters.
         let text_free_scan = plan
             .lines()
-            .any(|line| line.contains("SeqScan:") && !line.contains("msg"));
+            .any(|line| is_scan(line) && !line.contains("msg"));
         assert_eq!(text_free_scan, selected, "{sql}: {plan}");
     }
 
@@ -1079,7 +1083,7 @@ async fn check_fulltext_term_selection(frontend: &Instance) {
     .await;
     let proven_scans: Vec<_> = plan
         .lines()
-        .filter(|line| line.contains("SeqScan:") && !line.contains("msg"))
+        .filter(|line| is_scan(line) && !line.contains("msg"))
         .collect();
     // The proven terms aren't looked up again for pruning.
     assert!(

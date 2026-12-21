@@ -47,12 +47,13 @@ use crate::read::range::RangeMeta;
 use crate::read::range_cache::{CachedRangeReader, build_range_cache_key, may_cache_range_results};
 use crate::read::read_ahead::read_ahead_enabled;
 use crate::read::scan_region::{
-    ResidualInput, ScanInput, StatisticsSplitPlan, StreamContext, TermSelectionPlan,
+    PartInput, ScanInput, SplitResidual, StatisticsSplitPlan, StreamContext, TermSelectionPlan,
 };
 use crate::read::scan_util::{
     BATCH_SIZE_THRESHOLD, MIN_COMPACTION_SPLIT_ROWS, PartitionMetrics, PartitionMetricsList,
-    SplitRecordBatchStream, compute_parallel_channel_size, prepare_flat_mem_stream,
-    scan_flat_file_ranges, scan_flat_mem_ranges, should_split_flat_batches_for_merge,
+    SplitRecordBatchStream, compute_parallel_channel_size, part_properties,
+    prepare_flat_mem_stream, scan_flat_file_ranges, scan_flat_mem_ranges,
+    should_split_flat_batches_for_merge,
 };
 use crate::read::stream::{ConvertBatchStream, ScanBatch, ScanBatchStream, spawn_compact_stream};
 use crate::read::unordered_scan::UnorderedScan;
@@ -156,14 +157,13 @@ impl SeqScan {
         properties: &ScannerProperties,
         plan: TermSelectionPlan,
     ) -> TermSelection {
+        let part = |input| match input {
+            PartInput::Seq(input) => Self::part_of(properties, Self::new(input)),
+            PartInput::Unordered(stream_ctx) => UnorderedScan::part_of(properties, *stream_ctx),
+        };
         TermSelection {
-            proven: Self::part_of(properties, Self::new(plan.proven)),
-            residual: match plan.residual {
-                ResidualInput::Seq(input) => Self::part_of(properties, Self::new(input)),
-                ResidualInput::Unordered(stream_ctx) => {
-                    UnorderedScan::part_of(properties, *stream_ctx)
-                }
-            },
+            proven: part(plan.proven),
+            residual: part(plan.residual),
         }
     }
 
@@ -758,21 +758,25 @@ impl RegionScanner for SeqScan {
         if self.properties.distinguish_partition_range {
             return None;
         }
-        let plan = self.statistics_split.as_mut()?;
-        if let Some(stream_ctx) = plan.unordered_residual.take() {
-            let stats = self.statistics_split.take()?.stats;
-            return Some(StatisticsSplit {
-                stats,
-                residual: UnorderedScan::part_of(&self.properties, *stream_ctx),
-            });
-        }
-        let mut residual =
-            self.residual_scanner(&self.statistics_split.as_ref()?.remaining_file_indices)?;
         let plan = self.statistics_split.take()?;
-        residual.term_selection = plan.term_selection;
+        let residual = match plan.residual {
+            SplitResidual::Unordered(stream_ctx) => {
+                UnorderedScan::part_of(&self.properties, *stream_ctx)
+            }
+            residual => {
+                let Some(mut scan) = self.residual_scanner(&plan.remaining_file_indices) else {
+                    self.statistics_split = Some(StatisticsSplitPlan { residual, ..plan });
+                    return None;
+                };
+                if let SplitResidual::Selection(selection) = residual {
+                    scan.term_selection = Some(selection);
+                }
+                self.as_part(scan)
+            }
+        };
         Some(StatisticsSplit {
             stats: plan.stats,
-            residual: self.as_part(residual),
+            residual,
         })
     }
 
@@ -1056,22 +1060,6 @@ pub(crate) async fn build_flat_sources(
     }
 
     Ok(split_batch_size)
-}
-
-/// Returns `part`'s properties as a scan of some sources of a scan with
-/// `properties`.
-pub(crate) fn part_properties(
-    properties: &ScannerProperties,
-    part: ScannerProperties,
-) -> ScannerProperties {
-    let mut part = part
-        .with_total_rows_is_exact(false)
-        .with_metadata_aggr_stats(None);
-    part.set_logical_region(properties.is_logical_region());
-    if let Some(region_id) = properties.query_load_region_id() {
-        part.set_query_load_region_id(region_id);
-    }
-    part
 }
 
 #[cfg(test)]

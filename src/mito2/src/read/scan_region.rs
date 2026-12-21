@@ -16,9 +16,9 @@
 
 pub(crate) mod aggr;
 pub(crate) mod bounds;
-pub(crate) use aggr::StatisticsSplitPlan;
 #[cfg(any(test, feature = "test", feature = "testing"))]
 pub use aggr::overlap as metadata_aggr_overlap;
+pub(crate) use aggr::{SplitResidual, StatisticsSplitPlan};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -464,7 +464,7 @@ impl ScanRegion {
                 let stream_ctx = unordered_stream_ctx(input, keep_fixed_columns).await;
                 return Ok(Box::new(UnorderedScan::new(stream_ctx)));
             }
-            prepare_unordered_residuals(&mut input, keep_fixed_columns).await;
+            prepare_unordered_parts(&mut input, keep_fixed_columns).await;
             Ok(Box::new(SeqScan::new(input)))
         } else {
             self.seq_scan().await.map(|scanner| Box::new(scanner) as _)
@@ -504,7 +504,7 @@ impl ScanRegion {
     /// Returns true if the region can use unordered scan for current request.
     fn use_unordered_scan(&self) -> bool {
         // Term postings that may count or select rows need a seq scan to
-        // split the scan; its residual parts are still unordered scans.
+        // split the scan; the parts it reads are still unordered scans.
         self.allows_unordered_scan()
             && !(self.experimental_metadata_aggr
                 && (aggr::term_column(&self.version.metadata, &self.request).is_some()
@@ -773,13 +773,16 @@ impl ScanRegion {
                         .iter()
                         .map(|&index| input.files[index].clone())
                         .collect();
-                    split.term_selection = input
-                        .with_sources(files, input.memtables.clone())
-                        .and_then(|remaining| {
-                            let decision = aggr::TermDecision::new(&remaining, &self.request)?;
-                            TermSelectionPlan::new(&remaining, Arc::new(decision), reader)
-                        })
-                        .map(Box::new);
+                    if let Some(plan) =
+                        input
+                            .with_sources(files, input.memtables.clone())
+                            .and_then(|remaining| {
+                                let decision = aggr::TermDecision::new(&remaining, &self.request)?;
+                                TermSelectionPlan::new(&remaining, Arc::new(decision), reader)
+                            })
+                    {
+                        split.residual = SplitResidual::Selection(Box::new(plan));
+                    }
                     input.statistics_split = Some(split);
                 }
                 None => {
@@ -1143,17 +1146,36 @@ fn time_range_covers_file(time_range: Option<&TimestampRange>, file: &FileHandle
 /// file, so the parts read disjoint files whose union is every source.
 pub(crate) struct TermSelectionPlan {
     /// Input of the files that may be proven.
-    pub(crate) proven: ScanInput,
+    pub(crate) proven: PartInput,
     /// Every source, skipping the files that turn out proven.
-    pub(crate) residual: ResidualInput,
+    pub(crate) residual: PartInput,
 }
 
-/// Sources a residual part of a split scan reads.
-pub(crate) enum ResidualInput {
+/// Sources a part of a split scan reads.
+pub(crate) enum PartInput {
     /// Read by a seq scan.
     Seq(ScanInput),
     /// Read by an unordered scan.
     Unordered(Box<StreamContext>),
+}
+
+impl PartInput {
+    async fn into_unordered(self, keep_fixed_columns: bool) -> Self {
+        match self {
+            PartInput::Seq(input) => PartInput::Unordered(Box::new(
+                unordered_stream_ctx(input, keep_fixed_columns).await,
+            )),
+            unordered => unordered,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seq(&self) -> &ScanInput {
+        match self {
+            PartInput::Seq(input) => input,
+            PartInput::Unordered(_) => panic!("not a seq scan part"),
+        }
+    }
 }
 
 /// How the files of a [TermSelectionPlan] whose rows postings prove are read.
@@ -1189,22 +1211,16 @@ impl TermSelectionPlan {
             part.distribution = None;
         }
         Some(Self {
-            proven,
-            residual: ResidualInput::Seq(residual),
+            proven: PartInput::Seq(proven),
+            residual: PartInput::Seq(residual),
         })
     }
 
-    /// Reads the residual with an unordered scan.
+    /// Reads both parts with unordered scans: neither keeps an order.
     async fn into_unordered(self: Box<Self>, keep_fixed_columns: bool) -> Box<Self> {
-        let residual = match self.residual {
-            ResidualInput::Seq(input) => ResidualInput::Unordered(Box::new(
-                unordered_stream_ctx(input, keep_fixed_columns).await,
-            )),
-            unordered => unordered,
-        };
         Box::new(Self {
-            proven: self.proven,
-            residual,
+            proven: self.proven.into_unordered(keep_fixed_columns).await,
+            residual: self.residual.into_unordered(keep_fixed_columns).await,
         })
     }
 }
@@ -1227,29 +1243,33 @@ async fn unordered_stream_ctx(mut input: ScanInput, keep_fixed_columns: bool) ->
 
 /// Prepares the parts of `input`'s splits that scan sources as unordered
 /// scans. A residual that holds its own term selection stays a seq scan, as
-/// only a seq scan carries the split; its own residual becomes unordered.
-async fn prepare_unordered_residuals(input: &mut ScanInput, keep_fixed_columns: bool) {
+/// only a seq scan carries the split; the parts of that selection become
+/// unordered.
+async fn prepare_unordered_parts(input: &mut ScanInput, keep_fixed_columns: bool) {
     if let Some(plan) = input.term_selection.take() {
         input.term_selection = Some(plan.into_unordered(keep_fixed_columns).await);
     }
     let Some(mut split) = input.statistics_split.take() else {
         return;
     };
-    match split.term_selection.take() {
-        Some(plan) => split.term_selection = Some(plan.into_unordered(keep_fixed_columns).await),
-        None => {
+    split.residual = match std::mem::replace(&mut split.residual, SplitResidual::Remaining) {
+        SplitResidual::Selection(plan) => {
+            SplitResidual::Selection(plan.into_unordered(keep_fixed_columns).await)
+        }
+        residual => {
             let files = split
                 .remaining_file_indices
                 .iter()
                 .map(|&index| input.files[index].clone())
                 .collect();
-            if let Some(residual) = input.with_sources(files, input.memtables.clone()) {
-                split.unordered_residual = Some(Box::new(
-                    unordered_stream_ctx(residual, keep_fixed_columns).await,
-                ));
+            match input.with_sources(files, input.memtables.clone()) {
+                Some(remaining) => SplitResidual::Unordered(Box::new(
+                    unordered_stream_ctx(remaining, keep_fixed_columns).await,
+                )),
+                None => residual,
             }
         }
-    }
+    };
     input.statistics_split = Some(split);
 }
 

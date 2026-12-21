@@ -41,10 +41,9 @@ use crate::read::read_ahead::read_ahead_enabled;
 use crate::read::scan_region::ScanInput;
 use crate::read::scan_region::StreamContext;
 use crate::read::scan_util::{
-    PartitionMetrics, PartitionMetricsList, prepare_flat_mem_stream, scan_flat_file_ranges,
-    scan_flat_mem_ranges,
+    PartitionMetrics, PartitionMetricsList, part_properties, prepare_flat_mem_stream,
+    scan_flat_file_ranges, scan_flat_mem_ranges,
 };
-use crate::read::seq_scan::part_properties;
 use crate::read::stream::{ConvertBatchStream, ScanBatch, ScanBatchStream};
 use crate::read::{ScannerMetrics, scan_util};
 
