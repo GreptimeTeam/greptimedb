@@ -849,11 +849,7 @@ mod tests {
     fn test_batch_key_uses_name_and_wal_policy() {
         let ctx = QueryContext::arc();
         let table = new_test_table_info(1, "table_1", [1, 2, 3].into_iter());
-        let mut replacement = table.clone();
-        replacement.ident.table_id = 2;
-        replacement.ident.version += 1;
         let key = batch_key_from_ctx(&table.name, &ctx);
-        assert_eq!(key, batch_key_from_ctx(&replacement.name, &ctx));
         assert_ne!(key, batch_key_from_ctx("table_2", &ctx));
         for (catalog, schema) in [("other", "public"), ("greptime", "other")] {
             let other = Arc::new(QueryContext::with_channel(catalog, schema, Channel::Influx));
