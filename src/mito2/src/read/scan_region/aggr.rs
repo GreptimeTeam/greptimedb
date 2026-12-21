@@ -191,7 +191,7 @@ async fn count_term_rows(
             let count = match applier {
                 Some(applier) if file.meta_ref().fulltext_index_available() => {
                     let file_id = file.file_id();
-                    let count = applier.exact_term_count(
+                    let rows = applier.exact_term_rows(
                         file.index_id(),
                         Some(file.meta_ref().index_file_size()),
                         file.num_rows(),
@@ -200,10 +200,13 @@ async fn count_term_rows(
                         &negatives,
                     );
                     async move {
-                        count.await.unwrap_or_else(|err| {
-                            warn!(err; "Failed to count term postings of {file_id}");
-                            None
-                        })
+                        match rows.await {
+                            Ok(rows) => rows.map(|rows| rows.len()),
+                            Err(err) => {
+                                warn!(err; "Failed to count term postings of {file_id}");
+                                None
+                            }
+                        }
                     }
                     .boxed()
                 }
