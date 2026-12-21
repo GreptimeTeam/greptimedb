@@ -16,6 +16,7 @@ use std::fmt::{Display, Formatter};
 use std::hash::{DefaultHasher, Hasher};
 use std::sync::Arc;
 
+use common_query::logical_plan::RemoteDynFilterProducerId;
 use datafusion_common::{DataFusionError, Result};
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_proto::physical_plan::DefaultPhysicalExtensionCodec;
@@ -32,24 +33,6 @@ impl FilterFingerprint {
 }
 
 impl Display for FilterFingerprint {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:016x}", self.0)
-    }
-}
-
-/// Query-local identity for one remote dynamic filter producer.
-///
-/// Distinguishes independent producers(MergeScan node) that may share ordinals and child fingerprints.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RemoteDynFilterProducerId(u64);
-
-impl RemoteDynFilterProducerId {
-    pub fn new(value: u64) -> Self {
-        Self(value)
-    }
-}
-
-impl Display for RemoteDynFilterProducerId {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:016x}", self.0)
     }

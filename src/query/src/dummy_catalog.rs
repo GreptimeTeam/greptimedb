@@ -21,8 +21,8 @@ use std::sync::{Arc, Mutex};
 
 use api::v1::SemanticType;
 use async_trait::async_trait;
-use catalog::error::Result as CatalogResult;
-use catalog::{CatalogManager, CatalogManagerRef};
+use catalog_api::error::Result as CatalogResult;
+use catalog_api::{CatalogManager, CatalogManagerRef};
 use common_catalog::consts::FILE_ENGINE;
 use common_catalog::consts::RELATIONAL_ENGINE;
 use common_recordbatch::OrderOption;

@@ -97,7 +97,8 @@ pub struct TableBatch {
 ///   TSID and sparse primary-key encoding.
 /// - `SmallVec<[usize; 3]>`: indices of columns copied into the physical batch
 ///   after `__primary_key`, ordered as `[greptime_timestamp, greptime_value,
-///   partition_tag_columns...]`.
+///   partition_tag_columns...]`. Partition tags stay in the payload so routing
+///   can be rebuilt after a repartition.
 pub(in crate::batcher::logical_table) fn columns_taxonomy(
     batch_schema: &Arc<ArrowSchema>,
     table_name: &str,
