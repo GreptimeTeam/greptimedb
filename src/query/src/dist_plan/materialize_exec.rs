@@ -2095,6 +2095,68 @@ mod tests {
         assert_eq!(1, execution_count(&executions));
     }
 
+    #[tokio::test]
+    async fn preserved_build_join_dropping_before_global_eof_releases_the_matched_bitmap() {
+        let build = build_batch_of(&[(1, 10), (2, 20)]);
+        let held = {
+            let (measured, _) = preserved_materialize(vec![build.clone()]);
+            counted_memory(&measured.materialize(context()).await.unwrap())
+        };
+        let bitmap_bytes = 2usize.div_ceil(8);
+
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(held + bitmap_bytes)))
+            .build()
+            .unwrap();
+        let pool = runtime.memory_pool.clone();
+        let context = Arc::new(TaskContext::default().with_runtime(Arc::new(runtime)));
+
+        let (child, dropped) = PendingBuild::new(
+            vec![match_batch_of(&[(1, 10, 0, 1001)])],
+            preserved_remote_schema(),
+        );
+        let (materialize, executions) = preserved_materialize(vec![build]);
+        let exec = PreservedBuildJoinExec::new(child, preserved_output_schema(), 2, materialize);
+
+        let mut stream = exec.execute(0, context).unwrap();
+        let matched = stream
+            .next()
+            .await
+            .expect("the matched probe batch")
+            .expect("the matched probe batch");
+        assert_eq!(
+            1,
+            matched.num_rows(),
+            "only the matched probe row streams before global EOF"
+        );
+        assert_eq!(1, execution_count(&executions));
+        assert_eq!(
+            held + bitmap_bytes,
+            pool.reserved(),
+            "the materialized build and the matched bitmap are charged"
+        );
+
+        let mut next = stream.next();
+        assert!(
+            futures::poll!(&mut next).is_pending(),
+            "the probe input is pending before its global end"
+        );
+        drop(next);
+        assert_eq!(0, dropped.load(Ordering::SeqCst));
+
+        drop(stream);
+        assert_eq!(
+            1,
+            dropped.load(Ordering::SeqCst),
+            "the pending probe input is dropped with the output stream"
+        );
+        assert_eq!(
+            held,
+            pool.reserved(),
+            "dropping the stream before global EOF releases the matched bitmap"
+        );
+    }
+
     /// A failed build side is reported before any row, and it never appends unmatched rows either.
     #[tokio::test]
     async fn preserved_build_join_reports_a_build_error_without_rows() {

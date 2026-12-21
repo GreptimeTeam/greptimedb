@@ -1986,6 +1986,7 @@ mod tests {
 
     use super::*;
     use crate::dist_plan::DynFilterRegistryManager;
+    use crate::dist_plan::materialize_exec::PreservedBuildJoinExec;
     use crate::dist_plan::materialize_exec::test_support::CountingBuild;
     use crate::dist_plan::materialized_input::find_slot;
     use crate::options::{QueryOptions, with_bulk_once_scans};
@@ -2585,6 +2586,111 @@ mod tests {
         assert!(
             exec.broadcast.as_ref().unwrap().prepared.get().is_none(),
             "the empty stage must not encode the remote join"
+        );
+    }
+
+    #[tokio::test]
+    async fn preserved_build_join_emits_every_build_row_when_probe_routes_are_empty() {
+        let build_schema = int64_schema(&["b_id", "b_key"]);
+        let output_schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new("b_id", ConcreteDataType::int64_datatype(), false),
+            ColumnSchema::new("b_key", ConcreteDataType::int64_datatype(), false),
+            ColumnSchema::new("p_id", ConcreteDataType::int64_datatype(), true),
+        ]));
+        let remote_schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new("b_id", ConcreteDataType::int64_datatype(), false),
+            ColumnSchema::new("b_key", ConcreteDataType::int64_datatype(), false),
+            ColumnSchema::new(
+                "__occurrence_id",
+                ConcreteDataType::uint64_datatype(),
+                false,
+            ),
+            ColumnSchema::new("p_id", ConcreteDataType::int64_datatype(), true),
+        ]));
+        let remote_plan = MaterializedInput::new(
+            Arc::new(DFSchema::try_from(remote_schema.arrow_schema().as_ref().clone()).unwrap()),
+            Vec::new(),
+        )
+        .into_logical_plan();
+        let build_batch = record_batch(
+            build_schema.clone(),
+            vec![
+                Arc::new(Int64Vector::from_slice([10, 20])) as _,
+                Arc::new(Int64Vector::from_slice([100, 200])) as _,
+            ],
+        );
+        let (build, executions) = CountingBuild::new(
+            vec![build_batch.into_df_record_batch()],
+            build_schema.arrow_schema().clone(),
+        );
+        let materialize = Arc::new(MaterializeExec::new_with_occurrence_id(
+            build,
+            Field::new("__occurrence_id", TestArrowDataType::UInt64, false),
+        ));
+        let handler = Arc::new(TestRegionQueryHandler::new(vec![]));
+        let merge_scan_exec = Arc::new(
+            MergeScanExec::new(
+                &SessionStateBuilder::new().build(),
+                TableName::new("catalog", "schema", "table"),
+                Vec::new(),
+                remote_plan,
+                remote_schema.arrow_schema().as_ref(),
+                handler.clone(),
+                QueryContext::arc(),
+                2,
+                None,
+                false,
+            )
+            .unwrap()
+            .with_broadcast(MergeScanBroadcast::new(Arc::clone(&materialize))),
+        );
+        let merge_scan: Arc<dyn ExecutionPlan> = merge_scan_exec.clone();
+        let exec = PreservedBuildJoinExec::new(
+            merge_scan,
+            output_schema.arrow_schema().clone(),
+            2,
+            Arc::clone(&materialize),
+        );
+
+        let batches = exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            1,
+            executions.load(Ordering::SeqCst),
+            "the shared materialization evaluates the build side exactly once"
+        );
+        let expected = DfRecordBatch::try_new(
+            output_schema.arrow_schema().clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![10, 20])) as _,
+                Arc::new(Int64Array::from(vec![100, 200])) as _,
+                Arc::new(Int64Array::from(vec![None::<i64>, None])) as _,
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            vec![expected],
+            batches,
+            "every build row is emitted unmatched exactly once"
+        );
+        assert!(
+            handler.requests.lock().unwrap().is_empty(),
+            "empty probe routes dispatch no region request"
+        );
+        assert!(
+            merge_scan_exec
+                .broadcast
+                .as_ref()
+                .unwrap()
+                .prepared
+                .get()
+                .is_none(),
+            "the inner merge stage keeps skipping encoding with no probe region"
         );
     }
 
