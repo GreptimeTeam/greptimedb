@@ -3852,10 +3852,9 @@ async fn install_series_partition(
     });
     region
         .manifest_ctx
-        .update_manifest(
+        .update_committed(
             LeaderState::NORMAL,
             RegionMetaActionList::with_action(change),
-            false,
         )
         .await
         .unwrap();

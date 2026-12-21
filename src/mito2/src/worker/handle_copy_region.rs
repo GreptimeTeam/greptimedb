@@ -321,7 +321,7 @@ impl<S> RegionWorkerLoop<S> {
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
         let version = region
             .manifest_ctx
-            .update_manifest(LeaderState::NORMAL, action_list, false)
+            .update_committed(LeaderState::NORMAL, action_list)
             .await?;
         info!(
             "Successfully update manifest version to {version}, region: {target_region_id}, reason: CopyRegionFrom"

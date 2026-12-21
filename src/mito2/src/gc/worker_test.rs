@@ -318,7 +318,7 @@ async fn test_gc_reclaims_obsolete_index_after_readers_and_linger_release(
     for meta in [env.meta.clone(), current_meta] {
         env.region
             .manifest_ctx
-            .update_manifest(
+            .update_committed(
                 LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
                     files_to_add: vec![meta.into()],
@@ -330,7 +330,6 @@ async fn test_gc_reclaims_obsolete_index_after_readers_and_linger_release(
                     committed_sequence: None,
                     ..Default::default()
                 })),
-                false,
             )
             .await
             .unwrap();
