@@ -17,6 +17,7 @@ use std::sync::Arc;
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
 use common_query::{Output, OutputData};
+use datatypes::arrow::array::AsArray;
 use frontend::instance::Instance;
 use servers::query_handler::sql::SqlQueryHandler;
 use session::context::QueryContext;
@@ -59,100 +60,12 @@ async fn recreate_table_from_show_create(
         );
     };
     let batch = batches.iter().next().unwrap();
-    let ddl = datatypes::vectors::Helper::try_into_vector(batch.column(1))
+    let ddl = batch
+        .column_by_name("Create Table")
         .unwrap()
-        .get(0)
-        .as_string()
-        .unwrap();
-    sql_in_db(instance, dst_db, &ddl).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn test_ssts_manifest_time_range_covers_delete_tombstones() {
-    common_telemetry::init_default_ut_logging();
-
-    let standalone = GreptimeDbStandaloneBuilder::new("ssts_manifest_delete_tombstones")
-        .build()
-        .await;
-    let instance = standalone.fe_instance();
-
-    execute_sql(
-        instance,
-        "CREATE TABLE tombstone_ts (k STRING PRIMARY KEY, v INT, ts TIMESTAMP TIME INDEX) \
-         WITH ('compaction.type' = 'twcs', 'compaction.twcs.trigger_file_num' = '100')",
-    )
-    .await;
-
-    execute_sql(
-        instance,
-        "INSERT INTO tombstone_ts VALUES ('a', 1, 2000), ('a', 2, 5000), ('a', 3, 20000)",
-    )
-    .await;
-    execute_sql(instance, "ADMIN FLUSH_TABLE('tombstone_ts')").await;
-
-    // Mixed memtable: puts at 10s, 11s + earlier delete tombstone at 2s.
-    execute_sql(
-        instance,
-        "INSERT INTO tombstone_ts VALUES ('a', 4, 10000), ('a', 5, 11000)",
-    )
-    .await;
-    execute_sql(
-        instance,
-        "DELETE FROM tombstone_ts WHERE k = 'a' AND ts = 2000",
-    )
-    .await;
-    execute_sql(instance, "ADMIN FLUSH_TABLE('tombstone_ts')").await;
-
-    // Mixed memtable: put at 12s + later delete tombstone at 20s.
-    execute_sql(instance, "INSERT INTO tombstone_ts VALUES ('a', 6, 12000)").await;
-    execute_sql(
-        instance,
-        "DELETE FROM tombstone_ts WHERE k = 'a' AND ts = 20000",
-    )
-    .await;
-    execute_sql(instance, "ADMIN FLUSH_TABLE('tombstone_ts')").await;
-
-    // Tombstone-only memtable deleting a row from the seed SST.
-    execute_sql(
-        instance,
-        "DELETE FROM tombstone_ts WHERE k = 'a' AND ts = 5000",
-    )
-    .await;
-    execute_sql(instance, "ADMIN FLUSH_TABLE('tombstone_ts')").await;
-
-    execute_sql_and_expect(
-        instance,
-        "SELECT min_ts, max_ts FROM information_schema.ssts_manifest \
-         WHERE table_id = ( \
-             SELECT table_id FROM information_schema.tables \
-             WHERE table_schema = 'public' AND table_name = 'tombstone_ts' \
-         ) \
-         ORDER BY sequence ASC",
-        "\
-+---------------------+---------------------+
-| min_ts              | max_ts              |
-+---------------------+---------------------+
-| 1970-01-01T00:00:02 | 1970-01-01T00:00:20 |
-| 1970-01-01T00:00:02 | 1970-01-01T00:00:11 |
-| 1970-01-01T00:00:12 | 1970-01-01T00:00:20 |
-| 1970-01-01T00:00:05 | 1970-01-01T00:00:05 |
-+---------------------+---------------------+",
-    )
-    .await;
-
-    execute_sql_and_expect(
-        instance,
-        "SELECT k, v, ts FROM tombstone_ts ORDER BY ts",
-        "\
-+---+---+---------------------+
-| k | v | ts                  |
-+---+---+---------------------+
-| a | 4 | 1970-01-01T00:00:10 |
-| a | 5 | 1970-01-01T00:00:11 |
-| a | 6 | 1970-01-01T00:00:12 |
-+---+---+---------------------+",
-    )
-    .await;
+        .as_string::<i32>()
+        .value(0);
+    sql_in_db(instance, dst_db, ddl).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -600,8 +513,9 @@ async fn test_copy_database_from_after_drop_and_recreate_table() {
     .await
     .unwrap_err();
     assert_eq!(err.status_code(), StatusCode::Unexpected, "{err:?}");
+    let msg = err.output_msg();
     assert!(
-        format!("{err:?}").contains("must either specify a row count or at least one column"),
-        "unexpected error for disjoint columns: {err:?}"
+        msg.contains("must either specify a row count or at least one column"),
+        "unexpected error for disjoint columns: {msg}"
     );
 }

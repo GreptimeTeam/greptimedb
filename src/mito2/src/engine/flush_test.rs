@@ -3236,14 +3236,12 @@ async fn test_flush_manifest_time_range_covers_delete_tombstones(
     #[case] flat_format: bool,
     #[case] encode_bulk_parts: bool,
 ) {
-    use std::collections::HashMap;
-
     use common_time::Timestamp;
     use store_api::storage::FileId;
 
     use crate::test_util::batch_util::sort_batches_and_print;
 
-    // Exceeds BulkMemtable's 1,024-row unordered threshold so each batch forms a regular part.
+    // Reaches BulkMemtable's 1,024-row unordered threshold so each batch forms a regular part.
     const BULK_REGULAR_PART_ROWS: usize = 1024;
 
     async fn assert_flushed_sst_time_range(
