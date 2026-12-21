@@ -15,6 +15,11 @@
 use std::sync::{Arc, Weak};
 
 use arrow_schema::SchemaRef as ArrowSchemaRef;
+pub use catalog_api::information_schema::columns::{
+    COLLATION_NAME, COLUMN_COMMENT, COLUMN_DEFAULT, COLUMN_KEY, COLUMN_NAME, DATA_TYPE, EXTRA,
+    GREPTIME_DATA_TYPE, IS_NULLABLE, PEER_ID, PRIVILEGES, REGION_ID, SEMANTIC_TYPE, TABLE_CATALOG,
+    TABLE_NAME, TABLE_SCHEMA,
+};
 use common_catalog::consts::{
     INFORMATION_SCHEMA_COLUMNS_TABLE_ID, INFORMATION_SCHEMA_NAME, SEMANTIC_TYPE_FIELD,
     SEMANTIC_TYPE_PRIMARY_KEY, SEMANTIC_TYPE_TIME_INDEX,
@@ -59,12 +64,6 @@ pub(super) struct InformationSchemaColumns {
     query_ctx: Option<QueryContextRef>,
 }
 
-pub const TABLE_CATALOG: &str = "table_catalog";
-pub const TABLE_SCHEMA: &str = "table_schema";
-pub const TABLE_NAME: &str = "table_name";
-pub const COLUMN_NAME: &str = "column_name";
-pub const REGION_ID: &str = "region_id";
-pub const PEER_ID: &str = "peer_id";
 const ORDINAL_POSITION: &str = "ordinal_position";
 const CHARACTER_MAXIMUM_LENGTH: &str = "character_maximum_length";
 const CHARACTER_OCTET_LENGTH: &str = "character_octet_length";
@@ -72,19 +71,8 @@ const NUMERIC_PRECISION: &str = "numeric_precision";
 const NUMERIC_SCALE: &str = "numeric_scale";
 const DATETIME_PRECISION: &str = "datetime_precision";
 const CHARACTER_SET_NAME: &str = "character_set_name";
-pub const COLLATION_NAME: &str = "collation_name";
-pub const COLUMN_KEY: &str = "column_key";
-pub const EXTRA: &str = "extra";
-pub const PRIVILEGES: &str = "privileges";
 const GENERATION_EXPRESSION: &str = "generation_expression";
-// Extension field to keep greptime data type name
-pub const GREPTIME_DATA_TYPE: &str = "greptime_data_type";
-pub const DATA_TYPE: &str = "data_type";
-pub const SEMANTIC_TYPE: &str = "semantic_type";
-pub const COLUMN_DEFAULT: &str = "column_default";
-pub const IS_NULLABLE: &str = "is_nullable";
 const COLUMN_TYPE: &str = "column_type";
-pub const COLUMN_COMMENT: &str = "column_comment";
 const SRS_ID: &str = "srs_id";
 const INIT_CAPACITY: usize = 42;
 

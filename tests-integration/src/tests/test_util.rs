@@ -310,15 +310,23 @@ impl<'a> PromRangeQuery<'a> {
     }
 }
 
-/// The `(timestamp_ms, value)` points of the PromQL range answer of `app`, read
-/// out of the JSON a Prometheus client sees.
-pub(crate) async fn promql_range_points(
+/// One series of a Prometheus range answer: its sorted `name=value` label set and its
+/// `(timestamp_ms, value)` samples, keeping the value text the endpoint answered.
+pub(crate) struct PromRangeSeries {
+    pub(crate) labels: String,
+    pub(crate) samples: Vec<(i64, String)>,
+}
+
+/// Every series of the PromQL range answer of `app`, read out of the JSON a Prometheus
+/// client sees.
+pub(crate) async fn promql_range_series(
     app: &Router,
     request: &PromRangeQuery<'_>,
-) -> Vec<(i64, f64)> {
+) -> Vec<PromRangeSeries> {
+    let query = urlencoding::encode(request.query);
     let mut uri = format!(
-        "/v1/prometheus/api/v1/query_range?query={}&start={}&end={}&step={}&lookback={}",
-        request.query, request.start, request.end, request.step, request.lookback
+        "/v1/prometheus/api/v1/query_range?query={query}&start={}&end={}&step={}&lookback={}",
+        request.start, request.end, request.step, request.lookback
     );
     if request.nocache {
         uri.push_str("&nocache=1");
@@ -347,26 +355,66 @@ pub(crate) async fn promql_range_points(
         "the range query failed: {status} {body}"
     );
     assert_eq!("success", body["status"], "{body}");
-    let series = body["data"]["result"]
+    let result = body["data"]["result"]
         .as_array()
         .unwrap_or_else(|| panic!("the range answer holds a result: {body}"));
-    assert_eq!(1, series.len(), "one series answers the range: {body}");
-    let values = series[0]["values"]
-        .as_array()
-        .unwrap_or_else(|| panic!("the series holds its samples: {body}"));
-    values
+    result
         .iter()
-        .map(|sample| {
-            let timestamp = sample[0]
-                .as_f64()
-                .unwrap_or_else(|| panic!("a sample timestamp is a number: {body}"));
-            let value = sample[1]
-                .as_str()
-                .unwrap_or_else(|| panic!("a sample value is a string: {body}"))
+        .map(|series| {
+            let labels = series["metric"]
+                .as_object()
+                .unwrap_or_else(|| panic!("a series holds its labels: {body}"));
+            let mut labels = labels
+                .iter()
+                .map(|(name, value)| {
+                    let value = value
+                        .as_str()
+                        .unwrap_or_else(|| panic!("a series label value is a string: {body}"));
+                    format!("{name}={value}")
+                })
+                .collect::<Vec<_>>();
+            labels.sort();
+            let samples = series["values"]
+                .as_array()
+                .unwrap_or_else(|| panic!("the series holds its samples: {body}"))
+                .iter()
+                .map(|sample| {
+                    let timestamp = sample[0]
+                        .as_f64()
+                        .unwrap_or_else(|| panic!("a sample timestamp is a number: {body}"));
+                    let value = sample[1]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("a sample value is a string: {body}"));
+                    // The API reports seconds since the epoch; the query states milliseconds.
+                    ((timestamp * 1000.0).round() as i64, value.to_string())
+                })
+                .collect();
+            PromRangeSeries {
+                labels: labels.join(","),
+                samples,
+            }
+        })
+        .collect()
+}
+
+/// The `(timestamp_ms, value)` points of the single series of the PromQL range answer of `app`.
+pub(crate) async fn promql_range_points(
+    app: &Router,
+    request: &PromRangeQuery<'_>,
+) -> Vec<(i64, f64)> {
+    let series = promql_range_series(app, request).await;
+    assert_eq!(1, series.len(), "one series answers the range");
+    series
+        .into_iter()
+        .next()
+        .unwrap()
+        .samples
+        .into_iter()
+        .map(|(timestamp, value)| {
+            let value = value
                 .parse::<f64>()
-                .unwrap_or_else(|_| panic!("a sample value is a float: {body}"));
-            // The API reports seconds since the epoch; the query states milliseconds.
-            ((timestamp * 1000.0).round() as i64, value)
+                .unwrap_or_else(|_| panic!("a sample value is a float: {value}"));
+            (timestamp, value)
         })
         .collect()
 }

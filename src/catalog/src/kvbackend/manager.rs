@@ -56,6 +56,7 @@ use crate::error::{
 };
 use crate::information_schema::{
     InformationExtensionRef, InformationSchemaProvider, InformationSchemaTableFactoryRef,
+    QueryOptionValueProviderRef,
 };
 use crate::kvbackend::TableCacheRef;
 use crate::process_manager::ProcessManagerRef;
@@ -82,6 +83,10 @@ pub struct KvBackendCatalogManager {
     /// stays shared across `Clone`s of the manager (a plain `OnceLock` would
     /// fork on clone).
     pub(super) entity_graph_provider: Arc<OnceLock<EntityGraphProviderRef>>,
+    /// Resolves `query.*` options to their effective values for
+    /// `information_schema.session_variables`; set once the query engine
+    /// exists, until when the table omits those options.
+    pub(crate) query_option_value_provider: Arc<OnceLock<QueryOptionValueProviderRef>>,
     /// Narrows `information_schema` metadata rows to what the querying user
     /// may read. Injected by the frontend once the permission checker exists;
     /// `None` keeps the unfiltered enumeration (OSS default checker).
@@ -149,6 +154,19 @@ impl KvBackendCatalogManager {
     /// call is a no-op (the first binding wins).
     pub fn set_entity_graph_provider(&self, provider: EntityGraphProviderRef) {
         let _ = self.entity_graph_provider.set(provider);
+    }
+
+    /// Returns the query-option resolver, or `None` if it has not been injected
+    /// yet. `information_schema.session_variables` omits `query.*` options until
+    /// it is set.
+    pub fn query_option_value_provider(&self) -> Option<QueryOptionValueProviderRef> {
+        self.query_option_value_provider.get().cloned()
+    }
+
+    /// Injects the query-option resolver once the query engine exists. A second
+    /// call is a no-op (the first binding wins).
+    pub fn set_query_option_value_provider(&self, provider: QueryOptionValueProviderRef) {
+        let _ = self.query_option_value_provider.set(provider);
     }
 
     /// Returns the metadata-visibility provider, or `None` when none has been
@@ -363,6 +381,18 @@ impl KvBackendCatalogManager {
 impl CatalogManager for KvBackendCatalogManager {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn partition_rule_manager(&self) -> Option<PartitionRuleManagerRef> {
+        Some(self.partition_manager())
+    }
+
+    fn information_extension(&self) -> Option<InformationExtensionRef> {
+        Some(KvBackendCatalogManager::information_extension(self))
+    }
+
+    fn view_info_cache(&self) -> Result<ViewInfoCacheRef> {
+        KvBackendCatalogManager::view_info_cache(self)
     }
 
     async fn catalog_names(&self) -> Result<Vec<String>> {
@@ -829,9 +859,10 @@ impl SystemCatalog {
                         .with_extra_table_factories(self.extra_information_table_factories.clone());
                     Arc::new(provider)
                 });
-            // The caller-scoped tables (`tables`, `columns`, `views`, `schemata`)
-            // are built per resolution with the query context, so their scans
-            // can filter rows by the caller's grants. The rest are shared.
+            // The caller-scoped tables (`tables`, `columns`, `views`, `schemata`,
+            // `session_variables`) are built per resolution with the query
+            // context, so their scans can filter rows by the caller's grants or
+            // report the caller's session. The rest are shared.
             information_schema_provider
                 .table_for_query(table_name, query_ctx.cloned().map(Arc::new))
         } else if schema == PG_CATALOG_NAME && channel == Channel::Postgres {

@@ -32,11 +32,13 @@ use futures::channel::mpsc::Sender;
 use futures::future::poll_fn;
 use futures::{SinkExt, Stream, StreamExt};
 use pin_project::{pin_project, pinned_drop};
+use query::options::scan_read_policy;
 use session::context::{
     FLIGHT_METRICS_HEARTBEAT_INTERVAL, QueryContextRef,
     SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
 };
 use snafu::ResultExt;
+use store_api::storage::ScanReadPolicy;
 use tokio::task::JoinHandle;
 use tokio::time;
 
@@ -197,14 +199,40 @@ struct CoalescingBatcher {
     acc: BatchAccumulator,
     sent_first_batch: bool,
     recordbatch_schema: SchemaRef,
+    /// The table watermark that was sent last, if the receiver wants them.
+    table_watermark: Option<u32>,
 }
 
 impl CoalescingBatcher {
-    fn new(recordbatch_schema: SchemaRef) -> Self {
+    fn new(recordbatch_schema: SchemaRef, send_table_watermarks: bool) -> Self {
         Self {
             acc: BatchAccumulator::new(),
             sent_first_batch: false,
             recordbatch_schema,
+            table_watermark: send_table_watermarks.then_some(0),
+        }
+    }
+
+    /// Sends the table watermark of a bulk scan if it has changed. All batches that the
+    /// source has returned must have been sent.
+    async fn send_table_watermark(
+        &mut self,
+        recordbatches: &mut SendableRecordBatchStream,
+        tx: &mut Sender<TonicResult<FlightMessage>>,
+        metrics: &mut StreamMetrics,
+    ) -> bool {
+        if self.table_watermark.is_none() {
+            return true;
+        }
+        let current = recordbatches.metrics();
+        let current = current.filter(|metrics| metrics.table_watermark > self.table_watermark);
+        let Some(current) = current else {
+            return true;
+        };
+        self.table_watermark = current.table_watermark;
+        match serde_json::to_string(&current) {
+            Ok(current) => FlightRecordBatchStream::send_metrics(tx, metrics, current).await,
+            Err(_) => true,
         }
     }
 
@@ -261,6 +289,9 @@ impl CoalescingBatcher {
                 }
                 metrics.send_record_batch_duration += start.elapsed();
                 self.sent_first_batch = true;
+                if !self.send_table_watermark(recordbatches, tx, metrics).await {
+                    return false;
+                }
                 continue;
             }
 
@@ -362,6 +393,9 @@ impl CoalescingBatcher {
             if eof {
                 break;
             }
+            if !self.send_table_watermark(recordbatches, tx, metrics).await {
+                return false;
+            }
         }
         true
     }
@@ -461,6 +495,7 @@ impl FlightRecordBatchStream {
                             tx,
                             should_send_partial_metrics,
                             can_send_metrics_before_batch,
+                            scan_read_policy(&query_ctx) == ScanReadPolicy::BulkOnce,
                         )
                         .await;
                     }
@@ -495,6 +530,7 @@ impl FlightRecordBatchStream {
         mut tx: Sender<TonicResult<FlightMessage>>,
         should_send_partial_metrics: bool,
         can_send_metrics_before_batch: bool,
+        send_table_watermarks: bool,
     ) {
         let mut metrics = StreamMetrics::new(should_send_partial_metrics);
         let mut last_metrics_str = None;
@@ -520,7 +556,7 @@ impl FlightRecordBatchStream {
             )
             .await
         } else {
-            CoalescingBatcher::new(recordbatch_schema.clone())
+            CoalescingBatcher::new(recordbatch_schema.clone(), send_table_watermarks)
                 .run(&mut recordbatches, &mut tx, &mut metrics)
                 .await
         };
@@ -986,6 +1022,7 @@ mod test {
             tx,
             false,
             false,
+            false,
         ));
         tokio::time::timeout(Duration::from_secs(1), async {
             while poll_count.load(std::sync::atomic::Ordering::Relaxed) < 1 {
@@ -1094,6 +1131,7 @@ mod test {
             tx,
             false,
             false,
+            false,
         ));
         assert!(matches!(
             rx.next().await.unwrap().unwrap(),
@@ -1147,6 +1185,7 @@ mod test {
         let handle = tokio::spawn(FlightRecordBatchStream::flight_data_stream(
             recordbatches,
             tx,
+            false,
             false,
             false,
         ));
@@ -1398,7 +1437,7 @@ mod test {
         let (tx, mut rx) = mpsc::channel::<TonicResult<FlightMessage>>(8);
         // should_send_partial_metrics = true selects the verbose path;
         // can_send_metrics_before_batch = false disables the heartbeat arm.
-        FlightRecordBatchStream::flight_data_stream(recordbatches, tx, true, false).await;
+        FlightRecordBatchStream::flight_data_stream(recordbatches, tx, true, false, false).await;
         // Producer fully returned. Exactly one metrics() call (the per-batch one).
         // If the error path fell through to the EOF final-metrics tail, this
         // would be 2.

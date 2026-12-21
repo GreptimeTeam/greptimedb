@@ -21,8 +21,8 @@ use std::sync::{Arc, Mutex};
 
 use api::v1::SemanticType;
 use async_trait::async_trait;
-use catalog::error::Result as CatalogResult;
-use catalog::{CatalogManager, CatalogManagerRef};
+use catalog_api::error::Result as CatalogResult;
+use catalog_api::{CatalogManager, CatalogManagerRef};
 use common_catalog::consts::FILE_ENGINE;
 use common_catalog::consts::RELATIONAL_ENGINE;
 use common_recordbatch::OrderOption;
@@ -658,7 +658,7 @@ pub type TableProviderFactoryRef = Arc<dyn TableProviderFactory>;
 
 /// A dummy catalog manager that always returns empty results.
 ///
-/// Used to fill the arg of `QueryEngineFactory::new_with_plugins` in datanode.
+/// Used to fill the arg of `QueryEngineFactory::try_new_with_plugins` in datanode.
 pub struct DummyCatalogManager;
 
 impl DummyCatalogManager {
