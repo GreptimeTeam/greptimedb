@@ -25,28 +25,30 @@ use client::OutputData;
 use common_base::cancellation::{CancellableFuture, CancellationHandle};
 use common_error::ext::BoxedError;
 use common_query::promql_annotations::{PromqlAnnotationCollector, promql_annotation_collector};
-use common_recordbatch::{RecordBatch, RecordBatches};
+use common_recordbatch::{RecordBatch, RecordBatches, SendableRecordBatchStream};
 use common_telemetry::warn;
 use datafusion::logical_expr::LogicalPlan;
 use datatypes::schema::{Schema, SchemaRef};
+use futures::TryStreamExt;
 use promql_parser::parser::EvalStmt;
 use query::parser::{PromQuery, QueryStatement};
 use query::promql::planner::plan_is_native;
 use query::promql::window::{WindowGrid, windowed_eval_stmt, windowed_source_tables};
 use servers_api::error::{self as server_error, ExecuteQuerySnafu, UnexpectedResultSnafu};
+use servers_api::prometheus_handler::PrometheusRangeBatchSinkRef;
 use session::context::{QueryContextRef, REMOTE_QUERY_ID_EXTENSION_KEY, generate_remote_query_id};
 use snafu::ResultExt;
 use table::metadata::TableId;
 
 use crate::instance::{Instance, map_query_output};
 use crate::promql_query_cache::{
-    CachedAnnotations, Fill, PlanSchema, PromqlRollupCache, QueryIdentity, QueryRoute, TimeChunk,
-    clone_rows, one_batch, slice_span, span_mask, timestamp_column,
+    CachedAnnotations, Cover, Fill, PlanSchema, PromqlRollupCache, QueryIdentity, QueryRoute,
+    TimeChunk, clone_rows, one_batch, slice_batch, slice_span, span_mask, timestamp_column,
 };
 
 impl Instance {
-    /// Serves a PromQL range query from the rollup cache, or returns `None` to run the
-    /// original plan. Every bypass below is decided before any span executes.
+    /// Serves a PromQL range query from the rollup cache, or reports that the
+    /// original plan must run.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn cached_range_output(
         &self,
@@ -57,22 +59,23 @@ impl Instance {
         plan: &LogicalPlan,
         query_ctx: &QueryContextRef,
         cancellation_handle: Arc<CancellationHandle>,
-    ) -> server_error::Result<Option<RecordBatches>> {
+        sink: Option<&PrometheusRangeBatchSinkRef>,
+    ) -> server_error::Result<RangeOutcome> {
         let Some(cache) = self.promql_rollup_cache.as_ref() else {
-            return Ok(None);
+            return Ok(RangeOutcome::Bypassed);
         };
         if rollup_cache_bypassed(query_ctx) {
-            return Ok(None);
+            return Ok(RangeOutcome::Bypassed);
         }
         // An instant query is one point, and an entry holds the span of a grid a read covered.
         if eval_stmt.start == eval_stmt.end {
-            return Ok(None);
+            return Ok(RangeOutcome::Bypassed);
         }
         // The cached path concatenates the spans of one request in time order, so it
         // answers an unordered result only. A request that demands ordered rows keeps
         // its own plan, which is the only one that knows the global ordering.
         if requires_output_ordering {
-            return Ok(None);
+            return Ok(RangeOutcome::Bypassed);
         }
         // A snapshot or Flow incremental bound changes which rows a read may see.
         // The cache key does not encode either bound, so such a request must never
@@ -84,18 +87,18 @@ impl Instance {
                 .keys()
                 .any(|key| key.starts_with("flow."))
         {
-            return Ok(None);
+            return Ok(RangeOutcome::Bypassed);
         }
         // Checked before the identity, so a bare selector never fills and never hits.
         if Self::windowed_expr_is_bare_selector(&eval_stmt.expr) {
-            return Ok(None);
+            return Ok(RangeOutcome::Bypassed);
         }
         // The identity keys the request on the id each source table name resolves to
         // now, not on the names alone: a table created again under a dropped table's
         // name is another table, and its spans must not answer this one's requests.
         let Some(source_tables) = self.promql_rollup_source_tables(eval_stmt, query_ctx).await
         else {
-            return Ok(None);
+            return Ok(RangeOutcome::Bypassed);
         };
         let Some(identity) = Self::range_query_identity(
             query,
@@ -105,21 +108,24 @@ impl Instance {
             query_ctx,
             source_tables,
         ) else {
-            return Ok(None);
+            return Ok(RangeOutcome::Bypassed);
         };
         let executor = StatementWindowExecutor {
             instance: self,
             query_ctx: query_ctx.clone(),
             alias,
-            cancellation_handle,
+            cancellation_handle: cancellation_handle.clone(),
         };
-        match execute_range(&executor, cache, identity, eval_stmt, SystemTime::now()).await? {
-            RangeOutcome::Merged { rows, annotations } => {
-                Self::record_annotations(query_ctx, &annotations);
-                Ok(Some(rows))
-            }
-            RangeOutcome::Bypassed => Ok(None),
-        }
+        execute_range(
+            &executor,
+            cache,
+            identity,
+            eval_stmt,
+            SystemTime::now(),
+            sink,
+            cancellation_handle,
+        )
+        .await
     }
 
     /// Reports the merged answer's warnings and infos the way the request's response
@@ -286,20 +292,19 @@ impl StatementWindowExecutor<'_> {
     /// the window's id stays its own. The snapshot and SST-bound maps *are* shared, and
     /// are empty here because a request that carries either bypasses the cache before
     /// this point.
-    fn window_context(&self) -> (QueryContextRef, Option<PromqlAnnotationCollector>) {
+    fn window_context(&self) -> (QueryContextRef, PromqlAnnotationCollector) {
         let query_id = generate_remote_query_id();
         let collector = promql_annotation_collector(&query_id);
         let mut query_ctx = (*self.query_ctx).clone();
         query_ctx.set_extension(REMOTE_QUERY_ID_EXTENSION_KEY, query_id);
-        (Arc::new(query_ctx), Some(collector))
+        (Arc::new(query_ctx), collector)
     }
-}
 
-#[async_trait]
-impl WindowExecutor for StatementWindowExecutor<'_> {
-    async fn execute_window(&self, eval_stmt: EvalStmt) -> server_error::Result<WindowOutput> {
+    async fn execute_window_output(
+        &self,
+        statement: QueryStatement,
+    ) -> server_error::Result<(common_query::Output, PromqlAnnotationCollector)> {
         let (query_ctx, collector) = self.window_context();
-        let statement = QueryStatement::Promql(eval_stmt, self.alias.clone());
         let plan = self
             .instance
             .statement_executor
@@ -321,22 +326,21 @@ impl WindowExecutor for StatementWindowExecutor<'_> {
         let output = map_query_output(output)
             .map_err(BoxedError::new)
             .context(ExecuteQuerySnafu)?;
-        let rows = match output.data {
-            OutputData::RecordBatches(batches) => batches,
-            OutputData::Stream(stream) => {
-                // The plan future is cancellable, but consuming its stream is where
-                // most of a range query's work happens. Keep the collect future under
-                // the same handle, so cancellation drops the stream and stops the
-                // read rather than only its planning.
-                CancellableFuture::new(
-                    RecordBatches::try_collect(stream),
-                    self.cancellation_handle.clone(),
-                )
-                .await
-                .map_err(|_| server_error::CancelledSnafu.build())?
-                .map_err(BoxedError::new)
-                .context(ExecuteQuerySnafu)?
-            }
+        Ok((output, collector))
+    }
+}
+
+#[async_trait]
+impl WindowExecutor for StatementWindowExecutor<'_> {
+    async fn execute_window_stream(
+        &self,
+        eval_stmt: EvalStmt,
+    ) -> server_error::Result<(SendableRecordBatchStream, PromqlAnnotationCollector)> {
+        let statement = QueryStatement::Promql(eval_stmt, self.alias.clone());
+        let (output, collector) = self.execute_window_output(statement).await?;
+        let stream = match output.data {
+            OutputData::RecordBatches(batches) => batches.as_stream(),
+            OutputData::Stream(stream) => stream,
             OutputData::AffectedRows(_) => {
                 return Err(UnexpectedResultSnafu {
                     reason: "a PromQL range query answered with affected rows".to_string(),
@@ -344,33 +348,19 @@ impl WindowExecutor for StatementWindowExecutor<'_> {
                 .build());
             }
         };
-        let mut warnings = Vec::new();
-        let mut infos = Vec::new();
-        if let Some(collector) = &collector {
-            collector.append_to(&mut warnings, &mut infos);
-        }
-        Ok(WindowOutput {
-            rows,
-            annotations: CachedAnnotations::new(warnings, infos),
-        })
+        Ok((stream, collector))
     }
 }
 
 /// Executes one PromQL evaluation subwindow.
 #[async_trait]
 pub(crate) trait WindowExecutor: Send + Sync {
-    /// Executes one PromQL evaluation subwindow and returns its rows fully consumed, so a
-    /// fill never inserts a result it did not read to the end.
-    async fn execute_window(&self, stmt: EvalStmt) -> server_error::Result<WindowOutput>;
-}
-
-/// What one evaluation window produced.
-#[derive(Debug)]
-pub(crate) struct WindowOutput {
-    /// Every row the window read.
-    pub rows: RecordBatches,
-    /// The PromQL annotations the window's read recorded.
-    pub annotations: CachedAnnotations,
+    /// Executes one PromQL evaluation subwindow and exposes its rows as a stream, together
+    /// with the collector its annotations land in.
+    async fn execute_window_stream(
+        &self,
+        stmt: EvalStmt,
+    ) -> server_error::Result<(SendableRecordBatchStream, PromqlAnnotationCollector)>;
 }
 
 /// What a cache-aware range execution produced.
@@ -379,6 +369,11 @@ pub(crate) enum RangeOutcome {
     /// The merged answer of every span of the statement.
     Merged {
         rows: RecordBatches,
+        /// What the served and executed spans recorded.
+        annotations: CachedAnnotations,
+    },
+    /// Every batch of the answer was merged into the request's sink.
+    Sinked {
         /// What the served and executed spans recorded.
         annotations: CachedAnnotations,
     },
@@ -399,12 +394,19 @@ pub(crate) enum RangeOutcome {
 /// resident span does not reach at its first point has no cover at all, so its one read is
 /// the whole region. That read is what the next request of the same shape is served from,
 /// unless it ends before a gap to the resident span: the entry keeps the newer side.
+///
+/// When `sink` is given and there is a rest to read, each tail batch is validated and
+/// merged as it arrives; a cached prefix, when the cover holds one, is sliced and merged
+/// into the sink by an offloaded job while the tail read starts. A schema or coverage
+/// violation discards the partial response and leaves the request to its own plan.
 pub(crate) async fn execute_range<E>(
     executor: &E,
     cache: &PromqlRollupCache,
     identity: QueryIdentity,
     stmt: &EvalStmt,
     now: SystemTime,
+    sink: Option<&PrometheusRangeBatchSinkRef>,
+    cancellation_handle: Arc<CancellationHandle>,
 ) -> server_error::Result<RangeOutcome>
 where
     E: WindowExecutor + ?Sized,
@@ -428,6 +430,31 @@ where
     // what it answers is the contiguous part of the cacheable region that starts where the
     // request does.
     let cover = cache.cover(&identity, cacheable, Instant::now());
+    // Everything past the cover is one read. The points at or after the cutoff are in it on
+    // every request and are never stored: they may still be receiving data.
+    let rest = TimeChunk::new(cover.cursor(), request_end_ms);
+    if let Some(sink) = sink.filter(|_| !rest.is_empty()) {
+        let outcome = execute_sinked_range(
+            executor,
+            cache,
+            &identity,
+            stmt,
+            grid,
+            &cover,
+            rest,
+            cacheable,
+            sink,
+            &cancellation_handle,
+        )
+        .await;
+        // Only a bypass hands the request back to its own plan, so only it drops what the
+        // sink already took; an error is the caller's to drop, and discarding here could
+        // wait behind a prefix merge still running.
+        if matches!(outcome, Ok(RangeOutcome::Bypassed)) {
+            sink.discard();
+        }
+        return outcome;
+    }
     let mut merged = MergedRows::default();
     for (fill, slice) in cover.slices() {
         // A hit is a read that already happened: its rows are cut to the part of it this
@@ -443,48 +470,19 @@ where
             return Ok(RangeOutcome::Bypassed);
         }
     }
-    // Everything past the cover is one read. The points at or after the cutoff are in it on
-    // every request and are never stored: they may still be receiving data.
-    let rest = TimeChunk::new(cover.cursor(), request_end_ms);
     if rest.is_empty() {
         return merged.finish(CachedAnnotations::default());
     }
-    let window = execute_span(executor, stmt, grid, rest).await?;
-    if rows_outside(&window.rows, rest)? {
+    let (rows, annotations) =
+        collect_span(executor, stmt, grid, rest, &cancellation_handle).await?;
+    if rows_outside(&rows, rest)? {
         // A window that read a point outside its own span did not answer the span it was
         // asked for: dropping those rows would look right and answer wrong, so nothing is
         // stored and the whole request bypasses.
         return Ok(RangeOutcome::Bypassed);
     }
-    let stored = TimeChunk::new(rest.start_ms(), rest.end_ms().min(cacheable.end_ms()));
-    let annotations = window.annotations;
-    // Only a read that will be kept is packed into one batch: a span with no storable part,
-    // a read that recorded a message, and a fill the budget cannot hold are not.
-    let payload = if stored.is_empty() || !annotations.is_empty() {
-        None
-    } else {
-        let rows = if stored == rest {
-            clone_rows(&window.rows)?
-        } else {
-            slice_span(&window.rows, stored)?
-        };
-        let fill = Fill::new(stored, rows);
-        // The read is done and its answer is the request's: a payload the budget cannot hold
-        // costs the entry, not the query. So does a pack that fails, which is logged: a shape
-        // whose fills never pack would otherwise stop caching with nothing to show for it.
-        if !cache.payload_fits(&identity, &fill) {
-            None
-        } else {
-            match one_batch(&fill.rows) {
-                Ok(packed) => Some(Fill::new(stored, packed)),
-                Err(error) => {
-                    warn!(error; "the rollup cache drops a fill of {stored:?} it cannot pack");
-                    None
-                }
-            }
-        }
-    };
-    if !merged.push(window.rows) {
+    let payload = stored_fill(cache, &identity, &rows, rest, cacheable, &annotations)?;
+    if !merged.push(rows) {
         return Ok(RangeOutcome::Bypassed);
     }
     // Nothing is published before the whole request joined the merge: a schema that changed
@@ -496,44 +494,337 @@ where
     merged.finish(annotations)
 }
 
+/// Keeps an offloaded prefix conversion from outliving the request: a queued job
+/// is aborted when its waiter is dropped, and a running one sees the request's
+/// cancellation handle so it can stop between slices and batches.
+struct PrefixJob<T> {
+    handle: tokio::task::JoinHandle<T>,
+    cancellation: Option<Arc<CancellationHandle>>,
+}
+
+impl<T> PrefixJob<T> {
+    fn new(handle: tokio::task::JoinHandle<T>, cancellation: Arc<CancellationHandle>) -> Self {
+        Self {
+            handle,
+            cancellation: Some(cancellation),
+        }
+    }
+
+    async fn finish(mut self) -> Result<T, tokio::task::JoinError> {
+        let result = (&mut self.handle).await;
+        self.cancellation = None;
+        result
+    }
+}
+
+impl<T> Drop for PrefixJob<T> {
+    fn drop(&mut self) {
+        self.handle.abort();
+        if let Some(cancellation) = self.cancellation.take() {
+            cancellation.cancel();
+        }
+    }
+}
+
+/// Executes the rest of a request into `sink`, merging a cached prefix when the cover
+/// holds one while the tail runs.
+#[allow(clippy::too_many_arguments)]
+async fn execute_sinked_range<E>(
+    executor: &E,
+    cache: &PromqlRollupCache,
+    identity: &Arc<QueryIdentity>,
+    stmt: &EvalStmt,
+    grid: &WindowGrid,
+    cover: &Cover,
+    rest: TimeChunk,
+    cacheable: TimeChunk,
+    sink: &PrometheusRangeBatchSinkRef,
+    cancellation_handle: &Arc<CancellationHandle>,
+) -> server_error::Result<RangeOutcome>
+where
+    E: WindowExecutor + ?Sized,
+{
+    if cancellation_handle.is_cancelled() {
+        return Err(server_error::CancelledSnafu.build());
+    }
+    let slices = cover.slices();
+    let prefix_schema = match slices.split_first() {
+        Some(((first_fill, _), rest_slices)) => {
+            let prefix_schema = first_fill.rows.schema();
+            if rest_slices
+                .iter()
+                .any(|(fill, _)| fill.rows.schema().arrow_schema() != prefix_schema.arrow_schema())
+            {
+                return Ok(RangeOutcome::Bypassed);
+            }
+            Some(prefix_schema)
+        }
+        None => None,
+    };
+    let hit_slices = slices.len();
+    let prefix_job = if slices.is_empty() {
+        None
+    } else {
+        let job_slices = slices.to_vec();
+        let job_sink = Arc::clone(sink);
+        let job_cancel = Arc::clone(cancellation_handle);
+        Some(PrefixJob::new(
+            common_runtime::spawn_blocking_query(move || {
+                merge_prefix_batches(job_slices, &job_sink, &job_cancel)
+            }),
+            Arc::clone(cancellation_handle),
+        ))
+    };
+    let prefix = async {
+        if let Some(prefix_job) = prefix_job {
+            prefix_job
+                .finish()
+                .await
+                .context(server_error::JoinTaskSnafu)??;
+        }
+        Ok::<(), server_error::Error>(())
+    };
+    let tail = async {
+        let (mut stream, collector) = execute_span_stream(executor, stmt, grid, rest).await?;
+        let first = next_tail_batch(&mut stream, cancellation_handle).await?;
+        Ok::<_, server_error::Error>((stream, collector, first))
+    };
+    // `try_join` returns as soon as either side fails, dropping the pending tail
+    // future so a failed prefix does not wait for it. Polling the first tail batch
+    // here starts the read while the prefix is still merging.
+    let ((), (mut stream, collector, mut next_batch)) =
+        futures::future::try_join(prefix, tail).await?;
+    let stream_schema = stream.schema();
+    let expected_schema = prefix_schema.as_ref().unwrap_or(&stream_schema);
+    if stream_schema.arrow_schema() != expected_schema.arrow_schema() {
+        return Ok(RangeOutcome::Bypassed);
+    }
+    let stored = TimeChunk::new(rest.start_ms(), rest.end_ms().min(cacheable.end_ms()));
+    let stores_whole_rest = stored == rest;
+    let mut stored_batches = Vec::new();
+    loop {
+        let Some(batch) = next_batch.take() else {
+            break;
+        };
+        if batch.schema.arrow_schema() != expected_schema.arrow_schema()
+            || batch_outside(&batch, rest)?
+        {
+            return Ok(RangeOutcome::Bypassed);
+        }
+        if !stored.is_empty() && batch.num_rows() > 0 {
+            if stores_whole_rest {
+                stored_batches.push(batch.clone());
+            } else if let Some(kept) = slice_batch(&batch, stored)? {
+                stored_batches.push(kept);
+            }
+        }
+        if cancellation_handle.is_cancelled() {
+            return Err(server_error::CancelledSnafu.build());
+        }
+        sink.merge_batch(batch)?;
+        next_batch = next_tail_batch(&mut stream, cancellation_handle).await?;
+    }
+    if cancellation_handle.is_cancelled() {
+        return Err(server_error::CancelledSnafu.build());
+    }
+    let mut warnings = Vec::new();
+    let mut infos = Vec::new();
+    collector.append_to(&mut warnings, &mut infos);
+    let annotations = CachedAnnotations::new(warnings, infos);
+    let payload = if stored.is_empty() || !annotations.is_empty() {
+        None
+    } else {
+        let stored_rows = match RecordBatches::try_new(stream_schema, stored_batches) {
+            Ok(rows) => rows,
+            Err(_) => return Ok(RangeOutcome::Bypassed),
+        };
+        packed_fill(cache, identity, stored, stored_rows)
+    };
+    if cancellation_handle.is_cancelled() {
+        return Err(server_error::CancelledSnafu.build());
+    }
+    for _ in 0..hit_slices {
+        cache.note_hit();
+    }
+    if let Some(fill) = payload {
+        cache.publish(identity, fill);
+    }
+    Ok(RangeOutcome::Sinked { annotations })
+}
+
+/// Slices the cached prefix fills and merges them into the request's sink.
+fn merge_prefix_batches(
+    slices: Vec<(Arc<Fill>, TimeChunk)>,
+    sink: &PrometheusRangeBatchSinkRef,
+    cancellation_handle: &CancellationHandle,
+) -> server_error::Result<()> {
+    for (fill, slice) in slices {
+        if cancellation_handle.is_cancelled() {
+            return Err(server_error::CancelledSnafu.build());
+        }
+        // A hit is a read that already happened: its rows are cut to the part of it this
+        // request serves — unless the request serves the fill whole, where the stored
+        // batches are handed out as they are.
+        let rows = if slice == fill.span {
+            clone_rows(&fill.rows)?
+        } else {
+            slice_span(&fill.rows, slice)?
+        };
+        for batch in rows.take() {
+            if cancellation_handle.is_cancelled() {
+                return Err(server_error::CancelledSnafu.build());
+            }
+            sink.merge_batch(batch)?;
+        }
+    }
+    Ok(())
+}
+
+/// The payload a completed read of `rest` may publish, when its storable part fits the cache.
+///
+/// Only a read that will be kept is packed into one batch: a span with no storable part,
+/// a read that recorded a message, and a fill the budget cannot hold are not.
+fn stored_fill(
+    cache: &PromqlRollupCache,
+    identity: &Arc<QueryIdentity>,
+    rows: &RecordBatches,
+    rest: TimeChunk,
+    cacheable: TimeChunk,
+    annotations: &CachedAnnotations,
+) -> server_error::Result<Option<Fill>> {
+    let stored = TimeChunk::new(rest.start_ms(), rest.end_ms().min(cacheable.end_ms()));
+    if stored.is_empty() || !annotations.is_empty() {
+        return Ok(None);
+    }
+    let rows = if stored == rest {
+        clone_rows(rows)?
+    } else {
+        slice_span(rows, stored)?
+    };
+    Ok(packed_fill(cache, identity, stored, rows))
+}
+
+/// `rows` of `stored` as the one batch a published fill holds, when the budget can keep it.
+///
+/// The read is done and its answer is the request's: a payload the budget cannot hold
+/// costs the entry, not the query. So does a pack that fails, which is logged: a shape
+/// whose fills never pack would otherwise stop caching with nothing to show for it.
+fn packed_fill(
+    cache: &PromqlRollupCache,
+    identity: &Arc<QueryIdentity>,
+    stored: TimeChunk,
+    rows: RecordBatches,
+) -> Option<Fill> {
+    let fill = Fill::new(stored, rows);
+    if !cache.payload_fits(identity, &fill) {
+        return None;
+    }
+    match one_batch(&fill.rows) {
+        Ok(packed) => Some(Fill::new(stored, packed)),
+        Err(error) => {
+            warn!(error; "the rollup cache drops a fill of {stored:?} it cannot pack");
+            None
+        }
+    }
+}
+
 /// Whether any row of `rows` falls outside `span`.
 ///
 /// The bounds of a span are grid points and a window answers exactly its own points, so a row
 /// outside them is an inconsistency between what was planned and what was read.
 fn rows_outside(rows: &RecordBatches, span: TimeChunk) -> server_error::Result<bool> {
     for batch in rows.iter() {
-        if batch.num_rows() == 0 {
-            continue;
-        }
-        let column = timestamp_column(batch)?;
-        // The mask keeps the ms fast path for a null-free millisecond column and decodes every
-        // other one row by row, which is also where a row without a timestamp is an error.
-        if span_mask(batch, column, span)?.true_count() != batch.num_rows() {
+        if batch_outside(batch, span)? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// Executes the subwindow covering `span`, which the plan cut from `stmt`'s grid.
-async fn execute_span<E>(
-    executor: &E,
+/// Whether any row of one batch falls outside `span`.
+fn batch_outside(batch: &RecordBatch, span: TimeChunk) -> server_error::Result<bool> {
+    if batch.num_rows() == 0 {
+        return Ok(false);
+    }
+    let column = timestamp_column(batch)?;
+    // The mask keeps the ms fast path for a null-free millisecond column and decodes every
+    // other one row by row, which is also where a row without a timestamp is an error.
+    Ok(span_mask(batch, column, span)?.true_count() != batch.num_rows())
+}
+
+/// The evaluation window covering `span`, which the plan cut from `stmt`'s grid.
+fn span_window(
     stmt: &EvalStmt,
     grid: &WindowGrid,
     span: TimeChunk,
-) -> server_error::Result<WindowOutput>
-where
-    E: WindowExecutor + ?Sized,
-{
+) -> server_error::Result<EvalStmt> {
     let first = grid_index(grid, span.start_ms())?;
     let last = grid_index(grid, span.end_ms())?;
-    let window = windowed_eval_stmt(stmt, first, last).map_err(|error| {
+    windowed_eval_stmt(stmt, first, last).map_err(|error| {
         UnexpectedResultSnafu {
             reason: format!("the planned span {span:?} is not an evaluation window: {error}"),
         }
         .build()
-    })?;
-    executor.execute_window(window).await
+    })
+}
+
+/// Executes the subwindow covering `span`, which the plan cut from `stmt`'s grid, and
+/// collects its stream under the request's cancellation handle.
+async fn collect_span<E>(
+    executor: &E,
+    stmt: &EvalStmt,
+    grid: &WindowGrid,
+    span: TimeChunk,
+    cancellation_handle: &Arc<CancellationHandle>,
+) -> server_error::Result<(RecordBatches, CachedAnnotations)>
+where
+    E: WindowExecutor + ?Sized,
+{
+    let (stream, collector) = execute_span_stream(executor, stmt, grid, span).await?;
+    // The plan future is cancellable, but consuming its stream is where
+    // most of a range query's work happens. Keep the collect future under
+    // the same handle, so cancellation drops the stream and stops the
+    // read rather than only its planning.
+    let rows = CancellableFuture::new(
+        RecordBatches::try_collect(stream),
+        Arc::clone(cancellation_handle),
+    )
+    .await
+    .map_err(|_| server_error::CancelledSnafu.build())?
+    .map_err(BoxedError::new)
+    .context(ExecuteQuerySnafu)?;
+    let mut warnings = Vec::new();
+    let mut infos = Vec::new();
+    collector.append_to(&mut warnings, &mut infos);
+    Ok((rows, CachedAnnotations::new(warnings, infos)))
+}
+
+/// Starts the subwindow covering `span` and returns its stream and annotations.
+async fn execute_span_stream<E>(
+    executor: &E,
+    stmt: &EvalStmt,
+    grid: &WindowGrid,
+    span: TimeChunk,
+) -> server_error::Result<(SendableRecordBatchStream, PromqlAnnotationCollector)>
+where
+    E: WindowExecutor + ?Sized,
+{
+    executor
+        .execute_window_stream(span_window(stmt, grid, span)?)
+        .await
+}
+
+/// Polls the next batch of a tail stream under the request's cancellation handle.
+async fn next_tail_batch(
+    stream: &mut SendableRecordBatchStream,
+    cancellation_handle: &Arc<CancellationHandle>,
+) -> server_error::Result<Option<RecordBatch>> {
+    let batch = CancellableFuture::new(stream.try_next(), Arc::clone(cancellation_handle))
+        .await
+        .map_err(|_| server_error::CancelledSnafu.build())?
+        .map_err(BoxedError::new)
+        .context(ExecuteQuerySnafu)?;
+    Ok(batch)
 }
 
 /// The index of the grid point at `ms`.
@@ -601,6 +892,7 @@ mod tests {
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema};
     use datatypes::vectors::{Int64Vector, TimestampMillisecondVector, VectorRef};
+    use servers_api::prometheus_handler::PrometheusRangeBatchSink;
 
     use datatypes::arrow::array::{TimestampMicrosecondArray, TimestampMillisecondArray};
 
@@ -616,14 +908,17 @@ mod tests {
 
     #[async_trait]
     impl WindowExecutor for StrayRowExecutor {
-        async fn execute_window(&self, stmt: EvalStmt) -> server_error::Result<WindowOutput> {
+        async fn execute_window_stream(
+            &self,
+            stmt: EvalStmt,
+        ) -> server_error::Result<(SendableRecordBatchStream, PromqlAnnotationCollector)> {
             let mut points = grid_points(&stmt);
             let past = points.last().copied().unwrap_or_default() + STEP_MS;
             points.push(past);
-            Ok(WindowOutput {
-                rows: rows_at(&points),
-                annotations: CachedAnnotations::default(),
-            })
+            Ok((
+                rows_at(&points).as_stream(),
+                PromqlAnnotationCollector::default(),
+            ))
         }
     }
 
@@ -746,7 +1041,10 @@ mod tests {
 
     #[async_trait]
     impl WindowExecutor for RecordingExecutor {
-        async fn execute_window(&self, stmt: EvalStmt) -> server_error::Result<WindowOutput> {
+        async fn execute_window_stream(
+            &self,
+            stmt: EvalStmt,
+        ) -> server_error::Result<(SendableRecordBatchStream, PromqlAnnotationCollector)> {
             self.windows
                 .lock()
                 .unwrap()
@@ -757,14 +1055,11 @@ mod tests {
                 }
                 .build());
             }
-            let annotations = match &self.warns {
-                Some(warning) => CachedAnnotations::new(vec![warning.clone()], vec![]),
-                None => CachedAnnotations::default(),
-            };
-            Ok(WindowOutput {
-                rows: rows_of(&stmt),
-                annotations,
-            })
+            let collector = PromqlAnnotationCollector::default();
+            if let Some(warning) = &self.warns {
+                collector.record_warning(warning.clone());
+            }
+            Ok((rows_of(&stmt).as_stream(), collector))
         }
     }
 
@@ -774,7 +1069,10 @@ mod tests {
 
     #[async_trait]
     impl WindowExecutor for ForbiddenExecutor {
-        async fn execute_window(&self, stmt: EvalStmt) -> server_error::Result<WindowOutput> {
+        async fn execute_window_stream(
+            &self,
+            stmt: EvalStmt,
+        ) -> server_error::Result<(SendableRecordBatchStream, PromqlAnnotationCollector)> {
             panic!(
                 "a warm span was planned and executed: [{}, {}]",
                 millis(stmt.start),
@@ -789,7 +1087,10 @@ mod tests {
 
     #[async_trait]
     impl WindowExecutor for PerPointBatchExecutor {
-        async fn execute_window(&self, stmt: EvalStmt) -> server_error::Result<WindowOutput> {
+        async fn execute_window_stream(
+            &self,
+            stmt: EvalStmt,
+        ) -> server_error::Result<(SendableRecordBatchStream, PromqlAnnotationCollector)> {
             let points = grid_points(&stmt);
             let batches = points
                 .iter()
@@ -798,10 +1099,8 @@ mod tests {
                     rows.take().pop().expect("one batch per point")
                 })
                 .collect::<Vec<_>>();
-            Ok(WindowOutput {
-                rows: RecordBatches::try_new(rows_at(&[]).schema(), batches).unwrap(),
-                annotations: CachedAnnotations::default(),
-            })
+            let rows = RecordBatches::try_new(rows_at(&[]).schema(), batches).unwrap();
+            Ok((rows.as_stream(), PromqlAnnotationCollector::default()))
         }
     }
 
@@ -811,15 +1110,18 @@ mod tests {
 
     #[async_trait]
     impl WindowExecutor for EmptyMiddleSpanExecutor {
-        async fn execute_window(&self, stmt: EvalStmt) -> server_error::Result<WindowOutput> {
+        async fn execute_window_stream(
+            &self,
+            stmt: EvalStmt,
+        ) -> server_error::Result<(SendableRecordBatchStream, PromqlAnnotationCollector)> {
             let points = grid_points(&stmt)
                 .into_iter()
                 .filter(|ms| !(HEAD_MS + SPAN_MS..HEAD_MS + 2 * SPAN_MS).contains(ms))
                 .collect::<Vec<_>>();
-            Ok(WindowOutput {
-                rows: rows_at(&points),
-                annotations: CachedAnnotations::default(),
-            })
+            Ok((
+                rows_at(&points).as_stream(),
+                PromqlAnnotationCollector::default(),
+            ))
         }
     }
 
@@ -829,11 +1131,245 @@ mod tests {
 
     #[async_trait]
     impl WindowExecutor for AnotherSchemaExecutor {
-        async fn execute_window(&self, stmt: EvalStmt) -> server_error::Result<WindowOutput> {
-            Ok(WindowOutput {
-                rows: rows_with_another_schema(&stmt),
-                annotations: CachedAnnotations::default(),
-            })
+        async fn execute_window_stream(
+            &self,
+            stmt: EvalStmt,
+        ) -> server_error::Result<(SendableRecordBatchStream, PromqlAnnotationCollector)> {
+            Ok((
+                rows_with_another_schema(&stmt).as_stream(),
+                PromqlAnnotationCollector::default(),
+            ))
+        }
+    }
+
+    /// A one-way signal from the async tail to a blocking sink: once set, every
+    /// wait returns immediately.
+    #[derive(Default)]
+    struct StartSignal {
+        started: std::sync::Mutex<bool>,
+        wake: std::sync::Condvar,
+    }
+
+    impl StartSignal {
+        fn signal(&self) {
+            *self.started.lock().unwrap() = true;
+            self.wake.notify_all();
+        }
+
+        fn wait(&self) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut started = self.started.lock().unwrap();
+            while !*started {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return;
+                };
+                let (guard, _) = self.wake.wait_timeout(started, remaining).unwrap();
+                started = guard;
+            }
+        }
+    }
+
+    /// A sink that counts the batches merged into it and signals the first one.
+    struct RecordingSink {
+        merged: Arc<std::sync::atomic::AtomicUsize>,
+        first_merged: Arc<tokio::sync::Notify>,
+        /// When set, every merge waits until the tail window has started.
+        wait_for_tail: Option<Arc<StartSignal>>,
+    }
+
+    impl PrometheusRangeBatchSink for RecordingSink {
+        fn merge_batch(&self, _batch: RecordBatch) -> server_error::Result<()> {
+            if let Some(signal) = &self.wait_for_tail {
+                signal.wait();
+            }
+            self.merged
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.first_merged.notify_one();
+            Ok(())
+        }
+    }
+
+    /// An executor that signals its window started and waits until the test releases it.
+    struct HeldTailExecutor {
+        started: Arc<tokio::sync::Notify>,
+        started_signal: Arc<StartSignal>,
+        release: Arc<tokio::sync::Notify>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl WindowExecutor for HeldTailExecutor {
+        async fn execute_window_stream(
+            &self,
+            stmt: EvalStmt,
+        ) -> server_error::Result<(SendableRecordBatchStream, PromqlAnnotationCollector)> {
+            let _drop = DropFlag(Arc::clone(&self.dropped));
+            self.started_signal.signal();
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok((
+                rows_of(&stmt).as_stream(),
+                PromqlAnnotationCollector::default(),
+            ))
+        }
+    }
+
+    /// An executor whose tail streams one batch, then holds the final batch.
+    struct HeldFinalBatchExecutor {
+        final_polled: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl WindowExecutor for HeldFinalBatchExecutor {
+        async fn execute_window_stream(
+            &self,
+            stmt: EvalStmt,
+        ) -> server_error::Result<(SendableRecordBatchStream, PromqlAnnotationCollector)> {
+            let points = grid_points(&stmt);
+            let split = points.len() / 2;
+            let first_batch = rows_at(&points[..split])
+                .take()
+                .pop()
+                .expect("one first batch");
+            let last_batch = rows_at(&points[split..])
+                .take()
+                .pop()
+                .expect("one final batch");
+            let schema = first_batch.schema.clone();
+            let final_polled = Arc::clone(&self.final_polled);
+            let release = Arc::clone(&self.release);
+            let stream = futures::stream::unfold(
+                (Some(first_batch), Some(last_batch)),
+                move |(first, last)| {
+                    let final_polled = Arc::clone(&final_polled);
+                    let release = Arc::clone(&release);
+                    async move {
+                        match (first, last) {
+                            (Some(batch), other) => Some((
+                                Ok::<_, common_recordbatch::error::Error>(batch),
+                                (None, other),
+                            )),
+                            (None, Some(batch)) => {
+                                final_polled.notify_one();
+                                release.notified().await;
+                                Some((Ok(batch), (None, None)))
+                            }
+                            (None, None) => None,
+                        }
+                    }
+                },
+            );
+            Ok((
+                Box::pin(common_recordbatch::RecordBatchStreamWrapper::new(
+                    schema,
+                    Box::pin(stream),
+                )),
+                PromqlAnnotationCollector::default(),
+            ))
+        }
+    }
+
+    /// An executor that streams a valid tail batch and then a batch beyond its window.
+    struct LateInvalidBatchExecutor;
+
+    #[async_trait]
+    impl WindowExecutor for LateInvalidBatchExecutor {
+        async fn execute_window_stream(
+            &self,
+            stmt: EvalStmt,
+        ) -> server_error::Result<(SendableRecordBatchStream, PromqlAnnotationCollector)> {
+            let points = grid_points(&stmt);
+            let split = points.len() / 2;
+            let first = rows_at(&points[..split]);
+            let mut invalid_points = points[split..].to_vec();
+            invalid_points.push(points.last().copied().unwrap_or_default() + STEP_MS);
+            let last = rows_at(&invalid_points);
+            let schema = first.schema();
+            let batches = first
+                .take()
+                .into_iter()
+                .chain(last.take())
+                .collect::<Vec<_>>();
+            let rows = RecordBatches::try_new(schema, batches).expect("one schema");
+            Ok((rows.as_stream(), PromqlAnnotationCollector::default()))
+        }
+    }
+
+    /// A sink that waits for the tail to start and then rejects its batch, as a
+    /// conversion failure does.
+    struct FailingSink {
+        tail_started: Arc<StartSignal>,
+        discarded: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl PrometheusRangeBatchSink for FailingSink {
+        fn merge_batch(&self, _batch: RecordBatch) -> server_error::Result<()> {
+            self.tail_started.wait();
+            Err(UnexpectedResultSnafu {
+                reason: "the sink rejected the batch".to_string(),
+            }
+            .build())
+        }
+
+        fn discard(&self) {
+            self.discarded
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A sink that records merges and whether its partial response was discarded.
+    struct DiscardingSink {
+        merged: Arc<std::sync::atomic::AtomicUsize>,
+        discarded: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl PrometheusRangeBatchSink for DiscardingSink {
+        fn merge_batch(&self, _batch: RecordBatch) -> server_error::Result<()> {
+            self.merged
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn discard(&self) {
+            self.discarded
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A sink that accepts the first `accept` batches and rejects the rest.
+    struct RejectAfterSink {
+        accepted: std::sync::atomic::AtomicUsize,
+        accept: usize,
+        discarded: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl PrometheusRangeBatchSink for RejectAfterSink {
+        fn merge_batch(&self, _batch: RecordBatch) -> server_error::Result<()> {
+            let index = self
+                .accepted
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if index < self.accept {
+                Ok(())
+            } else {
+                Err(UnexpectedResultSnafu {
+                    reason: "the sink rejected the tail batch".to_string(),
+                }
+                .build())
+            }
+        }
+
+        fn discard(&self) {
+            self.discarded
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -845,12 +1381,22 @@ mod tests {
         // The wall clock is the real one and the tail is empty, so every point of a
         // historical statement is cacheable, and an entry is younger than the ttl unless a
         // test says otherwise.
-        execute_range(executor, cache, identity(), stmt, SystemTime::now()).await
+        execute_range(
+            executor,
+            cache,
+            identity(),
+            stmt,
+            SystemTime::now(),
+            None,
+            Arc::new(CancellationHandle::default()),
+        )
+        .await
     }
 
     fn merged(outcome: RangeOutcome) -> RecordBatches {
         match outcome {
             RangeOutcome::Merged { rows, .. } => rows,
+            RangeOutcome::Sinked { .. } => panic!("the request used a sink"),
             RangeOutcome::Bypassed => panic!("the statement was expected to be spanned"),
         }
     }
@@ -858,6 +1404,7 @@ mod tests {
     fn recorded(outcome: &RangeOutcome) -> CachedAnnotations {
         match outcome {
             RangeOutcome::Merged { annotations, .. } => annotations.clone(),
+            RangeOutcome::Sinked { .. } => panic!("the request used a sink"),
             RangeOutcome::Bypassed => panic!("the statement was expected to be spanned"),
         }
     }
@@ -1141,9 +1688,17 @@ mod tests {
         for _ in 0..2 {
             let executor = RecordingExecutor::default();
             let rows = merged(
-                execute_range(&executor, &cache, identity(), &stmt, now)
-                    .await
-                    .unwrap(),
+                execute_range(
+                    &executor,
+                    &cache,
+                    identity(),
+                    &stmt,
+                    now,
+                    None,
+                    Arc::new(CancellationHandle::default()),
+                )
+                .await
+                .unwrap(),
             );
             assert_eq!(expected, points(&rows));
             assert_eq!(
@@ -1169,9 +1724,17 @@ mod tests {
 
         let executor = RecordingExecutor::default();
         merged(
-            execute_range(&executor, &cache, identity(), &stmt, now)
-                .await
-                .unwrap(),
+            execute_range(
+                &executor,
+                &cache,
+                identity(),
+                &stmt,
+                now,
+                None,
+                Arc::new(CancellationHandle::default()),
+            )
+            .await
+            .unwrap(),
         );
         assert_eq!(
             vec![(HEAD_MS + SPAN_MS, HEAD_MS + 39 * STEP_MS)],
@@ -1342,6 +1905,8 @@ mod tests {
                 identity(),
                 &stmt,
                 at(HEAD_MS - STEP_MS),
+                None,
+                Arc::new(CancellationHandle::default()),
             )
             .await
             .unwrap(),
@@ -1369,6 +1934,8 @@ mod tests {
                 stepped_identity,
                 &stepped,
                 SystemTime::now(),
+                None,
+                Arc::new(CancellationHandle::default()),
             )
             .await
             .unwrap(),
@@ -1386,6 +1953,8 @@ mod tests {
                 identity_of("rate(cpu{code=\"500\"}[5m])"),
                 &other,
                 SystemTime::now(),
+                None,
+                Arc::new(CancellationHandle::default()),
             )
             .await
             .unwrap(),
@@ -1661,6 +2230,430 @@ mod tests {
             Some(points_in(both)),
             stored(&cache, both),
             "and a request over both is served every point in time order"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_cached_prefix_merges_into_the_sink_while_the_tail_is_held() {
+        let cache = Arc::new(cache());
+        fill(&cache, span(HEAD_MS, SPAN_STEPS));
+        let stmt = stmt_from("cpu", HEAD_MS, 40, STEP_MS);
+        let now = at(HEAD_MS + 25 * STEP_MS);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let started_signal = Arc::new(StartSignal::default());
+        let executor = HeldTailExecutor {
+            started: Arc::clone(&started),
+            started_signal: Arc::clone(&started_signal),
+            release: Arc::clone(&release),
+            dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let merged = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first_merged = Arc::new(tokio::sync::Notify::new());
+        let sink: PrometheusRangeBatchSinkRef = Arc::new(RecordingSink {
+            merged: Arc::clone(&merged),
+            first_merged: Arc::clone(&first_merged),
+            wait_for_tail: Some(started_signal),
+        });
+        let run_cache = Arc::clone(&cache);
+        let task = tokio::spawn(async move {
+            execute_range(
+                &executor,
+                &run_cache,
+                identity(),
+                &stmt,
+                now,
+                Some(&sink),
+                Arc::new(CancellationHandle::default()),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("the tail started");
+        tokio::time::timeout(Duration::from_secs(5), first_merged.notified())
+            .await
+            .expect("the cached prefix merged while the tail was held");
+        assert_eq!(
+            1,
+            merged.load(std::sync::atomic::Ordering::SeqCst),
+            "only the cached prefix reached the sink while the tail is incomplete"
+        );
+
+        release.notify_one();
+        let outcome = task.await.expect("the range execution finished").unwrap();
+        assert!(matches!(outcome, RangeOutcome::Sinked { .. }));
+        assert_eq!(
+            2,
+            merged.load(std::sync::atomic::Ordering::SeqCst),
+            "the verified tail joined the prefix in the sink"
+        );
+        assert_eq!(
+            Some(points_in(span(HEAD_MS + SPAN_MS, 5))),
+            stored(&cache, span(HEAD_MS + SPAN_MS, 5)),
+            "the tail published only after its merge succeeded"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_prefix_returns_and_drops_a_pending_tail() {
+        let cache = cache();
+        fill(&cache, span(HEAD_MS, SPAN_STEPS));
+        let stmt = stmt_from("cpu", HEAD_MS, 40, STEP_MS);
+        let now = at(HEAD_MS + 25 * STEP_MS);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started_signal = Arc::new(StartSignal::default());
+        let executor = HeldTailExecutor {
+            started,
+            started_signal: Arc::clone(&started_signal),
+            release,
+            dropped: Arc::clone(&dropped),
+        };
+        let discarded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink: PrometheusRangeBatchSinkRef = Arc::new(FailingSink {
+            tail_started: started_signal,
+            discarded: Arc::clone(&discarded),
+        });
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            execute_range(
+                &executor,
+                &cache,
+                identity(),
+                &stmt,
+                now,
+                Some(&sink),
+                Arc::new(CancellationHandle::default()),
+            ),
+        )
+        .await
+        .expect("a failed prefix must not wait for a pending tail");
+
+        assert!(outcome.is_err(), "the conversion failure is returned");
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "the pending tail future was dropped"
+        );
+        assert!(
+            !discarded.load(std::sync::atomic::Ordering::SeqCst),
+            "a failed request leaves the partial response to the caller to drop"
+        );
+        assert_eq!(0, cache.hit_count(), "a failed prefix counts no hit");
+        assert_eq!(1, cache.entry_count(), "a failed request publishes nothing");
+        assert_eq!(
+            None,
+            stored(&cache, span(HEAD_MS + SPAN_MS, 5)),
+            "a failed request publishes no coverage"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_prefix_and_first_tail_batch_reach_the_sink_before_the_final_batch() {
+        let cache = Arc::new(cache());
+        fill(&cache, span(HEAD_MS, SPAN_STEPS));
+        let stmt = stmt_from("cpu", HEAD_MS, 40, STEP_MS);
+        let now = at(HEAD_MS + 25 * STEP_MS);
+        let final_polled = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let executor = HeldFinalBatchExecutor {
+            final_polled: Arc::clone(&final_polled),
+            release: Arc::clone(&release),
+        };
+        let merged = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sink: PrometheusRangeBatchSinkRef = Arc::new(RecordingSink {
+            merged: Arc::clone(&merged),
+            first_merged: Arc::new(tokio::sync::Notify::new()),
+            wait_for_tail: None,
+        });
+        let run_cache = Arc::clone(&cache);
+        let task = tokio::spawn(async move {
+            execute_range(
+                &executor,
+                &run_cache,
+                identity(),
+                &stmt,
+                now,
+                Some(&sink),
+                Arc::new(CancellationHandle::default()),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), final_polled.notified())
+            .await
+            .expect("the tail reached its final batch");
+        assert_eq!(
+            2,
+            merged.load(std::sync::atomic::Ordering::SeqCst),
+            "the prefix and the first tail batch reached the sink while the final batch is held"
+        );
+        assert_eq!(
+            None,
+            stored(&cache, span(HEAD_MS + SPAN_MS, 5)),
+            "nothing is published before the tail reaches EOF"
+        );
+        assert_eq!(0, cache.hit_count(), "no hit is counted before EOF");
+
+        release.notify_one();
+        let outcome = task.await.expect("the range execution finished").unwrap();
+        assert!(matches!(outcome, RangeOutcome::Sinked { .. }));
+        assert_eq!(
+            3,
+            merged.load(std::sync::atomic::Ordering::SeqCst),
+            "the final tail batch joined the response after it was released"
+        );
+        assert_eq!(
+            Some(points_in(span(HEAD_MS + SPAN_MS, 5))),
+            stored(&cache, span(HEAD_MS + SPAN_MS, 5)),
+            "the stored prefix of the tail published only after EOF"
+        );
+        assert_eq!(1, cache.hit_count());
+    }
+
+    #[tokio::test]
+    async fn a_held_final_batch_on_a_cold_fill_publishes_only_the_cacheable_subset() {
+        let cache = Arc::new(cache());
+        let stmt = stmt_from("cpu", HEAD_MS, 40, STEP_MS);
+        let now = at(HEAD_MS + 25 * STEP_MS);
+        let final_polled = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let executor = HeldFinalBatchExecutor {
+            final_polled: Arc::clone(&final_polled),
+            release: Arc::clone(&release),
+        };
+        let merged = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sink: PrometheusRangeBatchSinkRef = Arc::new(RecordingSink {
+            merged: Arc::clone(&merged),
+            first_merged: Arc::new(tokio::sync::Notify::new()),
+            wait_for_tail: None,
+        });
+        let run_cache = Arc::clone(&cache);
+        let task = tokio::spawn(async move {
+            execute_range(
+                &executor,
+                &run_cache,
+                identity(),
+                &stmt,
+                now,
+                Some(&sink),
+                Arc::new(CancellationHandle::default()),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), final_polled.notified())
+            .await
+            .expect("the cold read reached its final batch");
+        assert_eq!(
+            1,
+            merged.load(std::sync::atomic::Ordering::SeqCst),
+            "the first cold batch reached the sink while the final batch is held"
+        );
+        assert_eq!(0, cache.hit_count(), "a cold read serves no hit");
+        assert_eq!(0, cache.entry_count(), "nothing is published before EOF");
+        assert_eq!(
+            None,
+            stored(&cache, span(HEAD_MS, 40)),
+            "no coverage is published before EOF"
+        );
+
+        release.notify_one();
+        let outcome = task.await.expect("the range execution finished").unwrap();
+        assert!(matches!(outcome, RangeOutcome::Sinked { .. }));
+        assert_eq!(
+            2,
+            merged.load(std::sync::atomic::Ordering::SeqCst),
+            "the final cold batch joined the response after it was released"
+        );
+        assert_eq!(0, cache.hit_count(), "a cold read serves no hit");
+        assert_eq!(1, cache.entry_count(), "the completed read is one entry");
+        assert_eq!(
+            Some(points_in(span(HEAD_MS, 25))),
+            stored(&cache, span(HEAD_MS, 40)),
+            "only the complete cacheable subset is published"
+        );
+        assert_eq!(
+            None,
+            stored(&cache, span(HEAD_MS + 25 * STEP_MS, 15)),
+            "the tail past the cutoff is not stored"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_late_invalid_batch_bypasses_and_discards_the_partial_response() {
+        // With and without a cached prefix, a tail batch past its window bypasses the
+        // cache, leaves the rest to the original plan and discards what the sink took.
+        for resident in [false, true] {
+            let cache = cache();
+            if resident {
+                fill(&cache, span(HEAD_MS, SPAN_STEPS));
+            }
+            let stmt = stmt_from("cpu", HEAD_MS, 40, STEP_MS);
+            let now = at(HEAD_MS + 25 * STEP_MS);
+            let merged = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let discarded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let sink: PrometheusRangeBatchSinkRef = Arc::new(DiscardingSink {
+                merged: Arc::clone(&merged),
+                discarded: Arc::clone(&discarded),
+            });
+
+            let outcome = execute_range(
+                &LateInvalidBatchExecutor,
+                &cache,
+                identity(),
+                &stmt,
+                now,
+                Some(&sink),
+                Arc::new(CancellationHandle::default()),
+            )
+            .await
+            .unwrap();
+
+            assert!(matches!(outcome, RangeOutcome::Bypassed));
+            assert_eq!(
+                if resident { 2 } else { 1 },
+                merged.load(std::sync::atomic::Ordering::SeqCst),
+                "resident: {resident}: only the batches before the invalid one reached the sink"
+            );
+            assert!(
+                discarded.load(std::sync::atomic::Ordering::SeqCst),
+                "resident: {resident}: the partial response was discarded for the original plan"
+            );
+            assert_eq!(0, cache.hit_count(), "a bypass counts no hit");
+            assert_eq!(
+                u64::from(resident),
+                cache.entry_count(),
+                "resident: {resident}: a bypass publishes nothing"
+            );
+            assert_eq!(
+                None,
+                stored(&cache, span(HEAD_MS + SPAN_MS, 5)),
+                "resident: {resident}: a bypass stores no tail coverage"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tail_bypass_leaves_the_sink_unfinished() {
+        let cache = cache();
+        fill(&cache, span(HEAD_MS, SPAN_STEPS));
+        let stmt = stmt_from("cpu", HEAD_MS, 42, STEP_MS);
+        let merged = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let discarded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink: PrometheusRangeBatchSinkRef = Arc::new(DiscardingSink {
+            merged: Arc::clone(&merged),
+            discarded: Arc::clone(&discarded),
+        });
+
+        let outcome = execute_range(
+            &AnotherSchemaExecutor,
+            &cache,
+            identity(),
+            &stmt,
+            SystemTime::now(),
+            Some(&sink),
+            Arc::new(CancellationHandle::default()),
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(outcome, RangeOutcome::Bypassed));
+        assert_eq!(
+            1,
+            merged.load(std::sync::atomic::Ordering::SeqCst),
+            "only the cached prefix reached the sink; the mismatched tail did not"
+        );
+        assert!(
+            discarded.load(std::sync::atomic::Ordering::SeqCst),
+            "the mismatched tail discards the partial response for the original plan"
+        );
+        assert_eq!(
+            1,
+            cache.entry_count(),
+            "a bypassed request publishes nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_hit_keeps_the_ordinary_result_path() {
+        let cache = cache();
+        fill(&cache, span(HEAD_MS, SPAN_STEPS));
+        let stmt = stmt_from("cpu", HEAD_MS, SPAN_STEPS as u64, STEP_MS);
+        let merged = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sink: PrometheusRangeBatchSinkRef = Arc::new(RecordingSink {
+            merged: Arc::clone(&merged),
+            first_merged: Arc::new(tokio::sync::Notify::new()),
+            wait_for_tail: None,
+        });
+
+        let outcome = execute_range(
+            &ForbiddenExecutor,
+            &cache,
+            identity(),
+            &stmt,
+            SystemTime::now(),
+            Some(&sink),
+            Arc::new(CancellationHandle::default()),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            matches!(outcome, RangeOutcome::Merged { .. }),
+            "a full hit stays on the rows path"
+        );
+        assert_eq!(
+            0,
+            merged.load(std::sync::atomic::Ordering::SeqCst),
+            "a full hit schedules no prefix merge"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_suffix_merge_publishes_nothing() {
+        let cache = cache();
+        fill(&cache, span(HEAD_MS, SPAN_STEPS));
+        let stmt = stmt_from("cpu", HEAD_MS, 40, STEP_MS);
+        let now = at(HEAD_MS + 25 * STEP_MS);
+        let discarded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink: PrometheusRangeBatchSinkRef = Arc::new(RejectAfterSink {
+            accepted: std::sync::atomic::AtomicUsize::new(0),
+            accept: 1,
+            discarded: Arc::clone(&discarded),
+        });
+
+        let outcome = execute_range(
+            &RecordingExecutor::default(),
+            &cache,
+            identity(),
+            &stmt,
+            now,
+            Some(&sink),
+            Arc::new(CancellationHandle::default()),
+        )
+        .await;
+
+        assert!(outcome.is_err(), "the tail merge failure is returned");
+        assert!(
+            !discarded.load(std::sync::atomic::Ordering::SeqCst),
+            "a failed request leaves the partial response to the caller to drop"
+        );
+        let fills = resident(&cache, &identity(), span(HEAD_MS, 40));
+        assert_eq!(1, fills.len(), "only the resident prefix fill remains");
+        assert_eq!(span(HEAD_MS, SPAN_STEPS), fills[0].span);
+        assert_eq!(
+            Some(points_in(span(HEAD_MS, SPAN_STEPS))),
+            stored(&cache, span(HEAD_MS, SPAN_STEPS)),
+            "the resident coverage is unchanged"
+        );
+        assert_eq!(
+            None,
+            stored(&cache, span(HEAD_MS + SPAN_MS, 5)),
+            "the rejected read published no coverage"
         );
     }
 }

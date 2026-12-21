@@ -17,14 +17,14 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasher;
 use std::ops::Range;
+use std::sync::Mutex;
 
 use arrow::array::{Array, ArrayRef, AsArray, StructArray};
 use arrow::buffer::BooleanBuffer;
 use arrow::compute::kernels::cmp::distinct;
 use arrow::datatypes::{Float64Type, TimestampMillisecondType};
 use arrow_schema::DataType;
-use axum::Json;
-use axum::http::HeaderValue;
+use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
@@ -51,7 +51,7 @@ use serde_json::Value;
 use snafu::{OptionExt, ResultExt};
 
 use crate::error::{
-    ArrowSnafu, CollectRecordbatchSnafu, DataFusionSnafu, Result, UnexpectedResultSnafu,
+    ArrowSnafu, CollectRecordbatchSnafu, DataFusionSnafu, Error, Result, UnexpectedResultSnafu,
     status_code_to_http_status,
 };
 use crate::http::header::{GREPTIME_DB_HEADER_METRICS, collect_plan_metrics};
@@ -59,11 +59,67 @@ use crate::http::prometheus::{
     PromData, PromNativeHistogram, PromQueryResult, PromSeriesMatrix, PromSeriesVector,
     PrometheusResponse,
 };
+use crate::prometheus_handler::PrometheusRangeBatchSink;
 
 #[derive(Default)]
 struct PromSeriesSamples {
     values: Vec<(f64, PromSampleValue)>,
     histograms: Vec<(f64, PromNativeHistogram)>,
+}
+
+/// The request-private response buffer of a Prometheus range query.
+///
+/// It fills the same per-series accumulator [`PrometheusJsonResponse`] uses for
+/// a completed result, so a handler can merge the cached prefix while the tail
+/// executes and each verified tail batch as it arrives. Nothing merged here is
+/// emitted unless the caller finishes the sink, which it does only after the
+/// handler returns the request as sinked.
+pub(crate) struct PrometheusRangeSink {
+    metric_name: Option<String>,
+    state: Mutex<PrometheusRangeSinkState>,
+}
+
+#[derive(Default)]
+struct PrometheusRangeSinkState {
+    layout: Option<ColumnLayout>,
+    buffer: IndexMap<Vec<(String, String)>, PromSeriesSamples>,
+}
+
+impl PrometheusRangeSink {
+    pub(crate) fn new(metric_name: Option<String>) -> Self {
+        Self {
+            metric_name,
+            state: Mutex::new(PrometheusRangeSinkState::default()),
+        }
+    }
+
+    /// Completes the response data from the batches merged so far.
+    pub(crate) fn finish(&self) -> Result<PrometheusResponse> {
+        let state = std::mem::take(&mut *self.state.lock().unwrap());
+        if state.layout.is_none() {
+            return Ok(empty_data(ValueType::Matrix));
+        }
+        samples_to_data(state.buffer, ValueType::Matrix)
+    }
+}
+
+impl PrometheusRangeBatchSink for PrometheusRangeSink {
+    fn merge_batch(&self, batch: RecordBatch) -> Result<()> {
+        let state = &mut *self.state.lock().unwrap();
+        let PrometheusRangeSinkState { layout, buffer } = state;
+        if layout.is_none() {
+            *layout = Some(ColumnLayout::infer(&batch.schema)?);
+        }
+        let layout = layout
+            .as_ref()
+            .expect("layout inferred from the first batch");
+        merge_batch(buffer, layout, &batch, self.metric_name.as_deref())?;
+        Ok(())
+    }
+
+    fn discard(&self) {
+        *self.state.lock().unwrap() = PrometheusRangeSinkState::default();
+    }
 }
 
 /// A sample value of the Prometheus HTTP API JSON format.
@@ -162,7 +218,7 @@ impl IntoResponse for PrometheusJsonResponse {
 
         let http_code = self.status_code.map(|c| status_code_to_http_status(&c));
 
-        let mut resp = Json(self).into_response();
+        let mut resp = json_response(serde_json::to_vec(&self));
 
         if let Some(http_code) = http_code {
             *resp.status_mut() = http_code;
@@ -173,6 +229,24 @@ impl IntoResponse for PrometheusJsonResponse {
         }
 
         resp
+    }
+}
+
+fn json_response(result: serde_json::Result<Vec<u8>>) -> Response {
+    match result {
+        Ok(body) => (
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            )],
+            body,
+        )
+            .into_response(),
+        Err(err) => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            err.to_string(),
+        )
+            .into_response(),
     }
 }
 
@@ -262,28 +336,48 @@ impl PrometheusJsonResponse {
         }
         .await;
 
-        let result_type_string = result_type.to_string();
+        Self::finalize_response(response, result_type, collector)
+    }
 
-        let mut response = match response {
-            Ok(resp) => resp,
-            Err(err) => {
-                // Prometheus won't report error if querying nonexist label and metric
-                if err.status_code() == StatusCode::TableNotFound
-                    || err.status_code() == StatusCode::TableColumnNotFound
-                {
-                    Self::success(PrometheusResponse::PromData(PromData {
-                        result_type: result_type_string,
-                        ..Default::default()
-                    }))
-                } else {
-                    Self::error(err.status_code(), err.output_msg())
-                }
-            }
+    /// Completes a response from a range sink that received the handler's batches.
+    pub(crate) fn from_range_sink(
+        sink: &PrometheusRangeSink,
+        collector: Option<PromqlAnnotationCollector>,
+    ) -> Self {
+        Self::finalize_response(
+            sink.finish().map(Self::success),
+            ValueType::Matrix,
+            collector,
+        )
+    }
+
+    fn finalize_response(
+        result: Result<Self>,
+        result_type: ValueType,
+        collector: Option<PromqlAnnotationCollector>,
+    ) -> Self {
+        let mut response = match result {
+            Ok(response) => response,
+            Err(err) => Self::error_response(err, result_type),
         };
         if let Some(collector) = collector {
             response.append_promql_annotations(&collector);
         }
         response
+    }
+
+    fn error_response(err: Error, result_type: ValueType) -> Self {
+        // Prometheus won't report error if querying nonexist label and metric
+        if err.status_code() == StatusCode::TableNotFound
+            || err.status_code() == StatusCode::TableColumnNotFound
+        {
+            Self::success(PrometheusResponse::PromData(PromData {
+                result_type: result_type.to_string(),
+                ..Default::default()
+            }))
+        } else {
+            Self::error(err.status_code(), err.output_msg())
+        }
     }
 
     /// Convert [RecordBatches] to [PromData]
@@ -798,6 +892,8 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::array::StringViewArray;
+    use axum::body::to_bytes;
+    use axum::http::{HeaderMap, StatusCode as HttpStatusCode, header};
     use common_query::native_histogram::{
         CUSTOM_BUCKETS_SCHEMA, CounterResetHint, NativeHistogram, Span, build_histogram_array,
         native_histogram_value_type,
@@ -2352,5 +2448,75 @@ mod tests {
                 [0, f64::MAX.to_string(), "+Inf", "1"]
             ])
         );
+    }
+
+    async fn response_parts(response: Response) -> (HttpStatusCode, HeaderMap, Vec<u8>) {
+        let (parts, body) = response.into_parts();
+        let body = to_bytes(body, usize::MAX).await.unwrap();
+        (parts.status, parts.headers, body.to_vec())
+    }
+
+    #[tokio::test]
+    async fn into_response_serializes_matrix_annotations_and_metrics() {
+        let mut response =
+            PrometheusJsonResponse::success(PrometheusResponse::PromData(PromData {
+                result_type: "matrix".to_string(),
+                result: PromQueryResult::Matrix(vec![PromSeriesMatrix {
+                    metric: BTreeMap::from([("host".to_string(), "a".to_string())]),
+                    values: vec![(1000.0, PromSampleValue::Number(1.5))],
+                    histograms: Vec::new(),
+                }]),
+            }));
+        response.warnings = Some(vec!["warn".to_string()]);
+        response.infos = Some(vec!["info".to_string()]);
+        response
+            .resp_metrics
+            .insert("plan".to_string(), Value::from("scan"));
+
+        let (status, headers, body) = response_parts(response.into_response()).await;
+
+        assert_eq!(status, HttpStatusCode::OK);
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+        assert_eq!(headers[&GREPTIME_DB_HEADER_METRICS], r#"{"plan":"scan"}"#);
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"host":"a"},"values":[[1000.0,"1.5"]]}]},"warnings":["warn"],"infos":["info"]}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn into_response_preserves_error_status_and_json() {
+        let response = PrometheusJsonResponse::error(StatusCode::InvalidArguments, "bad query");
+
+        let (status, headers, body) = response_parts(response.into_response()).await;
+
+        assert_eq!(status, HttpStatusCode::BAD_REQUEST);
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            r#"{"status":"error","error":"bad query","errorType":"InvalidArguments"}"#
+        );
+    }
+
+    struct FailingSerialize;
+
+    impl Serialize for FailingSerialize {
+        fn serialize<S: Serializer>(&self, _serializer: S) -> std::result::Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("serialize failed"))
+        }
+    }
+
+    #[tokio::test]
+    async fn serialization_error_response_matches_axum_json() {
+        let expected = axum::Json(FailingSerialize).into_response();
+        let actual = json_response(serde_json::to_vec(&FailingSerialize));
+
+        let (status, headers, body) = response_parts(actual).await;
+        assert_eq!(status, HttpStatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[header::CONTENT_TYPE], "text/plain; charset=utf-8");
+        assert_eq!(response_parts(expected).await, (status, headers, body));
     }
 }

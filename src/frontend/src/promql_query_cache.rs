@@ -1061,24 +1061,45 @@ pub(crate) fn slice_span(
     let schema = rows.schema();
     let mut kept = Vec::new();
     for batch in rows.iter() {
-        if batch.num_rows() == 0 {
-            continue;
+        if let Some(batch) = slice_batch(batch, span)? {
+            kept.push(batch);
         }
-        let column = timestamp_column(batch)?;
-        let mask = span_mask(batch, column, span)?;
-        let filtered =
-            datatypes::arrow::compute::filter_record_batch(batch.df_record_batch(), &mask)
-                .map_err(|error| {
-                    UnexpectedResultSnafu {
-                        reason: format!("a hit's rows cannot be sliced to {span:?}: {error}"),
-                    }
-                    .build()
-                })?;
-        kept.push(RecordBatch::from_df_record_batch(schema.clone(), filtered));
     }
     RecordBatches::try_new(schema, kept)
         .map_err(BoxedError::new)
         .context(ExecuteQuerySnafu)
+}
+
+/// The rows of `batch` whose timestamp falls inside `span`, when any.
+///
+/// A batch whose rows all fall inside `span` is handed back as it is.
+pub(crate) fn slice_batch(
+    batch: &RecordBatch,
+    span: TimeChunk,
+) -> server_error::Result<Option<RecordBatch>> {
+    if batch.num_rows() == 0 {
+        return Ok(None);
+    }
+    let column = timestamp_column(batch)?;
+    let mask = span_mask(batch, column, span)?;
+    let kept = mask.true_count();
+    if kept == 0 {
+        return Ok(None);
+    }
+    if kept == batch.num_rows() {
+        return Ok(Some(batch.clone()));
+    }
+    let filtered = datatypes::arrow::compute::filter_record_batch(batch.df_record_batch(), &mask)
+        .map_err(|error| {
+        UnexpectedResultSnafu {
+            reason: format!("the rows cannot be sliced to {span:?}: {error}"),
+        }
+        .build()
+    })?;
+    Ok(Some(RecordBatch::from_df_record_batch(
+        batch.schema.clone(),
+        filtered,
+    )))
 }
 
 /// The mask [`slice_span`] keeps the rows of `batch` inside `span` with.
