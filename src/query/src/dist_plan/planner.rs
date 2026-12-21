@@ -51,17 +51,17 @@ use table::metadata::{TableInfo, TableInfoRef, TableType};
 use table::table::adapter::DfTableProviderAdapter;
 use table::table_name::TableName;
 
-use crate::dist_plan::MaterializedInput;
 use crate::dist_plan::PredicateExtractor;
 use crate::dist_plan::commutativity::requires_single_region_route;
 use crate::dist_plan::materialize_broadcast_join::MaterializeBroadcastJoin;
 use crate::dist_plan::materialize_exec::MaterializeExec;
 use crate::dist_plan::merge_scan::{
-    MergeScanBroadcast, MergeScanExec, MergeScanLogicalPlan, RouteLayout,
-    requires_whole_series_routes, routes_changed_error,
+    MergeScanBroadcast, MergeScanExec, RouteLayout, requires_whole_series_routes,
+    routes_changed_error,
 };
 use crate::dist_plan::merge_sort::{MergeSortExec, MergeSortLogicalPlan};
 use crate::dist_plan::region_pruner::{ConstraintPruner, partition_comparison_matches};
+use crate::dist_plan::{MaterializedInput, MergeScanLogicalPlan};
 use crate::error::{CatalogSnafu, PartitionRuleManagerSnafu, TableNotFoundSnafu};
 use crate::optimizer::expr_depth;
 use crate::region_query::RegionQueryHandlerRef;
@@ -390,23 +390,17 @@ impl ExtensionPlanner for DistExtensionPlanner {
 
         if merge_scan.is_placeholder() || Self::requires_frontend_scan(input_plan)? {
             // Region plans resolve table names again and would lose a visibility-checked provider.
-            if requires_single_region_route(input_plan)? {
-                return Err(DataFusionError::Plan(
-                    "a region-local PromQL plan cannot execute on the frontend".into(),
-                ));
-            }
             return fallback(input_plan).await;
         }
 
         let optimized_plan = input_plan;
-        // A raw source, a plan that requires whole-series routes, or a region-local multi-scan
-        // pair only answers correctly on the regions, so a routing failure is returned rather
-        // than replaced by a local plan.
+        // A region-local series plan only answers correctly on the regions, so a routing failure
+        // is returned rather than replaced by a local plan.
         let requires_regions = matches!(input_plan, LogicalPlan::Extension(extension)
             if extension.node.as_any().is::<promql::extension_plan::RawSeriesSource>())
             || requires_whole_series_routes(input_plan)?;
         let Some(table_name) = Self::extract_full_table_name(input_plan)? else {
-            if requires_regions || requires_single_region_route(input_plan)? {
+            if requires_regions {
                 return Err(DataFusionError::Plan(
                     "a region-local series plan has no region route table".into(),
                 ));
@@ -420,13 +414,8 @@ impl ExtensionPlanner for DistExtensionPlanner {
             Err(error) if requires_regions || is_routes_changed_error(&error) => {
                 return Err(error);
             }
-            Err(error) => {
-                if requires_single_region_route(input_plan)? {
-                    return Err(error);
-                }
-                // Existing non-raw plans may still execute locally when no peers are found.
-                return fallback(optimized_plan).await;
-            }
+            // Existing non-raw plans may still execute locally when no peers are found.
+            Err(_) => return fallback(optimized_plan).await,
         };
         let regions = route_plan.regions;
         let series_disjoint = route_plan.series_disjoint;
