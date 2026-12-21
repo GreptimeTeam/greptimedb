@@ -2853,7 +2853,6 @@ async fn test_truncate_while_indexing_encoded_bulk_part_removes_uploaded_sst() {
 
 #[derive(Debug, Default, Clone)]
 struct RebuildSketchProvider {
-    series_updates: bool,
     fail_manual_plan: bool,
     build_on_flush: Arc<AtomicBool>,
     memory_limit: Option<usize>,
@@ -2909,14 +2908,14 @@ impl IndexKindHandler for RebuildSketchProvider {
         {
             return Ok(None);
         }
+        // The test provider summarizes whatever column carries the extension key: a user
+        // column in a Parquet region, an identity column in a Narthex region.
         assert!(
-            context
-                .metadata
-                .column_by_id(0)
-                .unwrap()
+            context.metadata.column_metadatas.iter().any(|column| column
                 .column_schema
                 .metadata()
-                .contains_key(datatypes::schema::HLL_KEY)
+                .contains_key(datatypes::schema::HLL_KEY)),
+            "test provider requires one HLL column"
         );
         Ok(Some(Arc::new(Self {
             manual_build: context.build_type == IndexBuildType::Manual,
@@ -2938,15 +2937,8 @@ impl PlannedIndex for RebuildSketchProvider {
         }]
     }
 
-    fn supports_series_updates(&self) -> bool {
-        self.series_updates
-    }
-
     fn is_current(&self, file: &FileMeta, _: &PlanContext<'_>) -> bool {
-        (matches!(
-            file.format,
-            crate::sst::file::FileFormat::NarthexSeriesIndex(_)
-        ) || self.manual_finished.load(Ordering::Relaxed))
+        self.manual_finished.load(Ordering::Relaxed)
             && file
                 .indexes
                 .iter()
@@ -3027,12 +3019,6 @@ struct RebuildSketchCreator {
 impl IndexCreator for RebuildSketchCreator {
     fn requires_row_scan(&self) -> bool {
         !self.imported
-    }
-
-    fn update_series(&mut self, key: &[u8], count: u64) -> Result<(), BoxedError> {
-        assert!(!self.imported && !key.is_empty());
-        self.rows += count as usize;
-        Ok(())
     }
 
     async fn update(&mut self, batch: &mut Batch) -> Result<(), BoxedError> {
@@ -3257,18 +3243,22 @@ async fn assert_sketch_rows(
     assert_eq!(bytes.as_ref(), expected_rows.to_le_bytes().as_slice());
 }
 
-fn narthex_sketch_setup(series_updates: bool) -> (RegionCreateRequest, Plugins, Arc<AtomicBool>) {
+/// Configures a Narthex region whose only sketch target is the `__table_id` identity column.
+fn narthex_sketch_setup() -> (RegionCreateRequest, Plugins, Arc<AtomicBool>) {
     use crate::test_util::sparse_metric_create_request;
 
     let plugins = Plugins::new();
     let build_on_flush = Arc::new(AtomicBool::new(true));
     plugins.insert::<IndexKindProviderRef>(Arc::new(RebuildSketchProvider {
-        series_updates,
         build_on_flush: build_on_flush.clone(),
         ..Default::default()
     }));
     let mut request = sparse_metric_create_request("narthex");
-    request.column_metadatas[0]
+    request
+        .column_metadatas
+        .iter_mut()
+        .find(|column| column.column_id == store_api::storage::consts::ReservedColumnId::table_id())
+        .unwrap()
         .column_schema
         .mut_metadata()
         .insert(
@@ -3282,13 +3272,13 @@ fn narthex_sketch_setup(series_updates: bool) -> (RegionCreateRequest, Plugins, 
 #[case::streamed(false)]
 #[case::encoded(true)]
 #[tokio::test]
-async fn test_narthex_flush_builds_series_sketch(#[case] direct: bool) {
+async fn test_narthex_flush_builds_samples_sketch(#[case] direct: bool) {
     use crate::memtable::RangesOptions;
     use crate::test_util::sparse_metric_put;
     use crate::test_util::sst_util::new_sparse_primary_key;
 
     let mut env = TestEnv::new().await;
-    let (mut request, plugins, _) = narthex_sketch_setup(true);
+    let (mut request, plugins, _) = narthex_sketch_setup();
     let engine = env
         .create_engine_with_plugins(MitoConfig::default(), plugins)
         .await;
@@ -3329,50 +3319,58 @@ async fn test_narthex_flush_builds_series_sketch(#[case] direct: bool) {
     let version = region.version();
     let files = &version.ssts.levels()[0].files;
     assert_eq!(files.len(), 1);
-    let file = files.values().next().unwrap();
-    assert!(!file.meta_ref().exists_index());
+    let samples = files.values().next().unwrap();
+    // The samples file owns the sketch of the rows it stores.
+    assert_eq!(
+        samples.meta_ref().available_indexes.as_slice(),
+        &[IndexType::HllIndex]
+    );
+    assert_eq!(samples.meta_ref().index_version(), Some(0));
+    assert_eq!(samples.meta_ref().num_rows, 2);
+    // A series file describes labels only.
     let series = version.ssts.series_indexes();
     assert_eq!(series.len(), 1);
     let series_file = series.values().next().unwrap();
     assert_eq!(series_file.meta_ref().num_rows, 1);
     assert_eq!(series_file.meta_ref().num_series, 1);
+    assert!(!series_file.meta_ref().exists_index());
+
     let snapshot = engine.build_index_snapshot(id).unwrap();
     let mut candidates = snapshot.sketch_files(common_time::range::TimestampRange::min_to_max());
     let candidate = candidates.next().unwrap().unwrap().file;
-    assert_eq!(candidate.file_id, series_file.meta_ref().file_id);
+    assert_eq!(candidate.file_id, samples.meta_ref().file_id);
     assert_eq!(
         snapshot.index_file_key(&candidate).unwrap().handle(),
         &candidate
     );
     assert!(candidates.next().is_none());
+
     if let [input] = encoded.as_slice() {
-        assert_eq!(file.meta_ref().file_id, input.sst_info.file_id);
+        assert_eq!(samples.meta_ref().file_id, input.sst_info.file_id);
         let crate::memtable::EncodedData::Narthex(part) = &input.data else {
             panic!("expected encoded samples");
         };
+        // One attempt owns both artifacts, so a retry can reuse exactly this pair.
+        let outputs = part.flush_outputs().unwrap();
         assert_eq!(
-            &part.flush_series_index().unwrap().file_id,
-            &series_file.meta_ref().file_id
+            outputs.series_index.unwrap().file_id,
+            series_file.meta_ref().file_id
         );
+        assert_eq!(outputs.samples_index.unwrap().entries.len(), 1);
     }
-    let file = series_file;
-    assert_eq!(
-        file.meta_ref().available_indexes.as_slice(),
-        &[IndexType::HllIndex]
-    );
-    assert_sketch_rows(&region.access_layer, file.index_id(), 2).await;
+    assert_sketch_rows(&region.access_layer, samples.index_id(), 2).await;
     engine.stop().await.unwrap();
 }
 
 #[tokio::test]
-async fn test_narthex_sample_compaction_preserves_series_sketches() {
+async fn test_narthex_sample_compaction_rebuilds_sample_sketches() {
     use crate::engine::compaction_test::compact;
     use crate::test_util::sparse_metric_put;
     use crate::test_util::sst_util::new_sparse_primary_key;
 
     let mut env = TestEnv::new().await;
     let config = async_build_mode_config(false);
-    let (mut request, plugins, _) = narthex_sketch_setup(true);
+    let (mut request, plugins, _) = narthex_sketch_setup();
     request.column_metadatas[0]
         .column_schema
         .set_inverted_index(true);
@@ -3414,28 +3412,81 @@ async fn test_narthex_sample_compaction_preserves_series_sketches() {
         for file in files {
             assert_eq!(file.level, level);
             assert_eq!(file.num_rows, rows as u64);
-            assert_eq!(file.index_version, 0);
-            assert!(!file.exists_index());
+            // Every output is rebuilt from the rows it stores, so the sketch count
+            // matches the physical rows instead of the pre-merge write count.
+            assert_eq!(file.available_indexes.as_slice(), &[IndexType::HllIndex]);
+            assert_sketch_rows(&region.access_layer, file.index_id(), rows).await;
         }
         let version = region.version();
         let series = version.ssts.series_indexes();
         assert_eq!(series.len(), 2);
         for index in series.values() {
-            assert_sketch_rows(&region.access_layer, index.index_id(), 2).await;
+            assert!(!index.meta_ref().exists_index());
         }
     }
     engine.stop().await.unwrap();
 }
 
 #[rstest::rstest]
-#[case::all_indexed(true)]
-#[case::first_unindexed(false)]
+#[case::sketch_present(true)]
+#[case::sketch_absent(false)]
 #[tokio::test]
-async fn test_narthex_series_merge_sketch_coverage(#[case] first_indexed: bool) {
+async fn test_narthex_samples_are_excluded_from_index_rebuild(#[case] build_on_flush: bool) {
     use crate::test_util::sparse_metric_put;
     use crate::test_util::sst_util::new_sparse_primary_key;
+
     let mut env = TestEnv::new().await;
-    let (request, plugins, build_on_flush) = narthex_sketch_setup(true);
+    let (request, plugins, flush_flag) = narthex_sketch_setup();
+    flush_flag.store(build_on_flush, Ordering::Relaxed);
+    // Async mode also queues a background rebuild for a file without an extension index.
+    let engine = env
+        .create_engine_with_plugins(async_build_mode_config(false), plugins)
+        .await;
+    let id = RegionId::new(1024, 0);
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    engine
+        .handle_request(id, sparse_metric_put(key, 1000, Some(1.0)))
+        .await
+        .unwrap();
+    flush_region(&engine, id, None).await;
+
+    // A generic rebuild must never open a samples file with a Parquet reader, and must
+    // never publish empty index metadata over the descriptors the writer produced.
+    engine
+        .handle_request(
+            id,
+            RegionRequest::BuildIndex(RegionBuildIndexRequest::default()),
+        )
+        .await
+        .unwrap();
+
+    let files = current_file_metas(&engine, id).await;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].exists_index(), build_on_flush);
+    if build_on_flush {
+        assert_eq!(
+            files[0].available_indexes.as_slice(),
+            &[IndexType::HllIndex]
+        );
+        assert_eq!(files[0].index_version, 0);
+        assert_sketch_rows(&region.access_layer, files[0].index_id(), 1).await;
+    }
+    assert_eq!(scan_timestamps(&engine, id).await, [1000]);
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_narthex_series_merge_leaves_sample_sketches() {
+    use crate::test_util::sparse_metric_put;
+    use crate::test_util::sst_util::new_sparse_primary_key;
+
+    let mut env = TestEnv::new().await;
+    let (request, plugins, _) = narthex_sketch_setup();
     let engine = env
         .create_engine_with_plugins(MitoConfig::default(), plugins)
         .await;
@@ -3446,67 +3497,40 @@ async fn test_narthex_series_merge_sketch_coverage(#[case] first_indexed: bool) 
         .unwrap();
     let region = engine.get_region(id).unwrap();
     let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
-    let mut unindexed = None;
-    let flushes = if first_indexed { 4 } else { 5 };
-    for ts in 0..flushes {
-        build_on_flush.store(ts > 0 || first_indexed, Ordering::Relaxed);
+    for ts in 0..4 {
         engine
             .handle_request(id, sparse_metric_put(key.clone(), ts, Some(1.0)))
             .await
             .unwrap();
         flush_region(&engine, id, None).await;
-        if ts + 1 < flushes {
-            let version = region.version();
-            let files = version.ssts.series_indexes();
-            assert_eq!(files.len(), ts as usize + 1);
-            if ts == 0 && !first_indexed {
-                unindexed = Some(files.values().next().unwrap().file_id());
-            }
-            assert_eq!(
-                files
-                    .values()
-                    .filter(|file| file.meta_ref().exists_index())
-                    .count(),
-                ts as usize + usize::from(first_indexed)
-            );
-        }
     }
-    let index = tokio::time::timeout(Duration::from_secs(10), async {
+    let merged = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let version = region.version();
-            let indexes = version.ssts.series_indexes();
-            if indexes.len() == 1 + usize::from(unindexed.is_some()) {
-                if let Some(id) = unindexed {
-                    let original = indexes.values().find(|file| file.file_id() == id).unwrap();
-                    assert_eq!(original.meta_ref().index_version(), None);
-                }
-                break indexes
+            if version.ssts.series_indexes().len() == 1 {
+                break version
+                    .ssts
+                    .series_indexes()
                     .values()
-                    .find(|file| file.meta_ref().exists_index())
+                    .next()
                     .unwrap()
                     .clone();
             }
+            drop(version);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .unwrap();
-    assert_eq!(index.meta_ref().num_rows, 1);
-    assert_eq!(index.meta_ref().num_series, 1);
-    assert_sketch_rows(&region.access_layer, index.index_id(), 4).await;
-    if unindexed.is_some() {
-        engine
-            .handle_request(id, crate::test_util::build_series_index_request())
-            .await
-            .unwrap();
-        let version = region.version();
-        let repaired = version
-            .ssts
-            .series_indexes()
-            .values()
-            .find(|file| file.file_id() != index.file_id())
-            .unwrap();
-        assert_sketch_rows(&region.access_layer, repaired.index_id(), 1).await;
+    // The merged series file holds labels only; the sketches stay on the samples files.
+    assert!(!merged.meta_ref().exists_index());
+    assert_eq!(merged.meta_ref().partition_expr, None);
+
+    let files = current_file_metas(&engine, id).await;
+    assert_eq!(files.len(), 4);
+    for file in files {
+        assert_eq!(file.available_indexes.as_slice(), &[IndexType::HllIndex]);
+        assert_sketch_rows(&region.access_layer, file.index_id(), 1).await;
     }
     engine.stop().await.unwrap();
 }
@@ -3538,13 +3562,13 @@ async fn install_series_partition(
 
 #[tokio::test]
 async fn test_narthex_series_maintenance_without_provider() {
+    use crate::test_util::sparse_metric_put;
     use crate::test_util::sst_util::new_sparse_primary_key;
-    use crate::test_util::{build_series_index_request, sparse_metric_put};
     use datatypes::value::Value;
     use partition::expr::col;
 
     let mut env = TestEnv::new().await;
-    let (request, plugins, _) = narthex_sketch_setup(true);
+    let (request, plugins, _) = narthex_sketch_setup();
     let table_dir = request.table_dir.clone();
     let options = request.options.clone();
     let id = RegionId::new(1024, 0);
@@ -3564,36 +3588,13 @@ async fn test_narthex_series_maintenance_without_provider() {
     flush_region(&engine, id, None).await;
     let version = region.version();
     let original = version.ssts.series_indexes().values().next().unwrap();
-    assert!(original.meta_ref().exists_index());
+    assert!(!original.meta_ref().exists_index());
     let original_id = original.meta_ref().file_id;
     drop(version);
     drop(region);
     engine.stop().await.unwrap();
 
-    let engine = env.new_mito_engine(MitoConfig::default()).await;
-    reopen_region(&engine, id, table_dir.clone(), true, options.clone()).await;
-    let region = engine.get_region(id).unwrap();
-    let rule = col("tag_0").eq(Value::String("api".into()));
-    install_series_partition(&region, &rule).await;
-    let err = engine
-        .handle_request(id, build_series_index_request())
-        .await
-        .unwrap_err();
-    assert!(
-        format!("{err:?}").contains("no registered handler"),
-        "{err:?}"
-    );
-    assert!(
-        region
-            .version()
-            .ssts
-            .series_indexes()
-            .contains_key(&original_id)
-    );
-    drop(region);
-    engine.stop().await.unwrap();
-
-    // Periodic maintenance can still filter the parent file after a downgrade.
+    // Rescoping merges no sketch, so maintenance runs without any index provider.
     let engine = env
         .new_mito_engine(MitoConfig {
             experimental_series_index_maintenance_interval: Duration::from_millis(20),
@@ -3602,6 +3603,8 @@ async fn test_narthex_series_maintenance_without_provider() {
         .await;
     reopen_region(&engine, id, table_dir, true, options).await;
     let region = engine.get_region(id).unwrap();
+    let rule = col("tag_0").eq(Value::String("api".into()));
+    install_series_partition(&region, &rule).await;
     crate::engine::object_store_wal_test::wait_until(|| {
         !region
             .version()
@@ -3618,55 +3621,6 @@ async fn test_narthex_series_maintenance_without_provider() {
     assert!(!file.exists_index());
     assert_eq!(file.num_series, 1);
     assert_eq!(scan_timestamps(&engine, id).await, [60_000]);
-    engine.stop().await.unwrap();
-}
-
-#[tokio::test]
-async fn test_narthex_series_incomplete_coverage_preserves_input() {
-    use crate::test_util::sst_util::new_sparse_primary_key;
-    use crate::test_util::{build_series_index_request, sparse_metric_put};
-
-    let mut env = TestEnv::new().await;
-    let (request, _, _) = narthex_sketch_setup(true);
-    let plugins = Plugins::new();
-    plugins.insert::<IndexKindProviderRef>(Arc::new(RebuildSketchProvider {
-        series_updates: true,
-        memory_limit: Some(1),
-        ..Default::default()
-    }));
-    let engine = env
-        .create_engine_with_plugins(MitoConfig::default(), plugins)
-        .await;
-    let id = RegionId::new(1024, 0);
-    engine
-        .handle_request(id, RegionRequest::Create(request))
-        .await
-        .unwrap();
-    let region = engine.get_region(id).unwrap();
-    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
-    engine
-        .handle_request(id, sparse_metric_put(key, 60_000, Some(1.0)))
-        .await
-        .unwrap();
-    flush_region(&engine, id, None).await;
-    let before = region.version();
-    let err = engine
-        .handle_request(id, build_series_index_request())
-        .await
-        .unwrap_err();
-    assert_eq!(err.status_code(), StatusCode::Unexpected, "{err:?}");
-    assert!(
-        err.to_string().contains("incomplete series index coverage"),
-        "{err:?}"
-    );
-    let after = region.version();
-    assert_eq!(after.ssts.series_indexes().len(), 1);
-    assert!(
-        after
-            .ssts
-            .series_indexes()
-            .contains_key(before.ssts.series_indexes().keys().next().unwrap())
-    );
     engine.stop().await.unwrap();
 }
 
@@ -3689,7 +3643,7 @@ async fn test_narthex_rebuild_inherited_series(
     use partition::expr::col;
 
     let mut env = TestEnv::new().await;
-    let (mut request, plugins, _) = narthex_sketch_setup(series_updates);
+    let (mut request, plugins, _) = narthex_sketch_setup();
     // Keep all writes in one bulk part so the flush produces one parent index.
     request.options.remove("memtable.bulk.encode_row_threshold");
     request
@@ -3731,6 +3685,7 @@ async fn test_narthex_rebuild_inherited_series(
     assert_eq!(scan_timestamps(&engine, id).await, expected);
     let version = region.version();
     let indexes = version.ssts.series_indexes();
+    let _ = series_updates;
     if expected.is_empty() {
         // The sample SST remains until compaction. No persisted series
         // belong to this partition, even though it kept the parent ID.
@@ -3765,11 +3720,8 @@ async fn test_narthex_rebuild_inherited_series(
             (ms(expected[0]), ms(*expected.last().unwrap()))
         );
         assert_eq!(file.time_range(), (*min, *max));
-        if series_updates {
-            assert_sketch_rows(&region.access_layer, file.index_id(), expected.len()).await;
-        } else {
-            assert!(!file.meta_ref().exists_index());
-        }
+        // Merging series rows never publishes a sketch sidecar.
+        assert!(!file.meta_ref().exists_index());
     }
     engine.stop().await.unwrap();
 }

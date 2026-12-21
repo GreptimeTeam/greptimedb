@@ -29,7 +29,7 @@ use common_time::util::current_time_millis;
 use common_time::{TimeToLive, Timestamp};
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
-use snafu::{ResultExt, ensure};
+use snafu::ensure;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{FileId, RegionId};
 use tokio::sync::mpsc::{self, Receiver, Sender};
@@ -42,13 +42,12 @@ use crate::cache::write_cache::WriteCacheRef;
 use crate::compaction::find_dynamic_options;
 use crate::compaction::format_panic_reason;
 use crate::error::{
-    BuildIndexAsyncSnafu, CompactionCancelledSnafu, Error, InvalidRequestSnafu, RegionBusySnafu,
-    RegionNotFoundSnafu, RegionStateSnafu, Result, SeriesIndexMergeExpiredSnafu, UnexpectedSnafu,
-    WorkerStoppedSnafu,
+    CompactionCancelledSnafu, Error, InvalidRequestSnafu, RegionBusySnafu, RegionNotFoundSnafu,
+    RegionStateSnafu, Result, SeriesIndexMergeExpiredSnafu, UnexpectedSnafu, WorkerStoppedSnafu,
 };
 use crate::manifest::action::RegionEdit;
 use crate::metrics::SERIES_INDEX_FAILURES_TOTAL;
-use crate::region::options::{IndexOptions, RegionOptions};
+use crate::region::options::RegionOptions;
 use crate::region::{
     MitoRegion, MitoRegionRef, RegionLeaderState, RegionMapRef, RegionRoleState,
     SeriesIndexPublishFailure,
@@ -67,9 +66,6 @@ use crate::series_index::{
 };
 use crate::sst::FormatType;
 use crate::sst::file::{FileHandle, FileMeta, PartitionExprRef, RegionFileId};
-use crate::sst::index::IndexBuildType;
-use crate::sst::index::handler::PlanContext;
-use crate::sst::index::registry::{IndexBuildPlan, IndexRegistryRef};
 use crate::sst::narthex;
 use crate::time_provider::TimeProviderRef;
 use crate::wal::EntryId;
@@ -243,7 +239,6 @@ struct SeriesTaskResources {
     regions: RegionMapRef,
     schema_metadata_manager: SchemaMetadataManagerRef,
     state: Arc<SeriesIndexTaskState>,
-    registry: IndexRegistryRef,
     plugins: Plugins,
     unknown_file_lingering_time: Duration,
     local_semaphore: Arc<Semaphore>,
@@ -260,7 +255,6 @@ pub(crate) fn spawn_series_index_tasks(
     schema_metadata_manager: SchemaMetadataManagerRef,
     state: Arc<SeriesIndexTaskState>,
     receiver: Receiver<SeriesIndexCommand>,
-    registry: IndexRegistryRef,
     interval: Duration,
     time_provider: TimeProviderRef,
     plugins: Plugins,
@@ -273,7 +267,6 @@ pub(crate) fn spawn_series_index_tasks(
         regions,
         schema_metadata_manager,
         state,
-        registry,
         plugins,
         unknown_file_lingering_time,
         local_semaphore: Arc::new(Semaphore::new(1)),
@@ -452,7 +445,6 @@ struct SelectedMerge {
     metadata: RegionMetadataRef,
     truncated: Option<EntryId>,
     options: RegionOptions,
-    plan: IndexBuildPlan,
     scope: Option<PartitionExprRef>,
     remote_eligible: bool,
 }
@@ -464,7 +456,6 @@ struct MergeAttempt {
     truncated: Option<EntryId>,
     inputs: Vec<FileHandle>,
     options: RegionOptions,
-    plan: IndexBuildPlan,
     scope: Option<PartitionExprRef>,
     remote_eligible: bool,
     state: CancellableTaskState,
@@ -526,28 +517,11 @@ enum PublicationSource {
     },
 }
 
-fn series_index_file_current(
-    metadata: &RegionMetadataRef,
-    index_options: &IndexOptions,
-    plan: &IndexBuildPlan,
-    scope: &Option<PartitionExprRef>,
-    file: &FileMeta,
-) -> bool {
-    let context = PlanContext {
-        metadata,
-        index_options,
-        build_type: IndexBuildType::Compact,
-        existing_indexes: &file.indexes,
-    };
+fn series_index_file_current(scope: &Option<PartitionExprRef>, file: &FileMeta) -> bool {
     file.partition_expr == *scope
-        && plan
-            .planned()
-            .iter()
-            .all(|plan| !plan.supports_series_updates() || plan.is_current(file, &context))
 }
 
 fn select_merge(
-    resources: &SeriesTaskResources,
     region: &MitoRegionRef,
     trigger: MaintenanceTrigger,
     after: Option<MergeRank>,
@@ -556,10 +530,8 @@ fn select_merge(
     let ssts = version.ssts.clone();
     let metadata = version.metadata.clone();
     let truncated = version.truncated_entry_id;
-    let index_options = version.options.index_options.clone();
     let options = version.options.clone();
     drop(version);
-    let region_id = region.region_id;
     let files = ssts.series_indexes();
     let picked = if files.len() >= MERGE_FAN_IN {
         pick_index_merge(files.values(), metadata.partition_expr.as_deref(), after)?
@@ -571,14 +543,7 @@ fn select_merge(
     }
     let scope: Option<PartitionExprRef> =
         crate::region::parse_partition_expr(metadata.partition_expr.as_deref())?.map(Into::into);
-    let plan =
-        resources
-            .registry
-            .plan_series_indexes(&metadata, &index_options, IndexBuildType::Compact);
-    plan.check_success()
-        .context(BuildIndexAsyncSnafu { region_id })?;
-    let current =
-        |file: &FileMeta| series_index_file_current(&metadata, &index_options, &plan, &scope, file);
+    let current = |file: &FileMeta| series_index_file_current(&scope, file);
     let (inputs, rank) = if let Some((rank, group)) = picked {
         (Vec::from(group), Some(rank))
     } else if let Some(stale) = files.values().find(|file| !current(file.meta_ref())) {
@@ -586,33 +551,18 @@ fn select_merge(
     } else {
         return Ok(None);
     };
-    let metas = inputs.iter().map(FileHandle::meta_ref);
-    if trigger == MaintenanceTrigger::Manual {
-        resources
-            .registry
-            .validate_required_kinds(&metadata, metas)
-            .context(crate::error::ExternalSnafu {
-                context: "series index maintenance",
-            })?;
-    } else {
-        // Like sample compaction, background merges must progress after a downgrade.
-        resources
-            .registry
-            .warn_missing_compaction_handlers(&metadata, metas);
-    }
+    // Series files carry labels only, so no index provider is required to merge them.
     drop(ssts);
     let remote_eligible = inputs.len() == MERGE_FAN_IN
-        && inputs.iter().all(|file| {
-            let meta = file.meta_ref();
-            meta.partition_expr == scope && (plan.is_empty() || meta.exists_index())
-        });
+        && inputs
+            .iter()
+            .all(|file| file.meta_ref().partition_expr == scope);
     Ok(Some(SelectedMerge {
         rank,
         inputs,
         metadata,
         truncated,
         options,
-        plan,
         scope,
         remote_eligible,
     }))
@@ -809,7 +759,7 @@ impl SeriesIndexTask {
                 },
             };
             let after = self.take_failed_merge(&region);
-            let selected = match select_merge(&self.resources, &region, trigger, after) {
+            let selected = match select_merge(&region, trigger, after) {
                 Ok(Some(selected)) => selected,
                 Ok(None) => {
                     drop(dispatch_permit);
@@ -843,7 +793,6 @@ impl SeriesIndexTask {
             metadata,
             truncated,
             options,
-            plan,
             scope,
             remote_eligible,
         } = selected;
@@ -861,7 +810,6 @@ impl SeriesIndexTask {
             truncated,
             inputs,
             options,
-            plan,
             scope,
             remote_eligible,
             state: task_state.clone(),
@@ -1521,19 +1469,6 @@ async fn merge_local_series(
     let region_id = attempt.region.region_id;
     let layer = &attempt.region.access_layer;
     let id = RegionFileId::new(region_id, FileId::random());
-    let can_merge = attempt.inputs.iter().all(|file| {
-        let meta = file.meta_ref();
-        meta.partition_expr == attempt.scope && meta.exists_index()
-    });
-    let mut indexer = narthex::series_indexer(
-        layer,
-        attempt.metadata.clone(),
-        attempt.options.index_options.clone(),
-        attempt.plan.clone(),
-        if can_merge { &attempt.inputs } else { &[] },
-        id,
-    )
-    .await;
     let result = narthex::merge_series(
         layer,
         resources.write_cache.as_ref(),
@@ -1541,46 +1476,28 @@ async fn merge_local_series(
         &attempt.inputs,
         id.file_id(),
         attempt.scope.as_ref(),
-        &mut indexer,
     )
     .await;
     let mut additions = Vec::new();
     match result {
         Ok(Some(mut file)) => {
             file.partition_expr = attempt.scope.clone();
-            let output = narthex::finalize_series_index(layer, id, &mut indexer).await;
-            let apply_result = if output.entries.is_empty() {
-                Ok(())
-            } else {
-                output.apply_to(&mut file)
-            };
-            let result = apply_result.and_then(|_| {
-                indexer
-                    .check_success()
-                    .context(BuildIndexAsyncSnafu { region_id })?;
+            if let Err(error) = {
                 ensure!(
-                    series_index_file_current(
-                        &attempt.metadata,
-                        &attempt.options.index_options,
-                        &attempt.plan,
-                        &attempt.scope,
-                        &file,
-                    ),
+                    series_index_file_current(&attempt.scope, &file),
                     UnexpectedSnafu {
                         reason: format!("incomplete series index coverage for region {region_id}")
                     }
                 );
                 Ok(())
-            });
-            if let Err(error) = result {
+            } {
                 FileHandle::new(file, attempt.region.file_purger.clone()).mark_deleted();
                 return Err(error);
             }
             additions.push(file);
         }
-        Ok(None) => indexer.abort().await,
+        Ok(None) => {}
         Err(error) => {
-            indexer.abort().await;
             SERIES_INDEX_FAILURES_TOTAL
                 .with_label_values(&["merge", "write"])
                 .inc();
@@ -1846,7 +1763,6 @@ mod tests {
     use crate::manifest::action::{RegionMetaAction, RegionMetaActionList};
     use crate::region::{RegionLeaderState, RegionMap};
     use crate::sst::file::FileMeta;
-    use crate::sst::index::registry::IndexRegistry;
     use crate::test_util::sst_util::new_sparse_primary_key;
     use crate::test_util::{
         TestEnv, build_series_index_request, flush_region, sparse_metric_create_request,
@@ -2108,7 +2024,6 @@ mod tests {
             regions,
             schema_metadata_manager: env.get_schema_metadata_manager(),
             state: state.clone(),
-            registry: Arc::new(IndexRegistry::from_config(&MitoConfig::default(), None).unwrap()),
             plugins: Plugins::new(),
             unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
             local_semaphore: Arc::new(Semaphore::new(1)),
@@ -2219,7 +2134,6 @@ mod tests {
             regions: regions.clone(),
             schema_metadata_manager: env.get_schema_metadata_manager(),
             state,
-            registry: Arc::new(IndexRegistry::from_config(&MitoConfig::default(), None).unwrap()),
             plugins,
             unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
             local_semaphore: Arc::new(Semaphore::new(1)),
@@ -2349,7 +2263,6 @@ mod tests {
             regions,
             schema_metadata_manager,
             state: Arc::new(state),
-            registry: Arc::new(IndexRegistry::from_config(&MitoConfig::default(), None).unwrap()),
             plugins,
             unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
             local_semaphore: Arc::new(Semaphore::new(1)),
@@ -2384,7 +2297,6 @@ mod tests {
             regions: Arc::new(RegionMap::default()),
             schema_metadata_manager,
             state: state.clone(),
-            registry: Arc::new(IndexRegistry::from_config(&MitoConfig::default(), None).unwrap()),
             plugins: Plugins::new(),
             unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
             local_semaphore: Arc::new(Semaphore::new(1)),
