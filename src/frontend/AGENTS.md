@@ -47,6 +47,8 @@ including caches owned by pipeline and protocol handlers.
 - **SQL query** (`instance.rs`): `do_query_inner` handles parsing, interceptors,
   permission checks, timeout/cancellation, and delegates planning/execution to
   `StatementExecutor`. Distributed scans enter through `region_query.rs`.
+  PostgreSQL queries and prepared statements resolve remaining bare catalog
+  reads against the current schema, then `pg_catalog`, before authorization and planning.
   MySQL, HTTP SQL, and gRPC SQL requests without a selected database validate
   explicit scopes before planning or executing SQL, including prepared
   statements; unqualified targets fail without falling back to `public`.
@@ -154,6 +156,7 @@ cargo nextest run -p frontend -p frontend-server
 - A statement whose tables are known only at execution time (`COPY DATABASE`)
   resolves them first, authorizes every resolved table, then executes exactly
   the authorized set. Do not authorize such a statement with empty targets.
+- For `UNDROP TABLE`, authorize the name and physical metric status from the tombstone and submit that same table ID. A live table may have reused the name.
 - Built-in permission action names are a contract with external
   `PermissionChecker` implementations. Define each as a constant in
   `src/auth/src/permission.rs` and list it in `ALL_ACTIONS`; do not build them
