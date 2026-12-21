@@ -317,7 +317,7 @@ impl TimePartitions {
     /// converted fails alone.
     pub(crate) fn prepare_mutations(
         &self,
-        group: &[KeyValues],
+        group: Vec<KeyValues>,
         bulk_schema: &SchemaRef,
     ) -> PreparedWrites {
         self.prepare_mutations_within(group, bulk_schema, MAX_SHARED_VARIABLE_BYTES)
@@ -327,20 +327,20 @@ impl TimePartitions {
     /// values have at most `max_variable_bytes` bytes.
     fn prepare_mutations_within(
         &self,
-        group: &[KeyValues],
+        group: Vec<KeyValues>,
         bulk_schema: &SchemaRef,
         max_variable_bytes: usize,
     ) -> PreparedWrites {
         if group.len() > 1
             && group.iter().map(variable_bytes).sum::<usize>() <= max_variable_bytes
-            && let Ok(parts) = self.prepare_group(group, bulk_schema)
+            && let Ok(parts) = self.prepare_group(&group, bulk_schema)
         {
             return PreparedWrites(vec![(group.len(), Ok(parts))]);
         }
         // Either there is one mutation, the mutations are too large to share a part, or this finds
         // out which one is at fault.
-        let prepare = |kvs| (1, self.prepare_group(slice::from_ref(kvs), bulk_schema));
-        PreparedWrites(group.iter().map(prepare).collect())
+        let prepare = |kvs| (1, self.prepare_group(slice::from_ref(&kvs), bulk_schema));
+        PreparedWrites(group.into_iter().map(prepare).collect())
     }
 
     fn prepare_group(&self, group: &[KeyValues], bulk_schema: &SchemaRef) -> Result<SplitParts> {
@@ -1304,7 +1304,7 @@ mod tests {
         };
         let batch_fails = |timestamps: &[i64]| {
             let schema = partitions.bulk_schema().unwrap();
-            let prepared = partitions.prepare_mutations(&[kvs(timestamps)], schema);
+            let prepared = partitions.prepare_mutations(vec![kvs(timestamps)], schema);
             let failed = prepared.install().map(|err| err.is_some());
             failed.collect::<Vec<_>>()
         };
@@ -1758,13 +1758,20 @@ mod tests {
         let builder = Arc::new(BulkMemtableBuilder::default());
         let partitions = TimePartitions::new(metadata.clone(), builder, 0, None);
         let schema = partitions.bulk_schema().unwrap();
-        // Each mutation has 12 bytes of strings.
-        let group = [0, 1].map(|ts| {
-            memtable_util::build_key_values(&metadata, "host".into(), 0, &[ts, ts + 1, ts + 2], 0)
-        });
+        // The mutations have 68 and 164 bytes of strings. The 100 bytes of the last row of the second
+        // are in a row that the size estimate of a shared part skips.
+        let group = || {
+            let timestamps = (0..17).collect::<Vec<_>>();
+            let kvs =
+                || memtable_util::build_key_values(&metadata, "host".into(), 0, &timestamps, 0);
+            let mut large = kvs();
+            let rows = &mut large.mutation.rows.as_mut().unwrap().rows;
+            rows[16].values[0].value_data = Some(ValueData::StringValue("x".repeat(100)));
+            vec![kvs(), large]
+        };
         // Returns the writes and the rows of each prepared part.
         let parts = |max_variable_bytes| {
-            let prepared = partitions.prepare_mutations_within(&group, schema, max_variable_bytes);
+            let prepared = partitions.prepare_mutations_within(group(), schema, max_variable_bytes);
             let rows = |(num_writes, parts): (usize, Result<SplitParts>)| {
                 let [(_, part)] = &parts.unwrap()[..] else {
                     panic!("expects one part");
@@ -1773,7 +1780,7 @@ mod tests {
             };
             prepared.0.into_iter().map(rows).collect::<Vec<_>>()
         };
-        assert_eq!(vec![(2, 6)], parts(24));
-        assert_eq!(vec![(1, 3), (1, 3)], parts(23));
+        assert_eq!(vec![(2, 34)], parts(232));
+        assert_eq!(vec![(1, 17), (1, 17)], parts(231));
     }
 }

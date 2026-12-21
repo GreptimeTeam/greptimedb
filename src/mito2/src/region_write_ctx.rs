@@ -649,7 +649,7 @@ async fn convert_and_install(
     };
 
     let prepare = move |group| match group {
-        Group::Mutations(group) => mutable.partitions().prepare_mutations(&group, &bulk_schema),
+        Group::Mutations(group) => mutable.partitions().prepare_mutations(group, &bulk_schema),
         Group::Bulk(part) => {
             #[cfg(test)]
             test_hooks::wait_if_bulk_prepare_held(&mutable);
