@@ -16,6 +16,7 @@ import importlib.util
 import textwrap
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPT_PATH = Path(__file__).resolve().parent / "check-snafu.py"
 
@@ -46,6 +47,8 @@ def is_used(error_file_extra="", **other_files):
     files.update(
         {path: textwrap.dedent(content) for path, content in other_files.items()}
     )
+    with patch.object(checker, "crate_of", return_value=("/repo/src/b", "b")):
+        checker.resolve_error_reexports(files)
     return checker.is_used(ERROR_FILE, "Error", "Broken", CRATE, files)
 
 
@@ -77,6 +80,35 @@ class CheckSnafuTest(unittest.TestCase):
     def test_same_named_selector_of_another_crate_is_not_a_use(self):
         other = "use crate::error::BrokenSnafu;\nuse a::error::Result;\n"
         self.assertFalse(is_used(**{"/repo/src/b/src/lib.rs": other}))
+
+    def test_public_error_reexport(self):
+        for export in ["pub use a::error;", "pub use a::{Other, error};"]:
+            for path, usage in [
+                ("/repo/src/b/src/inner.rs", "use crate::error::{BrokenSnafu, Result};"),
+                (
+                    "/repo/src/b/src/inner.rs",
+                    "use crate::error; fn f() { error::BrokenSnafu.fail() }",
+                ),
+                ("/repo/src/c/src/lib.rs", "use b::error::BrokenSnafu;"),
+            ]:
+                with self.subTest(export=export, usage=usage):
+                    files = {"/repo/src/b/src/lib.rs": export, path: usage}
+                    self.assertTrue(is_used(**files))
+
+    def test_unrelated_error_modules_do_not_count_as_reexports(self):
+        for export in [
+            "use a::error;",
+            "pub use a::error::Result;",
+            "pub use a::{error::Result, Other};",
+            "pub use a::error as other_error;",
+            "pub use other::error;",
+        ]:
+            with self.subTest(export=export):
+                files = {
+                    "/repo/src/b/src/lib.rs": export,
+                    "/repo/src/b/src/inner.rs": "use crate::error::BrokenSnafu;",
+                }
+                self.assertFalse(is_used(**files))
 
     def test_selector_through_module_alias_is_a_use(self):
         other = "use a::error as a_error;\nfn f() { g().context(a_error::BrokenSnafu { path }) }\n"

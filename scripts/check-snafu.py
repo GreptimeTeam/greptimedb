@@ -50,6 +50,37 @@ def extract_variants(file_content):
         yield enum, m.group(1)
 
 
+def resolve_error_reexports(files):
+    """Resolve explicit crate-root error re-exports before checking selectors."""
+    exports = {}
+    roots = {}
+    for path, content in files.items():
+        if os.path.basename(path) != "lib.rs":
+            continue
+        for match in re.finditer(
+            r"^pub use (\w+)::(error|\{[^{}]*\});", content, re.MULTILINE
+        ):
+            source, items = match.groups()
+            if "error" not in (item.strip() for item in items.strip("{}").split(",")):
+                continue
+            _, name = crate_of(path)
+            exports[name] = source
+            roots[os.path.dirname(path) + os.sep] = source
+
+    if not exports:
+        return
+    pattern = re.compile(rf"\b({'|'.join(map(re.escape, exports))})::error\b")
+    for path, content in files.items():
+        if "::error" not in content:
+            continue
+        # A re-export is visible as crate::error locally and by crate name elsewhere.
+        for root, source in roots.items():
+            if path.startswith(root):
+                content = re.sub(r"\bcrate::error\b", f"{source}::error", content)
+                break
+        files[path] = pattern.sub(lambda m: f"{exports[m[1]]}::error", content)
+
+
 def error_module_paths(crate_name, content):
     """Returns the paths through which `content` refers to `crate_name`'s error module."""
     paths = [f"{crate_name}::error"]
@@ -158,6 +189,7 @@ def main():
         with open(rust_file, "r") as file:
             rust_files_content[rust_file] = file.read()
 
+    resolve_error_reexports(rust_files_content)
     variants = []
     for path, content in rust_files_content.items():
         if os.path.basename(path) == "error.rs":
