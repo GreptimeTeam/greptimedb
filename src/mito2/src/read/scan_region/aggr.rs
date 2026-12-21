@@ -41,7 +41,9 @@ use store_api::storage::{ColumnId, ColumnStatFlags, FileId, MetadataAggrHint, Sc
 
 use crate::cache::CachedSstMeta;
 use crate::read::scan_region::aggr::overlap::{Extent, find_overlaps};
-use crate::read::scan_region::{ScanInput, TermSelectionPlan, request_preserves_rows};
+use crate::read::scan_region::{
+    ScanInput, StreamContext, TermSelectionPlan, request_preserves_rows,
+};
 use crate::sst::file::FileHandle;
 use crate::sst::index::fulltext_index::applier::{FulltextIndexApplierRef, is_native_token};
 use crate::sst::parquet::metadata::{
@@ -71,6 +73,9 @@ pub(crate) struct StatisticsSplitPlan {
     pub(crate) remaining_file_indices: Vec<usize>,
     /// Term selection of the residual scan, over the remaining files only.
     pub(crate) term_selection: Option<Box<TermSelectionPlan>>,
+    /// The residual prepared for an unordered scan, when the region allows
+    /// one and the residual holds no term selection.
+    pub(crate) unordered_residual: Option<Box<StreamContext>>,
 }
 
 /// Classifies sources once. Candidates whose footers are read verify physical
@@ -499,6 +504,7 @@ fn resolve(
         stats,
         remaining_file_indices: classification.remaining,
         term_selection: None,
+        unordered_residual: None,
     }))
 }
 

@@ -4065,13 +4065,11 @@ async fn test_metadata_aggr_counts_term_postings() {
             .collect::<Vec<_>>(),
         vec![input.files[remaining].file_id()]
     );
+    let crate::read::scan_region::ResidualInput::Seq(residual) = &selection.residual else {
+        unreachable!()
+    };
     assert_eq!(
-        selection
-            .residual
-            .files
-            .iter()
-            .map(file_id)
-            .collect::<Vec<_>>(),
+        residual.files.iter().map(file_id).collect::<Vec<_>>(),
         vec![input.files[remaining].file_id()]
     );
 }
@@ -4173,10 +4171,6 @@ async fn test_metadata_aggr_phrase_in_mixed_files() {
         )
         .await
         .unwrap();
-    put(3, 6).await;
-    flush_region(&engine, region_id, None).await;
-    put(6, 8).await;
-
     let phrase = matches_term_udf().call(vec![
         datafusion::functions::string::lower().call(vec![col("field_0")]),
         lit("could not"),
@@ -4205,14 +4199,24 @@ async fn test_metadata_aggr_phrase_in_mixed_files() {
         metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
         ..Default::default()
     };
+    let count_sql = "SELECT count(*) FROM t WHERE matches_term(lower(field_0), 'could not')";
+
+    // No file decides the phrase yet, so nothing is split off and the whole
+    // scan is read without a merge.
     let scanner = scan_region(request.clone()).region_scanner().await.unwrap();
-    let (plan, count) = sql_aggregate_on(
-        scanner,
-        request,
-        "SELECT count(*) FROM t WHERE matches_term(lower(field_0), 'could not')",
-    )
-    .await;
+    assert_eq!(scanner.name(), "UnorderedScan");
+    let (_, count) = sql_aggregate_on(scanner, request.clone(), count_sql).await;
+    assert_eq!(count, ScalarValue::Int64(Some(1)));
+
+    put(3, 6).await;
+    flush_region(&engine, region_id, None).await;
+    put(6, 8).await;
+
+    let scanner = scan_region(request.clone()).region_scanner().await.unwrap();
+    let (plan, count) = sql_aggregate_on(scanner, request, count_sql).await;
     assert!(plan.contains("PartialStatAggrExec: exact_rows=2"), "{plan}");
+    // The append-only residual is read without a merge.
+    assert!(plan.contains("UnorderedScan"), "{plan}");
     assert_eq!(count, ScalarValue::Int64(Some(4)));
 
     let metadata = region.version().metadata.clone();

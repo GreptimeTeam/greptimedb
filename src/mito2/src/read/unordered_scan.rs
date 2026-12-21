@@ -30,7 +30,7 @@ use futures::{Stream, StreamExt};
 use snafu::ensure;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::{
-    PrepareRequest, QueryScanContext, RegionScanner, ScannerProperties,
+    PrepareRequest, QueryScanContext, RegionScanner, RegionScannerRef, ScannerProperties,
 };
 
 use crate::error::{PartitionOutOfRangeSnafu, Result};
@@ -43,6 +43,7 @@ use crate::read::scan_util::{
     PartitionMetrics, PartitionMetricsList, prepare_flat_mem_stream, scan_flat_file_ranges,
     scan_flat_mem_ranges,
 };
+use crate::read::seq_scan::part_properties;
 use crate::read::stream::{ConvertBatchStream, ScanBatch, ScanBatchStream};
 use crate::read::{ScannerMetrics, scan_util};
 
@@ -76,6 +77,12 @@ pub struct UnorderedScan {
 }
 
 impl UnorderedScan {
+    /// Returns `part` as a scan of some sources of a scan with `properties`.
+    pub(crate) fn part_of(properties: &ScannerProperties, mut part: Self) -> RegionScannerRef {
+        part.properties = part_properties(properties, part.properties);
+        Box::new(part)
+    }
+
     /// Creates a new [UnorderedScan].
     pub(crate) fn new(stream_ctx: StreamContext) -> Self {
         let input = &stream_ctx.input;

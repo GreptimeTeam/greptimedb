@@ -45,13 +45,16 @@ use crate::read::pruner::{PartitionPruner, Pruner};
 use crate::read::range::RangeMeta;
 use crate::read::range_cache::{CachedRangeReader, build_range_cache_key, may_cache_range_results};
 use crate::read::read_ahead::read_ahead_enabled;
-use crate::read::scan_region::{ScanInput, StatisticsSplitPlan, StreamContext, TermSelectionPlan};
+use crate::read::scan_region::{
+    ResidualInput, ScanInput, StatisticsSplitPlan, StreamContext, TermSelectionPlan,
+};
 use crate::read::scan_util::{
     BATCH_SIZE_THRESHOLD, MIN_COMPACTION_SPLIT_ROWS, PartitionMetrics, PartitionMetricsList,
     SplitRecordBatchStream, compute_parallel_channel_size, prepare_flat_mem_stream,
     scan_flat_file_ranges, scan_flat_mem_ranges, should_split_flat_batches_for_merge,
 };
 use crate::read::stream::{ConvertBatchStream, ScanBatch, ScanBatchStream, spawn_compact_stream};
+use crate::read::unordered_scan::UnorderedScan;
 use crate::read::{BoxedRecordBatchStream, ScannerMetrics, scan_util};
 use crate::region::options::MergeMode;
 use crate::sst::parquet::DEFAULT_READ_BATCH_SIZE;
@@ -132,15 +135,7 @@ impl SeqScan {
 
     /// Returns `part` as a scan of some sources of a scan with `properties`.
     pub(crate) fn part_of(properties: &ScannerProperties, mut part: Self) -> RegionScannerRef {
-        part.properties = part
-            .properties
-            .with_total_rows_is_exact(false)
-            .with_metadata_aggr_stats(None);
-        part.properties
-            .set_logical_region(properties.is_logical_region());
-        if let Some(region_id) = properties.query_load_region_id() {
-            part.properties.set_query_load_region_id(region_id);
-        }
+        part.properties = part_properties(properties, part.properties);
         Box::new(part)
     }
 
@@ -151,7 +146,12 @@ impl SeqScan {
     ) -> TermSelection {
         TermSelection {
             proven: Self::part_of(properties, Self::new(plan.proven)),
-            residual: Self::part_of(properties, Self::new(plan.residual)),
+            residual: match plan.residual {
+                ResidualInput::Seq(input) => Self::part_of(properties, Self::new(input)),
+                ResidualInput::Unordered(stream_ctx) => {
+                    UnorderedScan::part_of(properties, UnorderedScan::new(*stream_ctx))
+                }
+            },
         }
     }
 
@@ -742,6 +742,14 @@ impl RegionScanner for SeqScan {
         if self.properties.distinguish_partition_range {
             return None;
         }
+        let plan = self.statistics_split.as_mut()?;
+        if let Some(stream_ctx) = plan.unordered_residual.take() {
+            let stats = self.statistics_split.take()?.stats;
+            return Some(StatisticsSplit {
+                stats,
+                residual: UnorderedScan::part_of(&self.properties, UnorderedScan::new(*stream_ctx)),
+            });
+        }
         let mut residual =
             self.residual_scanner(&self.statistics_split.as_ref()?.remaining_file_indices)?;
         let plan = self.statistics_split.take()?;
@@ -1032,6 +1040,22 @@ pub(crate) async fn build_flat_sources(
     }
 
     Ok(split_batch_size)
+}
+
+/// Returns `part`'s properties as a scan of some sources of a scan with
+/// `properties`.
+pub(crate) fn part_properties(
+    properties: &ScannerProperties,
+    part: ScannerProperties,
+) -> ScannerProperties {
+    let mut part = part
+        .with_total_rows_is_exact(false)
+        .with_metadata_aggr_stats(None);
+    part.set_logical_region(properties.is_logical_region());
+    if let Some(region_id) = properties.query_load_region_id() {
+        part.set_query_load_region_id(region_id);
+    }
+    part
 }
 
 #[cfg(test)]

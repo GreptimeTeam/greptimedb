@@ -452,6 +452,17 @@ impl ScanRegion {
             self.unordered_scan()
                 .await
                 .map(|scanner| Box::new(scanner) as _)
+        } else if self.allows_unordered_scan() {
+            // Term postings need a seq scan to hold their split, but the
+            // parts left to read don't need its merge.
+            let keep_fixed_columns = self.keep_fixed_columns;
+            let mut input = self.scan_input().await?;
+            if input.statistics_split.is_none() && input.term_selection.is_none() {
+                let stream_ctx = unordered_stream_ctx(input, keep_fixed_columns).await;
+                return Ok(Box::new(UnorderedScan::new(stream_ctx)));
+            }
+            prepare_unordered_residuals(&mut input, keep_fixed_columns).await;
+            Ok(Box::new(SeqScan::new(input)))
         } else {
             self.seq_scan().await.map(|scanner| Box::new(scanner) as _)
         }
@@ -468,21 +479,10 @@ impl ScanRegion {
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
     pub(crate) async fn unordered_scan(self) -> Result<UnorderedScan> {
         let keep_fixed_columns = self.keep_fixed_columns;
-        let mut input = self.scan_input().await?;
-        // The projection mapper only reads the projected columns; nothing else in an
-        // unordered scan reads the fixed columns under these conditions.
-        input.skip_fixed_columns = !keep_fixed_columns
-            && input.series_row_selector.is_none()
-            && input.sequence_range.is_none()
-            && !input
-                .read_cols
-                .column_ids_iter()
-                .any(|id| id == input.region_metadata().time_index_column().column_id);
-        let query_start = input.query_start.unwrap_or_else(Instant::now);
-        let ranges = RangeMeta::unordered_scan_ranges(&input).await;
-        READ_SST_COUNT.observe(input.num_files() as f64);
-        let stream_ctx = StreamContext::with_ranges(input, ranges, query_start);
-        Ok(UnorderedScan::new(stream_ctx))
+        let input = self.scan_input().await?;
+        Ok(UnorderedScan::new(
+            unordered_stream_ctx(input, keep_fixed_columns).await,
+        ))
     }
 
     /// Scans by series.
@@ -494,19 +494,23 @@ impl ScanRegion {
 
     /// Returns true if the region can use unordered scan for current request.
     fn use_unordered_scan(&self) -> bool {
-        // We use unordered scan when:
-        // 1. The region is in append mode.
-        // 2. There is no series row selector.
-        // 3. The request is not a row count that term postings can answer:
-        //    only seq scan merges such a partial count with scanned rows.
-        // 4. The required distribution is None or TimeSeriesDistribution::TimeWindowed.
-        //
-        // We still use seq scan in compaction.
-        self.version.options.append_mode
-            && self.request.series_row_selector.is_none()
+        // Term postings that may count or select rows need a seq scan to
+        // split the scan; its residual parts are still unordered scans.
+        self.allows_unordered_scan()
             && !(self.experimental_metadata_aggr
                 && (aggr::term_column(&self.version.metadata, &self.request).is_some()
                     || aggr::counts_term_rows(&self.version.metadata, &self.request)))
+    }
+
+    /// Returns true if rows of the region can be read without merging:
+    /// 1. The region is in append mode.
+    /// 2. There is no series row selector.
+    /// 3. The required distribution is None or TimeSeriesDistribution::TimeWindowed.
+    ///
+    /// We still use seq scan in compaction.
+    fn allows_unordered_scan(&self) -> bool {
+        self.version.options.append_mode
+            && self.request.series_row_selector.is_none()
             && (self.request.distribution.is_none()
                 || self.request.distribution == Some(TimeSeriesDistribution::TimeWindowed))
     }
@@ -1131,8 +1135,16 @@ fn time_range_covers_file(time_range: Option<&TimestampRange>, file: &FileHandle
 pub(crate) struct TermSelectionPlan {
     /// Input of the files that may be proven.
     pub(crate) proven: ScanInput,
-    /// Input of every source, skipping the files that turn out proven.
-    pub(crate) residual: ScanInput,
+    /// Every source, skipping the files that turn out proven.
+    pub(crate) residual: ResidualInput,
+}
+
+/// Sources a residual part of a split scan reads.
+pub(crate) enum ResidualInput {
+    /// Read by a seq scan.
+    Seq(ScanInput),
+    /// Read by an unordered scan.
+    Unordered(Box<StreamContext>),
 }
 
 /// How the files of a [TermSelectionPlan] whose rows postings prove are read.
@@ -1167,8 +1179,70 @@ impl TermSelectionPlan {
             }
             part.distribution = None;
         }
-        Some(Self { proven, residual })
+        Some(Self {
+            proven,
+            residual: ResidualInput::Seq(residual),
+        })
     }
+
+    /// Reads the residual with an unordered scan.
+    async fn into_unordered(self: Box<Self>, keep_fixed_columns: bool) -> Box<Self> {
+        let residual = match self.residual {
+            ResidualInput::Seq(input) => ResidualInput::Unordered(Box::new(
+                unordered_stream_ctx(input, keep_fixed_columns).await,
+            )),
+            unordered => unordered,
+        };
+        Box::new(Self {
+            proven: self.proven,
+            residual,
+        })
+    }
+}
+
+/// Builds the stream context of an unordered scan of `input`.
+async fn unordered_stream_ctx(mut input: ScanInput, keep_fixed_columns: bool) -> StreamContext {
+    // The projection mapper only reads the projected columns; nothing else in an
+    // unordered scan reads the fixed columns under these conditions.
+    input.skip_fixed_columns = !keep_fixed_columns
+        && input.series_row_selector.is_none()
+        && input.sequence_range.is_none()
+        && !input
+            .read_cols
+            .column_ids_iter()
+            .any(|id| id == input.region_metadata().time_index_column().column_id);
+    let query_start = input.query_start.unwrap_or_else(Instant::now);
+    let ranges = RangeMeta::unordered_scan_ranges(&input).await;
+    READ_SST_COUNT.observe(input.num_files() as f64);
+    StreamContext::with_ranges(input, ranges, query_start)
+}
+
+/// Prepares the parts of `input`'s splits that scan sources as unordered
+/// scans. A residual that holds its own term selection stays a seq scan, as
+/// only a seq scan carries the split; its own residual becomes unordered.
+async fn prepare_unordered_residuals(input: &mut ScanInput, keep_fixed_columns: bool) {
+    if let Some(plan) = input.term_selection.take() {
+        input.term_selection = Some(plan.into_unordered(keep_fixed_columns).await);
+    }
+    let Some(mut split) = input.statistics_split.take() else {
+        return;
+    };
+    match split.term_selection.take() {
+        Some(plan) => split.term_selection = Some(plan.into_unordered(keep_fixed_columns).await),
+        None => {
+            let files = split
+                .remaining_file_indices
+                .iter()
+                .map(|&index| input.files[index].clone())
+                .collect();
+            if let Some(residual) = input.with_sources(files, input.memtables.clone()) {
+                split.unordered_residual = Some(Box::new(
+                    unordered_stream_ctx(residual, keep_fixed_columns).await,
+                ));
+            }
+        }
+    }
+    input.statistics_split = Some(split);
 }
 
 /// Common input for different scanners.
