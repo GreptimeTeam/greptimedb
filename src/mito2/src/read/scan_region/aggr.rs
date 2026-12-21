@@ -243,6 +243,8 @@ pub(crate) struct TermDecision {
     negatives: Vec<String>,
     /// Files with a fulltext index; the others are never proven.
     files: Vec<FileHandle>,
+    /// Kept for the whole scan and not charged to its memory; a roaring
+    /// bitmap takes at most about one bit per row of its file.
     rows: HashMap<FileId, tokio::sync::OnceCell<Option<Arc<RoaringBitmap>>>>,
 }
 
