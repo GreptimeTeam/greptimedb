@@ -789,7 +789,7 @@ fn register_pg_catalog_compat(ctx: &SessionContext) {
 
 fn inspect_query_extension(catalog_manager: &CatalogManagerRef) -> Option<InformationExtensionRef> {
     catalog_manager
-        .information_schema_extension()
+        .information_extension()
         .filter(|extension| extension.supports_inspect_query_plan())
 }
 

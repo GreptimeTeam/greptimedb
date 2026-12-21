@@ -845,7 +845,7 @@ impl DatafusionQueryEngine {
         }
 
         let reports = match catalog_manager
-            .information_schema_extension()?
+            .information_extension()?
             .region_stats()
             .await
         {

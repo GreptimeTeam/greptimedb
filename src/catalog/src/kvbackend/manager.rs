@@ -387,8 +387,8 @@ impl CatalogManager for KvBackendCatalogManager {
         Some(self.partition_manager())
     }
 
-    fn information_schema_extension(&self) -> Option<InformationExtensionRef> {
-        Some(self.information_extension())
+    fn information_extension(&self) -> Option<InformationExtensionRef> {
+        Some(KvBackendCatalogManager::information_extension(self))
     }
 
     fn view_info_cache(&self) -> Result<ViewInfoCacheRef> {

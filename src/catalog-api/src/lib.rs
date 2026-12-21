@@ -34,6 +34,12 @@ use crate::error::Result;
 use crate::information_schema::InformationExtensionRef;
 
 /// Resolves catalog, schema and table metadata for queries.
+///
+/// Wrappers that delegate to another catalog manager must also forward
+/// [`Self::partition_rule_manager`], [`Self::information_extension`] and
+/// [`Self::view_info_cache`] to preserve distributed join statistics,
+/// inspection pushdown and view resolution. Forwarding [`Self::as_any`] alone
+/// does not expose these capabilities.
 #[async_trait::async_trait]
 pub trait CatalogManager: Send + Sync {
     fn as_any(&self) -> &dyn Any;
@@ -44,7 +50,7 @@ pub trait CatalogManager: Send + Sync {
     }
 
     /// Provides region statistics and datanode inspection for query planning.
-    fn information_schema_extension(&self) -> Option<InformationExtensionRef> {
+    fn information_extension(&self) -> Option<InformationExtensionRef> {
         None
     }
 

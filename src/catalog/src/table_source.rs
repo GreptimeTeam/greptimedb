@@ -45,7 +45,7 @@ mod tests {
     fn test_catalog_without_query_extensions() {
         let manager: CatalogManagerRef = MemoryCatalogManager::with_default_setup();
         assert!(manager.partition_rule_manager().is_none());
-        assert!(manager.information_schema_extension().is_none());
+        assert!(manager.information_extension().is_none());
         assert!(matches!(
             manager.view_info_cache(),
             Err(Error::CastManager { .. })
