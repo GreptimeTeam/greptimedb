@@ -24,8 +24,8 @@ use super::{
     AggregateKind, AggregateStage, BoundAggregate, BoundInput, BoundInstant, BoundMap, BoundScalar,
     BoundVectorOp, BoundWindow, Grouping, InstantValue, MapOp, NativeExpr, NativeNode, NativeTree,
     NativeType, ParameterizedOp, aggregate_state_binding, duplicates_canonical_labels,
-    fused_output_tags, leaves_a_drop_to_the_storage_keys, native_node_supported,
-    reads_across_series, unifies_its_own_contributions,
+    fused_output_tags, isolated_candidate_ranking, native_node_supported, reads_across_series,
+    unifies_its_own_contributions,
 };
 use crate::extension_plan::FieldKind;
 use crate::extension_plan::{FusedSeries, FusedSeriesBinding, InputLocality};
@@ -2588,8 +2588,7 @@ fn an_unknown_source_may_alias() {
     ));
 }
 
-/// A name drop is proved only over a single-metric source without `__type__`/`__unit__` tags. The
-/// `NULL`/`''` key pair is deliberately outside the proof.
+/// A name drop is proved only over a single-metric source without `__type__`/`__unit__` tags.
 #[test]
 fn dropping_the_metric_name_is_a_new_source() {
     let out = grid(0, 60_000, 4);
@@ -2657,65 +2656,50 @@ fn dropping_the_metric_name_is_a_new_source() {
     ));
 }
 
-/// Counted when the labels prove the drop, no merge sits below it, and `keys_survive` is `false`.
 #[test]
-fn a_drop_the_labels_prove_is_counted_only_when_its_keys_do_not() {
+fn isolated_candidate_ranking_accepts_bottomk_grouping_and_fractional_or_sub_unit_k() {
     let out = grid(0, 60_000, 4);
-    let single = [Some(Arc::<str>::from("some_metric"))];
-    let named = named_scan_tags();
-    // `rate(x[5m])` and `abs(abs(x))` over one metric.
-    for keys in [false, true] {
-        let counted = !keys;
-        assert_eq!(
-            counted,
-            leaves_a_drop_to_the_storage_keys(
-                &NativeTree::try_new(window_fields(input_with_fields(1), Arc::clone(&out), 1))
-                    .unwrap(),
-                &named,
-                &single,
-                keys,
-            ),
-            "`rate(x[5m])` with keys_survive = {keys}"
-        );
-        assert_eq!(
-            counted,
-            leaves_a_drop_to_the_storage_keys(
-                &NativeTree::try_new(map_over(map_over(input_on(Arc::clone(&out))))).unwrap(),
-                &named,
-                &single,
-                keys,
-            ),
-            "`abs(abs(x))` with keys_survive = {keys}"
+    let candidate = |k, top, group| NativeNode {
+        expr: NativeExpr::Vector {
+            input: Box::new(instant_sample(input_with_fields(1), Arc::clone(&out))),
+            op: BoundVectorOp::TopK { k, top, group },
+        },
+        output: evaluated(fields(1), Arc::clone(&out)),
+    };
+    let ungrouped = || -> Grouping { Grouping::By(Arc::new([])) };
+    for (name, k, top, group) in [
+        ("topk(1)", 1.0, true, ungrouped()),
+        ("bottomk(1)", 1.0, false, ungrouped()),
+        (
+            "topk(1) by host",
+            1.0,
+            true,
+            Grouping::By(Arc::new(["host".into()])),
+        ),
+        (
+            "topk(1) without host",
+            1.0,
+            true,
+            Grouping::Without(Arc::new(["host".into()])),
+        ),
+        ("topk(1.5)", 1.5, true, ungrouped()),
+        ("topk(0.5)", 0.5, true, ungrouped()),
+    ] {
+        let node = candidate(k, top, group);
+        assert!(isolated_candidate_ranking(&node), "{name}");
+        assert!(node.validate().is_ok(), "{name}");
+    }
+    for (name, k) in [
+        ("NaN", f64::NAN),
+        ("+Inf", f64::INFINITY),
+        ("-Inf", f64::NEG_INFINITY),
+        ("2^63", 9_223_372_036_854_774_784.0),
+    ] {
+        assert!(
+            !isolated_candidate_ranking(&candidate(k, true, ungrouped())),
+            "{name}"
         );
     }
-    assert!(!leaves_a_drop_to_the_storage_keys(
-        &NativeTree::try_new(window_fields(input_with_fields(1), Arc::clone(&out), 1)).unwrap(),
-        &named,
-        &[None],
-        false,
-    ));
-    assert!(!leaves_a_drop_to_the_storage_keys(
-        &NativeTree::try_new(keeping_window_fields(
-            input_with_fields(1),
-            Arc::clone(&out),
-            1
-        ))
-        .unwrap(),
-        &named,
-        &single,
-        false,
-    ));
-    assert!(!leaves_a_drop_to_the_storage_keys(
-        &NativeTree::try_new(window_on(
-            merge_over(input_on(Arc::clone(&out))),
-            Some(Arc::clone(&out)),
-            Arc::clone(&out),
-        ))
-        .unwrap(),
-        &named,
-        &single,
-        false,
-    ));
 }
 
 /// Grouped `topk(1)` and an aggregate can each produce more than one series, which a rewrite above

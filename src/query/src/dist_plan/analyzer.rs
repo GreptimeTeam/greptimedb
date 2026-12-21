@@ -43,19 +43,16 @@ use promql::extension_plan::{FusedSeries, SeriesDivide};
 use table::metadata::TableType;
 use table::table::adapter::DfTableProviderAdapter;
 
-use crate::dist_plan::RemoteDynFilterProducerId;
 use crate::dist_plan::analyzer::utils::{
-    PatchOptimizerContext, PlanTreeExpressionSimplifier, aliased_columns_for,
-    rewrite_merge_sort_exprs,
+    PlanTreeExpressionSimplifier, aliased_columns_for, rewrite_merge_sort_exprs,
 };
-use crate::dist_plan::commutativity::{Categorizer, Commutativity};
-use crate::dist_plan::merge_scan::MergeScanLogicalPlan;
+use crate::dist_plan::commutativity::{Categorizer, Commutativity, paired_isolated_candidate};
 use crate::dist_plan::merge_sort::MergeSortLogicalPlan;
+use crate::dist_plan::{MergeScanLogicalPlan, RemoteDynFilterProducerId};
 use crate::metrics::PUSH_DOWN_FALLBACK_ERRORS_TOTAL;
 use crate::optimizer::expr_depth;
 use crate::optimizer::infer_aggregate_input_bounds::InferAggregateInputBoundsRule;
 use crate::options::ScheduledTimeExtension;
-use crate::plan::ExtractExpr;
 use crate::query_engine::DefaultSerializer;
 
 #[cfg(test)]
@@ -148,14 +145,19 @@ impl AnalyzerRule for DistPlannerAnalyzer {
             .get::<ScheduledTimeExtension>()
             .and_then(|ext| ext.scheduled_time);
 
-        let optimizer_context = PatchOptimizerContext {
-            inner: datafusion_optimizer::OptimizerContext::new(),
-            config: config.clone(),
-            scheduled_time,
+        // The session `ConfigOptions` must reach UDFs that `SimplifyExpressions` evaluates early,
+        // such as `database()`.
+        let optimizer_context = || {
+            let context =
+                datafusion_optimizer::OptimizerContext::new_with_config_options(config.clone());
+            match scheduled_time {
+                Some(time) => context.with_query_execution_start_time(time),
+                None => context,
+            }
         };
 
         let plan = plan
-            .rewrite_with_subqueries(&mut PlanTreeExpressionSimplifier::new(optimizer_context))?
+            .rewrite_with_subqueries(&mut PlanTreeExpressionSimplifier::new(optimizer_context()))?
             .data;
         expr_depth::validate_plan(&plan)?;
         let fallback_plan = allow_fallback.then(|| plan.clone());
@@ -166,12 +168,8 @@ impl AnalyzerRule for DistPlannerAnalyzer {
         // DataFusion's PushDownFilter to put side-local predicates into scans.
         // Keep this narrow: rules like PushDownLimit, OptimizeProjections, and
         // DISTINCT rewrites can change global distributed-planning boundaries.
-        let optimizer_context = PatchOptimizerContext {
-            inner: datafusion_optimizer::OptimizerContext::new(),
-            config: config.clone(),
-            scheduled_time,
-        };
-        let plan = match pre_merge_scan_optimizer().optimize(plan, &optimizer_context, |_, _| {}) {
+        let plan = match pre_merge_scan_optimizer().optimize(plan, &optimizer_context(), |_, _| {})
+        {
             Ok(plan) => plan,
             Err(err) => {
                 let Some(fallback_plan) = fallback_plan else {
@@ -286,7 +284,7 @@ impl DistPlannerAnalyzer {
         }
 
         let exprs = plan
-            .expressions_consider_join()
+            .expressions()
             .into_iter()
             .map(|e| e.transform(Self::transform_subquery).map(|x| x.data))
             .collect::<DfResult<Vec<_>>>()?;
@@ -540,6 +538,35 @@ impl PlanRewriter {
             .map(|(node, _)| node)
     }
 
+    /// Whether `plan` is an isolated candidate directly paired with its global ranking in the
+    /// ancestor path.
+    fn paired_candidate_parent(&self, plan: &LogicalPlan) -> bool {
+        if !is_fused_series_plan(plan) {
+            return false;
+        }
+        let Some(level) = self.level.checked_sub(2) else {
+            return false;
+        };
+        let Some((parent, _)) = self
+            .stack
+            .iter()
+            .rev()
+            .find(|(_, ancestor_level)| *ancestor_level == level)
+        else {
+            return false;
+        };
+        paired_isolated_candidate(plan, parent)
+    }
+
+    /// The commutativity of `plan` at this analyzer boundary, including the structural proof of an
+    /// isolated candidate paired with its global ranking.
+    fn plan_commutativity(&self, plan: &LogicalPlan) -> DfResult<Commutativity> {
+        if self.paired_candidate_parent(plan) {
+            return Ok(Commutativity::Commutative);
+        }
+        Categorizer::check_plan(plan, self.partition_cols.clone())
+    }
+
     /// Return true if should stop and expand. The input plan is the parent node of current node
     fn should_expand(&mut self, plan: &LogicalPlan) -> DfResult<bool> {
         debug!(
@@ -583,7 +610,7 @@ impl PlanRewriter {
                 return Ok(true);
             }
 
-            let comm = Categorizer::check_plan(plan, self.partition_cols.clone())?;
+            let comm = self.plan_commutativity(plan)?;
             match comm {
                 Commutativity::PartialCommutative => {
                     // a small difference is that for partial commutative, we still need to
@@ -608,7 +635,7 @@ impl PlanRewriter {
             }
         }
 
-        match Categorizer::check_plan(plan, self.partition_cols.clone())? {
+        match self.plan_commutativity(plan)? {
             Commutativity::Commutative => {
                 // PATCH: we should reconsider SORT's commutativity instead of doing this trick.
                 // explain: for a fully commutative SeriesDivide, its child Sort plan only serves it. I.e., that
@@ -858,8 +885,7 @@ impl PlanRewriter {
             } else {
                 new_stage
             };
-            node = new_stage
-                .with_new_exprs(new_stage.expressions_consider_join(), vec![node.clone()])?;
+            node = new_stage.with_new_exprs(new_stage.expressions(), vec![node.clone()])?;
         }
         self.set_expanded();
 

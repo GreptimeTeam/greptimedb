@@ -31,6 +31,7 @@ use snafu::ResultExt;
 use store_api::storage::RegionId;
 use tokio::sync::RwLock;
 
+/// Provides information schema data from the local standalone instance.
 pub struct StandaloneInformationExtension {
     region_server: RegionServer,
     procedure_manager: ProcedureManagerRef,
@@ -40,6 +41,7 @@ pub struct StandaloneInformationExtension {
 }
 
 impl StandaloneInformationExtension {
+    /// Creates the extension before the local flow engine is available.
     pub fn new(region_server: RegionServer, procedure_manager: ProcedureManagerRef) -> Self {
         let mut resource_stat = ResourceStatImpl::default();
         resource_stat.start_collect_cpu_usage();
@@ -151,15 +153,11 @@ impl InformationExtension for StandaloneInformationExtension {
     }
 
     async fn flow_stats(&self) -> std::result::Result<Option<FlowStat>, Self::Error> {
-        Ok(Some(
-            self.flow_engine
-                .read()
-                .await
-                .as_ref()
-                .unwrap()
-                .gen_state_report()
-                .await,
-        ))
+        let flow_engine = self.flow_engine.read().await;
+        let Some(engine) = flow_engine.as_ref() else {
+            return Ok(None);
+        };
+        Ok(Some(engine.gen_state_report().await))
     }
 
     async fn inspect_datanode(
@@ -180,5 +178,25 @@ impl InformationExtension for StandaloneInformationExtension {
             .await
             .map_err(BoxedError::new)
             .context(catalog::error::InternalSnafu)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use common_meta::kv_backend::memory::MemoryKvBackend;
+    use common_meta::state_store::KvStateStore;
+    use common_procedure::local::LocalManager;
+    use datanode::tests::mock_region_server;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_flow_stats_before_flow_engine_is_set() {
+        let store = Arc::new(KvStateStore::new(Arc::new(MemoryKvBackend::new())));
+        let manager = LocalManager::new(Default::default(), store.clone(), store, None, None);
+        let extension =
+            StandaloneInformationExtension::new(mock_region_server(), Arc::new(manager));
+
+        assert!(extension.flow_stats().await.unwrap().is_none());
     }
 }

@@ -45,6 +45,16 @@ pub enum TimeSeriesDistribution {
     PerSeries,
 }
 
+/// How a scan interacts with caches that only pay off when it is repeated.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ScanReadPolicy {
+    #[default]
+    Default,
+    /// A large scan that nothing is expected to repeat. The engine keeps its
+    /// results out of the result caches.
+    BulkOnce,
+}
+
 /// Builtin aggregate families that can be answered or merged from region
 /// metadata statistics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +204,8 @@ pub struct ScanRequest {
     pub json_type_hint: HashMap<String, JsonNativeType>,
     /// Whether Mito should keep string primary-key columns dictionary encoded in its output.
     pub preserve_pk_dictionary_encoding: bool,
+    /// Optional hint on how the scan uses result caches. It never changes the returned rows.
+    pub read_policy: ScanReadPolicy,
 }
 
 impl Display for ScanRequest {
@@ -289,6 +301,14 @@ impl Display for ScanRequest {
                 delimiter.as_str()
             )?;
         }
+        if self.read_policy != ScanReadPolicy::Default {
+            write!(
+                f,
+                "{}read_policy: {:?}",
+                delimiter.as_str(),
+                self.read_policy
+            )?;
+        }
         if let Some(distribution) = &self.distribution {
             write!(f, "{}distribution: {}", delimiter.as_str(), distribution)?;
         }
@@ -380,5 +400,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(request.to_string(), "ScanRequest { skip_sst_files: true }");
+
+        let request = ScanRequest {
+            read_policy: ScanReadPolicy::BulkOnce,
+            ..Default::default()
+        };
+        assert_eq!(request.to_string(), "ScanRequest { read_policy: BulkOnce }");
     }
 }
