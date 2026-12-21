@@ -1875,24 +1875,20 @@ mod tests {
             let (tx, rx) = std::sync::mpsc::channel();
             let rx = Arc::new(std::sync::Mutex::new(rx));
             let installed = rx.clone();
+            let (prepared_tx, prepared_rx) = std::sync::mpsc::channel();
+            let prepared_rx = Arc::new(std::sync::Mutex::new(prepared_rx));
             let num_prepared = Arc::new(AtomicU64::new(0));
             let prepared_before = num_prepared.clone();
             let prepare = move |item| {
                 // Item 1 is ready last: once the others are installed, or once they are prepared.
                 if item == 1 {
-                    if in_order {
-                        let start = std::time::Instant::now();
-                        while num_prepared.load(Ordering::SeqCst) < 2 {
-                            assert!(start.elapsed() < Duration::from_secs(60));
-                            std::thread::yield_now();
-                        }
-                    } else {
-                        let rx = rx.lock().unwrap();
-                        rx.recv_timeout(Duration::from_secs(60)).unwrap();
-                        rx.recv_timeout(Duration::from_secs(60)).unwrap();
-                    }
+                    let rx = if in_order { &prepared_rx } else { &rx };
+                    let rx = rx.lock().unwrap();
+                    rx.recv_timeout(Duration::from_secs(60)).unwrap();
+                    rx.recv_timeout(Duration::from_secs(60)).unwrap();
                 }
                 num_prepared.fetch_add(1, Ordering::SeqCst);
+                prepared_tx.send(item).unwrap();
                 item
             };
             let install = move |item| {
@@ -2199,6 +2195,8 @@ mod tests {
         // No group exceeds the limits because of its last mutation.
         check(&[1; 10], (0..10).map(|_| mutation("a", 0..2049)).collect());
         check(&[2; 5], (0..10).map(|_| mutation("a", 0..2048)).collect());
+        // With many rows in all, each group gets enough rows that a memtable does not buffer it.
+        check(&[2; 4], (0..8).map(|_| mutation("a", 0..600)).collect());
         let key = "a".repeat(400 * 1024);
         check(&[2; 4], (0..8).map(|_| mutation(&key, 0..1)).collect());
         // The first row of a mutation may be much smaller than the others.
@@ -2314,12 +2312,5 @@ mod tests {
         let metadata = Arc::new(builder.build().unwrap());
         let writes = (0..8).map(|_| mutation("a", 0..1)).collect();
         assert_eq!(8, groups(&metadata, writes).len());
-    }
-
-    #[test]
-    fn test_enough_rows() {
-        // A memtable does not sort 1,024 rows again. More rows per task leave fewer tasks.
-        let rows = [0, 4095, 4096, 16_000].map(enough_rows);
-        assert_eq!([256, 511, 1024, 2000], rows);
     }
 }
