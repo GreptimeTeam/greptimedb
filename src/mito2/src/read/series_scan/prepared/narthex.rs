@@ -556,6 +556,27 @@ impl MetadataTagPlan {
                 }
             }
             for range in &mem_ranges {
+                if let Some(encoded) = range.encoded()
+                    && let crate::memtable::EncodedData::Narthex(part) = encoded.data
+                {
+                    for raw in part.series().read_memory(&raw_schema, &request) {
+                        let raw = raw?;
+                        let (output, bytes) = convert_metadata_batch(
+                            &output_schema,
+                            &output_columns,
+                            &raw,
+                            partition_filter.as_ref(),
+                            &reservation,
+                        )?;
+                        if output.num_rows() == 0 {
+                            reservation.shrink(bytes);
+                            continue;
+                        }
+                        yield output;
+                        reservation.shrink(bytes);
+                    }
+                    continue;
+                }
                 let mut keys_iter = range.primary_keys().ok_or_else(|| {
                     invalid("Narthex metadata scan requires memtable key metadata")
                 })?;
@@ -1130,7 +1151,7 @@ mod tests {
         TestEnv, flush_region, sparse_metric_create_request, sparse_metric_put,
     };
 
-    async fn collect_metadata_tags(
+    fn metadata_tags_stream(
         context: Arc<StreamContext>,
         hint: &MetadataTagScan,
         ranges: Vec<PartitionRange>,
@@ -1138,7 +1159,7 @@ mod tests {
         num_partitions: usize,
         logical_region: bool,
         pool: Arc<dyn MemoryPool>,
-    ) -> Result<Vec<common_recordbatch::RecordBatch>> {
+    ) -> Result<futures::stream::BoxStream<'static, Result<common_recordbatch::RecordBatch>>> {
         let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::default();
         let metrics = PartitionMetrics::new(
             context.input.region_metadata().region_id,
@@ -1157,7 +1178,27 @@ mod tests {
             false,
             logical_region,
         )?;
-        let mut stream = plan.into_stream(pool, metrics);
+        Ok(plan.into_stream(pool, metrics))
+    }
+
+    async fn collect_metadata_tags(
+        context: Arc<StreamContext>,
+        hint: &MetadataTagScan,
+        ranges: Vec<PartitionRange>,
+        partition: usize,
+        num_partitions: usize,
+        logical_region: bool,
+        pool: Arc<dyn MemoryPool>,
+    ) -> Result<Vec<common_recordbatch::RecordBatch>> {
+        let mut stream = metadata_tags_stream(
+            context,
+            hint,
+            ranges,
+            partition,
+            num_partitions,
+            logical_region,
+            pool,
+        )?;
         let mut batches = Vec::new();
         while let Some(batch) = stream.try_next().await? {
             batches.push(batch);
@@ -1252,15 +1293,21 @@ mod tests {
 
         let reads = Arc::new(Mutex::new(Vec::new()));
         let deny_samples = Arc::new(AtomicBool::new(false));
+        let marked: Arc<Mutex<Option<(String, u64, u64)>>> = Arc::new(Mutex::new(None));
         let observed = reads.clone();
         let deny = deny_samples.clone();
+        let marked_read = marked.clone();
         let layer = MockLayerBuilder::default()
-            .reader_factory(Arc::new(move |path, _, inner| {
+            .reader_factory(Arc::new(move |path, _, inner: oio::Reader| {
                 observed.lock().unwrap().push(path.to_owned());
                 if deny.load(Ordering::SeqCst) && path.ends_with(".samples") {
                     Box::new(DeniedRead)
                 } else {
-                    inner
+                    Box::new(MarkedRead {
+                        inner,
+                        path: path.to_owned(),
+                        marked: marked_read.clone(),
+                    })
                 }
             }))
             .build()
@@ -1326,12 +1373,13 @@ mod tests {
             .cloned()
             .collect::<Vec<_>>();
         assert_eq!(2, files.len());
-        let indexes = version
+        let mut indexes = version
             .ssts
             .series_indexes()
             .values()
             .cloned()
             .collect::<Vec<_>>();
+        indexes.sort_by_key(|handle| handle.time_range().0);
         assert_eq!(2, indexes.len());
         deny_samples.store(true, Ordering::SeqCst);
         reads.lock().unwrap().clear();
@@ -1655,9 +1703,87 @@ mod tests {
             "the guard must observe the rejected sample open"
         );
         deny_samples.store(false, Ordering::SeqCst);
-        SamplesReader::open(store, files[0].clone(), &region_dir)
+        SamplesReader::open(store.clone(), files[0].clone(), &region_dir)
             .await
             .expect("the flushed sample artifact is readable once the guard is lifted");
+
+        let path = indexes[1]
+            .meta_ref()
+            .narthex_objects(&region_dir)
+            .unwrap()
+            .swap_remove(0)
+            .0;
+        let reader = ColumnarReader::open(store.clone(), indexes[1].clone(), &region_dir)
+            .await
+            .unwrap();
+        let catalog = reader.catalog();
+        let trailer = catalog.final_trailer;
+        let bytes = store.read(&path).await.unwrap().to_bytes();
+        let stored = &bytes[trailer.root.payload.offset as usize
+            ..(trailer.root.payload.offset + u64::from(trailer.root.payload.stored)) as usize];
+        let page = crate::series_index::columnar::Page::decode(
+            &trailer.root.payload.unpack(stored).unwrap(),
+            &trailer.root,
+            trailer.depth,
+            trailer.payload_end,
+            &catalog.tags,
+            catalog.time_bounds.is_some(),
+        )
+        .unwrap();
+        let blocks = page.blocks().unwrap();
+        assert_eq!([10, 13], [blocks[0].table_id, blocks[1].table_id]);
+        let column = blocks[1]
+            .columns
+            .iter()
+            .find(|column| column.name.as_ref() == "tag_0")
+            .unwrap();
+        *marked.lock().unwrap() =
+            Some((path, column.payload.offset, column.payload.end().unwrap()));
+        reads.lock().unwrap().clear();
+
+        let predicates = vec![col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(13u32)], false)];
+        let context = make_context(predicates, indexes.clone(), vec![table_index, tag_index]);
+        let ranges = context.partition_ranges();
+        let mut stream = metadata_tags_stream(
+            context,
+            &MetadataTagScan::Physical,
+            ranges,
+            0,
+            1,
+            false,
+            pool.clone(),
+        )
+        .unwrap();
+        let mut rows = 0usize;
+        let error = loop {
+            match stream.try_next().await {
+                Ok(Some(batch)) => rows += batch.num_rows(),
+                Ok(None) => panic!("the marked series block must fail the metadata read"),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(
+            2, rows,
+            "both readable blocks must arrive before the late error"
+        );
+        assert!(
+            matches!(
+                &error,
+                crate::error::Error::OpenDal { error, .. }
+                    if error.kind() == object_store::ErrorKind::Unexpected
+            ),
+            "unexpected error: {error:?}"
+        );
+        drop(stream);
+        assert!(
+            reads
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|path| !path.ends_with(".samples")),
+            "the marked metadata read must not fall back to samples"
+        );
+        assert_eq!(0, pool.reserved());
         engine.stop().await.unwrap();
     }
 
@@ -2156,6 +2282,163 @@ mod tests {
             ),
             "{error}"
         );
+        engine.stop().await?;
+        Ok(())
+    }
+
+    struct MarkedRead {
+        inner: oio::Reader,
+        path: String,
+        marked: Arc<Mutex<Option<(String, u64, u64)>>>,
+    }
+
+    impl MarkedRead {
+        fn marked_range(&self, range: mock::BytesRange) -> bool {
+            self.marked
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|(path, start, end)| {
+                    *path == self.path
+                        && range.offset() < *end
+                        && range
+                            .size()
+                            .is_none_or(|size| range.offset() + size > *start)
+                })
+        }
+    }
+
+    impl mock::Read for MarkedRead {
+        async fn open(
+            &self,
+            range: mock::BytesRange,
+        ) -> mock::Result<(mock::RpRead, Box<dyn oio::ReadStreamDyn>)> {
+            if self.marked_range(range) {
+                return Err(mock::Error::new(
+                    mock::ErrorKind::Unexpected,
+                    "test guard rejects the marked series block",
+                ));
+            }
+            self.inner.open(range).await
+        }
+
+        async fn read(
+            &self,
+            range: mock::BytesRange,
+        ) -> mock::Result<(mock::RpRead, mock::Buffer)> {
+            if self.marked_range(range) {
+                return Err(mock::Error::new(
+                    mock::ErrorKind::Unexpected,
+                    "test guard rejects the marked series block",
+                ));
+            }
+            self.inner.read(range).await
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_only_tags_reads_compacted_encoded_memtable_series()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use datafusion_expr::{col, lit};
+        use store_api::storage::{MetadataTagScan, ScanRequest};
+
+        let deny_samples = Arc::new(AtomicBool::new(false));
+        let deny = deny_samples.clone();
+        let layer = MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |path, _, inner| {
+                if deny.load(Ordering::SeqCst) && path.ends_with(".samples") {
+                    Box::new(DeniedRead)
+                } else {
+                    inner
+                }
+            }))
+            .build()?;
+        let mut env = TestEnv::new().await.with_mock_layer(layer);
+        let engine = env.create_engine(MitoConfig::default()).await;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let region_id = RegionId::new(10841, 0);
+        let mut create = sparse_metric_create_request("narthex");
+        create
+            .options
+            .insert("memtable.bulk.merge_threshold".into(), "5".into());
+        create.partition_expr_json = Some(
+            partition::expr::col("tag_0")
+                .lt(Value::from("m"))
+                .as_json_str()?,
+        );
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await?;
+        let region = engine
+            .get_region(region_id)
+            .ok_or_else(|| invalid("test region must exist"))?;
+        let metadata = region.version().metadata.clone();
+        for (table, tsid, tag, ts) in [
+            (10u32, 1u64, "a", 1000i64),
+            (10, 2, "z", 3000),
+            (11, 3, "b", 3000),
+            (11, 4, "z", 3000),
+            (12, 5, "b", 3000),
+        ] {
+            let key = new_sparse_primary_key(&[tag], &metadata, table, tsid);
+            engine
+                .handle_request(region_id, sparse_metric_put(key, ts, Some(1.0)))
+                .await?;
+        }
+        for memtable in region.version().memtables.list_memtables() {
+            memtable.compact(false)?;
+        }
+        let mut encoded_ranges = 0;
+        let mut total_ranges = 0;
+        for memtable in region.version().memtables.list_memtables() {
+            for range in memtable
+                .ranges(
+                    None,
+                    crate::memtable::RangesOptions::default().with_keys_only(true),
+                )?
+                .ranges
+                .into_values()
+            {
+                total_ranges += 1;
+                if let Some(encoded) = range.encoded() {
+                    assert!(matches!(
+                        encoded.data,
+                        crate::memtable::EncodedData::Narthex(_)
+                    ));
+                    assert!(range.primary_keys().is_none());
+                    encoded_ranges += 1;
+                }
+            }
+        }
+        assert_eq!(1, total_ranges);
+        assert_eq!(1, encoded_ranges);
+        let table_index = metadata
+            .column_index_by_name(TABLE_ID_COLUMN)
+            .ok_or_else(|| invalid("test region must have a table id column"))?;
+        let tag_index = metadata
+            .column_index_by_name("tag_0")
+            .ok_or_else(|| invalid("test region must have a tag column"))?;
+        deny_samples.store(true, Ordering::SeqCst);
+        let scanner = engine
+            .handle_query(
+                region_id,
+                ScanRequest {
+                    projection: Some(vec![table_index, tag_index]),
+                    filters: vec![
+                        col(TABLE_ID_COLUMN).in_list(vec![lit(10u32), lit(11u32)], false),
+                        col("tag_0").not_eq(lit("a")),
+                    ],
+                    metadata_tag_scan: Some(MetadataTagScan::Physical),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let batches = scan_metadata_partitions(scanner.as_ref(), pool.clone()).await;
+        let mut rows = physical_tag_rows(&batches);
+        rows.sort();
+        assert_eq!(vec![(11u32, Some("b".to_string()))], rows);
+        assert_eq!(0, pool.reserved());
+        deny_samples.store(false, Ordering::SeqCst);
         engine.stop().await?;
         Ok(())
     }
