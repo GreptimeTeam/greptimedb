@@ -21,9 +21,7 @@ use arrow::record_batch::RecordBatch;
 use arrow_schema::SchemaRef;
 use async_stream::try_stream;
 use async_trait::async_trait;
-use common_catalog::consts::{
-    DEFAULT_CATALOG_NAME, PG_CATALOG_NAME, PG_CATALOG_TABLE_ID_START, system_schema_name,
-};
+use common_catalog::consts::{DEFAULT_CATALOG_NAME, PG_CATALOG_NAME, PG_CATALOG_TABLE_ID_START};
 use common_error::ext::BoxedError;
 use common_recordbatch::SendableRecordBatchStream;
 use common_recordbatch::adapter::RecordBatchStreamAdapter;
@@ -337,33 +335,12 @@ async fn visible_namespaces(
         if visibility.is_visible(MetadataObject::Schema {
             catalog,
             schema: &schema,
-        })? || (system_schema_name(&schema).is_some()
-            && has_visible_table(manager, catalog, &schema, visibility).await?)
+        })? || has_visible_table(manager, catalog, &schema, visibility).await?
         {
             visible.push(schema);
         }
     }
     Ok(visible)
-}
-
-async fn candidate_table_schemas(
-    manager: &dyn CatalogManager,
-    catalog: &str,
-    visibility: &RowVisibility,
-) -> Result<Vec<String>> {
-    let mut schemas = Vec::new();
-    for schema in manager.schema_names(catalog, None).await? {
-        // System tables can have independent grants. Skip denied user schemas before loading tables.
-        if system_schema_name(&schema).is_some()
-            || visibility.is_visible(MetadataObject::Schema {
-                catalog,
-                schema: &schema,
-            })?
-        {
-            schemas.push(schema);
-        }
-    }
-    Ok(schemas)
 }
 
 async fn has_visible_table(
@@ -657,8 +634,7 @@ fn scan_caller_filtered_table(
                 continue;
             }
 
-            let schemas = candidate_table_schemas(manager, &catalog, &visibility).await?;
-            for schema in schemas {
+            for schema in manager.schema_names(&catalog, None).await? {
                 if name == PG_TABLES {
                     let tables = visible_table_names(manager, &catalog, &schema, &visibility).await?;
                     if !tables.is_empty() {
@@ -876,7 +852,7 @@ mod tests {
                                         | PG_CATALOG_NAME
                                 ),
                                 "other" => schema == "public",
-                                // The resource-only caller has no schema grants.
+                                // Table-only and resource-only callers have no schema grants.
                                 _ => false,
                             })
                 }
@@ -895,6 +871,12 @@ mod tests {
                             INFORMATION_SCHEMA_NAME | DEFAULT_PRIVATE_SCHEMA_NAME | PG_CATALOG_NAME
                         )
                     );
+                    if user == "failing_table" {
+                        return Err(BoxedError::new(common_error::ext::PlainError::new(
+                            "table visibility failed".into(),
+                            common_error::status_code::StatusCode::Unexpected,
+                        )));
+                    }
                     if user == "admin" {
                         true
                     } else if user == "resource" {
@@ -914,6 +896,7 @@ mod tests {
                         matches!(
                             (user, schema, table),
                             ("a", "db_a", "ta")
+                                | ("table_only", "db_a", "ta")
                                 | ("a", "public", "logical_m" | "physical_m")
                                 | ("b", "db_b", "tb")
                                 | ("other", "public", "other_t")
@@ -1097,11 +1080,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_table_visibility_error_propagates() {
+        let manager = restricted_manager().await;
+        for name in [PG_NAMESPACE, PG_TABLES, PG_CLASS, PG_ATTRIBUTE] {
+            let table = lookup(&manager, "failing_table", name).await;
+            let error: Box<dyn std::error::Error> =
+                match table.scan_to_stream(Default::default()).await {
+                    Err(error) => Box::new(error),
+                    Ok(stream) => Box::new(stream.try_collect::<Vec<_>>().await.unwrap_err()),
+                };
+            assert!(
+                snafu::ChainCompat::new(error.as_ref())
+                    .any(|e| e.to_string().contains("table visibility failed")),
+                "{name}: {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_catalog_and_row_visibility() {
         use crate::information_schema::{SCHEMATA, TABLES};
 
         let manager = restricted_manager().await;
-        for user in ["a", "none", "resource"] {
+        for user in ["a", "none", "resource", "table_only"] {
             assert_eq!(
                 strings(&scan(&manager, user, PG_DATABASE).await, "datname"),
                 [DEFAULT_CATALOG_NAME, "postgres"]
@@ -1124,18 +1125,26 @@ mod tests {
             ["host", "private_table_value", "ts"]
         );
 
-        let resource_listing = async |name: &str| {
-            let table = manager
-                .information_schema_provider()
-                .table_for_query(name, Some(Arc::new(caller("resource"))))
-                .unwrap();
-            read(&table, None).await
-        };
         assert_eq!(
-            strings(&resource_listing(TABLES).await, "table_name"),
-            ["private_table"]
+            strings(&scan(&manager, "table_only", PG_NAMESPACE).await, "nspname"),
+            ["db_a"]
         );
-        assert_eq!(resource_listing(SCHEMATA).await.num_rows(), 0);
+        assert_eq!(
+            strings(&scan(&manager, "table_only", PG_ATTRIBUTE).await, "attname"),
+            ["host", "ta_value", "ts"]
+        );
+
+        for (user, expected) in [("resource", "private_table"), ("table_only", "ta")] {
+            let listing = async |name: &str| {
+                let table = manager
+                    .information_schema_provider()
+                    .table_for_query(name, Some(Arc::new(caller(user))))
+                    .unwrap();
+                read(&table, None).await
+            };
+            assert_eq!(strings(&listing(TABLES).await, "table_name"), [expected]);
+            assert_eq!(listing(SCHEMATA).await.num_rows(), 0);
+        }
 
         for (name, field) in [(PG_CLASS, "relname"), (PG_TABLES, "tablename")] {
             assert_eq!(
@@ -1150,6 +1159,10 @@ mod tests {
             assert_eq!(
                 strings(&scan(&manager, "resource", name).await, field),
                 ["private_table"]
+            );
+            assert_eq!(
+                strings(&scan(&manager, "table_only", name).await, field),
+                ["ta"]
             );
             let admin = scan(&manager, "admin", name).await;
             let tables = strings(&admin, field);
@@ -1319,6 +1332,13 @@ mod tests {
         manager.set_metadata_visibility_provider(Arc::new(TestVisibility));
         let admin = scan(&manager, "admin", PG_TABLES).await;
         assert!(!strings(&admin, "tablename").contains(&"ta"));
+        for name in [PG_NAMESPACE, PG_TABLES, PG_CLASS, PG_ATTRIBUTE] {
+            assert_eq!(
+                scan(&manager, "table_only", name).await.num_rows(),
+                0,
+                "{name}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1419,12 +1439,16 @@ mod tests {
         for db in [DEFAULT_CATALOG_NAME, "postgres"] {
             observed.insert(db, db_oids[named_row(&databases, "datname", db)]);
         }
-        for (owner, schema, table) in [
-            ("a", "db_a", "ta"),
-            ("b", "db_b", "tb"),
-            ("resource", DEFAULT_PRIVATE_SCHEMA_NAME, "private_table"),
+        for (owners, schema, table) in [
+            (&["a", "table_only"][..], "db_a", "ta"),
+            (&["b"][..], "db_b", "tb"),
+            (
+                &["resource"][..],
+                DEFAULT_PRIVATE_SCHEMA_NAME,
+                "private_table",
+            ),
         ] {
-            if user != owner && user != "admin" {
+            if !owners.contains(&user) && user != "admin" {
                 continue;
             }
             let namespace = ns_oids[named_row(&namespaces, "nspname", schema)];
@@ -1441,19 +1465,22 @@ mod tests {
     #[tokio::test]
     async fn test_interleaved_caller_oids() {
         let manager = restricted_manager().await;
-        let baseline = check_oids(&manager, "admin").await;
+        let mut baseline = None;
         for _ in 0..3 {
-            let (a, b, resource, admin) = tokio::join!(
+            let (a, b, resource, table_only, admin) = tokio::join!(
                 check_oids(&manager, "a"),
                 check_oids(&manager, "b"),
                 check_oids(&manager, "resource"),
+                check_oids(&manager, "table_only"),
                 check_oids(&manager, "admin"),
             );
-            assert_eq!(admin, baseline);
-            for (key, oid) in a.into_iter().chain(b).chain(resource) {
+            let baseline = baseline.get_or_insert_with(|| admin.clone());
+            assert_eq!(&admin, baseline);
+            for (key, oid) in a.into_iter().chain(b).chain(resource).chain(table_only) {
                 assert_eq!(oid, baseline[key], "{key}");
             }
         }
+        let baseline = baseline.unwrap();
         let namespaces = scan(&manager, "a", PG_NAMESPACE).await;
         let _ = scan(&manager, "b", PG_CLASS).await;
         let classes = scan(&manager, "a", PG_CLASS).await;
@@ -1482,7 +1509,7 @@ mod tests {
             let table = lookup(&manager, "admin", name).await;
             tables.push((name, Arc::new(DfTableProviderAdapter::new(table))));
         }
-        for user in ["admin", "a", "b", "resource", "none", "other"] {
+        for user in ["admin", "a", "b", "resource", "table_only", "none", "other"] {
             let mut config = SessionConfig::new()
                 .with_default_catalog_and_schema(DEFAULT_CATALOG_NAME, PG_CATALOG_NAME);
             config.set_extension(Arc::new(caller(user)));
@@ -1530,6 +1557,14 @@ mod tests {
                         ("db_b", "tb", "host"),
                         ("db_b", "tb", "tb_value"),
                         ("db_b", "tb", "ts"),
+                    ]
+                ),
+                "table_only" => assert_eq!(
+                    rows,
+                    [
+                        ("db_a", "ta", "host"),
+                        ("db_a", "ta", "ta_value"),
+                        ("db_a", "ta", "ts"),
                     ]
                 ),
                 "resource" => assert_eq!(
