@@ -271,7 +271,6 @@ async fn test_catalog_table_function_binding() {
             _: &str,
             args: Vec<TableFunctionArg>,
             _: QueryContextRef,
-            _: i64,
         ) -> DfResult<Arc<dyn TableProvider>> {
             self.binds.fetch_add(1, Ordering::Relaxed);
             let [
@@ -366,6 +365,10 @@ async fn test_catalog_table_function_binding() {
     );
 
     for (sql, message) in [
+        (
+            "SELECT * FROM catalog_probe('x', value => CAST(1 AS BIGINT)) WITH ORDINALITY",
+            "WITH ORDINALITY",
+        ),
         (
             "SELECT * FROM catalog_probe(concat('x', 'y'), value => 1)",
             "single-quoted table name",

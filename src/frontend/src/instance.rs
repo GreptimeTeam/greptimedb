@@ -107,9 +107,8 @@ use sql::statements::copy::{Copy, CopyDatabase, CopyTable};
 use sql::statements::statement::Statement;
 use sql::statements::tql::Tql;
 use sql::util::{
-    extract_tables_from_prom_expr_checked, extract_tables_from_prom_expr_partial,
-    extract_tables_from_statement_checked, extract_tables_from_statement_partial,
-    extract_tql_exprs_from_statement,
+    StatementTables, extract_tables_from_prom_expr_checked, extract_tables_from_prom_expr_partial,
+    extract_tables_from_statement,
 };
 use sqlparser::ast::{AnalyzeFormat, ObjectName};
 use tracing::Span;
@@ -798,7 +797,7 @@ impl Instance {
             return Ok(query_ctx.clone());
         }
 
-        let full_names = |names: Vec<ObjectName>, query_ctx: &QueryContextRef| {
+        let full_names = |names: HashSet<ObjectName>, query_ctx: &QueryContextRef| {
             names
                 .into_iter()
                 .map(|name| {
@@ -810,32 +809,31 @@ impl Instance {
                 .map_err(BoxedError::new)
                 .context(ExternalSnafu)
         };
-        let mut targets = match extract_tables_from_statement_checked(stmt) {
-            Some(tables) => {
-                PermissionTableTargets::resolved(full_names(tables.collect(), query_ctx)?)
-            }
-            None => PermissionTableTargets::Unresolved,
-        };
+        let (tables, exprs) = extract_tables_from_statement(stmt);
         let req = PermissionReq::SqlStatement(stmt);
         let mut query_ctx = query_ctx.clone();
-        // TQL discovers metrics the way the Prometheus handler does, bounded by the tables this
-        // statement's own permission request may read.
-        if let Some(exprs) = extract_tql_exprs_from_statement(stmt)
-            && !exprs.is_empty()
-        {
+        if !exprs.is_empty() {
             self.prepare_metric_discovery_scope_with(&exprs, req.clone(), &mut query_ctx)
                 .await?;
-            if matches!(targets, PermissionTableTargets::Unresolved)
-                && let Some(discovered) =
+        }
+        let targets = match tables {
+            StatementTables::Complete(names) => {
+                PermissionTableTargets::resolved(full_names(names, &query_ctx)?)
+            }
+            StatementTables::NeedsMetricDiscovery(names) => {
+                if let Some(discovered) =
                     MetricDiscoveryVisitor::walk(&exprs, query_ctx.current_schema())
                         .discovery_targets(query_ctx.metric_discovery_scope())
-            {
-                let mut resolved =
-                    full_names(extract_tables_from_statement_partial(stmt), &query_ctx)?;
-                resolved.extend(discovered);
-                targets = PermissionTableTargets::resolved(resolved);
+                {
+                    let mut resolved = full_names(names, &query_ctx)?;
+                    resolved.extend(discovered);
+                    PermissionTableTargets::resolved(resolved)
+                } else {
+                    PermissionTableTargets::Unresolved
+                }
             }
-        }
+            StatementTables::Unresolved => PermissionTableTargets::Unresolved,
+        };
         if matches!(
             stmt,
             Statement::Copy(Copy::CopyTable(CopyTable::To(_)) | Copy::CopyQueryTo(_))
@@ -8284,7 +8282,6 @@ mod tests {
                 _: &str,
                 _: Vec<TableFunctionArg>,
                 _: QueryContextRef,
-                _: i64,
             ) -> DfResult<Arc<dyn TableProvider>> {
                 let schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
                 Ok(Arc::new(EmptyTable::new(Arc::new(schema))))
@@ -8473,6 +8470,44 @@ mod tests {
             .unwrap_err();
         assert_eq!(StatusCode::PermissionDenied, err.status_code());
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tql_discovery_preserves_sql_table_function_permissions() -> TestResult<()> {
+        sql::util::register_table_literal_functions(&["hybrid_probe"]);
+        let instance =
+            test_metric_discovery_instance(Arc::new(RejectUnresolvedPermissionChecker)).await?;
+        let ctx = test_query_ctx(1);
+        ctx.configuration_parameter()
+            .set_query_option(NATIVE_PROMQL_OPTION, "true")
+            .unwrap();
+
+        let metrics = r#"WITH t AS (TQL EVAL (0, 10, '5s') {__name__=~"cpu.*"})"#;
+        for sql in [
+            format!("{metrics} SELECT * FROM t, hybrid_probe(concat('tar', 'get'))"),
+            format!(
+                "{metrics}, s AS (SELECT * FROM hybrid_probe(concat('tar', 'get'))) \
+                 SELECT * FROM t, s"
+            ),
+            format!("{metrics} SELECT * FROM t, hybrid_probe('denied')"),
+        ] {
+            let err = instance
+                .check_sql_permission(&parse_one_sql(&sql), &ctx)
+                .await
+                .unwrap_err();
+            assert_eq!(StatusCode::PermissionDenied, err.status_code(), "{sql}");
+        }
+
+        let sql = format!("{metrics} SELECT * FROM t, hybrid_probe('target')");
+        let planning_ctx = instance
+            .check_sql_permission(&parse_one_sql(&sql), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            vec!["cpu_usage".to_string(), "target".to_string()],
+            allowed_tables(planning_ctx.metric_discovery_scope())
+        );
         Ok(())
     }
 

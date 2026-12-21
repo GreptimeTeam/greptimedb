@@ -22,7 +22,7 @@ use datafusion::catalog::{ScanArgs, ScanResult, Session, TableProvider};
 use datafusion::datasource::provider_as_source;
 use datafusion::execution::context::SessionState;
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion_common::{DFSchema, Result, ScalarValue, TableReference, plan_err};
+use datafusion_common::{DFSchema, Result, ScalarValue, TableReference, not_impl_err, plan_err};
 use datafusion_expr::planner::{
     PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning,
 };
@@ -59,12 +59,13 @@ pub trait TableFunctionBinder: Send + Sync {
     fn supports(&self, name: &str) -> bool;
 
     /// Resolves the output schema and returns a provider without reading any rows.
+    /// Prepared statements can reuse this provider. Resolve relative time windows
+    /// in `scan` using the execution session's statement clock.
     async fn bind(
         &self,
         name: &str,
         args: Vec<TableFunctionArg>,
         query_ctx: QueryContextRef,
-        statement_time_ms: i64,
     ) -> Result<Arc<dyn TableProvider>>;
 }
 
@@ -102,7 +103,11 @@ pub(crate) async fn bound_relation_planners(
     // Only the reference discovery copy omits bound calls. DataFusion still handles
     // CTE scopes and any bare references to catalog tables named like the functions.
     let mut catalog_stmt = Box::new(stmt.clone());
-    let _ = sqlparser::ast::VisitMut::visit(catalog_stmt.as_mut(), &mut calls);
+    if let ControlFlow::Break(name) =
+        sqlparser::ast::VisitMut::visit(catalog_stmt.as_mut(), &mut calls)
+    {
+        return not_impl_err!("WITH ORDINALITY is not supported for {name}");
+    }
     let tables = state.resolve_table_references(&DfStatement::Statement(catalog_stmt))?;
     let parser = SqlToRel::new_with_options(
         context,
@@ -113,11 +118,6 @@ pub(crate) async fn bound_relation_planners(
     );
     let schema = DFSchema::empty();
     let simplifier = context.function_arg_simplifier();
-    let now = state
-        .execution_props()
-        .query_execution_start_time
-        .unwrap_or_else(chrono::Utc::now)
-        .timestamp_millis();
     let mut sources = HashMap::new();
     for (name, call) in calls.calls {
         let overloads = sources.entry(name).or_insert_with(HashMap::new);
@@ -156,7 +156,7 @@ pub(crate) async fn bound_relation_planners(
             };
             args.push(TableFunctionArg { name: key, value });
         }
-        let source = binder.bind(name, args, query_ctx.clone(), now).await?;
+        let source = binder.bind(name, args, query_ctx.clone()).await?;
         overloads.insert(call, Arc::new(BoundTableProvider(source)));
     }
     Ok(Some((tables, Arc::new(BoundFunctions(sources)))))
@@ -181,13 +181,15 @@ impl Visitor for Calls<'_> {
 }
 
 impl VisitorMut for Calls<'_> {
-    type Break = ();
+    type Break = &'static str;
 
-    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<()> {
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<Self::Break> {
         if let Some((name, _)) = table_literal_function(factor)
             && self.binder.supports(name)
             && let TableFactor::Table {
-                args: Some(call), ..
+                args: Some(call),
+                with_ordinality,
+                ..
             } = std::mem::replace(
                 factor,
                 TableFactor::TableFunction {
@@ -196,6 +198,9 @@ impl VisitorMut for Calls<'_> {
                 },
             )
         {
+            if with_ordinality {
+                return ControlFlow::Break(name);
+            }
             self.calls.push((name, call));
         }
         ControlFlow::Continue(())
