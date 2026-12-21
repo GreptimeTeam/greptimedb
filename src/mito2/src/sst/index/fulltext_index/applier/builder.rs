@@ -269,8 +269,7 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
     /// pruning on the leaves that remain stays sound.
     ///
     /// `None` means the operand holds no evidence at all, which drops the chain when
-    /// the operand stands for a whole branch. `OR` groups only feed the bloom coarse
-    /// pass, so a leaf on another backend never contributes evidence either.
+    /// the operand stands for a whole branch.
     fn expr_to_or_branch(
         metadata: &RegionMetadata,
         expr: &Expr,
@@ -427,7 +426,7 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         )))
     }
 
-    /// Resolves `col ~ pattern` to a bloom fulltext index target and its pattern.
+    /// Resolves `col ~ pattern` to a fulltext index target and its pattern.
     ///
     /// Returns `None` when the pattern yields no probe: a request without probes
     /// only costs an index read.
