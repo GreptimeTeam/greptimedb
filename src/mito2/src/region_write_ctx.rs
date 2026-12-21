@@ -385,9 +385,12 @@ impl RegionWriteCtx {
         if !self.bulk_parts.is_empty() {
             test_hooks::pause_before_bulk_install(self.region_id, &self.version_control).await;
         }
+        let in_order = self.needs_sequence_order();
         let only_bulk = self.wal_entry.mutations.is_empty() && self.memtable_mutations.is_empty();
         let stage = if only_bulk {
             "write_bulk"
+        } else if in_order {
+            "write_in_sequence_order"
         } else {
             "write_batch"
         };
@@ -395,7 +398,6 @@ impl RegionWriteCtx {
             .with_label_values(&[stage])
             .start_timer();
 
-        let in_order = self.needs_sequence_order();
         // Pairs each notifier with the number of put rows that `push_mutation` has not counted.
         let mutations = take_mutations(
             &self.version.metadata,
@@ -410,12 +412,15 @@ impl RegionWriteCtx {
         let bulk_parts = self.bulk_parts.drain(..).zip(&mut self.bulk_notifiers);
         let bulk_parts = bulk_parts
             .map(|(part, notify)| (part.sequence, (notify, part.num_rows()), Write::Bulk(part)));
-        let mut writes = mutations.chain(bulk_parts).collect::<Vec<_>>();
-        if in_order {
+        let writes = mutations.chain(bulk_parts);
+        let without_sequence = |(_, notify, write)| (notify, write);
+        let (notifiers, writes): (Vec<_>, Vec<_>) = if in_order {
+            let mut writes = writes.collect::<Vec<_>>();
             writes.sort_by_key(|(sequence, ..)| *sequence);
-        }
-        let writes = writes.into_iter().map(|(_, notify, write)| (notify, write));
-        let (notifiers, writes): (Vec<_>, Vec<_>) = writes.unzip();
+            writes.into_iter().map(without_sequence).unzip()
+        } else {
+            writes.map(without_sequence).unzip()
+        };
 
         let mutable = self.version.memtables.mutable.clone();
         let errors = if let Some(schema) = mutable.partitions().bulk_schema().cloned() {
@@ -833,7 +838,7 @@ fn with_partition_starts(
 /// The writes to each time partition keep their order. So no writes share a part if one of them has
 /// rows of several time partitions.
 fn group_writes(
-    writes: Vec<(Option<Timestamp>, Write)>,
+    mut writes: Vec<(Option<Timestamp>, Write)>,
     small_rows: usize,
 ) -> (Option<Vec<usize>>, Vec<Group>) {
     if writes.iter().any(|(start, _)| start.is_none()) {
@@ -842,17 +847,19 @@ fn group_writes(
             separate_groups(writes.into_iter().map(|(_, write)| write)),
         );
     }
-    let mut writes = writes;
     let positions = (!writes.is_sorted_by_key(|(start, _)| *start)).then(|| {
-        // Both sorts are stable, so they move the writes in the same way.
-        let mut positions = (0..writes.len()).collect::<Vec<_>>();
-        positions.sort_by_key(|position| writes[*position].0);
-        writes.sort_by_key(|(start, _)| *start);
+        let mut indexed = std::mem::take(&mut writes)
+            .into_iter()
+            .enumerate()
+            .collect::<Vec<_>>();
+        indexed.sort_by_key(|(_, (start, _))| *start);
+        let (positions, sorted): (Vec<_>, Vec<_>) = indexed.into_iter().unzip();
+        writes = sorted;
         positions
     });
 
     let enough_rows = enough_rows(small_rows);
-    let mut groups = Vec::with_capacity(writes.len());
+    let mut groups = Vec::new();
     // The partition, the rows and the bytes of the last group of mutations.
     let mut open: Option<(Option<Timestamp>, usize, usize)> = None;
     for (start, write) in writes {
