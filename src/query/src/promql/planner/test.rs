@@ -6523,55 +6523,13 @@ async fn native_fused_binary_keeps_independent_scan_occurrences() {
             })
             .collect::<Vec<_>>();
         assert_eq!(scans[0].table_name, scans[1].table_name, "{query}");
-        fn sources(node: &promql::native::plan::NativeNode, out: &mut Vec<usize>) {
-            match &node.expr {
-                NativeExpr::Input(input) => out.push(input.source_index),
-                NativeExpr::Instant { input, .. }
-                | NativeExpr::Window { input, .. }
-                | NativeExpr::Merge { input }
-                | NativeExpr::Map { input, .. }
-                | NativeExpr::Timestamp { input } => sources(input, out),
-                NativeExpr::Binary { left, right, .. }
-                | NativeExpr::Set { left, right, .. }
-                | NativeExpr::Info {
-                    base: left,
-                    info: right,
-                    ..
-                } => {
-                    sources(left, out);
-                    sources(right, out);
-                }
-                NativeExpr::ParameterizedTopK {
-                    input, parameter, ..
-                }
-                | NativeExpr::ParameterizedAggregate {
-                    input, parameter, ..
-                }
-                | NativeExpr::ParameterizedWindow {
-                    input, parameter, ..
-                } => {
-                    sources(input, out);
-                    sources(parameter, out);
-                }
-                NativeExpr::ParameterizedHistogram {
-                    input, parameters, ..
-                } => {
-                    sources(input, out);
-                    for parameter in parameters {
-                        sources(parameter, out);
-                    }
-                }
-                NativeExpr::ScalarOf { input } => sources(input, out),
-                NativeExpr::Scalar(_)
-                | NativeExpr::EvalTime { .. }
-                | NativeExpr::VectorOf { .. }
-                | NativeExpr::ParameterizedMap { .. }
-                | NativeExpr::Aggregate { .. }
-                | NativeExpr::Vector { .. } => {}
-            }
-        }
-        let mut source_indices = Vec::new();
-        sources(fused.tree().root(), &mut source_indices);
+        let source_indices = fused
+            .tree()
+            .root()
+            .inputs()
+            .iter()
+            .map(|input| input.source_index)
+            .collect::<Vec<_>>();
         assert_eq!(vec![0, 1], source_indices, "{query}");
         assert!(matches!(
             fused.tree().root().expr,
@@ -20237,6 +20195,16 @@ async fn native_discovered_selector_aggregate_runs_a_partial_per_metric_on_the_r
         (r#"sum(rate({__name__=~"alpha_total"}[5m]))"#, false, true),
         (r#"sum(2 * {__name__=~"alpha_total"})"#, false, true),
         (r#"sum(timestamp({__name__=~"alpha_total"}))"#, false, true),
+        (
+            r#"sum(label_replace({__name__=~"alpha_total"}, "__unit__", "seconds", "job", "(.*)"))"#,
+            false,
+            true,
+        ),
+        (
+            r#"sum(label_replace({__name__=~"alpha_total|beta_total"}, "__unit__", "seconds", "job", "(.*)"))"#,
+            false,
+            false,
+        ),
     ] {
         let (provider, catalog_manager, physical_table) =
             metric_discovery_provider_with_catalog(&["alpha_total", "beta_total"], "job").await;
@@ -20426,6 +20394,38 @@ async fn native_discovered_selector_aggregate_runs_a_partial_per_metric_on_the_r
             );
         }
     }
+}
+
+/// A metadata label rewrite is not a safe evaluated-samples export, but a split aggregate's
+/// `Partial` still runs on the regions over its proven prefix.
+#[tokio::test]
+async fn native_label_replace_metadata_destination_keeps_a_split_partial_on_the_regions() {
+    let query = r#"sum(label_replace(alpha_total, "__unit__", "seconds", "job", "(.*)"))"#;
+    let (provider, catalog_manager, physical_table) =
+        metric_discovery_provider_with_catalog(&["alpha_total", "beta_total"], "job").await;
+    let state = dist_query_engine_state_with_single_region(catalog_manager, physical_table).await;
+    let plan = PromPlanner::stmt_to_plan_with_annotations(
+        provider,
+        &build_eval_stmt(query),
+        &state,
+        None,
+        true,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("`{query}` plans natively: {error}"));
+    let display = plan.display_indent().to_string();
+    let final_node = find_final_split(&plan)
+        .unwrap_or_else(|| panic!("`{query}` must split into Partial and Final: {display}"));
+    let partial = partial_below(final_node)
+        .unwrap_or_else(|| panic!("`{query}` keeps a Partial producer: {display}"));
+    assert!(
+        matches!(&partial.tree().root().expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial),
+        "`{query}` exports Partial state: {display}"
+    );
+    let [LogicalPlan::TableScan(scan)] = partial.children() else {
+        panic!("`{query}`: the Partial runs on the bare scan: {display}");
+    };
+    assert_eq!("phy", scan.table_name.table(), "`{query}`: {display}");
 }
 
 /// Without a route proof the discovered split keeps the original route: the fold reads the

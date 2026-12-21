@@ -41,11 +41,12 @@ use crate::extension_plan::{
     FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, InputLocality, RawSeriesSource,
     RowSeriesSource, input_locality, tree_source_fields,
 };
-use crate::native::plan::candidate_ranking;
+use crate::native::plan::isolated_candidate_ranking;
 use crate::native::plan::native_tree_supported;
 use crate::native::plan::{
     AggregateStage, BoundInput, InstantValue, METRIC_NAME, MapOp, NativeExpr, NativeNode,
-    NativeTree, NativeType, pointwise_input, reads_across_series,
+    NativeTree, NativeType, map_writes_only_fresh_ordinary_labels, pointwise_input,
+    reads_across_series,
 };
 
 /// The planner's output tag columns for a node, given each source's tag columns.
@@ -133,7 +134,8 @@ fn identity_preserving_placement(placement: Placement, routes: &[SelectorRoute])
 
 /// Places a float tree, cutting each safe per-series prefix into a regional producer. A canonical
 /// merge keeps to the frontend over the prefix it reads. `routes` is indexed by selector
-/// occurrence. `allow_candidates` admits a fixed-`k` `topk` or `bottomk` over a placed per-series
+/// occurrence, and `source_tags` gives each occurrence's runtime labels, including `__name__` for
+/// a named scan. `allow_candidates` admits a fixed-`k` `topk` or `bottomk` over a placed per-series
 /// prefix as a candidate: the region ranks its own whole series and the frontend keeps the same
 /// ranking over the frames it publishes.
 ///
@@ -143,22 +145,25 @@ fn identity_preserving_placement(placement: Placement, routes: &[SelectorRoute])
 pub fn regional_placement(
     tree: &NativeTree,
     routes: &[SelectorRoute],
+    source_tags: &[Vec<String>],
     allow_candidates: bool,
 ) -> datafusion::common::Result<Option<RegionalPlacement>> {
     fn fold(
         node: &NativeNode,
         routes: &[SelectorRoute],
+        source_tags: &[Vec<String>],
         cuts: &mut Vec<(usize, NativeNode)>,
         allow_candidates: bool,
     ) -> (NativeNode, Placement) {
         stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
-            fold_within_stack(node, routes, cuts, allow_candidates)
+            fold_within_stack(node, routes, source_tags, cuts, allow_candidates)
         })
     }
 
     fn fold_within_stack(
         node: &NativeNode,
         routes: &[SelectorRoute],
+        source_tags: &[Vec<String>],
         cuts: &mut Vec<(usize, NativeNode)>,
         allow_candidates: bool,
     ) -> (NativeNode, Placement) {
@@ -172,14 +177,14 @@ pub fn regional_placement(
             .expr
             .children()
             .into_iter()
-            .map(|child| fold(child, routes, cuts, child_candidates))
+            .map(|child| fold(child, routes, source_tags, cuts, child_candidates))
             .collect::<Vec<_>>();
         if allow_candidates
             && routes.len() == 1
             && children
                 .first()
                 .is_some_and(|(_, placement)| *placement == Placement::Evaluated(0))
-            && candidate_ranking(node)
+            && isolated_candidate_ranking(node)
         {
             let NativeExpr::Vector { op, .. } = &node.expr else {
                 unreachable!("a candidate ranking is a vector operation");
@@ -246,16 +251,22 @@ pub fn regional_placement(
                 Placement::Raw(_) => Placement::Owned,
                 _ => Placement::NotRegionLocal,
             },
-            NativeExpr::Map { op, .. } if op.ops.iter().all(|op| matches!(op, MapOp::Math(_))) => {
-                identity_preserving_placement(child_placement(0), routes)
+            // A label rewrite that writes a carried or metadata label can collapse two series onto
+            // one canonical label set, so the canonical boundary that judges that overlap stays
+            // above it. A non-fresh rewrite keeps only its per-series ownership for a `Partial`.
+            NativeExpr::Map { input, op } => {
+                let child = child_placement(0);
+                if op.ops.iter().all(|op| matches!(op, MapOp::Math(_)))
+                    || (matches!(child, Placement::Evaluated(_) | Placement::Owned)
+                        && map_writes_only_fresh_ordinary_labels(input, op, source_tags))
+                {
+                    identity_preserving_placement(child, routes)
+                } else if matches!(child, Placement::Evaluated(_) | Placement::Owned) {
+                    Placement::Owned
+                } else {
+                    Placement::NotRegionLocal
+                }
             }
-            // A label rewrite can collapse two series onto one canonical label set, so the
-            // canonical boundary that judges that overlap stays above it. The prefix keeps its
-            // ownership proof for a `Partial` stage.
-            NativeExpr::Map { .. } => match child_placement(0) {
-                Placement::Evaluated(_) | Placement::Owned => Placement::Owned,
-                _ => Placement::NotRegionLocal,
-            },
             NativeExpr::Aggregate { op, .. }
                 if op.stage == AggregateStage::Partial
                     && matches!(&node.output, NativeType::AggregateState(_)) =>
@@ -322,7 +333,13 @@ pub fn regional_placement(
     }
 
     let mut cuts = Vec::new();
-    let (root, placement) = fold(tree.root(), routes, &mut cuts, allow_candidates);
+    let (root, placement) = fold(
+        tree.root(),
+        routes,
+        source_tags,
+        &mut cuts,
+        allow_candidates,
+    );
     match placement {
         Placement::Evaluated(_) => return Ok(Some(RegionalPlacement::Evaluated)),
         Placement::Partial => return Ok(Some(RegionalPlacement::Partial)),
@@ -1848,14 +1865,24 @@ mod tests {
         }
     }
 
-    fn label_rewrite(inner: NativeNode, grid: &Arc<EvalGrid>) -> NativeNode {
+    fn label_rewrite(
+        inner: NativeNode,
+        grid: &Arc<EvalGrid>,
+        destination: &str,
+        replacement: &str,
+    ) -> NativeNode {
         NativeNode {
             expr: NativeExpr::Map {
                 input: Box::new(inner),
                 op: BoundMap {
                     ops: vec![MapOp::Label(Arc::new(
-                        crate::map_label::LabelRewrite::replace("dst", "$1", "src", "(.*)")
-                            .unwrap(),
+                        crate::map_label::LabelRewrite::replace(
+                            destination,
+                            replacement,
+                            "src",
+                            "(.*)",
+                        )
+                        .unwrap(),
                     ))]
                     .into(),
                 },
@@ -1882,6 +1909,7 @@ mod tests {
                 whole_series: true,
                 keys_survive_metadata_drop: true,
             }],
+            &[],
             true,
         )
         .unwrap()
@@ -1904,25 +1932,25 @@ mod tests {
 
         let complete = NativeTree::try_new(complete_sum(selected(), &grid)).unwrap();
         let partial = split_partial(&complete);
-        let placement = regional_placement(&partial, &proven, true)
+        let placement = regional_placement(&partial, &proven, &[], true)
             .unwrap()
             .expect("a proven partial places on the regions");
         assert!(placement.partial_on_regions());
         assert!(!placement.at_root(), "a partial is not an evaluated root");
         assert!(
-            regional_placement(&partial, &[SelectorRoute::default()], true)
+            regional_placement(&partial, &[SelectorRoute::default()], &[], true)
                 .unwrap()
                 .is_none(),
             "an unproven route places no partial"
         );
 
-        let complete_placement = regional_placement(&complete, &proven, true)
+        let complete_placement = regional_placement(&complete, &proven, &[], true)
             .unwrap()
             .expect("a complete aggregate cuts its proven prefix");
         assert!(!complete_placement.partial_on_regions());
         assert!(!complete_placement.at_root());
         let selection_tree = NativeTree::try_new(selected()).unwrap();
-        let evaluated = regional_placement(&selection_tree, &proven, true)
+        let evaluated = regional_placement(&selection_tree, &proven, &[], true)
             .unwrap()
             .expect("a proven selection is an evaluated root");
         assert!(evaluated.at_root());
@@ -1931,14 +1959,43 @@ mod tests {
             "a selection is not a partial"
         );
 
-        let rewritten =
-            NativeTree::try_new(complete_sum(label_rewrite(selected(), &grid), &grid)).unwrap();
+        let rewritten = NativeTree::try_new(complete_sum(
+            label_rewrite(selected(), &grid, "dst", "$1"),
+            &grid,
+        ))
+        .unwrap();
         let partial = split_partial(&rewritten);
-        let placement = regional_placement(&partial, &proven, true)
+        let source_tags = [vec!["src".to_string()]];
+        let placement = regional_placement(&partial, &proven, &source_tags, true)
             .unwrap()
             .expect("a label rewrite prefix keeps its ownership proof");
         assert!(placement.partial_on_regions());
         assert!(!placement.at_root());
+
+        let metadata_rewrite = || label_rewrite(selected(), &grid, "__unit__", "seconds");
+        let metadata = NativeTree::try_new(complete_sum(metadata_rewrite(), &grid)).unwrap();
+        let partial = split_partial(&metadata);
+        let placement = regional_placement(&partial, &proven, &source_tags, true)
+            .unwrap()
+            .expect("a non-fresh rewrite keeps its ownership proof for the partial");
+        assert!(placement.partial_on_regions());
+        assert!(!placement.at_root());
+        assert!(
+            regional_placement(&partial, &[SelectorRoute::default()], &source_tags, true)
+                .unwrap()
+                .is_none(),
+            "an unproven route keeps a non-fresh rewrite off the regions"
+        );
+
+        let metadata = NativeTree::try_new(metadata_rewrite()).unwrap();
+        let placement = regional_placement(&metadata, &proven, &source_tags, true)
+            .unwrap()
+            .expect("a non-fresh rewrite still cuts its proven prefix");
+        assert!(
+            !placement.at_root(),
+            "a metadata rewrite is not an evaluated root"
+        );
+        assert!(!placement.partial_on_regions());
     }
 
     #[test]
