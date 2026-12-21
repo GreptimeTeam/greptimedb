@@ -1,3 +1,7 @@
+-- A copy of tests/cases/standalone/common/tql/basic.sql that differs only in the
+-- `-- SQLNESS SORT_RESULT 3 1` line before the `{__name__=~"test"}` statement: the native
+-- route returns that table's series in no fixed order. Keep this file in step with the
+-- mainline one.
 CREATE TABLE test(i DOUBLE, j TIMESTAMP TIME INDEX, k STRING PRIMARY KEY);
 
 Affected Rows: 0
@@ -113,12 +117,17 @@ TQL EVAL (0, 10, '5s') {__name__!="test"};
 
 Error: 2000(InvalidSyntax), vector selector must contain at least one non-empty matcher
 
+-- SQLNESS SORT_RESULT 3 1
 TQL EVAL (0, 10, '5s') {__name__=~"test"};
 
-+------+--------------------+----------+
-| time | {__name__=~"test"} | __name__ |
-+------+--------------------+----------+
-+------+--------------------+----------+
++---------------------+--------------------+---+----------+
+| j                   | {__name__=~"test"} | k | __name__ |
++---------------------+--------------------+---+----------+
+| 1970-01-01T00:00:05 | 1.0                | b | test     |
+| 1970-01-01T00:00:05 | 2.0                | a | test     |
+| 1970-01-01T00:00:10 | 1.0                | b | test     |
+| 1970-01-01T00:00:10 | 2.0                | a | test     |
++---------------------+--------------------+---+----------+
 
 -- the point at 1ms will be shadowed by the point at 2ms
 TQL EVAL (0, 10, '5s') test{k="a"};
