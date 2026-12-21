@@ -14,7 +14,6 @@ services-memory = ["opendal/services-memory"]
 testing = ["derive_builder", "uuid"]
 
 [dependencies]
-bytes.workspace = true
 cap-std.workspace = true
 common-base.workspace = true
 common-error.workspace = true
@@ -45,6 +44,7 @@ uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow = "1.0"
+bytes.workspace = true
 common-telemetry.workspace = true
 common-test-util.workspace = true
 datafusion_object_store.workspace = true
