@@ -20,7 +20,7 @@ use std::sync::Arc;
 use ahash::HashMap;
 use arrow_schema::SortOptions;
 use async_trait::async_trait;
-use catalog::CatalogManagerRef;
+use catalog_api::CatalogManagerRef;
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
 use common_meta::rpc::router::RegionRoute;
 use common_telemetry::debug;

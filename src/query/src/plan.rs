@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use catalog::CatalogManagerRef;
+use catalog_api::CatalogManagerRef;
 use datafusion::datasource::{DefaultTableSource, provider_as_source};
 use datafusion_common::TableReference;
 use datafusion_common::tree_node::{Transformed, TreeNodeRecursion, TreeNodeRewriter};
