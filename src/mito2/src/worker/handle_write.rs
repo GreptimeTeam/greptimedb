@@ -38,7 +38,7 @@ use crate::metrics::{
     WRITE_DRAIN_ELAPSED, WRITE_REJECT_TOTAL, WRITE_ROWS_TOTAL, WRITE_STAGE_ELAPSED,
     WRITE_STALL_TOTAL,
 };
-use crate::region::{LeaderState, MitoRegionRef, RegionOperation, RegionState};
+use crate::region::{LeaderState, MitoRegionRef, RegionState, WriteAdmission};
 use crate::region_write_ctx::{RegionWriteCtx, WriteSource};
 use crate::request::{
     SenderBulkRequest, SenderWriteRequest, WriteRequest, check_bulk_insert_batch,
@@ -46,6 +46,30 @@ use crate::request::{
 use crate::sst::FormatType;
 use crate::wal::{Wal, WalTicket};
 use crate::worker::{RegionWorkerLoop, WorkerId};
+
+/// Checks the lease and staging directive once when opening a write context.
+/// Each request still checks the directive and partition version before enqueueing.
+fn new_region_write_ctx(region: MitoRegionRef, lease_now: Option<u64>) -> Result<RegionWriteCtx> {
+    let region_id = region.region_id;
+    let leader_deadline = region.manifest_ctx.leader_deadline.get();
+    ensure!(
+        lease_now.is_none_or(|now| now < leader_deadline),
+        RegionLeaseExpiredSnafu { region_id }
+    );
+    ensure!(
+        !region.reject_all_writes_in_staging(),
+        RejectWriteInStagingSnafu { region_id }
+    );
+    let mut ctx = RegionWriteCtx::new(
+        region_id,
+        &region.version_control,
+        region.provider.clone(),
+        Some(region.region_stats.written_bytes.clone()),
+        WriteSource::Request,
+    );
+    ctx.lease = lease_now.map(|_| (region, leader_deadline));
+    Ok(ctx)
+}
 
 impl<S: LogStore> RegionWorkerLoop<S> {
     /// Takes and handles all write requests. It answers the requests it does not stall or defer
@@ -492,77 +516,34 @@ impl<S> RegionWorkerLoop<S> {
                     // No such region.
                     continue;
                 };
-                #[cfg(test)]
-                debug!(
-                    "Handling write request for region {}, state: {:?}",
-                    region_id,
-                    region.state()
-                );
-                match region.state() {
-                    RegionState::Leader(LeaderState::NORMAL)
-                    | RegionState::Leader(LeaderState::STAGING) => {
-                        let leader_deadline = region.manifest_ctx.leader_deadline.get();
-                        if lease_now.is_some_and(|now| now >= leader_deadline) {
-                            sender_req
-                                .sender
-                                .send(RegionLeaseExpiredSnafu { region_id }.fail());
+                let state = region.state();
+                match state.write_admission() {
+                    WriteAdmission::Proceed => match new_region_write_ctx(region, lease_now) {
+                        Ok(ctx) => {
+                            e.insert(ctx);
+                        }
+                        Err(e) => {
+                            sender_req.sender.send(Err(e));
                             continue;
                         }
-                        if region.reject_all_writes_in_staging() {
-                            sender_req
-                                .sender
-                                .send(RejectWriteInStagingSnafu { region_id }.fail());
-                            continue;
-                        }
-
-                        let mut region_ctx = RegionWriteCtx::new(
-                            region.region_id,
-                            &region.version_control,
-                            region.provider.clone(),
-                            Some(region.region_stats.written_bytes.clone()),
-                            WriteSource::Request,
-                        );
-                        region_ctx.lease = lease_now.map(|_| (region, leader_deadline));
-
-                        e.insert(region_ctx);
-                    }
-                    state
-                        if matches!(
-                            state.operation(),
-                            Some(
-                                RegionOperation::Alter
-                                    | RegionOperation::Edit
-                                    | RegionOperation::EndStaging
-                            )
-                        ) =>
-                    {
+                    },
+                    admission @ (WriteAdmission::Stall | WriteAdmission::StallForStagingDrain) => {
                         // Editing is transient: queue the write so edit completion can drain it
                         // before starting the next queued edit.
                         debug!(
                             "Region {} is {:?}, add request to pending writes",
-                            region.region_id,
-                            region.state()
+                            region.region_id, state
                         );
                         self.stalling_count.add(1);
                         WRITE_STALL_TOTAL.inc();
                         self.stalled_requests.push(sender_req);
-                        if state == RegionState::Leader(LeaderState::ENDING_STAGING) {
+                        if admission == WriteAdmission::StallForStagingDrain {
                             self.stalled_requests.add_staging_drain(region_id);
                             self.listener.on_write_stall();
                         }
                         continue;
                     }
-                    RegionState::Leader(LeaderState::ENTERING_STAGING) => {
-                        debug!(
-                            "Region {} is entering staging, add request to pending writes",
-                            region.region_id
-                        );
-                        self.stalling_count.add(1);
-                        WRITE_STALL_TOTAL.inc();
-                        self.stalled_requests.push(sender_req);
-                        continue;
-                    }
-                    state => {
+                    WriteAdmission::Reject => {
                         // The region is not writable.
                         sender_req.sender.send(
                             RegionStateSnafu {
@@ -697,61 +678,34 @@ impl<S> RegionWorkerLoop<S> {
                 else {
                     continue;
                 };
-                match region.state() {
-                    RegionState::Leader(LeaderState::NORMAL)
-                    | RegionState::Leader(LeaderState::STAGING) => {
-                        let leader_deadline = region.manifest_ctx.leader_deadline.get();
-                        if lease_now.is_some_and(|now| now >= leader_deadline) {
-                            bulk_req
-                                .sender
-                                .send(RegionLeaseExpiredSnafu { region_id }.fail());
+                let state = region.state();
+                match state.write_admission() {
+                    WriteAdmission::Proceed => match new_region_write_ctx(region, lease_now) {
+                        Ok(ctx) => {
+                            e.insert(ctx);
+                        }
+                        Err(e) => {
+                            bulk_req.sender.send(Err(e));
                             continue;
                         }
-                        if region.reject_all_writes_in_staging() {
-                            bulk_req
-                                .sender
-                                .send(RejectWriteInStagingSnafu { region_id }.fail());
-                            continue;
-                        }
-                        let mut region_ctx = RegionWriteCtx::new(
-                            region.region_id,
-                            &region.version_control,
-                            region.provider.clone(),
-                            Some(region.region_stats.written_bytes.clone()),
-                            WriteSource::Request,
-                        );
-                        region_ctx.lease = lease_now.map(|_| (region, leader_deadline));
-
-                        e.insert(region_ctx);
-                    }
-                    state
-                        if matches!(
-                            state.operation(),
-                            Some(
-                                RegionOperation::Alter
-                                    | RegionOperation::Edit
-                                    | RegionOperation::EnterStaging
-                                    | RegionOperation::EndStaging
-                            )
-                        ) =>
-                    {
+                    },
+                    admission @ (WriteAdmission::Stall | WriteAdmission::StallForStagingDrain) => {
                         // Editing is transient: queue the bulk write so edit completion can drain
                         // it before starting the next queued edit.
                         debug!(
                             "Region {} is {:?}, add request to pending writes",
-                            region.region_id,
-                            region.state()
+                            region.region_id, state
                         );
                         self.stalling_count.add(1);
                         WRITE_STALL_TOTAL.inc();
                         self.stalled_requests.push_bulk(bulk_req);
-                        if state == RegionState::Leader(LeaderState::ENDING_STAGING) {
+                        if admission == WriteAdmission::StallForStagingDrain {
                             self.stalled_requests.add_staging_drain(region_id);
                             self.listener.on_write_stall();
                         }
                         continue;
                     }
-                    state => {
+                    WriteAdmission::Reject => {
                         // The region is not writable.
                         bulk_req.sender.send(
                             RegionStateSnafu {

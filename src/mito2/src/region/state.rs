@@ -126,6 +126,17 @@ impl LeaderState {
     }
 }
 
+/// How the worker handles a row or bulk write in a given [RegionState].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteAdmission {
+    /// Continue to the lease, staging directive and partition checks.
+    Proceed,
+    Stall,
+    /// Keep later writes behind this batch until the worker handles StagingEnded.
+    StallForStagingDrain,
+    Reject,
+}
+
 impl RegionState {
     /// Returns whether the leader admits writes before lease and partition checks.
     pub(crate) fn is_writable(self) -> bool {
@@ -146,6 +157,24 @@ impl RegionState {
             self.operation(),
             Some(RegionOperation::Edit | RegionOperation::Alter | RegionOperation::EnterStaging)
         )
+    }
+
+    /// Classifies writes before request-specific checks.
+    pub(crate) fn write_admission(self) -> WriteAdmission {
+        let Self::Leader(leader) = self else {
+            return WriteAdmission::Reject;
+        };
+        match leader.operation() {
+            Some(
+                RegionOperation::Edit | RegionOperation::Alter | RegionOperation::EnterStaging,
+            ) => WriteAdmission::Stall,
+            Some(RegionOperation::EndStaging) => WriteAdmission::StallForStagingDrain,
+            Some(RegionOperation::Drop | RegionOperation::Truncate) => WriteAdmission::Reject,
+            None => match leader.mode() {
+                LeaderMode::Normal | LeaderMode::Staging => WriteAdmission::Proceed,
+                LeaderMode::Downgrading => WriteAdmission::Reject,
+            },
+        }
     }
 
     /// A staged edit belongs to the session but does not expose the staging role.
@@ -445,5 +474,77 @@ mod tests {
     fn test_region_state_lock_free() {
         assert!(AtomicCell::<Snapshot>::is_lock_free());
         assert_eq!(size_of::<Snapshot>(), 2);
+    }
+
+    #[test]
+    fn test_write_admission_and_reported_role() {
+        let cases = [
+            (
+                LeaderState::NORMAL,
+                WriteAdmission::Proceed,
+                RegionRole::Leader,
+            ),
+            (
+                LeaderState::STAGING,
+                WriteAdmission::Proceed,
+                RegionRole::StagingLeader,
+            ),
+            (
+                LeaderState::DOWNGRADING,
+                WriteAdmission::Reject,
+                RegionRole::DowngradingLeader,
+            ),
+            (
+                LeaderState::ENTERING_STAGING,
+                WriteAdmission::Stall,
+                RegionRole::Leader,
+            ),
+            (
+                LeaderState::ENDING_STAGING,
+                WriteAdmission::StallForStagingDrain,
+                RegionRole::StagingLeader,
+            ),
+            (
+                LeaderState::ALTERING,
+                WriteAdmission::Stall,
+                RegionRole::Leader,
+            ),
+            (
+                LeaderState::TRUNCATING,
+                WriteAdmission::Reject,
+                RegionRole::Leader,
+            ),
+            (
+                LeaderState::NORMAL.editing(),
+                WriteAdmission::Stall,
+                RegionRole::Leader,
+            ),
+            (
+                LeaderState::STAGING.editing(),
+                WriteAdmission::Stall,
+                RegionRole::Leader,
+            ),
+            (
+                LeaderState::NORMAL.dropping(),
+                WriteAdmission::Reject,
+                RegionRole::Leader,
+            ),
+            (
+                LeaderState::STAGING.dropping(),
+                WriteAdmission::Reject,
+                RegionRole::Leader,
+            ),
+        ];
+        for (leader, admission, role) in cases {
+            let state = RegionState::Leader(leader);
+            assert_eq!(state, AtomicRegionState::new(state).load());
+            assert_eq!(admission, state.write_admission(), "{leader:?}");
+            assert_eq!(role, state.reported_role(), "{leader:?}");
+        }
+        assert_eq!(
+            WriteAdmission::Reject,
+            RegionState::Follower.write_admission()
+        );
+        assert_eq!(RegionRole::Follower, RegionState::Follower.reported_role());
     }
 }
