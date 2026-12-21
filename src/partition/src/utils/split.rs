@@ -889,7 +889,26 @@ mod tests {
         let (left, right) =
             split_partition_expr(point.clone(), col("tsid").lt(Value::UInt64(100))).unwrap();
         assert_eq!(left, point.clone().and(col("tsid").lt(Value::UInt64(100))));
-        assert_eq!(right, point.and(col("tsid").gt_eq(Value::UInt64(100))));
+        assert_eq!(
+            right,
+            point.clone().and(col("tsid").gt_eq(Value::UInt64(100)))
+        );
+
+        let original = [
+            col("host").lt(Value::from("a")),
+            point,
+            rest,
+            col("host").gt_eq(Value::from("b")),
+        ];
+        validate_cut_result_with_checker(
+            &original,
+            1,
+            &Some(left),
+            &Some(right),
+            vec!["host".to_string(), "tsid".to_string()],
+            vec![1, 2, 3, 4, 5],
+        )
+        .unwrap();
     }
 
     #[test]
