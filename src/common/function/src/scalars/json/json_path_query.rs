@@ -20,7 +20,7 @@ mod predicate;
 use std::fmt::{self, Display};
 use std::sync::{Arc, LazyLock};
 
-use arrow::array::{Array, AsArray, BinaryViewArray, BooleanArray};
+use arrow::array::{Array, ArrayBuilder, AsArray, BinaryViewBuilder, BooleanBuilder, ListBuilder};
 use arrow::compute;
 use arrow_schema::{DataType, Field, FieldRef};
 use datafusion_common::{Result, exec_datafusion_err, plan_err};
@@ -33,6 +33,7 @@ use regex::Regex;
 use snafu::Snafu;
 
 use crate::function::Function;
+use crate::scalars::json::JSON_PATH_QUERY;
 use crate::scalars::json::json_path_query::item::{Method, Operator};
 
 /// Consumes an ordered SQL/JSON item sequence without converting items to SQL scalars.
@@ -57,14 +58,7 @@ impl Function for JsonPathQuery {
     }
 
     fn signature(&self) -> &Signature {
-        // JSON2 is still an unresolved Struct when DataFusion checks the signature.
-        static SIGNATURE: LazyLock<Signature> = LazyLock::new(|| {
-            Signature::one_of(
-                vec![TypeSignature::Any(2), TypeSignature::Any(3)],
-                Volatility::Immutable,
-            )
-        });
-        &SIGNATURE
+        &QUERY_SIGNATURE
     }
 
     fn return_type(&self, types: &[DataType]) -> Result<DataType> {
@@ -77,10 +71,60 @@ impl Function for JsonPathQuery {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let output: BinaryViewArray = map_paths(self.name(), args, |path, root, vars| {
+        let output = BinaryViewBuilder::with_capacity(args.number_rows);
+        map_paths(self.name(), args, output, |path, root, vars| {
             path.query(root, vars, *self)
-        })?;
-        Ok(ColumnarValue::Array(Arc::new(output)))
+        })
+    }
+}
+
+// JSON2 is still an unresolved Struct when DataFusion checks the signature.
+static QUERY_SIGNATURE: LazyLock<Signature> = LazyLock::new(|| {
+    Signature::one_of(
+        vec![TypeSignature::Any(2), TypeSignature::Any(3)],
+        Volatility::Immutable,
+    )
+});
+
+/// Produces one Arrow list per input row for the planner's non-outer UNNEST.
+/// Each child is a complete binary JSON item, including arrays and JSON nulls.
+#[derive(Debug)]
+pub(crate) struct JsonPathRows;
+
+impl Display for JsonPathRows {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JSON_PATH_QUERY")
+    }
+}
+
+impl Function for JsonPathRows {
+    fn name(&self) -> &str {
+        JSON_PATH_QUERY
+    }
+
+    fn signature(&self) -> &Signature {
+        &QUERY_SIGNATURE
+    }
+
+    fn return_type(&self, types: &[DataType]) -> Result<DataType> {
+        validate_types(self.name(), types)?;
+        Ok(DataType::new_list(DataType::BinaryView, true))
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs<'_>) -> Result<FieldRef> {
+        path_field(
+            self.name(),
+            args,
+            DataType::new_list(DataType::BinaryView, true),
+        )
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+        let output = ListBuilder::with_capacity(BinaryViewBuilder::new(), args.number_rows);
+        map_paths(self.name(), args, output, |path, root, vars| {
+            let items = path.items(root, vars)?;
+            Ok(Some(items.into_iter().map(Some)))
+        })
     }
 }
 
@@ -114,9 +158,10 @@ impl JsonPathCheck {
 
     /// Applies the Boolean consumer to each SQL/JSON sequence in the batch.
     pub(crate) fn invoke(self, name: &str, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let output: BooleanArray =
-            map_paths(name, args, |path, root, vars| self.check(path, root, vars))?;
-        Ok(ColumnarValue::Array(Arc::new(output)))
+        let output = BooleanBuilder::with_capacity(args.number_rows);
+        map_paths(name, args, output, |path, root, vars| {
+            self.check(path, root, vars)
+        })
     }
 
     fn check(
@@ -182,11 +227,12 @@ fn path_field(name: &str, args: ReturnFieldArgs<'_>, output: DataType) -> Result
     Ok(Arc::new(Field::new(name, output, true)))
 }
 
-fn map_paths<T, A: FromIterator<Option<T>>>(
+fn map_paths<T>(
     name: &str,
     args: ScalarFunctionArgs,
+    mut output: impl ArrayBuilder + Extend<Option<T>>,
     consume: impl Fn(&QueryPath, RawJsonb<'_>, Option<RawJsonb<'_>>) -> EvalResult<Option<T>>,
-) -> Result<A> {
+) -> Result<ColumnarValue> {
     let arrays = ColumnarValue::values_to_arrays(&args.args)?;
     let (docs, paths, vars) = match arrays.as_slice() {
         [docs, paths] => (docs, paths, None),
@@ -202,7 +248,8 @@ fn map_paths<T, A: FromIterator<Option<T>>>(
         .map(|v| compute::cast(v, &DataType::BinaryView))
         .transpose()?;
     let mut cached = None;
-    docs.as_binary_view()
+    let values = docs
+        .as_binary_view()
         .iter()
         .zip(paths.as_string_view().iter())
         .enumerate()
@@ -222,8 +269,11 @@ fn map_paths<T, A: FromIterator<Option<T>>>(
             };
             consume(compiled, RawJsonb::new(doc), parameters)
                 .map_err(|e| exec_datafusion_err!("Failed to evaluate JSONPath {path:?}: {e}"))
-        })
-        .collect()
+        });
+    for value in values {
+        output.extend([value?]);
+    }
+    Ok(ColumnarValue::Array(output.finish()))
 }
 
 struct QueryPath {
@@ -368,14 +418,18 @@ impl QueryPath {
         Ok((evaluation, scope))
     }
 
+    fn items(&self, root: RawJsonb<'_>, vars: Option<RawJsonb<'_>>) -> EvalResult<Vec<OwnedJsonb>> {
+        let (mut evaluation, scope) = self.context(root, vars)?;
+        evaluation.evaluate(&self.expression, scope)
+    }
+
     fn query(
         &self,
         root: RawJsonb<'_>,
         vars: Option<RawJsonb<'_>>,
         result: JsonPathQuery,
     ) -> EvalResult<Option<OwnedJsonb>> {
-        let (mut evaluation, scope) = self.context(root, vars)?;
-        let items = evaluation.evaluate(&self.expression, scope)?;
+        let items = self.items(root, vars)?;
         match result {
             JsonPathQuery::First => Ok(items.into_iter().next()),
             JsonPathQuery::Array => Ok(Some(OwnedJsonb::build_array(
@@ -1226,6 +1280,58 @@ mod tests {
             JsonPathQuery::First
                 .return_type(&[DataType::Binary, DataType::Int64])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn test_query_rows_batch() {
+        let doc = r#"[null,[1,2],3]"#.parse::<OwnedJsonb>().unwrap();
+        let docs = BinaryArray::from(vec![
+            Some(doc.as_ref()),
+            Some(doc.as_ref()),
+            None,
+            Some(doc.as_ref()),
+            Some(doc.as_ref()),
+        ]);
+        let paths = StringArray::from(vec![
+            Some("$[2,0,1,2]"),
+            Some("$[3]"),
+            Some("$"),
+            None,
+            Some("$"),
+        ]);
+        let ty = JsonPathRows
+            .return_type(&[DataType::Binary, DataType::Utf8])
+            .unwrap();
+        let args = ScalarFunctionArgs {
+            args: vec![
+                ColumnarValue::Array(Arc::new(docs)),
+                ColumnarValue::Array(Arc::new(paths)),
+            ],
+            arg_fields: vec![],
+            number_rows: 5,
+            return_field: Arc::new(Field::new("items", ty.clone(), true)),
+            config_options: Arc::default(),
+        };
+        let result = JsonPathRows
+            .invoke_with_args(args)
+            .unwrap()
+            .to_array(5)
+            .unwrap();
+        assert_eq!(result.data_type(), &ty);
+        let lists = result.as_list::<i32>();
+        assert_eq!(lists.value_offsets(), &[0, 4, 4, 4, 4, 5]);
+        assert!(lists.is_valid(1)); // Empty match, not SQL NULL.
+        assert!(lists.is_null(2) && lists.is_null(3));
+        let items = lists.values().as_binary_view();
+        assert_eq!(items.null_count(), 0);
+        assert_eq!(
+            items
+                .iter()
+                .flatten()
+                .map(|b| RawJsonb::new(b).to_string())
+                .collect::<Vec<_>>(),
+            ["3", "null", "[1,2]", "3", "[null,[1,2],3]"]
         );
     }
 

@@ -111,18 +111,40 @@ SELECT json_to_string(json_path_query_array(
 )); -- ["yes","true"]
 ```
 
+## Seventh milestone: one row per match
+
+Use `json_path_query(doc, path [, vars])` in the `SELECT` list to expand each input row into one row per matching item. It accepts the same documents, paths and variables as `json_path_query_array`. Other selected columns repeat for each match. Use a subquery to filter, join or aggregate the expanded rows:
+
+```sql
+SELECT ts, json_to_string(span) AS slow_span
+FROM (
+    SELECT ts, json_path_query(
+        j, '$.spans[*] ? (@.duration_ms > $min)', parse_json('{"min":1000}')
+    ) AS span
+    FROM traces
+) AS expanded
+ORDER BY ts;
+```
+
+- A call with no matches or an SQL `NULL` argument produces **zero rows**. A matching JSON null produces one row containing binary JSON null. A matched object or array also occupies one row; only the match sequence is expanded.
+- Multiple set-returning calls in the same `SELECT` list advance together, not as a Cartesian product. SQL `NULL` fills the gaps when one sequence is shorter.
+- Within a document, path order and duplicate positions are preserved. For example, `$[2,0,1,2]` on `[null,[1,2],3]` produces `3`, `null`, `[1,2]`, `3`. Use `ORDER BY` when ordering results across documents.
+- `JsonExprPlanner` lowers the function to DataFusion's non-outer `UNNEST` over an Arrow list of binary JSON values. The evaluator builds this list from the sequence directly, without serializing and reparsing a JSON array. It still materializes the sequence and propagates evaluation errors. Direct `FROM json_path_query(...)` and correlated `LATERAL` table functions are separate planner work.
+
 ## Follow-up milestones
 
-1. Add optional `silent` as a fourth argument, then plan `@?` and `@@` with PostgreSQL's operator-specific error suppression. Preserve the completed prefix, not just the error: on `[1,"bad",2]`, PostgreSQL 18.7 with `strict $[*].number()` and `silent => true` returns `[1]` for the array query, `1` for first and SQL `NULL` for existence. This requires ordered evaluation through the final step before visiting the next item. Invalid variables, syntax and resource limits must still fail.
-2. Add `.keyvalue()` after defining object identity across duplicate selections and generated objects. On `[{"x":1},{"x":1}]`, `$[1,0,1].keyvalue().id` must repeat the first ID in the third position and use a different second ID. PostgreSQL uses storage-specific offsets; content equality alone cannot distinguish identical siblings. Treat timezone-dependent date/time conversions separately from immutable functions.
-3. Add the set-returning `json_path_query` using row expansion, not a scalar array alias. Address SQL-standard `JSON_EXISTS`, `JSON_VALUE`, `JSON_QUERY` and `JSON_TABLE` separately: they need SQL grammar, `PASSING`, result coercion, wrappers and `ON EMPTY`/`ON ERROR` policies.
-4. Benchmark and optimize exact paths, streaming first-match evaluation where safe, and typed projection plus remainder lookup. Check projection pruning, mixed `json_get` expressions and distributed execution before enabling pushdown.
+8. Benchmark and optimize exact paths, streaming first-match evaluation where safe, and typed projection plus remainder lookup. Measure expansion on representative logs and traces. Check projection pruning, mixed `json_get` expressions and distributed execution before enabling pushdown.
+9. Add optional `silent` as a fourth argument. Preserve the completed prefix, not just the error: on `[1,"bad",2]`, PostgreSQL 18.7 with `strict $[*].number()` and `silent => true` returns `[1]` for the array query, `1` for first and SQL `NULL` for existence. This requires ordered evaluation through the final step before visiting the next item. Invalid variables, syntax and resource limits must still fail.
+10. Add `@?` and `@@` with PostgreSQL's operator-specific error suppression.
+11. Add `.keyvalue()` after defining object identity across duplicate selections and generated objects. On `[{"x":1},{"x":1}]`, `$[1,0,1].keyvalue().id` must repeat the first ID in the third position and use a different second ID. PostgreSQL uses storage-specific offsets; content equality alone cannot distinguish identical siblings. Treat timezone-dependent date/time conversions separately from immutable functions.
+
+Address SQL-standard `JSON_EXISTS`, `JSON_VALUE`, `JSON_QUERY` and `JSON_TABLE` separately: they need SQL grammar, `PASSING`, result coercion, wrappers and `ON EMPTY`/`ON ERROR` policies.
 
 ## Verification
 
-Run `cargo nextest run -p common-function` and `cargo sqlness bare -t 'json_path_(query|filter|check|methods)'`. Verify typed and remainder fields before and after flush, SQL nulls, explicit JSON nulls, missing fields, array and object traversal, and strict errors. Keep legacy JSON cases passing. No storage format, protocol or configuration changes are required.
+Run `cargo nextest run -p common-function -p query` and `cargo sqlness bare -t 'json_path_(query|filter|check|methods|rows)'`. Verify typed and remainder fields before and after flush, SQL nulls, explicit JSON nulls, missing fields, array and object traversal, and strict errors. Keep legacy JSON cases passing. No storage format, protocol or configuration changes are required.
 
-For a PostgreSQL reference use `jsonb_path_query_array`, `jsonb_path_query_first`, `jsonb_path_exists` and `jsonb_path_match` with equivalent `jsonb` documents and variables. Compare JSON values rather than serialized whitespace. Keep SQL `NULL` distinct from JSON `null`, and compare errors separately. For example, this PostgreSQL 18.7 query demonstrates why testing for a match is different from testing for an item:
+For a PostgreSQL reference use `jsonb_path_query`, `jsonb_path_query_array`, `jsonb_path_query_first`, `jsonb_path_exists` and `jsonb_path_match` with equivalent `jsonb` documents and variables. Compare JSON values rather than serialized whitespace. Keep SQL `NULL` distinct from JSON `null`, and compare errors separately. For example, this PostgreSQL 18.7 query demonstrates why testing for a match is different from testing for an item:
 
 ```sql
 SELECT p,

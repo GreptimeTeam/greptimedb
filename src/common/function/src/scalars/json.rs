@@ -34,6 +34,9 @@ use parse_json::ParseJsonFunction;
 use crate::function_registry::FunctionRegistry;
 use crate::scalars::json::json_get::JsonGetWithType;
 
+/// SQL function whose list result is expanded into rows by the SQL expression planner.
+pub const JSON_PATH_QUERY: &str = "json_path_query";
+
 pub(crate) struct JsonFunction;
 
 impl JsonFunction {
@@ -62,6 +65,7 @@ impl JsonFunction {
         registry.register_scalar(json_path_match::JsonPathMatchFunction::default());
         registry.register_scalar(json_path_query::JsonPathQuery::Array);
         registry.register_scalar(json_path_query::JsonPathQuery::First);
+        registry.register_scalar(json_path_query::JsonPathRows);
 
         registry.register_function_rewrite(JsonGetRewriter);
     }

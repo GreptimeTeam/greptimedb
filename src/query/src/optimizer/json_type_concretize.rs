@@ -188,7 +188,9 @@ fn deduce_json_type(expr: &Expr) -> Result<Option<(&Column, JsonNativeType)>> {
         _ => return Ok(None),
     };
 
-    let Some(Expr::Column(column)) = f.args.first() else {
+    // DataFusion replaces a SELECT-list UNNEST inside json_get with an aliased
+    // column. Follow the alias just as for a pass-through projection.
+    let Some(column) = f.args.first().and_then(projected_column) else {
         // Pushing a projection into a UNION's NULL branch leaves no column to hint.
         if f.args
             .first()
@@ -460,6 +462,14 @@ mod tests {
                 assert_eq!(deduce_json_type(&make_expr(path)?)?, expected);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_deduce_json_type_aliased_column() -> Result<()> {
+        let expr = json_get_expr(col("item").alias("expanded"), path_expr("$.name"), None)?;
+        let plain = json_get_expr(col("item"), path_expr("$.name"), None)?;
+        assert_eq!(deduce_json_type(&expr)?, deduce_json_type(&plain)?);
         Ok(())
     }
 
