@@ -40,10 +40,14 @@ use std::fmt::{self, Debug, Formatter};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use arrow::array::RecordBatch;
-use arrow_schema::SchemaRef;
+use arrow::array::{Array, ArrayRef, BooleanBuilder, RecordBatch, UInt64Array, new_null_array};
+use arrow::compute::filter_record_batch;
+use arrow::record_batch::RecordBatchOptions;
+use arrow::util::bit_util;
+use arrow_schema::{Field, Schema, SchemaRef};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
@@ -236,6 +240,7 @@ pub struct MaterializeExec {
 
 struct Inner {
     build: Arc<dyn ExecutionPlan>,
+    id_field: Option<Field>,
     schema: SchemaRef,
     evaluation: Arc<OnceCell<SharedEvaluation>>,
     /// Cancels a build side that is still being read, so the query that abandons the stage gives
@@ -265,13 +270,33 @@ fn properties_of(schema: &SchemaRef) -> Arc<PlanProperties> {
 
 impl MaterializeExec {
     pub fn new(build: Arc<dyn ExecutionPlan>) -> Self {
-        let schema = build.schema();
+        Self::new_with_id_field(build, None)
+    }
+
+    pub(crate) fn new_with_occurrence_id(build: Arc<dyn ExecutionPlan>, id_field: Field) -> Self {
+        Self::new_with_id_field(build, Some(id_field))
+    }
+
+    fn new_with_id_field(build: Arc<dyn ExecutionPlan>, id_field: Option<Field>) -> Self {
+        let build_schema = build.schema();
+        let schema = match &id_field {
+            Some(id_field) => {
+                let mut fields = build_schema.fields().iter().cloned().collect::<Vec<_>>();
+                fields.push(Arc::new(id_field.clone()));
+                Arc::new(Schema::new_with_metadata(
+                    fields,
+                    build_schema.metadata().clone(),
+                ))
+            }
+            None => build_schema,
+        };
         // The receiver of the channel is created per build side, in `materialize`.
         let (cancelled, _) = watch::channel(false);
         Self {
             inner: Arc::new(Inner {
                 properties: properties_of(&schema),
                 schema,
+                id_field,
                 build,
                 evaluation: Arc::new(OnceCell::new()),
                 cancelled,
@@ -344,12 +369,18 @@ impl MaterializeExec {
     /// [`DataFusionError::Shared`], which keeps the original error in its chain.
     pub async fn materialize(&self, context: Arc<TaskContext>) -> Result<Vec<RecordBatch>> {
         let build = self.inner.build.clone();
+        let id_field = self.inner.id_field.clone();
+        let schema = self.inner.schema.clone();
         let cancelled = self.inner.cancelled.subscribe();
         let evaluation = self
             .inner
             .evaluation
             .get_or_init(|| {
-                std::future::ready(Self::evaluate(build, context, cancelled).boxed().shared())
+                std::future::ready(
+                    Self::evaluate(build, id_field, schema, context, cancelled)
+                        .boxed()
+                        .shared(),
+                )
             })
             .await
             .clone();
@@ -367,7 +398,7 @@ impl MaterializeExec {
     /// Rebuilds the stage over `build` with an empty evaluation cell: the cached outcome
     /// belongs to the previous build side.
     fn with_build(&self, build: Arc<dyn ExecutionPlan>) -> Self {
-        Self::new(build)
+        Self::new_with_id_field(build, self.inner.id_field.clone())
     }
 
     /// Fully consumes the build side, whatever its size, as long as the memory pool of the query
@@ -377,6 +408,8 @@ impl MaterializeExec {
     /// reservation are dropped with this future.
     async fn evaluate(
         build: Arc<dyn ExecutionPlan>,
+        id_field: Option<Field>,
+        schema: SchemaRef,
         context: Arc<TaskContext>,
         mut cancelled: watch::Receiver<bool>,
     ) -> Evaluation {
@@ -404,6 +437,7 @@ impl MaterializeExec {
         let mut counter = RecordBatchMemoryCounter::new();
 
         let mut batches = Vec::new();
+        let mut next_id = 0u64;
         loop {
             let next = tokio::select! {
                 biased;
@@ -414,6 +448,26 @@ impl MaterializeExec {
                 break;
             };
             let batch = batch.map_err(Arc::new)?;
+            let batch = if id_field.is_some() {
+                let rows = batch.num_rows();
+                let end = next_id.checked_add(rows as u64).ok_or_else(|| {
+                    Arc::new(DataFusionError::Execution(
+                        "the occurrence ids of the build side overflowed u64".to_string(),
+                    ))
+                })?;
+                let ids = UInt64Array::from_iter_values(next_id..end);
+                next_id = end;
+                let mut columns = batch.columns().to_vec();
+                columns.push(Arc::new(ids) as ArrayRef);
+                RecordBatch::try_new_with_options(
+                    schema.clone(),
+                    columns,
+                    &RecordBatchOptions::new().with_row_count(Some(rows)),
+                )
+                .map_err(|error| Arc::new(DataFusionError::from(error)))?
+            } else {
+                batch
+            };
             let requested = counter.count_batch(&batch);
             reservation.try_grow(requested).map_err(|source| {
                 Arc::new(DataFusionError::External(Box::new(
@@ -497,7 +551,8 @@ impl ExecutionPlan for MaterializeExec {
 
     /// Drops the materialized batches: the build side is read again on the next poll.
     fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(Self::new(self.inner.build.clone())))
+        let build = self.inner.build.clone();
+        Ok(Arc::new(self.with_build(build)))
     }
 
     fn execute(
@@ -514,6 +569,293 @@ impl ExecutionPlan for MaterializeExec {
         let stream = async_stream::try_stream! {
             let batches = this.materialize(context).await?;
             for batch in batches {
+                yield batch;
+            }
+        };
+
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+    }
+}
+
+/// Streams the matched rows of a preserved-build `LEFT` join and appends the null-extended build
+/// rows that no probe region matched once every region finished.
+///
+/// The input batches carry the build columns, the internal occurrence-id column and the probe
+/// columns of the remote `INNER` join. One stream consumes every input partition, records the
+/// matched build ids, and rebuilds each batch with the schema of the `LEFT` join the stage
+/// replaces, without the id column. Only a successful end of the input appends the unmatched
+/// build rows, so an error or a dropped stream never reaches them.
+#[derive(Clone)]
+pub(crate) struct PreservedBuildJoinExec {
+    input: Arc<dyn ExecutionPlan>,
+    schema: SchemaRef,
+    id_index: usize,
+    materialize: Arc<MaterializeExec>,
+    properties: Arc<PlanProperties>,
+}
+
+impl Debug for PreservedBuildJoinExec {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreservedBuildJoinExec")
+            .field("id_index", &self.id_index)
+            .finish()
+    }
+}
+
+impl PreservedBuildJoinExec {
+    pub(crate) fn new(
+        input: Arc<dyn ExecutionPlan>,
+        schema: SchemaRef,
+        id_index: usize,
+        materialize: Arc<MaterializeExec>,
+    ) -> Self {
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(schema.clone()),
+            Partitioning::UnknownPartitioning(1),
+            EmissionType::Both,
+            Boundedness::Bounded,
+        ));
+        Self {
+            input,
+            schema,
+            id_index,
+            materialize,
+            properties,
+        }
+    }
+}
+
+/// The materialized build stage in `plan`, which the preserved-build join shares with its merge
+/// scan so both observe the same evaluation.
+fn find_materialize_exec(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<MaterializeExec>> {
+    let mut pending = vec![plan.clone()];
+    while let Some(node) = pending.pop() {
+        if let Some(stage) = node.downcast_ref::<MaterializeExec>() {
+            return Some(Arc::new(stage.clone()));
+        }
+        pending.extend(node.children().into_iter().cloned());
+    }
+    None
+}
+
+/// The occurrence-id column of a batch of the remote join output at `id_index`.
+fn preserved_build_ids<'a>(
+    batch: &'a RecordBatch,
+    id_index: usize,
+    expected_columns: usize,
+) -> Result<&'a UInt64Array> {
+    if batch.num_columns() != expected_columns || id_index >= expected_columns {
+        return Err(DataFusionError::Internal(format!(
+            "PreservedBuildJoinExec expects {expected_columns} columns with the occurrence id at \
+             {id_index}, got {} columns",
+            batch.num_columns()
+        )));
+    }
+    batch
+        .column(id_index)
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .ok_or_else(|| {
+            DataFusionError::Internal(format!(
+                "PreservedBuildJoinExec expects a UInt64 occurrence id at column {id_index}, got \
+                 {:?}",
+                batch.column(id_index).data_type()
+            ))
+        })
+}
+
+/// The index of the build row `ids[row]` names, rejected when the id cannot address one of the
+/// `total_ids` materialized build rows.
+fn occurrence_id_index(ids: &UInt64Array, row: usize, total_ids: usize) -> Result<usize> {
+    if ids.is_null(row) {
+        return Err(DataFusionError::Internal(
+            "PreservedBuildJoinExec observed a null occurrence id".to_string(),
+        ));
+    }
+    let id = usize::try_from(ids.value(row)).map_err(|_| {
+        DataFusionError::Internal(
+            "PreservedBuildJoinExec observed an occurrence id above usize".to_string(),
+        )
+    })?;
+    if id >= total_ids {
+        return Err(DataFusionError::Internal(format!(
+            "PreservedBuildJoinExec observed occurrence id {id} above the {total_ids} \
+             materialized build rows"
+        )));
+    }
+    Ok(id)
+}
+
+impl DisplayAs for PreservedBuildJoinExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> fmt::Result {
+        write!(f, "PreservedBuildJoinExec")
+    }
+}
+
+impl ExecutionPlan for PreservedBuildJoinExec {
+    fn name(&self) -> &str {
+        "PreservedBuildJoinExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(
+            &Arc<dyn datafusion_physical_expr::PhysicalExpr>,
+        ) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn input_distribution_requirements(&self) -> InputDistributionRequirements {
+        InputDistributionRequirements::new(vec![Distribution::SinglePartition])
+    }
+
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        vec![false]
+    }
+
+    fn replace_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+        _options: ReplaceChildrenOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if children.len() != 1 {
+            return Err(DataFusionError::Internal(format!(
+                "PreservedBuildJoinExec expects exactly one child, got {}",
+                children.len()
+            )));
+        }
+        let input = children.swap_remove(0);
+        let materialize = find_materialize_exec(&input).ok_or_else(|| {
+            DataFusionError::Internal(
+                "PreservedBuildJoinExec expects its input to hold the materialized build stage"
+                    .to_string(),
+            )
+        })?;
+        Ok(Arc::new(Self::new(
+            input,
+            self.schema.clone(),
+            self.id_index,
+            materialize,
+        )))
+    }
+
+    #[allow(deprecated)]
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.replace_children(
+            children,
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let schema = self.schema.clone();
+        if partition != 0 {
+            return Ok(Box::pin(EmptyRecordBatchStream::new(schema)));
+        }
+
+        let this = self.clone();
+        let stream = async_stream::try_stream! {
+            let source: Arc<dyn ExecutionPlan> =
+                if this.input.properties().output_partitioning().partition_count() > 1 {
+                    Arc::new(CoalescePartitionsExec::new(Arc::clone(&this.input)))
+                } else {
+                    Arc::clone(&this.input)
+                };
+            let build_batches = this.materialize.materialize(context.clone()).await?;
+            let total_ids: usize = build_batches.iter().map(RecordBatch::num_rows).sum();
+            let bitmap_bytes = total_ids.div_ceil(8);
+            let reservation =
+                MemoryConsumer::new("PreservedBuildJoinExec").register(context.memory_pool());
+            if bitmap_bytes > 0 {
+                reservation.try_grow(bitmap_bytes).map_err(|source| {
+                    DataFusionError::External(Box::new(
+                        BroadcastMaterializeError::ExceededMemoryPool {
+                            requested: bitmap_bytes,
+                            source,
+                        },
+                    ))
+                })?;
+            }
+            let mut matched = vec![0u8; bitmap_bytes];
+
+            let expected_columns = this.schema.fields().len() + 1;
+            let mut source_stream = source.execute(0, context)?;
+            while let Some(batch) = source_stream.next().await {
+                let batch = batch?;
+                let ids = preserved_build_ids(&batch, this.id_index, expected_columns)?;
+                for row in 0..batch.num_rows() {
+                    let id = occurrence_id_index(ids, row, total_ids)?;
+                    bit_util::set_bit(&mut matched, id);
+                }
+                let mut columns = Vec::with_capacity(this.schema.fields().len());
+                for (index, column) in batch.columns().iter().enumerate() {
+                    if index != this.id_index {
+                        columns.push(column.clone());
+                    }
+                }
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                let batch = RecordBatch::try_new_with_options(
+                    this.schema.clone(),
+                    columns,
+                    &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+                )?;
+                yield batch;
+            }
+
+            // MaterializeExec numbers the build rows contiguously from zero, so the bitmap
+            // row of each local row is its offset in the build side.
+            let mut id_offset = 0usize;
+            for batch in &build_batches {
+                let rows = batch.num_rows();
+                if rows == 0 {
+                    continue;
+                }
+                let _ = preserved_build_ids(batch, this.id_index, this.id_index + 1)?;
+                let mut mask = BooleanBuilder::with_capacity(rows);
+                let mut missed = 0usize;
+                for row in 0..rows {
+                    let is_missed = !bit_util::get_bit(&matched, id_offset + row);
+                    if is_missed {
+                        missed += 1;
+                    }
+                    mask.append_value(is_missed);
+                }
+                id_offset += rows;
+                if missed == 0 {
+                    continue;
+                }
+                let filtered = filter_record_batch(batch, &mask.finish())?;
+                let mut columns: Vec<ArrayRef> = filtered.columns()[..this.id_index].to_vec();
+                for field in this.schema.fields().iter().skip(this.id_index) {
+                    columns.push(new_null_array(field.data_type(), missed));
+                }
+                let batch = RecordBatch::try_new_with_options(
+                    this.schema.clone(),
+                    columns,
+                    &RecordBatchOptions::new().with_row_count(Some(missed)),
+                )?;
                 yield batch;
             }
         };
@@ -899,10 +1241,11 @@ mod tests {
 
     use super::test_support::{CountingBuild, FailingBuild, PendingBuild};
     use super::*;
-    use arrow::array::Int64Array;
+    use arrow::array::{Int64Array, UInt64Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion::execution::memory_pool::GreedyMemoryPool;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use futures_util::TryStreamExt;
 
     fn int64_schema() -> SchemaRef {
         Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]))
@@ -1298,5 +1641,491 @@ mod tests {
         assert!(!BroadcastMaterializeError::is_in_chain(
             &DataFusionError::ResourcesExhausted("the pool is full".to_string())
         ));
+    }
+
+    fn preserved_build_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("b_id", DataType::Int64, false),
+            Field::new("b_key", DataType::Int64, true),
+        ]))
+    }
+
+    fn occurrence_id_field() -> Field {
+        Field::new("__occurrence_id", DataType::UInt64, false)
+    }
+
+    fn preserved_build_with_ids_schema() -> SchemaRef {
+        let build = preserved_build_schema();
+        let mut fields = build.fields().iter().cloned().collect::<Vec<_>>();
+        fields.push(Arc::new(occurrence_id_field()));
+        Arc::new(Schema::new_with_metadata(fields, build.metadata().clone()))
+    }
+
+    fn preserved_remote_schema() -> SchemaRef {
+        let with_ids = preserved_build_with_ids_schema();
+        let mut fields = with_ids.fields().iter().cloned().collect::<Vec<_>>();
+        fields.push(Arc::new(Field::new("p_id", DataType::Int64, false)));
+        Arc::new(Schema::new(fields))
+    }
+
+    fn preserved_output_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("b_id", DataType::Int64, false),
+            Field::new("b_key", DataType::Int64, true),
+            Field::new("p_id", DataType::Int64, true),
+        ]))
+    }
+
+    fn build_batch_of(rows: &[(i64, i64)]) -> RecordBatch {
+        let ids = rows.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let keys = rows.iter().map(|(_, key)| *key).collect::<Vec<_>>();
+        RecordBatch::try_new(
+            preserved_build_schema(),
+            vec![
+                Arc::new(Int64Array::from(ids)) as _,
+                Arc::new(Int64Array::from(keys)) as _,
+            ],
+        )
+        .unwrap()
+    }
+
+    fn match_batch_of(rows: &[(i64, i64, u64, i64)]) -> RecordBatch {
+        let ids = rows.iter().map(|(id, ..)| *id).collect::<Vec<_>>();
+        let keys = rows.iter().map(|(_, key, ..)| *key).collect::<Vec<_>>();
+        let occurrences = rows
+            .iter()
+            .map(|(_, _, occurrence, _)| *occurrence)
+            .collect::<Vec<_>>();
+        let probe_ids = rows.iter().map(|(_, _, _, p_id)| *p_id).collect::<Vec<_>>();
+        RecordBatch::try_new(
+            preserved_remote_schema(),
+            vec![
+                Arc::new(Int64Array::from(ids)) as _,
+                Arc::new(Int64Array::from(keys)) as _,
+                Arc::new(UInt64Array::from(occurrences)) as _,
+                Arc::new(Int64Array::from(probe_ids)) as _,
+            ],
+        )
+        .unwrap()
+    }
+
+    fn preserved_materialize(
+        build_batches: Vec<RecordBatch>,
+    ) -> (Arc<MaterializeExec>, Arc<AtomicUsize>) {
+        let (build, executions) = CountingBuild::new(build_batches, preserved_build_schema());
+        (
+            Arc::new(MaterializeExec::new_with_occurrence_id(
+                build,
+                occurrence_id_field(),
+            )),
+            executions,
+        )
+    }
+
+    fn preserved_build_join(
+        build_batches: Vec<RecordBatch>,
+        child: Arc<dyn ExecutionPlan>,
+    ) -> (PreservedBuildJoinExec, Arc<AtomicUsize>) {
+        let (materialize, executions) = preserved_materialize(build_batches);
+        (
+            PreservedBuildJoinExec::new(child, preserved_output_schema(), 2, materialize),
+            executions,
+        )
+    }
+
+    fn int64_values(batch: &RecordBatch, column: usize) -> Vec<i64> {
+        batch
+            .column(column)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .values()
+            .to_vec()
+    }
+
+    #[tokio::test]
+    async fn occurrence_ids_number_build_rows_across_batches() {
+        let (exec, executions) = preserved_materialize(vec![
+            build_batch_of(&[(1, 10)]),
+            build_batch_of(&[(2, 20), (3, 30)]),
+        ]);
+        let schema = preserved_build_with_ids_schema();
+        assert_eq!(schema, exec.schema());
+
+        let batches = exec.materialize(context()).await.unwrap();
+        assert_eq!(1, execution_count(&executions));
+        for batch in &batches {
+            assert_eq!(schema, batch.schema());
+        }
+        let occurrences = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(vec![0, 1, 2], occurrences);
+
+        let reset = Arc::clone(&exec).reset_state().unwrap();
+        assert_eq!(schema, reset.schema(), "reset_state keeps the id column");
+        let (replacement, _) = CountingBuild::new(Vec::new(), preserved_build_schema());
+        let rebuilt = Arc::clone(&exec)
+            .replace_children(
+                vec![replacement],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )
+            .unwrap();
+        assert_eq!(
+            schema,
+            rebuilt.schema(),
+            "replace_children keeps the id column"
+        );
+    }
+
+    /// Matched rows stream with the internal id stripped and the nullable LEFT schema, while each
+    /// unmatched build row is appended once after the global end of the probe stream, including
+    /// duplicate projected values and rows from different build batches.
+    #[tokio::test]
+    async fn preserved_build_join_appends_unmatched_build_rows_after_eof() {
+        let remote = vec![
+            match_batch_of(&[(10, 100, 0, 1001), (10, 100, 0, 1002)]),
+            match_batch_of(&[(30, 300, 3, 1003)]),
+        ];
+        let (child, _) = CountingBuild::new(remote, preserved_remote_schema());
+        let (exec, executions) = preserved_build_join(
+            vec![
+                build_batch_of(&[(10, 100), (20, 200)]),
+                build_batch_of(&[(20, 200), (30, 300)]),
+            ],
+            child,
+        );
+
+        let batches = exec
+            .execute(0, context())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(1, execution_count(&executions));
+        for batch in &batches {
+            assert_eq!(
+                preserved_output_schema(),
+                batch.schema(),
+                "output drops the internal id and keeps the nullable LEFT schema"
+            );
+        }
+        assert_eq!(2, batches[0].num_rows());
+        assert_eq!(vec![1001, 1002], int64_values(&batches[0], 2));
+        assert_eq!(1, batches[1].num_rows());
+        assert_eq!(vec![1003], int64_values(&batches[1], 2));
+
+        assert_eq!(2, batches.len() - 2, "both missed rows are appended");
+        let mut missed_ids = Vec::new();
+        let mut missed_keys = Vec::new();
+        for batch in &batches[2..] {
+            assert_eq!(1, batch.num_rows());
+            missed_ids.extend(int64_values(batch, 0));
+            missed_keys.extend(int64_values(batch, 1));
+            let probe = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            assert_eq!(1, probe.null_count());
+        }
+        assert_eq!(
+            vec![20, 20],
+            missed_ids,
+            "duplicate missed build rows are kept once each, not deduplicated"
+        );
+        assert_eq!(vec![200, 200], missed_keys);
+    }
+
+    /// The matched bitmap packs eight ids per byte: ids on both sides of the byte boundary are
+    /// recognized, and every unmatched build row is still appended once.
+    #[tokio::test]
+    async fn preserved_build_join_matches_rows_across_the_bitmap_byte_boundary() {
+        let build = vec![
+            build_batch_of(&(1i64..=8).map(|id| (id, id * 10)).collect::<Vec<_>>()),
+            build_batch_of(&(9i64..=10).map(|id| (id, id * 10)).collect::<Vec<_>>()),
+        ];
+        let matched = |id: i64, occurrence: u64, p_id: i64| (id, id * 10, occurrence, p_id);
+        let remote = vec![match_batch_of(&[
+            matched(1, 0, 1001),
+            matched(8, 7, 1002),
+            matched(9, 8, 1003),
+            matched(10, 9, 1004),
+        ])];
+        let (child, _) = CountingBuild::new(remote, preserved_remote_schema());
+        let (exec, executions) = preserved_build_join(build, child);
+
+        let batches = exec
+            .execute(0, context())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(1, execution_count(&executions));
+        assert_eq!(2, batches.len());
+        assert_eq!(4, batches[0].num_rows());
+        assert_eq!(vec![1001, 1002, 1003, 1004], int64_values(&batches[0], 2));
+
+        assert_eq!(preserved_output_schema(), batches[1].schema());
+        assert_eq!(6, batches[1].num_rows());
+        assert_eq!(
+            vec![2, 3, 4, 5, 6, 7],
+            int64_values(&batches[1], 0),
+            "only the unmatched build rows of the first byte are appended"
+        );
+        let probe = batches[1]
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(6, probe.null_count());
+    }
+
+    /// The matched bitmap is charged to the query memory pool before it is allocated: a pool that
+    /// holds the build side but not the bitmap fails the join with the marker error.
+    #[tokio::test]
+    async fn preserved_build_join_fails_when_the_pool_refuses_the_matched_bitmap() {
+        let build = build_batch_of(&(1i64..=10).map(|id| (id, id * 10)).collect::<Vec<_>>());
+        let (materialize, _) = preserved_materialize(vec![build.clone()]);
+        let materialized = materialize.materialize(context()).await.unwrap();
+        let held = counted_memory(&materialized);
+        let bitmap_bytes = 10usize.div_ceil(8);
+        assert_eq!(2, bitmap_bytes);
+
+        let remote = vec![match_batch_of(&[(1, 10, 0, 1001)])];
+        let (child, _) = CountingBuild::new(remote, preserved_remote_schema());
+        let (exec, _) = preserved_build_join(vec![build], child);
+
+        let mut stream = exec
+            .execute(0, context_with_memory_limit(held + bitmap_bytes - 1))
+            .unwrap();
+        let error = stream
+            .next()
+            .await
+            .expect("the pool refuses the bitmap")
+            .expect_err("the bitmap does not fit the pool");
+        assert!(
+            BroadcastMaterializeError::is_in_chain(&error),
+            "the failure must carry the marker error, got: {error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("cannot reserve {bitmap_bytes} bytes")),
+            "unexpected message: {error}"
+        );
+        assert!(
+            stream.next().await.is_none(),
+            "no matched row may stream when the bitmap does not fit the pool"
+        );
+    }
+
+    /// A probe side without any batch leaves every build row unmatched, so all of them are
+    /// appended null-extended once.
+    #[tokio::test]
+    async fn preserved_build_join_emits_every_build_row_when_probe_is_empty() {
+        let (child, _) = CountingBuild::new(Vec::new(), preserved_remote_schema());
+        let (exec, executions) = preserved_build_join(
+            vec![build_batch_of(&[(1, 10)]), build_batch_of(&[(2, 20)])],
+            child,
+        );
+
+        let batches = exec
+            .execute(0, context())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(1, execution_count(&executions));
+        let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+        assert_eq!(2, rows);
+        let mut ids = Vec::new();
+        for batch in &batches {
+            assert_eq!(preserved_output_schema(), batch.schema());
+            ids.extend(int64_values(batch, 0));
+            let probe = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            assert_eq!(batch.num_rows(), probe.null_count());
+        }
+        assert_eq!(vec![1, 2], ids);
+
+        let (empty_child, _) = CountingBuild::new(Vec::new(), preserved_remote_schema());
+        let (empty_exec, _) = preserved_build_join(Vec::new(), empty_child);
+        let batches = empty_exec
+            .execute(0, context())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(batches.is_empty(), "an empty build side yields no rows");
+    }
+
+    /// Yields its batches and then fails, so a test can assert what a failed stream never appends.
+    struct FailingAfterBatches {
+        schema: SchemaRef,
+        batches: Vec<RecordBatch>,
+        message: &'static str,
+        properties: Arc<PlanProperties>,
+    }
+
+    impl FailingAfterBatches {
+        fn new(schema: SchemaRef, batches: Vec<RecordBatch>, message: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                properties: Arc::new(PlanProperties::new(
+                    EquivalenceProperties::new(schema.clone()),
+                    Partitioning::UnknownPartitioning(1),
+                    EmissionType::Incremental,
+                    Boundedness::Bounded,
+                )),
+                schema,
+                batches,
+                message,
+            })
+        }
+    }
+
+    impl std::fmt::Debug for FailingAfterBatches {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("FailingAfterBatches").finish()
+        }
+    }
+
+    impl DisplayAs for FailingAfterBatches {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(f, "FailingAfterBatches")
+        }
+    }
+
+    impl ExecutionPlan for FailingAfterBatches {
+        fn name(&self) -> &str {
+            "FailingAfterBatches"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            &self.properties
+        }
+
+        fn schema(&self) -> SchemaRef {
+            self.schema.clone()
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![]
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(
+                &Arc<dyn datafusion_physical_expr::PhysicalExpr>,
+            ) -> Result<TreeNodeRecursion>,
+        ) -> Result<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            _children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            Ok(self)
+        }
+
+        fn execute(
+            &self,
+            _partition: usize,
+            _context: Arc<TaskContext>,
+        ) -> Result<SendableRecordBatchStream> {
+            let mut items = self
+                .batches
+                .iter()
+                .cloned()
+                .map(Ok)
+                .collect::<Vec<Result<RecordBatch>>>();
+            items.push(Err(DataFusionError::Execution(self.message.to_string())));
+            Ok(Box::pin(RecordBatchStreamAdapter::new(
+                self.schema.clone(),
+                futures::stream::iter(items),
+            )))
+        }
+    }
+
+    /// A failed probe stream must never append the unmatched build rows: only a successful global
+    /// end of the probe stream finalizes the join.
+    #[tokio::test]
+    async fn preserved_build_join_never_finalizes_after_a_stream_error() {
+        let child = FailingAfterBatches::new(
+            preserved_remote_schema(),
+            vec![match_batch_of(&[(1, 10, 0, 100)])],
+            "region stream failed",
+        );
+        let (exec, executions) =
+            preserved_build_join(vec![build_batch_of(&[(1, 10), (2, 20)])], child);
+
+        let mut stream = exec.execute(0, context()).unwrap();
+        let first = stream
+            .next()
+            .await
+            .expect("the matched batch")
+            .expect("the matched batch");
+        assert_eq!(1, first.num_rows());
+        let error = stream
+            .next()
+            .await
+            .expect("the region error")
+            .expect_err("the region error is reported");
+        assert!(
+            error.to_string().contains("region stream failed"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            stream.next().await.is_none(),
+            "no unmatched row may be appended after an error"
+        );
+        assert_eq!(1, execution_count(&executions));
+    }
+
+    /// A failed build side is reported before any row, and it never appends unmatched rows either.
+    #[tokio::test]
+    async fn preserved_build_join_reports_a_build_error_without_rows() {
+        let (build, executions) = FailingBuild::new(preserved_build_schema(), "build failed");
+        let materialize = Arc::new(MaterializeExec::new_with_occurrence_id(
+            build,
+            occurrence_id_field(),
+        ));
+        let (child, _) = CountingBuild::new(
+            vec![match_batch_of(&[(1, 10, 0, 100)])],
+            preserved_remote_schema(),
+        );
+        let exec = PreservedBuildJoinExec::new(child, preserved_output_schema(), 2, materialize);
+
+        let mut stream = exec.execute(0, context()).unwrap();
+        let error = stream
+            .next()
+            .await
+            .expect("an error item")
+            .expect_err("the build side fails");
+        let mut messages = error.to_string();
+        let mut source = std::error::Error::source(&error);
+        while let Some(err) = source {
+            messages.push_str(&err.to_string());
+            source = err.source();
+        }
+        assert!(
+            messages.contains("build failed"),
+            "the build failure stays reachable, got: {messages}"
+        );
+        assert!(stream.next().await.is_none());
+        assert_eq!(1, execution_count(&executions));
     }
 }
