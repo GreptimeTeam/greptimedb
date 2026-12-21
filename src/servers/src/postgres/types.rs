@@ -44,8 +44,8 @@ use pgwire::api::Type;
 use pgwire::api::portal::{Format, Portal};
 use pgwire::api::results::FieldInfo;
 use pgwire::error::{PgWireError, PgWireResult};
-use pgwire::types::format::FormatOptions as PgFormatOptions;
 use pgwire::types::ToSqlText;
+use pgwire::types::format::FormatOptions as PgFormatOptions;
 use postgres_types::{IsNull, ToSql};
 use query::planner::DfLogicalPlanner;
 use rust_decimal::prelude::ToPrimitive;
@@ -2305,7 +2305,7 @@ mod test {
             let statement = Arc::new(StoredStatement::new(
                 String::new(),
                 PgSqlPlan {
-                    plan: SqlPlan::Empty,
+                    plan: SqlPlan::Shortcut(String::new()),
                     copy_to_stdout_format: None,
                     copy_from_stdin: None,
                 },
