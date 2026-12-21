@@ -219,6 +219,11 @@ pub struct IndexOutput {
     pub entries: Vec<CompletedEntry>,
     /// Configured JSON path indexes unsupported by this SST during rebuild.
     pub json_path_index_skips: Vec<JsonPathIndexSkip>,
+    /// Whether this build created the Puffin object, even if closing it failed.
+    ///
+    /// A caller that publishes no descriptor for a freshly created file must remove the
+    /// object itself: a failed close reports `file_size == 0` although the object exists.
+    pub puffin_created: bool,
 }
 
 impl IndexOutput {

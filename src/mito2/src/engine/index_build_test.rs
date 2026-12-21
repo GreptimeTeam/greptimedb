@@ -2862,6 +2862,14 @@ struct RebuildSketchProvider {
     compact_plans: Arc<AtomicUsize>,
     creates: Arc<AtomicUsize>,
     readable_inputs: Arc<Mutex<Vec<(RegionIndexId, bool)>>>,
+    /// Target column resolved from the region schema while planning.
+    target: Option<PlanEntry>,
+    /// Time column name, used to decode the timestamps a creator observes.
+    time_column: Option<String>,
+    /// Whether the input carries a sparse metric identity the creator must record.
+    sparse_identity: bool,
+    /// `(table_id, tsid, timestamp)` of every row a creator observed.
+    observed: Arc<Mutex<Vec<(u32, u64, i64)>>>,
 }
 
 impl IndexKindProvider for RebuildSketchProvider {
@@ -2909,16 +2917,33 @@ impl IndexKindHandler for RebuildSketchProvider {
             return Ok(None);
         }
         // The test provider summarizes whatever column carries the extension key: a user
-        // column in a Parquet region, an identity column in a Narthex region.
-        assert!(
-            context.metadata.column_metadatas.iter().any(|column| column
-                .column_schema
-                .metadata()
-                .contains_key(datatypes::schema::HLL_KEY)),
-            "test provider requires one HLL column"
-        );
+        // column in a Parquet region, an identity column in a Narthex region. Publishing
+        // the resolved column keeps the manifest descriptor meaningful.
+        let metadata = context.metadata;
+        let target = metadata
+            .column_metadatas
+            .iter()
+            .find(|column| {
+                column
+                    .column_schema
+                    .metadata()
+                    .contains_key(datatypes::schema::HLL_KEY)
+            })
+            .expect("test provider requires one HLL column");
+        let sparse_identity = metadata.primary_key_encoding
+            == store_api::codec::PrimaryKeyEncoding::Sparse
+            && metadata
+                .column_by_id(store_api::storage::consts::ReservedColumnId::table_id())
+                .is_some();
         Ok(Some(Arc::new(Self {
             manual_build: context.build_type == IndexBuildType::Manual,
+            target: Some(PlanEntry {
+                column_id: target.column_id,
+                kind: IndexKind::Extension(ExtensionIndexKind::Hll),
+                format_version: 1,
+            }),
+            time_column: Some(metadata.time_index_column().column_schema.name.clone()),
+            sparse_identity,
             ..self.clone()
         })))
     }
@@ -2930,11 +2955,7 @@ impl PlannedIndex for RebuildSketchProvider {
         IndexKindHandler::kinds(self)
     }
     fn entries(&self) -> &[PlanEntry] {
-        &[PlanEntry {
-            column_id: 0,
-            kind: IndexKind::Extension(ExtensionIndexKind::Hll),
-            format_version: 1,
-        }]
+        self.target.as_slice()
     }
 
     fn is_current(&self, file: &FileMeta, _: &PlanContext<'_>) -> bool {
@@ -3004,6 +3025,10 @@ impl PlannedIndex for RebuildSketchProvider {
             rows: imported_rows,
             imported: imported_rows > 0,
             manual_finished: self.manual_build.then(|| self.manual_finished.clone()),
+            target: self.target.as_ref().map_or(0, |entry| entry.column_id),
+            time_column: self.time_column.clone(),
+            sparse_identity: self.sparse_identity,
+            observed: Arc::clone(&self.observed),
         })))
     }
 }
@@ -3013,6 +3038,79 @@ struct RebuildSketchCreator {
     imported: bool,
     rows: usize,
     manual_finished: Option<Arc<AtomicBool>>,
+    target: store_api::storage::ColumnId,
+    time_column: Option<String>,
+    sparse_identity: bool,
+    observed: Arc<Mutex<Vec<(u32, u64, i64)>>>,
+}
+
+impl RebuildSketchCreator {
+    /// Records the identity and timestamp behind every row of one flat batch.
+    ///
+    /// A Narthex flat batch either carries the two identity columns (encoded blocks) or a
+    /// sparse primary key (written samples); both are decoded so streaming and encoded
+    /// flush can be compared row by row.
+    fn observe(&mut self, batch: &RecordBatch) {
+        if !self.sparse_identity {
+            return;
+        }
+        use datatypes::arrow::array::{Int64Array, UInt32Array, UInt64Array};
+        use datatypes::arrow::compute::cast;
+        use datatypes::arrow::datatypes::DataType;
+        use store_api::metric_engine_consts::{
+            DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
+        };
+        use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
+
+        let Some(time_name) = self.time_column.as_deref() else {
+            return;
+        };
+        let Some(times) = batch.column_by_name(time_name) else {
+            return;
+        };
+        let times = cast(times, &DataType::Int64).expect("int64 timestamps");
+        let times = times
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("int64 timestamps");
+        let mut rows = Vec::with_capacity(batch.num_rows());
+        match (
+            batch.column_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME),
+            batch.column_by_name(DATA_SCHEMA_TSID_COLUMN_NAME),
+        ) {
+            (Some(table_id), Some(tsid)) => {
+                let table_id = cast(table_id, &DataType::UInt32).expect("uint32 table id");
+                let table_id = table_id
+                    .as_any()
+                    .downcast_ref::<UInt32Array>()
+                    .expect("uint32 table id");
+                let tsid = cast(tsid, &DataType::UInt64).expect("uint64 tsid");
+                let tsid = tsid
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .expect("uint64 tsid");
+                for row in 0..batch.num_rows() {
+                    rows.push((table_id.value(row), tsid.value(row), times.value(row)));
+                }
+            }
+            _ => {
+                let keys = batch
+                    .column_by_name(PRIMARY_KEY_COLUMN_NAME)
+                    .expect("sparse primary key or identity columns");
+                let ids =
+                    crate::series_index::samples::SampleIds::new(keys).expect("sparse primary key");
+                let mut row = 0;
+                while row < keys.len() {
+                    let (id, end) = ids.run(row, keys.len()).expect("sparse primary key run");
+                    for index in row..end {
+                        rows.push((id.table_id, id.tsid, times.value(index)));
+                    }
+                    row = end;
+                }
+            }
+        }
+        self.observed.lock().unwrap().extend(rows);
+    }
 }
 
 #[async_trait]
@@ -3027,6 +3125,7 @@ impl IndexCreator for RebuildSketchCreator {
     }
 
     async fn update_flat(&mut self, batch: &RecordBatch) -> Result<(), BoxedError> {
+        self.observe(batch);
         self.rows += batch.num_rows();
         Ok(())
     }
@@ -3048,7 +3147,7 @@ impl IndexCreator for RebuildSketchCreator {
             finished.store(true, Ordering::Relaxed);
         }
         Ok(vec![CompletedEntry {
-            target: index::target::IndexTarget::ColumnId(0),
+            target: index::target::IndexTarget::ColumnId(self.target),
             kind: IndexKind::Extension(ExtensionIndexKind::Hll),
             format_version: 1,
         }])
@@ -3244,15 +3343,21 @@ async fn assert_sketch_rows(
 }
 
 /// Configures a Narthex region whose only sketch target is the `__table_id` identity column.
-fn narthex_sketch_setup() -> (RegionCreateRequest, Plugins, Arc<AtomicBool>) {
+fn narthex_sketch_setup() -> (
+    RegionCreateRequest,
+    Plugins,
+    Arc<AtomicBool>,
+    Arc<RebuildSketchProvider>,
+) {
     use crate::test_util::sparse_metric_create_request;
 
     let plugins = Plugins::new();
     let build_on_flush = Arc::new(AtomicBool::new(true));
-    plugins.insert::<IndexKindProviderRef>(Arc::new(RebuildSketchProvider {
+    let provider = Arc::new(RebuildSketchProvider {
         build_on_flush: build_on_flush.clone(),
         ..Default::default()
-    }));
+    });
+    plugins.insert::<IndexKindProviderRef>(provider.clone());
     let mut request = sparse_metric_create_request("narthex");
     request
         .column_metadatas
@@ -3265,7 +3370,7 @@ fn narthex_sketch_setup() -> (RegionCreateRequest, Plugins, Arc<AtomicBool>) {
             datatypes::schema::HLL_KEY.into(),
             r#"{"precision":10}"#.into(),
         );
-    (request, plugins, build_on_flush)
+    (request, plugins, build_on_flush, provider)
 }
 
 #[rstest::rstest]
@@ -3278,7 +3383,7 @@ async fn test_narthex_flush_builds_samples_sketch(#[case] direct: bool) {
     use crate::test_util::sst_util::new_sparse_primary_key;
 
     let mut env = TestEnv::new().await;
-    let (mut request, plugins, _) = narthex_sketch_setup();
+    let (mut request, plugins, _, provider) = narthex_sketch_setup();
     let engine = env
         .create_engine_with_plugins(MitoConfig::default(), plugins)
         .await;
@@ -3327,6 +3432,15 @@ async fn test_narthex_flush_builds_samples_sketch(#[case] direct: bool) {
     );
     assert_eq!(samples.meta_ref().index_version(), Some(0));
     assert_eq!(samples.meta_ref().num_rows, 2);
+    // The descriptor points at the identity column the provider planned for.
+    assert_eq!(
+        samples.meta_ref().indexes[0].column_id,
+        store_api::storage::consts::ReservedColumnId::table_id()
+    );
+    // Streaming and encoded flush must feed the creator the same rows.
+    let mut observed = provider.observed.lock().unwrap().clone();
+    observed.sort_unstable();
+    assert_eq!(observed, [(42, 7, 1000), (42, 7, 2000)]);
     // A series file describes labels only.
     let series = version.ssts.series_indexes();
     assert_eq!(series.len(), 1);
@@ -3362,6 +3476,73 @@ async fn test_narthex_flush_builds_samples_sketch(#[case] direct: bool) {
     engine.stop().await.unwrap();
 }
 
+#[rstest::rstest]
+#[case::streamed(false)]
+#[case::encoded(true)]
+#[tokio::test]
+async fn test_narthex_sketch_covers_identities_and_windows(#[case] direct: bool) {
+    use crate::test_util::sparse_metric_put;
+    use crate::test_util::sst_util::new_sparse_primary_key;
+
+    let mut env = TestEnv::new().await;
+    let (mut request, plugins, _, provider) = narthex_sketch_setup();
+    if !direct {
+        request
+            .options
+            .insert("memtable.bulk.encode_row_threshold".into(), "1000".into());
+        request.options.insert(
+            "memtable.bulk.encode_bytes_threshold".into(),
+            "1000000".into(),
+        );
+    }
+    let engine = env
+        .create_engine_with_plugins(MitoConfig::default(), plugins)
+        .await;
+    let id = RegionId::new(1024, 0);
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    let metadata = region.metadata();
+    // Two table ids, two tsids, and two windows an hour apart.
+    for (table_id, tsid, ts) in [
+        (42, 7u64, 1000i64),
+        (42, 8, 2000),
+        (43, 7, 3_600_000),
+        (43, 8, 3_600_500),
+    ] {
+        let key = new_sparse_primary_key(&["api"], &metadata, table_id, tsid);
+        engine
+            .handle_request(id, sparse_metric_put(key, ts, Some(1.0)))
+            .await
+            .unwrap();
+    }
+    flush_region(&engine, id, None).await;
+
+    let files = current_file_metas(&engine, id).await;
+    assert_eq!(files.iter().map(|file| file.num_rows).sum::<u64>(), 4);
+    for file in &files {
+        assert_eq!(
+            file.indexes[0].column_id,
+            store_api::storage::consts::ReservedColumnId::table_id()
+        );
+    }
+    // Every identity and timestamp reaches the creator exactly once, on both write paths.
+    let mut observed = provider.observed.lock().unwrap().clone();
+    observed.sort_unstable();
+    assert_eq!(
+        observed,
+        [
+            (42, 7, 1000),
+            (42, 8, 2000),
+            (43, 7, 3_600_000),
+            (43, 8, 3_600_500),
+        ]
+    );
+    engine.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn test_narthex_sample_compaction_rebuilds_sample_sketches() {
     use crate::engine::compaction_test::compact;
@@ -3370,7 +3551,7 @@ async fn test_narthex_sample_compaction_rebuilds_sample_sketches() {
 
     let mut env = TestEnv::new().await;
     let config = async_build_mode_config(false);
-    let (mut request, plugins, _) = narthex_sketch_setup();
+    let (mut request, plugins, _, provider) = narthex_sketch_setup();
     request.column_metadatas[0]
         .column_schema
         .set_inverted_index(true);
@@ -3398,7 +3579,16 @@ async fn test_narthex_sample_compaction_rebuilds_sample_sketches() {
 
     for (level, file_count, rows) in [(0, 2, 2), (1, 1, 3)] {
         if level == 1 {
+            provider.observed.lock().unwrap().clear();
             compact(&engine, id).await;
+            // The merged output keeps one row per distinct (identity, timestamp).
+            let mut observed = provider.observed.lock().unwrap().clone();
+            observed.sort_unstable();
+            assert_eq!(
+                observed,
+                [(42, 7, 1000), (42, 7, 2000), (42, 7, 3000)],
+                "compaction must rebuild from its output rows"
+            );
         }
         // Shutdown drains the background index scheduler before we read the persisted manifest.
         engine.stop().await.unwrap();
@@ -3427,6 +3617,97 @@ async fn test_narthex_sample_compaction_rebuilds_sample_sketches() {
     engine.stop().await.unwrap();
 }
 
+/// A sidecar close whose reply is lost leaves a durable object behind. The samples file
+/// must publish no descriptor for it, and the object must not be orphaned.
+#[tokio::test]
+async fn test_narthex_puffin_close_failure_removes_its_object() {
+    use crate::test_util::sparse_metric_put;
+    use crate::test_util::sst_util::new_sparse_primary_key;
+    use object_store::layers::mock::MockLayerBuilder;
+
+    use super::compaction_test::ManifestWriteFailure;
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let attempted = Arc::new(Mutex::new(Vec::new()));
+    let (inject, created) = (armed.clone(), attempted.clone());
+    let layer = MockLayerBuilder::default()
+        .writer_factory(Arc::new(move |path, _, inner| {
+            if path.ends_with(".puffin") {
+                created.lock().unwrap().push(path.to_string());
+                if inject.swap(false, Ordering::SeqCst) {
+                    // Persist the object, then drop the close reply.
+                    return ManifestWriteFailure::AfterWrite.writer(inner);
+                }
+            }
+            inner
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(layer);
+    let (request, plugins, _, _) = narthex_sketch_setup();
+    let engine = env
+        .create_engine_with_plugins(MitoConfig::default(), plugins)
+        .await;
+    let id = RegionId::new(1024, 0);
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    for ts in [1000, 2000] {
+        engine
+            .handle_request(id, sparse_metric_put(key.clone(), ts, Some(1.0)))
+            .await
+            .unwrap();
+    }
+    armed.store(true, Ordering::SeqCst);
+    // A lost sidecar reply must not fail the data write.
+    flush_region(&engine, id, None).await;
+
+    let files = current_file_metas(&engine, id).await;
+    assert_eq!(files.len(), 1);
+    assert!(
+        !files[0].exists_index(),
+        "a lost close reply must publish no descriptor"
+    );
+    let paths = attempted.lock().unwrap().clone();
+    assert_eq!(
+        paths.len(),
+        1,
+        "the failing close must be the one under test"
+    );
+    assert!(
+        !region
+            .access_layer
+            .object_store()
+            .exists(&paths[0])
+            .await
+            .unwrap(),
+        "orphan sidecar left behind: {}",
+        paths[0]
+    );
+
+    // A later, unarmed flush proves the path scheme and that the check above sees objects.
+    engine
+        .handle_request(id, sparse_metric_put(key, 3000, Some(1.0)))
+        .await
+        .unwrap();
+    flush_region(&engine, id, None).await;
+    let later = attempted.lock().unwrap().clone();
+    assert_eq!(later.len(), 2);
+    assert!(
+        region
+            .access_layer
+            .object_store()
+            .exists(&later[1])
+            .await
+            .unwrap(),
+        "a published sidecar must be visible to the same check"
+    );
+    engine.stop().await.unwrap();
+}
+
 #[rstest::rstest]
 #[case::sketch_present(true)]
 #[case::sketch_absent(false)]
@@ -3436,7 +3717,7 @@ async fn test_narthex_samples_are_excluded_from_index_rebuild(#[case] build_on_f
     use crate::test_util::sst_util::new_sparse_primary_key;
 
     let mut env = TestEnv::new().await;
-    let (request, plugins, flush_flag) = narthex_sketch_setup();
+    let (request, plugins, flush_flag, _) = narthex_sketch_setup();
     flush_flag.store(build_on_flush, Ordering::Relaxed);
     // Async mode also queues a background rebuild for a file without an extension index.
     let engine = env
@@ -3486,7 +3767,7 @@ async fn test_narthex_series_merge_leaves_sample_sketches() {
     use crate::test_util::sst_util::new_sparse_primary_key;
 
     let mut env = TestEnv::new().await;
-    let (request, plugins, _) = narthex_sketch_setup();
+    let (request, plugins, _, _) = narthex_sketch_setup();
     let engine = env
         .create_engine_with_plugins(MitoConfig::default(), plugins)
         .await;
@@ -3568,7 +3849,7 @@ async fn test_narthex_series_maintenance_without_provider() {
     use partition::expr::col;
 
     let mut env = TestEnv::new().await;
-    let (request, plugins, _) = narthex_sketch_setup();
+    let (request, plugins, _, _) = narthex_sketch_setup();
     let table_dir = request.table_dir.clone();
     let options = request.options.clone();
     let id = RegionId::new(1024, 0);
@@ -3625,16 +3906,11 @@ async fn test_narthex_series_maintenance_without_provider() {
 }
 
 #[rstest::rstest]
-#[case::first(7, vec![60_000, 120_000, 180_000], true)]
-#[case::peer(8, vec![120_000], true)]
-#[case::import_only(8, vec![120_000], false)]
-#[case::empty_reused_region(9, vec![], true)]
+#[case::first(7, vec![60_000, 120_000, 180_000])]
+#[case::peer(8, vec![120_000])]
+#[case::empty_reused_region(9, vec![])]
 #[tokio::test]
-async fn test_narthex_rebuild_inherited_series(
-    #[case] tsid: u64,
-    #[case] expected: Vec<i64>,
-    #[case] series_updates: bool,
-) {
+async fn test_narthex_rebuild_inherited_series(#[case] tsid: u64, #[case] expected: Vec<i64>) {
     use crate::test_util::sst_util::new_sparse_primary_key;
     use crate::test_util::{build_series_index_request, sparse_metric_put};
     use common_time::Timestamp;
@@ -3643,7 +3919,7 @@ async fn test_narthex_rebuild_inherited_series(
     use partition::expr::col;
 
     let mut env = TestEnv::new().await;
-    let (mut request, plugins, _) = narthex_sketch_setup();
+    let (mut request, plugins, _, _) = narthex_sketch_setup();
     // Keep all writes in one bulk part so the flush produces one parent index.
     request.options.remove("memtable.bulk.encode_row_threshold");
     request
@@ -3685,7 +3961,6 @@ async fn test_narthex_rebuild_inherited_series(
     assert_eq!(scan_timestamps(&engine, id).await, expected);
     let version = region.version();
     let indexes = version.ssts.series_indexes();
-    let _ = series_updates;
     if expected.is_empty() {
         // The sample SST remains until compaction. No persisted series
         // belong to this partition, even though it kept the parent ID.

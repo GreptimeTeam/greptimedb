@@ -696,15 +696,18 @@ async fn write_samples_inner(
         index_metadata: Default::default(),
         format: FileFormat::NarthexSamples(Box::new(meta)),
     };
+    // Register the parts before waiting on the sidecar: an abort during index
+    // finalization must still find the samples write-cache entries to remove. The
+    // cleanup record only needs the part inventory, not the index metadata.
+    if let Some(guard) = guard {
+        guard.narthex_samples_written(&info);
+    }
     // The samples file owns its sidecar, so the descriptors are published with the data
     // and no longer depend on the series writer that may accompany this write.
     if let Some(layer) = index_layer {
         info.index_metadata =
             finalize_sample_index(layer, RegionFileId::new(region_id, id), &mut sample_indexes)
                 .await;
-    }
-    if let Some(guard) = guard {
-        guard.narthex_samples_written(&info);
     }
     let index = match index {
         Some(index) => Some(index.finish(time_range).await?),
@@ -966,16 +969,17 @@ pub(crate) async fn merge_series(
 
 /// Finalizes a sidecar and removes an artifact that carries no descriptors.
 ///
-/// A degraded build can finish with no entries while still writing a Puffin footer.
-/// Publishing descriptors for such an output would advertise statistics that do not
-/// exist, so the artifact is removed and the caller receives an empty output.
+/// A degraded build can finish with no entries while still writing a Puffin footer, and
+/// a failed close leaves an object behind while reporting no size. Publishing
+/// descriptors for either output would advertise statistics that do not exist, so the
+/// artifact is removed and the caller receives an empty output.
 pub(crate) async fn finalize_sample_index(
     layer: &AccessLayer,
     target_file_id: RegionFileId,
     indexer: &mut Indexer,
 ) -> IndexOutput {
     let output = indexer.finish().await;
-    if output.entries.is_empty() && output.file_size > 0 {
+    if output.entries.is_empty() && (output.puffin_created || output.file_size > 0) {
         let region_id = target_file_id.region_id();
         let index_id = RegionIndexId::new(target_file_id, output.version);
         if let Err(error) = layer.delete_index(index_id).await {
@@ -1167,6 +1171,301 @@ mod sidecar_tests {
         fn requires_row_scan(&self) -> bool {
             false
         }
+    }
+
+    /// Records the order of the writer's cleanup registration and the sidecar finish.
+    #[derive(Debug, Default)]
+    struct OrderGuard {
+        events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    #[async_trait]
+    impl SstWriteGuard for OrderGuard {
+        async fn before_create(&self, _file_id: RegionFileId) -> Result<()> {
+            self.events.lock().unwrap().push("before_create");
+            Ok(())
+        }
+
+        async fn before_create_narthex(
+            &self,
+            _file_id: RegionFileId,
+            _kind: NarthexFileKind,
+        ) -> Result<()> {
+            self.events.lock().unwrap().push("before_create_narthex");
+            Ok(())
+        }
+
+        fn narthex_samples_written(&self, _info: &SstInfo) {
+            self.events.lock().unwrap().push("parts");
+        }
+    }
+
+    /// Sketch target of the ordering provider: the `__table_id` identity column.
+    const ORDER_TARGET: store_api::storage::ColumnId =
+        store_api::storage::consts::ReservedColumnId::table_id();
+
+    #[derive(Debug, Clone, Default)]
+    struct OrderProvider {
+        events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    #[derive(Debug)]
+    struct OrderPlan {
+        events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    #[derive(Debug)]
+    struct OrderCreator {
+        events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    impl IndexKindProvider for OrderProvider {
+        fn handlers(&self) -> Vec<Arc<dyn IndexKindHandler>> {
+            vec![Arc::new(self.clone())]
+        }
+    }
+
+    impl IndexKindHandler for OrderProvider {
+        fn kinds(&self) -> &[IndexKind] {
+            &[IndexKind::Extension(ExtensionIndexKind::Hll)]
+        }
+
+        fn validate(&self, _context: &PlanContext<'_>) -> Result<(), BoxedError> {
+            Ok(())
+        }
+
+        fn plan(
+            &self,
+            _context: &PlanContext<'_>,
+        ) -> Result<Option<Arc<dyn PlannedIndex>>, BoxedError> {
+            Ok(Some(Arc::new(OrderPlan {
+                events: Arc::clone(&self.events),
+            })))
+        }
+    }
+
+    #[async_trait]
+    impl PlannedIndex for OrderPlan {
+        fn kinds(&self) -> &[IndexKind] {
+            &[IndexKind::Extension(ExtensionIndexKind::Hll)]
+        }
+
+        fn entries(&self) -> &[PlanEntry] {
+            &[PlanEntry {
+                column_id: ORDER_TARGET,
+                kind: IndexKind::Extension(ExtensionIndexKind::Hll),
+                format_version: 1,
+            }]
+        }
+
+        async fn build(
+            &self,
+            _context: &BuildContext<'_>,
+        ) -> Result<Option<Box<dyn IndexCreator>>, BoxedError> {
+            Ok(Some(Box::new(OrderCreator {
+                events: Arc::clone(&self.events),
+            })))
+        }
+
+        fn is_current(&self, _file: &FileMeta, _context: &PlanContext<'_>) -> bool {
+            false
+        }
+    }
+
+    #[async_trait]
+    impl IndexCreator for OrderCreator {
+        async fn update(&mut self, _batch: &mut Batch) -> Result<(), BoxedError> {
+            Ok(())
+        }
+
+        async fn update_flat(&mut self, _batch: &RecordBatch) -> Result<(), BoxedError> {
+            Ok(())
+        }
+
+        async fn finish(
+            &mut self,
+            writer: &mut crate::sst::index::puffin_manager::SstPuffinWriter,
+        ) -> Result<Vec<CompletedEntry>, BoxedError> {
+            self.events.lock().unwrap().push("finish");
+            writer
+                .put_blob(
+                    "order",
+                    Cursor::new(vec![1u8]),
+                    PutOptions::default(),
+                    HashMap::new(),
+                )
+                .await
+                .map_err(BoxedError::new)?;
+            Ok(vec![CompletedEntry {
+                target: index::target::IndexTarget::ColumnId(ORDER_TARGET),
+                kind: IndexKind::Extension(ExtensionIndexKind::Hll),
+                format_version: 1,
+            }])
+        }
+
+        async fn abort(&mut self) -> Result<(), BoxedError> {
+            Ok(())
+        }
+
+        fn memory_usage(&self) -> usize {
+            0
+        }
+
+        fn requires_row_scan(&self) -> bool {
+            true
+        }
+    }
+
+    /// A Narthex-valid schema: one nullable Float64 field and a sparse identity.
+    fn sparse_sample_metadata() -> Arc<RegionMetadata> {
+        let mut metadata = crate::test_util::sst_util::sst_region_metadata_with_encoding(
+            store_api::codec::PrimaryKeyEncoding::Sparse,
+        );
+        let field = metadata
+            .column_metadatas
+            .iter_mut()
+            .find(|column| column.column_schema.name == "field_0")
+            .unwrap();
+        field.column_schema.data_type = datatypes::prelude::ConcreteDataType::float64_datatype();
+        Arc::new(metadata)
+    }
+
+    fn sparse_sample_batch(table_id: u32, tsid: u64, times: &[i64]) -> RecordBatch {
+        use datatypes::arrow::array::{
+            ArrayRef, BinaryArray, DictionaryArray, Float64Array, StringArray,
+            TimestampMillisecondArray, UInt8Array, UInt32Array, UInt64Array,
+        };
+        use datatypes::arrow::datatypes::UInt32Type;
+        use store_api::storage::consts::{
+            OP_TYPE_COLUMN_NAME, PRIMARY_KEY_COLUMN_NAME, SEQUENCE_COLUMN_NAME,
+        };
+
+        let mut key = Vec::new();
+        mito_codec::row_converter::SparsePrimaryKeyCodec::schemaless()
+            .encode_internal(table_id, tsid, &mut key)
+            .unwrap();
+        let rows = times.len();
+        let keys = DictionaryArray::<UInt32Type>::new(
+            UInt32Array::from(vec![0u32; rows]),
+            Arc::new(BinaryArray::from_iter_values([key])),
+        );
+        RecordBatch::try_from_iter([
+            (PRIMARY_KEY_COLUMN_NAME, Arc::new(keys) as ArrayRef),
+            (
+                SEQUENCE_COLUMN_NAME,
+                Arc::new(UInt64Array::from(vec![0u64; rows])) as ArrayRef,
+            ),
+            (
+                OP_TYPE_COLUMN_NAME,
+                Arc::new(UInt8Array::from(vec![0u8; rows])) as ArrayRef,
+            ),
+            (
+                "tag_0",
+                Arc::new(StringArray::from(vec![Some("a"); rows])) as ArrayRef,
+            ),
+            (
+                "tag_1",
+                Arc::new(StringArray::from(vec![Some("b"); rows])) as ArrayRef,
+            ),
+            (
+                "field_0",
+                Arc::new(Float64Array::from(vec![1.0f64; rows])) as ArrayRef,
+            ),
+            (
+                "ts",
+                Arc::new(TimestampMillisecondArray::from(times.to_vec())) as ArrayRef,
+            ),
+        ])
+        .unwrap()
+    }
+
+    /// An abort during sidecar finalization must still find the samples write-cache
+    /// entries, so the parts are registered before the sidecar is finalized.
+    #[tokio::test]
+    async fn samples_parts_are_registered_before_the_sidecar_finishes() {
+        let env = TestEnv::new().await;
+        let layer = AccessLayer::new(
+            "test/",
+            PathType::Bare,
+            ObjectStore::new(Memory::default()).unwrap(),
+            env.get_puffin_manager(),
+            env.get_intermediate_manager(),
+        );
+        let metadata = sparse_sample_metadata();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let registry = IndexRegistry::from_config(
+            &MitoConfig::default(),
+            Some(Arc::new(OrderProvider {
+                events: Arc::clone(&events),
+            })),
+        )
+        .unwrap();
+        let plan = registry.plan_narthex_sample_indexes(
+            &metadata,
+            &crate::region::options::IndexOptions::default(),
+            IndexBuildType::Flush,
+        );
+        assert!(!plan.is_empty());
+        let batch = sparse_sample_batch(42, 7, &[1000, 2000]);
+        let source = FlatSource::new_iter(batch.schema(), Box::new(std::iter::once(Ok(batch))));
+        let region_id = metadata.region_id;
+        let result = write_samples_inner(
+            NarthexTarget {
+                store: layer.object_store(),
+                region_dir: &layer.build_region_dir(region_id),
+                cache: None,
+            },
+            metadata,
+            source,
+            SamplesWriteOptions {
+                samples_id: store_api::storage::FileId::random(),
+                series_id: None,
+                index_build: Some(SampleIndexBuild {
+                    layer: &layer,
+                    params: EncodedSstIndexBuildParams {
+                        metadata: sparse_sample_metadata(),
+                        index_options: Default::default(),
+                        inverted_index_config: Default::default(),
+                        fulltext_index_config: Default::default(),
+                        bloom_filter_index_config: Default::default(),
+                    },
+                    inputs: IndexBuildInputs {
+                        plan: Arc::new(plan),
+                        inputs: Arc::from([]),
+                        input_puffin_manager: layer.build_puffin_manager(),
+                        can_merge_inputs: false,
+                        memory_limit: None,
+                        output_rows: None,
+                    },
+                }),
+                row_observer: None,
+                op_type: OperationType::Flush,
+                override_sequence: None,
+                use_file_sequence: true,
+                context: SstWriteContext {
+                    guard: Some(Arc::new(OrderGuard {
+                        events: Arc::clone(&events),
+                    })),
+                    cancellation: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.0[0].index_metadata.entries.len(), 1);
+        let events = events.lock().unwrap().clone();
+        let parts = events
+            .iter()
+            .position(|event| *event == "parts")
+            .expect("the guard recorded the samples parts");
+        let finish = events
+            .iter()
+            .position(|event| *event == "finish")
+            .expect("the sidecar creator finished");
+        assert!(
+            parts < finish,
+            "parts must be registered before the sidecar finishes: {events:?}"
+        );
     }
 
     /// A samples file whose sidecar has no descriptors must publish nothing.
