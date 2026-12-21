@@ -14,7 +14,8 @@
 
 use std::collections::HashSet;
 
-use common_catalog::consts::DEFAULT_SCHEMA_NAME;
+use catalog::system_schema::pg_catalog;
+use common_catalog::consts::{DEFAULT_SCHEMA_NAME, PG_CATALOG_NAME};
 use common_error::ext::{BoxedError, ErrorExt};
 use common_error::status_code::StatusCode;
 use common_query::Output;
@@ -22,15 +23,15 @@ use common_telemetry::{debug, warn};
 use session::context::{Channel, QueryContextRef};
 use session::table_name::table_idents_to_full_name;
 use snafu::{IntoError, ResultExt};
-use sql::ast::ObjectNamePartExt;
+use sql::ast::{Ident, ObjectName, ObjectNamePart, ObjectNamePartExt, normalize_ident};
 use sql::statements::comment::CommentObject;
 use sql::statements::copy::{Copy, CopyDatabase};
 use sql::statements::statement::Statement;
-use sql::util::extract_tables_from_statement_checked;
-use sqlparser::ast::ObjectName;
+use sql::util::{extract_tables_from_statement_checked, visit_statement_read_table_names_mut};
 
 use crate::error::{
-    Error, ExternalSnafu, InvalidSqlSnafu, PermissionSnafu, Result, TableOperationSnafu,
+    CatalogSnafu, Error, ExternalSnafu, InvalidSqlSnafu, PermissionSnafu, Result,
+    TableOperationSnafu,
 };
 use crate::instance::Instance;
 
@@ -126,6 +127,52 @@ impl Instance {
         Ok(())
     }
 
+    /// Resolves reads left bare by the PostgreSQL wire parser before the statement is authorized.
+    pub(crate) async fn bind_pg_catalog_reads(
+        &self,
+        stmt: &mut Statement,
+        query_ctx: &QueryContextRef,
+    ) -> Result<()> {
+        if query_ctx.channel() != Channel::Postgres {
+            return Ok(());
+        }
+        let schema = query_ctx.current_schema();
+        if schema == PG_CATALOG_NAME {
+            return Ok(());
+        }
+
+        let mut candidates = HashSet::new();
+        visit_read_table_names_mut(stmt, |name| {
+            if let Some(table) = bare_table_name(name)
+                && pg_catalog::is_pg_catalog_table(&table)
+            {
+                candidates.insert(table);
+            }
+        });
+
+        let catalog = query_ctx.current_catalog();
+        let mut missing = HashSet::new();
+        for table in candidates {
+            if !self
+                .catalog_manager
+                .table_exists(catalog, &schema, &table, Some(query_ctx))
+                .await
+                .context(CatalogSnafu)?
+            {
+                missing.insert(table);
+            }
+        }
+        if !missing.is_empty() {
+            visit_read_table_names_mut(stmt, |name| {
+                if bare_table_name(name).is_some_and(|table| missing.contains(&table)) {
+                    name.0
+                        .insert(0, ObjectNamePart::Identifier(Ident::new(PG_CATALOG_NAME)));
+                }
+            });
+        }
+        Ok(())
+    }
+
     /// Checks explicit targets before planning when no default scope is authorized.
     pub(crate) async fn check_unselected_database(
         &self,
@@ -144,6 +191,29 @@ impl Instance {
                 .await?;
         }
         Ok(())
+    }
+}
+
+fn bare_table_name(name: &ObjectName) -> Option<String> {
+    match name.0.as_slice() {
+        [part] => part.as_ident().map(normalize_ident),
+        _ => None,
+    }
+}
+
+fn visit_read_table_names_mut(stmt: &mut Statement, mut visit: impl FnMut(&mut ObjectName)) {
+    match stmt {
+        Statement::DescribeTable(desc) => visit(desc.name_mut()),
+        Statement::Explain(explain) => visit_read_table_names_mut(&mut explain.statement, visit),
+        Statement::Query(_)
+        | Statement::Insert(_)
+        | Statement::Delete(_)
+        | Statement::DeclareCursor(_)
+        | Statement::CreateView(_)
+        | Statement::Copy(Copy::CopyQueryTo(_)) => {
+            visit_statement_read_table_names_mut(stmt, visit)
+        }
+        _ => {}
     }
 }
 
