@@ -307,14 +307,14 @@ fn source_from_keys(explicit: bool, keys: Arc<[Buffer]>) -> Arc<MemorySource> {
     let series = vec![
         TestSeries {
             info: SeriesInfo {
-                primary_key: keys[0].clone(),
+                identity: keys[0].clone().into(),
                 metric: first_metric.clone(),
             },
             chunks: vec![chunk(keys[0].as_slice(), first_metric, 10, 1.0, true)],
         },
         TestSeries {
             info: SeriesInfo {
-                primary_key: keys[1].clone(),
+                identity: keys[1].clone().into(),
                 metric: second_metric.clone(),
             },
             chunks: vec![
@@ -377,8 +377,8 @@ async fn prepared_source_label_binding_is_available_before_readers_and_matches_c
         assert_eq!(source.polls.load(Ordering::SeqCst), 0);
         let first = source.series_info(0).unwrap();
         let second = source.series_info(1).unwrap();
-        assert_eq!(first.primary_key, Buffer::from(vec![0x10, 0x01]));
-        assert_eq!(second.primary_key, Buffer::from(vec![0x10, 0x02]));
+        assert_eq!(first.identity, Buffer::from(vec![0x10, 0x01]).into());
+        assert_eq!(second.identity, Buffer::from(vec![0x10, 0x02]).into());
         assert_eq!(
             first.metric.as_ref().and_then(SeriesLabels::name),
             if explicit { Some("cpu") } else { None }
@@ -446,13 +446,13 @@ async fn prepared_source_label_binding_is_available_before_readers_and_matches_c
             matches!(chunks[2].fields.get(0).unwrap().sample(0), datatypes::series::samples::SampleRef::Float(value) if value == 3.0)
         );
         for chunk in &chunks {
-            let ordinal = if chunk.primary_key == first.primary_key {
+            let ordinal = if chunk.identity == first.identity {
                 0
             } else {
                 1
             };
             let info = source.series_info(ordinal).unwrap();
-            assert_eq!(chunk.primary_key, info.primary_key);
+            assert_eq!(chunk.identity, info.identity);
             assert_eq!(chunk.metric, info.metric);
         }
         assert_eq!(chunks[0].metric.is_some(), explicit);
@@ -499,8 +499,8 @@ async fn overlapping_readers_are_independent_across_source_and_reader_drops() {
     drop(source);
     assert!(left.next().await.unwrap().unwrap().is_last);
     assert_eq!(
-        right.next().await.unwrap().unwrap().primary_key,
-        Buffer::from(vec![0x10, 0x02])
+        right.next().await.unwrap().unwrap().identity,
+        Buffer::from(vec![0x10, 0x02]).into()
     );
     drop(left);
     assert_eq!(
@@ -524,12 +524,12 @@ async fn prepared_selection_is_independent_of_later_mutable_selection_changes() 
 
     assert_eq!(prepared.num_series(), 2);
     assert_eq!(
-        prepared.series_info(0).unwrap().primary_key,
-        Buffer::from(vec![1_u8])
+        prepared.series_info(0).unwrap().identity,
+        Buffer::from(vec![1_u8]).into()
     );
     assert_eq!(
-        prepared.series_info(1).unwrap().primary_key,
-        Buffer::from(vec![2_u8])
+        prepared.series_info(1).unwrap().identity,
+        Buffer::from(vec![2_u8]).into()
     );
     let chunks = futures::TryStreamExt::try_collect::<Vec<_>>(prepared.read_series(0..2).unwrap())
         .await
@@ -538,6 +538,6 @@ async fn prepared_selection_is_independent_of_later_mutable_selection_changes() 
     assert!(
         chunks
             .iter()
-            .all(|chunk| chunk.primary_key != Buffer::from(vec![3_u8]))
+            .all(|chunk| chunk.identity != Buffer::from(vec![3_u8]).into())
     );
 }

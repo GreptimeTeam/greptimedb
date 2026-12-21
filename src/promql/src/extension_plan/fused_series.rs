@@ -19,12 +19,12 @@
 //! half: it owns one execution of that tree per partition, decodes its input frames into raw
 //! series chunks, and converts evaluated chunks back into batches. An input that is one of our own
 //! in-process operators hands its chunks over instead of frames
-//! ([`crate::extension_plan::SeriesExecutionPlan`]), which is the same chunks with no round trip
-//! through a batch. The decision is per input and taken by asking the input
-//! ([`crate::extension_plan::series_execution_plan`]): one source can be read in process while
-//! another is decoded from its frames, because each input is either one of ours or it is not. Every
-//! content a native input publishes goes the same way, aggregate state included: a state row is
-//! handed over as the row it is, not left on a frame path of its own.
+//! ([`crate::extension_plan::series_execution::SeriesExecutionPlan`]), which is the same chunks
+//! with no round trip through a batch. The decision is per input and taken by asking the input
+//! ([`crate::extension_plan::series_execution::series_execution_plan`]): one source can be read
+//! in process while another is decoded from its frames, because each input is either one of ours
+//! or it is not. Every content a native input publishes goes the same way, aggregate state
+//! included: a state row is handed over as the row it is, not left on a frame path of its own.
 //!
 //! Both halves show their own compiled tree in `EXPLAIN`, rendered by [`NativeTree`]'s display.
 //! The logical node shows its tree without metrics; the physical node includes each tree node's
@@ -44,7 +44,6 @@
 //! batch arrives: a tree the native runtime does not execute, a frame whose schema the tree's input
 //! was not compiled against, or an output schema the conversion cannot classify.
 
-use std::any::Any;
 use std::cmp::Ordering;
 use std::fmt::{self, Formatter};
 use std::hash::{Hash, Hasher};
@@ -790,10 +789,6 @@ impl FusedSeries {
         } else {
             self.output_tags()?
         };
-        let evaluated = inputs.iter().any(|(input, _, _)| {
-            SeriesFrameDeclaration::parse(input.schema().as_ref())
-                .is_ok_and(|declaration| declaration.content() == FrameContent::Evaluated)
-        });
         let locality = execution_locality(self.tree.root(), self.canonical_producer);
         let state_group = state_routing(self.tree.root());
         let normalize = matches!(locality, InputLocality::SinglePartition);
@@ -821,16 +816,6 @@ impl FusedSeries {
                 |target| target.max(1),
             )
         });
-        let window_sources = if evaluated
-            && !normalize
-            && inputs
-                .iter()
-                .any(|(input, _, _)| input.properties().partitioning.partition_count() > 1)
-        {
-            partitioned_window_sources(self.tree.root())?
-        } else {
-            Vec::new()
-        };
         // Validate every declared frame and ordering before inserting any exchanges.
         let inputs = inputs
             .into_iter()
@@ -927,23 +912,17 @@ impl FusedSeries {
                     // One partition is what a global tree needs; a router over one already there
                     // would change nothing.
                     (count != required).then_some(SeriesRouting::CanonicalLabels)
-                } else if let Some(routing) = matching_policy
-                    .as_ref()
-                    .map(|policy| SeriesRouting::Matching(policy.clone()))
-                    .filter(|routing| required > 1 && !routes_as(input.as_ref(), required, routing))
-                {
+                } else {
                     // Either there is no router yet or the one there routes by another key. The
                     // second case re-routes what the first produced: a router's output is plain
                     // partitions, so another one above it is a legitimate shuffle rather than a
                     // no-op, and refusing the query would be worse than paying for the move.
-                    Some(routing)
-                } else if window_sources.contains(&index)
-                    && !(count == 1 && actual_ordering == SeriesOrdering::Contiguous)
-                    && input.downcast_ref::<SeriesRepartitionExec>().is_none()
-                {
-                    Some(SeriesRouting::CanonicalLabels)
-                } else {
-                    None
+                    matching_policy
+                        .as_ref()
+                        .map(|policy| SeriesRouting::Matching(policy.clone()))
+                        .filter(|routing| {
+                            required > 1 && !routes_as(input.as_ref(), required, routing)
+                        })
                 };
                 Ok(match routing {
                     Some(routing) => (
@@ -1696,34 +1675,6 @@ fn validate_binding(
         ));
     }
     Ok(())
-}
-
-/// Sources whose evaluated series must be kept together for partitioned windows.
-fn partitioned_window_sources(node: &NativeNode) -> DataFusionResult<Vec<usize>> {
-    fn visit(node: &NativeNode, sources: &mut Vec<usize>) -> DataFusionResult<()> {
-        // A subquery window reads an evaluated input, whose fragments belong to one series
-        // wherever they were produced, so it needs no owner of its own. A raw window anywhere
-        // below it still does, so the walk continues into the input either way.
-        if let NativeExpr::Window { input, op } = &node.expr
-            && op.input_grid.is_none()
-        {
-            let NativeExpr::Input(bound) = &input.expr else {
-                return Err(DataFusionError::Plan(
-                    "partitioned FusedSeries windows require a direct Input under Window".into(),
-                ));
-            };
-            if !sources.contains(&bound.source_index) {
-                sources.push(bound.source_index);
-            }
-        }
-        for child in node.expr.children() {
-            visit(child, sources)?;
-        }
-        Ok(())
-    }
-    let mut sources = Vec::new();
-    visit(node, &mut sources)?;
-    Ok(sources)
 }
 
 fn ordering_satisfies(producer: SeriesOrdering, required: SeriesOrdering) -> bool {
@@ -2511,18 +2462,6 @@ impl FusedSeriesExec {
         let partition_count = inputs.first().map_or(1, |(input, _, _)| {
             input.properties().partitioning.partition_count()
         });
-        let window_sources = if raw_schemas.iter().any(|schema| schema.eval_grid.is_some())
-            && inputs
-                .iter()
-                .any(|(input, _, _)| input.properties().partitioning.partition_count() > 1)
-        {
-            partitioned_window_sources(tree.root())?
-                .into_iter()
-                .filter(|&index| raw_schemas[index].eval_grid.is_some())
-                .collect()
-        } else {
-            Vec::new()
-        };
         for (index, (input, label_source, ordering)) in inputs.iter().enumerate() {
             let count = input.properties().partitioning.partition_count();
             if count == 0 {
@@ -2567,14 +2506,6 @@ impl FusedSeriesExec {
             {
                 return Err(DataFusionError::Plan(format!(
                     "FusedSeries matching-local input {index} requires a direct matching-key SeriesRepartitionExec with {count} outputs"
-                )));
-            }
-            if window_sources.contains(&index)
-                && count > 1
-                && input.downcast_ref::<SeriesRepartitionExec>().is_none()
-            {
-                return Err(DataFusionError::Plan(format!(
-                    "FusedSeries partitioned window input {index} requires a direct SeriesRepartitionExec owner router"
                 )));
             }
             let declaration = SeriesFrameDeclaration::parse(input.schema().as_ref())
@@ -2859,10 +2790,6 @@ impl ExecutionPlan for FusedSeriesExec {
 }
 
 impl SeriesExecutionPlan for FusedSeriesExec {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     /// One partition's tree, handed over as the chunks a native consumer reads.
     ///
     /// The same execution the frame entry point runs, without the encode: the evaluated values the

@@ -76,6 +76,8 @@ pub mod region_hook;
 #[cfg(test)]
 mod row_selector_test;
 #[cfg(test)]
+mod scan_bounds_test;
+#[cfg(test)]
 mod scan_corrupt;
 #[cfg(test)]
 mod scan_test;
@@ -146,9 +148,10 @@ use store_api::metric_engine_consts::{
 };
 use store_api::region_engine::{
     BatchPutResponse, BatchResponses, MitoCopyRegionFromRequest, MitoCopyRegionFromResponse,
-    RegionEngine, RegionManifestInfo, RegionRole, RegionScannerRef, RegionStatistic,
-    RemapManifestsRequest, RemapManifestsResponse, SetRegionRoleStateResponse,
-    SettableRegionRoleState, SyncRegionFromRequest, SyncRegionFromResponse,
+    RegionEngine, RegionManifestInfo, RegionRole, RegionScanBoundsOutcome, RegionScanBoundsRequest,
+    RegionScannerRef, RegionStatistic, RemapManifestsRequest, RemapManifestsResponse,
+    SetRegionRoleStateResponse, SettableRegionRoleState, SyncRegionFromRequest,
+    SyncRegionFromResponse,
 };
 use store_api::region_info::RegionInfoEntry;
 use store_api::region_request::{
@@ -188,9 +191,11 @@ use crate::region::options::{RegionOptions, parse_wal_options};
 use crate::region::{MitoRegion, MitoRegionRef, RegionMetadataLoader, RegionRoleState};
 use crate::request::{RegionEditKind, RegionEditRequest, WorkerRequest};
 use crate::sst::FormatType;
-use crate::sst::file::{FileMeta, RegionFileId, RegionIndexId};
+use crate::sst::file::{FileFormat, FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::file_ref::FileReferenceManagerRef;
+use crate::sst::index::handler::IndexKindProviderRef;
 use crate::sst::index::intermediate::IntermediateManager;
+use crate::sst::index::kind::{ExtensionIndexKind, IndexKind};
 use crate::sst::index::puffin_manager::PuffinManagerFactory;
 use crate::sst::index::sketch_reader::SketchReadHandlerRef;
 use crate::sst::location::region_dir_from_table_dir;
@@ -262,6 +267,7 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
         // so the engine (and thus the GC worker) can fire `on_region_gc`.
         let region_hook = self.plugins.get::<RegionHookRef>();
         let sketch_read_handler = self.plugins.get::<SketchReadHandlerRef>();
+        let index_provider = self.plugins.get::<IndexKindProviderRef>();
         let workers = WorkerGroup::start(
             self.data_home,
             config.clone(),
@@ -299,6 +305,7 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
             scan_memory_tracker,
             region_hook,
             sketch_read_handler,
+            index_provider,
             heartbeat_request: Arc::new(Notify::new()),
             #[cfg(feature = "enterprise")]
             extension_range_provider_factory: None,
@@ -369,6 +376,16 @@ impl MitoEngine {
 
     pub fn mito_config(&self) -> &MitoConfig {
         &self.inner.config
+    }
+
+    /// Returns whether the configured writer provides this extension index.
+    pub fn supports_extension_index(&self, kind: ExtensionIndexKind) -> bool {
+        self.inner.index_provider.as_ref().is_some_and(|provider| {
+            provider
+                .handlers()
+                .iter()
+                .any(|handler| handler.kinds().contains(&IndexKind::Extension(kind)))
+        })
     }
 
     pub fn cache_manager(&self) -> CacheManagerRef {
@@ -734,6 +751,73 @@ impl MitoEngine {
         let edit = RegionEdit {
             files_to_add: vec![samples.into()],
             series_indexes_to_add: vec![series_index.into()],
+            ..Default::default()
+        };
+        self.ingest_edit(region_id, edit, partition_expr_version)
+            .await
+    }
+
+    /// Atomically ingests sample files under a single series index.
+    /// The index time range must contain every sample range and may be wider.
+    /// The caller supplies exact index coverage and retries with the same file IDs.
+    /// As with paired ingestion, the worker skips visible samples by ID. If all
+    /// samples are visible or the list is empty, the index is left unchanged.
+    /// A stale partition expression version has the same error and retry hint as [Self::ingest_ssts].
+    pub async fn ingest_narthex_group(
+        &self,
+        region_id: RegionId,
+        samples: Vec<FileMeta>,
+        index: FileMeta,
+        partition_expr_version: u64,
+    ) -> Result<()> {
+        let invalid = |reason: String| InvalidRequestSnafu { region_id, reason };
+        ensure!(
+            matches!(index.format, FileFormat::NarthexSeriesIndex(_)),
+            invalid(format!(
+                "File {} is not a Narthex series index",
+                index.file_id
+            ))
+        );
+
+        let mut ids = HashSet::with_capacity(samples.len() + 1);
+        for file in std::iter::once(&index).chain(&samples) {
+            let id = file.file_id;
+            ensure!(
+                file.region_id == region_id,
+                invalid(format!("File {id} belongs to region {}", file.region_id))
+            );
+            ensure!(
+                ids.insert(id),
+                invalid(format!("Duplicate file ID {id} in Narthex group"))
+            );
+            ensure!(
+                file.time_range.0 <= file.time_range.1,
+                invalid(format!(
+                    "File {id} has reversed time range {:?}",
+                    file.time_range
+                ))
+            );
+        }
+        for sample in &samples {
+            ensure!(
+                matches!(sample.format, FileFormat::NarthexSamples(_)),
+                invalid(format!(
+                    "File {} is not a Narthex sample file",
+                    sample.file_id
+                ))
+            );
+            ensure!(
+                index.time_range.0 <= sample.time_range.0
+                    && sample.time_range.1 <= index.time_range.1,
+                invalid(format!(
+                    "Sample file {} range {:?} falls outside index {} range {:?}",
+                    sample.file_id, sample.time_range, index.file_id, index.time_range
+                ))
+            );
+        }
+        let edit = RegionEdit {
+            files_to_add: samples.into_iter().map(Into::into).collect(),
+            series_indexes_to_add: vec![index.into()],
             ..Default::default()
         };
         self.ingest_edit(region_id, edit, partition_expr_version)
@@ -1187,6 +1271,7 @@ struct EngineInner {
     /// to fire [`RegionHook::on_region_gc`].
     region_hook: Option<RegionHookRef>,
     sketch_read_handler: Option<SketchReadHandlerRef>,
+    index_provider: Option<IndexKindProviderRef>,
     /// Asks the heartbeat task of the node to send a heartbeat now, see
     /// [MitoEngine::heartbeat_request].
     heartbeat_request: Arc<Notify>,
@@ -1783,6 +1868,32 @@ impl EngineInner {
         Ok(scan_region)
     }
 
+    async fn scan_bounds(
+        &self,
+        region_id: RegionId,
+        request: &RegionScanBoundsRequest,
+    ) -> RegionScanBoundsOutcome {
+        let Some(region) = self.workers.get_region(region_id) else {
+            return RegionScanBoundsOutcome::default();
+        };
+        #[cfg(feature = "enterprise")]
+        let has_extension_range_provider = self.extension_range_provider_factory.is_some();
+        #[cfg(not(feature = "enterprise"))]
+        let has_extension_range_provider = false;
+        let version_data = region.version_control.current();
+        if version_data.is_dropped {
+            return RegionScanBoundsOutcome::default();
+        }
+        let cache_strategy = CacheStrategy::EnableAll(self.workers.cache_manager());
+        crate::read::scan_region::bounds::scan_version_bounds(
+            &version_data.version,
+            &cache_strategy,
+            has_extension_range_provider,
+            request,
+        )
+        .await
+    }
+
     #[cfg(feature = "enterprise")]
     fn maybe_fill_extension_range_provider(
         &self,
@@ -2154,6 +2265,14 @@ impl RegionEngine for MitoEngine {
             .map_err(BoxedError::new)
     }
 
+    async fn scan_bounds(
+        &self,
+        region_id: RegionId,
+        request: &RegionScanBoundsRequest,
+    ) -> Result<RegionScanBoundsOutcome, BoxedError> {
+        Ok(self.inner.scan_bounds(region_id, request).await)
+    }
+
     fn query_memory_tracker(&self) -> Option<QueryMemoryTracker> {
         (self.inner.config.scan_memory_mode == ScanMemoryMode::Extended)
             .then(|| self.inner.scan_memory_tracker.clone())
@@ -2439,6 +2558,7 @@ impl MitoEngine {
                 scan_memory_tracker,
                 region_hook: None,
                 sketch_read_handler: None,
+                index_provider: None,
                 heartbeat_request: Arc::new(Notify::new()),
                 #[cfg(feature = "enterprise")]
                 extension_range_provider_factory: None,

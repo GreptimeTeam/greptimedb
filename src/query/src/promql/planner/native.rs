@@ -1319,9 +1319,8 @@ impl PromPlanner {
             // machine keeps the whole tree.
             //
             // The composition is offered once either way: it plans the operands below it itself.
-            let composes_first = self.native_fused
-                && query_engine_state.with_dist_planner()
-                && subtree_aggregate_operands(prom_expr);
+            let composes_first =
+                query_engine_state.with_dist_planner() && subtree_aggregate_operands(prom_expr);
             let mut composed_decline = None;
             if composes_first {
                 let composed = self
@@ -1371,10 +1370,7 @@ impl PromPlanner {
         format: FusedOutputFormat,
     ) -> Result<Option<NativePlanned>> {
         // No decline recorded: the whole-expression attempt already recorded the cause.
-        if !self.native_fused
-            || self.ctx.start != self.ctx.stmt_start
-            || self.ctx.end != self.ctx.stmt_end
-        {
+        if self.ctx.start != self.ctx.stmt_start || self.ctx.end != self.ctx.stmt_end {
             return Ok(None);
         }
         let mut inner = expr;
@@ -1650,9 +1646,6 @@ impl PromPlanner {
         query_engine_state: &QueryEngineState,
         format: FusedOutputFormat,
     ) -> Result<Option<NativePlanned>> {
-        if !self.native_fused {
-            return Ok(declined("native_route_not_requested"));
-        }
         // The whole expression, even when a subquery root compiles only its inner one.
         let expression = prom_expr.to_string();
         // A matrix root is planned only as an instant-query subquery, on its child grid. A range

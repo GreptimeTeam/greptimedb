@@ -26,7 +26,6 @@
 //! scan partition is re-labelled independently, keeping its place in the partition layout and
 //! each series contiguous within its scan partition.
 
-use std::any::Any;
 use std::fmt::{self, Formatter};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -58,7 +57,7 @@ use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::{
     FrameContent, FrameLabelMode, LabelDecodeSpec, SeriesFrameDeclaration,
 };
-use datatypes::series::raw::RawSeriesChunk;
+use datatypes::series::raw::{RawSeriesChunk, SeriesIdentity};
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
 use datatypes::value::Value;
 use futures::{Stream, StreamExt};
@@ -420,6 +419,7 @@ impl UserDefinedLogicalNodeCore for RawSeriesSource {
 /// one the scan states, because the node fixed its schema at plan time and cannot repeat the scan's
 /// promise.
 struct DeclaredSeries {
+    identity: datatypes::series::frame::SeriesIdentityEncoding,
     /// The chunks this node hands over in process.
     chunks: SendableSeriesStream,
     /// The raw schema every chunk of that stream is bound to.
@@ -453,6 +453,9 @@ impl Stream for DeclaredSeries {
 }
 
 impl RawSeriesStream for DeclaredSeries {
+    fn identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        self.identity
+    }
     fn schema(&self) -> &Arc<SeriesSchema> {
         &self.schema
     }
@@ -515,8 +518,9 @@ pub(super) fn typed_scan_chunks(
     ))
 }
 
-/// Restores each chunk's metric name from the reserved table id in its primary key, whether the
-/// metric key is sparse or dense, before downstream label-set merging can see the names.
+/// Restores each chunk's metric name from the table id its identity carries: a Narthex
+/// `(table_id, tsid)` identity directly, or the reserved table id in a sparse or dense metric
+/// primary key, before downstream label-set merging can see the names.
 fn restore_bound_names(
     chunks: SendableRawSeriesStream,
     bindings: Arc<[(u32, Arc<str>)]>,
@@ -577,8 +581,12 @@ fn restore_chunk_bound_name(
     dense: &DensePrimaryKeyCodec,
     sparse: &SparsePrimaryKeyCodec,
 ) -> std::result::Result<(), BoxedError> {
-    let table_id =
-        metric_series_table_id(&chunk.primary_key, dense, sparse).map_err(BoxedError::new)?;
+    let table_id = match &chunk.identity {
+        SeriesIdentity::PrimaryKey(key) => {
+            metric_series_table_id(key, dense, sparse).map_err(BoxedError::new)?
+        }
+        SeriesIdentity::Metric(id) => id.table_id,
+    };
     let Ok(index) = bindings.binary_search_by_key(&table_id, |(id, _)| *id) else {
         return Err(BoxedError::new(
             InvalidSeriesSnafu {
@@ -666,7 +674,9 @@ fn pass_through_frame(
     // after it was decoded and re-encoded.
     let canonical =
         frame_schema_with(series_schema, FrameLabelMode::Explicit, None, ordering).ok()?;
-    (*canonical == **child).then(|| Arc::clone(child))
+    (*datatypes::series::frame::SeriesIdentityEncoding::from_schema(child).declare(canonical)
+        == **child)
+        .then(|| Arc::clone(child))
 }
 
 impl RawSeriesSourceExec {
@@ -696,7 +706,9 @@ impl RawSeriesSourceExec {
             Some(Arc::clone(&series_schema)),
         )?;
         let published_frame =
-            frame_schema_with(&series_schema, FrameLabelMode::Explicit, None, ordering)?;
+            datatypes::series::frame::SeriesIdentityEncoding::from_schema(&input.schema()).declare(
+                frame_schema_with(&series_schema, FrameLabelMode::Explicit, None, ordering)?,
+            );
         // That preflight is all this node validates before it runs; a child that already writes
         // this node's frame then needs nothing but a re-declaration per batch. A restoring node
         // must decode and repack so the names it changes reach the stream.
@@ -858,6 +870,9 @@ impl ExecutionPlan for RawSeriesSourceExec {
         // time driver, so the packer may hold a partially filled batch across a pending period.
         pack_raw_series_with(
             Box::pin(DeclaredSeries {
+                identity: datatypes::series::frame::SeriesIdentityEncoding::from_schema(
+                    &self.frame_schema,
+                ),
                 chunks: self.execute_series(partition, context)?,
                 schema: Arc::clone(&self.series_schema),
                 ordering: self.ordering,
@@ -868,10 +883,6 @@ impl ExecutionPlan for RawSeriesSourceExec {
 }
 
 impl SeriesExecutionPlan for RawSeriesSourceExec {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     /// Hands over validated raw chunks with complete labels. Frame inputs use the same label
     /// materialization after decoding.
     fn execute_series(
@@ -924,6 +935,7 @@ pub(crate) mod tests {
         LABEL_DECODE_VERSION, LabelDecodeColumn, LabelDecodeEncoding, LabelDecodeTag,
         pack_raw_series_chunk,
     };
+    use datatypes::series::raw::MetricSeriesId;
     use datatypes::series::raw::RawTimestamps;
     use datatypes::series::samples::{Samples, SeriesFields};
     use datatypes::series::time::{EvalGrid, GridSpec};
@@ -1054,7 +1066,10 @@ pub(crate) mod tests {
             first.metric.as_ref().and_then(|metric| metric.name()),
             Some("legacy_dense_a")
         );
-        assert_eq!(first.primary_key.as_slice(), dense.as_slice());
+        assert_eq!(
+            first.identity.primary_key().unwrap().as_slice(),
+            dense.as_slice()
+        );
         let second = restored.next().await.unwrap().unwrap();
         let SeriesChunk::Raw(second) = second.into_parts().0 else {
             panic!("expected raw series");
@@ -1063,7 +1078,31 @@ pub(crate) mod tests {
             second.metric.as_ref().and_then(|metric| metric.name()),
             Some("legacy_dense_b")
         );
-        assert_eq!(second.primary_key.as_slice(), sparse.as_slice());
+        assert_eq!(
+            second.identity.primary_key().unwrap().as_slice(),
+            sparse.as_slice()
+        );
+        assert!(restored.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn restore_bound_names_reads_metric_identities() {
+        let bindings: Arc<[(u32, Arc<str>)]> = Arc::from([(1025, Arc::from("narthex_metric"))]);
+        let identity = SeriesIdentity::Metric(MetricSeriesId {
+            table_id: 1025,
+            tsid: 42,
+        });
+        let mut restored = restore_bound_names(identified_chunks(vec![identity.clone()]), bindings);
+
+        let first = restored.next().await.unwrap().unwrap();
+        let SeriesChunk::Raw(first) = first.into_parts().0 else {
+            panic!("expected raw series");
+        };
+        assert_eq!(
+            first.metric.as_ref().and_then(|metric| metric.name()),
+            Some("narthex_metric")
+        );
+        assert_eq!(first.identity, identity);
         assert!(restored.next().await.is_none());
     }
 
@@ -1543,13 +1582,13 @@ pub(crate) mod tests {
         bytes
     }
 
-    /// A raw-series stream of explicit-label chunks carrying `keys` as primary keys.
-    fn bound_chunks(keys: Vec<Vec<u8>>) -> SendableRawSeriesStream {
-        let chunks: Vec<RawSeriesChunk> = keys
+    /// A raw-series stream of explicit-label chunks carrying `identities`.
+    fn identified_chunks(identities: Vec<SeriesIdentity>) -> SendableRawSeriesStream {
+        let chunks: Vec<RawSeriesChunk> = identities
             .into_iter()
-            .map(|key| {
+            .map(|identity| {
                 let mut chunk = fixture_chunk(Some(labels_of("a")));
-                chunk.primary_key = Buffer::from(key);
+                chunk.identity = identity;
                 chunk
             })
             .collect();
@@ -1560,6 +1599,15 @@ pub(crate) mod tests {
             ordering: SeriesOrdering::Contiguous,
             chunks,
         })
+    }
+
+    /// A raw-series stream of explicit-label chunks carrying `keys` as primary keys.
+    fn bound_chunks(keys: Vec<Vec<u8>>) -> SendableRawSeriesStream {
+        identified_chunks(
+            keys.into_iter()
+                .map(|key| SeriesIdentity::PrimaryKey(Buffer::from(key)))
+                .collect(),
+        )
     }
 
     /// The frame this node publishes for `fields`.
