@@ -31,15 +31,16 @@ use snafu::ensure;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::{
     MetadataAggrStats, PartitionRange, PrepareRequest, QueryScanContext, RegionScanner,
-    RegionScannerRef, ScannerProperties, StatisticsSplit, TermSelection,
+    RegionScannerRef, ScannerProperties, StatisticsSplit, TableScanProgress, TermSelection,
 };
 use store_api::storage::TimeSeriesRowSelector;
 use tokio::sync::Semaphore;
 
 use crate::error::{PartitionOutOfRangeSnafu, Result, TooManyFilesToReadSnafu};
-use crate::metrics::SCAN_MAX_CONCURRENT_FILES;
+use crate::metrics::{READ_SST_COUNT, SCAN_MAX_CONCURRENT_FILES};
 use crate::read::flat_dedup::{FlatDedupReader, FlatLastNonNull, FlatLastRow};
 use crate::read::flat_merge::FlatMergeReader;
+use crate::read::key_order::{KeyOrderedRanges, last_table};
 use crate::read::last_row::FlatLastRowReader;
 use crate::read::pruner::{PartitionPruner, Pruner};
 use crate::read::range::RangeMeta;
@@ -97,6 +98,17 @@ impl SeqScan {
     /// If `input.compaction` is true, the scanner will not attempt to split ranges.
     pub(crate) fn new(input: ScanInput) -> Self {
         Self::with_stream_ctx(StreamContext::seq_scan_ctx(input))
+    }
+
+    /// Creates a new [SeqScan] that numbers its ranges in key order.
+    pub(crate) fn with_key_ordered_ranges(input: ScanInput, order: KeyOrderedRanges) -> Self {
+        let query_start = input.query_start.unwrap_or_else(Instant::now);
+        READ_SST_COUNT.observe(input.num_files() as f64);
+        let mut scan =
+            Self::with_stream_ctx(StreamContext::with_ranges(input, order.ranges, query_start));
+        let progress = Arc::new(TableScanProgress::new(order.first_tables));
+        scan.properties = scan.properties.with_table_progress(Some(progress));
+        scan
     }
 
     fn with_stream_ctx(mut stream_ctx: StreamContext) -> Self {
@@ -235,18 +247,14 @@ impl SeqScan {
         debug_assert_eq!(1, self.properties.partitions.len());
         let partition_ranges = &self.properties.partitions[0];
 
-        if let Some(preparation) = &self.narthex_preparation {
-            let source = preparation
-                .prepare_batches(
-                    self.stream_ctx.clone(),
-                    partition_ranges.clone(),
-                    part_metrics,
-                    QueryScanContext::default().memory_pool,
-                )
-                .await?;
-            return source.read_batches(
-                0..store_api::region_engine::PreparedSeriesSource::num_series(source.as_ref()),
-            );
+        if self.stream_ctx.input.requires_narthex_preparation() {
+            return crate::read::series_scan::prepared::compact_samples(
+                &self.stream_ctx,
+                partition_ranges,
+                &part_metrics,
+                QueryScanContext::default().memory_pool,
+            )
+            .await;
         }
 
         let reader = Self::merge_all_flat_ranges_for_compaction(
@@ -573,6 +581,7 @@ impl SeqScan {
         let partition_ranges = self.properties.partitions[partition].clone();
         let compaction = self.stream_ctx.input.compaction;
         let file_scan_semaphore = if compaction { None } else { semaphore.clone() };
+        let table_progress = self.properties.table_progress().cloned();
         let pruner = self.pruner.clone();
         // Initializes ref counts for the pruner.
         // If we call scan_batch_in_partition() multiple times but don't read all batches from the stream,
@@ -594,7 +603,8 @@ impl SeqScan {
             let mut fetch_start = Instant::now();
 
             // Scans each part.
-            for part_range in partition_ranges {
+            for (index, part_range) in partition_ranges.iter().copied().enumerate() {
+                let next_range = partition_ranges.get(index + 1).map(|range| range.identifier);
                 let (mut reader, _) = Self::build_flat_partition_range_read(
                     &stream_ctx,
                     &part_range,
@@ -625,6 +635,12 @@ impl SeqScan {
                     if record_batch.num_rows() == 0 {
                         fetch_start = Instant::now();
                         continue;
+                    }
+
+                    if let Some(progress) = &table_progress
+                        && let Some(table) = last_table(&record_batch)
+                    {
+                        progress.advance(partition, table, next_range);
                     }
 
                     let yield_start = Instant::now();

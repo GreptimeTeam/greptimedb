@@ -56,6 +56,10 @@ pub const RELATIONAL_ENGINE_NAME: &str = "relational";
 /// ```
 pub const PHYSICAL_TABLE_METADATA_KEY: &str = "physical_metric_table";
 
+/// Internal CREATE request marker for KLL on newly generated metric identity columns.
+/// Not a table option. The metric engine consumes it before creating the data region.
+pub const METRIC_INTERNAL_KLL_KEY: &str = "__metric_internal_kll";
+
 /// Metadata key present in the `CREATE TABLE ... WITH ()` clause. This key is
 /// used to identify a logical table and associate it with a corresponding physical
 /// table . E.g.:

@@ -803,7 +803,9 @@ mod tests {
         use datafusion_common::ScalarValue;
         use datatypes::schema::ColumnDefaultConstraint;
 
-        use crate::manifest::action::{RegionMetaAction, RegionMetaActionList, RemovedFile};
+        use crate::manifest::action::{
+            RegionMetaAction, RegionMetaActionList, RemapStagingBlob, RemovedFile,
+        };
 
         let source = RegionId::new(23, 33);
         let child = RegionId::new(23, 34);
@@ -870,6 +872,42 @@ mod tests {
             assert!(target.files.is_empty());
             assert!(target.series_indexes.is_empty());
         }
+        let key = RemapStagingBlob::blob_key(source);
+        let shared = RemapStagingBlob::from_split(&source_manifest, &target_manifests).unwrap();
+        let bytes = crate::manifest::codec::encode(&shared).unwrap();
+        let shared = RemapStagingBlob::decode_staged(&key, &bytes).unwrap();
+        assert_eq!(shared.files.len(), source_manifest.files.len());
+        for file in &shared.files {
+            assert_eq!(file, &source_manifest.files[&file.file_id]);
+        }
+        assert_eq!(
+            shared.series_indexes.len(),
+            source_manifest.series_indexes.len()
+        );
+        for index in &shared.series_indexes {
+            assert_eq!(index, &source_manifest.series_indexes[&index.file_id]);
+        }
+        for (id, target) in &expected {
+            assert_eq!(
+                Some(&shared.partition_exprs[id]),
+                target.metadata.partition_expr.as_ref()
+            );
+        }
+        let wrong_target = RegionId::new(23, 35);
+        let expr = shared.partition_exprs[&child].clone();
+        for id in [wrong_target, source] {
+            let other = RemapStagingBlob::decode_staged(&key, &bytes).unwrap();
+            assert!(matches!(
+                other.into_region_edit(id, &expr),
+                Err(Error::StagingPartitionExprMismatch { .. })
+            ));
+        }
+        let imported = shared.into_region_edit(child, &expr).unwrap();
+        assert_eq!(imported.files_to_add.len(), source_manifest.files.len());
+        assert_eq!(
+            imported.series_indexes_to_add.len(),
+            source_manifest.series_indexes.len()
+        );
         let blobs = source_manifest
             .encode_shared_files(target_manifests)
             .unwrap();

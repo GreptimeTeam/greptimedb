@@ -813,7 +813,7 @@ pub async fn log_ingester(
 }
 
 #[derive(Debug, EnumIter)]
-enum EventPayloadResolverInner {
+enum EventPayloadResolver {
     Json,
     /// `application/x-json-stream`: concatenated JSON values without any
     /// separator between them, e.g. `{"a":1}{"b":2}` (the `json_stream`
@@ -823,31 +823,31 @@ enum EventPayloadResolverInner {
     Text,
 }
 
-impl Display for EventPayloadResolverInner {
+impl Display for EventPayloadResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            EventPayloadResolverInner::Json => write!(f, "{}", *JSON_CONTENT_TYPE),
-            EventPayloadResolverInner::JsonStream => write!(f, "{}", *JSON_STREAM_CONTENT_TYPE),
-            EventPayloadResolverInner::Ndjson => write!(f, "{}", *NDJSON_CONTENT_TYPE),
-            EventPayloadResolverInner::Text => write!(f, "{}", *TEXT_CONTENT_TYPE),
+            EventPayloadResolver::Json => write!(f, "{}", *JSON_CONTENT_TYPE),
+            EventPayloadResolver::JsonStream => write!(f, "{}", *JSON_STREAM_CONTENT_TYPE),
+            EventPayloadResolver::Ndjson => write!(f, "{}", *NDJSON_CONTENT_TYPE),
+            EventPayloadResolver::Text => write!(f, "{}", *TEXT_CONTENT_TYPE),
         }
     }
 }
 
-impl TryFrom<&ContentType> for EventPayloadResolverInner {
+impl TryFrom<&ContentType> for EventPayloadResolver {
     type Error = Error;
 
     fn try_from(content_type: &ContentType) -> Result<Self> {
         let mime: mime_guess::Mime = content_type.clone().into();
         match (mime.type_(), mime.subtype()) {
-            (mime::APPLICATION, mime::JSON) => Ok(EventPayloadResolverInner::Json),
+            (mime::APPLICATION, mime::JSON) => Ok(EventPayloadResolver::Json),
             (mime::APPLICATION, subtype) if subtype == CONTENT_TYPE_JSON_STREAM_SUBTYPE_STR => {
-                Ok(EventPayloadResolverInner::JsonStream)
+                Ok(EventPayloadResolver::JsonStream)
             }
             (mime::APPLICATION, subtype) if subtype == CONTENT_TYPE_NDJSON_SUBTYPE_STR => {
-                Ok(EventPayloadResolverInner::Ndjson)
+                Ok(EventPayloadResolver::Ndjson)
             }
-            (mime::TEXT, mime::PLAIN) => Ok(EventPayloadResolverInner::Text),
+            (mime::TEXT, mime::PLAIN) => Ok(EventPayloadResolver::Text),
             _ => InvalidParameterSnafu {
                 reason: format!(
                     "invalid content type: {}, expected: one of {}",
@@ -860,44 +860,23 @@ impl TryFrom<&ContentType> for EventPayloadResolverInner {
     }
 }
 
-#[derive(Debug)]
-struct EventPayloadResolver<'a> {
-    inner: EventPayloadResolverInner,
-    /// The content type of the payload.
-    /// keep it for logging original content type
-    #[allow(dead_code)]
-    content_type: &'a ContentType,
-}
-
-impl EventPayloadResolver<'_> {
+impl EventPayloadResolver {
     pub(super) fn support_content_type_list() -> Vec<String> {
-        EventPayloadResolverInner::iter()
+        EventPayloadResolver::iter()
             .map(|x| x.to_string())
             .collect()
     }
 }
 
-impl<'a> TryFrom<&'a ContentType> for EventPayloadResolver<'a> {
-    type Error = Error;
-
-    fn try_from(content_type: &'a ContentType) -> Result<Self> {
-        let inner = EventPayloadResolverInner::try_from(content_type)?;
-        Ok(EventPayloadResolver {
-            inner,
-            content_type,
-        })
-    }
-}
-
-impl EventPayloadResolver<'_> {
+impl EventPayloadResolver {
     fn parse_payload(
         &self,
         payload: Bytes,
         ignore_errors: bool,
         utf8_retries: &IntCounterVec,
     ) -> Result<Vec<VrlValue>> {
-        match self.inner {
-            EventPayloadResolverInner::Json | EventPayloadResolverInner::JsonStream => {
+        match self {
+            EventPayloadResolver::Json | EventPayloadResolver::JsonStream => {
                 // Detect UTF-8 failures even when ignore_errors would discard them.
                 let mut saw_invalid_utf8 = false;
                 let result = transform_ndjson_array_factory(
@@ -917,7 +896,7 @@ impl EventPayloadResolver<'_> {
                 if saw_invalid_utf8 && let Cow::Owned(text) = String::from_utf8_lossy(&payload) {
                     // Release partially parsed records before retrying the entire payload.
                     drop(result);
-                    let format = if matches!(self.inner, EventPayloadResolverInner::Json) {
+                    let format = if matches!(self, EventPayloadResolver::Json) {
                         "json"
                     } else {
                         "json_stream"
@@ -930,7 +909,7 @@ impl EventPayloadResolver<'_> {
                 }
                 result
             }
-            EventPayloadResolverInner::Ndjson => {
+            EventPayloadResolver::Ndjson => {
                 let mut result = Vec::with_capacity(1000);
                 let mut buffer = Buffers::new(1000);
                 let mut remaining = payload.as_ref();
@@ -984,7 +963,7 @@ impl EventPayloadResolver<'_> {
                 }
                 Ok(result)
             }
-            EventPayloadResolverInner::Text => {
+            EventPayloadResolver::Text => {
                 let result = payload
                     .lines()
                     .filter_map(|line| line.ok().filter(|line| !line.is_empty()))

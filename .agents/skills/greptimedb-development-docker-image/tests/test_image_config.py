@@ -24,6 +24,7 @@ from pathlib import Path
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
+collect_context = importlib.import_module("collect_context")
 image_config = importlib.import_module("image_config")
 
 
@@ -34,6 +35,84 @@ class ImageConfigTest(unittest.TestCase):
     def test_parse_supported_bounded_dotenv(self):
         text = """\n# comment\n export IMAGE_REGISTRY = \"registry.example.com/team\" # note\nIMAGE_REPOSITORY='greptime-dev'\nIMAGE_TAG=dev-001 # safe comment\nOTHER=$HOME\n"""
         self.assertEqual(image_config.parse_env(text), VALUES)
+
+    def test_platform_preference_survives_tag_update(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env"
+            preference = 'export IMAGE_PLATFORM="linux/amd64" # cluster\n'
+            path.write_text(preference + "IMAGE_TAG=old\n")
+            image_config.update_env(path, VALUES)
+            self.assertTrue(path.read_text().startswith(preference))
+            self.assertEqual(image_config.parse_env_file(path), dict(VALUES, IMAGE_PLATFORM="linux/amd64"))
+
+    def test_platform_precedence(self):
+        amd, arm = "linux/amd64", "linux/arm64"
+        for requested, configured, server, expected in [
+            (arm, amd, amd, arm),
+            (None, amd, arm, amd),
+            (None, None, arm, arm),
+            (None, "", None, amd),
+            (None, None, "unknown", amd),
+        ]:
+            with self.subTest(requested=requested, configured=configured, server=server):
+                self.assertEqual(collect_context.resolve_platform(requested, configured, server), expected)
+        with self.assertRaisesRegex(RuntimeError, "IMAGE_PLATFORM"):
+            collect_context.resolve_platform(None, "linux/386", arm)
+
+    @mock.patch.object(collect_context, "cargo_metadata")
+    def test_default_platform_follows_selected_engine(self, metadata):
+        amd, arm = "linux/amd64", "linux/arm64"
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "Cargo.toml").touch()
+            metadata.return_value = {"packages": [], "workspace_root": directory, "target_directory": directory}
+            for engine, docker_platform, expected in [
+                ("auto", None, arm),
+                ("auto", amd, amd),
+                ("podman", amd, arm),
+            ]:
+                with self.subTest(engine=engine, docker_platform=docker_platform):
+                    statuses = {
+                        "docker": {"available": docker_platform is not None, "server_platform": docker_platform},
+                        "podman": {"available": True, "server_platform": arm},
+                    }
+                    with mock.patch.object(sys, "argv", ["collector", "--source", directory, "--engine", engine]):
+                        args = collect_context.parse_arguments()
+                    with mock.patch.object(collect_context, "engine_status", side_effect=statuses.__getitem__):
+                        result = collect_context.collect_report(args)["expected_binary"]
+                    self.assertEqual(result["requested_platform"], expected)
+
+    @mock.patch.object(collect_context, "engine_status", return_value={"available": True, "server_platform": "linux/arm64"})
+    @mock.patch.object(collect_context, "cargo_metadata")
+    def test_collector_resolves_binary_for_build_host(self, metadata, _engine_status):
+        amd, arm = "linux/amd64", "linux/arm64"
+        musl = "x86_64-unknown-linux-musl"
+        x86, aarch64 = "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory).resolve()
+            (source / "Cargo.toml").touch()
+            metadata.return_value = {"packages": [], "workspace_root": directory, "target_directory": directory}
+            for system, arch, platform, override, expected in [
+                ("Darwin", "arm64", amd, None, x86),
+                ("Darwin", "arm64", amd, musl, musl),
+                ("Darwin", "arm64", arm, None, aarch64),
+                ("Linux", "x86_64", amd, None, None),
+                ("Linux", "aarch64", arm, None, None),
+                ("Linux", "x86_64", arm, None, aarch64),
+                ("Linux", "arm64", amd, None, x86),
+                ("Linux", "x86_64", amd, x86, x86),
+            ]:
+                with self.subTest(system=system, arch=arch, platform=platform, override=override):
+                    (source / ".env").write_text(f"IMAGE_PLATFORM={platform}\n")
+                    argv = ["collector", "--source", directory, "--profile", "dev"]
+                    if override:
+                        argv.extend(["--target", override])
+                    with mock.patch.object(sys, "argv", argv):
+                        args = collect_context.parse_arguments()
+                    with mock.patch("platform.system", return_value=system), mock.patch("platform.machine", return_value=arch):
+                        result = collect_context.collect_report(args)["expected_binary"]
+                    self.assertEqual(result["requested_platform"], platform)
+                    self.assertEqual(result["rust_target"], expected)
+                    self.assertEqual(result["path"], str(Path(directory) / (expected or "") / "debug/greptime"))
 
     def test_parser_does_not_validate_values(self):
         self.assertEqual(image_config.parse_env("IMAGE_TAG=not valid\n"), {"IMAGE_TAG": "not valid"})

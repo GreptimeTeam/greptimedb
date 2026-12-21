@@ -14,6 +14,9 @@
 
 use std::sync::{Arc, Weak};
 
+pub use catalog_api::information_schema::flow_statistics::{
+    FLOW_ID, FLOW_NAME, LAST_EXECUTION_TIME, START_TIME, STATE_SIZE, UPTIME_SECONDS,
+};
 use common_catalog::consts::INFORMATION_SCHEMA_FLOW_STATISTICS_TABLE_ID;
 use common_error::ext::BoxedError;
 use common_meta::key::FlowId;
@@ -46,14 +49,6 @@ use crate::system_schema::information_schema::{InformationSchemaTableScope, Info
 use crate::system_schema::utils;
 
 const INIT_CAPACITY: usize = 42;
-
-// rows of information_schema.flow_statistics
-pub const FLOW_ID: &str = "flow_id";
-pub const FLOW_NAME: &str = "flow_name";
-pub const START_TIME: &str = "start_time";
-pub const LAST_EXECUTION_TIME: &str = "last_execution_time";
-pub const UPTIME_SECONDS: &str = "uptime_seconds";
-pub const STATE_SIZE: &str = "state_size";
 
 /// The `information_schema.flow_statistics` provides runtime statistics about flows.
 #[derive(Debug)]

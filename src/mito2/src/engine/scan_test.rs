@@ -358,7 +358,7 @@ async fn test_narthex_series_index_survives_added_label() -> WhateverResult<()> 
             }),
         )
         .await?;
-    let new = new_sparse_primary_key(&["new", "west"], &region.metadata(), 42, 7);
+    let new = new_sparse_primary_key(&["new", "west"], &region.metadata(), 42, 8);
     engine
         .handle_request(id, test_util::sparse_metric_put(new, 2000, Some(2.0)))
         .await?;
@@ -713,16 +713,24 @@ async fn test_narthex_sample_compaction_preserves_series_files() -> WhateverResu
         .handle_request(id, RegionRequest::Create(request))
         .await?;
     let region = engine.get_region(id).unwrap();
+    // The first IPC page assigns TSID 7 dictionary index 1. The next assigns it 0.
+    // Compaction must keep TSID 6 and resolve the duplicate by sequence for TSID 7.
+    let other = new_sparse_primary_key(&["web"], &region.metadata(), 42, 6);
     let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
-    for value in [1.0, 2.0] {
-        engine
-            .handle_request(
-                id,
-                test_util::sparse_metric_put(key.clone(), 1000, Some(value)),
-            )
-            .await?;
-        test_util::flush_region(&engine, id, None).await;
-    }
+    let RegionRequest::Put(mut first) = test_util::sparse_metric_put(other, 1000, Some(3.0)) else {
+        unreachable!()
+    };
+    let RegionRequest::Put(second) = test_util::sparse_metric_put(key.clone(), 1000, Some(1.0))
+    else {
+        unreachable!()
+    };
+    first.rows.rows.extend(second.rows.rows);
+    engine.handle_request(id, RegionRequest::Put(first)).await?;
+    test_util::flush_region(&engine, id, None).await;
+    engine
+        .handle_request(id, test_util::sparse_metric_put(key, 1000, Some(2.0)))
+        .await?;
+    test_util::flush_region(&engine, id, None).await;
     let snapshot = region.version();
     assert_eq!(snapshot.ssts.series_indexes().len(), 2);
     crate::engine::compaction_test::compact(&engine, id).await;
@@ -743,9 +751,17 @@ async fn test_narthex_sample_compaction_preserves_series_files() -> WhateverResu
             .await?;
     assert_eq!(
         batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
-        1
+        2
     );
-    assert!(batches.pretty_print()?.contains("2.0"));
+    let output = batches.pretty_print()?;
+    for (label, value) in [("api", "2.0"), ("web", "3.0")] {
+        assert!(
+            output
+                .lines()
+                .any(|line| line.contains(label) && line.contains(value)),
+            "{output}"
+        );
+    }
     engine.stop().await?;
     Ok(())
 }
@@ -5913,7 +5929,7 @@ async fn test_mito_handle_query_raw_series_candidate_projection_and_mvcc() {
         while let Some(chunk) = stream.try_next().await.unwrap() {
             assert!(chunk.metric.is_none());
             assert!(
-                !closed_keys.contains(chunk.primary_key.as_slice()),
+                !closed_keys.contains(chunk.identity.primary_key().unwrap().as_slice()),
                 "no chunk may follow a key's is_last chunk"
             );
             let times = chunk.time.as_buffer();
@@ -5929,7 +5945,7 @@ async fn test_mito_handle_query_raw_series_candidate_projection_and_mvcc() {
                     SampleRef::Missing => None,
                     _ => panic!("f0 type"),
                 };
-                let key = chunk.primary_key.to_vec();
+                let key = chunk.identity.primary_key().unwrap().to_vec();
                 if let Some(previous) = previous_times.insert(key.clone(), *time) {
                     assert!(
                         previous < *time,
@@ -5937,10 +5953,10 @@ async fn test_mito_handle_query_raw_series_candidate_projection_and_mvcc() {
                     );
                 }
                 if chunk.is_last {
-                    closed_keys.insert(chunk.primary_key.to_vec());
+                    closed_keys.insert(chunk.identity.primary_key().unwrap().to_vec());
                 }
                 raw.push((
-                    chunk.primary_key.clone(),
+                    chunk.identity.primary_key().unwrap().clone(),
                     *time,
                     f1,
                     f0,
@@ -6136,7 +6152,7 @@ async fn test_mito_handle_query_raw_series_candidate_projection_and_mvcc() {
     let mut native_visible = native
         .drain(..)
         .flat_map(|chunk| {
-            let key = chunk.primary_key.to_vec();
+            let key = chunk.identity.primary_key().unwrap().to_vec();
             // The frame binding is the raw primary key, so decode it back to the fixture tag to
             // keep the raw rows comparable with the legacy path.
             let tag = if key == expected_keys[0] {
@@ -6460,7 +6476,10 @@ async fn test_raw_partition_out_of_range_keeps_scanner_usable() {
             let SampleRef::Float(value) = chunk.fields.get(0).unwrap().sample(index) else {
                 panic!("raw fields are converted to float samples");
             };
-            actual.insert((chunk.primary_key.to_vec(), *time), value);
+            actual.insert(
+                (chunk.identity.primary_key().unwrap().to_vec(), *time),
+                value,
+            );
         }
     }
     assert_eq!(
@@ -6659,7 +6678,9 @@ fn decode_declared_labels(
                 chunk.metric.is_none(),
                 "a key-encoded chunk leaves its labels undecoded"
             );
-            decoder.decode(chunk.primary_key.as_slice()).unwrap()
+            decoder
+                .decode(chunk.identity.primary_key().unwrap().as_slice())
+                .unwrap()
         })
         .collect()
 }

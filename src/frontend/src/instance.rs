@@ -31,6 +31,7 @@ mod otlp;
 pub mod prom_store;
 mod promql;
 mod promql_rollup_cache;
+mod query_option_value;
 mod region_query;
 mod schema_selection;
 
@@ -2354,7 +2355,7 @@ impl PrometheusHandler for Instance {
 macro_rules! validate_db_permission {
     ($stmt: expr, $query_ctx: expr) => {
         if let Some(database) = &$stmt.database {
-            validate_catalog_and_schema($query_ctx.current_catalog(), database, $query_ctx)
+            validate_catalog_and_schema($query_ctx.current_catalog(), &database.value, $query_ctx)
                 .map_err(BoxedError::new)
                 .context(SqlExecInterceptedSnafu)?;
         }
@@ -3532,6 +3533,57 @@ mod tests {
         Ok(EmptyTable::from_table_info(&table_info))
     }
 
+    #[tokio::test]
+    async fn test_bulk_insert_releases_memory_quota_before_response_is_consumed() {
+        use common_grpc::flight::{FlightEncoder, FlightMessage};
+        use servers::query_handler::grpc::GrpcQueryHandler;
+        use servers_api::grpc::flight::PutRecordBatchRequestStream;
+        use servers_api::request_memory_limiter::ServerMemoryLimiter;
+
+        let table_info = test_table_info(1024, "bulk").unwrap();
+        let catalog = catalog::memory::MemoryCatalogManager::new_with_table(
+            test_table(1024, "bulk").unwrap(),
+        );
+        let kv = Arc::new(MemoryKvBackend::new());
+        let instance = FrontendBuilder::new(
+            FrontendOptions::default(),
+            kv.clone(),
+            test_cache_registry(kv).unwrap(),
+            catalog,
+            Arc::new(client::client_manager::NodeClients::default()),
+            Arc::new(NoopProcedureExecutor),
+            Arc::new(ProcessManager::new("bulk-memory".into(), None)),
+        )
+        .try_build()
+        .await
+        .unwrap();
+
+        let schema = table_info.meta.schema.arrow_schema().clone();
+        let mut schema_data = FlightEncoder::default().encode_schema(&schema);
+        schema_data.flight_descriptor = Some(arrow_flight::FlightDescriptor::new_path(vec![
+            "bulk".to_string(),
+        ]));
+        // An empty batch completes without a datanode, but its flight data still takes quota.
+        let batch = datafusion::arrow::record_batch::RecordBatch::new_empty(schema);
+        let mut flight_data = vec![schema_data];
+        flight_data.extend(FlightEncoder::default().encode(FlightMessage::RecordBatch(batch)));
+
+        let limiter = ServerMemoryLimiter::new(1 << 20, Default::default());
+        let requests = PutRecordBatchRequestStream::new(
+            futures::stream::iter(flight_data.into_iter().map(Ok)),
+            "greptime".to_string(),
+            "public".to_string(),
+            Some(limiter.clone()),
+        )
+        .await
+        .unwrap();
+        let mut responses = instance.handle_put_record_batch_stream(requests, QueryContext::arc());
+        responses.next().await.unwrap().unwrap();
+
+        // The stream is not polled again until the client reads this response.
+        assert_eq!(limiter.used_bytes(), 0);
+    }
+
     fn test_physical_table(table_id: u32, table_name: &str) -> TestResult<table::TableRef> {
         let mut table_info = test_table_info(table_id, table_name)?;
         table_info
@@ -3731,7 +3783,7 @@ mod tests {
     }
 
     #[test]
-    fn range_query_identity_uses_source_from_the_statement_across_sliding_windows() {
+    fn range_query_identity_uses_all_source_pairs_across_sliding_windows() {
         let mut query = metric_range_query("sum(rate(cpu[5m]))");
         let stmt = EvalStmt {
             expr: promql_parser::parser::parse(&query.query).unwrap(),
@@ -3742,51 +3794,64 @@ mod tests {
         };
         let context = test_query_ctx(1);
         let plan = LogicalPlanBuilder::empty(false).build().unwrap();
+        let sources = vec![
+            ("cpu".to_string(), CPU_TABLE_ID),
+            ("memory".to_string(), CPU_TABLE_ID + 1),
+        ];
         let first =
-            Instance::range_query_identity(&query, &stmt, None, &plan, &context, CPU_TABLE_ID)
-                .expect("the expression names one admitted table");
-        assert_eq!(first.source_table, "cpu");
-        assert_eq!(first.table_id, CPU_TABLE_ID);
+            Instance::range_query_identity(&query, &stmt, None, &plan, &context, sources.clone())
+                .expect("every source table pair is part of the identity");
+        assert_eq!(first.source_tables, sources);
 
         query.start = "36300".to_string();
         query.end = "38040".to_string();
         let mut sliding = stmt.clone();
         sliding.start += Duration::from_secs(300);
         sliding.end += Duration::from_secs(300);
-        let second =
-            Instance::range_query_identity(&query, &sliding, None, &plan, &context, CPU_TABLE_ID)
-                .expect("the sliding expression names the same table");
+        let second = Instance::range_query_identity(
+            &query,
+            &sliding,
+            None,
+            &plan,
+            &context,
+            sources.clone(),
+        )
+        .expect("the sliding expression names the same sources");
         assert_eq!(first, second);
-        assert_eq!(second.source_table, "cpu");
-
-        // The statement expression, not the original query text, is authoritative.
-        sliding.expr = promql_parser::parser::parse("sum(rate(memory[5m]))").unwrap();
-        let other =
-            Instance::range_query_identity(&query, &sliding, None, &plan, &context, CPU_TABLE_ID)
-                .expect("the statement names a table");
-        assert_eq!(other.source_table, "memory");
-        assert_ne!(first, other);
     }
 
-    #[test]
-    fn range_query_identity_bypasses_when_the_source_is_unknown() {
+    #[tokio::test]
+    async fn rollup_sources_resolve_and_bypass_unknown_ones() -> TestResult<()> {
+        let instance = metric_instance(None).await?;
         let context = test_query_ctx(1);
-        let plan = LogicalPlanBuilder::empty(false).build().unwrap();
-        for text in ["cpu + memory", "avg(cpu)", "{host=\"a\"}"] {
-            let query = metric_range_query(text);
-            let stmt = EvalStmt {
-                expr: promql_parser::parser::parse(text).unwrap(),
-                start: std::time::UNIX_EPOCH,
-                end: std::time::UNIX_EPOCH + Duration::from_secs(300),
-                interval: Duration::from_secs(60),
-                lookback_delta: Duration::from_secs(60),
-            };
+        let stmt = |text: &str| EvalStmt {
+            expr: promql_parser::parser::parse(text).unwrap(),
+            start: std::time::UNIX_EPOCH,
+            end: std::time::UNIX_EPOCH + Duration::from_secs(300),
+            interval: Duration::from_secs(60),
+            lookback_delta: Duration::from_secs(60),
+        };
+
+        assert_eq!(
+            Some(vec![
+                ("cpu".to_string(), CPU_TABLE_ID),
+                ("target".to_string(), 1025),
+            ]),
+            instance
+                .promql_rollup_source_tables(&stmt("cpu + target"), &context)
+                .await,
+            "every source resolves in sorted order"
+        );
+        for text in ["cpu + memory", "cpu offset 1m", "{host=\"a\"}", "1"] {
             assert!(
-                Instance::range_query_identity(&query, &stmt, None, &plan, &context, CPU_TABLE_ID)
+                instance
+                    .promql_rollup_source_tables(&stmt(text), &context)
+                    .await
                     .is_none(),
                 "{text}"
             );
         }
+        Ok(())
     }
 
     #[tokio::test]
@@ -3946,8 +4011,8 @@ mod tests {
 
         // `__schema__` makes the planner read another schema, and the cache key only
         // names the current one. The expression is a `rate` around a named selector, so
-        // what bypasses is the override leaving the window allowlist rather than the
-        // bare-selector heuristic.
+        // what bypasses is the override making the selector not windowable rather than
+        // the bare-selector heuristic.
         let overridden = metric_range_query(r#"rate(cpu{__schema__="public"}[5m])"#);
         let answer = promql_rows(&cached, &overridden, test_query_ctx(1)).await?;
         let uncached = promql_rows(&plain, &overridden, test_query_ctx(2)).await?;
@@ -9624,7 +9689,8 @@ mod tests {
                     .map(|stmt| match stmt {
                         Statement::ShowTables(mut show) => {
                             if show.database.is_none() {
-                                show.database = Some(query_ctx.current_schema());
+                                show.database =
+                                    Some(sql::ast::Ident::new(query_ctx.current_schema()));
                             }
                             let Statement::ShowTables(filtered) =
                                 parse_one_sql("SHOW TABLES WHERE Tables_in_public = 'source'")

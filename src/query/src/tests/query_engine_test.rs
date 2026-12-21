@@ -131,7 +131,7 @@ async fn test_query_validate() -> Result<()> {
         disallow_cross_catalog_query: true,
     });
 
-    let factory = QueryEngineFactory::new_with_plugins(
+    let factory = QueryEngineFactory::try_new_with_plugins(
         catalog_list,
         None,
         None,
@@ -141,7 +141,8 @@ async fn test_query_validate() -> Result<()> {
         false,
         plugins,
         QueryOptionsNew::default(),
-    );
+    )
+    .unwrap();
     let engine = factory.query_engine();
 
     let stmt =
