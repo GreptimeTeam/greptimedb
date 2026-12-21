@@ -288,8 +288,6 @@ fn dictionary_offsets_survive_growth_and_repeated_values() {
     assert_eq!(decoded.codes[1023], 1);
 }
 
-/// Bounds cover referenced values only, so an unreferenced value outside them is
-/// accepted while wrong bounds or null counts are rejected.
 #[test]
 fn dictionary_column_validates_referenced_bounds_and_nulls() {
     // Hand-encoded because the writer never emits unreferenced values: slots are

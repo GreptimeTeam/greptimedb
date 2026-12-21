@@ -330,8 +330,8 @@ pub(crate) fn decode_integers(bytes: &[u8], count: usize) -> Result<Vec<u64>> {
     Ok(out)
 }
 
-/// A decoded block dictionary. Code zero is null; the other values are stored
-/// back to back so decoding a block allocates once per tag, not once per value.
+/// A decoded block dictionary. Code zero is null; the other values share one
+/// buffer instead of one `String` each.
 #[derive(Debug)]
 pub(crate) struct Dictionary {
     data: String,
@@ -350,7 +350,7 @@ impl Dictionary {
         self.range(code).map(|range| &self.data[range])
     }
 
-    /// Unlike `value`, does not read `data`, so key sizing stays off the label bytes.
+    /// Unlike `value`, does not read the label bytes in `data`.
     pub(crate) fn value_len(&self, code: u32) -> Option<usize> {
         self.range(code).map(|range| range.len())
     }

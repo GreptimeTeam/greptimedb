@@ -787,7 +787,7 @@ impl Decoded {
             Self::Integers(_) => 8,
             Self::Table(_, _) => 4,
             Self::Null(_) => 5,
-            Self::Strings(dict) => dict.label(index).map_or(0, str::len) + 5,
+            Self::Strings(dict) => dict.value_len(dict.codes[index]).unwrap_or(0) + 5,
         }
     }
 
