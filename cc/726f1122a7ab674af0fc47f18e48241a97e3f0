@@ -1,0 +1,25 @@
+scripts/check-snafu.py
+  s_65c3d8db9d2f8f::t_f4ddcdb8822d1a 60-68
+  s_65c3d8db9d2f8f::t_614d060dfa07c3 53-59,69-83,192
+.github/ci/scope-rules.toml
+  s_65c3d8db9d2f8f::t_8ee8363cd60fe2 81
+scripts/check-snafu-test.py
+  s_65c3d8db9d2f8f::t_f4ddcdb8822d1a 88-111
+  s_65c3d8db9d2f8f::t_4c4ee17f49e32c 19,50-51,84-87,112
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "cc726f1122a7ab674af0fc47f18e48241a97e3f0",
+  "prompts": {},
+  "sessions": {
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
