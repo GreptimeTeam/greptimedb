@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use std::{iter, slice};
 
+use api::v1::value::ValueData;
 use common_telemetry::debug;
 use common_time::Timestamp;
 use common_time::timestamp::TimeUnit;
@@ -32,6 +33,7 @@ use datatypes::arrow::buffer::{BooleanBuffer, MutableBuffer};
 use datatypes::arrow::datatypes::{DataType, Int64Type, SchemaRef};
 use mito_codec::key_values::KeyValue;
 use mito_codec::row_converter::{PrimaryKeyCodec, build_primary_key_codec};
+use prost::Message;
 use smallvec::{SmallVec, smallvec};
 use snafu::{OptionExt, ResultExt};
 use store_api::metadata::RegionMetadataRef;
@@ -319,11 +321,13 @@ impl TimePartitions {
         bulk_schema: &SchemaRef,
     ) -> PreparedWrites {
         if group.len() > 1
+            && group.iter().map(variable_bytes).sum::<usize>() <= MAX_SHARED_VARIABLE_BYTES
             && let Ok(parts) = self.prepare_group(group, bulk_schema)
         {
             return PreparedWrites(vec![(group.len(), Ok(parts))]);
         }
-        // Either there is one mutation, or this finds out which one is at fault.
+        // Either there is one mutation, the mutations are too large to share a part, or this finds
+        // out which one is at fault.
         let prepare = |kvs| (1, self.prepare_group(slice::from_ref(kvs), bulk_schema));
         PreparedWrites(group.iter().map(prepare).collect())
     }
@@ -941,6 +945,29 @@ impl PartTimeRange {
 struct PartitionToWrite<'a> {
     partition: TimePartition,
     key_values: Vec<KeyValue<'a>>,
+}
+
+/// Mutations with more bytes of variable-length values than this do not share a part. An Arrow
+/// array of strings or binaries holds at most `i32::MAX` bytes, and the encoded primary keys can be
+/// a little larger than their values.
+const MAX_SHARED_VARIABLE_BYTES: usize = 1 << 30;
+
+/// Returns the bytes of the variable-length values of a mutation.
+fn variable_bytes(kvs: &KeyValues) -> usize {
+    let Some(rows) = &kvs.mutation.rows else {
+        return 0;
+    };
+    let values = rows.rows.iter().flat_map(|row| &row.values);
+    values
+        .map(|value| match &value.value_data {
+            Some(ValueData::StringValue(s)) => s.len(),
+            Some(ValueData::BinaryValue(b)) => b.len(),
+            Some(ValueData::ListValue(_) | ValueData::StructValue(_) | ValueData::JsonValue(_)) => {
+                value.encoded_len()
+            }
+            _ => 0,
+        })
+        .sum()
 }
 
 #[cfg(test)]
@@ -1696,5 +1723,23 @@ mod tests {
         assert_eq!(filtered.num_rows(), 5);
         assert_eq!(filtered.min_timestamp, 1000);
         assert_eq!(filtered.max_timestamp, 8000);
+    }
+
+    #[test]
+    fn test_variable_bytes() {
+        let metadata = memtable_util::metadata_for_test();
+        let mut kvs = memtable_util::build_key_values_with_ts_seq_values(
+            &metadata,
+            "host".to_string(),
+            1,
+            0..3,
+            [Some(1.0), None, Some(2.0)].into_iter(),
+            0,
+        );
+        // Only the strings count, not the numbers.
+        assert_eq!(12, variable_bytes(&kvs));
+        let rows = &mut kvs.mutation.rows.as_mut().unwrap().rows;
+        rows[0].values[4].value_data = Some(ValueData::BinaryValue(vec![0; 5]));
+        assert_eq!(17, variable_bytes(&kvs));
     }
 }
