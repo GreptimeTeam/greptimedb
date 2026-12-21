@@ -2166,6 +2166,48 @@ async fn native_tql_error(instance: &Arc<Instance>, sql: &str, enabled: bool) ->
     }
 }
 
+/// The debug error a statement reports, preserving each nested source in the chain.
+async fn native_tql_error_debug(instance: &Arc<Instance>, sql: &str, enabled: bool) -> String {
+    match instance
+        .do_query(sql, native_query_context(enabled, 4))
+        .await
+        .remove(0)
+    {
+        Ok(output) => match output.data {
+            OutputData::Stream(stream) => match collect_batches(stream).await {
+                Ok(_) => "the query answered rows where Prometheus reports an error".to_string(),
+                Err(error) => format!("{error:?}"),
+            },
+            OutputData::RecordBatches(_) => {
+                "the query answered rows where Prometheus reports an error".to_string()
+            }
+            other => format!("the query answered {other:?}"),
+        },
+        Err(error) => format!("{error:?}"),
+    }
+}
+
+fn assert_missing_series_index_error(error: &str, missing_paths: &[String], context: &str) {
+    assert!(
+        error.contains("Failed to load SST metadata"),
+        "{context}: expected SST metadata load failure, got: {error}"
+    );
+    assert!(
+        error.contains("OpenDAL operator failed"),
+        "{context}: expected OpenDAL failure, got: {error}"
+    );
+    assert!(
+        error.contains("NotFound") && error.contains("entity not found"),
+        "{context}: expected missing-object cause, got: {error}"
+    );
+    assert!(
+        missing_paths
+            .iter()
+            .any(|path| error.contains(path.as_str())),
+        "{context}: deleted series index path {missing_paths:?} not in error: {error}"
+    );
+}
+
 /// Asserts that the native route refuses `sql`, naming `reason` as the cause it recorded.
 async fn assert_native_decline(instance: &Arc<Instance>, sql: &str, reason: &str, context: &str) {
     let error = native_tql_error(instance, sql, true).await;
@@ -16217,7 +16259,7 @@ async fn native_promql_columnar_memtable_float64_matches_legacy(#[case] flush_fi
 #[case::partial_memtable("partial_memtable", false)]
 #[case::partial_sst("partial_sst", true)]
 #[tokio::test(flavor = "multi_thread")]
-async fn native_promql_columnar_partial_index_float64_matches_legacy(
+async fn native_promql_columnar_partial_index_float64_requires_authoritative_index(
     #[case] stage: &str,
     #[case] flush: bool,
 ) {
@@ -16249,6 +16291,7 @@ async fn native_promql_columnar_partial_index_float64_matches_legacy(
         QueryContext::arc(),
     )
     .await;
+    let mut deleted_index_parts = Vec::new();
     if flush {
         let (_, previous) = narthex_index_parts(&standalone, PHYSICAL).await;
         assert!(!previous.is_empty());
@@ -16259,9 +16302,9 @@ async fn native_promql_columnar_partial_index_float64_matches_legacy(
         )
         .await;
         let (store, paths) = narthex_index_parts(&standalone, PHYSICAL).await;
-        let added = paths.difference(&previous).collect::<Vec<_>>();
-        assert!(!added.is_empty());
-        for path in added {
+        deleted_index_parts = paths.difference(&previous).cloned().collect();
+        assert!(!deleted_index_parts.is_empty());
+        for path in &deleted_index_parts {
             store.delete(path).await.unwrap();
         }
     }
@@ -16273,11 +16316,8 @@ async fn native_promql_columnar_partial_index_float64_matches_legacy(
     let sql = format!("TQL EVAL (120, 120, '1m') sum_over_time({TABLE}[2m])");
     observer.clear();
     if flush {
-        let error = native_tql_error(&instance, &sql, true).await;
-        assert!(
-            !error.starts_with("the query answered"),
-            "{stage}: persisted samples without a series index must not be read: {error}"
-        );
+        let error = native_tql_error_debug(&instance, &sql, true).await;
+        assert_missing_series_index_error(&error, &deleted_index_parts, stage);
         return;
     }
     let native_rows = native_result_rows(native_tql_output(&instance, &sql, true).await).await;
@@ -16330,7 +16370,7 @@ async fn narthex_index_parts(
 /// The columnar Float64 selector discovers persisted series only from their authoritative series
 /// index; deleting it must fail the fused query rather than fall back to persisted samples.
 #[tokio::test(flavor = "multi_thread")]
-async fn native_promql_columnar_missing_index_float64_matches_legacy() {
+async fn native_promql_columnar_missing_index_float64_requires_authoritative_index() {
     common_telemetry::init_default_ut_logging();
     const PHYSICAL: &str = "native_columnar_missing_index_phy";
     const TABLE: &str = "native_columnar_missing_index";
@@ -16354,17 +16394,15 @@ async fn native_promql_columnar_missing_index_float64_matches_legacy() {
     )
     .await;
     let (store, paths) = narthex_index_parts(&standalone, PHYSICAL).await;
-    assert!(!paths.is_empty());
-    for path in paths {
-        store.delete(&path).await.unwrap();
+    let deleted_index_parts = paths.into_iter().collect::<Vec<_>>();
+    assert!(!deleted_index_parts.is_empty());
+    for path in &deleted_index_parts {
+        store.delete(path).await.unwrap();
     }
     let sql = format!("TQL EVAL (120, 120, '1m') sum_over_time({TABLE}[2m])");
     observer.clear();
-    let error = native_tql_error(&instance, &sql, true).await;
-    assert!(
-        !error.starts_with("the query answered"),
-        "fused route must not read persisted samples once the series index is gone: {error}"
-    );
+    let error = native_tql_error_debug(&instance, &sql, true).await;
+    assert_missing_series_index_error(&error, &deleted_index_parts, "missing index");
 }
 
 /// One row of a native or legacy answer as (time, host, value): the host is empty for an unlabelled

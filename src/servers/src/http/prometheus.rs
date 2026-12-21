@@ -758,11 +758,18 @@ async fn evaluate_promql_query(
             &query_ctx
         ))
     } else {
-        try_call_return_response!(static_promql_targets(prom_query.expr(), &query_ctx))
+        try_call_return_response!(static_promql_target_vectors(
+            prom_query.expr(),
+            &query_ctx,
+            true,
+        ))
     };
     try_call_return_response!(
         handler
-            .check_query_target_permission(static_targets.clone(), &query_ctx)
+            .check_query_target_permission(
+                PermissionTableTargets::resolved(static_targets.clone()),
+                &query_ctx,
+            )
             .await
     );
     if delegates_to_fused_planner {
@@ -779,26 +786,27 @@ async fn evaluate_promql_query(
     }
 
     let discovery = try_call_return_response!(pending.resolve_schema());
-    let PermissionTableTargets::Resolved(static_targets) = static_targets else {
-        let err = InvalidQuerySnafu {
-            reason: "unresolved static table targets in metric name discovery".to_string(),
-        }
-        .build();
-        return PrometheusJsonResponse::error(err.status_code(), err.output_msg());
-    };
     let schema = discovery
         .schema
         .unwrap_or_else(|| query_ctx.current_schema());
-    let metric_names = try_call_return_response!(
-        handler
-            .legacy_discovery_metric_names(
-                static_targets,
-                discovery.name_matchers,
-                &schema,
-                &query_ctx,
-            )
-            .await
-    );
+    let metric_names = if fused_series_planner {
+        try_call_return_response!(
+            handler
+                .query_metric_names(discovery.name_matchers, &schema, &query_ctx)
+                .await
+        )
+    } else {
+        try_call_return_response!(
+            handler
+                .legacy_discovery_metric_names(
+                    static_targets,
+                    discovery.name_matchers,
+                    &schema,
+                    &query_ctx,
+                )
+                .await
+        )
+    };
 
     debug!("Find metric names: {:?}", metric_names);
 
@@ -1859,21 +1867,25 @@ fn static_promql_targets(
     expr: &PromqlExpr,
     query_ctx: &QueryContextRef,
 ) -> Result<(PermissionTableTargets, usize)> {
-    static_promql_targets_with(expr, query_ctx, true)
+    let (targets, unresolved_selectors) = static_promql_target_vectors(expr, query_ctx, true)?;
+    Ok((
+        PermissionTableTargets::resolved(targets),
+        unresolved_selectors,
+    ))
 }
 
 fn static_promql_targets_without_schema_validation(
     expr: &PromqlExpr,
     query_ctx: &QueryContextRef,
-) -> Result<(PermissionTableTargets, usize)> {
-    static_promql_targets_with(expr, query_ctx, false)
+) -> Result<(Vec<PermissionTableTarget>, usize)> {
+    static_promql_target_vectors(expr, query_ctx, false)
 }
 
-fn static_promql_targets_with(
+fn static_promql_target_vectors(
     expr: &PromqlExpr,
     query_ctx: &QueryContextRef,
     validate_schema: bool,
-) -> Result<(PermissionTableTargets, usize)> {
+) -> Result<(Vec<PermissionTableTarget>, usize)> {
     let mut targets = Vec::new();
     let mut unresolved_selectors = 0;
     collect_static_promql_targets(
@@ -1883,10 +1895,7 @@ fn static_promql_targets_with(
         &mut unresolved_selectors,
         validate_schema,
     )?;
-    Ok((
-        PermissionTableTargets::resolved(targets),
-        unresolved_selectors,
-    ))
+    Ok((targets, unresolved_selectors))
 }
 
 fn resolved_promql_targets(
@@ -3248,6 +3257,149 @@ mod tests {
         }
     }
 
+    /// Wraps [`TestPrometheusHandler`] and records which discovery lookup path a request uses.
+    struct DiscoveryRecordingHandler {
+        inner: Arc<TestPrometheusHandler>,
+        discovery_calls: Mutex<Vec<&'static str>>,
+    }
+
+    impl DiscoveryRecordingHandler {
+        fn new(inner: Arc<TestPrometheusHandler>) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                discovery_calls: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn calls(&self) -> Vec<&'static str> {
+            self.discovery_calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PrometheusHandler for DiscoveryRecordingHandler {
+        async fn query_exemplars(
+            &self,
+            query: crate::exemplar::query::Query,
+            ctx: QueryContextRef,
+        ) -> Result<Vec<crate::exemplar::query::Series>> {
+            self.inner.query_exemplars(query, ctx).await
+        }
+
+        async fn do_query(&self, query: &PromQuery, ctx: QueryContextRef) -> Result<Output> {
+            self.inner.do_query(query, ctx).await
+        }
+
+        async fn do_query_parsed(
+            &self,
+            query: ParsedPromQuery,
+            ctx: QueryContextRef,
+        ) -> Result<Output> {
+            self.inner.do_query_parsed(query, ctx).await
+        }
+
+        async fn uses_fused_series_planner(&self, ctx: &QueryContextRef) -> Result<bool> {
+            self.inner.uses_fused_series_planner(ctx).await
+        }
+
+        async fn check_query_permission(
+            &self,
+            queries: &[PromQuery],
+            ctx: &QueryContextRef,
+        ) -> Result<()> {
+            self.inner.check_query_permission(queries, ctx).await
+        }
+
+        async fn check_query_target_permission(
+            &self,
+            targets: PermissionTableTargets,
+            ctx: &QueryContextRef,
+        ) -> Result<()> {
+            self.inner.check_query_target_permission(targets, ctx).await
+        }
+
+        async fn filter_metadata_metric_names(
+            &self,
+            metric_names: Vec<String>,
+            schema: &str,
+            ctx: &QueryContextRef,
+        ) -> Result<Vec<String>> {
+            self.inner
+                .filter_metadata_metric_names(metric_names, schema, ctx)
+                .await
+        }
+
+        async fn filter_metadata_schema_names(
+            &self,
+            schema_names: Vec<String>,
+            ctx: &QueryContextRef,
+        ) -> Result<Vec<String>> {
+            self.inner
+                .filter_metadata_schema_names(schema_names, ctx)
+                .await
+        }
+
+        async fn query_metric_names(
+            &self,
+            matchers: Vec<Matcher>,
+            schema: &str,
+            ctx: &QueryContextRef,
+        ) -> Result<Vec<String>> {
+            self.discovery_calls
+                .lock()
+                .unwrap()
+                .push("query_metric_names");
+            self.inner.query_metric_names(matchers, schema, ctx).await
+        }
+
+        async fn legacy_discovery_metric_names(
+            &self,
+            static_targets: Vec<PermissionTableTarget>,
+            matchers: Vec<Matcher>,
+            schema: &str,
+            ctx: &QueryContextRef,
+        ) -> Result<Vec<String>> {
+            self.discovery_calls
+                .lock()
+                .unwrap()
+                .push("legacy_discovery_metric_names");
+            self.inner
+                .legacy_discovery_metric_names(static_targets, matchers, schema, ctx)
+                .await
+        }
+
+        async fn query_metric_names_by_labels(
+            &self,
+            matchers: Vec<Matcher>,
+            schema: &str,
+            start: std::time::SystemTime,
+            end: std::time::SystemTime,
+            ctx: &QueryContextRef,
+        ) -> Result<Vec<String>> {
+            self.inner
+                .query_metric_names_by_labels(matchers, schema, start, end, ctx)
+                .await
+        }
+
+        async fn query_label_values(
+            &self,
+            metric: String,
+            label_name: String,
+            matchers: Vec<Matcher>,
+            start: std::time::SystemTime,
+            end: std::time::SystemTime,
+            ctx: &QueryContextRef,
+        ) -> Result<Vec<String>> {
+            self.inner
+                .query_label_values(metric, label_name, matchers, start, end, ctx)
+                .await
+        }
+
+        fn catalog_manager(&self) -> CatalogManagerRef {
+            self.inner.catalog_manager()
+        }
+    }
+
     fn permission_denied_response() -> PrometheusJsonResponse {
         let result: auth::error::Result<()> = auth::error::PermissionDeniedSnafu.fail();
         try_call_return_response!(result);
@@ -4281,6 +4433,103 @@ mod tests {
         .await;
         let queries = handler.queries.lock().unwrap().clone();
         (response, queries)
+    }
+
+    async fn evaluated_recorded_query(
+        handler: Arc<DiscoveryRecordingHandler>,
+        query: &str,
+        range: bool,
+    ) -> PrometheusJsonResponse {
+        let state: PrometheusHandlerRef = handler;
+        if range {
+            range_query(
+                None,
+                State(state),
+                Query(RangeQuery {
+                    query: Some(query.to_string()),
+                    start: Some("0".to_string()),
+                    end: Some("45".to_string()),
+                    step: Some("15s".to_string()),
+                    ..Default::default()
+                }),
+                Extension(QueryContext::with(
+                    DEFAULT_CATALOG_NAME,
+                    DEFAULT_SCHEMA_NAME,
+                )),
+                OptionalForm(RangeQuery::default()),
+            )
+            .await
+        } else {
+            instant_query(
+                None,
+                State(state),
+                Query(InstantQuery {
+                    query: Some(query.to_string()),
+                    time: Some("15".to_string()),
+                    ..Default::default()
+                }),
+                Extension(QueryContext::with(
+                    DEFAULT_CATALOG_NAME,
+                    DEFAULT_SCHEMA_NAME,
+                )),
+                OptionalForm(InstantQuery::default()),
+            )
+            .await
+        }
+    }
+
+    /// Fused bare selectors expand per metric through metadata lookup, not the legacy
+    /// authorization path that rejects Narthex; the legacy route uses that path.
+    #[tokio::test]
+    async fn discovery_expansion_uses_route_appropriate_authorization() {
+        let query = r#"{__name__=~"cpu_user|cpu_system"}"#;
+        let expected = vec![
+            r#"{__name__="cpu_user"}"#.to_string(),
+            r#"{__name__="cpu_system"}"#.to_string(),
+        ];
+        for range in [false, true] {
+            for (fused, expected_calls) in [
+                (true, vec!["query_metric_names"]),
+                (false, vec!["legacy_discovery_metric_names"]),
+            ] {
+                let handler = DiscoveryRecordingHandler::new(recording_handler(
+                    &["cpu_user", "cpu_system"],
+                    fused,
+                ));
+                let response = evaluated_recorded_query(handler.clone(), query, range).await;
+                let context = format!("{query} fused={fused} range={range}");
+                assert_eq!(
+                    None, response.status_code,
+                    "{context}: {:?}",
+                    response.error
+                );
+                assert_eq!(
+                    expected,
+                    *handler.inner.queries.lock().unwrap(),
+                    "{context}"
+                );
+                assert_eq!(expected_calls, handler.calls(), "{context}");
+            }
+
+            let handler = DiscoveryRecordingHandler::new(recording_handler(
+                &["cpu_user", "cpu_system"],
+                true,
+            ));
+            let query = r#"sum({__name__=~"cpu_user|cpu_system"})"#;
+            let response = evaluated_recorded_query(handler.clone(), query, range).await;
+            let context = format!("{query} range={range}");
+            assert_eq!(
+                None, response.status_code,
+                "{context}: {:?}",
+                response.error
+            );
+            assert_eq!(
+                vec![query.to_string()],
+                *handler.inner.queries.lock().unwrap(),
+                "{context}"
+            );
+            assert!(handler.calls().is_empty(), "{context}");
+        }
     }
 
     /// A non-bare multi-metric expression is evaluated once as written, not once per metric.
