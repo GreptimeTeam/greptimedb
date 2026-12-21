@@ -320,8 +320,19 @@ impl TimePartitions {
         group: &[KeyValues],
         bulk_schema: &SchemaRef,
     ) -> PreparedWrites {
+        self.prepare_mutations_within(group, bulk_schema, MAX_SHARED_VARIABLE_BYTES)
+    }
+
+    /// Like [Self::prepare_mutations], but the mutations share a part only if their variable-length
+    /// values have at most `max_variable_bytes` bytes.
+    fn prepare_mutations_within(
+        &self,
+        group: &[KeyValues],
+        bulk_schema: &SchemaRef,
+        max_variable_bytes: usize,
+    ) -> PreparedWrites {
         if group.len() > 1
-            && group.iter().map(variable_bytes).sum::<usize>() <= MAX_SHARED_VARIABLE_BYTES
+            && group.iter().map(variable_bytes).sum::<usize>() <= max_variable_bytes
             && let Ok(parts) = self.prepare_group(group, bulk_schema)
         {
             return PreparedWrites(vec![(group.len(), Ok(parts))]);
@@ -954,10 +965,8 @@ const MAX_SHARED_VARIABLE_BYTES: usize = 1 << 30;
 
 /// Returns the bytes of the variable-length values of a mutation.
 fn variable_bytes(kvs: &KeyValues) -> usize {
-    let Some(rows) = &kvs.mutation.rows else {
-        return 0;
-    };
-    let values = rows.rows.iter().flat_map(|row| &row.values);
+    let rows = &kvs.mutation.rows.as_ref().unwrap().rows;
+    let values = rows.iter().flat_map(|row| &row.values);
     values
         .map(|value| match &value.value_data {
             Some(ValueData::StringValue(s)) => s.len(),
@@ -1741,5 +1750,27 @@ mod tests {
         let rows = &mut kvs.mutation.rows.as_mut().unwrap().rows;
         rows[0].values[4].value_data = Some(ValueData::BinaryValue(vec![0; 5]));
         assert_eq!(17, variable_bytes(&kvs));
+    }
+
+    #[test]
+    fn test_large_variable_values_do_not_share_a_part() {
+        let metadata = memtable_util::metadata_for_test();
+        let builder = Arc::new(BulkMemtableBuilder::default());
+        let partitions = TimePartitions::new(metadata.clone(), builder, 0, None);
+        let schema = partitions.bulk_schema().unwrap();
+        // Each mutation has 12 bytes of strings.
+        let group = [0, 1].map(|ts| {
+            memtable_util::build_key_values(&metadata, "host".into(), 0, &[ts, ts + 1, ts + 2], 0)
+        });
+        let writes_per_part = |max_variable_bytes| {
+            let prepared = partitions.prepare_mutations_within(&group, schema, max_variable_bytes);
+            prepared
+                .0
+                .iter()
+                .map(|(num_writes, _)| *num_writes)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(vec![2], writes_per_part(24));
+        assert_eq!(vec![1, 1], writes_per_part(23));
     }
 }

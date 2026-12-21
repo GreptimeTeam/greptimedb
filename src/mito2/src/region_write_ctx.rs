@@ -1933,6 +1933,37 @@ mod tests {
         assert_eq!(2, num_rows());
     }
 
+    /// With merge mode last_non_null, no part enters its memtable before all parts are converted.
+    #[tokio::test]
+    async fn test_last_non_null_parts_wait_for_the_others() {
+        let region = new_last_non_null_region();
+        let mut ctx = new_write_ctx(&region);
+        let _mutation = push_value(&mut ctx, Via::Wal, &[0], Some(1.0));
+        let _bulk = push_value(&mut ctx, Via::Bulk, &[1], Some(2.0));
+        let release = test_hooks::hold_bulk_prepare(&ctx.version.memtables.mutable);
+        let write = tokio::spawn(async move { ctx.write_memtables().await });
+
+        let memtables = || region.current().version.memtables.list_memtables();
+        let num_rows = || {
+            let memtables = memtables();
+            memtables
+                .iter()
+                .map(|memtable| memtable.stats().num_rows())
+                .sum::<usize>()
+        };
+        // Preparing the mutation creates its time partition.
+        let start = std::time::Instant::now();
+        while memtables().is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(0, num_rows());
+        release.send(()).unwrap();
+        write.await.unwrap();
+        assert_eq!(2, num_rows());
+    }
+
     /// Parts that mutations share must also enter the memtables in sequence order.
     #[tokio::test]
     async fn test_shared_parts_keep_sequence_order() {
@@ -2163,7 +2194,7 @@ mod tests {
 
     const DAY: i64 = 86_400_000;
 
-    fn mutation(key: &str, timestamps: std::ops::Range<i64>) -> Write {
+    fn mutation(key: &str, timestamps: impl Iterator<Item = i64> + Clone) -> Write {
         let metadata = metadata_for_test();
         let values = timestamps.clone().map(|_| None);
         let key = key.to_string();
@@ -2231,6 +2262,12 @@ mod tests {
         let mut writes = [0; 6].map(of_day).into_iter().collect::<Vec<_>>();
         writes.insert(5, Write::Bulk(part));
         assert_eq!(7, groups(&metadata, writes).len());
+
+        // The same for a mutation with a row of another partition between its other rows.
+        let mut writes = [0; 6].map(of_day).into_iter().collect::<Vec<_>>();
+        writes.insert(3, mutation("a", [0, DAY, 1].into_iter()));
+        let expected = (0..7).map(|i| vec![i]).collect::<Vec<_>>();
+        assert_eq!(expected, groups(&metadata, writes));
     }
 
     #[test]
