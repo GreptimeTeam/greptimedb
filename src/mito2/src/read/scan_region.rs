@@ -504,8 +504,8 @@ impl ScanRegion {
         // We use unordered scan when:
         // 1. The region is in append mode.
         // 2. There is no series row selector.
-        // 3. The request is not a row count that term postings can answer:
-        //    only seq scan merges such a partial count with scanned rows.
+        // 3. The request neither counts rows nor selects rows that term
+        //    postings can prove: only seq scan holds such a split.
         // 4. The required distribution is None or TimeSeriesDistribution::TimeWindowed.
         //
         // We still use seq scan in compaction.

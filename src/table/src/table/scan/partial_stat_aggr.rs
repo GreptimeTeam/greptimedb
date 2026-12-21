@@ -220,25 +220,6 @@ impl PartialStatAggrRule {
         Some((scan, Some(projection)))
     }
 
-    /// Whether the scan carries a function filter. The scan only prunes with
-    /// it, so its split may count rows the filter would drop unless the
-    /// filter above is the one `term_filtered_scan` matched.
-    fn has_function_filter(scan: &RegionScanExec) -> bool {
-        scan.request()
-            .filters
-            .iter()
-            .flat_map(datafusion_expr::utils::split_conjunction)
-            .any(|expr| {
-                let expr = match expr {
-                    Expr::Not(inner) => inner.as_ref(),
-                    expr => expr,
-                };
-                datafusion_expr::utils::split_binary(expr, Operator::Or)
-                    .iter()
-                    .any(|expr| matches!(expr, Expr::ScalarFunction(_)))
-            })
-    }
-
     /// Returns the region scan under a filter that the scan's term count
     /// answers: `[empty projection] -> filter -> [projection] -> scan`, where
     /// the filter is exactly the `matches_term` leaves pushed into the scan
@@ -611,9 +592,7 @@ impl PartialStatAggrRule {
         let input = aggregate.input();
         let (scan, projection) = if let Some(scan) = Self::term_filtered_scan(aggregate) {
             (scan, None)
-        } else if let Some(pair) =
-            Self::region_scan(input).filter(|(scan, _)| !Self::has_function_filter(scan))
-        {
+        } else if let Some(pair) = Self::region_scan(input) {
             pair
         } else {
             return Ok(Transformed::no(plan));

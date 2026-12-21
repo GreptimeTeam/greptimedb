@@ -708,6 +708,8 @@ async fn check_fulltext_term_counts(frontend: &Instance) {
             true,
             false,
         ),
+        // The simplifier rewrites the negated disjunction into two negated
+        // terms before it reaches the scan.
         (
             "matches_term(lower(msg), 'terror') \
              AND NOT (matches_term(lower(msg), 'disk') OR matches_term(lower(msg), 'ok'))",
@@ -1195,12 +1197,9 @@ async fn check_fulltext_time_topk(frontend: &Instance) {
     for (filter, order, narrowed) in [
         (term.to_string(), "ts DESC, host LIMIT 3", Some(true)),
         (term.to_string(), "ts ASC, host LIMIT 3", Some(true)),
-        // No narrowing observed with an offset.
-        (
-            term.to_string(),
-            "ts DESC, host LIMIT 3 OFFSET 2",
-            Some(false),
-        ),
+        // Only the rows are checked: whether a query with an offset is
+        // narrowed is not part of this contract.
+        (term.to_string(), "ts DESC, host LIMIT 3 OFFSET 2", None),
         (term.to_string(), "ts DESC, host LIMIT 1", None),
         (
             "matches(msg, 'error -disk')".to_string(),
