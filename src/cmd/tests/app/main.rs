@@ -21,18 +21,18 @@ use common_error::ext::BoxedError;
 #[cfg(feature = "enterprise")]
 mod builtin_app;
 
-struct NoopTool;
+struct UnexpectedTool;
 
 #[async_trait]
-impl Tool for NoopTool {
+impl Tool for UnexpectedTool {
     async fn do_work(&self) -> Result<(), BoxedError> {
-        Ok(())
+        panic!("pre_start must not execute the CLI tool")
     }
 }
 
 #[tokio::test]
 async fn test_cli_default_pre_start() {
-    let mut command = Instance::new(Box::new(NoopTool), vec![]);
+    let mut command = Instance::new(Box::new(UnexpectedTool), vec![]);
     command.pre_start().await.unwrap();
     assert!(!command.wait_signal());
 }
