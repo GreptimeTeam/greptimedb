@@ -426,6 +426,15 @@ async fn phrase_matches_like_matches_term_with(
             .is_empty()
     );
     assert_eq!(reader.phrase("could;not").await.unwrap(), None);
+    // An absent word decides the phrase even next to an unknown separator.
+    assert!(
+        reader
+            .phrase(&format!("absent{long}word"))
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
 
     for undecided in ["中华 error", "could not.", "-could", "Could"] {
         if undecided == "Could" {
@@ -445,6 +454,24 @@ async fn phrase_is_undecided_without_positions() {
     let reader = NativeIndexReader::open(&blob, 1).await.unwrap();
     assert!(reader.positions.is_none());
     assert_eq!(reader.phrase("could not").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn phrase_of_repeated_words_bounds_its_searches() {
+    let text = vec!["a"; 1000].join(" ");
+    let mut writer = NativeIndexWriter::with_positions(false, MAX_TERM_BUDGET);
+    writer.push(&text).unwrap();
+    let blob = writer.finish().unwrap();
+    let mut reader = NativeIndexReader::open(&blob, 1).await.unwrap();
+    reader.max_walk_rows_per_candidate = u64::MAX;
+    assert_eq!(
+        reader.phrase(&text).await.unwrap(),
+        Some(RoaringBitmap::from_iter([0]))
+    );
+    // Every start matches up to the end of the row before it fails, which
+    // would take about half a million searches.
+    let longer = format!("{text} a");
+    assert_eq!(reader.phrase(&longer).await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -472,7 +499,7 @@ async fn separators_tell_han_overlap_from_text() {
     }
     let blob = writer.finish().unwrap();
     let reader = NativeIndexReader::open(&blob, 3).await.unwrap();
-    let ids = &reader.positions.as_ref().unwrap().separator_ids;
+    let ids = reader.positions.as_ref().unwrap().separator_ids().unwrap();
     let id = |s: &str| ids[s.as_bytes()];
     let expected = [
         // `中华` ends row 1 followed by `。`, and overlaps `华人` in row 2.

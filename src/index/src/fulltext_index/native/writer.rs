@@ -69,13 +69,13 @@ pub struct NativeIndexWriter {
     pub(super) common_terms: usize,
     pub(super) pair_min_rows: u32,
     pub(super) rebuild_tokens: usize,
-    /// Bytes the pairs of a segment may take while they are found; a segment
-    /// whose pairs need more has none.
+    /// Bytes the pairs of a segment and the rows rebuilt to find them may
+    /// take; a segment whose pairs need more has none.
     pub(super) pair_budget: usize,
 }
 
-/// In-memory terms of the current segment, with a map and a `push` loop per
-/// mode: one shared loop slowed the writer without positions.
+/// In-memory terms of the current segment. Each mode has its own map and
+/// `push` loop, so rows without positions pay nothing for them.
 enum Terms {
     Rows(HashMap<Box<str>, RoaringBitmap>),
     /// Also keeps the token count of each row of the segment.
@@ -183,16 +183,21 @@ impl NativeIndexWriter {
             common_terms: COMMON_TERMS,
             pair_min_rows: PAIR_MIN_ROWS,
             rebuild_tokens: REBUILD_TOKENS,
-            pair_budget: budget,
+            pair_budget: 0,
         }
     }
 
     /// Like [`Self::new`], and also records where each term occurs in its
     /// rows and indexes pairs of words, for phrase lookups.
+    ///
+    /// The pairs of a segment are found while its terms are still in memory,
+    /// so half of `budget` goes to the terms and half to the pairs.
     pub fn with_positions(case_sensitive: bool, budget: usize) -> Self {
+        let pair_budget = budget / 2;
         Self {
             terms: Terms::Positioned(HashMap::new(), Separators::default(), Vec::new()),
-            ..Self::new(case_sensitive, budget)
+            pair_budget,
+            ..Self::new(case_sensitive, budget - pair_budget)
         }
     }
 
@@ -231,12 +236,19 @@ impl NativeIndexWriter {
             // common path cheap.
             if positioned {
                 // Positions need the tokens in order, and every occurrence
-                // still adds to them.
-                let mut distinct = tokens.clone();
-                distinct.sort_unstable();
-                distinct.dedup();
-                reserved =
-                    reserve(&distinct) + (tokens.len() - distinct.len()) * POSITION_RESERVE_BYTES;
+                // still adds to them. Sorting indexes takes a quarter of the
+                // memory of a copy of the tokens.
+                if tokens.len() >= 1 << 31 {
+                    return Err(too_large("too many tokens in a row"));
+                }
+                let mut order: Vec<u32> = (0..tokens.len() as u32).collect();
+                order.sort_unstable_by_key(|&i| tokens[i as usize]);
+                order.dedup_by_key(|i| tokens[*i as usize]);
+                reserved = order
+                    .iter()
+                    .map(|&i| tokens[i as usize].len() + per_token)
+                    .sum::<usize>()
+                    + (tokens.len() - order.len()) * POSITION_RESERVE_BYTES;
             } else {
                 tokens.sort_unstable();
                 tokens.dedup();
@@ -269,9 +281,6 @@ impl NativeIndexWriter {
                 }
             }
             Terms::Positioned(terms, separators, row_tokens) => {
-                if tokens.len() >= 1 << 31 {
-                    return Err(invalid("too many tokens in a row"));
-                }
                 for (i, &token) in tokens.iter().enumerate() {
                     let posting = match terms.get_mut(token) {
                         Some(posting) => {
@@ -541,8 +550,11 @@ fn compress_frame(
     seal_frame(out, start, base)
 }
 
-/// Tokens of the rows rebuilt at once to find pairs.
+/// Tokens of the rows rebuilt at once to find pairs, at most.
 const REBUILD_TOKENS: usize = 1 << 20;
+/// Bytes of the rebuild buffers per token: its term, its separator, and an
+/// offset for at most one row.
+const REBUILD_BYTES_PER_TOKEN: usize = size_of::<u32>() + size_of::<u16>() + size_of::<usize>();
 
 /// The positions of a term not rebuilt yet.
 struct Cursor<'a> {
@@ -632,14 +644,20 @@ impl PairBuilder<'_> {
         let mut chunk_pairs: HashMap<(u32, u16, u32), Vec<u32>, ahash::RandomState> =
             HashMap::default();
         // The term and following separator of every token of a chunk of whole
-        // rows, or NONE for terms that are in no pair. Chunks bound this memory,
-        // which the term budget does not charge; the pairs are charged to
-        // their own budget.
+        // rows, or NONE for terms that are in no pair. Chunks bound this
+        // memory, which is charged with the pairs.
         const NONE: u32 = u32::MAX;
         let mut term_at = Vec::new();
         let mut separator_at = Vec::new();
         let mut offsets = Vec::new();
         let mut charged = 0usize;
+        // A quarter of the budget sizes the chunks; the buffers keep the
+        // capacity of the largest one.
+        let rebuild_tokens = self
+            .rebuild_tokens
+            .min(self.budget / 4 / REBUILD_BYTES_PER_TOKEN)
+            .max(1);
+        let mut buffers = 0usize;
         let mut start = 0;
         while start < self.row_tokens.len() {
             offsets.clear();
@@ -649,7 +667,7 @@ impl PairBuilder<'_> {
             while end < self.row_tokens.len() {
                 let tokens = offsets.last().unwrap() + self.row_tokens[end] as usize;
                 if end > start
-                    && (tokens > self.rebuild_tokens || end - start >= self.rebuild_tokens)
+                    && (tokens > rebuild_tokens || end - start >= rebuild_tokens)
                 {
                     break;
                 }
@@ -657,6 +675,13 @@ impl PairBuilder<'_> {
                 end += 1;
             }
             let tokens = *offsets.last().unwrap();
+            buffers = buffers.max(
+                tokens * (size_of::<u32>() + size_of::<u16>())
+                    + offsets.len() * size_of::<usize>(),
+            );
+            if charged + buffers > self.budget {
+                return Ok(None);
+            }
             term_at.clear();
             term_at.resize(tokens, NONE);
             separator_at.clear();
@@ -729,7 +754,7 @@ impl PairBuilder<'_> {
                         rows.push(row);
                         // A row costs at most 4 bytes in a bitmap.
                         charged += 4;
-                        if charged > self.budget {
+                        if charged + buffers > self.budget {
                             return Ok(None);
                         }
                     }

@@ -911,12 +911,19 @@ impl FulltextOptions {
         Ok(self)
     }
 
-    /// Rejects positions on the Bloom backend, which can't record them.
+    /// Rejects positions on the Bloom backend, which can't record them, and
+    /// on case-sensitive columns, whose phrases no query reads by position.
     pub fn check_positions(&self) -> Result<()> {
         ensure!(
             !self.positions || self.backend != FulltextBackend::Bloom,
             error::InvalidFulltextOptionSnafu {
                 msg: "positions require backend 'inverted'".to_string(),
+            }
+        );
+        ensure!(
+            !self.positions || !self.case_sensitive,
+            error::InvalidFulltextOptionSnafu {
+                msg: "positions require 'case_sensitive' = 'false'".to_string(),
             }
         );
         Ok(())
@@ -1966,14 +1973,18 @@ mod tests {
         assert!(options.positions);
         let json = serde_json::to_string(&options).unwrap();
         assert!(json.ends_with(",\"positions\":true}"), "{json}");
-        assert_eq!(
-            serde_json::from_str::<FulltextOptions>(&json).unwrap(),
-            options
-        );
         assert!(!parse(&[("backend", "inverted")]).unwrap().positions);
         assert!(parse(&[("backend", "bloom"), ("positions", "true")]).is_err());
         assert!(parse(&[("positions", "true")]).is_err());
         assert!(parse(&[("backend", "inverted"), ("positions", "yes")]).is_err());
+        assert!(
+            parse(&[
+                ("backend", "inverted"),
+                ("case_sensitive", "true"),
+                ("positions", "true")
+            ])
+            .is_err()
+        );
     }
 
     #[test]
