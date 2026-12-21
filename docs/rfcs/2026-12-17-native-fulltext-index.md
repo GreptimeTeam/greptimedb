@@ -102,7 +102,7 @@ Partial counts are summed like other partial aggregates, including across datano
 
 Rollback to v1.2 is supported. The native index uses its own Puffin blob type, and v1.2 ignores blobs it does not know. For a file that has native postings and no Tantivy blob, v1.2 skips index pruning for the column and filters the rows, so it returns the same rows as without an index. Files that still carry Tantivy blobs, and files that v1.2 writes after the rollback, keep the v1.2 behavior, including its Tantivy prefilter. A table that mixes both kinds of files therefore returns what v1.2 returns for each file. `matches` is evaluated with the v1.2 rule.
 
-The version that adds the native reader also writes it. After the upgrade, existing Tantivy blobs are ignored: those files are filtered row by row until compaction rewrites them with native postings.
+The version that adds the native reader also writes it. After the upgrade, existing Tantivy blobs are ignored: those files are filtered row by row until compaction or `ADMIN BUILD_INDEX` rewrites them with native postings.
 
 Columns configured with `backend = 'bloom'` or without a backend don't change. In the Bloom backend, `analyzer = 'Chinese'` tokenizes the same way as `'English'`. The native backend does the same.
 
