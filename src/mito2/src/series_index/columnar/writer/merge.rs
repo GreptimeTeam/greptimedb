@@ -107,7 +107,7 @@ struct Head {
 
 impl Head {
     fn new(block: &MergeBlock, row: usize) -> Self {
-        let (key_len, labels) = sparse_key_size(block.labels(row).map(|(_, label)| label));
+        let (key_len, labels) = sparse_key_size(block.label_lens(row));
         let id = MetricSeriesId {
             table_id: block.table_id,
             tsid: block.tsids[row],
@@ -207,10 +207,10 @@ impl MergeCursor {
             if remaining == 0 {
                 break;
             }
-            let code = dict.codes[self.head.row] as usize;
-            if let Some(label) = dict.values[code].as_deref() {
+            let code = dict.codes[self.head.row];
+            if let Some(label) = dict.value(code) {
                 let builder = writer.block.column(column.ordinal);
-                column.append(builder, row, code, label);
+                column.append(builder, row, code as usize, label);
                 remaining -= 1;
             }
         }
@@ -229,8 +229,8 @@ impl ColumnMap {
     fn new(ordinal: usize, dict: &Dictionary) -> Self {
         // A distinct value per row cannot reuse a translation. The dictionary
         // includes the null slot, so even a fully populated unique column skips it.
-        let codes = if dict.values.len() <= dict.codes.len() {
-            vec![0; dict.values.len()]
+        let codes = if dict.len() <= dict.codes.len() {
+            vec![0; dict.len()]
         } else {
             Vec::new()
         };
