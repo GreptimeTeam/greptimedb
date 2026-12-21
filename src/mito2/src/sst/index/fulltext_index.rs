@@ -25,7 +25,8 @@ pub(crate) const INDEX_BLOB_TYPE_TANTIVY: &str = "greptime-fulltext-index-v1";
 pub(crate) const INDEX_BLOB_TYPE_NATIVE: &str = "greptime-fulltext-index-native-v1";
 /// Recorded in the manifest's bloom version field for native postings, so that
 /// `ADMIN BUILD_INDEX` rebuilds SSTs whose `tantivy` columns still hold Tantivy
-/// blobs, which record 0.
+/// blobs, which record 0. It shares that field with Bloom versions, so native
+/// format changes go into their own fields instead of bumping it.
 pub(crate) const FULLTEXT_NATIVE_VERSION: u8 = 1;
 /// Bloom blobs tokenized by `ScriptTokenizer`. A new key instead of a config field so that
 /// older versions, which would probe these tokens with their own rules and drop rows,
@@ -34,6 +35,9 @@ pub(crate) const INDEX_BLOB_TYPE_BLOOM: &str = "greptime-fulltext-index-bloom-v2
 /// Version of the bloom blobs stored under [`INDEX_BLOB_TYPE_BLOOM`], recorded in the
 /// manifest so that `ADMIN BUILD_INDEX` can find SSTs with older blobs.
 pub(crate) const FULLTEXT_BLOOM_VERSION: u8 = 2;
+// `is_index_consistent_with_region` accepts a newer Bloom version but needs the
+// exact native one, so every Bloom version must stay above it.
+const _: () = assert!(FULLTEXT_BLOOM_VERSION > FULLTEXT_NATIVE_VERSION);
 /// Bloom blobs from older versions. Their tokens don't follow `matches_term` boundaries,
 /// so queries never probe them; they are kept only for index metadata listing.
 pub(crate) const INDEX_BLOB_TYPE_BLOOM_V1: &str = "greptime-fulltext-index-bloom";

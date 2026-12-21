@@ -199,7 +199,10 @@ fn frames_end_within_u32() {
     let address = seal_frame(&mut out, 0, max - 14).unwrap();
     assert_eq!(frame_range(address, max).unwrap(), max - 14..max);
     let mut out = vec![0u8; 10];
-    assert_invalid(seal_frame(&mut out, 0, max - 13));
+    assert!(matches!(
+        seal_frame(&mut out, 0, max - 13),
+        Err(Error::NativeIndexTooLarge { .. })
+    ));
 }
 
 /// Bytes written by the v1 writer for `["Error: disk full", "", "disk ok"]`.
