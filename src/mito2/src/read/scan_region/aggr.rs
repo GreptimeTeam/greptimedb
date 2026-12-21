@@ -73,6 +73,9 @@ pub(crate) struct StatisticsSplitPlan {
     /// Indexes into `ScanInput::files` of the other files intersecting the query
     /// time range. Memtable ranges always stay in the residual scan.
     pub(crate) remaining_file_indices: Vec<usize>,
+    /// Indexes of the remaining files whose postings failed to count the term
+    /// filters. The residual scan reads them without trying the postings again.
+    pub(crate) uncounted_file_indices: Vec<usize>,
     /// Term selection of the residual scan, over the remaining files only.
     pub(crate) term_selection: Option<Box<TermSelectionPlan>>,
 }
@@ -222,7 +225,10 @@ async fn count_term_rows(
                 exact_rows = exact_rows.checked_add(usize::try_from(rows).ok()?)?;
                 exact.push(index);
             }
-            None => classification.remaining.push(index),
+            None => {
+                classification.remaining.push(index);
+                classification.uncounted.push(index);
+            }
         }
     }
     classification.exact = exact;
@@ -277,6 +283,15 @@ impl TermDecision {
                 .collect(),
             files,
         })
+    }
+
+    /// Leaves `files` to the residual part without reading their postings.
+    /// Returns `None` if no file is left to decide.
+    pub(crate) fn without(mut self, files: &HashSet<FileId>) -> Option<Self> {
+        self.files
+            .retain(|file| !files.contains(&file.file_id().file_id()));
+        self.rows.retain(|file_id, _| !files.contains(file_id));
+        (!self.files.is_empty()).then_some(self)
     }
 
     pub(crate) fn files(&self) -> &[FileHandle] {
@@ -502,6 +517,7 @@ fn resolve(
     Some(MetadataAggr::Split(StatisticsSplitPlan {
         stats,
         remaining_file_indices: classification.remaining,
+        uncounted_file_indices: classification.uncounted,
         term_selection: None,
     }))
 }
@@ -690,6 +706,8 @@ struct Classification {
     key_filter: bool,
     /// Term filters whose rows the exact files must count from postings.
     terms: Option<TermFormula>,
+    /// Indexes of the files in `remaining` whose postings failed to count.
+    uncounted: Vec<usize>,
 }
 
 impl Classification {
@@ -766,6 +784,7 @@ fn classify(
         exact_rows: 0,
         key_filter: filters.codec.is_some(),
         terms: filters.terms,
+        uncounted: Vec::new(),
     };
     for (position, (index, candidate)) in intersecting.into_iter().enumerate() {
         let file = &input.files[index];
