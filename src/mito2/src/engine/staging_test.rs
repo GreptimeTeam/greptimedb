@@ -62,7 +62,9 @@ use crate::manifest::action::{
     RegionChange, RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList,
     RegionPartitionExprChange,
 };
-use crate::region::{LeaderState, MitoRegionRef, RegionOperation, RegionState};
+use crate::region::{
+    LeaderState, MitoRegionRef, RegionOperation, RegionState, StagingCommitOutcome,
+};
 use crate::request::{BackgroundNotify, RegionEditRequest, WorkerRequest};
 use crate::sst::FormatType;
 use crate::sst::file::FileMeta;
@@ -2636,7 +2638,7 @@ async fn test_writes_wait_while_staging_ends(#[case] downgrade: bool) {
     }
     region
         .leadership()
-        .leave_ending_staging(started, &Ok::<(), Error>(()));
+        .leave_ending_staging(started, StagingCommitOutcome::Committed);
     send_staging_ended(&engine, region_id).await;
 
     // The drained write sees the state that the end of staging left: a downgrade refuses it.
@@ -2668,7 +2670,7 @@ async fn test_writes_after_staging_ends_wait_for_stalled_writes() {
     // stalled put, waits behind it.
     region
         .leadership()
-        .leave_ending_staging(started, &Ok::<(), Error>(()));
+        .leave_ending_staging(started, StagingCommitOutcome::Committed);
     let delete_engine = engine.clone();
     let rows = Rows {
         schema: delete_rows_schema(&CreateRequestBuilder::new().build()),
@@ -2706,7 +2708,7 @@ async fn test_bulk_writes_after_staging_ends_wait_for_stalled_writes() {
     // waits behind it.
     region
         .leadership()
-        .leave_ending_staging(started, &Ok::<(), Error>(()));
+        .leave_ending_staging(started, StagingCommitOutcome::Committed);
     let second = bulk_insert(5);
     wait_for_stalls(&listener, 2).await;
     assert!(region.version().memtables.is_empty());
@@ -2767,7 +2769,7 @@ async fn test_migration_flush_retries_while_staging_ends() {
 
     region
         .leadership()
-        .leave_ending_staging(started, &Ok::<(), Error>(()));
+        .leave_ending_staging(started, StagingCommitOutcome::Committed);
     assert_eq!(0, migration_flush().await.unwrap().affected_rows);
 }
 

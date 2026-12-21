@@ -77,7 +77,9 @@ use crate::manifest::manager::{ManifestTarget, RegionManifestManager};
 use crate::memtable::MemtableId;
 use crate::memtable::version::MemtableVersion;
 use crate::metrics::manifest_size::RegionManifestSizeMetric;
-pub(crate) use crate::region::leadership::{AwaitedPromotion, RegionLeadership};
+pub(crate) use crate::region::leadership::{
+    AwaitedPromotion, RegionLeadership, StagingCommitOutcome,
+};
 use crate::region::version::{VersionControlRef, VersionRef};
 use crate::request::{OnFailure, OptionOutputTx};
 use crate::sst::file::{FileHandle, FileMeta, FileMetaRef, FileTimeRange, RegionFileId, overlaps};
@@ -289,6 +291,19 @@ impl StagingPartitionInfo {
         Self {
             partition_directive,
             partition_rule_version,
+        }
+    }
+}
+
+impl StagingCommitOutcome {
+    /// Classifies the manifest result without consuming the error returned to the caller.
+    fn from_result<T>(result: &Result<T>) -> Self {
+        match result {
+            Ok(_) => Self::Committed,
+            Err(Error::ManifestVersionConflict { .. } | Error::RegionLeaseExpired { .. }) => {
+                Self::Fenced
+            }
+            Err(_) => Self::Retryable,
         }
     }
 }
@@ -1367,9 +1382,10 @@ impl MitoRegion {
                 .apply_edit(Some(staged_edit), &[], self.file_purger.clone());
         }
         let result = result.map(|(pending, _)| pending);
-        let next_state = self
-            .leadership()
-            .leave_ending_staging(ending_started_at, &result);
+        let next_state = self.leadership().leave_ending_staging(
+            ending_started_at,
+            StagingCommitOutcome::from_result(&result),
+        );
         if next_state != RegionState::Leader(LeaderState::STAGING) {
             // Only a retry commits the staged actions. The listings gate on the state and do not
             // rely on this.
@@ -3020,7 +3036,9 @@ mod tests {
     use store_api::storage::{FileId, RegionId};
 
     use crate::access_layer::AccessLayer;
-    use crate::error::{Error, ManifestVersionConflictSnafu, Result, UnexpectedSnafu};
+    use crate::error::{
+        Error, ManifestVersionConflictSnafu, RegionLeaseExpiredSnafu, Result, UnexpectedSnafu,
+    };
     use crate::manifest::action::{
         RegionChange, RegionEdit, RegionMetaAction, RegionMetaActionList, RegionPartitionExprChange,
     };
@@ -3031,7 +3049,7 @@ mod tests {
     use crate::region::{
         IndexBuildSource, IndexPublication, IndexPublicationStale, LeaderState, ManifestContext,
         ManifestStats, MitoRegion, RegionLeadership, RegionOperation, RegionState, RegionStats,
-        StagingPartitionInfo, TailPublication, TailsEditor,
+        StagingCommitOutcome, StagingPartitionInfo, TailPublication, TailsEditor,
     };
     use crate::sst::FormatType;
     use crate::sst::file::{FileHandle, FileMeta};
@@ -4290,7 +4308,8 @@ mod tests {
                 leadership.current_state(),
                 RegionState::Leader(LeaderState::ENDING_STAGING)
             );
-            let state = leadership.leave_ending_staging(started, result);
+            let state =
+                leadership.leave_ending_staging(started, StagingCommitOutcome::from_result(result));
             // Only a return to staging keeps the partition info for the retry.
             assert_eq!(
                 leadership.staging_partition_info().is_some(),
@@ -4319,6 +4338,11 @@ mod tests {
             RegionState::Leader(LeaderState::NORMAL)
         );
         assert_eq!(end(&conflict, &|| {}), RegionState::Follower);
+        let expired: Result<()> = RegionLeaseExpiredSnafu { region_id }.fail();
+        assert_eq!(
+            end(&expired, &|| leadership.begin_downgrade()),
+            RegionState::Follower
+        );
         // The Leader lease expired while the commit ran; no deadline counts as expired.
         lease.enable();
         assert_eq!(end(&committed, &|| {}), RegionState::Follower);

@@ -24,7 +24,7 @@ use store_api::region_engine::RegionRole;
 use store_api::region_request::StagingPartitionDirective;
 use store_api::storage::RegionId;
 
-use crate::error::{Error, RegionLeaseNotReceivedSnafu, RegionStateSnafu, Result, UnexpectedSnafu};
+use crate::error::{RegionLeaseNotReceivedSnafu, RegionStateSnafu, Result, UnexpectedSnafu};
 use crate::lease::{Deadline, NodeLease, lease_nanos};
 use crate::region::state::{self, AtomicRegionState, RoleTransition};
 use crate::region::{
@@ -58,6 +58,29 @@ pub(crate) struct RegionLeadership {
     /// During the staging mode, the region metadata in [`crate::region::version::VersionControlRef`] is not updated,
     /// so we need to store the partition info separately.
     staging_partition_info: Mutex<Option<StagingPartitionInfo>>,
+}
+
+/// Effect of the staging commit on leadership.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum StagingCommitOutcome {
+    /// The staging changes were published.
+    Committed,
+    /// The staging session can be retained for another commit attempt.
+    Retryable,
+    /// The writer lost the right to publish.
+    Fenced,
+}
+
+impl StagingCommitOutcome {
+    fn next_state(self, downgrade_started: bool, lease_expired: bool) -> RegionState {
+        match self {
+            Self::Fenced => RegionState::Follower,
+            _ if downgrade_started => RegionState::Leader(LeaderState::DOWNGRADING),
+            _ if lease_expired => RegionState::Follower,
+            Self::Committed => RegionState::Leader(LeaderState::NORMAL),
+            Self::Retryable => RegionState::Leader(LeaderState::STAGING),
+        }
+    }
 }
 
 /// What [RegionLeadership::promote_unless_downgrade_started_after] did with a Leader lease.
@@ -361,31 +384,17 @@ impl RegionLeadership {
         Ok(Instant::now())
     }
 
-    /// Leaves [LeaderState::ENDING_STAGING], entered at `ending_started_at`, after the end
-    /// commit returned `result`. Returns the state the region leaves it for, which is in order:
-    /// - Follower if the commit conflicted with another writer or failed on an expired lease;
-    /// - Downgrading if a downgrade began meanwhile;
-    /// - Follower if the Leader lease has expired;
-    /// - Writable if the commit succeeded;
-    /// - Staging otherwise, keeping the staging partition info for a retry.
-    pub(crate) fn leave_ending_staging<T>(
+    /// Resolves the commit against downgrades and lease expiry under the promotion fence.
+    /// Only a return to staging retains the partition information for a retry.
+    pub(crate) fn leave_ending_staging(
         &self,
         ending_started_at: Instant,
-        result: &Result<T>,
+        outcome: StagingCommitOutcome,
     ) -> RegionState {
         let fence = self.promotion_fence.lock().unwrap();
+        let downgrade_started = fence.downgrade_started_at > ending_started_at;
         let lease_expired = self.node_lease.is_enabled() && self.is_leader_lease_expired();
-        let next_state = match result {
-            Err(Error::ManifestVersionConflict { .. } | Error::RegionLeaseExpired { .. }) => {
-                RegionState::Follower
-            }
-            _ if fence.downgrade_started_at > ending_started_at => {
-                RegionState::Leader(LeaderState::DOWNGRADING)
-            }
-            _ if lease_expired => RegionState::Follower,
-            Ok(_) => RegionState::Leader(LeaderState::NORMAL),
-            Err(_) => RegionState::Leader(LeaderState::STAGING),
-        };
+        let next_state = outcome.next_state(downgrade_started, lease_expired);
         // Role changes leave a region that is ending staging alone.
         self.state.store(next_state);
         if next_state != RegionState::Leader(LeaderState::STAGING) {
@@ -735,6 +744,38 @@ impl RegionLeadership {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_staging_commit_precedence() {
+        let downgrading = RegionState::Leader(LeaderState::DOWNGRADING);
+        let follower = RegionState::Follower;
+        // Columns are (no race, expiry, downgrade, both).
+        for (outcome, expected) in [
+            (
+                StagingCommitOutcome::Committed,
+                [
+                    RegionState::Leader(LeaderState::NORMAL),
+                    follower,
+                    downgrading,
+                    downgrading,
+                ],
+            ),
+            (
+                StagingCommitOutcome::Retryable,
+                [
+                    RegionState::Leader(LeaderState::STAGING),
+                    follower,
+                    downgrading,
+                    downgrading,
+                ],
+            ),
+            (StagingCommitOutcome::Fenced, [follower; 4]),
+        ] {
+            let actual = [(false, false), (false, true), (true, false), (true, true)]
+                .map(|(downgrade, expired)| outcome.next_state(downgrade, expired));
+            assert_eq!(actual, expected, "{outcome:?}");
+        }
+    }
 
     fn writable_leader() -> RegionLeadership {
         RegionLeadership::new(
