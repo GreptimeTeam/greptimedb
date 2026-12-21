@@ -645,7 +645,11 @@ async fn convert_and_install(
 
     let prepare = move |group| match group {
         Group::Mutations(group) => mutable.partitions().prepare_mutations(&group, &bulk_schema),
-        Group::Bulk(part) => mutable.partitions().prepare_bulk(part),
+        Group::Bulk(part) => {
+            #[cfg(test)]
+            test_hooks::wait_if_bulk_prepare_held(&mutable);
+            mutable.partitions().prepare_bulk(part)
+        }
     };
     let results = prepare_and_install(groups, in_order, prepare, PreparedWrites::install).await;
     let Some(positions) = positions else {
@@ -779,7 +783,7 @@ fn split_by_rows(writes: Vec<Write>) -> Vec<Vec<Write>> {
         Write::Mutation(kvs) => kvs.num_rows(),
         Write::Bulk(_) => 0,
     };
-    let total_rows = writes.iter().map(rows).sum::<usize>().max(1);
+    let total_rows = writes.iter().map(rows).sum::<usize>();
     let num_chunks = (total_rows / MAX_SHARED_ROWS).clamp(1, TARGET_SHARED_TASKS);
     if num_chunks == 1 {
         return vec![writes];
@@ -838,21 +842,20 @@ fn group_writes(
             separate_groups(writes.into_iter().map(|(_, write)| write)),
         );
     }
-    let is_sorted = writes.is_sorted_by_key(|(start, _)| *start);
-    let writes = writes
-        .into_iter()
-        .filter_map(|(start, write)| Some((start?, write)));
-    let mut writes = writes.enumerate().collect::<Vec<_>>();
-    let positions = (!is_sorted).then(|| {
-        writes.sort_by_key(|(_, (start, _))| *start);
-        writes.iter().map(|(position, _)| *position).collect()
+    let mut writes = writes;
+    let positions = (!writes.is_sorted_by_key(|(start, _)| *start)).then(|| {
+        // Both sorts are stable, so they move the writes in the same way.
+        let mut positions = (0..writes.len()).collect::<Vec<_>>();
+        positions.sort_by_key(|position| writes[*position].0);
+        writes.sort_by_key(|(start, _)| *start);
+        positions
     });
 
     let enough_rows = enough_rows(small_rows);
     let mut groups = Vec::with_capacity(writes.len());
     // The partition, the rows and the bytes of the last group of mutations.
-    let mut open: Option<(Timestamp, usize, usize)> = None;
-    for (_, (start, write)) in writes {
+    let mut open: Option<(Option<Timestamp>, usize, usize)> = None;
+    for (start, write) in writes {
         let kvs = match write {
             Write::Mutation(kvs) => kvs,
             Write::Bulk(part) => {
@@ -917,6 +920,7 @@ pub(crate) mod test_hooks {
     use store_api::storage::RegionId;
     use tokio::sync::watch;
 
+    use crate::memtable::version::MutableMemtablesRef;
     use crate::region::version::VersionControlRef;
 
     /// Channels of an armed bulk-install barrier; dropping the senders (by
@@ -1000,6 +1004,32 @@ pub(crate) mod test_hooks {
 
     fn disarm_barrier(id: u64) {
         lock_active_barriers().retain(|barrier| barrier.id != id);
+    }
+
+    /// The memtables whose next bulk part waits before it is converted, and what releases it.
+    static HELD_BULK_PREPARE: Mutex<Option<(usize, std::sync::mpsc::Receiver<()>)>> =
+        Mutex::new(None);
+
+    /// Makes the next bulk part converted for `memtables` wait until the returned sender sends or
+    /// is dropped.
+    pub(crate) fn hold_bulk_prepare(
+        memtables: &MutableMemtablesRef,
+    ) -> std::sync::mpsc::Sender<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let key = std::sync::Arc::as_ptr(memtables) as usize;
+        *HELD_BULK_PREPARE.lock().unwrap() = Some((key, rx));
+        tx
+    }
+
+    pub(crate) fn wait_if_bulk_prepare_held(memtables: &MutableMemtablesRef) {
+        let key = std::sync::Arc::as_ptr(memtables) as usize;
+        let held = {
+            let mut held = HELD_BULK_PREPARE.lock().unwrap();
+            held.take_if(|(held_key, _)| *held_key == key)
+        };
+        if let Some((_, release)) = held {
+            let _ = release.recv();
+        }
     }
 
     /// Pauses a bulk write before installing its parts until the barrier is
@@ -1866,6 +1896,35 @@ mod tests {
             let installed = installed.lock().unwrap();
             assert_eq!(expected, installed.try_iter().collect::<Vec<_>>());
         }
+    }
+
+    /// With merge mode last_row, a part enters its memtable while another write is converted.
+    #[tokio::test]
+    async fn test_last_row_parts_do_not_wait_for_the_others() {
+        let region = new_last_non_null_region();
+        let mut ctx = new_write_ctx(&region);
+        Arc::make_mut(&mut ctx.version).options.merge_mode = Some(MergeMode::LastRow);
+        let _bulk = push_value(&mut ctx, Via::Bulk, &[0], Some(1.0));
+        let _mutation = push_value(&mut ctx, Via::Wal, &[1], Some(2.0));
+        let release = test_hooks::hold_bulk_prepare(&ctx.version.memtables.mutable);
+        let write = tokio::spawn(async move { ctx.write_memtables().await });
+
+        let num_rows = || {
+            let memtables = region.current().version.memtables.list_memtables();
+            memtables
+                .iter()
+                .map(|memtable| memtable.stats().num_rows())
+                .sum::<usize>()
+        };
+        let start = std::time::Instant::now();
+        while num_rows() == 0 {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(1, num_rows());
+        release.send(()).unwrap();
+        write.await.unwrap();
+        assert_eq!(2, num_rows());
     }
 
     /// Parts that mutations share must also enter the memtables in sequence order.
