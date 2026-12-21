@@ -742,6 +742,7 @@ impl ScanRegion {
         if input.allows_exact_row_count() && input.files.is_empty() && input.memtables.is_empty() {
             input.metadata_aggr_stats = Some(MetadataAggrStats::exact_rows(0));
         }
+        let mut uncounted = Vec::new();
         if self.experimental_metadata_aggr
             && let Some(hint) = self.request.metadata_aggr_hint.as_ref()
             && !hint.is_empty()
@@ -758,10 +759,20 @@ impl ScanRegion {
                 .await
             {
                 Some(aggr::MetadataAggr::Exact(stats)) => input.metadata_aggr_stats = Some(stats),
-                Some(aggr::MetadataAggr::Split(plan)) => input.statistics_split = Some(plan),
+                Some(aggr::MetadataAggr::Split(plan)) => {
+                    uncounted.clone_from(&plan.uncounted_file_indices);
+                    input.statistics_split = Some(plan);
+                }
+                Some(aggr::MetadataAggr::Uncounted(files)) => uncounted = files,
                 None => {}
             }
         }
+        // The term selection doesn't try again the files whose postings
+        // failed to count the same term filters.
+        let uncounted: HashSet<_> = uncounted
+            .into_iter()
+            .map(|index| input.files[index].file_id().file_id())
+            .collect();
         if let Some(reader) = proven_reader
             && !input.requires_narthex_preparation()
         {
@@ -772,12 +783,6 @@ impl ScanRegion {
                         .remaining_file_indices
                         .iter()
                         .map(|&index| input.files[index].clone())
-                        .collect();
-                    // The count tried the same term filters on these.
-                    let uncounted = split
-                        .uncounted_file_indices
-                        .iter()
-                        .map(|&index| input.files[index].file_id().file_id())
                         .collect();
                     if let Some(plan) =
                         input
@@ -794,6 +799,7 @@ impl ScanRegion {
                 }
                 None => {
                     input.term_selection = aggr::TermDecision::new(&input, &self.request)
+                        .and_then(|decision| decision.without(&uncounted))
                         .and_then(|decision| {
                             TermSelectionPlan::new(&input, Arc::new(decision), reader)
                         })

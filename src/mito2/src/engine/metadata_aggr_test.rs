@@ -4585,4 +4585,18 @@ async fn test_term_selection_keeps_failed_file_residual() {
         split.residual,
         crate::read::scan_region::SplitResidual::Remaining
     ));
+
+    // The same holds when no file is counted and the scan has no split.
+    *fail_next.lock().unwrap() = Some(files[1].file_id().file_id().to_string());
+    let count_request = ScanRequest {
+        filters: vec![
+            count_request.filters[0].clone(),
+            col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(3000), None))),
+        ],
+        ..count_request
+    };
+    let input = scan_region(&count_request).scan_input().await.unwrap();
+    assert!(fail_next.lock().unwrap().is_none());
+    assert!(input.statistics_split.is_none());
+    assert!(input.term_selection.is_none());
 }

@@ -657,7 +657,7 @@ impl PairBuilder<'_> {
             .rebuild_tokens
             .min(self.budget / 4 / REBUILD_BYTES_PER_TOKEN)
             .max(1);
-        let mut buffers = 0usize;
+        let (mut max_tokens, mut max_offsets) = (0usize, 0usize);
         let mut start = 0;
         while start < self.row_tokens.len() {
             offsets.clear();
@@ -675,10 +675,10 @@ impl PairBuilder<'_> {
                 end += 1;
             }
             let tokens = *offsets.last().unwrap();
-            buffers = buffers.max(
-                tokens * (size_of::<u32>() + size_of::<u16>())
-                    + offsets.len() * size_of::<usize>(),
-            );
+            max_tokens = max_tokens.max(tokens);
+            max_offsets = max_offsets.max(offsets.len());
+            let buffers = max_tokens * (size_of::<u32>() + size_of::<u16>())
+                + max_offsets * size_of::<usize>();
             if charged + buffers > self.budget {
                 return Ok(None);
             }

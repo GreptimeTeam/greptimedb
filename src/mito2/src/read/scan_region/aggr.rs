@@ -65,6 +65,9 @@ pub(crate) enum MetadataAggr {
     Exact(MetadataAggrStats),
     /// Some files are exact; the rest of the sources must still be scanned.
     Split(StatisticsSplitPlan),
+    /// No statistics. Indexes into `ScanInput::files` of the files whose
+    /// postings failed to count the term filters.
+    Uncounted(Vec<usize>),
 }
 
 /// Disjoint source sets for an exact part and a residual scan of one read view.
@@ -522,7 +525,8 @@ fn resolve(
         return Some(MetadataAggr::Exact(stats));
     }
     if !allow_partial || classification.exact.is_empty() {
-        return None;
+        return (!classification.uncounted.is_empty())
+            .then_some(MetadataAggr::Uncounted(classification.uncounted));
     }
     let stats = build_stats(
         input,
@@ -1637,7 +1641,7 @@ mod tests {
     fn exact_count(input: &ScanInput, request: &ScanRequest) -> Option<usize> {
         match counted(input, request)? {
             MetadataAggr::Exact(stats) => stats.exact_rows,
-            MetadataAggr::Split(_) => None,
+            MetadataAggr::Split(_) | MetadataAggr::Uncounted(_) => None,
         }
     }
 
@@ -2398,7 +2402,7 @@ mod tests {
                     Some((plan.stats.exact_rows?, plan.remaining_file_indices.len()))
                 }
                 Some(MetadataAggr::Exact(_)) => panic!("unexpected exact count"),
-                None => None,
+                Some(MetadataAggr::Uncounted(_)) | None => None,
             }
         };
         // A residual file with an unknown row count is scanned as usual.
@@ -2425,7 +2429,7 @@ mod tests {
                     Some((plan.stats.exact_rows?, plan.remaining_file_indices.len()))
                 }
                 Some(MetadataAggr::Exact(_)) => panic!("memtables must stay residual"),
-                None => None,
+                Some(MetadataAggr::Uncounted(_)) | None => None,
             }
         };
         // The memtable only holds a row at 0, but its container reaches 15,
