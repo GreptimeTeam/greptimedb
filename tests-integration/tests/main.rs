@@ -28,6 +28,7 @@ mod grpc;
 mod http;
 mod flow_ddl_event;
 mod gc_event;
+mod join_selection;
 mod json2;
 mod jsonbench;
 mod metadata_aggr;

@@ -452,6 +452,14 @@ fn find_side_merge_scan(
             }
             LogicalPlan::Repartition(rep) => plan = &rep.input,
             LogicalPlan::Extension(ext) => {
+                if let Some(merge_sort) =
+                    ext.node
+                        .as_any()
+                        .downcast_ref::<crate::dist_plan::merge_sort::MergeSortLogicalPlan>()
+                {
+                    plan = &merge_sort.input;
+                    continue;
+                }
                 let merge_scan = ext.node.as_any().downcast_ref::<MergeScanLogicalPlan>()?;
                 return (!merge_scan.is_placeholder()).then(|| {
                     (

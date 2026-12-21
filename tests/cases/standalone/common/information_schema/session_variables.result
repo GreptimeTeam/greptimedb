@@ -23,6 +23,7 @@ ORDER BY VARIABLE_NAME;
 +-----------------------------------------------+----------------+
 | max_execution_time                            | 0              |
 | query.allow_query_fallback                    | false          |
+| query.enable_join_scan_bounds                 | false          |
 | query.enable_remote_dynamic_filter_pushdown   | true           |
 | query.experimental_enable_factorized_join_agg | false          |
 | query.experimental_native_promql              | false          |

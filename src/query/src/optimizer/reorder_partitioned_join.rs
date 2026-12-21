@@ -1,0 +1,328 @@
+// Copyright 2023 Greptime Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::sync::Arc;
+
+use datafusion::config::ConfigOptions;
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion_common::Result;
+use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
+
+use crate::dist_plan::{JoinScanBoundsOptions, MergeScanExec};
+
+/// Builds a partitioned hash join on the smaller of two comparable scan bounds.
+/// DataFusion and the PromQL rule have already decided the partition mode.
+#[derive(Debug)]
+pub(crate) struct ReorderPartitionedJoin;
+
+impl PhysicalOptimizerRule for ReorderPartitionedJoin {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        config: &ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if !config.optimizer.join_reordering
+            || config
+                .extensions
+                .get::<JoinScanBoundsOptions>()
+                .is_none_or(|options| !options.enabled)
+        {
+            return Ok(plan);
+        }
+        plan.transform_up(reorder_join).data()
+    }
+
+    fn name(&self) -> &str {
+        "ReorderPartitionedJoin"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
+fn reorder_join(plan: Arc<dyn ExecutionPlan>) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    if let Some(join) = plan.downcast_ref::<HashJoinExec>()
+        && *join.partition_mode() == PartitionMode::Partitioned
+        && join.join_type().supports_swap()
+        && !join.null_aware
+        && join.dynamic_expressions_produced().is_empty()
+        && let (Some(left), Some(right)) = (row_bound(join.left()), row_bound(join.right()))
+        && right < left
+    {
+        return Ok(Transformed::yes(
+            join.swap_inputs(PartitionMode::Partitioned)?,
+        ));
+    }
+    Ok(Transformed::no(plan))
+}
+
+/// Only follow operators that preserve rows or impose an explicit cap.
+/// In particular, a residual FilterExec makes the scan sizes incomparable.
+#[expect(
+    deprecated,
+    reason = "older plans can still contain CoalesceBatchesExec"
+)]
+fn row_bound(mut plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+    use datafusion::physical_plan::coalesce_batches::CoalesceBatchesExec;
+
+    let mut cap = usize::MAX;
+    loop {
+        if let Some(scan) = plan.downcast_ref::<MergeScanExec>() {
+            return Some(scan.join_row_bound()?.min(cap));
+        }
+        if let Some(limit) = plan.downcast_ref::<GlobalLimitExec>() {
+            if limit.skip() != 0 {
+                return None;
+            }
+            if let Some(fetch) = limit.fetch() {
+                cap = cap.min(fetch);
+            }
+        } else if plan.is::<LocalLimitExec>()
+            || plan.is::<SortExec>()
+            || plan.is::<CoalescePartitionsExec>()
+            || plan.is::<CoalesceBatchesExec>()
+        {
+            // Local limits and partition-preserving TopK apply fetch independently.
+            if let Some(fetch) = plan.fetch()
+                && let Some(total) = fetch.checked_mul(plan.output_partitioning().partition_count())
+            {
+                cap = cap.min(total);
+            }
+        } else if !plan.is::<ProjectionExec>() && !plan.is::<RepartitionExec>() {
+            return None;
+        }
+        plan = *plan.children().first()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_schema::{DataType, Field, Schema, TimeUnit};
+    use datafusion::datasource::DefaultTableSource;
+    use datafusion::datasource::empty::EmptyTable;
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::physical_plan::expressions::Column;
+    use datafusion::physical_plan::joins::JoinOn;
+    use datafusion_common::{JoinType, NullEquality};
+    use datafusion_expr::LogicalPlanBuilder;
+    use session::context::QueryContext;
+    use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
+    use store_api::region_engine::RegionScanBounds;
+    use store_api::storage::RegionId;
+    use table::table_name::TableName;
+
+    use super::*;
+    use crate::optimizer::test_util::sort_by;
+    use crate::query_engine::QueryEngineState;
+    use crate::region_query::tests::PlanningOnlyRegionQueryHandler;
+
+    fn enable_bounds(config: &mut ConfigOptions) {
+        config.extensions.insert(JoinScanBoundsOptions {
+            enabled: true,
+            ..Default::default()
+        });
+    }
+
+    fn scan(rows: Option<u64>, with_labels: bool) -> Arc<dyn ExecutionPlan> {
+        let mut fields = vec![
+            Field::new(DATA_SCHEMA_TSID_COLUMN_NAME, DataType::UInt64, false),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("value", DataType::Float64, true),
+        ];
+        if with_labels {
+            fields.push(Field::new("host", DataType::Utf8, true));
+        }
+        let schema = Arc::new(Schema::new(fields));
+        let source = Arc::new(DefaultTableSource::new(Arc::new(EmptyTable::new(
+            schema.clone(),
+        ))));
+        let plan = LogicalPlanBuilder::scan("t", source, None)
+            .unwrap()
+            .build()
+            .unwrap();
+        let scan = MergeScanExec::new(
+            &SessionStateBuilder::new().build(),
+            TableName::new("catalog", "schema", "t"),
+            (0..4).map(|id| RegionId::new(1024, id)).collect(),
+            plan,
+            &schema,
+            Arc::new(PlanningOnlyRegionQueryHandler),
+            QueryContext::arc(),
+            4,
+            None,
+            false,
+        )
+        .unwrap()
+        .with_resolved_scan_bounds(rows.map(|max_rows| RegionScanBounds {
+            max_rows,
+            scan_cost_bytes: max_rows,
+        }));
+        Arc::new(scan)
+    }
+
+    fn join(
+        left: Arc<dyn ExecutionPlan>,
+        right: Arc<dyn ExecutionPlan>,
+        mode: PartitionMode,
+    ) -> Arc<dyn ExecutionPlan> {
+        let on: JoinOn = vec![
+            (
+                Arc::new(Column::new(DATA_SCHEMA_TSID_COLUMN_NAME, 0)),
+                Arc::new(Column::new(DATA_SCHEMA_TSID_COLUMN_NAME, 0)),
+            ),
+            (
+                Arc::new(Column::new("ts", 1)),
+                Arc::new(Column::new("ts", 1)),
+            ),
+        ];
+        Arc::new(
+            HashJoinExec::try_new(
+                left,
+                right,
+                on,
+                None,
+                &JoinType::Inner,
+                Some(vec![0, 1, 2]),
+                mode,
+                NullEquality::NullEqualsNothing,
+                false,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn test_join_selection_limits_are_per_output_partition() {
+        let input = scan(Some(500_000), true);
+        let local: Arc<dyn ExecutionPlan> = Arc::new(LocalLimitExec::new(input.clone(), 200_000));
+        let global: Arc<dyn ExecutionPlan> =
+            Arc::new(GlobalLimitExec::new(input.clone(), 0, Some(200_000)));
+        let offset: Arc<dyn ExecutionPlan> =
+            Arc::new(GlobalLimitExec::new(input.clone(), 1, Some(1)));
+        let overflow: Arc<dyn ExecutionPlan> =
+            Arc::new(LocalLimitExec::new(input.clone(), usize::MAX));
+        let topk = sort_by(input.clone(), Column::new("ts", 1), false).with_fetch(Some(100_000));
+        let partitioned: Arc<dyn ExecutionPlan> =
+            Arc::new(topk.clone().with_preserve_partitioning(true));
+        let single: Arc<dyn ExecutionPlan> = Arc::new(topk);
+        assert_eq!(row_bound(&local), Some(500_000));
+        assert_eq!(row_bound(&global), Some(200_000));
+        assert_eq!(row_bound(&offset), None);
+        assert_eq!(row_bound(&overflow), Some(500_000));
+        assert_eq!(row_bound(&partitioned), Some(400_000));
+        assert_eq!(row_bound(&single), Some(100_000));
+
+        let right = scan(Some(300_000), false);
+        let mut config = ConfigOptions::default();
+        enable_bounds(&mut config);
+        for (left, expected) in [(local, 300_000), (global, 200_000)] {
+            let plan = join(left, right.clone(), PartitionMode::Partitioned);
+            let optimized = ReorderPartitionedJoin.optimize(plan, &config).unwrap();
+            let join = optimized.downcast_ref::<HashJoinExec>().unwrap();
+            assert_eq!(row_bound(join.left()), Some(expected));
+            assert_eq!(join.partition_mode(), &PartitionMode::Partitioned);
+        }
+    }
+
+    #[test]
+    fn test_join_selection_preserves_order_without_comparable_bounds() {
+        let larger = scan(Some(1000), true);
+        let smaller = scan(Some(10), false);
+        let missing = scan(None, true);
+        let mut config = ConfigOptions::default();
+        enable_bounds(&mut config);
+        for (left, right, mode) in [
+            (larger.clone(), smaller.clone(), PartitionMode::CollectLeft),
+            (larger.clone(), smaller.clone(), PartitionMode::Auto),
+            (
+                larger.clone(),
+                scan(Some(1000), false),
+                PartitionMode::Partitioned,
+            ),
+            (missing.clone(), smaller.clone(), PartitionMode::Partitioned),
+            (larger.clone(), missing, PartitionMode::Partitioned),
+            (smaller.clone(), larger.clone(), PartitionMode::Partitioned),
+        ] {
+            let original = join(left, right, mode);
+            let result = ReorderPartitionedJoin
+                .optimize(original.clone(), &config)
+                .unwrap();
+            assert!(Arc::ptr_eq(&result, &original));
+        }
+        let original = join(larger, smaller, PartitionMode::Partitioned);
+        config.optimizer.join_reordering = false;
+        let mut disabled = ConfigOptions::default();
+        disabled.extensions.insert(JoinScanBoundsOptions::default());
+        for options in [ConfigOptions::default(), disabled, config] {
+            let result = ReorderPartitionedJoin
+                .optimize(original.clone(), &options)
+                .unwrap();
+            assert!(Arc::ptr_eq(&result, &original));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_join_selection_after_promql_narrow_join_keeps_partitioned_mode() {
+        let engine = QueryEngineState::new(
+            catalog::memory::new_memory_catalog_manager().unwrap(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            Default::default(),
+            Default::default(),
+        );
+        let mut state = engine.session_state();
+        enable_bounds(state.config_mut().options_mut());
+        state.config_mut().options_mut().execution.target_partitions = 4;
+        let mut plan = join(
+            scan(Some(500_000), true),
+            scan(Some(4), false),
+            PartitionMode::Partitioned,
+        );
+        let schema = plan.schema();
+        // Running the new rule before PromqlTsidNarrowJoin would put the
+        // three-column scan on the left too early and trigger CollectLeft.
+        for rule in state.physical_optimizers() {
+            plan = rule.optimize(plan, state.config_options()).unwrap();
+        }
+        assert_eq!(plan.schema(), schema);
+        let mut seen = false;
+        plan.apply(|node| {
+            if let Some(join) = node.downcast_ref::<HashJoinExec>() {
+                assert_eq!(join.partition_mode(), &PartitionMode::Partitioned);
+                assert_eq!(join.left().schema().fields().len(), 3);
+                assert_eq!(join.right().schema().fields().len(), 4);
+                seen = true;
+            }
+            Ok(datafusion_common::tree_node::TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        assert!(seen);
+    }
+}

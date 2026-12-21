@@ -1,0 +1,223 @@
+-- Both tables have four rows. Only the second dimension SST survives the time predicate.
+CREATE TABLE bound_fact (fact_key STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, v BIGINT)
+ENGINE=mito WITH (append_mode = 'true');
+
+Affected Rows: 0
+
+CREATE TABLE bound_dim (dim_key STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, weight BIGINT)
+ENGINE=mito WITH (append_mode = 'true');
+
+Affected Rows: 0
+
+INSERT INTO bound_fact VALUES ('a', 1000, 10), ('b', 1001, 20), ('b', 1002, 30), ('c', 1003, 40);
+
+Affected Rows: 4
+
+ADMIN FLUSH_TABLE('bound_fact');
+
++---------------------------------+
+| ADMIN FLUSH_TABLE('bound_fact') |
++---------------------------------+
+| 0                               |
++---------------------------------+
+
+INSERT INTO bound_dim VALUES ('a', 1000, 1), ('b', 1001, 2), ('c', 1002, 3);
+
+Affected Rows: 3
+
+ADMIN FLUSH_TABLE('bound_dim');
+
++--------------------------------+
+| ADMIN FLUSH_TABLE('bound_dim') |
++--------------------------------+
+| 0                              |
++--------------------------------+
+
+INSERT INTO bound_dim VALUES ('b', 9000, 7);
+
+Affected Rows: 1
+
+ADMIN FLUSH_TABLE('bound_dim');
+
++--------------------------------+
+| ADMIN FLUSH_TABLE('bound_dim') |
++--------------------------------+
+| 0                              |
++--------------------------------+
+
+-- SQLNESS PROTOCOL MYSQL
+SET query.parallelism = 4;
+
+affected_rows: 0
+
+-- SQLNESS PROTOCOL MYSQL
+SHOW VARIABLES query.enable_join_scan_bounds;
+
++-------------------------------+
+| query.enable_join_scan_bounds |
++-------------------------------+
+| false                         |
++-------------------------------+
+
+-- The default plan keeps the original build input.
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (peers=.*) peers=REDACTED
+-- SQLNESS REPLACE (partitioning=.*) partitioning=REDACTED
+EXPLAIN SELECT f.v, d.weight FROM bound_fact f JOIN bound_dim d
+ON f.fact_key = d.dim_key WHERE d.ts >= 9000;
+
++---------------+-------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                          |
++---------------+-------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Projection: f.v, d.weight                                                                                                     |
+|               |   Inner Join: f.fact_key = d.dim_key                                                                                          |
+|               |     MergeScan [is_placeholder=false, remote_input=[                                                                           |
+|               | Projection: f.fact_key, f.v                                                                                                   |
+|               |   SubqueryAlias: f                                                                                                            |
+|               |     Filter: bound_fact.fact_key IS NOT NULL                                                                                   |
+|               |       TableScan: bound_fact, partial_filters=[bound_fact.fact_key IS NOT NULL]                                                |
+|               | ]]                                                                                                                            |
+|               |     MergeScan [is_placeholder=false, remote_input=[                                                                           |
+|               | Projection: d.dim_key, d.weight                                                                                               |
+|               |   SubqueryAlias: d                                                                                                            |
+|               |     Filter: bound_dim.dim_key IS NOT NULL AND bound_dim.ts >= TimestampMillisecond(9000, None)                                |
+|               |       TableScan: bound_dim, partial_filters=[bound_dim.dim_key IS NOT NULL, bound_dim.ts >= TimestampMillisecond(9000, None)] |
+|               | ]]                                                                                                                            |
+| physical_plan | HashJoinExec: mode=Partitioned, join_type=Inner, on=[(fact_key@0, dim_key@0)], projection=[v@1, weight@3]                     |
+|               |   RepartitionExec: partitioning=REDACTED
+|               |     MergeScanExec: peers=REDACTED
+|               |   RepartitionExec: partitioning=REDACTED
+|               |     MergeScanExec: peers=REDACTED
+|               |                                                                                                                               |
++---------------+-------------------------------------------------------------------------------------------------------------------------------+
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT f.v, d.weight FROM bound_fact f JOIN bound_dim d
+ON f.fact_key = d.dim_key WHERE d.ts >= 9000 ORDER BY f.v;
+
++----+--------+
+| v  | weight |
++----+--------+
+| 20 | 7      |
+| 30 | 7      |
++----+--------+
+
+-- SQLNESS PROTOCOL MYSQL
+SET query.enable_join_scan_bounds = true;
+
+affected_rows: 0
+
+-- SQLNESS PROTOCOL MYSQL
+SHOW VARIABLES query.enable_join_scan_bounds;
+
++-------------------------------+
+| query.enable_join_scan_bounds |
++-------------------------------+
+| true                          |
++-------------------------------+
+
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (peers=.*) peers=REDACTED
+-- SQLNESS REPLACE (partitioning=.*) partitioning=REDACTED
+EXPLAIN SELECT f.v, d.weight FROM bound_fact f JOIN bound_dim d
+ON f.fact_key = d.dim_key WHERE d.ts >= 9000;
+
++---------------+-------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                          |
++---------------+-------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Projection: f.v, d.weight                                                                                                     |
+|               |   Inner Join: f.fact_key = d.dim_key                                                                                          |
+|               |     MergeScan [is_placeholder=false, remote_input=[                                                                           |
+|               | Projection: f.fact_key, f.v                                                                                                   |
+|               |   SubqueryAlias: f                                                                                                            |
+|               |     Filter: bound_fact.fact_key IS NOT NULL                                                                                   |
+|               |       TableScan: bound_fact, partial_filters=[bound_fact.fact_key IS NOT NULL]                                                |
+|               | ]]                                                                                                                            |
+|               |     MergeScan [is_placeholder=false, remote_input=[                                                                           |
+|               | Projection: d.dim_key, d.weight                                                                                               |
+|               |   SubqueryAlias: d                                                                                                            |
+|               |     Filter: bound_dim.dim_key IS NOT NULL AND bound_dim.ts >= TimestampMillisecond(9000, None)                                |
+|               |       TableScan: bound_dim, partial_filters=[bound_dim.dim_key IS NOT NULL, bound_dim.ts >= TimestampMillisecond(9000, None)] |
+|               | ]]                                                                                                                            |
+| physical_plan | HashJoinExec: mode=Partitioned, join_type=Inner, on=[(dim_key@0, fact_key@0)], projection=[v@3, weight@1]                     |
+|               |   RepartitionExec: partitioning=REDACTED
+|               |     MergeScanExec: peers=REDACTED
+|               |   RepartitionExec: partitioning=REDACTED
+|               |     MergeScanExec: peers=REDACTED
+|               |                                                                                                                               |
++---------------+-------------------------------------------------------------------------------------------------------------------------------+
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT f.v, d.weight FROM bound_fact f JOIN bound_dim d
+ON f.fact_key = d.dim_key WHERE d.ts >= 9000 ORDER BY f.v;
+
++----+--------+
+| v  | weight |
++----+--------+
+| 20 | 7      |
+| 30 | 7      |
++----+--------+
+
+-- SQLNESS PROTOCOL MYSQL
+SET datafusion.optimizer.join_reordering = false;
+
+affected_rows: 0
+
+-- SQLNESS PROTOCOL MYSQL
+SHOW VARIABLES datafusion.optimizer.join_reordering;
+
++--------------------------------------+
+| datafusion.optimizer.join_reordering |
++--------------------------------------+
+| false                                |
++--------------------------------------+
+
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (peers=.*) peers=REDACTED
+-- SQLNESS REPLACE (partitioning=.*) partitioning=REDACTED
+EXPLAIN SELECT f.v, d.weight FROM bound_fact f JOIN bound_dim d
+ON f.fact_key = d.dim_key WHERE d.ts >= 9000;
+
++---------------+-------------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                          |
++---------------+-------------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Projection: f.v, d.weight                                                                                                     |
+|               |   Inner Join: f.fact_key = d.dim_key                                                                                          |
+|               |     MergeScan [is_placeholder=false, remote_input=[                                                                           |
+|               | Projection: f.fact_key, f.v                                                                                                   |
+|               |   SubqueryAlias: f                                                                                                            |
+|               |     Filter: bound_fact.fact_key IS NOT NULL                                                                                   |
+|               |       TableScan: bound_fact, partial_filters=[bound_fact.fact_key IS NOT NULL]                                                |
+|               | ]]                                                                                                                            |
+|               |     MergeScan [is_placeholder=false, remote_input=[                                                                           |
+|               | Projection: d.dim_key, d.weight                                                                                               |
+|               |   SubqueryAlias: d                                                                                                            |
+|               |     Filter: bound_dim.dim_key IS NOT NULL AND bound_dim.ts >= TimestampMillisecond(9000, None)                                |
+|               |       TableScan: bound_dim, partial_filters=[bound_dim.dim_key IS NOT NULL, bound_dim.ts >= TimestampMillisecond(9000, None)] |
+|               | ]]                                                                                                                            |
+| physical_plan | HashJoinExec: mode=Partitioned, join_type=Inner, on=[(fact_key@0, dim_key@0)], projection=[v@1, weight@3]                     |
+|               |   RepartitionExec: partitioning=REDACTED
+|               |     MergeScanExec: peers=REDACTED
+|               |   RepartitionExec: partitioning=REDACTED
+|               |     MergeScanExec: peers=REDACTED
+|               |                                                                                                                               |
++---------------+-------------------------------------------------------------------------------------------------------------------------------+
+
+-- SQLNESS PROTOCOL MYSQL
+SET datafusion.optimizer.join_reordering = true;
+
+affected_rows: 0
+
+-- SQLNESS PROTOCOL MYSQL
+SET query.enable_join_scan_bounds = false;
+
+affected_rows: 0
+
+DROP TABLE bound_fact;
+
+Affected Rows: 0
+
+DROP TABLE bound_dim;
+
+Affected Rows: 0
+
