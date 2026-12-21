@@ -2240,16 +2240,14 @@ fn selector_groups(selector: VectorSelector) -> Result<Vec<MetadataSelectorGroup
         }
     );
 
-    let named = selector
-        .name
-        .as_deref()
-        .is_some_and(|name| !name.is_empty())
-        || selector
-            .matchers
-            .matchers
-            .iter()
-            .chain(selector.matchers.or_matchers.iter().flatten())
-            .any(|matcher| matcher.name == METRIC_NAME);
+    // A selector name constrains every branch below; branch-local `__name__`
+    // matchers are rejected so no branch can lose the name constraint.
+    let has_branch_name_matcher = selector
+        .matchers
+        .matchers
+        .iter()
+        .chain(selector.matchers.or_matchers.iter().flatten())
+        .any(|matcher| matcher.name == METRIC_NAME);
     let name_matcher = selector
         .name
         .map(|name| Matcher::new(MatchOp::Equal, METRIC_NAME, &name));
@@ -2258,7 +2256,7 @@ fn selector_groups(selector: VectorSelector) -> Result<Vec<MetadataSelectorGroup
         or_matchers,
     } = selector.matchers;
     ensure!(
-        or_matchers.is_empty() || (matchers.is_empty() && !named),
+        or_matchers.is_empty() || (matchers.is_empty() && !has_branch_name_matcher),
         InvalidQuerySnafu {
             reason: "unsupported selector matcher shape".to_string(),
         }
@@ -6014,6 +6012,64 @@ mod tests {
                 "{query}"
             );
         }
+    }
+
+    #[test]
+    fn test_normalize_match_selectors_expand_named_or_branches() {
+        let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+        let selectors =
+            normalize_match_selectors(&[r#"foo{a="1" or b="2"}"#.to_string()], &ctx).unwrap();
+
+        assert_eq!(selectors.len(), 2);
+        for (selector, (label, value)) in selectors.iter().zip([("a", "1"), ("b", "2")]) {
+            assert_eq!(selector.schema, DEFAULT_SCHEMA_NAME);
+            assert_eq!(selector.exact_metric.as_deref(), Some("foo"));
+            assert_eq!(
+                selector.name_matchers,
+                vec![Matcher::new(MatchOp::Equal, METRIC_NAME, "foo")]
+            );
+            assert_eq!(
+                selector.matchers,
+                vec![Matcher::new(MatchOp::Equal, label, value)]
+            );
+        }
+
+        let selectors =
+            normalize_match_selectors(&[r#"foo{pod="p" or host=""}"#.to_string()], &ctx).unwrap();
+        assert_eq!(selectors.len(), 2);
+        assert!(
+            selectors
+                .iter()
+                .all(|selector| selector.exact_metric.as_deref() == Some("foo"))
+        );
+    }
+
+    #[test]
+    fn test_normalize_match_selectors_reject_or_branches_without_name_constraints() {
+        let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+        for query in [
+            r#"{__name__=~"cpu.*" or job="api"}"#,
+            r#"{__name__="cpu",job="api" or pod="p"}"#,
+            r#"foo{__field__="value" or pod="p"}"#,
+            r#"{pod="p" or host=""}"#,
+        ] {
+            assert!(
+                normalize_match_selectors(&[query.to_string()], &ctx).is_err(),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_selector_groups_reject_mixed_matchers_and_or_matchers() {
+        let selector = VectorSelector::new(
+            Some("foo".to_string()),
+            Matchers {
+                matchers: vec![Matcher::new(MatchOp::Equal, "a", "1")],
+                or_matchers: vec![vec![Matcher::new(MatchOp::Equal, "b", "2")]],
+            },
+        );
+        assert!(selector_groups(selector).is_err());
     }
 
     #[test]
