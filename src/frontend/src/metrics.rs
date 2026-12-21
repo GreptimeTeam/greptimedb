@@ -95,4 +95,110 @@ lazy_static! {
         &["result"]
     )
     .unwrap();
+
+    /// The request lookups of the frontend-local PromQL rollup cache, by outcome.
+    ///
+    /// One lookup covers one `cover()` call. `hit` answered the whole request from
+    /// memory, `partial` reused a prefix and read the rest (including any live
+    /// tail), and `miss` reused nothing.
+    pub static ref PROMQL_ROLLUP_CACHE_LOOKUPS: IntCounterVec = register_int_counter_vec!(
+        "greptime_frontend_promql_rollup_cache_lookups_total",
+        "frontend promql rollup cache request lookups",
+        &["outcome"]
+    )
+    .unwrap();
+
+    /// What the PromQL rollup cache did with a completed read's fill.
+    ///
+    /// `stored` is a real moka insert or replace reported by its compute result;
+    /// `skipped` is a fill that left the resident span unchanged (a no-op merge or
+    /// a pack the cache could not form); `too_large` refused a fill whose charge
+    /// exceeded the budget or a cache weight. The request is served what it read
+    /// in every case.
+    pub static ref PROMQL_ROLLUP_CACHE_FILLS: IntCounterVec = register_int_counter_vec!(
+        "greptime_frontend_promql_rollup_cache_fills_total",
+        "frontend promql rollup cache fill results",
+        &["result"]
+    )
+    .unwrap();
+
+    /// Whole requests the PromQL rollup cache refused, by bounded reason.
+    ///
+    /// A request runs its original plan whenever this counter advances. `bounds`
+    /// covers snapshot, SST and flow bounds, `source` a table id that failed to
+    /// resolve, `tail` a fully live request, and `schema`/`out_of_window` a read
+    /// that no longer matches its plan. Disabled caches and instant queries are not
+    /// bypasses and are not counted.
+    pub static ref PROMQL_ROLLUP_CACHE_BYPASSES: IntCounterVec = register_int_counter_vec!(
+        "greptime_frontend_promql_rollup_cache_bypasses_total",
+        "frontend promql rollup cache request bypasses",
+        &["reason"]
+    )
+    .unwrap();
+
+    /// The number of times this frontend emptied its local PromQL rollup cache.
+    ///
+    /// Resident entry and byte gauges are intentionally omitted: the sync moka
+    /// cache's `entry_count` and `weighted_size` are approximate until pending
+    /// maintenance runs, and neither the query path nor a scrape here may force
+    /// `run_pending_tasks`, so such gauges could stay zero indefinitely after
+    /// successful fills.
+    pub static ref PROMQL_ROLLUP_CACHE_RESETS: IntCounter = register_int_counter!(
+        "greptime_frontend_promql_rollup_cache_resets_total",
+        "frontend promql rollup cache resets"
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use prometheus::proto::MetricType;
+
+    use super::*;
+
+    #[test]
+    fn test_rollup_cache_metrics_registration() {
+        PROMQL_ROLLUP_CACHE_LOOKUPS.with_label_values(&["hit"]);
+        PROMQL_ROLLUP_CACHE_FILLS.with_label_values(&["stored"]);
+        PROMQL_ROLLUP_CACHE_BYPASSES.with_label_values(&["nocache"]);
+        let _ = PROMQL_ROLLUP_CACHE_RESETS.get();
+
+        let families = prometheus::gather();
+        for (name, label, metric_type) in [
+            (
+                "greptime_frontend_promql_rollup_cache_lookups_total",
+                Some("outcome"),
+                MetricType::COUNTER,
+            ),
+            (
+                "greptime_frontend_promql_rollup_cache_fills_total",
+                Some("result"),
+                MetricType::COUNTER,
+            ),
+            (
+                "greptime_frontend_promql_rollup_cache_bypasses_total",
+                Some("reason"),
+                MetricType::COUNTER,
+            ),
+            (
+                "greptime_frontend_promql_rollup_cache_resets_total",
+                None,
+                MetricType::COUNTER,
+            ),
+        ] {
+            let family = families
+                .iter()
+                .find(|family| family.name() == name)
+                .unwrap_or_else(|| panic!("{name} is not registered"));
+            assert_eq!(metric_type, family.get_field_type(), "{name}");
+            let labels = family.get_metric()[0].get_label();
+            match label {
+                Some(label) => {
+                    assert_eq!(1, labels.len(), "{name}");
+                    assert_eq!(label, labels[0].name(), "{name}");
+                }
+                None => assert!(labels.is_empty(), "{name} is unlabeled"),
+            }
+        }
+    }
 }

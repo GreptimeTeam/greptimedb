@@ -39,9 +39,13 @@ use snafu::ResultExt;
 use table::metadata::TableId;
 
 use crate::instance::{Instance, map_query_output};
+use crate::metrics::{
+    PROMQL_ROLLUP_CACHE_BYPASSES, PROMQL_ROLLUP_CACHE_FILLS, PROMQL_ROLLUP_CACHE_LOOKUPS,
+};
 use crate::promql_query_cache::{
-    CachedAnnotations, Fill, PlanSchema, PromqlRollupCache, QueryIdentity, QueryRoute, TimeChunk,
-    clone_rows, one_batch, slice_span, span_mask, timestamp_column,
+    BypassReason, CachedAnnotations, Cover, Fill, FillResult, PlanSchema, PromqlRollupCache,
+    QueryIdentity, QueryRoute, TimeChunk, clone_rows, one_batch, slice_span, span_mask,
+    timestamp_column,
 };
 
 impl Instance {
@@ -61,17 +65,19 @@ impl Instance {
         let Some(cache) = self.promql_rollup_cache.as_ref() else {
             return Ok(None);
         };
-        if rollup_cache_bypassed(query_ctx) {
-            return Ok(None);
-        }
         // An instant query is one point, and an entry holds the span of a grid a read covered.
         if eval_stmt.start == eval_stmt.end {
+            return Ok(None);
+        }
+        if rollup_cache_bypassed(query_ctx) {
+            count_bypass("nocache");
             return Ok(None);
         }
         // The cached path concatenates the spans of one request in time order, so it
         // answers an unordered result only. A request that demands ordered rows keeps
         // its own plan, which is the only one that knows the global ordering.
         if requires_output_ordering {
+            count_bypass("ordering");
             return Ok(None);
         }
         // A snapshot or Flow incremental bound changes which rows a read may see.
@@ -84,24 +90,31 @@ impl Instance {
                 .keys()
                 .any(|key| key.starts_with("flow."))
         {
+            count_bypass("bounds");
             return Ok(None);
         }
         // Checked before the identity, so a bare selector never fills and never hits.
         if Self::windowed_expr_is_bare_selector(&eval_stmt.expr) {
+            count_bypass("bare_selector");
             return Ok(None);
         }
         // The identity keys the request on the id the source table name resolves to
         // now, not on the name alone: a table created again under a dropped table's
         // name is another table, and its spans must not answer this one's requests.
-        let Some(table_id) = self
+        let table_id = match self
             .promql_rollup_source_table_id(eval_stmt, query_ctx)
             .await
-        else {
-            return Ok(None);
+        {
+            Ok(table_id) => table_id,
+            Err(reason) => {
+                count_bypass(reason);
+                return Ok(None);
+            }
         };
         let Some(identity) =
             Self::range_query_identity(query, eval_stmt, alias.clone(), plan, query_ctx, table_id)
         else {
+            count_bypass("overflow");
             return Ok(None);
         };
         let executor = StatementWindowExecutor {
@@ -166,23 +179,24 @@ impl Instance {
         }
     }
 
-    /// The id of the table the statement's named source resolves to.
+    /// The id of the table the statement's named source resolves to, or why the
+    /// request cannot be keyed on one.
     ///
     /// The identity keys spans on it, so it is read from the catalog rather than
     /// taken from the name: a table dropped and created again under the same name has
     /// another id, and that is what tells its spans apart from the old ones.
     ///
-    /// [`None`] when the expression names no cacheable table or the name resolves to
-    /// nothing this context can read: a request whose table cannot be identified keeps
-    /// its original plan, since its spans could not be told apart from another
-    /// table's either.
+    /// A non-windowable expression and a named table this context cannot resolve are
+    /// distinct bypasses: the first fails the allowlist, the second the catalog lookup.
     async fn promql_rollup_source_table_id(
         &self,
         eval_stmt: &EvalStmt,
         query_ctx: &QueryContextRef,
-    ) -> Option<TableId> {
-        let source_table = windowed_source_table(&eval_stmt.expr).ok()?;
-        self.catalog_manager
+    ) -> Result<TableId, &'static str> {
+        let source_table = windowed_source_table(&eval_stmt.expr)
+            .map_err(|error| plan_bypass_label(error.into()))?;
+        match self
+            .catalog_manager
             .table_id(
                 query_ctx.current_catalog(),
                 &query_ctx.current_schema(),
@@ -190,7 +204,10 @@ impl Instance {
                 Some(query_ctx.as_ref()),
             )
             .await
-            .ok()?
+        {
+            Ok(Some(table_id)) => Ok(table_id),
+            Ok(None) | Err(_) => Err("source"),
+        }
     }
 
     /// The reusable half of this request, or [`None`] when the expression has no
@@ -400,17 +417,23 @@ pub(crate) async fn execute_range<E>(
 where
     E: WindowExecutor + ?Sized,
 {
-    let Ok(planned) = cache.plan(stmt, now) else {
-        return Ok(RangeOutcome::Bypassed);
+    let planned = match cache.plan(stmt, now) {
+        Ok(planned) => planned,
+        Err(reason) => {
+            count_bypass(plan_bypass_label(reason));
+            return Ok(RangeOutcome::Bypassed);
+        }
     };
     let cacheable = planned.cacheable();
     if cacheable.is_empty() {
         // Every point is recent enough that it must be read directly: that is the caller's
         // own plan, and splitting it would change nothing.
+        count_bypass("tail");
         return Ok(RangeOutcome::Bypassed);
     }
     let grid = planned.grid();
     let Ok(request_end_ms) = grid.point_ms(grid.points()) else {
+        count_bypass("overflow");
         return Ok(RangeOutcome::Bypassed);
     };
     let identity = Arc::new(identity);
@@ -419,6 +442,10 @@ where
     // what it answers is the contiguous part of the cacheable region that starts where the
     // request does.
     let cover = cache.cover(&identity, cacheable, Instant::now());
+    // Everything past the cover is one read. The points at or after the cutoff are in it on
+    // every request and are never stored: they may still be receiving data.
+    let rest = TimeChunk::new(cover.cursor(), request_end_ms);
+    count_lookup(lookup_label(&cover, rest));
     let mut merged = MergedRows::default();
     for (fill, slice) in cover.slices() {
         // A hit is a read that already happened: its rows are cut to the part of it this
@@ -431,12 +458,9 @@ where
         };
         cache.note_hit();
         if !merged.push(rows) {
-            return Ok(RangeOutcome::Bypassed);
+            return schema_bypass();
         }
     }
-    // Everything past the cover is one read. The points at or after the cutoff are in it on
-    // every request and are never stored: they may still be receiving data.
-    let rest = TimeChunk::new(cover.cursor(), request_end_ms);
     if rest.is_empty() {
         return merged.finish(CachedAnnotations::default());
     }
@@ -445,6 +469,7 @@ where
         // A window that read a point outside its own span did not answer the span it was
         // asked for: dropping those rows would look right and answer wrong, so nothing is
         // stored and the whole request bypasses.
+        count_bypass("out_of_window");
         return Ok(RangeOutcome::Bypassed);
     }
     let stored = TimeChunk::new(rest.start_ms(), rest.end_ms().min(cacheable.end_ms()));
@@ -464,25 +489,27 @@ where
         // costs the entry, not the query. So does a pack that fails, which is logged: a shape
         // whose fills never pack would otherwise stop caching with nothing to show for it.
         if !cache.payload_fits(&identity, &fill) {
+            count_fill(FillResult::TooLarge);
             None
         } else {
             match one_batch(&fill.rows) {
                 Ok(packed) => Some(Fill::new(stored, packed)),
                 Err(error) => {
                     warn!(error; "the rollup cache drops a fill of {stored:?} it cannot pack");
+                    count_fill(FillResult::Skipped);
                     None
                 }
             }
         }
     };
     if !merged.push(window.rows) {
-        return Ok(RangeOutcome::Bypassed);
+        return schema_bypass();
     }
     // Nothing is published before the whole request joined the merge: a schema that changed
     // under the plan must leave the cache untouched rather than half filled. The cover is
     // never published again; only what this read covered is new.
     if let Some(fill) = payload {
-        cache.publish(&identity, fill);
+        count_fill(cache.publish(&identity, fill));
     }
     merged.finish(annotations)
 }
@@ -581,6 +608,57 @@ impl MergedRows {
             .context(ExecuteQuerySnafu)?;
         Ok(RangeOutcome::Merged { rows, annotations })
     }
+}
+
+fn count_lookup(outcome: &str) {
+    PROMQL_ROLLUP_CACHE_LOOKUPS
+        .with_label_values(&[outcome])
+        .inc();
+}
+
+/// The one lookup outcome a cover reports.
+fn lookup_label(cover: &Cover, rest: TimeChunk) -> &'static str {
+    if cover.slices().is_empty() {
+        "miss"
+    } else if rest.is_empty() {
+        "hit"
+    } else {
+        "partial"
+    }
+}
+
+fn count_fill(result: FillResult) {
+    PROMQL_ROLLUP_CACHE_FILLS
+        .with_label_values(&[fill_label(result)])
+        .inc();
+}
+
+fn fill_label(result: FillResult) -> &'static str {
+    match result {
+        FillResult::Stored => "stored",
+        FillResult::Skipped => "skipped",
+        FillResult::TooLarge => "too_large",
+    }
+}
+
+fn count_bypass(reason: &str) {
+    PROMQL_ROLLUP_CACHE_BYPASSES
+        .with_label_values(&[reason])
+        .inc();
+}
+
+fn plan_bypass_label(reason: BypassReason) -> &'static str {
+    match reason {
+        BypassReason::NotWindowable => "not_windowable",
+        BypassReason::InvalidSpan => "invalid_span",
+        BypassReason::Overflow => "overflow",
+    }
+}
+
+/// Counts the request that fell back to its original plan after its spans were keyed.
+fn schema_bypass() -> server_error::Result<RangeOutcome> {
+    count_bypass("schema");
+    Ok(RangeOutcome::Bypassed)
 }
 
 #[cfg(test)]
@@ -1653,5 +1731,55 @@ mod tests {
             stored(&cache, both),
             "and a request over both is served every point in time order"
         );
+    }
+
+    #[test]
+    fn one_cover_reports_one_lookup_outcome() {
+        let cache = cache();
+        let shared = Arc::new(identity());
+        let now = Instant::now();
+        let request = span(HEAD_MS, SPAN_STEPS);
+
+        let cover = cache.cover(&shared, request, now);
+        assert!(cover.slices().is_empty());
+        let rest = TimeChunk::new(cover.cursor(), request.end_ms());
+        assert_eq!("miss", lookup_label(&cover, rest));
+
+        fill(&cache, span(HEAD_MS, 2 * SPAN_STEPS));
+        let cover = cache.cover(&shared, request, now);
+        assert_eq!(1, cover.slices().len());
+        let rest = TimeChunk::new(cover.cursor(), request.end_ms());
+        assert!(rest.is_empty(), "the whole request is resident");
+        assert_eq!("hit", lookup_label(&cover, rest));
+
+        let longer = span(HEAD_MS, 3 * SPAN_STEPS);
+        let cover = cache.cover(&shared, longer, now);
+        assert_eq!(1, cover.slices().len());
+        let rest = TimeChunk::new(cover.cursor(), longer.end_ms());
+        assert!(!rest.is_empty(), "a read, including any tail, remains");
+        assert_eq!("partial", lookup_label(&cover, rest));
+    }
+
+    #[test]
+    fn a_multi_slice_cover_still_reports_one_lookup_outcome() {
+        let cache = cache();
+        let shared = Arc::new(identity());
+        fill(&cache, span(HEAD_MS, SPAN_STEPS));
+        fill(&cache, span(HEAD_MS + SPAN_MS, SPAN_STEPS));
+        let now = Instant::now();
+        let both = span(HEAD_MS, 2 * SPAN_STEPS);
+
+        let cover = cache.cover(&shared, both, now);
+        assert_eq!(2, cover.slices().len());
+        let rest = TimeChunk::new(cover.cursor(), both.end_ms());
+        assert!(rest.is_empty());
+        assert_eq!("hit", lookup_label(&cover, rest));
+
+        let extended = span(HEAD_MS, 3 * SPAN_STEPS);
+        let cover = cache.cover(&shared, extended, now);
+        assert_eq!(2, cover.slices().len());
+        let rest = TimeChunk::new(cover.cursor(), extended.end_ms());
+        assert!(!rest.is_empty());
+        assert_eq!("partial", lookup_label(&cover, rest));
     }
 }

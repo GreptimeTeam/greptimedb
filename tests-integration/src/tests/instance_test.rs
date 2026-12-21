@@ -135,6 +135,46 @@ fn cache_range_query(query: &str) -> PromRangeQuery<'_> {
     PromRangeQuery::new(query, "1200", "3900", "60", "60")
 }
 
+/// One `greptime_frontend_promql_rollup_cache_*` counter series from the process-global
+/// registry, or `0` while the lazily registered metric is not exported yet.
+///
+/// Concurrent tests share the registry, so callers compare a series before and after one
+/// request instead of asserting an absolute total.
+fn exported_rollup_cache_counter(series: &str) -> u64 {
+    let metrics = common_telemetry::dump_metrics().expect("metrics are exported");
+    let Some(value) = metrics.lines().find_map(|line| {
+        let (name, value) = line.rsplit_once(' ')?;
+        (name == series).then_some(value)
+    }) else {
+        return 0;
+    };
+    value
+        .parse::<f64>()
+        .unwrap_or_else(|_| panic!("{series} has a non-numeric value {value:?}")) as u64
+}
+
+fn rollup_cache_lookups(outcome: &str) -> u64 {
+    exported_rollup_cache_counter(&format!(
+        "greptime_frontend_promql_rollup_cache_lookups_total{{outcome=\"{outcome}\"}}"
+    ))
+}
+
+fn rollup_cache_fills(result: &str) -> u64 {
+    exported_rollup_cache_counter(&format!(
+        "greptime_frontend_promql_rollup_cache_fills_total{{result=\"{result}\"}}"
+    ))
+}
+
+fn rollup_cache_bypasses(reason: &str) -> u64 {
+    exported_rollup_cache_counter(&format!(
+        "greptime_frontend_promql_rollup_cache_bypasses_total{{reason=\"{reason}\"}}"
+    ))
+}
+
+fn rollup_cache_resets() -> u64 {
+    exported_rollup_cache_counter("greptime_frontend_promql_rollup_cache_resets_total")
+}
+
 /// A repeated range is served from memory, except the part inside the tail: the 20..43
 /// minute points are one stored span, and 44..65 are the tail.
 ///
@@ -154,6 +194,8 @@ async fn test_rollup_cache_ttl_hit_and_tail_bypass() {
     let app = prometheus_http_app(&frontend);
     let query = cache_range_query("sum(cache_hit)");
 
+    let miss = rollup_cache_lookups("miss");
+    let stored = rollup_cache_fills("stored");
     let cold = promql_range_points(&app, &query).await;
     assert_eq!(cache_answer(1.0, &[]), cold, "one point per minute");
     assert_eq!(0, cache.hit_count(), "a cold request serves nothing");
@@ -162,13 +204,26 @@ async fn test_rollup_cache_ttl_hit_and_tail_bypass() {
         cache.entry_count(),
         "the request filled the one span before the tail"
     );
+    assert!(
+        rollup_cache_lookups("miss") > miss,
+        "the cold request exports a lookup miss"
+    );
+    assert!(
+        rollup_cache_fills("stored") > stored,
+        "the cold request exports a stored fill"
+    );
 
     // The same range again: the stored span is served from memory and the 44..65 minute
     // tail is executed.
+    let partial = rollup_cache_lookups("partial");
     let warm = promql_range_points(&app, &query).await;
     assert_eq!(cache_answer(1.0, &[]), warm);
     assert_eq!(1, cache.hit_count(), "the repeat hit the one span");
     assert_eq!(1, cache.entry_count(), "a hit stores nothing new");
+    assert!(
+        rollup_cache_lookups("partial") > partial,
+        "reusing the span and reading the tail exports a partial lookup"
+    );
 
     // Two rows move: one inside the stored span, one inside the tail.
     write_cache_point(&frontend, "cache_hit", 30, 2.5).await;
@@ -208,11 +263,22 @@ async fn test_rollup_cache_reset_and_nocache() {
     // Every point is older than the wall-clock tail, so one span covers the whole range
     // and the cold request fills it.
     let spans = 1;
+    let miss = rollup_cache_lookups("miss");
+    let stored = rollup_cache_fills("stored");
     let cold = promql_range_points(&app, &query).await;
     assert_eq!(cache_answer(1.0, &[]), cold, "one point per minute");
     assert_eq!(0, cache.hit_count(), "a cold request serves nothing");
     assert_eq!(spans, cache.entry_count(), "and fills the span it read");
+    assert!(
+        rollup_cache_lookups("miss") > miss,
+        "the cold request exports a lookup miss"
+    );
+    assert!(
+        rollup_cache_fills("stored") > stored,
+        "the cold request exports a stored fill"
+    );
 
+    let hit = rollup_cache_lookups("hit");
     let warm = promql_range_points(&app, &query).await;
     assert_eq!(cache_answer(1.0, &[]), warm);
     assert_eq!(
@@ -221,13 +287,24 @@ async fn test_rollup_cache_reset_and_nocache() {
         "the repeat is served from the span"
     );
     assert_eq!(spans, cache.entry_count(), "a hit stores nothing new");
+    assert!(
+        rollup_cache_lookups("hit") > hit,
+        "the repeat exports a lookup hit"
+    );
 
     // Move a row of the stored span, so a request that reads storage can be told
     // apart from one that answers from memory.
     write_cache_point(&frontend, "cache_reset", 30, 2.5).await;
 
+    let resets = rollup_cache_resets();
     frontend.clear_promql_rollup_cache();
     assert_eq!(0, cache.entry_count(), "the reset drops every entry");
+    assert!(
+        rollup_cache_resets() > resets,
+        "clearing the cache exports a reset"
+    );
+    let miss = rollup_cache_lookups("miss");
+    let stored = rollup_cache_fills("stored");
     let refilled = promql_range_points(&app, &query).await;
     assert_eq!(
         cache_answer(1.0, &[(30, 2.5)]),
@@ -240,8 +317,17 @@ async fn test_rollup_cache_reset_and_nocache() {
         "that request served nothing from memory"
     );
     assert_eq!(spans, cache.entry_count(), "and filled the span again");
+    assert!(
+        rollup_cache_lookups("miss") > miss,
+        "the request after the reset exports a lookup miss"
+    );
+    assert!(
+        rollup_cache_fills("stored") > stored,
+        "the request after the reset exports a stored fill"
+    );
 
     write_cache_point(&frontend, "cache_reset", 30, 3.5).await;
+    let nocache = rollup_cache_bypasses("nocache");
     let bypassed =
         promql_range_points(&app, &cache_range_query("sum(cache_reset)").without_cache()).await;
     assert_eq!(
@@ -251,7 +337,12 @@ async fn test_rollup_cache_reset_and_nocache() {
     );
     assert_eq!(spans, cache.hit_count(), "nocache=1 hit no span");
     assert_eq!(spans, cache.entry_count(), "and left the span in place");
+    assert!(
+        rollup_cache_bypasses("nocache") > nocache,
+        "nocache=1 exports a nocache bypass"
+    );
 
+    let hit = rollup_cache_lookups("hit");
     let served = promql_range_points(&app, &query).await;
     assert_eq!(
         cache_answer(1.0, &[(30, 2.5)]),
@@ -262,6 +353,10 @@ async fn test_rollup_cache_reset_and_nocache() {
         2 * spans,
         cache.hit_count(),
         "the request after it hit the span again"
+    );
+    assert!(
+        rollup_cache_lookups("hit") > hit,
+        "the request after the bypass exports a lookup hit"
     );
 }
 

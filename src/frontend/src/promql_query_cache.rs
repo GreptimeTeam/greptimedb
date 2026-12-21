@@ -38,7 +38,7 @@ use datatypes::arrow::datatypes::{
     DataType as ArrowDataType, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
     TimeUnit as ArrowTimeUnit,
 };
-use moka::ops::compute::Op;
+use moka::ops::compute::{CompResult, Op};
 use moka::sync::Cache;
 use promql_parser::parser::EvalStmt;
 use query::promql::label_values::signed_millis_since_epoch;
@@ -372,6 +372,21 @@ impl Cover {
         self.cursor
     }
 }
+
+/// What one [`PromqlRollupCache::publish`] did to the cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FillResult {
+    /// Moka inserted a new entry or replaced the resident one.
+    Stored,
+    /// The fill was a no-op: the resident span already covered it, the entry kept its
+    /// newer side across a gap, or a join could not be formed.
+    Skipped,
+    /// The fill's charge exceeded the configured budget or no cache weight can express it.
+    TooLarge,
+}
+
+/// Marker for a fill whose charge exceeds the configured budget or a cache weight.
+struct TooLarge;
 
 /// Why a statement must not be cached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -926,29 +941,38 @@ impl PromqlRollupCache {
     /// then on. Holding `publishing` shared for the whole compute is what makes the reset wait
     /// instead; two publications of one key are already serialized by moka's per-key lock, and
     /// publications of different keys stay concurrent.
-    pub fn publish(&self, identity: &Arc<QueryIdentity>, fill: Fill) {
+    ///
+    /// Returns what moka's compute result reports: [`FillResult::Stored`] only for a real
+    /// insert or replace, [`FillResult::TooLarge`] when the compute refuses the fill's charge,
+    /// and [`FillResult::Skipped`] for a no-op.
+    pub fn publish(&self, identity: &Arc<QueryIdentity>, fill: Fill) -> FillResult {
         let now = Instant::now();
         let key = IdentityPhase {
             identity: Arc::clone(identity),
             phase_ms: fill.span.start_ms().rem_euclid(identity.step_ms),
         };
         let _publishing = self.publishing.read().unwrap();
-        self.entries.entry(key).and_compute_with(|maybe| {
+        match self.entries.entry(key).and_try_compute_with(|maybe| {
             let current = maybe.map(|entry| entry.into_value());
             #[cfg(any(test, feature = "testing"))]
             self.run_publish_hook();
             self.place(identity, now, current, fill)
-        });
+        }) {
+            Ok(CompResult::Inserted(_)) | Ok(CompResult::ReplacedWith(_)) => FillResult::Stored,
+            Ok(_) => FillResult::Skipped,
+            Err(TooLarge) => FillResult::TooLarge,
+        }
     }
 
-    /// The operation [`PromqlRollupCache::publish`] applies to the value it finds.
+    /// What [`PromqlRollupCache::publish`] applies to the value it finds, or why the
+    /// fill cannot fit.
     fn place(
         &self,
         identity: &QueryIdentity,
         now: Instant,
         current: Option<Arc<Value>>,
         fill: Fill,
-    ) -> Op<Arc<Value>> {
+    ) -> Result<Op<Arc<Value>>, TooLarge> {
         // An entry past its deadline is an absent one: it is replaced, never extended.
         let Some(current) = current.filter(|value| now < value.deadline) else {
             return self.weighed(identity, Arc::new(fill), None, now + self.config.ttl());
@@ -958,7 +982,7 @@ impl PromqlRollupCache {
         // One entry holds one span, so across a gap it keeps the side with newer data, not the
         // later write.
         if span.end_ms() < resident.start_ms() {
-            return Op::Nop;
+            return Ok(Op::Nop);
         }
         let later = span.start_ms() > resident.end_ms();
         let covering = span.start_ms() <= resident.start_ms() && span.end_ms() >= resident.end_ms();
@@ -966,7 +990,7 @@ impl PromqlRollupCache {
             return self.weighed(identity, Arc::new(fill), None, now + self.config.ttl());
         }
         if span.start_ms() >= resident.start_ms() && span.end_ms() <= resident.end_ms() {
-            return Op::Nop;
+            return Ok(Op::Nop);
         }
         // Only the uncovered part of the fill joins the entry: the resident rows answer the
         // points the two share.
@@ -977,13 +1001,13 @@ impl PromqlRollupCache {
             let Some(front) =
                 slice_fill(&fill, TimeChunk::new(span.start_ms(), resident.start_ms()))
             else {
-                return Op::Nop;
+                return Ok(Op::Nop);
             };
             front
         } else {
             let Some(back) = slice_fill(&fill, TimeChunk::new(resident.end_ms(), span.end_ms()))
             else {
-                return Op::Nop;
+                return Ok(Op::Nop);
             };
             back
         };
@@ -999,9 +1023,11 @@ impl PromqlRollupCache {
             } else {
                 packed_weight(identity, &current.first, second, &joined)
             };
-            let fits = packed.is_some_and(|weight| u64::from(weight) <= self.config.max_bytes());
-            if !fits {
-                return Op::Nop;
+            let Some(packed) = packed else {
+                return Err(TooLarge);
+            };
+            if u64::from(packed) > self.config.max_bytes() {
+                return Err(TooLarge);
             }
         }
         let extended = if prepend {
@@ -1010,33 +1036,33 @@ impl PromqlRollupCache {
             appended(&current, joined)
         };
         let Some((first, second)) = extended else {
-            return Op::Nop;
+            return Ok(Op::Nop);
         };
         // The resident deadline is inherited: the new rows are served for as long as the rows
         // they join, not for a ttl of their own.
         self.weighed(identity, first, second, current.deadline)
     }
 
-    /// The value of `first` and `second`, or [`Op::Nop`] when its charge does not fit.
+    /// The value of `first` and `second`, or [`TooLarge`] when its charge does not fit.
     fn weighed(
         &self,
         identity: &QueryIdentity,
         first: Arc<Fill>,
         second: Option<Arc<Fill>>,
         deadline: Instant,
-    ) -> Op<Arc<Value>> {
+    ) -> Result<Op<Arc<Value>>, TooLarge> {
         let Some(weight) = value_weight(identity, Some(first.as_ref()), second.as_deref()) else {
-            return Op::Nop;
+            return Err(TooLarge);
         };
         if u64::from(weight) > self.config.max_bytes() {
-            return Op::Nop;
+            return Err(TooLarge);
         }
-        Op::Put(Arc::new(Value {
+        Ok(Op::Put(Arc::new(Value {
             first,
             second,
             deadline,
             weight,
-        }))
+        })))
     }
 }
 
@@ -1674,9 +1700,9 @@ mod tests {
                 .expect("the test configuration is valid"),
         );
         let shared = shared();
-        cache.publish(&shared, first);
+        assert_eq!(FillResult::Stored, cache.publish(&shared, first));
         assert_eq!(1, cache.entry_count());
-        cache.publish(&shared, second);
+        assert_eq!(FillResult::TooLarge, cache.publish(&shared, second));
 
         assert_eq!(1, cache.entry_count());
         let cover = served(&cache, span(HEAD_MS, SPAN_STEPS));
@@ -1726,7 +1752,7 @@ mod tests {
             "the budget holds the two adjacent fills"
         );
 
-        cache.publish(&shared, third);
+        assert_eq!(FillResult::TooLarge, cache.publish(&shared, third));
 
         let cover = served(&cache, resident);
         assert_eq!(
@@ -1765,12 +1791,42 @@ mod tests {
         };
         assert_eq!(None, value_weight(&identity(), Some(&huge), None));
         assert!(!cache.payload_fits(&shared, &huge));
-        cache.publish(&shared, huge);
+        assert_eq!(FillResult::TooLarge, cache.publish(&shared, huge));
 
         let cover = served(&cache, resident);
         assert_eq!(1, cover.slices().len());
         assert_eq!(&resident, &cover.slices()[0].0.span);
         assert_eq!(1, cache.entry_count());
+    }
+
+    #[test]
+    fn publishing_reports_stored_skipped_and_too_large() {
+        let cache = cache();
+        let shared = shared();
+        let resident = span(HEAD_MS, 4 * SPAN_STEPS);
+
+        assert_eq!(
+            FillResult::Stored,
+            cache.publish(&shared, filled(resident)),
+            "a cold fill is inserted"
+        );
+        assert_eq!(
+            FillResult::Stored,
+            cache.publish(&shared, filled(resident)),
+            "a covering fill replaces the resident entry"
+        );
+        assert_eq!(
+            FillResult::Skipped,
+            cache.publish(&shared, filled(span(HEAD_MS + SPAN_MS, SPAN_STEPS))),
+            "a fill inside the resident span is a no-op"
+        );
+
+        let huge = Fill {
+            retained_bytes: u64::MAX,
+            ..filled(span(HEAD_MS + 4 * SPAN_MS, SPAN_STEPS))
+        };
+        assert_eq!(FillResult::TooLarge, cache.publish(&shared, huge));
+        assert_eq!(1, cache.entry_count(), "only the stored entry remains");
     }
 
     #[test]
