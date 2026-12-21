@@ -4264,9 +4264,13 @@ mod tests {
         let region = build_test_region(&env).await;
         region.set_role(RegionRole::Follower);
         region.leadership().start_leader_lease_wait_for_test(None);
-        let promotion = region
-            .leadership()
-            .promote_unless_downgrade_started_after(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        let promotion = region.leadership().apply_lease(
+            RegionRole::Leader,
+            now,
+            now + std::time::Duration::from_secs(60),
+            None,
+        );
         assert!(promotion.ended_wait.is_some());
         assert!(!region.leadership().awaits_leader_lease());
         assert_eq!(region.leadership().begin_catchup(None), None);

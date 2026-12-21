@@ -3140,8 +3140,7 @@ async fn test_wal_pressure_flushes_blockers_across_workers(
     if awaiting_leader_lease {
         region(&engine, REGION_B)
             .leadership()
-            .leader_deadline
-            .extend(lease_deadline);
+            .extend_leader_deadline(lease_deadline);
         region_a.leadership().start_leader_lease_wait_for_test(None);
     }
     clock.set_now(now + 240_000);

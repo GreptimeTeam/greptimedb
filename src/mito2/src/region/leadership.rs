@@ -50,7 +50,7 @@ pub(crate) struct RegionLeadership {
     /// Deadline of the region's latest Leader or StagingLeader lease from the metasrv, which is how
     /// long the Leader role stays valid. The engine extends it from those leases, and writes check
     /// it.
-    pub(crate) leader_deadline: Deadline,
+    leader_deadline: Deadline,
     /// The clock of [`Self::leader_deadline`].
     node_lease: Arc<NodeLease>,
     /// Partition info of the region in staging mode.
@@ -83,14 +83,13 @@ impl StagingCommitOutcome {
     }
 }
 
-/// What [RegionLeadership::promote_unless_downgrade_started_after] did with a Leader lease.
-pub(crate) struct LeaderLeasePromotion {
-    /// Whether the promotion applied; see the function.
-    pub(crate) promoted: bool,
-    /// How long the region awaited its Leader lease, if this lease ended the wait, as
-    /// [RegionLeadership::record_leader_lease] returns it.
+/// Result of applying a role grant to this instance. The engine delivers worker notifications.
+pub(crate) struct LeaseOutcome {
+    /// An accepted grant may leave the current state unchanged.
+    pub(crate) applied: bool,
+    /// Time spent waiting for the Leader lease if this grant ended the wait.
     pub(crate) ended_wait: Option<Duration>,
-    /// The state the promotion replaced, None if it left the state unchanged.
+    /// The state replaced by the grant, if any.
     pub(crate) replaced: Option<RegionState>,
 }
 
@@ -222,7 +221,7 @@ impl RegionLeadership {
 
     /// Sets the entering staging state. A Leader lease from a heartbeat sent before this point
     /// may have been granted before the route marked the region staging, so it no longer ends
-    /// staging, see [RegionLeadership::promote_unless_downgrade_started_after].
+    /// staging, see [RegionLeadership::apply_leader_lease].
     pub(crate) fn set_entering_staging(&self) -> Result<()> {
         self.compare_exchange_state(
             LeaderState::NORMAL,
@@ -455,24 +454,68 @@ impl RegionLeadership {
         self.set_role(RegionRole::DowngradingLeader);
     }
 
-    /// Promotes the region to a writable leader unless a downgrade or a staging entry started
-    /// after `issued_at`, a catchup runs on it, it waits for a reload or it was stopped.
-    /// `promoted` is false if the promotion is ignored for one of these reasons; otherwise the
-    /// role changes as [`Self::set_role`] allows.
-    /// `ended_wait` tells whether this lease ended the region's wait for its Leader lease. A lease
-    /// ignored for a downgrade, a staging entry or a catchup ends no wait.
-    pub(crate) fn promote_unless_downgrade_started_after(
+    /// Seeds the deadline from the node lease before the first Leader grant.
+    pub(crate) fn seed_leader_deadline(&self) {
+        self.node_lease.seed(&self.leader_deadline);
+    }
+
+    /// Extends the local write deadline without changing the role.
+    pub(crate) fn extend_leader_deadline(&self, deadline: Instant) {
+        self.leader_deadline.extend(deadline);
+    }
+
+    /// Returns the current write deadline on the node lease clock.
+    pub(crate) fn leader_deadline(&self) -> u64 {
+        self.leader_deadline.get()
+    }
+
+    /// Applies a heartbeat grant to this instance. The engine records the grant across
+    /// reopens before calling this method, even if a fence prevents promotion.
+    pub(crate) fn apply_lease(
         &self,
-        issued_at: Instant,
-    ) -> LeaderLeasePromotion {
+        role: RegionRole,
+        sent_at: Instant,
+        deadline: Instant,
+        candidate_lease_id: Option<u64>,
+    ) -> LeaseOutcome {
+        // Even an ignored promotion extends the deadline before the role is checked.
+        if role.writable() {
+            self.extend_leader_deadline(deadline);
+        }
+        if role == RegionRole::Leader {
+            return self.apply_leader_lease(sent_at);
+        }
+
+        // A staging route still grants a lease to its leader.
+        let ended_wait = if role == RegionRole::StagingLeader && self.awaits_leader_lease() {
+            self.record_staging_leader_lease(sent_at)
+        } else {
+            None
+        };
+        // Only a migration candidate's Follower grant may preserve a pending promotion.
+        let replaced = if role == RegionRole::Follower && candidate_lease_id.is_some() {
+            self.demote_candidate()
+        } else {
+            self.set_role(role)
+        };
+        LeaseOutcome {
+            applied: true,
+            ended_wait,
+            replaced,
+        }
+    }
+
+    /// A grant predating a downgrade or staging entry, or received during catchup,
+    /// cannot promote the region or end its wait.
+    fn apply_leader_lease(&self, issued_at: Instant) -> LeaseOutcome {
         // A writable leader that received its Leader lease needs no change and takes no lock. One
         // that awaits it takes the lock, so a catchup either demotes it first or finds the wait
         // ended, see `begin_catchup`; a staging leader is promoted below.
         if self.current_state() == RegionState::Leader(LeaderState::NORMAL)
             && self.leader_lease_received()
         {
-            return LeaderLeasePromotion {
-                promoted: true,
+            return LeaseOutcome {
+                applied: true,
                 ended_wait: None,
                 replaced: None,
             };
@@ -482,16 +525,16 @@ impl RegionLeadership {
             || issued_at < fence.staging_started_at
             || fence.catching_up
         {
-            return LeaderLeasePromotion {
-                promoted: false,
+            return LeaseOutcome {
+                applied: false,
                 ended_wait: None,
                 replaced: None,
             };
         }
         let ended_wait = self.record_leader_lease(issued_at);
         let promotion = self.promote_unless_reload_pending(&fence, false);
-        LeaderLeasePromotion {
-            promoted: promotion.promoted,
+        LeaseOutcome {
+            applied: promotion.promoted,
             ended_wait,
             replaced: promotion.replaced,
         }
@@ -529,10 +572,7 @@ impl RegionLeadership {
         candidate_lease_id: Option<u64>,
     ) -> Option<AwaitedPromotion> {
         let mut fence = self.promotion_fence.lock().unwrap();
-        let writable = matches!(
-            self.current_state(),
-            RegionState::Leader(LeaderState::NORMAL | LeaderState::STAGING)
-        );
+        let writable = self.current_state().is_writable();
         let awaits_leader_lease = self.awaits_leader_lease();
         if writable && !awaits_leader_lease {
             return None;
@@ -555,7 +595,7 @@ impl RegionLeadership {
 
     /// Records a StagingLeader lease as [Self::record_leader_lease] does, unless a catchup runs on
     /// the region.
-    pub(crate) fn record_staging_leader_lease(&self, issued_at: Instant) -> Option<Duration> {
+    fn record_staging_leader_lease(&self, issued_at: Instant) -> Option<Duration> {
         let fence = self.promotion_fence.lock().unwrap();
         if fence.catching_up {
             return None;
@@ -572,7 +612,7 @@ impl RegionLeadership {
     ///
     /// It holds the lock of [Self::promote_after_catchup], so a promotion is either seen or
     /// happens after the demotion.
-    pub(crate) fn demote_candidate(&self) -> Option<RegionState> {
+    fn demote_candidate(&self) -> Option<RegionState> {
         let _fence = self.promotion_fence.lock().unwrap();
         if self.awaits_leader_lease() {
             return None;
@@ -793,24 +833,16 @@ mod tests {
         let promoted = region.clone();
         std::thread::spawn(move || {
             let issued_at = Instant::now();
-            tx.send(
-                promoted
-                    .promote_unless_downgrade_started_after(issued_at)
-                    .promoted,
-            )
-            .unwrap();
+            tx.send(promoted.apply_leader_lease(issued_at).applied)
+                .unwrap();
         });
         assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap());
     }
 
     /// Makes the test region a writable leader that awaits its Leader lease.
     fn await_leader_lease(region: &RegionLeadership) {
-        region.node_lease.enable();
-        region
-            .leader_deadline
-            .extend(Instant::now() + Duration::from_secs(60));
         region.set_role(RegionRole::Follower);
-        assert!(region.promote_after_catchup(None));
+        region.start_leader_lease_wait_for_test(None);
         assert!(region.current_state().is_writable());
         assert!(region.awaits_leader_lease());
     }
@@ -846,14 +878,14 @@ mod tests {
         let issued_at = Instant::now();
         let promotion = run_blocked_on_fence(
             &region,
-            move |r| r.promote_unless_downgrade_started_after(issued_at),
+            move |r| r.apply_leader_lease(issued_at),
             // What a catchup does under the lock.
             |fence| {
                 fence.catching_up = true;
                 region.set_role(RegionRole::Follower);
             },
         );
-        assert!(!promotion.promoted);
+        assert!(!promotion.applied);
         assert!(promotion.ended_wait.is_none());
         assert!(region.awaits_leader_lease());
     }
@@ -922,18 +954,10 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1));
         assert!(region.promote_after_catchup(None));
 
-        assert!(
-            region
-                .promote_unless_downgrade_started_after(sent_before)
-                .promoted
-        );
+        assert!(region.apply_leader_lease(sent_before).applied);
         assert!(!region.leader_lease_received());
         let sent_after = Instant::now();
-        assert!(
-            region
-                .promote_unless_downgrade_started_after(sent_after)
-                .promoted
-        );
+        assert!(region.apply_leader_lease(sent_after).applied);
         assert!(region.leader_lease_received());
     }
 

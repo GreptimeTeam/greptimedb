@@ -452,7 +452,7 @@ impl MitoEngine {
     /// the lease as a whole. Does nothing if the region is not open.
     pub fn extend_leader_deadline(&self, region_id: RegionId, deadline: Instant) {
         if let Ok(region) = self.inner.find_region(region_id) {
-            region.leadership().leader_deadline.extend(deadline);
+            region.leadership().extend_leader_deadline(deadline);
         }
     }
 
@@ -2329,38 +2329,20 @@ impl RegionEngine for MitoEngine {
         // Before the role, so a lease the region ignores still counts.
         self.record_granted_lease(region_id, sent_at, candidate_lease_id);
         let region = self.inner.find_region(region_id).map_err(BoxedError::new)?;
-        // Before the role, and even if the role leaves the region's state unchanged.
-        if role.writable() {
-            region.leadership().leader_deadline.extend(deadline);
-        }
+        let outcome = region
+            .leadership()
+            .apply_lease(role, sent_at, deadline, candidate_lease_id);
         if role == RegionRole::Leader {
-            let promotion = region
-                .leadership()
-                .promote_unless_downgrade_started_after(sent_at);
             self.inner
-                .notify_if_became_writable(&region, promotion.replaced);
-            self.inner
-                .notify_if_leader_lease_wait_ended(&region, promotion.ended_wait);
-            return Ok(promotion.promoted);
+                .notify_if_became_writable(&region, outcome.replaced);
         }
-        // The metasrv grants it to the leader of a region whose route is in staging, and unless a
-        // catchup runs on the region it ends the wait for a Leader lease too.
-        if role == RegionRole::StagingLeader && region.leadership().awaits_leader_lease() {
-            let ended_wait = region.leadership().record_staging_leader_lease(sent_at);
+        self.inner
+            .notify_if_leader_lease_wait_ended(&region, outcome.ended_wait);
+        if role != RegionRole::Leader {
             self.inner
-                .notify_if_leader_lease_wait_ended(&region, ended_wait);
+                .notify_if_can_no_longer_replay(&region, outcome.replaced);
         }
-        // A Follower lease carrying a candidate lease id goes to a migration's target. It leaves
-        // the state of a region that awaits its Leader lease unchanged instead of demoting it, and
-        // still counts as applied. Keep this out of `MitoRegion::set_role`, whose other callers
-        // must demote such a region.
-        let previous = if role == RegionRole::Follower && candidate_lease_id.is_some() {
-            region.leadership().demote_candidate()
-        } else {
-            region.set_role(role)
-        };
-        self.inner.notify_if_can_no_longer_replay(&region, previous);
-        Ok(true)
+        Ok(outcome.applied)
     }
 
     async fn persist_backfilled_metadata(&self, region_id: RegionId) -> Result<(), BoxedError> {

@@ -319,7 +319,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     } else {
                         // The region takes writes under the node lease until its next Leader
                         // grant.
-                        node_lease.seed(&region.leadership().leader_deadline);
+                        region.leadership().seed_leader_deadline();
                         region
                             .leadership()
                             .promote_after_catchup(request.candidate_lease_id)
@@ -541,8 +541,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         info!("Region {region_id} is caught up again into a new instance");
         let promoted = set_writable && {
             // The region takes writes under the node lease until its next Leader grant.
-            self.node_lease
-                .seed(&replacement.leadership().leader_deadline);
+            replacement.leadership().seed_leader_deadline();
             replacement
                 .leadership()
                 .promote_after_catchup(candidate_lease_id)
@@ -590,7 +589,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .version_control
             .apply_edit(Some(edit), &[], region.file_purger.clone());
         // The region takes writes under the node lease until its next Leader grant.
-        self.node_lease.seed(&region.leadership().leader_deadline);
+        region.leadership().seed_leader_deadline();
         let promoted = region
             .leadership()
             .promote_after_catchup(candidate_lease_id);

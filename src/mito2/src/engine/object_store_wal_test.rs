@@ -1474,7 +1474,7 @@ async fn test_lease_on_fenced_region_only_extends_deadline() {
     let (engine, _log_store, _, _, deadline) = create_leased_region(&mut env, region_id).await;
     let region = engine.get_region(region_id).unwrap();
     fence(&region).await;
-    let fenced_deadline = region.leadership().leader_deadline.get();
+    let fenced_deadline = region.leadership().leader_deadline();
 
     let later = deadline + Duration::from_secs(10);
     let promoted = engine
@@ -1482,7 +1482,7 @@ async fn test_lease_on_fenced_region_only_extends_deadline() {
         .unwrap();
 
     assert!(!promoted);
-    assert!(region.leadership().leader_deadline.get() > fenced_deadline);
+    assert!(region.leadership().leader_deadline() > fenced_deadline);
     assert!(region.is_follower());
 }
 
