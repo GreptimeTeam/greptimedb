@@ -658,6 +658,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("DoPut client has {pending} unread responses"))]
+    UnreadPutResponses {
+        pending: usize,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(transparent)]
     Operator {
         source: operator::error::Error,
@@ -819,7 +826,9 @@ impl ErrorExt for Error {
 
             Suspended { .. } => StatusCode::Suspended,
 
-            MemoryLimitExceeded { .. } | WriteRejected { .. } => StatusCode::RateLimited,
+            MemoryLimitExceeded { .. } | WriteRejected { .. } | UnreadPutResponses { .. } => {
+                StatusCode::RateLimited
+            }
 
             GreptimeProto { source, .. } => source.status_code(),
             Partition { source, .. } => source.status_code(),

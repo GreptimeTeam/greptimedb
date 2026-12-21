@@ -47,7 +47,9 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::task::AbortOnDropHandle;
 use tonic::Status;
 
-use crate::error::{AuthSnafu, InvalidQuerySnafu, JoinTaskSnafu, Result, UnknownHintSnafu};
+use crate::error::{
+    AuthSnafu, InvalidQuerySnafu, JoinTaskSnafu, Result, UnknownHintSnafu, UnreadPutResponsesSnafu,
+};
 use crate::grpc::flight::PutRecordBatchRequestStream;
 use crate::grpc::{FlightCompression, TonicResult, context_auth};
 use crate::metrics::{self, METRIC_AUTH_FAILURE, METRIC_SERVER_GRPC_DB_REQUEST_TIMER};
@@ -263,9 +265,12 @@ impl GreptimeRequestHandler {
                     Ok(()) => {}
                     Err(TrySendError::Full(_)) => {
                         warn!(r#""DoPut" client stopped reading responses, abort handling its message"#);
-                        let _ = exhausted_sender.send(Status::resource_exhausted(format!(
-                            "DoPut client has {MAX_PENDING_PUT_RESPONSES} unread responses"
-                        )));
+                        let _ = exhausted_sender.send(Status::from(
+                            UnreadPutResponsesSnafu {
+                                pending: MAX_PENDING_PUT_RESPONSES,
+                            }
+                            .build(),
+                        ));
                         break;
                     }
                     Err(TrySendError::Closed(_)) => {
@@ -805,8 +810,11 @@ mod tests {
     }
 
     /// Runs `put_record_batches` with no reader until the handler drops its stream, then
-    /// returns the request id of each OK response and the code of each error.
-    async fn put_responses_read_late(ok_responses: i64, fail_last: bool) -> (Vec<i64>, Vec<Code>) {
+    /// returns the request id of each OK response and each error.
+    async fn put_responses_read_late(
+        ok_responses: i64,
+        fail_last: bool,
+    ) -> (Vec<i64>, Vec<Status>) {
         let stream_dropped = Arc::new(Notify::new());
         let handler = GreptimeRequestHandler::new(
             Arc::new(PutResponsesHandler {
@@ -840,7 +848,7 @@ mod tests {
         for response in responses {
             match response {
                 Ok(response) => ok_ids.push(response.request_id()),
-                Err(status) => errors.push(status.code()),
+                Err(status) => errors.push(status),
             }
         }
         (ok_ids, errors)
@@ -850,7 +858,10 @@ mod tests {
     async fn test_put_record_batches_does_not_wait_for_a_late_reader() {
         let (ok_ids, errors) = put_responses_read_late(40, true).await;
         assert_eq!(ok_ids, (0..=40).collect::<Vec<_>>());
-        assert_eq!(errors, vec![Code::InvalidArgument]);
+        assert_eq!(
+            errors.iter().map(Status::code).collect::<Vec<_>>(),
+            vec![Code::InvalidArgument]
+        );
     }
 
     #[tokio::test]
@@ -861,7 +872,30 @@ mod tests {
             ok_ids,
             (0..MAX_PENDING_PUT_RESPONSES as i64).collect::<Vec<_>>()
         );
-        assert_eq!(errors, vec![Code::ResourceExhausted]);
+        let [status] = errors.as_slice() else {
+            panic!("expected one terminal error, got {errors:?}");
+        };
+        assert_eq!(status.code(), Code::ResourceExhausted);
+        // Clients read the status code from metadata and mask the message of anything
+        // without one as an internal error.
+        assert_eq!(
+            status
+                .metadata()
+                .get(GREPTIME_DB_HEADER_ERROR_CODE)
+                .unwrap(),
+            &(StatusCode::RateLimited as u32).to_string()
+        );
+        assert_eq!(
+            status
+                .metadata()
+                .get(GREPTIME_DB_HEADER_ERROR_RETRY_HINT)
+                .unwrap(),
+            "non_retryable"
+        );
+        assert_eq!(
+            status.message(),
+            format!("DoPut client has {MAX_PENDING_PUT_RESPONSES} unread responses")
+        );
     }
 
     #[test]
