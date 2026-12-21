@@ -68,12 +68,77 @@ struct PairBounds {
 }
 
 impl PairBounds {
-    fn has(&self, first: &RoaringBitmap, second: &RoaringBitmap) -> bool {
-        let (first, second) = (first.len(), second.len());
+    /// Whether the segment has the pair of words in `first` and `second` rows.
+    fn has(&self, first: u64, second: u64) -> bool {
         self.common_rows != NO_PAIRS
             && first.min(second) >= u64::from(self.pair_rows)
             && first.max(second) >= u64::from(self.common_rows)
     }
+}
+
+/// Rows of a term in one segment, deserialized only when needed.
+enum LazyRows {
+    Rows(RoaringBitmap),
+    /// A serialized DIRECT bitmap.
+    Serialized(Bytes),
+}
+
+impl LazyRows {
+    fn len(&mut self) -> Result<u64> {
+        if let Self::Serialized(bytes) = self {
+            if let Some(len) = serialized_len(bytes) {
+                return Ok(len);
+            }
+            *self = Self::Rows(deserialize_rows(bytes)?);
+        }
+        let Self::Rows(rows) = self else {
+            unreachable!()
+        };
+        Ok(rows.len())
+    }
+
+    fn into_rows(self) -> Result<RoaringBitmap> {
+        match self {
+            Self::Rows(rows) => Ok(rows),
+            Self::Serialized(bytes) => deserialize_rows(&bytes),
+        }
+    }
+}
+
+/// Returns the address in `directory` that may hold `term`: its DIRECT
+/// bitmap, or the only block that can hold it.
+fn locate(directory: &Map<Bytes>, term: &[u8]) -> Option<u64> {
+    // A block is keyed by its last term, so the first key at or after `term`
+    // names the only frame that can hold it.
+    let mut stream = directory.range().ge(term).into_stream();
+    let (key, address) = stream.next()?;
+    (address & DIRECT == 0 || key == term).then_some(address)
+}
+
+fn deserialize_rows(bytes: &[u8]) -> Result<RoaringBitmap> {
+    RoaringBitmap::deserialize_from(bytes).context(IoSnafu)
+}
+
+/// Returns the cardinality of a serialized roaring bitmap from its container
+/// descriptions, or `None` for a layout other than the one without run
+/// containers that `RoaringBitmap::serialize_into` writes.
+fn serialized_len(bytes: &[u8]) -> Option<u64> {
+    const SERIAL_COOKIE_NO_RUNCONTAINER: u32 = 12346;
+    let mut bytes = bytes;
+    if read_u32(&mut bytes).ok()? != SERIAL_COOKIE_NO_RUNCONTAINER {
+        return None;
+    }
+    let containers = read_u32(&mut bytes).ok()? as usize;
+    let descriptions = bytes.get(..containers.checked_mul(4)?)?;
+    // Each description is a key and the cardinality minus one, u16 LE each.
+    Some(
+        descriptions
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|d| u64::from(u16::from_le_bytes([d[2], d[3]])) + 1)
+            .sum(),
+    )
 }
 
 /// Rows of a term in one segment, and their positions if the blob has them.
@@ -245,10 +310,33 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
                 })
             })
             .collect();
+        let mut lazy_rows = Vec::with_capacity(distinct.len());
+        for word in &distinct {
+            let rows = self.lazy_rows_by_segment(word.as_bytes()).await?;
+            if rows.iter().all(Option::is_none) {
+                return Ok(Some(RoaringBitmap::new()));
+            }
+            lazy_rows.push(rows);
+        }
+        if words.len() > 1 && self.walk_exceeds_bound(&mut lazy_rows, &slots, &index.pairs)? {
+            return Ok(None);
+        }
         let mut word_rows = Vec::with_capacity(distinct.len());
         let mut candidates = RoaringBitmap::new();
-        for (i, word) in distinct.iter().enumerate() {
-            let rows = self.rows_by_segment(word.as_bytes()).await?;
+        for (i, lazy) in lazy_rows.into_iter().enumerate() {
+            let rows = lazy
+                .into_iter()
+                .map(|rows| match rows {
+                    Some(rows) => {
+                        let rows = rows.into_rows()?;
+                        if rows.max().is_some_and(|row| row >= self.rows) {
+                            return Err(invalid("row id out of range"));
+                        }
+                        Ok(rows)
+                    }
+                    None => Ok(RoaringBitmap::new()),
+                })
+                .collect::<Result<Vec<_>>>()?;
             let all = rows
                 .iter()
                 .fold(RoaringBitmap::new(), |all, rows| all | rows);
@@ -281,7 +369,7 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             }
             if let Some((first, separator, second)) = pair {
                 let (first_rows, second_rows) = (&word_rows[slots[0]], &word_rows[slots[1]]);
-                if bounds.has(&first_rows[segment], &second_rows[segment]) {
+                if bounds.has(first_rows[segment].len(), second_rows[segment].len()) {
                     if pair_rows.is_none() {
                         let key = pair_key(first, separator, second, false);
                         let mut rows = self.rows_by_segment(key.as_bytes()).await?;
@@ -346,11 +434,58 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
         Ok(Some(found))
     }
 
+    /// Whether checking positions surely walks more than
+    /// `max_walk_rows_per_candidate` word rows per row with all the words,
+    /// from the word row counts alone: a segment has at most as many such
+    /// rows as its rarest word. Segments that have the pair of a two-word
+    /// phrase are left out, as the pair decides them.
+    fn walk_exceeds_bound(
+        &self,
+        word_rows: &mut [Vec<Option<LazyRows>>],
+        slots: &[usize],
+        pairs: &[PairBounds],
+    ) -> Result<bool> {
+        let mut walk_rows = 0u64;
+        let mut rarest_rows = 0u64;
+        for (segment, bounds) in pairs.iter().enumerate() {
+            let lens = word_rows
+                .iter_mut()
+                .map(|rows| rows[segment].as_mut().map_or(Ok(0), LazyRows::len))
+                .collect::<Result<Vec<_>>>()?;
+            let rarest = lens.iter().copied().min().unwrap_or(0);
+            if rarest == 0 || (slots.len() == 2 && bounds.has(lens[slots[0]], lens[slots[1]])) {
+                continue;
+            }
+            walk_rows += lens.iter().sum::<u64>();
+            rarest_rows += rarest;
+        }
+        Ok(rarest_rows > 0
+            && walk_rows > self.max_walk_rows_per_candidate.saturating_mul(rarest_rows))
+    }
+
     /// Returns the rows of `term` in each segment, empty where it is absent.
     async fn rows_by_segment(&self, term: &[u8]) -> Result<Vec<RoaringBitmap>> {
         let mut rows = vec![RoaringBitmap::new(); self.directories.len()];
         for posting in self.lookup(term, false).await? {
             rows[posting.segment] = posting.rows;
+        }
+        Ok(rows)
+    }
+
+    /// Like [`Self::rows_by_segment`], keeping DIRECT bitmaps serialized.
+    async fn lazy_rows_by_segment(&self, term: &[u8]) -> Result<Vec<Option<LazyRows>>> {
+        let mut rows = Vec::with_capacity(self.directories.len());
+        for directory in &self.directories {
+            rows.push(match locate(directory, term) {
+                Some(address) if address & DIRECT != 0 => {
+                    Some(LazyRows::Serialized(self.read_frame(address).await?))
+                }
+                Some(address) => self
+                    .find_in_block(address, term, false)
+                    .await?
+                    .map(|(rows, _)| LazyRows::Rows(rows)),
+                None => None,
+            });
         }
         Ok(rows)
     }
@@ -378,18 +513,11 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             if !segments(segment) {
                 continue;
             }
-            // A block is keyed by its last term, so the first key at or after
-            // `term` names the only frame that can hold it.
-            let mut stream = directory.range().ge(term).into_stream();
-            let Some((key, address)) = stream.next() else {
+            let Some(address) = locate(directory, term) else {
                 continue;
             };
             let posting = if address & DIRECT != 0 {
-                if key != term {
-                    continue;
-                }
-                let frame = self.read_frame(address).await?;
-                let rows = RoaringBitmap::deserialize_from(frame.as_ref()).context(IoSnafu)?;
+                let rows = deserialize_rows(&self.read_frame(address).await?)?;
                 let positions = match positions {
                     Some(index) => {
                         let address = index.directories[segment]
@@ -606,4 +734,26 @@ fn decompress(mut frame: &[u8]) -> Result<Vec<u8>> {
         return Err(invalid("decompressed length mismatch"));
     }
     Ok(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serialized_len_reads_container_descriptions() {
+        let sparse: RoaringBitmap = (0..5000u32).step_by(7).collect();
+        // Over 4096 rows in a container makes it a bitmap container.
+        let dense: RoaringBitmap = (0..70_000u32).collect();
+        let spread: RoaringBitmap = (0..10u32).map(|i| i * 100_000).collect();
+        for rows in [RoaringBitmap::new(), sparse, dense, spread] {
+            let mut bytes = Vec::new();
+            rows.serialize_into(&mut bytes).unwrap();
+            assert_eq!(serialized_len(&bytes), Some(rows.len()));
+            if !rows.is_empty() {
+                // Cut inside the container descriptions.
+                assert_eq!(serialized_len(&bytes[..9]), None);
+            }
+        }
+    }
 }
