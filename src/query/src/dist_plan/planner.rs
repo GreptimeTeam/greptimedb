@@ -393,8 +393,8 @@ impl ExtensionPlanner for DistExtensionPlanner {
         }
 
         let optimized_plan = input_plan;
-        // A raw source or a plan that requires whole-series routes only answers correctly on the
-        // regions, so a routing failure is returned rather than replaced by a local plan.
+        // A region-local series plan only answers correctly on the regions, so a routing failure
+        // is returned rather than replaced by a local plan.
         let requires_regions = matches!(input_plan, LogicalPlan::Extension(extension)
             if extension.node.as_any().is::<promql::extension_plan::RawSeriesSource>())
             || requires_whole_series_routes(input_plan)?;

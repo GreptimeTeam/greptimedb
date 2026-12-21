@@ -59,8 +59,7 @@ use meter_core::data::ReadItem;
 use meter_macros::read_meter;
 use partition::expr::PartitionExpr;
 use partition::manager::PartitionRuleManagerRef;
-use promql::extension_plan::{FusedOutputFormat, FusedSeries, RawSeriesSource};
-use promql::native::plan::{NativeType, isolated_candidate_ranking};
+use promql::extension_plan::{FusedSeries, RawSeriesSource};
 use session::context::{
     FLIGHT_METRICS_HEARTBEAT_INTERVAL, QueryContextRef,
     SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
@@ -109,12 +108,12 @@ pub(crate) fn requires_whole_series_routes(plan: &LogicalPlan) -> Result<bool> {
             .as_any()
             .downcast_ref::<FusedSeries>()
             .is_some_and(|fused| {
-                matches!(
-                    fused.tree().root().output,
-                    NativeType::AggregateState(_)
-                ) || (fused.format() == FusedOutputFormat::SeriesFrame
-                    && matches!(fused.children(), [LogicalPlan::TableScan(_)])
-                    && isolated_candidate_ranking(fused.tree().root()))
+                !fused.is_canonical_producer()
+                    && !fused.children().is_empty()
+                    && fused
+                        .children()
+                        .iter()
+                        .all(|child| matches!(child, LogicalPlan::TableScan(_)))
             })))
     })
 }
@@ -793,10 +792,9 @@ impl MergeScanExec {
 
     /// Redeclares only a direct raw source when its selected regions may split a key.
     ///
-    /// Refuses a region plan that exports native aggregate state or ranks isolated candidates
-    /// over such regions: the native planner places it on a route proof taken at logical
-    /// planning, and if the routes changed since, nothing above the regions can regroup a series
-    /// split across them.
+    /// Refuses a region plan that needs whole-series routes when they may split a series: the
+    /// native planner takes its route proof at logical planning, and nothing above the regions
+    /// can regroup a series split since.
     pub(crate) fn with_raw_series_disjoint(mut self, disjoint: bool) -> Result<Self> {
         if !disjoint && requires_whole_series_routes(&self.plan)? {
             return Err(routes_changed_error(&self.table));
@@ -5117,6 +5115,38 @@ mod tests {
                 ("metric", Some(10)) | ("collision", Some(20))
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn stale_route_rejects_whole_series_fused_plan() {
+        use crate::dist_plan::commutativity::tests::{fused_series_plan, table_scan_plan};
+
+        let plan = fused_series_plan(table_scan_plan());
+        assert!(
+            requires_whole_series_routes(&plan).unwrap(),
+            "physical planning recognizes a whole-series fused plan over a bare scan"
+        );
+
+        let session_state = SessionStateBuilder::new().build();
+        let schema = plan.schema().as_arrow().clone();
+        let exec = MergeScanExec::new(
+            &session_state,
+            TableName::new("catalog", "schema", "some_metric"),
+            vec![RegionId::new(1024, 1), RegionId::new(1024, 2)],
+            plan,
+            &schema,
+            Arc::new(TestRegionQueryHandler::default()),
+            QueryContext::arc(),
+            2,
+            None,
+            false,
+        )
+        .unwrap();
+        let error = exec
+            .with_raw_series_disjoint(false)
+            .expect_err("a split route must not run the whole-series fused plan");
+        let error = crate::error::Error::from(error);
+        assert_eq!(error.status_code(), StatusCode::RequestOutdated);
     }
 
     #[tokio::test]
