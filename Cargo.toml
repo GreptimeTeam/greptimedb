@@ -70,6 +70,7 @@ members = [
     "src/query",
     "src/relational-engine",
     "src/standalone",
+    "src/standalone/adapter",
     "src/servers",
     "src/servers-api",
     "src/session",
@@ -404,6 +405,7 @@ servers-api = { path = "src/servers-api" }
 session = { path = "src/session" }
 sql = { path = "src/sql" }
 standalone = { path = "src/standalone" }
+standalone-adapter = { path = "src/standalone/adapter" }
 store-api = { path = "src/store-api" }
 substrait = { path = "src/common/substrait" }
 table = { path = "src/table" }

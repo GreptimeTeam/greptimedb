@@ -304,7 +304,7 @@ impl DirectoryRetention {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn reclaim(&self, incoming_size: u64) {
         let mut state = self.state.lock();
         if !self.ensure_initialized(&mut state) {
@@ -314,7 +314,7 @@ impl DirectoryRetention {
         self.prune_size(&mut state, incoming_size);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn track(&self, kind: LogFileKind, written: u64) {
         let baseline_scan = {
             let mut state = self.state.lock();
