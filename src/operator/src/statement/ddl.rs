@@ -99,7 +99,8 @@ use sqlparser::ast::{
     Value as ParserValue,
 };
 use store_api::metric_engine_consts::{
-    LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
+    METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
 };
 use store_api::mito_engine_options::{APPEND_MODE_KEY, TTL_KEY};
 use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
@@ -694,6 +695,17 @@ impl StatementExecutor {
         let (partitions, partition_cols) = parse_partitions(create_table, partitions, &query_ctx)?;
         validate_new_table_partition_columns(create_table, &partition_cols)?;
         let mut table_info = create_table_info(create_table, partition_cols)?;
+        if table_info.meta.engine == METRIC_ENGINE_NAME
+            && table_info.meta.options.is_narthex_physical_table()
+        {
+            ensure!(
+                table_info.meta.partition_key_indices.is_empty(),
+                InvalidPartitionColumnsSnafu {
+                    table: &create_table.table_name,
+                    reason: "Narthex does not support explicit partition columns",
+                }
+            );
+        }
 
         let resp = self
             .create_table_procedure(
@@ -2697,6 +2709,23 @@ fn validate_table_partition_columns(
     partition_cols: &[String],
 ) -> Result<()> {
     let meta = &table_info.meta;
+    if meta.engine == METRIC_ENGINE_NAME && meta.options.is_narthex_physical_table() {
+        ensure!(
+            partition_cols == [DATA_SCHEMA_TABLE_ID_COLUMN_NAME]
+                || partition_cols
+                    == [
+                        DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+                        DATA_SCHEMA_TSID_COLUMN_NAME
+                    ],
+            InvalidPartitionColumnsSnafu {
+                table: &table_info.name,
+                reason: format!(
+                    "Narthex requires (__table_id) or (__table_id, __tsid), got ({})",
+                    partition_cols.join(", ")
+                ),
+            }
+        );
+    }
     let append_mode = meta.options.extra_options.get(APPEND_MODE_KEY);
     if keeps_duplicate_rows(&meta.engine, append_mode.map(String::as_str)) {
         return Ok(());
@@ -4498,6 +4527,30 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
         file_engine.engine = FILE_ENGINE.to_string();
         assert!(keeps_duplicate_rows(&file_engine.engine, None));
         validate_new_table_partition_columns(&file_engine, &["c".to_string()]).unwrap();
+    }
+
+    #[test]
+    fn test_narthex_partition_targets() {
+        let create = create_expr_from_sql(
+            "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, host STRING PRIMARY KEY, val DOUBLE)
+             ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex', append_mode='true')",
+        );
+        let info = create_table_info(&create, vec![]).unwrap();
+        for (columns, allowed) in [
+            (vec!["__table_id"], true),
+            (vec!["__table_id", "__tsid"], true),
+            (vec!["__tsid"], false),
+            (vec!["__tsid", "__table_id"], false),
+            (vec!["host"], false),
+            (vec!["__table_id", "host"], false),
+            (vec!["__table_id", "__tsid", "host"], false),
+            (vec!["ts"], false),
+            (vec!["val"], false),
+        ] {
+            let keys = columns.into_iter().map(String::from).collect::<Vec<_>>();
+            let result = validate_table_partition_columns(&info, &keys);
+            assert_eq!(result.is_ok(), allowed, "{keys:?}: {result:?}");
+        }
     }
 
     #[test]
