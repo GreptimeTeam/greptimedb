@@ -55,6 +55,7 @@ use common_meta::key::flow::flow_state::FlowStat;
 use common_meta::kv_backend::KvBackendRef;
 use common_procedure::ProcedureInfo;
 use common_recordbatch::SendableRecordBatchStream;
+use common_telemetry::warn;
 use lazy_static::lazy_static;
 use paste::paste;
 use process_list::InformationSchemaProcessList;
@@ -334,15 +335,18 @@ impl InformationSchemaProvider {
 
     pub(crate) fn with_extra_table_factories(
         mut self,
-        factories: HashMap<String, InformationSchemaTableFactoryRef>,
+        mut factories: HashMap<String, InformationSchemaTableFactoryRef>,
     ) -> Self {
         // Listing visibility depends on the execution-time caller, which extra factories never receive.
-        for name in factories.keys() {
-            assert!(
-                metadata_listing(&name.to_ascii_lowercase()).is_none(),
-                "cannot override caller-filtered information_schema table `{name}` with an extra factory"
-            );
-        }
+        factories.retain(|name, _| {
+            let allowed = metadata_listing(&name.to_ascii_lowercase()).is_none();
+            if !allowed {
+                warn!(
+                    "Ignoring extra information_schema table factory `{name}`: cannot override caller-filtered table"
+                );
+            }
+            allowed
+        });
         self.extra_table_factories = factories;
         self.build_tables();
         self
@@ -643,7 +647,6 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "cannot override caller-filtered information_schema table")]
     fn extra_factories_cannot_override_metadata_listings() {
         let manager: Arc<dyn CatalogManager> = MemoryCatalogManager::new();
         let backend = Arc::new(MemoryKvBackend::default());
@@ -658,10 +661,28 @@ mod tests {
             name: STATISTICS,
             scope: InformationSchemaTableScope::Global,
         });
-        provider.with_extra_table_factories(HashMap::from([(
-            STATISTICS.to_ascii_uppercase(),
-            factory,
-        )]));
+        let provider = provider.with_extra_table_factories(HashMap::from([
+            (STATISTICS.to_string(), factory.clone()),
+            (STATISTICS.to_ascii_uppercase(), factory),
+        ]));
+
+        assert!(provider.table(&STATISTICS.to_ascii_uppercase()).is_none());
+        let stats = provider.table(STATISTICS).unwrap();
+        assert!(stats.requires_frontend_scan());
+        assert_eq!(
+            stats.table_info().table_id(),
+            consts::INFORMATION_SCHEMA_STATISTICS_TABLE_ID
+        );
+        assert_eq!(
+            stats
+                .table_info()
+                .meta
+                .options
+                .extra_options
+                .get(SEMANTIC_TABLE_SCOPE)
+                .map(String::as_str),
+            Some(InformationSchemaTableScope::Catalog.as_str())
+        );
     }
 
     #[test]
