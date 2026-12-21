@@ -190,12 +190,12 @@ impl CreateTableExecutor {
         region_wal_options: RegionWalOptions,
     ) -> Result<()> {
         if !column_metadatas.is_empty() {
-            if table_info.meta.engine == METRIC_ENGINE_NAME
+            let unpartitioned_narthex = table_info.meta.engine == METRIC_ENGINE_NAME
                 && table_info.meta.options.is_narthex_physical_table()
-                && table_info.meta.partition_key_indices.is_empty()
-            {
-                // REPARTITION can copy the identity columns and their indexes before
-                // the first logical table publishes the physical schema.
+                && table_info.meta.partition_key_indices.is_empty();
+            if unpartitioned_narthex || table_info.has_metric_partition_keys() {
+                // Publish the region-owned identity columns and indexes before the
+                // first logical CREATE so REPARTITION can copy them.
                 table_info = build_new_physical_table_info(table_info, column_metadatas);
             } else {
                 update_table_info_column_ids(&mut table_info, column_metadatas);
