@@ -296,9 +296,11 @@ Future direction:
     and accepts only `(__table_id)` or `(__table_id, __tsid)` as repartition
     targets (including `append_mode`); existing legacy tables with other
     partition rules are not converted. Do not migrate such a schema to Narthex
-    in place; a Narthex physical table created without explicit partition
-    columns is unpartitioned, and the legacy explicit partition columns cannot
-    be created.
+    in place. A Narthex physical table without explicit partition columns is
+    not necessarily unpartitioned: merged #11451 adds the CREATE-only
+    `metric_table_partitions='N'` option, which hashes `__table_id` into N
+    ranges; #11466 restricts explicit partition columns and repartition
+    targets, not that option.
   - For existing Narthex tables, check that samples and `.series` indexes are
     paired and readable: an absent index hides persisted series, and an
     unreadable index fails scans. Record this in the backup/restore plan.
