@@ -84,9 +84,12 @@ endif
 
 ##@ Build
 
+# Only use the experimental solver for local development and CI.
+DEV_CARGO := bash scripts/with-next-solver.sh cargo
+
 .PHONY: build
 build: ## Build debug version greptime.
-	cargo ${CARGO_EXTENSION} build ${BUILD_PACKAGE_OPT} ${CARGO_BUILD_OPTS}
+	${DEV_CARGO} ${CARGO_EXTENSION} build ${BUILD_PACKAGE_OPT} ${CARGO_BUILD_OPTS}
 
 .PHONY: build-by-dev-builder
 build-by-dev-builder: ## Build greptime by dev-builder.
@@ -199,7 +202,7 @@ multi-platform-buildx: ## Create buildx multi-platform builder.
 ##@ Test
 .PHONY: test
 test: nextest ## Run unit and integration tests.
-	cargo nextest run ${NEXTEST_OPTS}
+	${DEV_CARGO} nextest run ${NEXTEST_OPTS}
 
 .PHONY: nextest
 nextest: ## Install nextest tools.
@@ -207,7 +210,7 @@ nextest: ## Install nextest tools.
 
 .PHONY: sqlness-test
 sqlness-test: ## Run sqlness test.
-	cargo sqlness bare ${SQLNESS_OPTS}
+	${DEV_CARGO} sqlness bare ${SQLNESS_OPTS}
 
 RUNS ?= 1
 FUZZ_TARGET ?= fuzz_alter_table
@@ -221,15 +224,15 @@ fuzz-ls: ## List all fuzz targets (requires a nightly toolchain).
 
 .PHONY: check
 check: ## Cargo check all the targets.
-	cargo check --workspace --all-targets --all-features
+	${DEV_CARGO} check --workspace --all-targets --all-features
 
 .PHONY: clippy
 clippy: ## Check clippy rules.
-	cargo clippy --workspace --all-targets --all-features -- -D warnings
+	${DEV_CARGO} clippy --workspace --all-targets --all-features -- -D warnings
 
 .PHONY: fix-clippy
 fix-clippy: ## Fix clippy violations.
-	cargo clippy --workspace --all-targets --all-features --fix
+	${DEV_CARGO} clippy --workspace --all-targets --all-features --fix
 
 .PHONY: check-udeps
 check-udeps: ## Check unused dependencies.

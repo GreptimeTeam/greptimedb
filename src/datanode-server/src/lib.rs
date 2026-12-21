@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#![cfg_attr(debug_assertions, recursion_limit = "256")]
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 

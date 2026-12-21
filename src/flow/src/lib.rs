@@ -15,6 +15,7 @@
 //! Flow execution and flownode services.
 
 #![allow(dead_code)]
+#![cfg_attr(debug_assertions, recursion_limit = "256")]
 #![warn(clippy::too_many_lines)]
 
 // TODO(discord9): enable this lint to handle out of bound access

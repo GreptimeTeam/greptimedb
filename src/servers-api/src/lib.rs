@@ -15,6 +15,8 @@
 //! Protocol handlers, request types and resource accounting shared by the
 //! database and network listeners. Listener construction lives in `servers`.
 
+#![cfg_attr(debug_assertions, recursion_limit = "256")]
+
 pub mod addrs;
 pub mod batcher;
 pub mod error;

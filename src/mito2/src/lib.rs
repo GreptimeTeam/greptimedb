@@ -16,6 +16,8 @@
 //!
 //! Mito is the a region engine to store timeseries data.
 
+#![cfg_attr(debug_assertions, recursion_limit = "256")]
+
 #[cfg(any(test, feature = "test"))]
 #[cfg_attr(feature = "test", allow(unused))]
 pub mod test_util;

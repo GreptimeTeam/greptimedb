@@ -155,7 +155,7 @@ jobs:
         # `cargo gc` will invoke `cargo build` with specified args
         run: |
           started_epoch="$(date +%s)"
-          cargo gc -- --bin greptime --bin sqlness-runner --features "pg_kvbackend,mysql_kvbackend,ai_functions"
+          bash scripts/with-next-solver.sh cargo gc -- --bin greptime --bin sqlness-runner --features "pg_kvbackend,mysql_kvbackend,ai_functions"
           elapsed_secs=$(( $(date +%s) - started_epoch ))
           printf -- '- Binary build: **%ss**\n' "${elapsed_secs}" >>"${GITHUB_STEP_SUMMARY}"
       - name: Pack greptime binaries
@@ -356,7 +356,7 @@ jobs:
           cat greptimedb.log
           exit 1
       - name: Run export/import v2 E2E tests
-        run: cargo test -p cli data::export_v2::tests --lib -- --ignored --test-threads=1
+        run: bash scripts/with-next-solver.sh cargo test -p cli data::export_v2::tests --lib -- --ignored --test-threads=1
         env:
           TMPDIR: ${{ runner.temp }}/greptime-export-import-v2
           GREPTIME_ADDR: 127.0.0.1:4000
@@ -744,7 +744,7 @@ jobs:
         # `cargo gc` will invoke `cargo build` with specified args
         run: |
           started_epoch="$(date +%s)"
-          cargo gc --profile ci -- --bin greptime --features "pg_kvbackend,mysql_kvbackend"
+          bash scripts/with-next-solver.sh cargo gc --profile ci -- --bin greptime --features "pg_kvbackend,mysql_kvbackend"
           elapsed_secs=$(( $(date +%s) - started_epoch ))
           printf -- '- Profile-CI binary build: **%ss**\n' "${elapsed_secs}" >>"${GITHUB_STEP_SUMMARY}"
       - name: Pack greptime binary
@@ -886,7 +886,7 @@ jobs:
         shell: bash
         run: |
           started_epoch="$(date +%s)"
-          cargo build --bin kafka_wal_helper
+          bash scripts/with-next-solver.sh cargo build --bin kafka_wal_helper
           elapsed_secs=$(( $(date +%s) - started_epoch ))
           printf -- '- Kafka WAL helper build: **%ss**\n' "${elapsed_secs}" >>"${GITHUB_STEP_SUMMARY}"
           mkdir -p amd64

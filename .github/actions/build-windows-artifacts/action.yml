@@ -49,7 +49,7 @@ runs:
 
     - name: Run integration tests
       if: ${{ inputs.disable-run-tests == 'false' }}
-      shell: pwsh
+      shell: bash
       run: make test sqlness-test
       env:
         RUST_BACKTRACE: 1
@@ -65,8 +65,8 @@ runs:
         retention-days: 3
 
     - name: Build greptime binary
-      shell: pwsh
-      run: cargo build --profile ${{ inputs.cargo-profile }} --features ${{ inputs.features }} --target ${{ inputs.arch }} --bin greptime
+      shell: bash
+      run: bash scripts/with-next-solver.sh cargo build --profile ${{ inputs.cargo-profile }} --features ${{ inputs.features }} --target ${{ inputs.arch }} --bin greptime
 
     - name: Upload artifacts
       uses: ./.github/actions/upload-artifacts

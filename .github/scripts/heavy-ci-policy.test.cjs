@@ -1,3 +1,4 @@
+const { execFileSync } = require('node:child_process');
 const { readFileSync } = require('node:fs');
 const { resolve } = require('node:path');
 const assert = require('node:assert/strict');
@@ -113,6 +114,44 @@ test('platform compilation runs only on schedule or manual dispatch', () => {
     for (const event of ['schedule', 'workflow_dispatch']) {
       assert.equal(enabled(job, { workflow, event }), true, job);
       assert.equal(enabled(job, { workflow, event, repository: 'fork/greptimedb' }), false, job);
+    }
+  }
+});
+
+test('the development solver preserves Cargo flags and skips release artifacts', () => {
+  const wrapper = resolve(__dirname, '../../scripts/with-next-solver.sh');
+  function flags(args, env = {}) {
+    const probe = 'printf "%s|%s|%s" "$RUSTC_BOOTSTRAP" "$RUSTFLAGS" "$CARGO_ENCODED_RUSTFLAGS"';
+    return execFileSync('bash', [wrapper, 'bash', '-c', probe, 'cargo', ...args], {
+      encoding: 'utf8', env: { PATH: process.env.PATH, ...env },
+    });
+  }
+  const solver = '-Znext-solver=globally';
+  assert.equal(flags(['build', '--profile', 'ci']), `1|${solver}|`);
+  assert.equal(flags(['nextest', 'run', '--profile', 'custom']), `1|${solver}|`);
+  assert.equal(flags(['nextest', 'run', '--cargo-profile=release', '--profile', 'ci']), '||');
+  assert.equal(flags(['nextest', 'run', '--cargo-profile', 'nightly']), '||');
+  assert.equal(flags(['check'], { CARGO_ENCODED_RUSTFLAGS: '' }), `1||${solver}`);
+  assert.equal(flags(['clippy', '--', '-D', 'warnings'], { RUSTFLAGS: '-D warnings' }),
+    `1|-D warnings ${solver}|`);
+  assert.equal(flags(['nextest', 'run'], { CARGO_BUILD_RUSTFLAGS: '-C link-arg=-fuse-ld=mold' }),
+    `1|-C link-arg=-fuse-ld=mold ${solver}|`);
+  assert.equal(flags(['check'], { CARGO_ENCODED_RUSTFLAGS: '-C\x1flinker=lld-link' }),
+    `1||-C\x1flinker=lld-link\x1f${solver}`);
+  for (const args of [['--release'], ['-r'], ['--profile=release'], ['--profile', 'nightly']]) {
+    assert.equal(flags(['build', ...args], { RUSTFLAGS: '-C opt-level=3' }), '|-C opt-level=3|');
+  }
+});
+
+test('development CI routes Cargo builds through the solver helper', () => {
+  for (const file of ['rust.yml', 'checks.yml', 'integration.yml', 'nightly-ci.yml',
+    '../actions/build-windows-artifacts/action.yml']) {
+    const workflow = readFileSync(resolve(workflows, file), 'utf8');
+    const commands = workflow.split('\n').filter(line =>
+      /^\s*(?:-?\s*run:\s*)?(?:nix develop --command )?(?:bash scripts\/with-next-solver\.sh )?cargo (?:build|check|clippy|gc|test|nextest|llvm-cov nextest)\b/.test(line));
+    assert.ok(commands.length, file);
+    for (const command of commands) {
+      assert.match(command, /bash scripts\/with-next-solver\.sh cargo /, file);
     }
   }
 });

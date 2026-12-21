@@ -205,7 +205,7 @@ impl ErrorVariant {
     ///         debug_fmt(source, layer + 1, buf);
     ///     },
     ///     ErrorKindWithoutSource { .. } => {
-    ///        buf.push(format!("{layer}: {}, at {}", format!(#display), location)));
+    ///        buf.push(format!("{layer}: {}, at {}", format_args!(#display), location)));
     ///     }
     /// ```
     ///
@@ -223,36 +223,36 @@ impl ErrorVariant {
         match (self.has_location, self.has_source, self.has_external_cause) {
             (true, true, _) => quote_spanned! {
                self.span => #cfg #[allow(unused_variables)] #name { #(#fields),*, } => {
-                    buf.push(format!("{layer}: {}, at {}", format!(#display), location));
+                    buf.push(format!("{layer}: {}, at {}", format_args!(#display), location));
                     source.debug_fmt(layer + 1, buf);
                 },
             },
             (true, false, true) => quote_spanned! {
                 self.span => #cfg #[allow(unused_variables)] #name { #(#fields),* } => {
-                    buf.push(format!("{layer}: {}, at {}", format!(#display), location));
+                    buf.push(format!("{layer}: {}, at {}", format_args!(#display), location));
                     buf.push(format!("{}: {:?}", layer + 1, error));
                 },
             },
             (true, false, false) => quote_spanned! {
                 self.span => #cfg #[allow(unused_variables)] #name { #(#fields),* } => {
-                    buf.push(format!("{layer}: {}, at {}", format!(#display), location));
+                    buf.push(format!("{layer}: {}, at {}", format_args!(#display), location));
                 },
             },
             (false, true, _) => quote_spanned! {
                 self.span => #cfg #[allow(unused_variables)] #name { #(#fields),* } => {
-                    buf.push(format!("{layer}: {}", format!(#display)));
+                    buf.push(format!("{layer}: {}", format_args!(#display)));
                     source.debug_fmt(layer + 1, buf);
                 },
             },
             (false, false, true) => quote_spanned! {
                 self.span => #cfg #[allow(unused_variables)] #name { #(#fields),* } => {
-                    buf.push(format!("{layer}: {}", format!(#display)));
+                    buf.push(format!("{layer}: {}", format_args!(#display)));
                     buf.push(format!("{}: {:?}", layer + 1, error));
                 },
             },
             (false, false, false) => quote_spanned! {
                 self.span => #cfg #[allow(unused_variables)] #name { #(#fields),* } => {
-                    buf.push(format!("{layer}: {}", format!(#display)));
+                    buf.push(format!("{layer}: {}", format_args!(#display)));
                 },
             },
         }

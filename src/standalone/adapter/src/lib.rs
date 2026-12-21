@@ -14,6 +14,8 @@
 
 //! In-process adapters for standalone node requests and information schema queries.
 
+#![cfg_attr(debug_assertions, recursion_limit = "256")]
+
 mod datanode_manager;
 pub mod error;
 pub mod information_extension;
