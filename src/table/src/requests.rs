@@ -330,6 +330,16 @@ impl TableOptions {
         self.extra_options.contains_key(PHYSICAL_TABLE_METADATA_KEY)
     }
 
+    /// Whether the metric engine stores this physical table in Narthex.
+    pub fn is_narthex_physical_table(&self) -> bool {
+        // Match the metric engine's exact format selection. Other values use flat Parquet.
+        self.is_physical_table()
+            && self
+                .extra_options
+                .get(SST_FORMAT_KEY)
+                .is_some_and(|format| format == "narthex")
+    }
+
     pub fn try_from_iter<T: ToString, U: IntoIterator<Item = (T, T)>>(
         iter: U,
     ) -> Result<TableOptions> {
