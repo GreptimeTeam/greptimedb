@@ -4400,4 +4400,18 @@ async fn test_term_selection_keeps_failed_file_residual() {
     assert_eq!(input.files[uncounted].file_id(), files[1].file_id());
     assert_eq!(split.remaining_file_indices, [uncounted]);
     assert!(split.term_selection.is_none());
+
+    // The same holds when no file is counted and the scan has no split.
+    *fail_next.lock().unwrap() = Some(files[1].file_id().file_id().to_string());
+    let count_request = ScanRequest {
+        filters: vec![
+            count_request.filters[0].clone(),
+            col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(3000), None))),
+        ],
+        ..count_request
+    };
+    let input = scan_region(&count_request).scan_input().await.unwrap();
+    assert!(fail_next.lock().unwrap().is_none());
+    assert!(input.statistics_split.is_none());
+    assert!(input.term_selection.is_none());
 }
