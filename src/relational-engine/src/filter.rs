@@ -131,7 +131,7 @@ fn translate_cmp(left: &Expr, op: Operator, right: &Expr, schema: &Schema) -> Op
         return None;
     }
 
-    if is_non_finite_float(&literal) {
+    if is_non_pushable_float(&literal) {
         return None;
     }
 
@@ -188,7 +188,7 @@ fn translate_in_list(list: &InList, schema: &Schema) -> Option<SqlPred> {
         if matches!(literal, Value::Null) {
             return None;
         }
-        if is_non_finite_float(&literal) {
+        if is_non_pushable_float(&literal) {
             return None;
         }
         literals.push(literal);
@@ -227,10 +227,30 @@ fn is_string_type(data_type: &ConcreteDataType) -> bool {
     matches!(data_type, ConcreteDataType::String(_))
 }
 
-fn is_non_finite_float(literal: &Value) -> bool {
+/// Whether a float literal must stay local instead of being pushed to the
+/// remote database.
+///
+/// Float comparisons are where the local engine's semantics can diverge from
+/// MySQL's, and a pushed predicate that drops a row the local filter would keep
+/// is silently lost. Two kinds of literal are rejected:
+///
+/// - Non-finite values (`NaN`, `±INF`): `NaN` is unordered in SQL (every
+///   comparison with it is false), while DataFusion orders `NaN` above every
+///   other value, so a pushed comparison against `NaN` keeps or drops rows
+///   differently from the local filter.
+/// - Zero, including negative zero: a `-0.0` can survive storage (e.g. via
+///   `-0.0e0` or underflow). Under total ordering `-0.0 < 0.0` and
+///   `-0.0 <> 0.0` are true, but MySQL treats `-0.0` and `0.0` as equal, so a
+///   pushed `f < 0` / `f <> 0` could drop the `-0.0` row the local filter
+///   keeps. Some local paths normalize `-0.0` to `0.0` instead; rejecting here
+///   avoids depending on which path runs.
+///
+/// Rejecting these conservatively only loses the pushdown: the local filter
+/// still evaluates the predicate, so correctness is preserved.
+fn is_non_pushable_float(literal: &Value) -> bool {
     match literal {
-        Value::Float32(v) => !v.0.is_finite(),
-        Value::Float64(v) => !v.0.is_finite(),
+        Value::Float32(v) => !v.0.is_finite() || v.0 == 0.0,
+        Value::Float64(v) => !v.0.is_finite() || v.0 == 0.0,
         _ => false,
     }
 }
@@ -474,12 +494,13 @@ mod tests {
     }
 
     #[test]
-    fn test_translate_non_finite_float_is_rejected() {
+    fn test_translate_non_pushable_float_is_rejected() {
         let schema = Schema::new(vec![
             ColumnSchema::new("f64", ConcreteDataType::float64_datatype(), false),
             ColumnSchema::new("f32", ConcreteDataType::float32_datatype(), false),
         ]);
 
+        // Non-finite floats diverge under total ordering (`NaN` sorts above all).
         for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert_eq!(translate(&col("f64").lt(lit(v)), &schema), None);
             assert_eq!(translate(&lit(v).lt(col("f64")), &schema), None);
@@ -490,6 +511,27 @@ mod tests {
         }
 
         for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(translate(&col("f32").lt(lit(v)), &schema), None);
+            assert_eq!(
+                translate(&col("f32").in_list(vec![lit(v)], false), &schema),
+                None
+            );
+        }
+
+        // Zero (including negative zero) diverges too: under total ordering
+        // `-0.0 < 0.0` and `-0.0 <> 0.0` are true, but MySQL treats `-0.0` and
+        // `0.0` as equal, so a pushed `f < 0` / `f <> 0` could drop a stored
+        // `-0.0` row. Reject the literal on both sides of the comparison.
+        for v in [0.0f64, -0.0f64] {
+            assert_eq!(translate(&col("f64").lt(lit(v)), &schema), None);
+            assert_eq!(translate(&lit(v).lt(col("f64")), &schema), None);
+            assert_eq!(
+                translate(&col("f64").in_list(vec![lit(v)], false), &schema),
+                None
+            );
+        }
+
+        for v in [0.0f32, -0.0f32] {
             assert_eq!(translate(&col("f32").lt(lit(v)), &schema), None);
             assert_eq!(
                 translate(&col("f32").in_list(vec![lit(v)], false), &schema),
