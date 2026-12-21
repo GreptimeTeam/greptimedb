@@ -48,8 +48,8 @@ use datafusion::physical_plan::{
 };
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion_common::{DFSchemaRef, DataFusionError, Result, Statistics};
-use datafusion_expr::{Expr, Extension, FetchType, LogicalPlan, UserDefinedLogicalNodeCore};
+use datafusion_common::{DataFusionError, Result, Statistics};
+use datafusion_expr::{Expr, FetchType, LogicalPlan};
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalSortExpr};
 use datatypes::extension::json::is_any_json_extension_type;
 use datatypes::series::frame::SeriesFrameDeclaration;
@@ -74,7 +74,6 @@ use tokio::time::Instant;
 use tracing::{Instrument, Span};
 
 use crate::dist_plan::analyzer::utils::patch_batch_timezone;
-use crate::dist_plan::commutativity::raw_series_scan;
 use crate::dist_plan::dyn_filter_bridge::{
     CapturedDynFilter, capture_remote_dyn_filters_for_pushdown,
     query_context_with_refreshed_initial_dyn_filter_regs,
@@ -109,20 +108,12 @@ pub(crate) fn requires_whole_series_routes(plan: &LogicalPlan) -> Result<bool> {
             .as_any()
             .downcast_ref::<FusedSeries>()
             .is_some_and(|fused| {
-                if fused.is_canonical_producer() {
-                    return false;
-                }
-                let children = fused.children();
-                match children {
-                    [] => false,
-                    [child] => {
-                        matches!(child, LogicalPlan::TableScan(_))
-                            || raw_series_scan(child).is_some()
-                    }
-                    children => children
+                !fused.is_canonical_producer()
+                    && !fused.children().is_empty()
+                    && fused
+                        .children()
                         .iter()
-                        .all(|child| matches!(child, LogicalPlan::TableScan(_))),
-                }
+                        .all(|child| matches!(child, LogicalPlan::TableScan(_)))
             })))
     })
 }
@@ -556,131 +547,6 @@ impl Drop for SubscriberRollbackGuard<'_> {
         for (filter_id, subscriber) in &self.added {
             self.registry.remove_subscriber(filter_id, subscriber);
         }
-    }
-}
-
-#[derive(Debug, Hash, PartialEq, Eq, Clone)]
-pub struct MergeScanLogicalPlan {
-    /// In logical plan phase it only contains one input
-    input: LogicalPlan,
-    /// Schema exposed to the local stage.
-    output_schema: DFSchemaRef,
-    /// If this plan is a placeholder
-    is_placeholder: bool,
-    /// Assigned after dist-plan rewriting so rewriters only deal with plan shape.
-    remote_dyn_filter_producer_id: Option<RemoteDynFilterProducerId>,
-}
-
-impl PartialOrd for MergeScanLogicalPlan {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        let Self {
-            input,
-            output_schema,
-            is_placeholder,
-            remote_dyn_filter_producer_id,
-        } = self;
-        let Self {
-            input: other_input,
-            output_schema: other_output_schema,
-            is_placeholder: other_is_placeholder,
-            remote_dyn_filter_producer_id: other_remote_dyn_filter_producer_id,
-        } = other;
-
-        let ordering = (input, is_placeholder, remote_dyn_filter_producer_id).partial_cmp(&(
-            other_input,
-            other_is_placeholder,
-            other_remote_dyn_filter_producer_id,
-        ));
-        match ordering {
-            Some(std::cmp::Ordering::Equal) if output_schema != other_output_schema => None,
-            ordering => ordering,
-        }
-    }
-}
-
-impl UserDefinedLogicalNodeCore for MergeScanLogicalPlan {
-    fn name(&self) -> &str {
-        Self::name()
-    }
-
-    // Prevent further optimization.
-    // The input can be retrieved by `self.input()`
-    fn inputs(&self) -> Vec<&LogicalPlan> {
-        vec![]
-    }
-
-    fn schema(&self) -> &datafusion_common::DFSchemaRef {
-        &self.output_schema
-    }
-
-    // Prevent further optimization
-    fn expressions(&self) -> Vec<datafusion_expr::Expr> {
-        vec![]
-    }
-
-    fn fmt_for_explain(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(
-            f,
-            "MergeScan [is_placeholder={}, remote_input=[\n{}\n]]",
-            self.is_placeholder, self.input
-        )
-    }
-
-    fn with_exprs_and_inputs(
-        &self,
-        _exprs: Vec<datafusion::prelude::Expr>,
-        _inputs: Vec<LogicalPlan>,
-    ) -> Result<Self> {
-        Ok(self.clone())
-    }
-}
-
-impl MergeScanLogicalPlan {
-    /// Creates a merge scan with the input plan's schema.
-    pub fn new(input: LogicalPlan, is_placeholder: bool) -> Self {
-        Self {
-            output_schema: input.schema().clone(),
-            input,
-            is_placeholder,
-            remote_dyn_filter_producer_id: None,
-        }
-    }
-
-    /// Replaces the schema exposed to the local stage.
-    pub(crate) fn with_output_schema(mut self, output_schema: DFSchemaRef) -> Self {
-        self.output_schema = output_schema;
-        self
-    }
-
-    pub(crate) fn with_remote_dyn_filter_producer_id(
-        mut self,
-        remote_dyn_filter_producer_id: RemoteDynFilterProducerId,
-    ) -> Self {
-        self.remote_dyn_filter_producer_id = Some(remote_dyn_filter_producer_id);
-        self
-    }
-
-    pub fn name() -> &'static str {
-        "MergeScan"
-    }
-
-    /// Create a [LogicalPlan::Extension] node from this merge scan plan
-    pub fn into_logical_plan(self) -> LogicalPlan {
-        LogicalPlan::Extension(Extension {
-            node: Arc::new(self),
-        })
-    }
-
-    pub fn is_placeholder(&self) -> bool {
-        self.is_placeholder
-    }
-
-    pub fn input(&self) -> &LogicalPlan {
-        &self.input
-    }
-
-    pub fn remote_dyn_filter_producer_id(&self) -> Option<RemoteDynFilterProducerId> {
-        self.remote_dyn_filter_producer_id
     }
 }
 
@@ -1962,7 +1828,7 @@ mod tests {
     use datafusion::physical_plan::repartition::RepartitionExec;
     use datafusion::physical_plan::{StatisticsArgs, StatisticsContext};
     use datafusion_common::DFSchema;
-    use datafusion_expr::{JoinType, LogicalPlanBuilder, col, lit};
+    use datafusion_expr::{JoinType, LogicalPlanBuilder, UserDefinedLogicalNodeCore, col, lit};
     use datafusion_physical_expr::PhysicalExpr;
     use datafusion_physical_expr::expressions::{
         Column, DynamicFilterPhysicalExpr, lit as physical_lit,
@@ -1992,9 +1858,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::dist_plan::DynFilterRegistryManager;
     use crate::dist_plan::materialize_exec::test_support::CountingBuild;
-    use crate::dist_plan::materialized_input::find_slot;
+    use crate::dist_plan::{DynFilterRegistryManager, MergeScanLogicalPlan};
     use crate::options::{QueryOptions, with_bulk_once_scans};
     use crate::query_engine::{QueryEngineContext, QueryEngineState};
     use crate::region_query::RegionQueryHandler;
@@ -2505,7 +2370,7 @@ mod tests {
         let payloads = requests
             .iter()
             .map(|request| {
-                let slot = find_slot(&request.plan)
+                let slot = MaterializedInput::find_slot(&request.plan)
                     .expect("the shipped logical plan carries the bound data slot");
                 assert_eq!(
                     2,
@@ -2891,7 +2756,7 @@ mod tests {
 
     /// The values of the data slot of a plan.
     fn slot_values(plan: &LogicalPlan) -> Vec<i64> {
-        let slot = find_slot(plan).expect("the plan carries the data slot");
+        let slot = MaterializedInput::find_slot(plan).expect("the plan carries the data slot");
         int64_column_values(slot.batches())
     }
 
@@ -5253,15 +5118,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_route_rejects_adapted_whole_series_fused_plan() {
-        use crate::dist_plan::commutativity::tests::{
-            fused_series_plan, raw_source_plan, table_scan_plan,
-        };
+    async fn stale_route_rejects_whole_series_fused_plan() {
+        use crate::dist_plan::commutativity::tests::{fused_series_plan, table_scan_plan};
 
-        let plan = fused_series_plan(raw_source_plan(table_scan_plan(), false));
+        let plan = fused_series_plan(table_scan_plan());
         assert!(
             requires_whole_series_routes(&plan).unwrap(),
-            "physical planning recognizes the adapted scan without a frontend flag"
+            "physical planning recognizes a whole-series fused plan over a bare scan"
         );
 
         let session_state = SessionStateBuilder::new().build();
@@ -5281,7 +5144,7 @@ mod tests {
         .unwrap();
         let error = exec
             .with_raw_series_disjoint(false)
-            .expect_err("a split route must not run the adapted whole-series plan");
+            .expect_err("a split route must not run the whole-series fused plan");
         let error = crate::error::Error::from(error);
         assert_eq!(error.status_code(), StatusCode::RequestOutdated);
     }

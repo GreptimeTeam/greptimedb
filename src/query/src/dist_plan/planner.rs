@@ -20,7 +20,7 @@ use std::sync::Arc;
 use ahash::HashMap;
 use arrow_schema::SortOptions;
 use async_trait::async_trait;
-use catalog::CatalogManagerRef;
+use catalog_api::CatalogManagerRef;
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
 use common_meta::rpc::router::RegionRoute;
 use common_telemetry::debug;
@@ -51,16 +51,16 @@ use table::metadata::{TableInfo, TableInfoRef, TableType};
 use table::table::adapter::DfTableProviderAdapter;
 use table::table_name::TableName;
 
-use crate::dist_plan::MaterializedInput;
 use crate::dist_plan::PredicateExtractor;
 use crate::dist_plan::materialize_broadcast_join::MaterializeBroadcastJoin;
 use crate::dist_plan::materialize_exec::MaterializeExec;
 use crate::dist_plan::merge_scan::{
-    MergeScanBroadcast, MergeScanExec, MergeScanLogicalPlan, RouteLayout,
-    requires_whole_series_routes, routes_changed_error,
+    MergeScanBroadcast, MergeScanExec, RouteLayout, requires_whole_series_routes,
+    routes_changed_error,
 };
 use crate::dist_plan::merge_sort::{MergeSortExec, MergeSortLogicalPlan};
 use crate::dist_plan::region_pruner::{ConstraintPruner, partition_comparison_matches};
+use crate::dist_plan::{MaterializedInput, MergeScanLogicalPlan};
 use crate::error::{CatalogSnafu, PartitionRuleManagerSnafu, TableNotFoundSnafu};
 use crate::optimizer::expr_depth;
 use crate::region_query::RegionQueryHandlerRef;
