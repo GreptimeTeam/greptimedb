@@ -208,10 +208,108 @@ SET datafusion.optimizer.join_reordering = true;
 
 affected_rows: 0
 
+-- Altering the smaller right table changes its schema version metadata (`greptime:version`).
+-- Swapping an unprojected `SELECT *` join must preserve the original join schema metadata.
+CREATE TABLE bound_ver_l (lk STRING PRIMARY KEY, lts TIMESTAMP TIME INDEX, lv BIGINT)
+ENGINE=mito WITH (append_mode = 'true');
+
+Affected Rows: 0
+
+CREATE TABLE bound_ver_r (rk STRING PRIMARY KEY, rts TIMESTAMP TIME INDEX, rw BIGINT)
+ENGINE=mito WITH (append_mode = 'true');
+
+Affected Rows: 0
+
+INSERT INTO bound_ver_l VALUES ('a', 1000, 10), ('b', 1001, 20), ('b', 1002, 30), ('c', 1003, 40);
+
+Affected Rows: 4
+
+ADMIN FLUSH_TABLE('bound_ver_l');
+
++----------------------------------+
+| ADMIN FLUSH_TABLE('bound_ver_l') |
++----------------------------------+
+| 0                                |
++----------------------------------+
+
+INSERT INTO bound_ver_r VALUES ('a', 1000, 1), ('b', 1001, 2), ('c', 1002, 3);
+
+Affected Rows: 3
+
+ADMIN FLUSH_TABLE('bound_ver_r');
+
++----------------------------------+
+| ADMIN FLUSH_TABLE('bound_ver_r') |
++----------------------------------+
+| 0                                |
++----------------------------------+
+
+INSERT INTO bound_ver_r VALUES ('b', 9000, 7);
+
+Affected Rows: 1
+
+ADMIN FLUSH_TABLE('bound_ver_r');
+
++----------------------------------+
+| ADMIN FLUSH_TABLE('bound_ver_r') |
++----------------------------------+
+| 0                                |
++----------------------------------+
+
+ALTER TABLE bound_ver_r ADD COLUMN extra BIGINT;
+
+Affected Rows: 0
+
+-- SQLNESS PROTOCOL MYSQL
+-- SQLNESS REPLACE (peers=.*) peers=REDACTED
+-- SQLNESS REPLACE (partitioning=.*) partitioning=REDACTED
+EXPLAIN SELECT * FROM bound_ver_l JOIN bound_ver_r
+ON lk = rk WHERE rts >= 9000;
+
++---------------+-----------------------------------------------------------------------------------------------------------------------------+
+| plan_type     | plan                                                                                                                        |
++---------------+-----------------------------------------------------------------------------------------------------------------------------+
+| logical_plan  | Inner Join: bound_ver_l.lk = bound_ver_r.rk                                                                                 |
+|               |   MergeScan [is_placeholder=false, remote_input=[                                                                           |
+|               | Filter: bound_ver_l.lk IS NOT NULL                                                                                          |
+|               |   TableScan: bound_ver_l, partial_filters=[bound_ver_l.lk IS NOT NULL]                                                      |
+|               | ]]                                                                                                                          |
+|               |   MergeScan [is_placeholder=false, remote_input=[                                                                           |
+|               | Filter: bound_ver_r.rk IS NOT NULL AND bound_ver_r.rts >= TimestampMillisecond(9000, None)                                  |
+|               |   TableScan: bound_ver_r, partial_filters=[bound_ver_r.rk IS NOT NULL, bound_ver_r.rts >= TimestampMillisecond(9000, None)] |
+|               | ]]                                                                                                                          |
+| physical_plan | ProjectionExec: expr=[lk@4 as lk, lts@5 as lts, lv@6 as lv, rk@0 as rk, rts@1 as rts, rw@2 as rw, extra@3 as extra]         |
+|               |   HashJoinExec: mode=Partitioned, join_type=Inner, on=[(rk@0, lk@0)]                                                        |
+|               |     RepartitionExec: partitioning=REDACTED
+|               |       MergeScanExec: peers=REDACTED
+|               |     RepartitionExec: partitioning=REDACTED
+|               |       MergeScanExec: peers=REDACTED
+|               |                                                                                                                             |
++---------------+-----------------------------------------------------------------------------------------------------------------------------+
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT * FROM bound_ver_l JOIN bound_ver_r
+ON lk = rk WHERE rts >= 9000 ORDER BY lv;
+
++----+-------------------------+----+----+---------------------+----+-------+
+| lk | lts                     | lv | rk | rts                 | rw | extra |
++----+-------------------------+----+----+---------------------+----+-------+
+| b  | 1970-01-01 00:00:01.001 | 20 | b  | 1970-01-01 00:00:09 | 7  |       |
+| b  | 1970-01-01 00:00:01.002 | 30 | b  | 1970-01-01 00:00:09 | 7  |       |
++----+-------------------------+----+----+---------------------+----+-------+
+
 -- SQLNESS PROTOCOL MYSQL
 SET query.enable_join_scan_bounds = false;
 
 affected_rows: 0
+
+DROP TABLE bound_ver_l;
+
+Affected Rows: 0
+
+DROP TABLE bound_ver_r;
+
+Affected Rows: 0
 
 DROP TABLE bound_fact;
 

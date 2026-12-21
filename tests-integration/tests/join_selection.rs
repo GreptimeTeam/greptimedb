@@ -399,6 +399,36 @@ async fn test_distributed_join_selection_heterogeneous_and_self_join_flip() {
         query_pretty_rows(fe, self_join_sql, self_ctx).await,
         query_pretty_rows(fe, self_join_sql, self_off_ctx).await,
     );
+
+    // 3. Unequal schema versions (`greptime:version` 0 vs 1 after `ALTER TABLE ADD COLUMN`):
+    // Swapping an unprojected `SELECT *` inner join must preserve the original output schema
+    // metadata so DataFusion's optimizer schema check succeeds and execution returns matching rows.
+    exec_sql(fe, "ALTER TABLE dim_narrow ADD COLUMN note STRING").await;
+    let star_sql = "SELECT *
+        FROM fact_wide
+        JOIN dim_narrow ON fact_wide.host = dim_narrow.host
+        WHERE fact_wide.ts >= 1000 AND fact_wide.ts < 20000
+          AND dim_narrow.ts >= 50000 AND dim_narrow.ts < 60000
+        ORDER BY fact_wide.host, fact_wide.ts";
+    let star_off_ctx = join_context(&[(BOUNDS, "false")]);
+    let star_on_ctx = join_context(&[(BOUNDS, "true")]);
+    let star_off_plan = build_physical_plan(fe, star_sql, star_off_ctx.clone()).await;
+    let star_on_plan = build_physical_plan(fe, star_sql, star_on_ctx.clone()).await;
+    assert_eq!(star_on_plan.schema(), star_off_plan.schema());
+    let star_join = find_hash_join(&star_on_plan).expect("expected HashJoinExec");
+    assert_eq!(star_join.partition_mode(), &PartitionMode::Partitioned);
+    let mut star_left = Vec::new();
+    let mut star_right = Vec::new();
+    collect_merge_scans(star_join.left(), &mut star_left);
+    collect_merge_scans(star_join.right(), &mut star_right);
+    assert_eq!(star_left.len(), 1);
+    assert_eq!(star_right.len(), 1);
+    assert_eq!(star_left[0].table().table_name, "dim_narrow");
+    assert_eq!(star_right[0].table().table_name, "fact_wide");
+    assert_eq!(
+        query_pretty_rows(fe, star_sql, star_on_ctx).await,
+        query_pretty_rows(fe, star_sql, star_off_ctx).await,
+    );
 }
 
 // Only a09 and z09 survive the predicate, but both 100-row groups overlap it.
