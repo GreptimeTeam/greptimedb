@@ -96,7 +96,7 @@ Baseline: `origin/main` at `14b050f00e4` (merged #11275; includes #11441 at
 | Writes | `experimental_narthex=true` on the Prometheus remote-write HTTP path marks the request ([hints.rs](../../src/session/src/hints.rs#L33-L36), [prom_store.rs](../../src/servers/src/http/prom_store.rs#L100-L102)). Auto-create uses Narthex and rejects an existing non-Narthex physical target ([insert.rs](../../src/operator/src/insert.rs#L2550-L2615), [insert.rs](../../src/operator/src/insert.rs#L3447-L3512)); a post-create check covers a concurrent creator ([insert.rs](../../src/operator/src/insert.rs#L1116-L1121)). Requests without the flag retain the Flat auto-create path, and writes to an already-bound logical table use its catalog format. A symmetric no-flag race rejection is not implemented in this baseline. |
 | Queries and failures | `query.experimental_native_promql` is a boolean defaulting to `false`; request overrides session `SET` over engine default ([options.rs](../../src/query/src/options.rs#L170-L176), [options.rs](../../src/query/src/options.rs#L215), [native.rs](../../src/query/src/promql/planner/native.rs#L105-L138)). The legacy planner is selected when the option is unset; automatic routing is unmerged #11315. A Native planner decline fails with its reason and does not fall back ([native.rs](../../src/query/src/promql/planner/native.rs#L650-L667)); `greptime_query_native_promql_declined_total{reason}` exists ([metrics.rs](../../src/query/src/metrics.rs#L160-L168)). |
 | Authorization | Discovery scope is `Unrestricted` when Native is not requested, or when the checker does not use table targets. Otherwise it lists catalog metric-engine logical tables and checks each table target, keeping allowed metrics ([instance.rs](../../src/frontend/src/instance.rs#L1884-L1968)). `do_query_parsed` prepares scope before target permission checks ([instance.rs](../../src/frontend/src/instance.rs#L2027-L2063)). Unmerged #11315 prepares scope for automatic discovery unless the option is explicitly `false`. |
-| Narthex storage and index (#11441) | Samples and `.series` indexes are paired. Scans discover persisted series only from indexes whose time bounds overlap assigned sample SSTs: an absent index hides persisted series, and an unreadable index fails the scan. Keep indexes with samples on copy or restore ([mito-samples.md](../../docs/formats/mito-samples.md#L88-L91), [mito-series.md](../../docs/formats/mito-series.md#L22-L39)). Older binaries reject newer Narthex layout names. Collision and out-of-order counters exist ([promql metrics](../../src/promql/src/metrics.rs#L19-L24), [mito metrics](../../src/mito2/src/metrics.rs#L528-L534)). Narthex sample compaction cannot reapply partition rules requiring ordinary labels (tag-only or mixed tag/time): it can fail with a missing partition tag and delay index TTL. No DDL restriction is added yet; follow-ups #11447/#11448 track creation and repartitioning rejection. |
+| Narthex storage and index (#11441) | Samples and `.series` indexes are paired. Scans discover persisted series only from indexes whose time bounds overlap assigned sample SSTs: an absent index hides persisted series, and an unreadable index fails the scan. Keep indexes with samples on copy or restore ([mito-samples.md](../../docs/formats/mito-samples.md#L88-L91), [mito-series.md](../../docs/formats/mito-series.md#L22-L39)). Older binaries reject newer Narthex layout names. Collision and out-of-order counters exist ([promql metrics](../../src/promql/src/metrics.rs#L19-L24), [mito metrics](../../src/mito2/src/metrics.rs#L528-L534)). Narthex sample compaction cannot reapply partition rules requiring ordinary labels (tag-only or mixed tag/time): it can fail with a missing partition tag and delay index TTL. Post-baseline merged #11466 rejects explicit `PARTITION ON COLUMNS` when SQL creates a Narthex physical table, publishes the metric-engine identity columns and their index options before the first logical table is created so an early repartition preserves them, and restricts repartition target columns to `(__table_id)` or `(__table_id, __tsid)` even for `append_mode`; existing tables are not converted. |
 | Metadata | `/api/v1/metadata` is catalog-backed and out of scope. Merged #11275: effective Native option ON (URL/form `experimental_narthex`, session `SET`, or engine default `true`) switches `/labels`, `/label/<name>/values`, and `/series` to Narthex-only metadata scans, excluding Flat, checking schema/table permissions, and handling special labels via dedicated branches ([prometheus.rs](../../src/servers/src/http/prometheus.rs#L928-L945), [prometheus.rs](../../src/servers/src/http/prometheus.rs#L2004-L2022), [prometheus.rs](../../src/servers/src/http/prometheus.rs#L2877-L2896), [promql.rs](../../src/frontend/src/instance/promql.rs#L160-L174)). OFF keeps legacy PromQL grid/selector behavior. A hints-only header does not enable it. ON scans can still read samples; there is no metadata-only `.series` reader in this baseline. |
 
 Unmerged work at this baseline:
@@ -291,9 +291,14 @@ Future direction:
   - Record schema, retention/TTL, and partition rules. Narthex accepts one
     value field and cannot reapply partition rules requiring ordinary labels
     during sample compaction (tag-only or mixed tag/time rules can fail with a
-    missing partition tag and delay index TTL; #11447/#11448 track DDL
-    rejection). Do not migrate such a schema to Narthex in place; use a new
-    table only once the rule is compatible.
+    missing partition tag and delay index TTL). Merged #11466 makes SQL
+    `CREATE TABLE` reject explicit partition columns on Narthex physical tables
+    and accepts only `(__table_id)` or `(__table_id, __tsid)` as repartition
+    targets (including `append_mode`); existing legacy tables with other
+    partition rules are not converted. Do not migrate such a schema to Narthex
+    in place; a Narthex physical table created without explicit partition
+    columns is unpartitioned, and the legacy explicit partition columns cannot
+    be created.
   - For existing Narthex tables, check that samples and `.series` indexes are
     paired and readable: an absent index hides persisted series, and an
     unreadable index fails scans. Record this in the backup/restore plan.
@@ -394,7 +399,7 @@ Future direction:
 | Metadata native ON | `/labels`, `/label/<name>/values`, `/series` over mixed schema, effective Native option ON | Narthex-only result; Flat omitted; permissions honored; no two-API stitching |
 | Metadata autocomplete vs queries | Native ON mixed schema; compare `/labels`, `/series`, values with Flat queries | Flat autocomplete absent as expected; Flat queries still return expected data; not data loss |
 | Index restore | Restore Narthex samples without matching `.series` indexes, or unreadable index | Missing index hides persisted series; unreadable index fails scan; restore both together |
-| Partition preflight | Narthex table using ordinary-label tag-only or mixed tag/time partition rule | Not migrated; compaction can fail with missing partition tag; no DDL guard yet |
+| Partition preflight | Narthex table using ordinary-label tag-only or mixed tag/time partition rule | Existing legacy layout not migrated; compaction can fail with missing partition tag; cannot be recreated by SQL with explicit partition columns; repartition targets limited to `(__table_id)` or `(__table_id, __tsid)` |
 | Upgrade | Mixed-version cluster during rollout | Order metasrv -> datanode -> frontend; no Narthex creation/writes until all datanodes/frontends ready; mixed frontend window affects unstated traffic immediately; existing Narthex reads only to upgraded frontends; never send existing Narthex to older incompatible reader |
 | Stop and rollback | Validation fails before cutover, existing Narthex upgrade/rollback, or writes occur after cutover | Before moving traffic stop, preserve source/backup; Flat opt-in keeps old Flat; existing Narthex pauses/buffers writes, keeps last known-good deployment/source, accounts for queued retries/deltas before resume, never sends Narthex to older reader; after cutover preserve new writes/indexes before restore; no validated downgrade; pre-cutover backup lacks new writes |
 | Backup | Restore old/new data and compare canonical output | Counts, tags, timestamps, values match; TTL/schema preserved; index/sample pairing verified |
@@ -416,11 +421,15 @@ Future direction:
   a race to a Narthex creator, and document no-flag writes to an already
   existing Narthex logical table. Baseline writes to a bound table use its
   catalog format.
-- Address ordinary-label partition rules on Narthex (#11447/#11448) and decide
-  what preflight or rejection is required; define and validate backup/restore
-  and downgrade runbooks preserving post-cutover writes. No downgrade path is
-  validated today, and existing experimental Narthex artifacts are not
-  promised compatibility.
+- Existing legacy Narthex tables with explicit partition rules (including
+  ordinary-label tag-only or mixed tag/time rules) are not converted by merged
+  #11466, which makes SQL `CREATE TABLE` reject explicit partition columns on
+  new Narthex physical tables and restricts repartition targets to
+  `(__table_id)` or `(__table_id, __tsid)`. Decide what preflight or
+  remediation is required for those existing layouts; define and validate
+  backup/restore and downgrade runbooks preserving post-cutover writes. No
+  downgrade path is validated today, and existing experimental Narthex
+  artifacts are not promised compatibility.
 
 # Non-goals
 
