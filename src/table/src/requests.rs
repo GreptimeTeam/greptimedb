@@ -330,6 +330,16 @@ impl TableOptions {
         self.extra_options.contains_key(PHYSICAL_TABLE_METADATA_KEY)
     }
 
+    /// Whether the metric engine stores this physical table in Narthex.
+    pub fn is_narthex_physical_table(&self) -> bool {
+        // Match the metric engine's exact format selection. Other values use flat Parquet.
+        self.is_physical_table()
+            && self
+                .extra_options
+                .get(SST_FORMAT_KEY)
+                .is_some_and(|format| format == "narthex")
+    }
+
     pub fn try_from_iter<T: ToString, U: IntoIterator<Item = (T, T)>>(
         iter: U,
     ) -> Result<TableOptions> {
@@ -714,7 +724,7 @@ impl fmt::Display for AnnotationValidationError {
             ),
             Self::MetricPhysicalTableConflict => write!(
                 f,
-                "cannot set {REPARTITION_COLUMN_HINT_KEY} on a metric physical table: \
+                "cannot set {REPARTITION_COLUMN_HINT_KEY} on a Narthex metric physical table: \
                  the system manages its partition columns"
             ),
             Self::PartitionMetadataConflict => write!(
@@ -783,7 +793,7 @@ pub(crate) fn validate_and_normalize_annotation(
             Ok(value.to_string())
         }
         AnnotationFamily::RepartitionHint => {
-            if cx.options.is_physical_table() {
+            if cx.options.is_narthex_physical_table() {
                 return Err(AnnotationValidationError::MetricPhysicalTableConflict);
             }
             let columns: Vec<_> = value.split(',').map(str::trim).collect();
