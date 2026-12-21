@@ -953,27 +953,28 @@ fn map_server_query_result<T>(result: Result<T>) -> server_error::Result<T> {
 fn physical_label_presences(
     members: &[PhysicalMetricMember],
 ) -> Vec<promql::label_values::LabelPresence> {
-    let mut tag_ids = HashMap::<&str, Vec<TableId>>::new();
-    let mut tag_order = Vec::new();
+    let mut tags: Vec<(String, Vec<TableId>)> = Vec::new();
+    let mut tag_indices = HashMap::<&str, usize>::new();
     for member in members {
         for tag in &member.tag_names {
-            let ids = match tag_ids.entry(tag.as_str()) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            let index = match tag_indices.entry(tag.as_str()) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    tag_order.push(tag.as_str());
-                    entry.insert(Vec::new())
+                    let index = tags.len();
+                    tags.push((tag.clone(), Vec::new()));
+                    entry.insert(index);
+                    index
                 }
             };
+            let ids = &mut tags[index].1;
             if ids.last() != Some(&member.table_id) {
                 ids.push(member.table_id);
             }
         }
     }
 
-    tag_order
-        .into_iter()
-        .map(|name| {
-            let member_ids = tag_ids.remove(name).unwrap_or_default();
+    tags.into_iter()
+        .map(|(name, member_ids)| {
             let row_filter = (member_ids.len() != members.len()).then(|| {
                 datafusion_expr::col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).in_list(
                     member_ids
@@ -983,10 +984,7 @@ fn physical_label_presences(
                     false,
                 )
             });
-            promql::label_values::LabelPresence {
-                name: name.to_string(),
-                row_filter,
-            }
+            promql::label_values::LabelPresence { name, row_filter }
         })
         .collect()
 }

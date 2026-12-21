@@ -2240,14 +2240,6 @@ fn selector_groups(selector: VectorSelector) -> Result<Vec<MetadataSelectorGroup
         }
     );
 
-    // A selector name constrains every branch below; branch-local `__name__`
-    // matchers are rejected so no branch can lose the name constraint.
-    let has_branch_name_matcher = selector
-        .matchers
-        .matchers
-        .iter()
-        .chain(selector.matchers.or_matchers.iter().flatten())
-        .any(|matcher| matcher.name == METRIC_NAME);
     let name_matcher = selector
         .name
         .map(|name| Matcher::new(MatchOp::Equal, METRIC_NAME, &name));
@@ -2256,7 +2248,7 @@ fn selector_groups(selector: VectorSelector) -> Result<Vec<MetadataSelectorGroup
         or_matchers,
     } = selector.matchers;
     ensure!(
-        or_matchers.is_empty() || (matchers.is_empty() && !has_branch_name_matcher),
+        or_matchers.is_empty() || matchers.is_empty(),
         InvalidQuerySnafu {
             reason: "unsupported selector matcher shape".to_string(),
         }
@@ -2279,14 +2271,6 @@ fn selector_groups(selector: VectorSelector) -> Result<Vec<MetadataSelectorGroup
                     .any(|matcher| matcher.name == FIELD_NAME_LABEL),
                 InvalidQuerySnafu {
                     reason: "__field__ matcher is not supported".to_string(),
-                }
-            );
-            ensure!(
-                matchers
-                    .iter()
-                    .any(|matcher| !matcher.is_match("")),
-                InvalidQuerySnafu {
-                    reason: "each selector group must contain at least one matcher that does not match the empty string".to_string(),
                 }
             );
             let (name_matchers, matchers) = matchers
@@ -6042,34 +6026,92 @@ mod tests {
                 .iter()
                 .all(|selector| selector.exact_metric.as_deref() == Some("foo"))
         );
+        assert_eq!(
+            selectors[1].matchers,
+            vec![Matcher::new(MatchOp::Equal, "host", "")]
+        );
     }
 
     #[test]
-    fn test_normalize_match_selectors_reject_or_branches_without_name_constraints() {
+    fn test_normalize_match_selectors_keep_branch_name_matchers() {
+        let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+
+        let selectors =
+            normalize_match_selectors(&[r#"{__name__="a" or __name__="b"}"#.to_string()], &ctx)
+                .unwrap();
+        assert_eq!(selectors.len(), 2);
+        for (selector, metric) in selectors.iter().zip(["a", "b"]) {
+            assert_eq!(selector.exact_metric.as_deref(), Some(metric));
+            assert_eq!(
+                selector.name_matchers,
+                vec![Matcher::new(MatchOp::Equal, METRIC_NAME, metric)]
+            );
+            assert!(selector.matchers.is_empty());
+        }
+
+        let selectors =
+            normalize_match_selectors(&[r#"{__name__=~"cpu.*" or job="api"}"#.to_string()], &ctx)
+                .unwrap();
+        assert_eq!(selectors.len(), 2);
+        assert_eq!(selectors[0].exact_metric, None);
+        assert_eq!(selectors[0].name_matchers.len(), 1);
+        assert_eq!(selectors[0].name_matchers[0].name, METRIC_NAME);
+        assert_eq!(selectors[0].name_matchers[0].value, "cpu.*");
+        assert!(matches!(selectors[0].name_matchers[0].op, MatchOp::Re(_)));
+        assert!(selectors[0].matchers.is_empty());
+        assert!(selectors[1].name_matchers.is_empty());
+        assert_eq!(selectors[1].exact_metric, None);
+        assert_eq!(
+            selectors[1].matchers,
+            vec![Matcher::new(MatchOp::Equal, "job", "api")]
+        );
+    }
+
+    #[test]
+    fn test_normalize_match_selectors_keep_empty_match_or_branches() {
+        let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+
+        let selectors =
+            normalize_match_selectors(&[r#"{job="demo" or pod=~".*"}"#.to_string()], &ctx).unwrap();
+        assert_eq!(selectors.len(), 2);
+        assert!(
+            selectors.iter().all(
+                |selector| selector.exact_metric.is_none() && selector.name_matchers.is_empty()
+            )
+        );
+        assert_eq!(
+            selectors[0].matchers,
+            vec![Matcher::new(MatchOp::Equal, "job", "demo")]
+        );
+        assert_eq!(selectors[1].matchers.len(), 1);
+        assert_eq!(selectors[1].matchers[0].name, "pod");
+        assert_eq!(selectors[1].matchers[0].value, ".*");
+        assert!(matches!(selectors[1].matchers[0].op, MatchOp::Re(_)));
+
+        let selectors =
+            normalize_match_selectors(&[r#"foo{job="demo" or pod=~".*"}"#.to_string()], &ctx)
+                .unwrap();
+        assert_eq!(selectors.len(), 2);
+        assert!(selectors.iter().all(|selector| {
+            selector.exact_metric.as_deref() == Some("foo")
+                && selector.name_matchers == vec![Matcher::new(MatchOp::Equal, METRIC_NAME, "foo")]
+        }));
+    }
+
+    #[test]
+    fn test_normalize_match_selectors_reject_invalid_or_selectors() {
         let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
         for query in [
-            r#"{__name__=~"cpu.*" or job="api"}"#,
-            r#"{__name__="cpu",job="api" or pod="p"}"#,
             r#"foo{__field__="value" or pod="p"}"#,
-            r#"{pod="p" or host=""}"#,
+            r#"{__field__="value" or job="api"}"#,
+            r#"foo{a="1" or b="2"} offset 1m"#,
+            r#"foo{a="1" or b="2"} @ 100"#,
         ] {
             assert!(
                 normalize_match_selectors(&[query.to_string()], &ctx).is_err(),
                 "{query}"
             );
         }
-    }
-
-    #[test]
-    fn test_selector_groups_reject_mixed_matchers_and_or_matchers() {
-        let selector = VectorSelector::new(
-            Some("foo".to_string()),
-            Matchers {
-                matchers: vec![Matcher::new(MatchOp::Equal, "a", "1")],
-                or_matchers: vec![vec![Matcher::new(MatchOp::Equal, "b", "2")]],
-            },
-        );
-        assert!(selector_groups(selector).is_err());
     }
 
     #[test]
