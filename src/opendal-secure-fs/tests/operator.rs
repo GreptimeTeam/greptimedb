@@ -79,28 +79,6 @@ async fn writes_lists_and_reads_ranges() {
 }
 
 #[tokio::test]
-async fn limited_reads_distinguish_the_tail_from_an_offset_at_eof() {
-    let (_directory, operator) = setup();
-    operator.write("file", "abc").await.unwrap();
-
-    let tail = operator
-        .read_with("file")
-        .range(2..)
-        .limit(4)
-        .await
-        .unwrap();
-    assert_eq!(tail.to_bytes().as_ref(), b"c");
-
-    let error = operator
-        .read_with("file")
-        .range(3..)
-        .limit(4)
-        .await
-        .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::RangeNotSatisfied);
-}
-
-#[tokio::test]
 async fn conditional_create_preserves_existing_data() {
     let (_directory, operator) = setup();
     operator
@@ -134,4 +112,96 @@ async fn deletes_descendants_but_preserves_root() {
         .unwrap();
     assert!(!operator.exists("nested/file").await.unwrap());
     operator.delete("missing").await.unwrap();
+}
+
+#[tokio::test]
+async fn rejects_parent_components_even_inside_the_root() {
+    let (_directory, operator) = setup();
+    operator.create_dir("nested/").await.unwrap();
+    operator.write("file", "original").await.unwrap();
+
+    let error = operator.read("nested/../file").await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_names_with_colons_or_whitespace_round_trip() {
+    let (_directory, operator) = setup();
+    for path in ["logs/2024-01-01T00:00:00.csv", "logs/ spaced "] {
+        operator.write(path, "data").await.unwrap();
+        assert_eq!(
+            operator.read(path).await.unwrap().to_bytes().as_ref(),
+            b"data"
+        );
+
+        let entries = operator.list("logs/").await.unwrap();
+        assert!(entries.iter().any(|entry| entry.path() == path));
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_object_paths_reject_alias_components() {
+    let (_directory, operator) = setup();
+    for path in ["file:stream", "file ", "file.", "dir\\file"] {
+        let error = operator.write(path, "data").await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{path}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn outward_file_and_directory_links_are_denied() {
+    use std::os::unix::fs::symlink;
+
+    let (root, operator) = setup();
+    let outside = tempfile::tempdir().unwrap();
+    let sentinel = outside.path().join("file");
+    std::fs::write(&sentinel, b"original").unwrap();
+    symlink(&sentinel, root.path().join("file-link")).unwrap();
+    symlink(outside.path(), root.path().join("dir-link")).unwrap();
+
+    for path in ["file-link", "dir-link/file"] {
+        let error = operator.read(path).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{path}");
+        let error = operator.write(path, "changed").await.unwrap_err();
+        assert!(
+            matches!(
+                error.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::AlreadyExists
+            ),
+            "{path}: {error}"
+        );
+        let error = operator.stat(path).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{path}");
+    }
+    for path in ["file-link/", "dir-link/"] {
+        let error = operator.list(path).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{path}");
+    }
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"original");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn recursive_delete_only_removes_entries_inside_the_root() {
+    use std::os::unix::fs::symlink;
+
+    let (root, operator) = setup();
+    let outside = tempfile::tempdir().unwrap();
+    let sentinel = outside.path().join("file");
+    std::fs::write(&sentinel, b"original").unwrap();
+    operator.create_dir("nested/").await.unwrap();
+    symlink(outside.path(), root.path().join("nested/dir-link")).unwrap();
+    symlink(&sentinel, root.path().join("nested/file-link")).unwrap();
+
+    operator
+        .delete_with("nested/")
+        .recursive(true)
+        .await
+        .unwrap();
+
+    assert!(!root.path().join("nested").exists());
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"original");
 }

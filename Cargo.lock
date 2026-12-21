@@ -9833,7 +9833,6 @@ dependencies = [
  "common-base",
  "common-error",
  "common-macro",
- "common-runtime",
  "common-telemetry",
  "common-test-util",
  "derive_builder 0.20.2",
@@ -9845,6 +9844,7 @@ dependencies = [
  "object_store_opendal",
  "opendal",
  "opendal-http-transport-reqwest",
+ "opendal-secure-fs",
  "prometheus",
  "reqwest 0.13.4",
  "serde",
@@ -10134,7 +10134,10 @@ dependencies = [
 name = "opendal-secure-fs"
 version = "1.4.0-beta.1"
 dependencies = [
+ "bytes",
  "cap-std",
+ "common-runtime",
+ "futures",
  "opendal-core",
  "tempfile",
  "tokio",

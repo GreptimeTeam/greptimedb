@@ -4,8 +4,8 @@ This workspace crate provides a capability-rooted filesystem service for
 [GreptimeDB #8988](https://github.com/GreptimeTeam/greptimedb/issues/8988) and
 [OpenDAL #8200](https://github.com/apache/opendal/issues/8200). The code adapts
 GreptimeDB's existing Apache-licensed `SecureFsBackend` for OpenDAL's
-`Builder` and `Service` interfaces. The crate uses the workspace's OpenDAL Core
-version. GreptimeDB's object store continues to use its existing backend.
+`Builder` and `Service` interfaces. GreptimeDB's `object-store` crate opens
+trusted roots and delegates filesystem operations to this service.
 
 ```rust
 use cap_std::fs::Dir;
@@ -30,23 +30,24 @@ hard links to sensitive files.
 OpenDAL normalizes paths before calling the service, including removing an
 initial slash from object names. A caller that rejects absolute user paths must
 check the original input before calling OpenDAL. The service accepts slash
-separated names and the OpenDAL root marker `/`. It rejects parent and current
-directory components, backslashes, colons, NULs, and components surrounded by
-whitespace. On Windows it also rejects components ending in a period to avoid
-name aliases. Listing skips names that cannot be represented in that namespace.
+separated names and the OpenDAL root marker `/`. Parent directory components
+and NULs are rejected on all platforms. On Windows, backslashes, colons,
+surrounding whitespace, and trailing periods are also rejected. Listing skips
+names that cannot be addressed through the same object path.
 
 ## Operations
 
 The service implements directory creation, stat, reads and range reads, writes
 (including append, empty writes, and conditional creation), bounded-batch listing,
 and descendant deletion, including recursive deletion. Root deletion is refused.
-Copy, rename, compose, presign, and writer rollback are outside this API.
-Writes go directly to the destination. A write error or cancellation can leave
-partial output.
+Copy, rename, compose, and presign are unsupported. Writes go directly to the
+destination. Aborting an unopened writer leaves the destination alone. If a
+conditional create opened the file and did not sync it, abort removes that partial
+file. Aborting an opened overwrite cannot restore the previous contents.
 
-Operations require a Tokio runtime. Filesystem calls on the directory capability
-run on Tokio's blocking pool. A blocking call already running may finish after
-the caller drops its future.
+Operations require a Tokio runtime. Directory operations run on GreptimeDB's
+global blocking pool. A blocking call already running may finish after the
+caller drops its future.
 
 ## Local validation
 
@@ -58,5 +59,4 @@ cargo nextest run --locked -p opendal-secure-fs
 cargo clippy --locked -p opendal-secure-fs --all-targets -- -D warnings
 ```
 
-Run the tests on Windows and Linux before using this crate as a replacement
-for GreptimeDB's backend.
+Run the tests on Windows and Linux. The outward symlink cases use Unix symlinks.

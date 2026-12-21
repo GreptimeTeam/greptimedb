@@ -18,20 +18,21 @@
 
 #![forbid(unsafe_code)]
 
-use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::vec::IntoIter;
+use std::{fmt, io};
 
 use cap_std::fs::{Dir, DirEntry, OpenOptions, ReadDir};
+use opendal_core::layers::SimulateLayer;
 use opendal_core::raw::{
     OpCopy, OpCreateDir, OpDelete, OpList, OpPresign, OpRead, OpRename, OpStat, OpWrite,
-    RpCreateDir, RpPresign, RpRead, RpRename, RpStat, Service, ServiceInfo, Timestamp,
-    new_std_io_error, oio,
+    RpCreateDir, RpPresign, RpRead, RpRename, RpStat, Service, ServiceInfo, Servicer, Timestamp,
+    new_std_io_error, new_task_join_error, oio,
 };
 use opendal_core::{
     Buffer, Builder, BytesRange, Capability, EntryMode, Error, ErrorKind, Hints, Metadata,
-    MetadataBuilder, OperationContext, Result,
+    MetadataBuilder, OperationContext, Operator, Result,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
@@ -60,38 +61,60 @@ impl Builder for SecureFs {
                 "SecureFs requires an open directory",
             )
         })?;
-        Ok(SecureFsBackend::new(Arc::new(dir)))
+        Ok(SecureFsBackend::new(Arc::new(dir), "secure-fs", "/"))
     }
+}
+
+/// Builds the filesystem operator for an already shared directory handle.
+///
+/// The path is used as the operator's root label. All operations use the handle.
+pub fn build_operator(dir: Arc<Dir>, root_label: &str) -> Operator {
+    Operator::from_parts(
+        OperationContext::default(),
+        Arc::new(SecureFsBackend::new(dir, "fs", root_label)) as Servicer,
+    )
+    .layer(SimulateLayer::default())
+}
+
+/// Checks for a regular file without following the final symbolic link.
+pub async fn is_file(dir: Arc<Dir>, path: &str) -> Result<bool> {
+    let path = backend_path(path).map_err(new_std_io_error)?;
+    common_runtime::spawn_blocking_global(move || {
+        dir.symlink_metadata(path)
+            .map(|metadata| metadata.is_file())
+    })
+    .await
+    .map_err(new_task_join_error)?
+    .map_err(new_std_io_error)
 }
 
 fn backend_path(path: &str) -> io::Result<PathBuf> {
     // OpenDAL uses "/" to represent the operator root.
-    if path.is_empty() || path == "/" {
-        return Ok(PathBuf::new());
+    let mut relative = PathBuf::new();
+    for part in path
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+    {
+        if !valid_component(part) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "invalid filesystem object path",
+            ));
+        }
+        relative.push(part);
     }
-
-    let path = path.trim_end_matches('/');
-    if path.split('/').all(valid_component) {
-        Ok(PathBuf::from(path))
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "invalid filesystem object path",
-        ))
-    }
+    Ok(relative)
 }
 
 fn valid_component(component: &str) -> bool {
-    let has_windows_alias = cfg!(windows) && component.ends_with('.');
+    let windows_alias = cfg!(windows)
+        && (component.trim() != component
+            || component.ends_with('.')
+            || component.contains(['\\', ':']));
     !(component.is_empty()
-        || component.trim() != component
         || matches!(component, "." | "..")
-        || component.contains(['\\', ':', '\0'])
-        || has_windows_alias)
-}
-
-fn task_join_error(source: tokio::task::JoinError) -> Error {
-    Error::new(ErrorKind::Unexpected, "filesystem task failed to join").set_source(source)
+        || component.contains('\0')
+        || windows_alias)
 }
 
 fn parse_write_error(error: io::Error, if_not_exists: bool) -> Error {
@@ -128,8 +151,8 @@ struct SecureFsBackend {
 }
 
 impl SecureFsBackend {
-    fn new(root: Arc<Dir>) -> Self {
-        let info = ServiceInfo::new("secure-fs", "/", "");
+    fn new(root: Arc<Dir>, scheme: &'static str, root_label: &str) -> Self {
+        let info = ServiceInfo::new(scheme, root_label, "");
         Self { root, info }
     }
 }
@@ -172,13 +195,10 @@ impl Service for SecureFsBackend {
         _: OpCreateDir,
     ) -> Result<RpCreateDir> {
         let path = backend_path(path).map_err(new_std_io_error)?;
-        if path.as_os_str().is_empty() {
-            return Ok(RpCreateDir::default());
-        }
         let root = self.root.clone();
-        tokio::task::spawn_blocking(move || root.create_dir_all(path))
+        common_runtime::spawn_blocking_global(move || root.create_dir_all(path))
             .await
-            .map_err(task_join_error)?
+            .map_err(new_task_join_error)?
             .map_err(new_std_io_error)?;
         Ok(RpCreateDir::default())
     }
@@ -186,7 +206,7 @@ impl Service for SecureFsBackend {
     async fn stat(&self, _: &OperationContext, path: &str, _: OpStat) -> Result<RpStat> {
         let path = backend_path(path).map_err(new_std_io_error)?;
         let root = self.root.clone();
-        let metadata = tokio::task::spawn_blocking(move || {
+        let metadata = common_runtime::spawn_blocking_global(move || {
             if path.as_os_str().is_empty() {
                 root.dir_metadata()
             } else {
@@ -194,7 +214,7 @@ impl Service for SecureFsBackend {
             }
         })
         .await
-        .map_err(task_join_error)?
+        .map_err(new_task_join_error)?
         .map_err(new_std_io_error)?;
         Ok(RpStat::new(metadata_from_fs(metadata)?))
     }
@@ -214,6 +234,7 @@ impl Service for SecureFsBackend {
             path,
             args,
             file: None,
+            synced: false,
         })
     }
 
@@ -224,12 +245,16 @@ impl Service for SecureFsBackend {
     }
 
     fn list(&self, _: &OperationContext, path: &str, _: OpList) -> Result<Self::Lister> {
-        let prefix = path.trim_end_matches('/');
         let path = backend_path(path).map_err(new_std_io_error)?;
-        let display_prefix = if prefix.is_empty() {
+        let display_prefix = if path.as_os_str().is_empty() {
             String::new()
         } else {
-            format!("{prefix}/")
+            let path = path.to_string_lossy();
+            if cfg!(windows) {
+                format!("{}/", path.replace('\\', "/"))
+            } else {
+                format!("{path}/")
+            }
         };
         Ok(SecureFsLister {
             root: self.root.clone(),
@@ -279,9 +304,9 @@ impl oio::StreamRead for SecureFsReader {
     async fn open(&self, range: BytesRange) -> Result<(RpRead, Box<dyn oio::ReadStreamDyn>)> {
         let path = self.path.clone();
         let root = self.root.clone();
-        let file = tokio::task::spawn_blocking(move || root.open(path))
+        let file = common_runtime::spawn_blocking_global(move || root.open(path))
             .await
-            .map_err(task_join_error)?
+            .map_err(new_task_join_error)?
             .map_err(new_std_io_error)?;
         let mut file = tokio::fs::File::from_std(file.into_std());
         if range.offset() != 0 {
@@ -341,6 +366,29 @@ struct SecureFsWriter {
     path: PathBuf,
     args: OpWrite,
     file: Option<tokio::fs::File>,
+    synced: bool,
+}
+
+#[derive(Debug)]
+struct UnsyncedOverwrite {
+    flush_error: Option<Error>,
+}
+
+impl fmt::Display for UnsyncedOverwrite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "overwrite file was not synced")
+    }
+}
+
+impl std::error::Error for UnsyncedOverwrite {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.flush_error.as_ref().map(|error| error as _)
+    }
+}
+
+/// Whether an abort error proves an opened overwrite has not been synced.
+pub fn is_unsynced_overwrite_abort(error: &Error) -> bool {
+    std::error::Error::source(error).is_some_and(|source| source.is::<UnsyncedOverwrite>())
 }
 
 impl SecureFsWriter {
@@ -350,7 +398,7 @@ impl SecureFsWriter {
             let root = self.root.clone();
             let if_not_exists = self.args.if_not_exists();
             let append = self.args.append();
-            let file = tokio::task::spawn_blocking(move || {
+            let file = common_runtime::spawn_blocking_global(move || {
                 if let Some(parent) = path.parent()
                     && !parent.as_os_str().is_empty()
                 {
@@ -373,13 +421,11 @@ impl SecureFsWriter {
                     .map_err(|error| parse_write_error(error, if_not_exists))
             })
             .await
-            .map_err(task_join_error)??;
+            .map_err(new_task_join_error)??;
 
             self.file = Some(tokio::fs::File::from_std(file.into_std()));
         }
-        self.file
-            .as_mut()
-            .ok_or_else(|| Error::new(ErrorKind::Unexpected, "writer has no open file"))
+        Ok(self.file.as_mut().expect("file must be initialized"))
     }
 }
 
@@ -398,6 +444,7 @@ impl oio::Write for SecureFsWriter {
             file.flush().await.map_err(new_std_io_error)?;
             file.sync_all().await.map_err(new_std_io_error)?;
         }
+        self.synced = true;
         let metadata = self
             .ensure_file()
             .await?
@@ -412,13 +459,43 @@ impl oio::Write for SecureFsWriter {
     }
 
     async fn abort(&mut self) -> Result<()> {
-        if let Some(file) = self.file.as_mut() {
-            file.flush().await.map_err(new_std_io_error)?;
+        // Tokio writes may finish in the blocking pool after write_all returns.
+        let flush = match self.file.as_mut() {
+            Some(file) => file.flush().await.map_err(new_std_io_error),
+            None => Ok(()),
+        };
+        if self.args.if_not_exists() {
+            // A failed exclusive create owns no file. Once data is synced, preserve
+            // potentially committed output for the caller's deliberate retry.
+            if let Some(file) = self.file.take() {
+                drop(file);
+                if !self.synced {
+                    let root = self.root.clone();
+                    let path = self.path.clone();
+                    let cleanup =
+                        common_runtime::spawn_blocking_global(move || root.remove_file(path))
+                            .await
+                            .map_err(new_task_join_error)
+                            .and_then(|result| result.map_err(new_std_io_error));
+                    return flush.and(cleanup);
+                }
+            }
+            return flush;
         }
-        Err(Error::new(
+        if self.file.is_none() {
+            return flush;
+        }
+        let error = Error::new(
             ErrorKind::Unsupported,
-            "SecureFs writes directly to the destination and cannot be rolled back",
-        ))
+            "filesystem writes cannot be aborted without atomic writes",
+        );
+        if !self.synced {
+            return Err(error.set_source(UnsyncedOverwrite {
+                flush_error: flush.err(),
+            }));
+        }
+        flush?;
+        Err(error)
     }
 }
 
@@ -435,15 +512,19 @@ struct SecureFsLister {
 impl oio::List for SecureFsLister {
     async fn next(&mut self) -> Result<Option<oio::Entry>> {
         if !self.seeded {
+            self.seeded = true;
             let path = self.path.clone();
             let root = self.root.clone();
             let display_prefix = self.display_prefix.clone();
-            let read_dir = tokio::task::spawn_blocking(move || {
-                let result = if path.as_os_str().is_empty() {
-                    root.entries()
-                } else {
-                    root.read_dir(path)
-                };
+            let read_dir = common_runtime::spawn_blocking_global(move || {
+                let result = (|| {
+                    let dir = if path.as_os_str().is_empty() {
+                        root.open_dir(".")?
+                    } else {
+                        root.open_dir(&path)?
+                    };
+                    dir.entries()
+                })();
 
                 match result {
                     Ok(read_dir) => Ok(Some(read_dir)),
@@ -459,10 +540,9 @@ impl oio::List for SecureFsLister {
                 }
             })
             .await
-            .map_err(task_join_error)?
+            .map_err(new_task_join_error)?
             .map_err(new_std_io_error)?;
 
-            self.seeded = true;
             let Some(read_dir) = read_dir else {
                 self.done = true;
                 return Ok(None);
@@ -479,30 +559,31 @@ impl oio::List for SecureFsLister {
             self.entries = vec![current_path].into_iter();
         }
 
-        loop {
-            if let Some(entry) = self.entries.next() {
-                return Ok(Some(entry));
-            }
-            if self.done {
-                return Ok(None);
-            }
-            let Some(read_dir) = self.read_dir.clone() else {
-                return Ok(None);
-            };
-            let display_prefix = self.display_prefix.clone();
-            let (entries, done) = tokio::task::spawn_blocking(move || {
-                let mut read_dir = read_dir.lock().map_err(|_| {
-                    io::Error::other("filesystem directory iterator lock is poisoned")
-                })?;
-                read_list_batch(&mut read_dir, &display_prefix)
-            })
-            .await
-            .map_err(task_join_error)?
-            .map_err(new_std_io_error)?;
-
-            self.entries = entries.into_iter();
-            self.done = done;
+        if let Some(entry) = self.entries.next() {
+            return Ok(Some(entry));
         }
+        if self.done {
+            return Ok(None);
+        }
+
+        let Some(read_dir) = self.read_dir.clone() else {
+            self.done = true;
+            return Ok(None);
+        };
+        let display_prefix = self.display_prefix.clone();
+        let (entries, done) = common_runtime::spawn_blocking_global(move || {
+            let mut read_dir = read_dir
+                .lock()
+                .map_err(|_| io::Error::other("filesystem directory iterator lock is poisoned"))?;
+            read_list_batch(&mut read_dir, &display_prefix)
+        })
+        .await
+        .map_err(new_task_join_error)?
+        .map_err(new_std_io_error)?;
+
+        self.entries = entries.into_iter();
+        self.done = done;
+        Ok(self.entries.next())
     }
 }
 
@@ -511,7 +592,7 @@ fn read_list_batch(
     display_prefix: &str,
 ) -> io::Result<(Vec<oio::Entry>, bool)> {
     let mut entries = Vec::with_capacity(LIST_BATCH_SIZE);
-    for _ in 0..LIST_BATCH_SIZE {
+    while entries.len() < LIST_BATCH_SIZE {
         let entry = match read_dir.next() {
             Some(Ok(entry)) => entry,
             Some(Err(error)) if error.kind() == io::ErrorKind::NotFound => {
@@ -536,7 +617,7 @@ fn read_list_entry(entry: DirEntry, display_prefix: &str) -> io::Result<Option<o
     };
     let file_name = entry.file_name();
     let Some(name) = file_name.to_str().filter(|name| valid_component(name)) else {
-        // The object path must identify the same file if passed back to OpenDAL.
+        // Return only names that identify the same file when passed back to OpenDAL.
         return Ok(None);
     };
     let (path, mode) = if file_type.is_dir() {
@@ -576,7 +657,7 @@ impl oio::OneShotDelete for SecureFsDeleter {
             ));
         }
         let root = self.root.clone();
-        tokio::task::spawn_blocking(move || {
+        common_runtime::spawn_blocking_global(move || {
             let metadata = match root.symlink_metadata(&path) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -594,7 +675,384 @@ impl oio::OneShotDelete for SecureFsDeleter {
             }
         })
         .await
-        .map_err(task_join_error)?
+        .map_err(new_task_join_error)?
         .map_err(new_std_io_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use cap_std::ambient_authority;
+    use cap_std::fs::Dir;
+    use opendal_core::raw::oio::List;
+    use opendal_core::raw::{OpList, Service};
+    use opendal_core::{BytesRange, ErrorKind, OperationContext};
+    use tempfile::TempDir;
+
+    use super::{LIST_BATCH_SIZE, SecureFsBackend, build_operator, read_list_entry};
+
+    fn create_temp_dir(prefix: &str) -> TempDir {
+        tempfile::Builder::new().prefix(prefix).tempdir().unwrap()
+    }
+
+    fn open_dir(path: &Path) -> Arc<Dir> {
+        Arc::new(Dir::open_ambient_dir(path, ambient_authority()).unwrap())
+    }
+
+    fn operator(path: &Path) -> opendal_core::Operator {
+        build_operator(open_dir(path), "/")
+    }
+
+    #[tokio::test]
+    async fn test_operator_suffix_reads_final_bytes() {
+        let temp_dir = create_temp_dir("secure_fs_operator_suffix");
+        std::fs::write(temp_dir.path().join("file"), b"0123456789").unwrap();
+        let operator = operator(temp_dir.path());
+
+        assert_eq!(
+            Bytes::from_static(b"789"),
+            operator
+                .read_with("file")
+                .range(7..10)
+                .await
+                .unwrap()
+                .to_bytes()
+        );
+        assert_eq!(
+            Bytes::from_static(b"789"),
+            operator
+                .read_with("file")
+                .range(BytesRange::Suffix { size: 3 })
+                .await
+                .unwrap()
+                .to_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_limited_read_at_eof() {
+        let temp_dir = create_temp_dir("secure_fs_limited_read");
+        std::fs::write(temp_dir.path().join("file"), b"abc").unwrap();
+        let operator = operator(temp_dir.path());
+
+        let tail = operator
+            .read_with("file")
+            .range(2..)
+            .limit(4)
+            .await
+            .unwrap();
+        assert_eq!(tail.to_bytes(), Bytes::from_static(b"c"));
+        let err = operator
+            .read_with("file")
+            .range(3..)
+            .limit(4)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::RangeNotSatisfied);
+    }
+
+    #[tokio::test]
+    async fn test_lister_streams_entries() {
+        let temp_dir = create_temp_dir("secure_fs_lister_streams_entries");
+        for index in 0..129 {
+            std::fs::write(temp_dir.path().join(format!("{index}.parquet")), []).unwrap();
+        }
+
+        let root = open_dir(temp_dir.path());
+        let backend = SecureFsBackend::new(root, "fs", "/");
+        let ctx = OperationContext::default();
+        let mut lister = backend.list(&ctx, "/", OpList::new()).unwrap();
+
+        let mut paths = Vec::new();
+        while let Some(entry) = lister.next().await.unwrap() {
+            paths.push(entry.path().to_string());
+            assert!(lister.entries.len() <= LIST_BATCH_SIZE);
+        }
+        assert_eq!(130, paths.len());
+        assert!(paths.iter().any(|path| path == "/"));
+        assert!(paths.iter().any(|path| path == "128.parquet"));
+    }
+
+    #[tokio::test]
+    async fn test_if_not_exists_returns_condition_not_match() {
+        let temp_dir = create_temp_dir("secure_fs_if_not_exists");
+        let operator = operator(temp_dir.path());
+        operator
+            .write("existing", Bytes::from_static(b"original"))
+            .await
+            .unwrap();
+
+        let error = operator
+            .write_with("existing", Bytes::from_static(b"replacement"))
+            .if_not_exists(true)
+            .await
+            .unwrap_err();
+
+        assert_eq!(ErrorKind::ConditionNotMatch, error.kind());
+        assert_eq!(
+            Bytes::from_static(b"original"),
+            operator.read("existing").await.unwrap().to_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_if_not_exists_does_not_remap_parent_directory_error() {
+        let temp_dir = create_temp_dir("secure_fs_if_not_exists_parent_error");
+        std::fs::write(temp_dir.path().join("parent"), []).unwrap();
+        let operator = operator(temp_dir.path());
+
+        let error = operator
+            .write_with("parent/file", Bytes::new())
+            .if_not_exists(true)
+            .await
+            .unwrap_err();
+
+        assert_eq!(ErrorKind::AlreadyExists, error.kind());
+    }
+
+    #[tokio::test]
+    async fn test_list_missing_or_non_directory_is_empty() {
+        let temp_dir = create_temp_dir("secure_fs_list_missing_or_non_directory");
+        std::fs::write(temp_dir.path().join("file"), []).unwrap();
+        let operator = operator(temp_dir.path());
+
+        assert!(operator.list("missing/").await.unwrap().is_empty());
+        assert!(operator.list("file/").await.unwrap().is_empty());
+    }
+
+    // On Windows, `std::fs::DirEntry` is a snapshot taken by
+    // `FindFirstFileW`: `file_type()` and `metadata()` keep returning the
+    // cached data even after the file is removed, so `read_list_entry`
+    // may return `Some` with the stale entry. On platforms where metadata
+    // is fetched from the live filesystem (e.g. Unix `lstat` returns
+    // `ENOENT` after removal), `read_list_entry` returns `None` instead.
+    // The strong assertion is Unix-specific; the portable part still
+    // verifies the call succeeds and yields the expected path.
+    #[test]
+    fn test_lister_skips_entry_removed_during_iteration() {
+        let temp_dir = create_temp_dir("secure_fs_lister_removed_entry");
+        let path = temp_dir.path().join("removed");
+        std::fs::write(&path, []).unwrap();
+        let root = open_dir(temp_dir.path());
+        let mut read_dir = root.entries().unwrap();
+        let entry = read_dir.next().unwrap().unwrap();
+        std::fs::remove_file(path).unwrap();
+
+        let result = read_list_entry(entry, "").unwrap();
+
+        if let Some(entry) = &result {
+            assert_eq!("removed", entry.path());
+        }
+
+        #[cfg(not(windows))]
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_delete_root_is_unsupported() {
+        let temp_dir = create_temp_dir("secure_fs_delete_root");
+        let operator = operator(temp_dir.path());
+        operator
+            .write("nested/file", Bytes::from_static(b"data"))
+            .await
+            .unwrap();
+
+        let error = operator.delete_with("/").recursive(true).await.unwrap_err();
+
+        assert_eq!(ErrorKind::Unsupported, error.kind());
+        assert!(temp_dir.path().join("nested/file").exists());
+
+        operator
+            .delete_with("nested/")
+            .recursive(true)
+            .await
+            .unwrap();
+        assert!(!temp_dir.path().join("nested").exists());
+    }
+
+    #[tokio::test]
+    async fn test_conditional_abort_only_removes_owned_partial_file() {
+        let temp_dir = create_temp_dir("secure_fs_conditional_abort");
+        let operator = operator(temp_dir.path());
+        for started in [false, true] {
+            let mut writer = operator
+                .writer_with("partial")
+                .if_not_exists(true)
+                .await
+                .unwrap();
+            if started {
+                writer.write(Bytes::from_static(b"partial")).await.unwrap();
+            }
+            writer.abort().await.unwrap();
+            assert!(!operator.exists("partial").await.unwrap());
+        }
+        operator
+            .write_with("partial", Bytes::from_static(b"retry"))
+            .if_not_exists(true)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_overwrite_abort_preserves_unopened_destination() {
+        use std::path::PathBuf;
+
+        use opendal_core::raw::OpWrite;
+        use opendal_core::raw::oio::Write;
+
+        let temp_dir = create_temp_dir("secure_fs_unopened_abort");
+        std::fs::write(temp_dir.path().join("existing"), b"original").unwrap();
+        let mut writer = super::SecureFsWriter {
+            root: open_dir(temp_dir.path()),
+            path: PathBuf::from("existing"),
+            args: OpWrite::default(),
+            file: None,
+            synced: false,
+        };
+
+        writer.abort().await.unwrap();
+        assert_eq!(
+            std::fs::read(temp_dir.path().join("existing")).unwrap(),
+            b"original"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_abort_after_background_write_error() {
+        use std::path::PathBuf;
+
+        use opendal_core::options::WriteOptions;
+        use opendal_core::raw::OpWrite;
+        use opendal_core::raw::oio::Write;
+        use tokio::io::AsyncWriteExt;
+
+        for if_not_exists in [true, false] {
+            let temp_dir = create_temp_dir("secure_fs_flush_error_abort");
+            let root = open_dir(temp_dir.path());
+            let (args, _) = OpWrite::from_options(
+                &operator(temp_dir.path()).info().capability(),
+                WriteOptions {
+                    if_not_exists,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut writer = super::SecureFsWriter {
+                root,
+                path: PathBuf::from("partial"),
+                args,
+                file: None,
+                synced: false,
+            };
+            writer.ensure_file().await.unwrap();
+            let mut failing_file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .await
+                .unwrap();
+            failing_file.write_all(b"partial").await.unwrap();
+            writer.file = Some(failing_file);
+
+            let error = writer.abort().await.unwrap_err();
+            if if_not_exists {
+                assert!(!temp_dir.path().join("partial").exists());
+            } else {
+                assert_eq!(error.kind(), opendal_core::ErrorKind::Unsupported);
+                assert!(std::error::Error::source(&error).is_some());
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_conditional_abort_after_close_flush_error() {
+        use std::path::PathBuf;
+
+        use opendal_core::options::WriteOptions;
+        use opendal_core::raw::OpWrite;
+        use opendal_core::raw::oio::Write;
+        use tokio::io::AsyncWriteExt;
+
+        let temp_dir = create_temp_dir("secure_fs_close_flush_error");
+        let root = open_dir(temp_dir.path());
+        let (args, _) = OpWrite::from_options(
+            &operator(temp_dir.path()).info().capability(),
+            WriteOptions {
+                if_not_exists: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut writer = super::SecureFsWriter {
+            root,
+            path: PathBuf::from("partial"),
+            args,
+            file: None,
+            synced: false,
+        };
+        writer.ensure_file().await.unwrap();
+        let mut failing_file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .await
+            .unwrap();
+        failing_file.write_all(b"partial").await.unwrap();
+        writer.file = Some(failing_file);
+
+        assert!(writer.close().await.is_err());
+        writer.abort().await.unwrap();
+        assert!(!temp_dir.path().join("partial").exists());
+    }
+
+    #[test]
+    fn test_writer_abort_drains_before_reporting_unsupported() {
+        use std::path::PathBuf;
+
+        use opendal_core::Buffer;
+        use opendal_core::raw::OpWrite;
+        use opendal_core::raw::oio::Write;
+
+        use super::SecureFsWriter;
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let temp_dir = create_temp_dir("secure_fs_writer_abort");
+                let mut writer = SecureFsWriter {
+                    root: open_dir(temp_dir.path()),
+                    path: PathBuf::from("partial"),
+                    args: OpWrite::default(),
+                    file: None,
+                    synced: false,
+                };
+                writer.ensure_file().await.unwrap();
+                let (started, ready) = tokio::sync::oneshot::channel();
+                let (release, blocked) = std::sync::mpsc::channel();
+                let blocking = tokio::task::spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    blocked.recv().unwrap();
+                });
+                ready.await.unwrap();
+                writer.write(Buffer::from("partial")).await.unwrap();
+                let abort = writer.abort();
+                tokio::pin!(abort);
+                let pending = futures::poll!(&mut abort).is_pending();
+                release.send(()).unwrap();
+                assert!(pending);
+                assert_eq!(ErrorKind::Unsupported, abort.await.unwrap_err().kind());
+                blocking.await.unwrap();
+                assert_eq!(
+                    std::fs::read(temp_dir.path().join("partial")).unwrap(),
+                    b"partial"
+                );
+            });
     }
 }

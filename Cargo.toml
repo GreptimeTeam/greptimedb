@@ -372,6 +372,7 @@ metric-engine = { path = "src/metric-engine" }
 mito-codec = { path = "src/mito-codec" }
 mito2 = { path = "src/mito2" }
 object-store = { path = "src/object-store" }
+opendal-secure-fs = { path = "src/opendal-secure-fs" }
 operator = { path = "src/operator" }
 partition = { path = "src/partition" }
 pipeline = { path = "src/pipeline" }

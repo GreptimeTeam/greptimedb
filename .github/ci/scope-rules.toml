@@ -62,10 +62,6 @@ reason = "PromQL module inside `src/query`, which `@server` claims as `src/query
 path = "src/flow/"
 reason = "Flow engine: rust.yml and the flow sqlness cases own it; no fuzz suite loads it."
 
-[[matching.exempt]]
-path = "src/opendal-secure-fs/"
-reason = "Standalone OpenDAL service: rust.yml runs its tests; no server or integration suite uses it yet."
-
 # Which job each gate switches. The keys are `$GITHUB_OUTPUT` names; the values
 # are job ids in `integration.yml`. The classifier cannot read YAML, so the
 # mapping is data here, and a test proves both directions line up.
@@ -95,6 +91,7 @@ server = [
   "src/partition/**",
   "src/index/**",
   "src/object-store/**",
+  "src/opendal-secure-fs/**",
   "src/cache/**",
   "src/puffin/**",
   "src/auth/**",
