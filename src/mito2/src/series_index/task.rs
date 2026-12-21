@@ -281,7 +281,14 @@ pub(crate) fn spawn_series_index_tasks(
         periodic_maintenance_runs: AtomicUsize::new(0),
     });
     common_runtime::spawn_compact(async move {
+        let max_remote_merges = remote_merges_per_region(
+            std::env::var("GREPTIMEDB_SERIES_INDEX_MAX_REMOTE_MERGES_PER_REGION")
+                .ok()
+                .as_deref(),
+        );
+        info!("Series index remote merges per region: {max_remote_merges}");
         SeriesIndexTask {
+            max_remote_merges,
             resources,
             failed_merge: HashMap::new(),
             suppressed: HashMap::new(),
@@ -302,7 +309,17 @@ pub(crate) fn spawn_series_index_tasks(
     })
 }
 
+// Automatic remote merges can overlap only on disjoint inputs. Manual passes,
+// local maintenance and stale index repair stay exclusive.
+fn remote_merges_per_region(value: Option<&str>) -> usize {
+    value
+        .and_then(|s| s.parse().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(8)
+}
+
 struct AttemptRecord {
+    parallel_inputs: Option<Vec<FileId>>,
     rank: Option<MergeRank>,
     trigger: MaintenanceTrigger,
     state: CancellableTaskState,
@@ -317,13 +334,14 @@ struct FailedMerge {
 }
 
 struct SeriesIndexTask {
+    max_remote_merges: usize,
     resources: Arc<SeriesTaskResources>,
     failed_merge: HashMap<RegionId, FailedMerge>,
     suppressed: HashMap<RegionId, Weak<MitoRegion>>,
     ready: VecDeque<RegionId>,
     ready_triggers: HashMap<RegionId, MaintenanceTrigger>,
     attempts: HashMap<u64, AttemptRecord>,
-    active_by_region: HashMap<RegionId, u64>,
+    active_by_region: HashMap<RegionId, Vec<u64>>,
     /// Manual requests waiting for this region's in-flight attempt, in arrival order.
     /// Each entry gets its own pass, as the inline maintenance loop gave each one.
     pending_manual: HashMap<RegionId, VecDeque<oneshot::Sender<Result<()>>>>,
@@ -551,6 +569,7 @@ fn select_merge(
     region: &MitoRegionRef,
     trigger: MaintenanceTrigger,
     after: Option<MergeRank>,
+    reserved: &HashSet<FileId>,
 ) -> Result<Option<SelectedMerge>> {
     let version = region.version();
     let ssts = version.ssts.clone();
@@ -562,11 +581,19 @@ fn select_merge(
     let region_id = region.region_id;
     let files = ssts.series_indexes();
     let picked = if files.len() >= MERGE_FAN_IN {
-        pick_index_merge(files.values(), metadata.partition_expr.as_deref(), after)?
+        pick_index_merge(
+            files
+                .values()
+                .filter(|file| !reserved.contains(&file.meta_ref().file_id)),
+            metadata.partition_expr.as_deref(),
+            after,
+        )?
     } else {
         None
     };
-    if picked.is_none() && (trigger == MaintenanceTrigger::Flush || files.is_empty()) {
+    if picked.is_none()
+        && (trigger == MaintenanceTrigger::Flush || !reserved.is_empty() || files.is_empty())
+    {
         return Ok(None);
     }
     let scope: Option<PartitionExprRef> =
@@ -687,28 +714,51 @@ impl SeriesIndexTask {
 
     fn collect_pending(&mut self) {
         for region_id in self.resources.state.take_pending() {
-            let active = self
-                .active_by_region
-                .get(&region_id)
-                .copied()
-                .map(|attempt_id| {
-                    let same = self
-                        .attempts
-                        .get(&attempt_id)
-                        .and_then(|record| record.origin.upgrade())
-                        .zip(self.resources.regions.get_region(region_id))
-                        .is_some_and(|(origin, current)| Arc::ptr_eq(&origin, &current));
-                    (attempt_id, same)
-                });
-            match active {
-                Some((attempt_id, true)) => {
-                    if let Some(record) = self.attempts.get_mut(&attempt_id) {
-                        record.woken_during = true;
-                    }
+            self.enqueue_ready(region_id, MaintenanceTrigger::Flush);
+        }
+    }
+
+    // Retire an old instance only after every outstanding publisher has either
+    // accepted cancellation or finished committing. Its late callbacks carry
+    // distinct attempt IDs and cannot release the new instance's reservations.
+    fn reserved_inputs(
+        &mut self,
+        region: &MitoRegionRef,
+        trigger: MaintenanceTrigger,
+    ) -> Option<HashSet<FileId>> {
+        let id = region.region_id;
+        let Some(active) = self.active_by_region.get(&id) else {
+            return Some(HashSet::new());
+        };
+        let same = self.attempts[&active[0]]
+            .origin
+            .ptr_eq(&Arc::downgrade(region));
+        let mut blocked = trigger == MaintenanceTrigger::Manual
+            || self.pending_manual.contains_key(&id)
+            || active.len() >= self.max_remote_merges;
+        let mut reserved = HashSet::new();
+        let mut replaceable = true;
+        for attempt_id in active {
+            let record = self.attempts.get_mut(attempt_id).expect("active attempt");
+            record.woken_during = true;
+            if !same {
+                replaceable &= matches!(
+                    record.state.request_cancel(),
+                    RequestCancelResult::CancelIssued | RequestCancelResult::AlreadyCancelling
+                );
+            } else if let Some(inputs) = &record.parallel_inputs {
+                if !blocked {
+                    reserved.extend(inputs.iter().copied());
                 }
-                Some((_, false)) | None => self.enqueue_ready(region_id, MaintenanceTrigger::Flush),
+            } else {
+                blocked = true;
             }
         }
+        if !same && replaceable {
+            self.active_by_region.remove(&id);
+            return Some(HashSet::new());
+        }
+        (same && !blocked).then_some(reserved)
     }
 
     fn enqueue_ready(&mut self, region_id: RegionId, trigger: MaintenanceTrigger) {
@@ -744,34 +794,9 @@ impl SeriesIndexTask {
             if trigger != MaintenanceTrigger::Manual && self.is_suppressed(&region) {
                 continue;
             }
-            if let Some(attempt_id) = self.active_by_region.get(&region_id).copied() {
-                let same = self
-                    .attempts
-                    .get(&attempt_id)
-                    .and_then(|record| record.origin.upgrade())
-                    .is_some_and(|origin| Arc::ptr_eq(&origin, &region));
-                if same {
-                    if let Some(record) = self.attempts.get_mut(&attempt_id) {
-                        record.woken_during = true;
-                    }
-                    continue;
-                }
-                let replaceable = self.attempts.get(&attempt_id).is_some_and(|record| {
-                    matches!(
-                        record.state.request_cancel(),
-                        RequestCancelResult::CancelIssued | RequestCancelResult::AlreadyCancelling
-                    )
-                });
-                if !replaceable {
-                    if let Some(record) = self.attempts.get_mut(&attempt_id) {
-                        record.woken_during = true;
-                    }
-                    continue;
-                }
-                // The old instance can no longer commit; its completion will not clear
-                // the new attempt's state because it is no longer the active one.
-                self.active_by_region.remove(&region_id);
-            }
+            let Some(reserved) = self.reserved_inputs(&region, trigger) else {
+                continue;
+            };
             let eligible = {
                 let version = region.version();
                 version.options.sst_format == Some(FormatType::Narthex)
@@ -809,7 +834,7 @@ impl SeriesIndexTask {
                 },
             };
             let after = self.take_failed_merge(&region);
-            let selected = match select_merge(&self.resources, &region, trigger, after) {
+            let selected = match select_merge(&self.resources, &region, trigger, after, &reserved) {
                 Ok(Some(selected)) => selected,
                 Ok(None) => {
                     drop(dispatch_permit);
@@ -824,8 +849,30 @@ impl SeriesIndexTask {
                     continue;
                 }
             };
+            let parallel = trigger != MaintenanceTrigger::Manual
+                && selected.remote_eligible
+                && selected.options.compaction_override
+                && selected.options.compaction.remote_compaction()
+                && self
+                    .resources
+                    .plugins
+                    .get::<RemoteJobSchedulerRef>()
+                    .is_some_and(|scheduler| scheduler.series_index_merger().is_some());
+            if !reserved.is_empty() && !parallel {
+                continue;
+            }
             let manual = self.next_pending_manual(region_id);
-            self.spawn_attempt(region, selected, trigger, dispatch_permit, manual);
+            self.spawn_attempt(region, selected, trigger, dispatch_permit, manual, parallel);
+            if parallel {
+                let count = self.active_by_region[&region_id].len();
+                crate::metrics::SERIES_INDEX_REMOTE_DISPATCHES
+                    .with_label_values(&[&count.to_string()])
+                    .inc();
+                if count < self.max_remote_merges {
+                    // Go to the back of the queue so other regions also get permits.
+                    self.enqueue_ready(region_id, MaintenanceTrigger::Flush);
+                }
+            }
         }
     }
 
@@ -836,6 +883,7 @@ impl SeriesIndexTask {
         trigger: MaintenanceTrigger,
         dispatch_permit: OwnedSemaphorePermit,
         manual: Option<oneshot::Sender<Result<()>>>,
+        parallel: bool,
     ) {
         let SelectedMerge {
             rank,
@@ -869,6 +917,13 @@ impl SeriesIndexTask {
         self.attempts.insert(
             attempt_id,
             AttemptRecord {
+                parallel_inputs: parallel.then(|| {
+                    attempt
+                        .inputs
+                        .iter()
+                        .map(|file| file.meta_ref().file_id)
+                        .collect()
+                }),
                 rank,
                 trigger,
                 state: task_state,
@@ -877,7 +932,10 @@ impl SeriesIndexTask {
                 woken_during: false,
             },
         );
-        self.active_by_region.insert(region_id, attempt_id);
+        self.active_by_region
+            .entry(region_id)
+            .or_default()
+            .push(attempt_id);
         self.suppressed.remove(&region_id);
         let resources = self.resources.clone();
         let handle = common_runtime::spawn_compact(async move {
@@ -963,8 +1021,19 @@ impl SeriesIndexTask {
         let Some(record) = self.attempts.remove(&attempt_id) else {
             return;
         };
-        let is_active = self.active_by_region.get(&region_id) == Some(&attempt_id);
-        if is_active {
+        let is_active = self
+            .active_by_region
+            .get_mut(&region_id)
+            .is_some_and(|active| {
+                let before = active.len();
+                active.retain(|id| *id != attempt_id);
+                before != active.len()
+            });
+        if self
+            .active_by_region
+            .get(&region_id)
+            .is_some_and(Vec::is_empty)
+        {
             self.active_by_region.remove(&region_id);
         }
         let kind = outcome.kind();
@@ -1013,7 +1082,8 @@ impl SeriesIndexTask {
                 }
             }
         }
-        if self.resources.state.is_running()
+        if is_active
+            && self.resources.state.is_running()
             && !current_same
             && self.pending_manual.contains_key(&region_id)
         {
@@ -1025,6 +1095,9 @@ impl SeriesIndexTask {
                 }
                 .build(),
             );
+        }
+        if is_active && !current_same && record.woken_during && self.resources.state.is_running() {
+            self.resources.state.wake(region_id);
         }
         if !is_active || stale_publish {
             // A newer attempt owns the region; its completion carries these requests.
@@ -1874,6 +1947,7 @@ mod tests {
         interval: Duration,
     ) -> SeriesIndexTask {
         SeriesIndexTask {
+            max_remote_merges: 8,
             resources,
             failed_merge: HashMap::new(),
             suppressed: HashMap::new(),
@@ -2582,6 +2656,148 @@ mod tests {
                 .merge_series_indexes(&job.merge_input)
                 .await
                 .map_err(|error| merge_failed(error.to_string()))
+        }
+    }
+
+    struct GatedMerger {
+        inner: ExecutingMerger,
+        jobs: tokio::sync::mpsc::UnboundedSender<(Vec<FileId>, oneshot::Sender<bool>)>,
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteSeriesIndexMerger for GatedMerger {
+        async fn merge_series_indexes(
+            &self,
+            job: crate::series_index::SeriesIndexMergeJob,
+        ) -> std::result::Result<SeriesIndexMergeOutput, SeriesIndexMergeError> {
+            let ids = job
+                .merge_input
+                .inputs
+                .iter()
+                .map(|file| file.file_id)
+                .collect();
+            let (tx, rx) = oneshot::channel();
+            self.jobs.send((ids, tx)).unwrap();
+            if !rx.await.unwrap_or(false) {
+                return Err(merge_failed("injected failure"));
+            }
+            self.inner.merge_series_indexes(job).await
+        }
+    }
+
+    #[test]
+    fn test_remote_series_limit() {
+        for invalid in [None, Some("0"), Some("invalid")] {
+            assert_eq!(8, remote_merges_per_region(invalid));
+        }
+        assert_eq!(1, remote_merges_per_region(Some("1")));
+        assert_eq!(32, remote_merges_per_region(Some("32")));
+    }
+
+    #[tokio::test]
+    async fn test_remote_series_parallel_refill() {
+        let mut env = TestEnv::new().await;
+        let mut config = MitoConfig {
+            max_background_compactions: 32,
+            schedule_compaction_after_edit: false,
+            experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+            ..Default::default()
+        };
+        let (jobs, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let osm = Arc::new(std::sync::Mutex::new(None));
+        let mut opener = config.clone();
+        opener.index.aux_path = env
+            .data_home()
+            .join("parallel-index-opener")
+            .display()
+            .to_string();
+        let plugins = remote_plugins(Arc::new(GatedMerger {
+            inner: ExecutingMerger {
+                config: opener,
+                object_store_manager: osm.clone(),
+            },
+            jobs,
+        }));
+        config.num_workers = 1;
+        let engine = env.create_engine_with_plugins(config, plugins).await;
+        *osm.lock().unwrap() = env.get_object_store_manager();
+        let id = RegionId::new(1024, 0);
+        create_series_region(&engine, id, Some(false)).await;
+        let region = engine.get_region(id).unwrap();
+        let mut held = Vec::new();
+        let mut reserved = HashSet::new();
+        let limit = remote_merges_per_region(
+            std::env::var("GREPTIMEDB_SERIES_INDEX_MAX_REMOTE_MERGES_PER_REGION")
+                .ok()
+                .as_deref(),
+        );
+        // The node-wide dispatch semaphore has 32 slots in this test.
+        let limit = limit.min(32);
+        let total = (limit + 1) * MERGE_FAN_IN;
+        for group in 0..=(limit as i64) {
+            for row in 0..4 {
+                flush_sample(&engine, &region, "x", 7, (group * 4 + row + 1) * 1000).await;
+            }
+            if group < limit as i64 {
+                let (inputs, release) = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(inputs.len(), 4);
+                assert!(inputs.iter().all(|input| reserved.insert(*input)));
+                held.push((inputs, release));
+            }
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), rx.recv())
+                .await
+                .is_err()
+        );
+        // Let a middle attempt publish. The other attempts stay pinned.
+        let (published, release) = held.swap_remove(limit / 2);
+        release.send(true).unwrap();
+        let (next, _next_release) = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(next.iter().all(|input| reserved.insert(*input)));
+        wait_for_index_count(&region, total - 3).await;
+        let version = region.version();
+        assert!(
+            published
+                .iter()
+                .all(|id| !version.ssts.series_indexes().contains_key(id))
+        );
+        drop(version);
+        // A failed attempt must not release its siblings' files. Another
+        // publication wakes the worker even without new flushes.
+        if held.len() < 2 {
+            engine.stop().await.unwrap();
+            return;
+        }
+        let (failed, reject) = held.pop().unwrap();
+        reject.send(false).unwrap();
+        let (_, publish) = held.pop().unwrap();
+        publish.send(true).unwrap();
+        wait_for_index_count(&region, total - 6).await;
+        assert!(
+            failed
+                .iter()
+                .all(|id| region.version().ssts.series_indexes().contains_key(id))
+        );
+        for (inputs, _) in &held {
+            assert!(
+                inputs
+                    .iter()
+                    .all(|id| region.version().ssts.series_indexes().contains_key(id))
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(10), engine.stop())
+            .await
+            .unwrap()
+            .unwrap();
+        for (_, release) in held {
+            assert!(release.is_closed());
         }
     }
 
