@@ -889,6 +889,7 @@ impl Series {
             let region_metadata = self.region_metadata.clone();
             self.freeze(&region_metadata);
         }
+        let ts = ts.try_into_timestamp().unwrap().unwrap().value();
         self.active
             .push(ts, sequence, op_type as u8, values)
             .unwrap_or_else(|e| panic!("Failed to push field value: {e:?}"))
@@ -1017,7 +1018,7 @@ impl ValueBuilder {
     /// The builder must not be used after it returns an error, as its columns then differ in length.
     pub(crate) fn push<'a>(
         &mut self,
-        ts: ValueRef,
+        ts: i64,
         sequence: u64,
         op_type: u8,
         fields: impl Iterator<Item = ValueRef<'a>>,
@@ -1029,8 +1030,7 @@ impl ValueBuilder {
             field_vec.into_iter()
         };
 
-        self.timestamp
-            .push(ts.try_into_timestamp().unwrap().unwrap().value());
+        self.timestamp.push(ts);
         self.sequence.push(sequence);
         self.op_type.push(op_type);
         let num_rows = self.timestamp.len();

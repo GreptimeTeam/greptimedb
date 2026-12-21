@@ -291,9 +291,7 @@ impl TimePartitions {
 
     /// Returns the start of the time partition of the part if all of its rows are in the same one.
     pub(crate) fn bulk_partition_start(&self, part: &BulkPart) -> Option<Timestamp> {
-        let time_index = &self.metadata.time_index_column().column_schema;
-        // Safety: The time index is a timestamp column.
-        let time_type = time_index.data_type.as_timestamp().unwrap();
+        let time_type = self.metadata.time_index_type();
         let bounds = [part.min_timestamp, part.max_timestamp];
         let timestamps = bounds.map(|ts| Some(time_type.create_timestamp(ts)));
         self.common_partition_start(timestamps.into_iter())

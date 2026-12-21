@@ -689,7 +689,10 @@ where
         .await
         .unwrap()
     } else {
-        let write = move |item| install(prepare(item)).into_iter().collect::<Vec<_>>();
+        let write = move |item| {
+            let results = install(prepare(item)).into_iter();
+            results.collect::<smallvec::SmallVec<[_; 1]>>()
+        };
         run_all(items, write).await.into_iter().flatten().collect()
     }
 }
