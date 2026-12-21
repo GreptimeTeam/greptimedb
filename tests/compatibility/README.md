@@ -103,6 +103,7 @@ code `1013` when it has no state for a valid procedure ID. An older frontend
 running `procedure_state` does not recognize `1013` and reports
 `Internal error: 1003` instead of the procedure-not-found message. This does
 not affect HTTP clients querying the upgraded metasrv directly.
+
 ## Region option fixtures
 
 The [legacy TWCS options](meta/twcs_options/compaction.json) are checked by mito2's

@@ -231,13 +231,14 @@ impl CoalescingBatcher {
         if !self.send_metrics_before_batch {
             return true;
         }
-        let Some(current) = recordbatches.metrics() else {
+        let Some(mut current) = recordbatches.metrics() else {
             return true;
         };
-        if let Some(last_watermark) = self.table_watermark
-            && current.table_watermark > Some(last_watermark)
-        {
-            self.table_watermark = current.table_watermark;
+        // Keep table_watermark at the last watermark already published after
+        // sent batches so `send_table_watermark` remains the sole place that
+        // advances it strictly after all fetched batches have been sent.
+        if let Some(last_watermark) = self.table_watermark {
+            current.table_watermark = (last_watermark > 0).then_some(last_watermark);
         }
         let Ok(metrics_str) = serde_json::to_string(&current) else {
             return true;
@@ -253,6 +254,7 @@ impl CoalescingBatcher {
         recordbatches: &mut SendableRecordBatchStream,
         tx: &mut Sender<TonicResult<FlightMessage>>,
         metrics: &mut StreamMetrics,
+        last_metrics_str: &mut Option<String>,
     ) -> bool {
         if self.table_watermark.is_none() {
             return true;
@@ -264,7 +266,10 @@ impl CoalescingBatcher {
         };
         self.table_watermark = current.table_watermark;
         match serde_json::to_string(&current) {
-            Ok(current) => FlightRecordBatchStream::send_metrics(tx, metrics, current).await,
+            Ok(current) => {
+                *last_metrics_str = Some(current.clone());
+                FlightRecordBatchStream::send_metrics(tx, metrics, current).await
+            }
             Err(_) => true,
         }
     }
@@ -329,7 +334,10 @@ impl CoalescingBatcher {
                 }
                 metrics.send_record_batch_duration += start.elapsed();
                 self.sent_first_batch = true;
-                if !self.send_table_watermark(recordbatches, tx, metrics).await {
+                if !self
+                    .send_table_watermark(recordbatches, tx, metrics, last_metrics_str)
+                    .await
+                {
                     return false;
                 }
                 continue;
@@ -440,7 +448,10 @@ impl CoalescingBatcher {
             if eof {
                 break;
             }
-            if !self.send_table_watermark(recordbatches, tx, metrics).await {
+            if !self
+                .send_table_watermark(recordbatches, tx, metrics, last_metrics_str)
+                .await
+            {
                 return false;
             }
         }
@@ -2201,5 +2212,127 @@ mod test {
             Ok(FlightMessage::Metrics(_))
         ));
         assert_eq!(ordinary_messages.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn test_flight_pre_batch_metrics_do_not_advance_table_watermark_ahead_of_batches() {
+        use common_recordbatch::adapter::{EstimatedRows, PlanMetrics};
+
+        struct WatermarkBatchStream {
+            schema: SchemaRef,
+            batches: VecDeque<(RecordBatch, u32)>,
+            yielded: usize,
+            watermark: Option<u32>,
+        }
+
+        impl RecordBatchStream for WatermarkBatchStream {
+            fn schema(&self) -> SchemaRef {
+                self.schema.clone()
+            }
+
+            fn output_ordering(&self) -> Option<&[OrderOption]> {
+                None
+            }
+
+            fn metrics(&self) -> Option<RecordBatchMetrics> {
+                Some(RecordBatchMetrics {
+                    elapsed_compute: self.yielded * 10,
+                    plan_metrics: vec![PlanMetrics {
+                        plan: "RegionScanExec".to_string(),
+                        plan_name: "RegionScanExec".to_string(),
+                        level: 0,
+                        metrics: vec![("output_rows".to_string(), self.yielded)],
+                        native: None,
+                        estimated_rows: Some(EstimatedRows::Exact(2)),
+                    }],
+                    table_watermark: self.watermark,
+                    ..Default::default()
+                })
+            }
+        }
+
+        impl Stream for WatermarkBatchStream {
+            type Item = common_recordbatch::error::Result<RecordBatch>;
+
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                match self.batches.pop_front() {
+                    Some((batch, watermark)) => {
+                        self.yielded += batch.num_rows();
+                        self.watermark = Some(watermark);
+                        Poll::Ready(Some(Ok(batch)))
+                    }
+                    None => Poll::Ready(None),
+                }
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+            "a",
+            ConcreteDataType::int32_datatype(),
+            false,
+        )]));
+        let recordbatches: SendableRecordBatchStream = Box::pin(WatermarkBatchStream {
+            schema: schema.clone(),
+            batches: VecDeque::from([
+                (int_batch(schema.clone(), [1]), 10),
+                (int_batch(schema.clone(), [2]), 20),
+            ]),
+            yielded: 0,
+            watermark: None,
+        });
+
+        let (tx, mut rx) = mpsc::channel::<TonicResult<FlightMessage>>(16);
+        FlightRecordBatchStream::flight_data_stream(
+            recordbatches,
+            tx,
+            FlightStreamOptions {
+                should_send_partial_metrics: false,
+                send_metrics_before_batch: true,
+                can_send_pending_metrics_before_batch: false,
+                send_table_watermarks: true,
+            },
+        )
+        .await;
+
+        let mut messages = Vec::new();
+        while let Some(msg) = rx.next().await {
+            messages.push(msg.unwrap());
+        }
+
+        let decode_metrics = |msg: &FlightMessage| -> RecordBatchMetrics {
+            let FlightMessage::Metrics(payload) = msg else {
+                panic!("expected FlightMessage::Metrics, got {msg:?}");
+            };
+            serde_json::from_str(payload).unwrap()
+        };
+
+        assert!(matches!(messages[0], FlightMessage::Schema(_)));
+
+        // Pre-batch 1 metrics carry estimated_rows and runtime output_rows, but MUST NOT
+        // publish batch 1's table_watermark (10) before batch 1 is sent.
+        let pre_batch_1 = decode_metrics(&messages[1]);
+        assert_eq!(
+            pre_batch_1.plan_metrics[0].estimated_rows,
+            Some(EstimatedRows::Exact(2))
+        );
+        assert_eq!(pre_batch_1.table_watermark, None);
+        assert!(matches!(messages[2], FlightMessage::RecordBatch(_)));
+
+        // Post-batch 1 watermark advances strictly after batch 1.
+        let post_batch_1 = decode_metrics(&messages[3]);
+        assert_eq!(post_batch_1.table_watermark, Some(10));
+
+        // Pre-batch 2 metrics clamp table_watermark to the previously published 10 (not 20).
+        let pre_batch_2 = decode_metrics(&messages[4]);
+        assert_eq!(pre_batch_2.table_watermark, Some(10));
+        assert!(matches!(messages[5], FlightMessage::RecordBatch(_)));
+
+        // Terminal metrics at EOF publish watermark 20 strictly after batch 2.
+        let terminal = decode_metrics(&messages[6]);
+        assert_eq!(terminal.table_watermark, Some(20));
+        assert_eq!(messages.len(), 7);
     }
 }
