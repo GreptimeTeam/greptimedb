@@ -1513,7 +1513,7 @@ mod remote_units {
             ..Default::default()
         }));
         manifest
-            .update_manifest(LeaderState::NORMAL, seed, false)
+            .update_committed(LeaderState::NORMAL, seed)
             .await
             .unwrap();
         let (reply, mut parent) = oneshot::channel();

@@ -84,10 +84,9 @@ pub(crate) async fn commit_edit(engine: &MitoEngine, region_id: RegionId, edit: 
     let region = engine.get_region(region_id).unwrap();
     region
         .manifest_ctx
-        .update_manifest(
+        .update_committed(
             LeaderState::NORMAL,
             RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
-            false,
         )
         .await
         .unwrap();

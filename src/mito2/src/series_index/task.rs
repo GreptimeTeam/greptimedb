@@ -2087,10 +2087,9 @@ mod tests {
         };
         region
             .manifest_ctx
-            .update_manifest(
+            .update_committed(
                 LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
-                false,
             )
             .await
             .unwrap();
@@ -2198,10 +2197,9 @@ mod tests {
         };
         old_region
             .manifest_ctx
-            .update_manifest(
+            .update_committed(
                 LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
-                false,
             )
             .await
             .unwrap();
@@ -2315,10 +2313,9 @@ mod tests {
         };
         region
             .manifest_ctx
-            .update_manifest(
+            .update_committed(
                 LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
-                false,
             )
             .await
             .unwrap();

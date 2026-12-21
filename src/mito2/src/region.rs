@@ -1976,18 +1976,66 @@ impl ManifestContext {
         Ok(manager.manifest())
     }
 
-    /// Updates the manifest if current state is `expect_state`.
-    pub(crate) async fn update_manifest(
+    /// Selects the destination from the state acquired by [MitoRegion::begin_edit]. The region
+    /// can change role while the edit waits for the manifest lock.
+    pub(crate) async fn update_manifest_for_edit(
         &self,
-        expect_state: LeaderState,
-        action_list: RegionMetaActionList,
-        is_staging: bool,
+        editing: LeaderState,
+        actions: RegionMetaActionList,
     ) -> Result<ManifestVersion> {
-        let target = if is_staging {
+        debug_assert_eq!(editing.operation(), Some(RegionOperation::Edit));
+        let target = if editing.mode() == LeaderMode::Staging {
             ManifestTarget::Staged
         } else {
             ManifestTarget::Committed
         };
+        self.update_manifest(editing, actions, target).await
+    }
+
+    /// The partition change is staged before the region enters staging mode.
+    pub(crate) async fn update_manifest_for_enter_staging(
+        &self,
+        actions: RegionMetaActionList,
+    ) -> Result<ManifestVersion> {
+        self.update_manifest(
+            LeaderState::ENTERING_STAGING,
+            actions,
+            ManifestTarget::Staged,
+        )
+        .await
+    }
+
+    /// Publishes a flush against the leader mode required by its reason.
+    pub(crate) async fn update_manifest_for_flush(
+        &self,
+        reason: crate::flush::FlushReason,
+        actions: RegionMetaActionList,
+    ) -> Result<ManifestVersion> {
+        let expected = if reason == crate::flush::FlushReason::Downgrading {
+            LeaderState::DOWNGRADING
+        } else {
+            LeaderState::NORMAL
+        };
+        self.update_committed(expected, actions).await
+    }
+
+    /// Publishes directly to the visible manifest (copy, alter, truncate or flush).
+    pub(crate) async fn update_committed(
+        &self,
+        expected: LeaderState,
+        actions: RegionMetaActionList,
+    ) -> Result<ManifestVersion> {
+        self.update_manifest(expected, actions, ManifestTarget::Committed)
+            .await
+    }
+
+    /// Updates the manifest if current state is `expect_state`.
+    async fn update_manifest(
+        &self,
+        expect_state: LeaderState,
+        action_list: RegionMetaActionList,
+        target: ManifestTarget,
+    ) -> Result<ManifestVersion> {
         self.update_manifest_with_state_check(action_list, target, |current_state, region_id| {
             // If expect_state is not downgrading, the current state must be either `expect_state` or downgrading.
             //
@@ -4286,6 +4334,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_staged_edit_and_compaction_publish_to_different_manifests() {
+        let env = SchedulerEnv::new().await;
+        let region = build_test_region(&env).await;
+        let ctx = &region.manifest_ctx;
+        ctx.store_state_for_test(RegionState::Leader(LeaderState::STAGING));
+        let editing = region.begin_edit().unwrap();
+        let add_file = |file_id| {
+            RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
+                files_to_add: vec![
+                    FileMeta {
+                        region_id: region.region_id,
+                        file_id,
+                        level: 1,
+                        ..Default::default()
+                    }
+                    .into(),
+                ],
+                ..Default::default()
+            }))
+        };
+        let staged = FileId::random();
+        let visible = FileId::random();
+        let version = ctx.manifest_version().await;
+        ctx.update_manifest_for_edit(editing, add_file(staged))
+            .await
+            .unwrap();
+        assert_eq!(version, ctx.manifest_version().await);
+        assert!(
+            ctx.staging_manifest()
+                .await
+                .unwrap()
+                .files
+                .contains_key(&staged)
+        );
+
+        ctx.update_manifest_for_compaction(add_file(visible))
+            .await
+            .unwrap();
+        let manifest = ctx.manifest().await;
+        assert!(manifest.files.contains_key(&visible));
+        assert!(!manifest.files.contains_key(&staged));
+        assert!(manifest.manifest_version > version);
+        region.finish_operation(editing);
+        assert!(region.is_staging());
+    }
+
+    #[tokio::test]
+    async fn test_edit_cannot_publish_or_restore_another_mode() {
+        let env = SchedulerEnv::new().await;
+        let region = build_test_region(&env).await;
+        let ctx = &region.manifest_ctx;
+        let ordinary = region.begin_edit().unwrap();
+        let staged = RegionState::Leader(LeaderState::STAGING.editing());
+        ctx.store_state_for_test(staged);
+        let actions =
+            RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit::default()));
+        let version = ctx.manifest_version().await;
+        let err = ctx
+            .update_manifest_for_edit(ordinary, actions)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::UpdateManifest { .. }));
+        region.finish_operation(ordinary);
+        assert_eq!(staged, region.state());
+        assert_eq!(version, ctx.manifest_version().await);
+        assert!(ctx.staging_manifest().await.is_none());
+    }
+
+    #[tokio::test]
     async fn test_compaction_update_manifest_allows_editing_state() {
         let env = SchedulerEnv::new().await;
         let region = build_test_region(&env).await;
@@ -4341,13 +4458,12 @@ mod tests {
         };
         region
             .manifest_ctx
-            .update_manifest(
+            .update_committed(
                 LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
                     series_indexes_to_add: vec![input.clone().into()],
                     ..Default::default()
                 })),
-                false,
             )
             .await
             .unwrap();
@@ -4377,13 +4493,12 @@ mod tests {
         };
         region
             .manifest_ctx
-            .update_manifest(
+            .update_manifest_for_edit(
                 LeaderState::NORMAL.editing(),
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
                     series_indexes_to_add: vec![ingested.clone().into()],
                     ..Default::default()
                 })),
-                false,
             )
             .await
             .unwrap();
@@ -4550,13 +4665,12 @@ mod tests {
         };
         region
             .manifest_ctx
-            .update_manifest(
+            .update_committed(
                 LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
                     files_to_add: vec![source.clone().into()],
                     ..empty_edit()
                 })),
-                false,
             )
             .await
             .unwrap();
@@ -4608,13 +4722,12 @@ mod tests {
         };
         region
             .manifest_ctx
-            .update_manifest(
+            .update_committed(
                 LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
                     files_to_add: vec![source.clone().into()],
                     ..empty_edit()
                 })),
-                false,
             )
             .await
             .unwrap();
@@ -4694,13 +4807,12 @@ mod tests {
         };
         region
             .manifest_ctx
-            .update_manifest(
+            .update_committed(
                 LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
                     files_to_add: vec![source_meta.clone().into()],
                     ..empty_edit()
                 })),
-                false,
             )
             .await
             .unwrap();
@@ -4711,14 +4823,13 @@ mod tests {
         new_metadata.schema_version += 1;
         region
             .manifest_ctx
-            .update_manifest(
+            .update_committed(
                 LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Change(RegionChange {
                     metadata: Arc::new(new_metadata),
                     sst_format: FormatType::PrimaryKey,
                     append_mode: None,
                 })),
-                false,
             )
             .await
             .unwrap();

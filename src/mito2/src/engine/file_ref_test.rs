@@ -104,7 +104,7 @@ async fn get_snapshot_preserves_related_region_old_index_readers() {
     );
     target
         .manifest_ctx
-        .update_manifest(
+        .update_committed(
             LeaderState::NORMAL,
             RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
                 files_to_add: vec![meta.clone().into()],
@@ -116,7 +116,6 @@ async fn get_snapshot_preserves_related_region_old_index_readers() {
                 committed_sequence: None,
                 ..Default::default()
             })),
-            false,
         )
         .await
         .unwrap();
@@ -210,7 +209,7 @@ async fn get_snapshot_preserves_old_index_readers_until_release(
     );
     region
         .manifest_ctx
-        .update_manifest(
+        .update_committed(
             LeaderState::NORMAL,
             RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
                 files_to_add: vec![current_meta.into()],
@@ -222,7 +221,6 @@ async fn get_snapshot_preserves_old_index_readers_until_release(
                 committed_sequence: None,
                 ..Default::default()
             })),
-            false,
         )
         .await
         .unwrap();

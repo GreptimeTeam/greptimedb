@@ -2044,7 +2044,7 @@ mod tests {
 
     async fn seed_manifest_file(manifest_ctx: &ManifestContextRef, file_meta: &FileMeta) {
         manifest_ctx
-            .update_manifest(
+            .update_committed(
                 LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
                     files_to_add: vec![file_meta.clone().into()],
@@ -2056,7 +2056,6 @@ mod tests {
                     compaction_time_window: None,
                     ..Default::default()
                 })),
-                false,
             )
             .await
             .unwrap();

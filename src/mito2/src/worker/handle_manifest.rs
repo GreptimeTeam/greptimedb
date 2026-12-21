@@ -814,7 +814,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         truncate.clone(),
                     ));
                     manifest_ctx
-                        .update_manifest(LeaderState::TRUNCATING, actions, false)
+                        .update_committed(LeaderState::TRUNCATING, actions)
                         .await
                         .map(|_| Vec::new())
                 }
@@ -875,7 +875,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit));
             let result = match durability_barrier.wait(discarded_entry_id).await {
                 Ok(()) => manifest_ctx
-                    .update_manifest(LeaderState::TRUNCATING, action_list, false)
+                    .update_committed(LeaderState::TRUNCATING, action_list)
                     .await
                     .map(|_| ()),
                 Err(e) => Err(e),
@@ -924,7 +924,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let result = region
                 .manifest_ctx
                 // Only a writable region starts altering, never a staging one.
-                .update_manifest(LeaderState::ALTERING, action_list, false)
+                .update_committed(LeaderState::ALTERING, action_list)
                 .await
                 .map(|_| ());
             let notify = WorkerRequest::Background {
@@ -1110,7 +1110,7 @@ async fn edit_region(
     let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
     let result = region
         .manifest_ctx
-        .update_manifest(editing, action_list, editing.mode() == LeaderMode::Staging)
+        .update_manifest_for_edit(editing, action_list)
         .await;
     if let Err(error) = &result
         && error.may_have_persisted_manifest_update()
@@ -1320,10 +1320,9 @@ mod tests {
         // A rejected edit must not poison the manager for a subsequent valid update.
         region
             .manifest_ctx
-            .update_manifest(
+            .update_manifest_for_edit(
                 LeaderState::NORMAL.editing(),
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit::default())),
-                false,
             )
             .await
             .unwrap();
