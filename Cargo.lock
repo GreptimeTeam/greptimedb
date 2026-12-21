@@ -2886,6 +2886,7 @@ dependencies = [
  "datafusion-proto",
  "datatypes",
  "futures-util",
+ "jsonb",
  "once_cell",
  "prost 0.14.1",
  "serde",
