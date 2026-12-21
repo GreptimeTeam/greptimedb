@@ -20,6 +20,7 @@ use client::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, OutputData};
 use common_error::root_source;
 use common_event_recorder::{PersistentEventContext, TriggerReason};
 use common_meta::key::table_name::TableNameKey;
+use common_meta::key::table_route::PhysicalTableRouteValue;
 use common_procedure::{ProcedureContext, ProcedureId, ProcedureWithId, watcher};
 use common_query::Output;
 use common_telemetry::info;
@@ -382,6 +383,31 @@ async fn partition_expressions_of(
     expressions
 }
 
+fn metric_written_bytes(
+    cluster: &GreptimeDbCluster,
+    physical_route: &PhysicalTableRouteValue,
+) -> BTreeMap<RegionId, u64> {
+    physical_route
+        .region_routes
+        .iter()
+        .map(|route| {
+            let datanode = &cluster.datanode_instances[&route.leader_peer.as_ref().unwrap().id];
+            let data_region = RegionId::with_group_and_seq(
+                route.region.id.table_id(),
+                METRIC_DATA_REGION_GROUP,
+                route.region.id.region_sequence(),
+            );
+            let stats = datanode
+                .region_server()
+                .mito_engine()
+                .unwrap()
+                .get_region_statistic(data_region)
+                .unwrap();
+            (route.region.id, stats.written_bytes)
+        })
+        .collect::<BTreeMap<_, _>>()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_narthex_partition_keys_before_first_logical_table() {
     let (cluster, _home) = repartition_cluster("narthex_partition_keys").await;
@@ -588,7 +614,23 @@ async fn test_metric_table_partitions() {
             "{root}"
         );
     }
-    for name in ["cpu_load", "disk_load"] {
+    let (_, route) = cluster
+        .metasrv
+        .table_metadata_manager()
+        .table_route_manager()
+        .get_physical_table_route(id)
+        .await
+        .unwrap();
+    let (rule, _) = instance
+        .partition_manager()
+        .find_table_partition_rule(&info.table_info)
+        .await
+        .unwrap();
+
+    // Consecutive logical table IDs can hash to the same region.
+    let mut tables = BTreeMap::new();
+    for i in 0..16 {
+        let name = format!("load_{i}");
         run_sql(
             instance,
             &format!(
@@ -599,6 +641,19 @@ async fn test_metric_table_partitions() {
         )
         .await
         .unwrap();
+        let logical_id = get_table_id(&cluster.metasrv, &name).await;
+        let region = rule
+            .find_region(&[Value::UInt32(logical_id), Value::UInt64(0)])
+            .unwrap();
+        tables.insert(RegionId::new(id, region), name);
+        if tables.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(tables.len(), 2, "expected two distinct hash partitions");
+
+    for (expected, name) in &tables {
+        let before = metric_written_bytes(&cluster, &route);
         run_sql(
             instance,
             &format!("INSERT INTO {name} VALUES ('a', 1000, 42), ('b', 2000, 43)"),
@@ -606,11 +661,20 @@ async fn test_metric_table_partitions() {
         )
         .await
         .unwrap();
+        let written = metric_written_bytes(&cluster, &route)
+            .into_iter()
+            .filter_map(|(region, bytes)| (bytes > before[&region]).then_some(region))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            written,
+            [*expected],
+            "unexpected write destination for {name}"
+        );
     }
     run_sql(instance, "ADMIN flush_table('hash_phy')", ctx.clone())
         .await
         .unwrap();
-    for name in ["cpu_load", "disk_load"] {
+    for name in tables.values() {
         let rows = query_output(instance, &format!("SELECT host FROM {name} ORDER BY ts")).await;
         assert_eq!(
             rows,
@@ -2587,28 +2651,7 @@ pub async fn test_partition_unpartitioned_metric_by_table_id(
             .get_physical_table_route(physical_id)
             .await
             .unwrap();
-        let written_bytes = || {
-            physical_route
-                .region_routes
-                .iter()
-                .map(|route| {
-                    let datanode =
-                        &cluster.datanode_instances[&route.leader_peer.as_ref().unwrap().id];
-                    let data_region = RegionId::with_group_and_seq(
-                        physical_id,
-                        METRIC_DATA_REGION_GROUP,
-                        route.region.id.region_sequence(),
-                    );
-                    let stats = datanode
-                        .region_server()
-                        .mito_engine()
-                        .unwrap()
-                        .get_region_statistic(data_region)
-                        .unwrap();
-                    (route.region.id, stats.written_bytes)
-                })
-                .collect::<BTreeMap<_, _>>()
-        };
+        let written_bytes = || metric_written_bytes(&cluster, &physical_route);
         // The high table is exactly on the >= boundary. Its two hosts target both
         // host partitions when mixed, and the single >= partition otherwise.
         let expected_regions = physical_route
