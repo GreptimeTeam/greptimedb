@@ -208,7 +208,7 @@ impl MergeCursor {
                 break;
             }
             let code = dict.codes[self.head.row] as usize;
-            if let Some(label) = dict.values[code].as_deref() {
+            if let Some(label) = dict.value(code as u32) {
                 let builder = writer.block.column(column.ordinal);
                 column.append(builder, row, code, label);
                 remaining -= 1;
@@ -229,8 +229,8 @@ impl ColumnMap {
     fn new(ordinal: usize, dict: &Dictionary) -> Self {
         // A distinct value per row cannot reuse a translation. The dictionary
         // includes the null slot, so even a fully populated unique column skips it.
-        let codes = if dict.values.len() <= dict.codes.len() {
-            vec![0; dict.values.len()]
+        let codes = if dict.len() <= dict.codes.len() {
+            vec![0; dict.len()]
         } else {
             Vec::new()
         };

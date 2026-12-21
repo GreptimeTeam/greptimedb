@@ -17,6 +17,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::hash::BuildHasher;
+use std::mem::size_of;
+use std::ops::Range;
 
 use hashbrown::{DefaultHashBuilder, HashTable};
 
@@ -331,10 +333,50 @@ pub(crate) fn decode_integers(bytes: &[u8], count: usize) -> Result<Vec<u64>> {
     Ok(out)
 }
 
+/// A decoded tag dictionary. Entries share one packed arena, so decoding copies
+/// label bytes once instead of allocating a string per entry.
 #[derive(Debug)]
 pub(crate) struct Dictionary {
-    pub(crate) values: Vec<Option<String>>,
+    /// Concatenated, UTF-8 validated entries. Slot zero (the null slot) is empty.
+    arena: Box<str>,
+    /// Byte spans of each slot in `arena`, in dictionary order. Slot zero is the
+    /// null slot and maps to `None`.
+    spans: Vec<Option<Range<u32>>>,
     pub(crate) codes: Vec<u32>,
+}
+
+impl Dictionary {
+    /// Number of dictionary slots, including the leading null slot.
+    pub(crate) fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    /// The label of `code`, or `None` for the null slot.
+    ///
+    /// Decoding validates every entry as UTF-8 and cuts spans from that
+    /// validated arena, so each span lands on character boundaries.
+    pub(crate) fn value(&self, code: u32) -> Option<&str> {
+        let span = self.spans.get(code as usize)?.as_ref()?;
+        match self.arena.get(span.start as usize..span.end as usize) {
+            Some(value) => Some(value),
+            None => {
+                debug_assert!(false, "series dictionary span is outside its arena");
+                None
+            }
+        }
+    }
+
+    /// All slots in dictionary order, including the leading null slot.
+    pub(crate) fn values(&self) -> impl Iterator<Item = Option<&str>> + '_ {
+        (0..self.len() as u32).map(|code| self.value(code))
+    }
+
+    /// Heap bytes retained by this dictionary, for block accounting.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.arena.len()
+            + self.spans.capacity() * size_of::<Option<Range<u32>>>()
+            + self.codes.capacity() * size_of::<u32>()
+    }
 }
 
 /// A tag dictionary for one series block. Codes are emitted in row order.
@@ -480,21 +522,23 @@ pub(crate) fn decode_dictionary(bytes: &[u8], count: usize) -> Result<Dictionary
         count <= cursor.remaining(),
         "dictionary code count exceeds payload",
     )?;
-    let values = decode_dictionary_values(dictionary, count)?;
+    let mut dictionary = decode_dictionary_values(dictionary, count)?;
     let mut codes = Vec::with_capacity(count);
     for _ in 0..count {
         let code = cursor.varint()?;
         require(
-            code < values.len() as u64 && code <= u32::MAX as u64,
+            code < dictionary.len() as u64 && code <= u32::MAX as u64,
             "invalid dictionary code",
         )?;
         codes.push(code as u32);
     }
     cursor.end()?;
-    Ok(Dictionary { values, codes })
+    dictionary.codes = codes;
+    Ok(dictionary)
 }
 
-fn decode_dictionary_values(bytes: &[u8], rows: usize) -> Result<Vec<Option<String>>> {
+/// Decodes the entries of a dictionary chunk into one arena plus their spans.
+fn decode_dictionary_values(bytes: &[u8], rows: usize) -> Result<Dictionary> {
     let mut dictionary = Cursor::new(bytes);
     let entries = dictionary.length()?;
     require(entries > 0, "invalid dictionary count")?;
@@ -505,8 +549,9 @@ fn decode_dictionary_values(bytes: &[u8], rows: usize) -> Result<Vec<Option<Stri
         string_count <= rows && string_count <= dictionary.remaining() / (1 + size_of::<u64>()),
         "invalid dictionary count",
     )?;
-    let mut values = Vec::with_capacity(entries);
-    values.push(None);
+    let mut arena = String::new();
+    let mut spans = Vec::with_capacity(entries);
+    spans.push(None);
     let mut unique = HashSet::with_capacity(string_count);
     for _ in 0..string_count {
         require(
@@ -515,10 +560,19 @@ fn decode_dictionary_values(bytes: &[u8], rows: usize) -> Result<Vec<Option<Stri
         )?;
         let value = dictionary.string()?;
         require(unique.insert(value), "duplicate dictionary value")?;
-        values.push(Some(value.to_owned()));
+        let start = u32::try_from(arena.len())
+            .map_err(|_| invalid("series dictionary exceeds address space"))?;
+        arena.push_str(value);
+        let end = u32::try_from(arena.len())
+            .map_err(|_| invalid("series dictionary exceeds address space"))?;
+        spans.push(Some(start..end));
     }
     dictionary.end()?;
-    Ok(values)
+    Ok(Dictionary {
+        arena: arena.into_boxed_str(),
+        spans,
+        codes: Vec::new(),
+    })
 }
 
 #[cfg(test)]
@@ -538,6 +592,26 @@ mod tests {
         assert_eq!(builder.lookup.capacity(), capacity);
         assert_eq!(builder.append(capacity + 1, "new"), capacity as u32 + 1);
         assert!(builder.lookup.capacity() > capacity);
+    }
+
+    #[test]
+    fn decoded_dictionary_reads_slots_from_one_arena() {
+        let mut builder = DictionaryBuilder::default();
+        builder.append(0, "alpha");
+        builder.append(1, "");
+        builder.append(2, "λ-beta");
+        builder.append(3, "alpha");
+        let mut bytes = Vec::new();
+        builder.encode(4, &mut bytes).unwrap();
+        let decoded = decode_dictionary(&bytes, 4).unwrap();
+        // Slot zero is the null slot and is never a label.
+        assert_eq!(decoded.len(), 4);
+        assert_eq!(decoded.value(0), None);
+        assert_eq!(decoded.value(1), Some("alpha"));
+        assert_eq!(decoded.value(2), Some(""));
+        assert_eq!(decoded.value(3), Some("λ-beta"));
+        // Out-of-range slots have no label and do not panic.
+        assert_eq!(decoded.value(5), None);
     }
 
     #[test]

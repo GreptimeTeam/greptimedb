@@ -249,7 +249,10 @@ fn sparse_dictionary_reuse_preserves_null_runs_and_bounds() {
     builder.encode(7, &mut out).unwrap();
     let decoded = codec::decode_dictionary(&out, 7).unwrap();
     assert_eq!(decoded.codes, [0, 1, 0, 2, 1, 0, 0]);
-    assert_eq!(decoded.values, [None, Some("z".into()), Some("".into())]);
+    assert_eq!(
+        decoded.values().collect::<Vec<_>>(),
+        [None, Some("z"), Some("")]
+    );
 
     builder.clear();
     assert_eq!(builder.bounds().unwrap(), None);
@@ -257,7 +260,7 @@ fn sparse_dictionary_reuse_preserves_null_runs_and_bounds() {
     builder.encode(1, &mut out).unwrap();
     let decoded = codec::decode_dictionary(&out, 1).unwrap();
     assert_eq!(decoded.codes, [1]);
-    assert_eq!(decoded.values, [None, Some("a".into())]);
+    assert_eq!(decoded.values().collect::<Vec<_>>(), [None, Some("a")]);
 }
 
 #[test]
@@ -280,7 +283,7 @@ fn dictionary_offsets_survive_growth_and_repeated_values() {
     let mut bytes = Vec::new();
     builder.encode(1024, &mut bytes).unwrap();
     let decoded = codec::decode_dictionary(&bytes, 1024).unwrap();
-    assert_eq!(decoded.values.len(), 513);
+    assert_eq!(decoded.len(), 513);
     assert_eq!(decoded.codes[512], 512);
     assert_eq!(decoded.codes[1023], 1);
 }
@@ -301,8 +304,8 @@ fn integer_and_dictionary_wire() {
     let decoded = codec::decode_dictionary(&codec::encode_dictionary(&values).unwrap(), 5).unwrap();
     assert_eq!(decoded.codes, [0, 1, 2, 0, 2]);
     assert_eq!(
-        decoded.values,
-        [None, Some(String::new()), Some("a".into())]
+        decoded.values().collect::<Vec<_>>(),
+        [None, Some(""), Some("a")]
     );
     let mut bytes = codec::encode_dictionary(&values).unwrap();
     *bytes.last_mut().unwrap() = 127;

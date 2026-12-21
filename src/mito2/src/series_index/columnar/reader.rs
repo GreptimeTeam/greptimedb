@@ -427,9 +427,7 @@ impl MergeBlock {
                             return Arc::new(StringArray::new_null(rows));
                         };
                         Arc::new(StringArray::from_iter(
-                            dict.codes
-                                .iter()
-                                .map(|&code| dict.values[code as usize].as_deref()),
+                            dict.codes.iter().map(|&code| dict.value(code)),
                         ))
                     }
                 }
@@ -446,7 +444,7 @@ impl MergeBlock {
     /// The sparse key omits nulls but includes empty strings.
     pub(crate) fn labels(&self, row: usize) -> impl Iterator<Item = (u32, &str)> {
         self.tags.iter().filter_map(move |(tag, dict)| {
-            let label = dict.values[dict.codes[row] as usize].as_deref()?;
+            let label = dict.value(dict.codes[row])?;
             Some((tag.column_id, label))
         })
     }
@@ -771,16 +769,7 @@ impl Decoded {
     pub(crate) fn retained_size(&self) -> usize {
         let data = match self {
             Self::Integers(values) => values.capacity() * size_of::<u64>(),
-            Self::Strings(dictionary) => {
-                dictionary.codes.capacity() * size_of::<u32>()
-                    + dictionary.values.capacity() * size_of::<Option<String>>()
-                    + dictionary
-                        .values
-                        .iter()
-                        .flatten()
-                        .map(String::capacity)
-                        .sum::<usize>()
-            }
+            Self::Strings(dictionary) => dictionary.retained_bytes(),
             Self::Table(..) | Self::Null(_) => 0,
         };
         size_of::<Self>() + data
@@ -791,12 +780,7 @@ impl Decoded {
             Self::Integers(_) => 8,
             Self::Table(_, _) => 4,
             Self::Null(_) => 5,
-            Self::Strings(dict) => {
-                dict.values[dict.codes[index] as usize]
-                    .as_ref()
-                    .map_or(0, String::len)
-                    + 5
-            }
+            Self::Strings(dict) => dict.value(dict.codes[index]).map_or(0, str::len) + 5,
         }
     }
 
@@ -806,9 +790,7 @@ impl Decoded {
                 selected.iter().map(|&i| values[i]),
             )),
             Self::Strings(dict) => Arc::new(StringArray::from_iter(
-                selected
-                    .iter()
-                    .map(|&i| dict.values[dict.codes[i] as usize].as_deref()),
+                selected.iter().map(|&i| dict.value(dict.codes[i])),
             )),
             Self::Table(value, _) => Arc::new(UInt32Array::from(vec![*value; selected.len()])),
             Self::Null(_) => Arc::new(StringArray::from(vec![None::<&str>; selected.len()])),
@@ -816,9 +798,7 @@ impl Decoded {
     }
     fn filter(&self, filter: &SimpleFilterEvaluator, selected: &mut Vec<usize>) -> Result<()> {
         if let Self::Strings(dict) = self {
-            let values: ArrayRef = Arc::new(StringArray::from_iter(
-                dict.values.iter().map(|v| v.as_deref()),
-            ));
+            let values: ArrayRef = Arc::new(StringArray::from_iter(dict.values()));
             let mask = filter.evaluate_array(&values).context(RecordBatchSnafu)?;
             selected.retain(|&i| mask.value(dict.codes[i] as usize));
         } else {
@@ -1057,24 +1037,38 @@ fn decode_column_bytes(
         Ok(Decoded::Integers(values))
     } else {
         let dictionary = codec::decode_dictionary(&bytes, rows)?;
+        // One pass over the codes verifies the stored null count and records
+        // which entries appear. The bounds check then compares each distinct
+        // label once instead of rescanning every row, and skips the entries that
+        // no row references.
+        let mut used = vec![false; dictionary.len()];
+        let mut nulls = 0usize;
+        for &code in &dictionary.codes {
+            let Some(seen) = used.get_mut(code as usize) else {
+                return Err(invalid("invalid dictionary code"));
+            };
+            *seen = true;
+            nulls += usize::from(code == 0);
+        }
         require(
-            dictionary.codes.iter().filter(|&&code| code == 0).count()
-                == column.null_count as usize,
+            nulls == column.null_count as usize,
             "series dictionary null count mismatch",
         )?;
         if let Some((lower, upper)) = &column.bounds {
-            let min = dictionary
-                .codes
-                .iter()
-                .filter_map(|&code| dictionary.values[code as usize].as_ref())
-                .min();
-            let max = dictionary
-                .codes
-                .iter()
-                .filter_map(|&code| dictionary.values[code as usize].as_ref())
-                .max();
+            let mut min: Option<&str> = None;
+            let mut max: Option<&str> = None;
+            for (code, referenced) in used.iter().enumerate() {
+                if !referenced {
+                    continue;
+                }
+                let Some(value) = dictionary.value(code as u32) else {
+                    continue;
+                };
+                min = Some(min.map_or(value, |current| current.min(value)));
+                max = Some(max.map_or(value, |current| current.max(value)));
+            }
             require(
-                Some((lower, upper)) == min.zip(max),
+                Some((lower.as_str(), upper.as_str())) == min.zip(max),
                 "series dictionary bounds mismatch",
             )?;
         }
@@ -1578,5 +1572,116 @@ impl super::writer::EncodedSeries {
             )
             .map_err(|e| invalid(e.to_string()))?;
         Ok(key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::series_index::columnar::codec::{Compression, put_u64, put_varint};
+
+    /// Encodes a dictionary chunk with explicit slots and row codes, so a test can
+    /// keep slots that no row references.
+    fn encode_chunk(slots: &[Option<&str>], codes: &[u32]) -> Vec<u8> {
+        let mut entries = Vec::new();
+        for slot in slots {
+            match slot {
+                Some(value) => {
+                    entries.push(1);
+                    put_u64(&mut entries, value.len() as u64);
+                    entries.extend_from_slice(value.as_bytes());
+                }
+                None => entries.push(0),
+            }
+        }
+        let mut chunk = Vec::new();
+        // The length covers the entry count plus the null slot and entries.
+        put_varint(&mut chunk, (size_of::<u64>() + entries.len()) as u64);
+        put_u64(&mut chunk, slots.len() as u64);
+        chunk.extend_from_slice(&entries);
+        for &code in codes {
+            put_varint(&mut chunk, u64::from(code));
+        }
+        chunk
+    }
+
+    fn decode(
+        slots: &[Option<&str>],
+        codes: &[u32],
+        null_count: u32,
+        bounds: Option<(&str, &str)>,
+    ) -> Result<Decoded> {
+        let chunk = encode_chunk(slots, codes);
+        let (payload, stored) =
+            metadata::pack(&chunk, 0, codec::DICTIONARY, Compression::None, 1, false)?;
+        let column = Column {
+            name: Arc::from("tag_0"),
+            ordinal: Some(1),
+            payload,
+            null_count,
+            bounds: bounds.map(|(lower, upper)| (lower.to_string(), upper.to_string())),
+        };
+        decode_column_bytes(&column, codes.len(), 0, 0, &stored)
+    }
+
+    #[test]
+    fn dictionary_validation_accepts_referenced_entries() {
+        let decoded = decode(
+            &[None, Some("a"), Some("zzz")],
+            &[1, 2, 1],
+            0,
+            Some(("a", "zzz")),
+        )
+        .unwrap();
+        let Decoded::Strings(dictionary) = decoded else {
+            panic!("expected a decoded dictionary");
+        };
+        assert_eq!(
+            dictionary.values().collect::<Vec<_>>(),
+            [None, Some("a"), Some("zzz")]
+        );
+    }
+
+    #[test]
+    fn dictionary_validation_ignores_unreferenced_entries() {
+        // "zzz" is never selected, so it must not widen the stored bounds.
+        let decoded = decode(
+            &[None, Some("a"), Some("zzz")],
+            &[1, 1],
+            0,
+            Some(("a", "a")),
+        )
+        .unwrap();
+        let Decoded::Strings(dictionary) = decoded else {
+            panic!("expected a decoded dictionary");
+        };
+        assert_eq!(dictionary.len(), 3);
+    }
+
+    #[test]
+    fn dictionary_validation_rejects_wrong_null_count() {
+        let error = decode(&[None, Some("a")], &[0, 1], 0, None).unwrap_err();
+        assert!(error.to_string().contains("null count mismatch"), "{error}");
+    }
+
+    #[test]
+    fn dictionary_validation_rejects_wrong_bounds() {
+        let error = decode(
+            &[None, Some("a"), Some("zzz")],
+            &[1, 2],
+            0,
+            Some(("a", "m")),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("bounds mismatch"), "{error}");
+    }
+
+    #[test]
+    fn dictionary_validation_rejects_codes_out_of_range() {
+        let error = decode(&[None, Some("a")], &[2], 0, None).unwrap_err();
+        assert!(
+            error.to_string().contains("invalid dictionary code"),
+            "{error}"
+        );
     }
 }
