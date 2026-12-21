@@ -21,6 +21,7 @@ use api::v1::value::ValueData;
 use api::v1::{
     ColumnDataType, ColumnSchema, Row, RowInsertRequest, RowInsertRequests, Rows, SemanticType,
 };
+use axum::Router;
 use common_base::Plugins;
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
 use common_error::ext::ErrorExt;
@@ -59,7 +60,8 @@ use store_api::region_engine::RawLabelSource;
 use table::table::scan::SeriesScanExec;
 
 use super::test_util::{
-    both_instances_cases, check_unordered_output_stream, distributed, standalone,
+    PromRangeQuery, both_instances_cases, check_unordered_output_stream, distributed,
+    prometheus_http_app, promql_range_series, rollup_cache_options, standalone,
 };
 use crate::cluster::GreptimeDbClusterBuilder;
 use crate::standalone::GreptimeDbStandaloneBuilder;
@@ -22473,6 +22475,7 @@ async fn narthex_native_histograms_match_parquet() {
 /// the step is odd, so a window that rounded its bounds to a wall-clock bucket would move every
 /// timestamp instead of agreeing by luck.
 const DIFFERENTIAL_TABLE: &str = "window_diff";
+const DIFFERENTIAL_OTHER_TABLE: &str = "window_diff_other";
 const DIFFERENTIAL_START_MS: i64 = 1_700_000_000_000;
 const DIFFERENTIAL_STEP_MS: i64 = 7_000;
 /// Grid indices `0..DIFFERENTIAL_POINTS`, so the statement spans `40 * 7s = 280s`.
@@ -22484,7 +22487,8 @@ const DIFFERENTIAL_RANGE: &str = "60s";
 const DIFFERENTIAL_RANGE_MS: i64 = 60_000;
 
 const DIFFERENTIAL_CREATE: &str = "CREATE TABLE window_diff_phy (ts TIMESTAMP TIME INDEX, val DOUBLE) ENGINE=metric WITH ('physical_metric_table' = 'true'); \
-     CREATE TABLE window_diff (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)) ENGINE=metric WITH ('on_physical_table' = 'window_diff_phy')";
+     CREATE TABLE window_diff (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)) ENGINE=metric WITH ('on_physical_table' = 'window_diff_phy'); \
+     CREATE TABLE window_diff_other (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)) ENGINE=mito";
 
 fn differential_timestamp(index: usize) -> i64 {
     DIFFERENTIAL_START_MS + index as i64 * DIFFERENTIAL_STEP_MS
@@ -22531,13 +22535,29 @@ fn differential_samples() -> Vec<(&'static str, i64, f64)> {
     samples
 }
 
-fn differential_insert() -> String {
-    let rows = differential_samples()
+/// The samples of [`DIFFERENTIAL_OTHER_TABLE`]: one complete series on host `a`, which
+/// [`DIFFERENTIAL_TABLE`] also carries, so a vector match across the two tables has a partner at
+/// every grid point, and one sample per grid point, so a binary across the two tables has a source
+/// with no holes of its own.
+fn differential_other_samples() -> Vec<(&'static str, i64, f64)> {
+    (0..DIFFERENTIAL_POINTS)
+        .map(|index| {
+            (
+                "a",
+                differential_timestamp(index),
+                10.0 + 5.0 * index as f64,
+            )
+        })
+        .collect()
+}
+
+fn differential_insert(table: &str, samples: Vec<(&'static str, i64, f64)>) -> String {
+    let rows = samples
         .into_iter()
         .map(|(host, timestamp, value)| format!("('{host}', {timestamp}, {value})"))
         .collect::<Vec<_>>()
         .join(", ");
-    format!("INSERT INTO {DIFFERENTIAL_TABLE} (host, ts, val) VALUES {rows}")
+    format!("INSERT INTO {table} (host, ts, val) VALUES {rows}")
 }
 
 /// The statement `query` builds over the whole differential grid, as a query builds it.
@@ -22575,30 +22595,56 @@ fn differential_window(query: &str, first: usize, last: usize) -> QueryStatement
     QueryStatement::Promql(window, None)
 }
 
-/// A shape the window allowlist admits, and what a row of its answer is named by.
+/// A shape the windowed split has to preserve, and what a row of its answer is named by.
 #[derive(Clone, Copy, Debug)]
 enum DifferentialShape {
     /// The bare selector `window_diff`.
     Selector,
     /// `rate(window_diff[60s])`.
     Rate,
+    /// `increase(window_diff[60s])`, a second range function.
+    Increase,
+    /// `avg_over_time(window_diff[60s])`, an over-time function.
+    AvgOverTime,
     /// `sum(rate(window_diff[60s]))`, the aggregate over the range function.
     SumRate,
     /// `sum(window_diff)`, the aggregate over a bare selector.
     SumSelector,
+    /// `avg(rate(window_diff[60s]))`, a second aggregate over the range function.
+    AvgRate,
+    /// `sum(rate(window_diff[60s]))*60`, a scalar composed over the aggregate.
+    ScaledSumRate,
+    /// `abs(rate(window_diff[60s]))`, a pointwise function over the range function.
+    AbsRate,
+    /// `sum(rate(window_diff[60s])) + sum(rate(window_diff_other[60s]))`, a binary over two tables.
+    MultiSourceBinary,
+    /// `rate(window_diff[60s]) + on(host) group_left() rate(window_diff_other[60s])`, a grouped
+    /// vector match across two tables.
+    VectorMatching,
 }
 
 impl DifferentialShape {
     /// What names a row of this shape's answer, in the sense of [`native_rows`].
     ///
-    /// The first two shapes keep their hosts, so a row is its `host`. The aggregate without a
-    /// grouping clause folds every host away, so there is no `host` label to read and a row is
-    /// whatever label columns the route leaves - all of them, `None` says - and not a name this
-    /// test gets to assume.
+    /// The selector, the range and over-time functions, the pointwise function and the grouped
+    /// vector match keep their hosts, so a row is its `host`. The aggregates without a grouping
+    /// clause fold every host away, and the scalar and folded-binary compositions carry the
+    /// aggregate's label set, so there is no `host` label to read and a row is whatever label
+    /// columns the route leaves - all of them, `None` says - and not a name this test gets to
+    /// assume.
     fn row_label(self) -> Option<&'static str> {
         match self {
-            Self::Selector | Self::Rate => Some("host"),
-            Self::SumSelector | Self::SumRate => None,
+            Self::Selector
+            | Self::Rate
+            | Self::Increase
+            | Self::AvgOverTime
+            | Self::AbsRate
+            | Self::VectorMatching => Some("host"),
+            Self::SumSelector
+            | Self::SumRate
+            | Self::AvgRate
+            | Self::ScaledSumRate
+            | Self::MultiSourceBinary => None,
         }
     }
 }
@@ -22700,25 +22746,45 @@ async fn windowed_promql_evaluation_matches_full_range_evaluation() {
     let instance = standalone.fe_instance().clone();
     execute_all(
         &instance,
-        &format!("{DIFFERENTIAL_CREATE}; {}", differential_insert()),
+        &format!(
+            "{DIFFERENTIAL_CREATE}; {}; {}",
+            differential_insert(DIFFERENTIAL_TABLE, differential_samples()),
+            differential_insert(DIFFERENTIAL_OTHER_TABLE, differential_other_samples())
+        ),
         QueryContext::arc(),
     )
     .await;
 
-    // A bare selector, a range function, and the `sum` of each: the four shapes the v1 allowlist
-    // admits. Each runs on both routes, and each route is checked against itself only - the
-    // comparison is full range versus the windows of the same route, never one route against the
-    // other.
+    // A bare selector, range and over-time functions, aggregates, a scalar composition, a
+    // pointwise function, a binary across two tables and a grouped vector match across two tables.
+    // Each runs on both routes, and each route is checked against itself only - the comparison is
+    // full range versus the windows of the same route, never one route against the other.
     let range_function = format!("rate({DIFFERENTIAL_TABLE}[{DIFFERENTIAL_RANGE}])");
     let sum_of_range_function = format!("sum({range_function})");
+    let increase = format!("increase({DIFFERENTIAL_TABLE}[{DIFFERENTIAL_RANGE}])");
+    let avg_over_time = format!("avg_over_time({DIFFERENTIAL_TABLE}[{DIFFERENTIAL_RANGE}])");
+    let abs_of_range_function = format!("abs({range_function})");
+    let avg_of_range_function = format!("avg({range_function})");
+    let scalar_of_range_function = format!("{sum_of_range_function}*60");
+    let other_range_function = format!("rate({DIFFERENTIAL_OTHER_TABLE}[{DIFFERENTIAL_RANGE}])");
+    let multi_source_binary = format!("{sum_of_range_function} + sum({other_range_function})");
+    let vector_matching =
+        format!("{range_function} + on(host) group_left() {other_range_function}");
     for (query, shape) in [
         (DIFFERENTIAL_TABLE.to_string(), DifferentialShape::Selector),
         (range_function.clone(), DifferentialShape::Rate),
+        (increase, DifferentialShape::Increase),
+        (avg_over_time, DifferentialShape::AvgOverTime),
         (sum_of_range_function, DifferentialShape::SumRate),
         (
             format!("sum({DIFFERENTIAL_TABLE})"),
             DifferentialShape::SumSelector,
         ),
+        (avg_of_range_function, DifferentialShape::AvgRate),
+        (scalar_of_range_function, DifferentialShape::ScaledSumRate),
+        (abs_of_range_function, DifferentialShape::AbsRate),
+        (multi_source_binary, DifferentialShape::MultiSourceBinary),
+        (vector_matching, DifferentialShape::VectorMatching),
     ] {
         for native in [false, true] {
             let route = if native { "native" } else { "legacy" };
@@ -22830,28 +22896,38 @@ async fn windowed_promql_evaluation_matches_full_range_evaluation() {
                         );
                     }
                 }
-                DifferentialShape::Rate => {
-                    // `rate` answers at the split index even though the window starts there: the reset
-                    // sample and the increments before it are history the second window has to read.
+                // Compared by `full == merged` above: the split does not split a point's vector,
+                // and an aggregate folds to at most one row per point either way.
+                DifferentialShape::SumRate
+                | DifferentialShape::SumSelector
+                | DifferentialShape::AvgRate
+                | DifferentialShape::ScaledSumRate
+                | DifferentialShape::MultiSourceBinary => {}
+                // Unlike the aggregates, the vector match retains its `host` label; its
+                // rows are compared by `full == merged` above too.
+                DifferentialShape::VectorMatching => {}
+                // A range fold answers at the split index even though the second window starts
+                // there: its range reaches before its point, history the second window has to
+                // read, and it still answers through the lookback holes of the selector.
+                DifferentialShape::Rate
+                | DifferentialShape::Increase
+                | DifferentialShape::AvgOverTime
+                | DifferentialShape::AbsRate => {
                     assert!(
                         full.iter().any(|(timestamp, host, _)| host == "a"
                             && differential_index(*timestamp) == DIFFERENTIAL_SPLIT as i64),
                         "{}",
-                        what("rate did not answer at the split index")
+                        what("the range fold did not answer at the split index")
                     );
-                    // Its range still answers through the lookback holes of the selector.
                     for index in [24, 25] {
                         assert!(
                             full.iter().any(|(timestamp, host, _)| host == "a"
                                 && differential_index(*timestamp) == index),
                             "{}",
-                            what(&format!("rate at index {index}"))
+                            what(&format!("the range fold at index {index}"))
                         );
                     }
                 }
-                // Compared by `full == merged` above: the split does not split a point's vector,
-                // and an aggregate folds to at most one row per point either way.
-                DifferentialShape::SumRate | DifferentialShape::SumSelector => {}
             }
         }
     }
@@ -23197,4 +23273,342 @@ async fn native_promql_subquery_frame_placement_answers_a_plain_metric() {
     let hosts_legacy =
         native_result_rows(native_tql_output(&instance, &hosts_sql, false).await).await;
     assert_eq!(hosts_rows, hosts_legacy, "{hosts_sql}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The rollup cache over the widened shapes.
+//
+// The window split admits every expression shape that evaluates one grid point at a time; the
+// frontend's rollup cache is what asks for those windows. It keeps one value per request shape
+// and grid phase, holding the contiguous span of output points that shape's reads filled, and
+// serves a request from it only from the request's first point on. The differentials below drive
+// a cache-enabled instance through the Prometheus range endpoint and compare every request the
+// cache serves with the same request bypassed (`nocache=1`), which runs the original plan over
+// the whole span: a shape is covered when the cache answers the rows the original plan answers,
+// not when it agrees with itself.
+// ---------------------------------------------------------------------------------------------
+
+const ROLLUP_CACHE_TABLE: &str = "rollup_cache_shapes";
+const ROLLUP_CACHE_SECOND_TABLE: &str = "rollup_cache_second";
+/// The differential grid: one point a minute for an hour and a half, starting on a minute bound.
+const ROLLUP_CACHE_START_MS: i64 = 1_700_000_400_000;
+const ROLLUP_CACHE_STEP_MS: i64 = 60_000;
+const ROLLUP_CACHE_POINTS: usize = 90;
+const ROLLUP_CACHE_RANGE: &str = "5m";
+/// The step and the lookback the endpoint states, in seconds; both are part of the cache key.
+const ROLLUP_CACHE_STEP: &str = "60";
+const ROLLUP_CACHE_LOOKBACK: &str = "300";
+/// Half a step: a request moved by it reads the same wall clock span on another grid phase.
+const ROLLUP_CACHE_PHASE_SHIFT_MS: i64 = 30_000;
+
+fn rollup_cache_timestamp(index: usize) -> i64 {
+    ROLLUP_CACHE_START_MS + index as i64 * ROLLUP_CACHE_STEP_MS
+}
+
+/// The `start` and `end` parameters of a request over the grid indices `[first, last)`, in the
+/// seconds the Prometheus endpoint states.
+fn rollup_cache_span(first: usize, last: usize) -> (String, String) {
+    rollup_cache_span_at(first, last, 0)
+}
+
+/// [`rollup_cache_span`] moved `offset_ms` later, which is another evaluation grid of the same
+/// wall clock span.
+fn rollup_cache_span_at(first: usize, last: usize, offset_ms: i64) -> (String, String) {
+    (
+        ((rollup_cache_timestamp(first) + offset_ms) / 1000).to_string(),
+        ((rollup_cache_timestamp(last - 1) + offset_ms) / 1000).to_string(),
+    )
+}
+
+/// A request over the span [`rollup_cache_span`] states, at the differential step and lookback.
+fn rollup_cache_range<'a>(query: &'a str, start: &'a str, end: &'a str) -> PromRangeQuery<'a> {
+    PromRangeQuery::new(query, start, end, ROLLUP_CACHE_STEP, ROLLUP_CACHE_LOOKBACK)
+}
+
+/// The samples of [`ROLLUP_CACHE_TABLE`]: three series over the differential grid.
+///
+/// - `a` is a counter with a hole from index 28 to index 49: twenty-one minutes without a sample,
+///   longer than the range it folds, so the answer holds points the series is missing at while
+///   `rate` still answers on both sides of the hole.
+/// - `b` samples from index 25 on, so a request over the first part of the grid names one series
+///   fewer than one over the rest.
+/// - `c` samples the range edge of index 20: exactly at `t20 - 5m`, which `rate(c[5m])` leaves
+///   out, one millisecond inside it, and at `t20` itself.
+fn rollup_cache_samples() -> Vec<(&'static str, i64, f64)> {
+    let mut samples = Vec::new();
+    for index in 0..ROLLUP_CACHE_POINTS {
+        let timestamp = rollup_cache_timestamp(index);
+        if !(28..=49).contains(&index) {
+            samples.push(("a", timestamp, 100.0 + 7.0 * index as f64));
+        }
+        if index >= 25 {
+            samples.push(("b", timestamp, 1000.0 + 3.0 * (index - 25) as f64));
+        }
+    }
+    let edge = rollup_cache_timestamp(20) - 300_000;
+    samples.push(("c", edge, 1.0));
+    samples.push(("c", edge + 1, 2.0));
+    samples.push(("c", rollup_cache_timestamp(20), 7.0));
+    samples.sort_by_key(|(_, timestamp, _)| *timestamp);
+    samples
+}
+
+fn rollup_cache_setup() -> String {
+    let rows = rollup_cache_samples()
+        .into_iter()
+        .map(|(host, timestamp, value)| format!("('{host}', {timestamp}, {value})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "CREATE TABLE {ROLLUP_CACHE_TABLE} (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)); \
+         INSERT INTO {ROLLUP_CACHE_TABLE} (host, ts, val) VALUES {rows}"
+    )
+}
+
+/// The rows of a Prometheus range answer, canonicalised as `(series, timestamp, value)`.
+///
+/// A series is its sorted label set and a value is the text the endpoint answered, so the two paths
+/// agree only on the whole row, duplicates included, and never by the order the endpoint happens to
+/// return series or samples in.
+async fn rollup_cache_rows(
+    app: &Router,
+    request: &PromRangeQuery<'_>,
+) -> Vec<(String, i64, String)> {
+    let mut rows = promql_range_series(app, request)
+        .await
+        .into_iter()
+        .flat_map(|series| {
+            let labels = series.labels;
+            series
+                .samples
+                .into_iter()
+                .map(move |(timestamp, value)| (labels.clone(), timestamp, value))
+        })
+        .collect::<Vec<_>>();
+    rows.sort();
+    rows
+}
+
+/// A standalone instance with the rollup cache installed, which the differentials below drive
+/// through the Prometheus range endpoint.
+async fn rollup_cache_standalone(name: &str) -> crate::standalone::GreptimeDbStandalone {
+    GreptimeDbStandaloneBuilder::new(name)
+        .with_promql_rollup_cache(rollup_cache_options())
+        // `clamp` has no kernel on the existing route, so the shapes are compared on the native
+        // route; the cached and the bypassed requests are planned the same way either way.
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .build()
+        .await
+}
+
+/// The widened shapes end to end: every shape below is served by the rollup cache, and what it
+/// serves is the rows the original plan answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn rollup_cache_answers_the_widened_shapes_like_the_original_plan() {
+    common_telemetry::init_default_ut_logging();
+    let instance = rollup_cache_standalone("rollup_cache_shapes").await;
+    let frontend = instance.fe_instance().clone();
+    let cache = frontend
+        .promql_rollup_cache()
+        .expect("the test instance installs the cache")
+        .clone();
+    execute_all(&frontend, &rollup_cache_setup(), QueryContext::arc()).await;
+    let app = prometheus_http_app(&frontend);
+
+    let (start, end) = rollup_cache_span(0, ROLLUP_CACHE_POINTS);
+
+    for query in [
+        format!("rate({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])"),
+        format!("irate({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])"),
+        format!("increase({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])"),
+        format!("avg_over_time({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])"),
+        format!("max_over_time({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])"),
+        format!("count_over_time({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])"),
+        format!("sum(rate({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])) * 60"),
+        format!("abs(rate({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}]))"),
+        format!("clamp(irate({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}]), 0, 1)"),
+    ] {
+        let query = query.as_str();
+        let what = |served: &str| format!("{query}, {served}");
+
+        // The baseline every request below is compared with: the original plan over the whole
+        // span, which the cache never sees.
+        let bypassed = rollup_cache_rows(
+            &app,
+            &rollup_cache_range(query, &start, &end).without_cache(),
+        )
+        .await;
+        assert!(
+            !bypassed.is_empty(),
+            "{}",
+            what("the shape answered nothing")
+        );
+
+        // (i) A cold request stores the one span it read.
+        frontend.clear_promql_rollup_cache();
+        let (hits, entries) = (cache.hit_count(), cache.entry_count());
+        let cold = rollup_cache_rows(&app, &rollup_cache_range(query, &start, &end)).await;
+        assert_eq!(bypassed, cold, "{}", what("the cold fill"));
+        assert_eq!(
+            hits,
+            cache.hit_count(),
+            "{}",
+            what("a cold request served nothing")
+        );
+        assert_eq!(
+            entries + 1,
+            cache.entry_count(),
+            "{}",
+            what("the cold request did not store the span it read")
+        );
+
+        // (ii) The same request again is answered from that span.
+        let warm = rollup_cache_rows(&app, &rollup_cache_range(query, &start, &end)).await;
+        assert_eq!(bypassed, warm, "{}", what("the warm hit"));
+        assert_eq!(
+            hits + 1,
+            cache.hit_count(),
+            "{}",
+            what("the repeat was not served from memory")
+        );
+        assert_eq!(
+            entries + 1,
+            cache.entry_count(),
+            "{}",
+            what("a hit stored another entry")
+        );
+    }
+}
+
+/// One value grows at its end: a request that starts inside the resident span is answered from its
+/// prefix and reads only the new suffix, and the two join into the answer the original plan gives.
+/// A request on another grid phase is another value, not a hit.
+#[tokio::test(flavor = "multi_thread")]
+async fn rollup_cache_serves_a_sliding_request_like_the_original_plan() {
+    common_telemetry::init_default_ut_logging();
+    let instance = rollup_cache_standalone("rollup_cache_sliding").await;
+    let frontend = instance.fe_instance().clone();
+    let cache = frontend
+        .promql_rollup_cache()
+        .expect("the test instance installs the cache")
+        .clone();
+    let setup = rollup_cache_setup();
+    execute_all(&frontend, &setup, QueryContext::arc()).await;
+    execute_all(
+        &frontend,
+        &setup.replace(ROLLUP_CACHE_TABLE, ROLLUP_CACHE_SECOND_TABLE),
+        QueryContext::arc(),
+    )
+    .await;
+    let app = prometheus_http_app(&frontend);
+
+    let query = format!(
+        "avg(avg_over_time({ROLLUP_CACHE_TABLE}[{ROLLUP_CACHE_RANGE}])) + \
+         max(max_over_time({ROLLUP_CACHE_SECOND_TABLE}[{ROLLUP_CACHE_RANGE}]))"
+    );
+    let query = query.as_str();
+    // The cold span, the span the request slides to, the union of the two, and the slide again on
+    // a grid half a step later.
+    let (start, end) = rollup_cache_span(20, 80);
+    let (slide_start, slide_end) = rollup_cache_span(50, ROLLUP_CACHE_POINTS);
+    let (grown_start, grown_end) = rollup_cache_span(20, ROLLUP_CACHE_POINTS);
+    let (phase_start, phase_end) =
+        rollup_cache_span_at(50, ROLLUP_CACHE_POINTS, ROLLUP_CACHE_PHASE_SHIFT_MS);
+
+    // (1) Cold: the request stores the one span it read.
+    frontend.clear_promql_rollup_cache();
+    let (hits, entries) = (cache.hit_count(), cache.entry_count());
+    let uncached = rollup_cache_rows(
+        &app,
+        &rollup_cache_range(query, &start, &end).without_cache(),
+    )
+    .await;
+    assert!(!uncached.is_empty(), "the span answers rows");
+    let cold = rollup_cache_rows(&app, &rollup_cache_range(query, &start, &end)).await;
+    assert_eq!(uncached, cold, "the cold fill");
+    assert_eq!(hits, cache.hit_count(), "a cold request serves nothing");
+    assert_eq!(
+        entries + 1,
+        cache.entry_count(),
+        "the cold request stores the span it read"
+    );
+
+    // (2) The same span again: the resident value answers all of it.
+    let hits = cache.hit_count();
+    let warm = rollup_cache_rows(&app, &rollup_cache_range(query, &start, &end)).await;
+    assert_eq!(uncached, warm, "the warm hit");
+    assert_eq!(
+        hits + 1,
+        cache.hit_count(),
+        "the repeat is served from memory"
+    );
+    assert_eq!(entries + 1, cache.entry_count(), "a hit stores nothing new");
+
+    // (3) Sliding forward: the resident value answers the prefix of the request, one read covers
+    // the suffix, and what it read joins the resident span.
+    let hits = cache.hit_count();
+    let slid_uncached = rollup_cache_rows(
+        &app,
+        &rollup_cache_range(query, &slide_start, &slide_end).without_cache(),
+    )
+    .await;
+    assert!(!slid_uncached.is_empty(), "the sliding span answers rows");
+    let slid = rollup_cache_rows(&app, &rollup_cache_range(query, &slide_start, &slide_end)).await;
+    assert_eq!(slid_uncached, slid, "the sliding request");
+    assert_eq!(
+        hits + 1,
+        cache.hit_count(),
+        "the sliding request reused the resident prefix once"
+    );
+    assert_eq!(
+        entries + 1,
+        cache.entry_count(),
+        "the sliding request grew the one value"
+    );
+
+    // (4) The grown span answers a request over all of it, from its prefix and its new suffix,
+    // without a read.
+    let hits = cache.hit_count();
+    let grown_uncached = rollup_cache_rows(
+        &app,
+        &rollup_cache_range(query, &grown_start, &grown_end).without_cache(),
+    )
+    .await;
+    let grown = rollup_cache_rows(&app, &rollup_cache_range(query, &grown_start, &grown_end)).await;
+    assert_eq!(grown_uncached, grown, "the request over the grown span");
+    assert_eq!(
+        hits + 2,
+        cache.hit_count(),
+        "the grown span answered the request from both of its parts"
+    );
+    assert_eq!(entries + 1, cache.entry_count(), "a hit stores nothing new");
+
+    // (5) Another grid phase is another value: the same wall clock span, half a step later, hits
+    // nothing and fills an entry of its own.
+    let hits = cache.hit_count();
+    let phase_uncached = rollup_cache_rows(
+        &app,
+        &rollup_cache_range(query, &phase_start, &phase_end).without_cache(),
+    )
+    .await;
+    assert!(
+        !phase_uncached.is_empty(),
+        "the phase-shifted span answers rows"
+    );
+    let phased =
+        rollup_cache_rows(&app, &rollup_cache_range(query, &phase_start, &phase_end)).await;
+    assert_eq!(phase_uncached, phased, "the phase-shifted request");
+    assert_eq!(
+        hits,
+        cache.hit_count(),
+        "the phase-shifted request hit nothing"
+    );
+    assert_eq!(
+        entries + 2,
+        cache.entry_count(),
+        "the phase-shifted request filled an entry of its own"
+    );
 }
