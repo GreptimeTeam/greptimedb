@@ -339,12 +339,15 @@ const INDEX_BUCKET_SECONDS: i64 = 5 * 24 * 60 * 60;
 const REMOTE_MERGE_BUDGET_MARGIN: Duration = Duration::from_secs(60);
 const REMOTE_MERGE_BUDGET_MAX: Duration = Duration::from_secs(60 * 60);
 
-/// Returns the bucket containing the whole inclusive file range.
-fn index_bucket(file: &FileHandle) -> Option<i64> {
-    let (first, last) = file.time_range();
-    let first = first.split().0.div_euclid(INDEX_BUCKET_SECONDS);
-    let last = last.split().0.div_euclid(INDEX_BUCKET_SECONDS);
-    (first == last).then_some(first)
+/// Returns the bucket containing the file start. Memtable partitions wider than
+/// a bucket flush files that extend into later buckets; grouping them by start
+/// keeps them mergeable.
+fn index_bucket(file: &FileHandle) -> i64 {
+    file.time_range()
+        .0
+        .split()
+        .0
+        .div_euclid(INDEX_BUCKET_SECONDS)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -380,7 +383,7 @@ fn pick_index_merge<'a>(
     after: Option<MergeRank>,
 ) -> Result<Option<(MergeRank, [FileHandle; MERGE_FAN_IN])>> {
     let mut files = files
-        .filter_map(|file| index_bucket(file).map(|bucket| (bucket, file)))
+        .map(|file| (index_bucket(file), file))
         .collect::<Vec<_>>();
     files.sort_unstable_by_key(|(bucket, file)| (*bucket, file.size(), file.meta_ref().file_id));
     // Retries need all groups, including those interleaved in size order.
@@ -2027,26 +2030,23 @@ mod tests {
         );
         let mut files = (1..=4).map(|id| file(id, -1, -1)).collect::<Vec<_>>();
         files.extend((5..=8).map(|id| file(id, bucket, bucket + 1)));
+        // A file wider than a bucket stays mergeable within its start bucket.
         files.push(file(0, -1, bucket));
-        let (first, inputs) = pick_index_merge(files.iter(), None, None).unwrap().unwrap();
-        assert_eq!(
-            inputs.map(|file| file.meta_ref().file_id.as_bytes()[0]),
-            [1, 2, 3, 4]
-        );
-        let (second, inputs) = pick_index_merge(files.iter(), None, Some(first))
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            inputs.map(|file| file.meta_ref().file_id.as_bytes()[0]),
-            [5, 6, 7, 8]
-        );
-        assert!(
-            pick_index_merge(files.iter(), None, Some(second))
+        let pick = |after| {
+            pick_index_merge(files.iter(), None, after)
                 .unwrap()
                 .unwrap()
-                .0
-                == first
-        );
+        };
+        let ids = |inputs: [FileHandle; MERGE_FAN_IN]| {
+            inputs.map(|file| file.meta_ref().file_id.as_bytes()[0])
+        };
+        let (first, inputs) = pick(None);
+        assert_eq!(ids(inputs), [0, 1, 2, 3]);
+        let (second, inputs) = pick(Some(first));
+        assert_eq!(ids(inputs), [1, 2, 3, 4]);
+        let (third, inputs) = pick(Some(second));
+        assert_eq!(ids(inputs), [5, 6, 7, 8]);
+        assert!(pick(Some(third)).0 == first);
     }
 
     #[tokio::test]
