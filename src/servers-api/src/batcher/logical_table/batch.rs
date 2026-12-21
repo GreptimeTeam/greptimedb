@@ -966,6 +966,8 @@ mod tests {
         use partition::expr::col;
         use partition::multi_dim::MultiDimPartitionRule;
 
+        use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
+
         use super::{HashSet, TsidHash, batch_convert};
 
         let logical_batch = RecordBatch::try_new(
@@ -1047,6 +1049,15 @@ mod tests {
         .unwrap();
         assert!(expected.column_by_name("host").is_some());
         assert!(expected.column_by_name("zone").is_none());
+        assert_eq!(
+            expected
+                .column_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .unwrap(),
+            &UInt32Array::from(vec![2048, 2048])
+        );
         for (index, (region_id, version, batch)) in writes.into_iter().enumerate() {
             assert_eq!(region_id, RegionId::new(1024, index as u32 + 1));
             assert_eq!(version, Some(7 + index as u64));
