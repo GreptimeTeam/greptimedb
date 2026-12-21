@@ -2157,14 +2157,11 @@ impl PrometheusHandler for Instance {
         &self,
         query_ctx: &QueryContextRef,
     ) -> server_error::Result<bool> {
-        query::promql::planner::native_promql_resolved(
-            query_ctx,
-            self.query_engine
-                .engine_state()
-                .experimental_native_promql(),
-        )
-        .map_err(BoxedError::new)
-        .context(ExecuteQuerySnafu)
+        // A discovery statement takes the native route when no option is stated, regardless of the
+        // engine-wide default; an explicit `false` still keeps the per-metric route.
+        query::promql::planner::native_promql_resolved(query_ctx, true)
+            .map_err(BoxedError::new)
+            .context(ExecuteQuerySnafu)
     }
 
     async fn check_query_permission(
@@ -8442,8 +8439,8 @@ mod tests {
         .context(BuildFrontendSnafu)
     }
 
-    /// The planner a statement will be planned on is what the query states over the engine-wide
-    /// default - the same resolution planning and discovery scoping read.
+    /// A discovery statement is planned natively unless the query explicitly states `false`; the
+    /// engine default never turns automatic discovery off.
     #[tokio::test]
     async fn test_uses_fused_series_planner_follows_the_stated_value_and_the_default()
     -> TestResult<()> {
@@ -8451,14 +8448,29 @@ mod tests {
         let ctx = test_query_ctx(1);
         assert!(instance.uses_fused_series_planner(&ctx).await.unwrap());
 
-        // A session `SET` states the option without any request hint.
+        // With the engine default off, nothing stated still takes the Auto route.
         let instance = test_instance_with_native_promql_default(false).await?;
         let ctx = test_query_ctx(1);
+        assert!(instance.uses_fused_series_planner(&ctx).await.unwrap());
+
+        // A session `SET` states the option without any request hint.
+        let mut ctx = test_query_ctx(1);
         ctx.configuration_parameter()
             .set_query_option(NATIVE_PROMQL_OPTION, "true")
             .unwrap();
         assert!(ctx.extension(NATIVE_PROMQL_OPTION).is_none());
         assert!(instance.uses_fused_series_planner(&ctx).await.unwrap());
+
+        // An explicit `false`, from the request or a session `SET`, keeps per-metric evaluation.
+        Arc::make_mut(&mut ctx)
+            .set_extension(NATIVE_PROMQL_OPTION.to_string(), "false".to_string());
+        assert!(!instance.uses_fused_series_planner(&ctx).await.unwrap());
+
+        let mut ctx = test_query_ctx(1);
+        ctx.configuration_parameter()
+            .set_query_option(NATIVE_PROMQL_OPTION, "false")
+            .unwrap();
+        assert!(!instance.uses_fused_series_planner(&ctx).await.unwrap());
 
         Ok(())
     }

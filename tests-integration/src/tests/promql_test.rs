@@ -16190,11 +16190,7 @@ async fn native_promql_columnar_memtable_float64_matches_legacy(#[case] flush_fi
         (120_000, "b".to_string(), 80.0),
     ];
     let sql = format!("TQL EVAL (120, 120, '1m') sum_over_time({TABLE}[2m])");
-    // Compare both routes while the unindexed rows are still in memory.
-    observer.clear();
-    let legacy_rows = native_result_rows(native_tql_output(&instance, &sql, false).await).await;
-    assert_eq!(legacy_rows, expected, "{stage}: existing plan must answer");
-    assert!(observer.fused().is_none(), "{stage}: legacy must not fuse");
+    // The fused route answers the rows still in memory, with or without a preceding indexed SST.
     observer.clear();
     let native_rows = native_result_rows(native_tql_output(&instance, &sql, true).await).await;
     // Drained first, so the counter below describes execution, not planning; `take` requires the
@@ -16215,8 +16211,8 @@ async fn native_promql_columnar_memtable_float64_matches_legacy(#[case] flush_fi
     assert_eq!(output_values, 2, "{stage}: two values, one per series");
 }
 
-/// A query over the first indexed SST and a second source without its index returns both series on
-/// the fused route without a legacy query on Narthex.
+/// A query over the first indexed SST and a second source answers both series on the fused route;
+/// a persisted second SST whose series index is missing fails instead of reading sample fallback.
 #[rstest]
 #[case::partial_memtable("partial_memtable", false)]
 #[case::partial_sst("partial_sst", true)]
@@ -16229,7 +16225,7 @@ async fn native_promql_columnar_partial_index_float64_matches_legacy(
     const PHYSICAL: &str = "native_columnar_partial_phy";
     const TABLE: &str = "native_columnar_partial";
     let mito_config = mito2::config::MitoConfig {
-        // Keep background repair out of the fallback assertion.
+        // Keep background repair out of the missing-index assertion.
         experimental_series_index_maintenance_interval: Duration::from_secs(3600),
         ..Default::default()
     };
@@ -16239,11 +16235,6 @@ async fn native_promql_columnar_partial_index_float64_matches_legacy(
     )
     .await;
     let instance = standalone.fe_instance().clone();
-    let flush = if flush {
-        format!("ADMIN FLUSH_TABLE('{PHYSICAL}');")
-    } else {
-        String::new()
-    };
     execute_all(
         &instance,
         &format!(
@@ -16252,24 +16243,43 @@ async fn native_promql_columnar_partial_index_float64_matches_legacy(
              CREATE TABLE {TABLE} (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, PRIMARY KEY (host)) \
              ENGINE=metric WITH ('on_physical_table' = '{PHYSICAL}'); \
              INSERT INTO {TABLE} (host, ts, val) VALUES ('a', 60000, 10), ('b', 60000, 20); \
-             {flush} \
+             ADMIN FLUSH_TABLE('{PHYSICAL}'); \
              INSERT INTO {TABLE} (host, ts, val) VALUES ('a', 120000, 30), ('b', 120000, 60);"
         ),
         QueryContext::arc(),
     )
     .await;
+    if flush {
+        let (_, previous) = narthex_index_parts(&standalone, PHYSICAL).await;
+        assert!(!previous.is_empty());
+        execute_all(
+            &instance,
+            &format!("ADMIN FLUSH_TABLE('{PHYSICAL}');"),
+            QueryContext::arc(),
+        )
+        .await;
+        let (store, paths) = narthex_index_parts(&standalone, PHYSICAL).await;
+        let added = paths.difference(&previous).collect::<Vec<_>>();
+        assert!(!added.is_empty());
+        for path in added {
+            store.delete(path).await.unwrap();
+        }
+    }
     // Both samples of each series fall in the 2m window: 10 + 30 and 20 + 60.
     let expected = vec![
         (120_000, "a".to_string(), 40.0),
         (120_000, "b".to_string(), 80.0),
     ];
     let sql = format!("TQL EVAL (120, 120, '1m') sum_over_time({TABLE}[2m])");
-    // Compare both routes while the unindexed rows are still in memory.
     observer.clear();
-    let legacy_rows = native_result_rows(native_tql_output(&instance, &sql, false).await).await;
-    assert_eq!(legacy_rows, expected, "{stage}: existing plan must answer");
-    assert!(observer.fused().is_none(), "{stage}: legacy must not fuse");
-    observer.clear();
+    if flush {
+        let error = native_tql_error(&instance, &sql, true).await;
+        assert!(
+            !error.starts_with("the query answered"),
+            "{stage}: persisted samples without a series index must not be read: {error}"
+        );
+        return;
+    }
     let native_rows = native_result_rows(native_tql_output(&instance, &sql, true).await).await;
     // Drained first, so the counter below describes execution, not planning; `take` requires the
     // fused node to have run.
@@ -16289,7 +16299,7 @@ async fn native_promql_columnar_partial_index_float64_matches_legacy(
     assert_eq!(output_values, 2, "{stage}: two values, one per series");
 }
 
-/// Collects series parts so the fallback cases can remove the index for a specific flush.
+/// Collects series index parts so missing-index cases can remove the index for a specific flush.
 async fn narthex_index_parts(
     standalone: &crate::standalone::GreptimeDbStandalone,
     table_name: &str,
@@ -16317,8 +16327,8 @@ async fn narthex_index_parts(
     (store, paths)
 }
 
-/// The columnar Float64 selector discovers keys from memtables and SSTs with missing indexes; the
-/// fused route answers the expected sums without a legacy query on Narthex.
+/// The columnar Float64 selector discovers persisted series only from their authoritative series
+/// index; deleting it must fail the fused query rather than fall back to persisted samples.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_columnar_missing_index_float64_matches_legacy() {
     common_telemetry::init_default_ut_logging();
@@ -16348,33 +16358,13 @@ async fn native_promql_columnar_missing_index_float64_matches_legacy() {
     for path in paths {
         store.delete(&path).await.unwrap();
     }
-    // Both samples of each series fall in the 2m window: 10 + 30 and 20 + 60.
-    let expected = vec![
-        (120_000, "a".to_string(), 40.0),
-        (120_000, "b".to_string(), 80.0),
-    ];
     let sql = format!("TQL EVAL (120, 120, '1m') sum_over_time({TABLE}[2m])");
     observer.clear();
-    let native_rows = native_result_rows(native_tql_output(&instance, &sql, true).await).await;
-    // Drained first, so the counter below describes execution, not planning; `take` requires the
-    // fused node to have run.
-    let plan = observer.take();
-    assert_eq!(
-        native_rows, expected,
-        "fused route must answer without indexes"
+    let error = native_tql_error(&instance, &sql, true).await;
+    assert!(
+        !error.starts_with("the query answered"),
+        "fused route must not read persisted samples once the series index is gone: {error}"
     );
-    let output_values = fused_metric_set(&plan)
-        .iter()
-        .filter_map(|metric| match metric.value() {
-            datafusion::physical_plan::metrics::MetricValue::Count { name, count }
-                if name.as_ref() == "native.root.output_values" =>
-            {
-                Some(count.value())
-            }
-            _ => None,
-        })
-        .sum::<usize>();
-    assert_eq!(output_values, 2, "two values, one per series");
 }
 
 /// One row of a native or legacy answer as (time, host, value): the host is empty for an unlabelled

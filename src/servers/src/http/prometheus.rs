@@ -743,24 +743,29 @@ async fn evaluate_promql_query(
     query_ctx: QueryContextRef,
     endpoint: QueryEndpoint,
 ) -> PrometheusJsonResponse {
-    let discovery =
-        try_call_return_response!(find_metric_name_not_equal_matchers(prom_query.expr()));
-    let Some(discovery) = discovery else {
+    let Some(pending) = find_metric_name_not_equal_matchers_pending(prom_query.expr()) else {
         return endpoint.evaluate(handler, prom_query, query_ctx).await;
     };
-    debug!("Find metric name matchers: {:?}", discovery.name_matchers);
+    debug!("Find metric name matchers: {:?}", pending.name_matchers);
 
     try_call_return_response!(handler.check_query_permission(&[], &query_ctx).await);
-    let (static_targets, unresolved_selectors) =
-        try_call_return_response!(static_promql_targets(prom_query.expr(), &query_ctx));
-    try_call_return_response!(
-        handler
-            .check_query_target_permission(static_targets, &query_ctx)
-            .await
-    );
     let fused_series_planner =
         try_call_return_response!(handler.uses_fused_series_planner(&query_ctx).await);
-    if fused_series_planner && !is_bare_selector(prom_query.expr()) {
+    let delegates_to_fused_planner = fused_series_planner && !is_bare_selector(prom_query.expr());
+    let (static_targets, unresolved_selectors) = if delegates_to_fused_planner {
+        try_call_return_response!(static_promql_targets_without_schema_validation(
+            prom_query.expr(),
+            &query_ctx
+        ))
+    } else {
+        try_call_return_response!(static_promql_targets(prom_query.expr(), &query_ctx))
+    };
+    try_call_return_response!(
+        handler
+            .check_query_target_permission(static_targets.clone(), &query_ctx)
+            .await
+    );
+    if delegates_to_fused_planner {
         return endpoint.evaluate(handler, prom_query, query_ctx).await;
     }
 
@@ -773,12 +778,25 @@ async fn evaluate_promql_query(
         return endpoint.evaluate(handler, prom_query, query_ctx).await;
     }
 
+    let discovery = try_call_return_response!(pending.resolve_schema());
+    let PermissionTableTargets::Resolved(static_targets) = static_targets else {
+        let err = InvalidQuerySnafu {
+            reason: "unresolved static table targets in metric name discovery".to_string(),
+        }
+        .build();
+        return PrometheusJsonResponse::error(err.status_code(), err.output_msg());
+    };
     let schema = discovery
         .schema
         .unwrap_or_else(|| query_ctx.current_schema());
     let metric_names = try_call_return_response!(
         handler
-            .query_metric_names(discovery.name_matchers, &schema, &query_ctx)
+            .legacy_discovery_metric_names(
+                static_targets,
+                discovery.name_matchers,
+                &schema,
+                &query_ctx,
+            )
             .await
     );
 
@@ -1760,8 +1778,25 @@ struct MetricNameDiscovery {
     schema: Option<String>,
 }
 
-/// Finds non-equality `__name__` matchers and their unambiguous schema.
-fn find_metric_name_not_equal_matchers(expr: &PromqlExpr) -> Result<Option<MetricNameDiscovery>> {
+struct PendingMetricNameDiscovery {
+    name_matchers: Vec<Matcher>,
+    selector_matchers: Vec<Matcher>,
+}
+
+impl PendingMetricNameDiscovery {
+    fn resolve_schema(self) -> Result<MetricNameDiscovery> {
+        let schema = resolve_schema_from_matchers(&self.selector_matchers)?;
+        Ok(MetricNameDiscovery {
+            name_matchers: self.name_matchers,
+            schema,
+        })
+    }
+}
+
+/// Finds non-equality `__name__` matchers, leaving schema validation to the legacy route.
+fn find_metric_name_not_equal_matchers_pending(
+    expr: &PromqlExpr,
+) -> Option<PendingMetricNameDiscovery> {
     if find_metric_name_and_matchers(expr, |selector, is_info_label| {
         if is_info_label {
             let name_matchers = selector.matchers.find_matchers(METRIC_NAME);
@@ -1778,7 +1813,7 @@ fn find_metric_name_not_equal_matchers(expr: &PromqlExpr) -> Result<Option<Metri
     })
     .is_some()
     {
-        return Ok(None);
+        return None;
     }
 
     find_metric_name_and_matchers(expr, |selector, is_info_label| {
@@ -1792,14 +1827,18 @@ fn find_metric_name_not_equal_matchers(expr: &PromqlExpr) -> Result<Option<Metri
             return None;
         }
 
-        Some(
-            resolve_schema_from_matchers(&matchers.matchers).map(|schema| MetricNameDiscovery {
-                name_matchers,
-                schema,
-            }),
-        )
+        Some(PendingMetricNameDiscovery {
+            name_matchers,
+            selector_matchers: matchers.matchers.clone(),
+        })
     })
-    .transpose()
+}
+
+/// Finds non-equality `__name__` matchers and their unambiguous schema.
+fn find_metric_name_not_equal_matchers(expr: &PromqlExpr) -> Result<Option<MetricNameDiscovery>> {
+    find_metric_name_not_equal_matchers_pending(expr)
+        .map(PendingMetricNameDiscovery::resolve_schema)
+        .transpose()
 }
 
 fn expand_metric_name_queries(
@@ -1820,9 +1859,30 @@ fn static_promql_targets(
     expr: &PromqlExpr,
     query_ctx: &QueryContextRef,
 ) -> Result<(PermissionTableTargets, usize)> {
+    static_promql_targets_with(expr, query_ctx, true)
+}
+
+fn static_promql_targets_without_schema_validation(
+    expr: &PromqlExpr,
+    query_ctx: &QueryContextRef,
+) -> Result<(PermissionTableTargets, usize)> {
+    static_promql_targets_with(expr, query_ctx, false)
+}
+
+fn static_promql_targets_with(
+    expr: &PromqlExpr,
+    query_ctx: &QueryContextRef,
+    validate_schema: bool,
+) -> Result<(PermissionTableTargets, usize)> {
     let mut targets = Vec::new();
     let mut unresolved_selectors = 0;
-    collect_static_promql_targets(expr, query_ctx, &mut targets, &mut unresolved_selectors)?;
+    collect_static_promql_targets(
+        expr,
+        query_ctx,
+        &mut targets,
+        &mut unresolved_selectors,
+        validate_schema,
+    )?;
     Ok((
         PermissionTableTargets::resolved(targets),
         unresolved_selectors,
@@ -1857,33 +1917,76 @@ fn collect_static_promql_targets(
     query_ctx: &QueryContextRef,
     targets: &mut Vec<PermissionTableTarget>,
     unresolved_selectors: &mut usize,
+    validate_schema: bool,
 ) -> Result<()> {
     match expr {
         PromqlExpr::Aggregate(AggregateExpr { expr, param, .. }) => {
-            collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors)?;
+            collect_static_promql_targets(
+                expr,
+                query_ctx,
+                targets,
+                unresolved_selectors,
+                validate_schema,
+            )?;
             if let Some(param) = param {
-                collect_static_promql_targets(param, query_ctx, targets, unresolved_selectors)?;
+                collect_static_promql_targets(
+                    param,
+                    query_ctx,
+                    targets,
+                    unresolved_selectors,
+                    validate_schema,
+                )?;
             }
         }
         PromqlExpr::Unary(UnaryExpr { expr })
         | PromqlExpr::Paren(ParenExpr { expr })
-        | PromqlExpr::Subquery(SubqueryExpr { expr, .. }) => {
-            collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors)?
-        }
+        | PromqlExpr::Subquery(SubqueryExpr { expr, .. }) => collect_static_promql_targets(
+            expr,
+            query_ctx,
+            targets,
+            unresolved_selectors,
+            validate_schema,
+        )?,
         PromqlExpr::Binary(BinaryExpr { lhs, rhs, .. }) => {
-            collect_static_promql_targets(lhs, query_ctx, targets, unresolved_selectors)?;
-            collect_static_promql_targets(rhs, query_ctx, targets, unresolved_selectors)?;
+            collect_static_promql_targets(
+                lhs,
+                query_ctx,
+                targets,
+                unresolved_selectors,
+                validate_schema,
+            )?;
+            collect_static_promql_targets(
+                rhs,
+                query_ctx,
+                targets,
+                unresolved_selectors,
+                validate_schema,
+            )?;
         }
-        PromqlExpr::VectorSelector(selector) => {
-            collect_static_vector_target(selector, query_ctx, targets, unresolved_selectors)?
-        }
-        PromqlExpr::MatrixSelector(MatrixSelector { vs, .. }) => {
-            collect_static_vector_target(vs, query_ctx, targets, unresolved_selectors)?
-        }
+        PromqlExpr::VectorSelector(selector) => collect_static_vector_target(
+            selector,
+            query_ctx,
+            targets,
+            unresolved_selectors,
+            validate_schema,
+        )?,
+        PromqlExpr::MatrixSelector(MatrixSelector { vs, .. }) => collect_static_vector_target(
+            vs,
+            query_ctx,
+            targets,
+            unresolved_selectors,
+            validate_schema,
+        )?,
         PromqlExpr::Call(Call { func, args }) => {
             if func.name == "info" {
                 if let Some(base) = args.args.first() {
-                    collect_static_promql_targets(base, query_ctx, targets, unresolved_selectors)?;
+                    collect_static_promql_targets(
+                        base,
+                        query_ctx,
+                        targets,
+                        unresolved_selectors,
+                        validate_schema,
+                    )?;
                 }
                 let labels = args.args.get(1).map(|labels| labels.as_ref());
                 let default_info = labels.is_none()
@@ -1904,11 +2007,18 @@ fn collect_static_promql_targets(
                         query_ctx,
                         targets,
                         unresolved_selectors,
+                        validate_schema,
                     )?;
                 }
             } else {
                 for expr in &args.args {
-                    collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors)?;
+                    collect_static_promql_targets(
+                        expr,
+                        query_ctx,
+                        targets,
+                        unresolved_selectors,
+                        validate_schema,
+                    )?;
                 }
             }
         }
@@ -1922,6 +2032,7 @@ fn collect_static_vector_target(
     query_ctx: &QueryContextRef,
     targets: &mut Vec<PermissionTableTarget>,
     unresolved_selectors: &mut usize,
+    validate_schema: bool,
 ) -> Result<()> {
     if selector.name.is_none() && !selector.matchers.or_matchers.is_empty() {
         *unresolved_selectors += 1;
@@ -1941,8 +2052,14 @@ fn collect_static_vector_target(
         return Ok(());
     };
 
-    let schema = resolve_schema_from_matchers(&selector.matchers.matchers)?
-        .unwrap_or_else(|| query_ctx.current_schema());
+    let schema = if validate_schema {
+        resolve_schema_from_matchers(&selector.matchers.matchers)?
+    } else {
+        resolve_schema_from_matchers(&selector.matchers.matchers)
+            .ok()
+            .flatten()
+    }
+    .unwrap_or_else(|| query_ctx.current_schema());
     targets.push(PermissionTableTarget::new(
         query_ctx.current_catalog(),
         schema,
@@ -3073,12 +3190,19 @@ mod tests {
 
         async fn legacy_discovery_metric_names(
             &self,
-            _: Vec<PermissionTableTarget>,
+            static_targets: Vec<PermissionTableTarget>,
             matchers: Vec<Matcher>,
             schema: &str,
             ctx: &QueryContextRef,
         ) -> Result<Vec<String>> {
-            self.query_metric_names(matchers, schema, ctx).await
+            let metric_names = self.query_metric_names(matchers, schema, ctx).await?;
+            let mut targets = static_targets;
+            targets.extend(metric_names.iter().map(|name| {
+                PermissionTableTarget::new(ctx.current_catalog(), schema, name.as_str())
+            }));
+            self.check_query_target_permission(PermissionTableTargets::resolved(targets), ctx)
+                .await?;
+            Ok(metric_names)
         }
 
         async fn query_metric_names_by_labels(
@@ -6137,6 +6261,60 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// The legacy split resolves discovered names through the combined authorization path, so a
+    /// denied discovered table rejects even though the request names no table explicitly.
+    #[tokio::test]
+    async fn legacy_discovery_checks_denied_discovered_targets() -> std::result::Result<(), String>
+    {
+        for range in [false, true] {
+            let query = r#"{__name__=~"cpu_user|denied"}"#;
+            let mut handler = recording_handler(&["cpu_user", "denied"], false);
+            Arc::get_mut(&mut handler).unwrap().denied_table = Some("denied");
+            let (response, queries) = if range {
+                evaluated_range_query(handler, query, None).await
+            } else {
+                evaluated_instant_query(handler, query, None).await
+            };
+            assert_eq!(
+                Some(StatusCode::PermissionDenied),
+                response.status_code,
+                "{query} range={range}"
+            );
+            assert!(queries.is_empty(), "{query} range={range}: {queries:?}");
+        }
+        Ok(())
+    }
+
+    /// Native routing defers legacy schema parsing without dropping operation or static-target
+    /// permission checks.
+    #[tokio::test]
+    async fn native_route_keeps_permissions_before_schema_validation()
+    -> std::result::Result<(), String> {
+        for range in [false, true] {
+            let query = r#"denied + sum({__name__=~"cpu.*",__schema__=~"pub.*"})"#;
+            let mut handler = recording_handler(&["cpu_user"], true);
+            Arc::get_mut(&mut handler).unwrap().denied_table = Some("denied");
+            let (response, queries) = if range {
+                evaluated_range_query(handler, query, None).await
+            } else {
+                evaluated_instant_query(handler, query, None).await
+            };
+            assert_eq!(
+                Some(StatusCode::PermissionDenied),
+                response.status_code,
+                "{query} range={range}"
+            );
+            assert!(queries.is_empty(), "{query} range={range}: {queries:?}");
+        }
+
+        let query = r#"allowed{__schema__=~"pub.*"} + sum({__name__=~"cpu.*"})"#;
+        let (response, queries) =
+            evaluated_range_query(recording_handler(&["cpu_user"], true), query, None).await;
+        assert_eq!(None, response.status_code, "{query}: {:?}", response.error);
+        assert_eq!(vec![query.to_string()], queries, "{query}");
         Ok(())
     }
 
