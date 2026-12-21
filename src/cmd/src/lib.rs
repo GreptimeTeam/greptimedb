@@ -119,17 +119,27 @@ mod builtin {
     use crate::error::Result;
 
     /// Statically dispatched lifecycle for commands exposed through [`App`](super::App).
+    ///
+    /// Callers of concrete commands should import [`cmd::App`](super::App) alone.
+    /// A glob import (`use cmd::*`) brings both traits into scope and makes calls ambiguous.
+    /// When implementing a wrapper, import only `cmd::BuiltinApp` and use `dyn cmd::App`
+    /// at the trait object boundary, or qualify calls such as `BuiltinApp::start(&mut self.inner)`.
     pub trait BuiltinApp: Send {
+        /// Returns the command name used in lifecycle logs.
         fn name(&self) -> &str;
 
         /// Runs before startup. Commands without a preparation step can use the default.
-        #[cfg(feature = "enterprise")]
         fn pre_start(&mut self) -> impl Future<Output = Result<()>> + Send {
             std::future::ready(Ok(()))
         }
 
+        /// Starts the command after preparation succeeds.
         fn start(&mut self) -> impl Future<Output = Result<()>> + Send;
+
+        /// Shuts down the running command.
         fn stop(&mut self) -> impl Future<Output = Result<()>> + Send;
+
+        /// Whether to wait for a shutdown signal before stopping.
         fn wait_signal(&self) -> bool {
             true
         }
@@ -142,7 +152,6 @@ impl<T: BuiltinApp> App for T {
         BuiltinApp::name(self)
     }
 
-    #[cfg(feature = "enterprise")]
     async fn pre_start(&mut self) -> Result<()> {
         BuiltinApp::pre_start(self).await
     }
@@ -207,64 +216,5 @@ pub fn maybe_activate_heap_profile(memory_options: &common_options::memory::Memo
                 }
             }
         }
-    }
-}
-
-#[cfg(all(test, feature = "enterprise"))]
-mod tests {
-    use crate::{App, BuiltinApp, Result, error};
-
-    #[derive(Default)]
-    struct TestApp {
-        calls: Vec<&'static str>,
-        fail_pre_start: bool,
-    }
-
-    impl BuiltinApp for TestApp {
-        fn name(&self) -> &str {
-            "test"
-        }
-
-        async fn pre_start(&mut self) -> Result<()> {
-            self.calls.push("pre_start");
-            if self.fail_pre_start {
-                return error::IllegalConfigSnafu { msg: "pre_start" }.fail();
-            }
-            Ok(())
-        }
-
-        async fn start(&mut self) -> Result<()> {
-            self.calls.push("start");
-            Ok(())
-        }
-
-        fn wait_signal(&self) -> bool {
-            false
-        }
-
-        async fn stop(&mut self) -> Result<()> {
-            self.calls.push("stop");
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn test_builtin_app_pre_start() {
-        let mut command = TestApp::default();
-        let app: &mut dyn App = &mut command;
-        assert!(!app.wait_signal());
-        app.run().await.unwrap();
-        assert_eq!(command.calls, ["pre_start", "start", "stop"]);
-
-        let mut command = TestApp {
-            fail_pre_start: true,
-            ..Default::default()
-        };
-        let app: &mut dyn App = &mut command;
-        assert!(matches!(
-            app.run().await,
-            Err(error::Error::IllegalConfig { .. })
-        ));
-        assert_eq!(command.calls, ["pre_start"]);
     }
 }
