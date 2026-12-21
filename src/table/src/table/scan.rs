@@ -75,7 +75,8 @@ use store_api::metric_engine_consts::{
 };
 use store_api::region_engine::{
     BoundTag, ExactValueStat, MetadataAggrStats, PartitionRange, PrepareRequest, QueryScanContext,
-    RawLabelSource, RawSeriesStream, RegionScannerRef, SendableRawSeriesStream, TimeRangeRows,
+    RawLabelSource, RawSeriesStream, RegionScannerRef, SendableRawSeriesStream, TableScanProgress,
+    TimeRangeRows,
 };
 use store_api::storage::{ColumnId, ScanRequest, TimeSeriesDistribution};
 
@@ -369,6 +370,12 @@ impl RegionScanExec {
     pub fn get_uncollapsed_partition_ranges(&self) -> Vec<Vec<PartitionRange>> {
         let scanner = self.scanner.lock().unwrap();
         scanner.properties().partitions.clone()
+    }
+
+    /// Returns the progress of the scan if its ranges are numbered in key order.
+    pub fn table_progress(&self) -> Option<Arc<TableScanProgress>> {
+        let scanner = self.scanner.lock().unwrap();
+        scanner.properties().table_progress().cloned()
     }
 
     pub fn is_partition_set(&self) -> bool {
@@ -765,7 +772,14 @@ impl RegionScanExec {
         } else {
             label_source.clone()
         };
-        let arrow_schema = raw_series_frame_schema_with_ordering(&schema, &frame_labels, ordering)?;
+        let arrow_schema =
+            scanner
+                .raw_series_identity_encoding()
+                .declare(raw_series_frame_schema_with_ordering(
+                    &schema,
+                    &frame_labels,
+                    ordering,
+                )?);
         let partition_count = scanner.properties().num_partitions().max(1);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(arrow_schema.clone()),
@@ -825,6 +839,18 @@ impl SeriesScanExec {
     pub fn label_source(&self) -> &RawLabelSource {
         &self.label_source
     }
+
+    /// Returns true if the underlying scan reads one logical metric region, including a
+    /// physical metric region constrained by a table-ID filter.
+    pub fn is_logical_region(&self) -> bool {
+        self.scan
+            .scanner
+            .lock()
+            .unwrap()
+            .properties()
+            .is_logical_region()
+    }
+
     pub fn series_schema(&self) -> &Arc<SeriesSchema> {
         &self.series_schema
     }
@@ -863,7 +889,12 @@ impl SeriesScanExec {
         } else {
             FrameLabelMode::Explicit
         };
-        if frame_schema_with(inner.schema(), labels, decode, inner.ordering())? != self.arrow_schema
+        if inner.identity_encoding().declare(frame_schema_with(
+            inner.schema(),
+            labels,
+            decode,
+            inner.ordering(),
+        )?) != self.arrow_schema
         {
             return Err(DataFusionError::Execution(
                 "raw series label representation changed after planning".into(),
@@ -925,7 +956,13 @@ impl SeriesScanExec {
             self.scan_binding.clone()
         };
         let current_frame =
-            raw_series_frame_schema_with_ordering(&current, &frame_labels, current_ordering)?;
+            scanner
+                .raw_series_identity_encoding()
+                .declare(raw_series_frame_schema_with_ordering(
+                    &current,
+                    &frame_labels,
+                    current_ordering,
+                )?);
         if current_frame != self.arrow_schema
             || scanner.properties().num_partitions().max(1) != partitions
         {
@@ -1007,7 +1044,7 @@ impl Stream for RawScanStream {
                     }
                     RawSeriesChunk::try_new(
                         this.inner.schema(),
-                        chunk.primary_key,
+                        chunk.identity,
                         chunk.metric,
                         chunk.time,
                         chunk.fields,
@@ -1046,6 +1083,9 @@ fn raw_scan_error(error: impl std::fmt::Display) -> BoxedError {
 }
 
 impl RawSeriesStream for RawScanStream {
+    fn identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        self.inner.identity_encoding()
+    }
     fn schema(&self) -> &Arc<SeriesSchema> {
         self.inner.schema()
     }

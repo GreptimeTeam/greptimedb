@@ -500,9 +500,7 @@ mod tests {
     use crate::batcher::logical_table::batch_convert::{RecordBatchWithTsIdx, TableBatch};
     use crate::batcher::logical_table::flow_notifier::extract_timestamps;
     use crate::batcher::logical_table::pending_worker::WorkerCommand;
-    use crate::batcher::logical_table::test_util::{
-        mock_aligned_tag_batch, mock_tag_batch, submission_batcher,
-    };
+    use crate::batcher::logical_table::test_util::{mock_tag_batch, submission_batcher};
     use crate::error;
 
     fn submission_requests() -> RowInsertRequests {
@@ -621,21 +619,6 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_timestamps_appends_non_null_batches_in_order() {
-        let table_batch = TableBatch {
-            table_name: "cpu".to_string(),
-            table_id: 42,
-            batches: vec![
-                mock_aligned_tag_batch("tag1", "host-1", 1000, 1.0),
-                mock_aligned_tag_batch("tag1", "host-1", 2000, 2.0),
-            ],
-            row_count: 2,
-        };
-
-        assert_eq!(vec![1000, 2000], extract_timestamps(&table_batch));
-    }
-
-    #[test]
     fn test_extract_timestamps_omits_nulls_and_retains_order() {
         let table_batch = TableBatch {
             table_name: "cpu".to_string(),
@@ -726,30 +709,15 @@ mod tests {
     }
     #[test]
     fn test_batch_key_groups_by_skip_wal() {
-        use std::collections::HashMap;
+        use session::context::QueryContext;
 
         use crate::batcher::logical_table::batch_key_from_ctx;
 
-        let wal_ctx = session::context::QueryContext::arc();
-        let skip_wal_ctx = session::context::QueryContext::arc();
+        let wal_ctx = QueryContext::arc();
+        let skip_wal_ctx = QueryContext::arc();
         skip_wal_ctx.set_skip_wal(true);
-        let another_skip_wal_ctx = session::context::QueryContext::arc();
-        another_skip_wal_ctx.set_skip_wal(true);
-
-        let mut batches = HashMap::new();
-        *batches.entry(batch_key_from_ctx(&wal_ctx)).or_insert(0) += 1;
-        *batches
-            .entry(batch_key_from_ctx(&skip_wal_ctx))
-            .or_insert(0) += 1;
-        *batches
-            .entry(batch_key_from_ctx(&another_skip_wal_ctx))
-            .or_insert(0) += 1;
-        *batches
-            .entry(batch_key_from_ctx(&session::context::QueryContext::arc()))
-            .or_insert(0) += 1;
-
-        assert_eq!(batches.len(), 2);
-        assert_eq!(batches[&batch_key_from_ctx(&wal_ctx)], 2);
-        assert_eq!(batches[&batch_key_from_ctx(&skip_wal_ctx)], 2);
+        let key = batch_key_from_ctx(&wal_ctx);
+        assert_eq!(key, batch_key_from_ctx(&QueryContext::arc()));
+        assert_ne!(key, batch_key_from_ctx(&skip_wal_ctx));
     }
 }

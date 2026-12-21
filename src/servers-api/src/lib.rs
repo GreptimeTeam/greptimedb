@@ -51,8 +51,6 @@ use sql::statements::statement::Statement;
 /// Cached sql plan or statement for database interfaces
 #[derive(Clone, Debug)]
 pub enum SqlPlan {
-    /// Empty Query
-    Empty,
     /// Hardcoded SQL shortcuts
     Shortcut(String),
     /// Datafusion parsed execution plan with the original statement

@@ -2061,7 +2061,9 @@ async fn test_write_retry_rebuilds_only_failed_rows_after_route_refresh() {
 async fn test_write_retry_rebuilds_only_failed_rows_after_route_refresh_attributed() {
     for (kind, fail_repartitioned) in [
         (WriteKind::Insert, false),
+        (WriteKind::Insert, true),
         (WriteKind::Delete, false),
+        (WriteKind::Delete, true),
         (WriteKind::BulkInsert, false),
         (WriteKind::BulkInsert, true),
     ] {
@@ -2138,7 +2140,7 @@ async fn test_write_retry_rebuilds_only_failed_rows_after_route_refresh_attribut
             build_partitioned_request(kind, 2, old_versions[&2], &[20, 40]),
         ];
         let acknowledged = Arc::new(Mutex::new(Vec::new()));
-        let notification = matches!(kind, WriteKind::Insert | WriteKind::BulkInsert)
+        let notification = matches!(kind, WriteKind::BulkInsert)
             .then(|| PayloadNotification::reading(&requests[1], acknowledged.clone()))
             .flatten();
         let response = if matches!(kind, WriteKind::BulkInsert) {
@@ -2179,10 +2181,26 @@ async fn test_write_retry_rebuilds_only_failed_rows_after_route_refresh_attribut
             assert_eq!(second.written(), if fail_repartitioned { 0 } else { 1 });
             response
         } else {
-            dispatcher.dispatch(requests).await
+            // Direct row writes carry a single owner per request; rebuilt requests
+            // inherit that owner without a row mask.
+            let attributions = [
+                WriteAttribution::new(1, Some(first.clone())),
+                WriteAttribution::new(2, Some(second.clone())),
+            ];
+            let response = dispatcher
+                .dispatch_attributed(requests.into_iter().zip(attributions).collect(), None)
+                .await;
+            assert_eq!(first.written(), 1, "{kind:?}");
+            assert_eq!(
+                second.written(),
+                if fail_repartitioned { 1 } else { 2 },
+                "{kind:?}"
+            );
+            response
         };
         if fail_repartitioned {
-            assert!(response.is_err());
+            let error = response.unwrap_err();
+            assert_eq!(error.retry_hint(), RetryHint::NonRetryable, "{kind:?}");
             if notification.is_some() {
                 assert_eq!(*acknowledged.lock().unwrap(), vec![20], "{kind:?}");
             }
@@ -2194,6 +2212,14 @@ async fn test_write_retry_rebuilds_only_failed_rows_after_route_refresh_attribut
             HashMap::from([
                 (RegionId::new(1, 1).as_u64(), 1),
                 (RegionId::new(1, 2).as_u64(), 1),
+            ]),
+            "{kind:?}"
+        );
+        assert_eq!(
+            new_server.attempt_counts(),
+            HashMap::from([
+                (RegionId::new(1, 4).as_u64(), 1),
+                (RegionId::new(1, 5).as_u64(), 1),
             ]),
             "{kind:?}"
         );

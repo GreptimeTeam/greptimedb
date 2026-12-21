@@ -1171,7 +1171,7 @@ pub(crate) fn to_alter_table_expr(
         }),
         AlterTableOperation::RenameTable { new_table_name } => {
             AlterTableKind::RenameTable(RenameTable {
-                new_table_name: new_table_name.clone(),
+                new_table_name: new_table_name.value.clone(),
             })
         }
         AlterTableOperation::SetTableOptions { options } => {

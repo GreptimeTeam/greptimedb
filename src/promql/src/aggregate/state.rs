@@ -269,11 +269,21 @@ pub(super) fn exported_payload_bytes(accumulator: &HistogramAccumulator) -> usiz
     .map(|histogram| histogram.heap_bytes())
     .max()
     .unwrap_or(0);
-    size_of::<HistogramState>().saturating_add(
-        HISTOGRAM_LAYOUT_ROW_BYTES
-            .saturating_add(widest)
-            .saturating_mul(2),
-    )
+    // A position that holds no compensation still exports two histograms with the value's layout:
+    // a fold no add reached builds the identity compensation, and a poisoned position builds two
+    // empty histograms that keep its custom bounds. The missing one is charged as held.
+    let missing_compensation = if accumulator.compensation.is_none() {
+        widest
+    } else {
+        0
+    };
+    size_of::<HistogramState>()
+        .saturating_add(
+            HISTOGRAM_LAYOUT_ROW_BYTES
+                .saturating_add(widest)
+                .saturating_mul(2),
+        )
+        .saturating_add(missing_compensation)
 }
 
 /// Emits one span per contiguous run of single-field states.
@@ -663,11 +673,14 @@ impl FloatMerger {
         }
         let accumulator = histograms.get_mut(&key).expect("checked as occupied above");
         let before = accumulator_bytes(accumulator);
+        // A compensation the merge allocates is charged as already held, as the fold charges it.
+        let pending = accumulator.pending_compensation_bytes();
         let incoming = payload.value.as_arrow().get_array_memory_size()
             + payload.compensation.as_arrow().get_array_memory_size();
         budget(
             self.retained
                 .saturating_add(before)
+                .saturating_add(pending.saturating_mul(2))
                 .saturating_add(incoming),
         )?;
         accumulator.merge_state(self.op, payload)?;
@@ -1167,46 +1180,6 @@ fn mean_form(
 fn add_compensated(this: (f64, f64), other: (f64, f64)) -> (f64, f64) {
     let (value, compensation) = kahan_inc(other.0, this.0, this.1);
     kahan_inc(other.1, value, compensation)
-}
-
-/// Merges `count_values` results of several partitions: series with one label set (value label
-/// included) add their counts per point and field.
-#[cfg(test)]
-pub(crate) fn merge_count_values(
-    schema: &Arc<SeriesSchema>,
-    partials: impl IntoIterator<Item = Series>,
-) -> Result<Vec<Series>> {
-    use std::collections::hash_map::Entry;
-
-    use datatypes::series::samples::SampleRef;
-
-    use crate::aggregate::{Counts, count_series};
-    use crate::map::validate_float_series;
-
-    let width = schema.fields.len();
-    let mut group_index: HashMap<LabelKey, usize> = HashMap::new();
-    let mut groups: Counts = Vec::new();
-    for series in partials {
-        validate_float_series(schema, &series)?;
-        let index = match group_index.entry(label_key(&series.metric)) {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => {
-                groups.push((series.metric.clone(), BTreeMap::new()));
-                *entry.insert(groups.len() - 1)
-            }
-        };
-        for (field_index, field) in series.fields.iter().enumerate() {
-            for ((point, _), sample) in series.time.positions().zip(field.iter()) {
-                if let SampleRef::Float(count) = sample {
-                    groups[index]
-                        .1
-                        .entry(point)
-                        .or_insert_with(|| vec![0.0; width])[field_index] += count;
-                }
-            }
-        }
-    }
-    count_series(schema, groups)
 }
 
 #[cfg(test)]

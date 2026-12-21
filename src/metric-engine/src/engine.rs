@@ -42,6 +42,8 @@ use common_error::status_code::StatusCode;
 use common_runtime::RepeatedTask;
 use mito_codec::tsid::TsidHash;
 use mito2::engine::MitoEngine;
+#[cfg(feature = "enterprise")]
+use mito2::sst::index::kind::ExtensionIndexKind;
 pub(crate) use options::IndexOptions;
 use snafu::{OptionExt, ResultExt};
 pub(crate) use state::MetricEngineState;
@@ -636,6 +638,8 @@ impl MetricEngine {
         let flush_interval = config.flush_metadata_region_interval;
         let inner = Arc::new(MetricEngineInner {
             mito: mito.clone(),
+            #[cfg(feature = "enterprise")]
+            supports_kll: mito.supports_extension_index(ExtensionIndexKind::Kll),
             metadata_region,
             data_region,
             column_metadata_interner: ColumnMetadataInterner::default(),
@@ -765,6 +769,8 @@ impl MetricEngine {
 
 struct MetricEngineInner {
     mito: MitoEngine,
+    #[cfg(feature = "enterprise")]
+    supports_kll: bool,
     metadata_region: MetadataRegion,
     data_region: DataRegion,
     column_metadata_interner: ColumnMetadataInterner,
