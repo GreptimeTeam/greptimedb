@@ -237,6 +237,7 @@ impl MetadataTagPlan {
             })
             .map(|column| (column.column_id, column.column_schema.name.clone()))
             .collect::<Vec<_>>();
+        let mut tsid_partition = false;
         if let Some(rule) = &series_partition {
             let mut columns = HashSet::new();
             rule.collect_column_names(&mut columns);
@@ -251,8 +252,11 @@ impl MetadataTagPlan {
                         "metadata tag scan partition column {name} is unknown"
                     )));
                 };
-                if column.column_id == ReservedColumnId::tsid()
-                    || ReservedColumnId::is_reserved(column.column_id)
+                if column.column_id == ReservedColumnId::tsid() {
+                    tsid_partition = true;
+                    continue;
+                }
+                if ReservedColumnId::is_reserved(column.column_id)
                     || !metadata.primary_key.contains(&column.column_id)
                     || column.column_schema.data_type != ConcreteDataType::string_datatype()
                 {
@@ -266,13 +270,16 @@ impl MetadataTagPlan {
                 }
             }
         }
-        let mut raw_fields = Vec::with_capacity(tag_ids.len() + 1);
+        let mut raw_fields = Vec::with_capacity(tag_ids.len() + 1 + usize::from(tsid_partition));
         raw_fields.push(Field::new(TABLE_ID_COLUMN, DataType::UInt32, false));
         for (id, name) in tag_ids.iter().zip(&tag_names) {
             raw_fields.push(crate::sst::with_field_id(
                 Field::new(name, DataType::Utf8, true),
                 *id,
             ));
+        }
+        if tsid_partition {
+            raw_fields.push(Field::new(TSID_COLUMN, DataType::UInt64, false));
         }
         let raw_schema = Arc::new(Schema::new(raw_fields));
         let partition_filter = series_partition
@@ -2145,6 +2152,11 @@ mod tests {
                 )),
                 vec![10u32, 10, 11],
             ),
+            (
+                10842,
+                partition::expr::col(TSID_COLUMN).lt(Value::UInt64(3)),
+                vec![10u32, 10],
+            ),
         ] {
             let region_id = RegionId::new(region_num, 0);
             let mut create = sparse_metric_create_request("narthex");
@@ -2362,8 +2374,9 @@ mod tests {
             .options
             .insert("memtable.bulk.merge_threshold".into(), "5".into());
         create.partition_expr_json = Some(
-            partition::expr::col("tag_0")
-                .lt(Value::from("m"))
+            partition::expr::col(TSID_COLUMN)
+                .lt(Value::UInt64(6))
+                .and(partition::expr::col("tag_0").lt(Value::from("m")))
                 .as_json_str()?,
         );
         engine
@@ -2375,7 +2388,7 @@ mod tests {
         let metadata = region.version().metadata.clone();
         for (table, tsid, tag, ts) in [
             (10u32, 1u64, "a", 1000i64),
-            (10, 2, "z", 3000),
+            (10, 6, "b", 3000),
             (11, 3, "b", 3000),
             (11, 4, "z", 3000),
             (12, 5, "b", 3000),
