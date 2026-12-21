@@ -444,7 +444,7 @@ async fn test_local_remap_rechecks_lease_before_upload(#[case] expire: bool) {
     grant(&engine, RegionRole::Leader, deadline);
     enter_staging(&engine, REGION_ID).await;
     let region = engine.get_region(REGION_ID).unwrap();
-    let session = region.staging_session().unwrap();
+    let session = region.leadership().staging_session().unwrap();
     let expr = float_range_expr("field_0", 0., 100.).as_json_str().unwrap();
     let request = RemapManifestsRequest {
         validate_only: false,
@@ -462,14 +462,14 @@ async fn test_local_remap_rechecks_lease_before_upload(#[case] expire: bool) {
     let remap_engine = engine.clone();
     let remap = tokio::spawn(async move { remap_engine.remap_manifests(request).await });
     wait_until(|| manager.try_read().is_err()).await;
-    assert!(region.manifest_ctx.has_valid_leader_lease());
+    assert!(region.leadership().has_valid_leader_lease());
     if expire {
         engine.freeze_lease_clock(deadline);
     }
     drop(guard);
 
     let result = remap.await.unwrap();
-    assert_eq!(Some(session), region.staging_session());
+    assert_eq!(Some(session), region.leadership().staging_session());
     if expire {
         let err = result.unwrap_err();
         assert_eq!(StatusCode::RegionBusy, err.status_code(), "{err:?}");
@@ -662,7 +662,7 @@ pub(crate) async fn promote_to_await_leader_lease(engine: &MitoEngine, region_id
     catchup_region(engine, region_id).await.unwrap();
     let region = engine.get_region(region_id).unwrap();
     assert!(region.is_writable());
-    assert!(region.manifest_ctx.awaits_leader_lease());
+    assert!(region.leadership().awaits_leader_lease());
 }
 
 async fn catchup(engine: &MitoEngine) -> Result<RegionResponse, BoxedError> {
@@ -731,7 +731,7 @@ async fn test_catchup_without_write_lease_does_not_await_leader_lease() {
 
     let region = engine.get_region(REGION_ID).unwrap();
     assert!(region.is_writable());
-    assert!(!region.manifest_ctx.awaits_leader_lease());
+    assert!(!region.leadership().awaits_leader_lease());
     put(&engine, REGION_ID, &schema, 0).await.unwrap().unwrap();
     flush(&engine).await.unwrap();
     assert_eq!(manifest_files(&engine).await, vec![3]);
@@ -801,7 +801,7 @@ async fn test_staging_leader_lease_ends_wait_for_leader_lease() {
     grant_at(&engine, RegionRole::StagingLeader, Instant::now(), None);
 
     let region = engine.get_region(REGION_ID).unwrap();
-    assert!(!region.manifest_ctx.awaits_leader_lease());
+    assert!(!region.leadership().awaits_leader_lease());
     // The lease does not change the role of a writable leader.
     assert_eq!(region.state(), RegionState::Leader(LeaderState::NORMAL));
     flush(&engine).await.unwrap();
@@ -945,7 +945,7 @@ async fn test_downgrade_flushes_region_awaiting_leader_lease() {
         engine
             .get_region(REGION_ID)
             .unwrap()
-            .manifest_ctx
+            .leadership()
             .awaits_leader_lease()
     );
     flush(&engine).await.unwrap();
@@ -1043,7 +1043,7 @@ async fn test_candidate_lease_after_catchup(
     ));
     assert_eq!(region.is_writable(), !leader_lease_received);
     assert_eq!(
-        region.manifest_ctx.awaits_leader_lease(),
+        region.leadership().awaits_leader_lease(),
         !leader_lease_received
     );
 
@@ -1207,7 +1207,7 @@ async fn test_leader_lease_after_demotion_ends_wait(#[case] role: RegionRole) {
 
     grant_at(&engine, role, Instant::now(), None);
     assert!(!region.is_writable());
-    assert!(region.manifest_ctx.awaits_leader_lease());
+    assert!(region.leadership().awaits_leader_lease());
 
     grant_at(&engine, RegionRole::Leader, Instant::now(), None);
     assert!(region.is_writable());
@@ -1343,7 +1343,7 @@ async fn test_lease_outside_writable_leader_defers_work(#[case] again: LeaderAga
 
     grant_at(&engine, RegionRole::StagingLeader, Instant::now(), None);
     listener.wait_for_end().await;
-    assert!(!region.manifest_ctx.awaits_leader_lease());
+    assert!(!region.leadership().awaits_leader_lease());
     assert_eq!(listener.backfill_persists(), 0);
 
     match again {
@@ -1373,12 +1373,12 @@ async fn test_direct_promotion_ends_wait_and_runs_deferred_work() {
     let (engine, expr_json) = catchup_region_with_backfill(&mut env, Some(listener.clone())).await;
     let region = engine.get_region(REGION_ID).unwrap();
     grant_at(&engine, RegionRole::DowngradingLeader, Instant::now(), None);
-    assert!(region.manifest_ctx.awaits_leader_lease());
+    assert!(region.leadership().awaits_leader_lease());
 
     engine
         .set_region_role(REGION_ID, RegionRole::Leader)
         .unwrap();
-    assert!(!region.manifest_ctx.awaits_leader_lease());
+    assert!(!region.leadership().awaits_leader_lease());
     listener.wait_for_end().await;
     listener.wait_for_backfill_persists(1).await;
     assert_eq!(wait_persisted_partition_expr(&engine).await, expr_json);
@@ -1732,7 +1732,7 @@ async fn test_lease_end_work_runs_after_change_in_same_batch() {
     let region = engine.get_region(REGION_ID).unwrap();
     assert!(
         region
-            .manifest_ctx
+            .leadership()
             .record_leader_lease(Instant::now())
             .is_some()
     );
@@ -1885,7 +1885,7 @@ async fn test_deferred_work_waits_for_next_leader_lease() {
     catchup(&engine).await.unwrap();
     let region = engine.get_region(REGION_ID).unwrap();
     assert!(!Arc::ptr_eq(&old, &region));
-    assert!(region.manifest_ctx.awaits_leader_lease());
+    assert!(region.leadership().awaits_leader_lease());
     // The end of a refused change finds the region awaiting its lease.
     assert_retryable(
         engine.handle_request(REGION_ID, add_field_request()).await,

@@ -183,7 +183,7 @@ impl CompactionScheduler {
             return;
         };
         if self.disable_compaction
-            || manifest.awaits_leader_lease()
+            || manifest.leadership.awaits_leader_lease()
             || status.has_pending_tails()
             || status.is_paused()
             || status.is_manual_compaction()
@@ -463,7 +463,7 @@ impl CompactionScheduler {
                 && !status.has_ddl()
                 && !status.is_paused()
                 && !status.has_pending_tails()
-                && !manifest_ctx.awaits_leader_lease()
+                && !manifest_ctx.leadership.awaits_leader_lease()
                 && status.pending_request.is_none()
                 && let CompactionPlanningResult::Prepared(mut prepared) = finished.result
             {

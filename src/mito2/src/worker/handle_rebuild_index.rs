@@ -271,10 +271,7 @@ impl<S> RegionWorkerLoop<S> {
         // A region that awaits its Leader lease could not publish the index. In async build
         // mode it builds the missing indexes once it is a writable leader with its lease (see
         // `DeferredLeaseWork`).
-        if let Err(e) = region
-            .manifest_ctx
-            .ensure_leader_lease_or_downgrading(region_id)
-        {
+        if let Err(e) = region.leadership().ensure_leader_lease_or_downgrading() {
             if is_retry {
                 self.keep_index_build_retry(request);
                 return true;

@@ -452,7 +452,7 @@ impl MitoEngine {
     /// the lease as a whole. Does nothing if the region is not open.
     pub fn extend_leader_deadline(&self, region_id: RegionId, deadline: Instant) {
         if let Ok(region) = self.inner.find_region(region_id) {
-            region.manifest_ctx.leader_deadline.extend(deadline);
+            region.leadership().leader_deadline.extend(deadline);
         }
     }
 
@@ -1918,7 +1918,7 @@ impl EngineInner {
         let mut ended_wait = None;
         if role == RegionRole::Leader && !was_leader {
             // No lease comes for a direct promotion, so it counts as one. A leader is not promoted.
-            ended_wait = region.manifest_ctx.record_leader_lease(Instant::now());
+            ended_wait = region.leadership().record_leader_lease(Instant::now());
         }
         self.notify_if_can_no_longer_replay(&region, previous);
         self.notify_if_became_writable(&region, previous);
@@ -1947,7 +1947,7 @@ impl EngineInner {
         let Some(waited) = waited else {
             return;
         };
-        if region.manifest_ctx.awaits_leader_lease() {
+        if region.leadership().awaits_leader_lease() {
             return;
         }
         info!(
@@ -2331,12 +2331,12 @@ impl RegionEngine for MitoEngine {
         let region = self.inner.find_region(region_id).map_err(BoxedError::new)?;
         // Before the role, and even if the role leaves the region's state unchanged.
         if role.writable() {
-            region.manifest_ctx.leader_deadline.extend(deadline);
+            region.leadership().leader_deadline.extend(deadline);
         }
         if role == RegionRole::Leader {
             let promotion = region
-                .manifest_ctx
-                .promote_unless_downgrade_started_after(sent_at, region_id);
+                .leadership()
+                .promote_unless_downgrade_started_after(sent_at);
             self.inner
                 .notify_if_became_writable(&region, promotion.replaced);
             self.inner
@@ -2345,8 +2345,8 @@ impl RegionEngine for MitoEngine {
         }
         // The metasrv grants it to the leader of a region whose route is in staging, and unless a
         // catchup runs on the region it ends the wait for a Leader lease too.
-        if role == RegionRole::StagingLeader && region.manifest_ctx.awaits_leader_lease() {
-            let ended_wait = region.manifest_ctx.record_staging_leader_lease(sent_at);
+        if role == RegionRole::StagingLeader && region.leadership().awaits_leader_lease() {
+            let ended_wait = region.leadership().record_staging_leader_lease(sent_at);
             self.inner
                 .notify_if_leader_lease_wait_ended(&region, ended_wait);
         }
@@ -2355,7 +2355,7 @@ impl RegionEngine for MitoEngine {
         // still counts as applied. Keep this out of `MitoRegion::set_role`, whose other callers
         // must demote such a region.
         let previous = if role == RegionRole::Follower && candidate_lease_id.is_some() {
-            region.manifest_ctx.demote_candidate(region_id)
+            region.leadership().demote_candidate()
         } else {
             region.set_role(role)
         };

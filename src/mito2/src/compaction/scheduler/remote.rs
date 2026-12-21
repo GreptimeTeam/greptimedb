@@ -458,7 +458,7 @@ mod tests {
             "unexpected terminal notification"
         );
         assert!(
-            !late.manifest_ctx.is_reload_pending(),
+            !late.manifest_ctx.leadership.is_reload_pending(),
             "a submission without a claim must not fence"
         );
         let output = MergeOutput {
@@ -638,7 +638,7 @@ mod tests {
         assert!(
             matches!(err.as_ref(), Error::RemoteCompaction { reason, .. } if reason.contains("notifier dropped"))
         );
-        assert!(region.manifest_ctx.is_reload_pending());
+        assert!(region.manifest_ctx.leadership.is_reload_pending());
 
         if blocked {
             hook.resume.notify_one();

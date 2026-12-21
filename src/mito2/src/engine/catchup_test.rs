@@ -1012,6 +1012,6 @@ async fn test_catchup_region_busy(#[case] awaiting_leader_lease: bool) {
     if awaiting_leader_lease {
         let region = engine.get_region(region_id).unwrap();
         assert!(region.is_writable());
-        assert!(region.manifest_ctx.awaits_leader_lease());
+        assert!(region.leadership().awaits_leader_lease());
     }
 }

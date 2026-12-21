@@ -217,7 +217,7 @@ impl<S: LogStore> TailReplayTask<S> {
                 return Err(e);
             }
         };
-        let lease_received = self.region.manifest_ctx.leader_lease_received();
+        let lease_received = self.region.leadership().leader_lease_received();
         let remaining = tails
             .iter()
             .zip(&last_entry_ids)
@@ -420,7 +420,7 @@ impl<S: LogStore> TailReplayTask<S> {
         );
         while self.region.can_replay_tails() {
             self.listener.on_tail_lease_check(region_id);
-            if self.region.manifest_ctx.leader_lease_received() {
+            if self.region.leadership().leader_lease_received() {
                 return true;
             }
             if !self.sleep(LEASE_CHECK_INTERVAL).await {

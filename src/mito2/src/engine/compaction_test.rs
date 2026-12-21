@@ -1726,7 +1726,7 @@ async fn test_remote_manifest_failure_fences_only_ambiguous_writes(
         .await
         .unwrap_err();
     assert!(stale.may_have_persisted_manifest_update());
-    assert!(!manifest.is_reload_pending());
+    assert!(!manifest.leadership.is_reload_pending());
 
     armed.store(true, Ordering::SeqCst);
     let error = manifest
@@ -1735,7 +1735,7 @@ async fn test_remote_manifest_failure_fences_only_ambiguous_writes(
         .unwrap_err();
     let ambiguous = matches!(failure, ManifestWriteFailure::AfterWrite);
     assert_eq!(ambiguous, error.may_have_persisted_manifest_update());
-    assert_eq!(ambiguous, manifest.is_reload_pending());
+    assert_eq!(ambiguous, manifest.leadership.is_reload_pending());
     let store = {
         let manager = manifest.manifest_manager.read().await;
         assert!(!manager.is_conditional_publication());
@@ -4823,12 +4823,14 @@ async fn test_remote_twcs_publishes_second_group_before_first_fails() {
     let plan = std::mem::take(&mut second.job.picker_output);
     let target = &second.job.compaction_region;
     let merged = compactor.merge_ssts(target, plan).await.unwrap();
-    region.begin_alter().unwrap();
+    region.leadership().begin_alter().unwrap();
     let (edit, _) = timeout(WAIT, compactor.update_manifest(target, merged))
         .await
         .unwrap()
         .unwrap();
-    region.finish_operation(crate::region::LeaderState::ALTERING);
+    region
+        .leadership()
+        .finish_operation(crate::region::LeaderState::ALTERING);
     assert!(!edit.files_to_add.is_empty());
     let mut expected = &original - &removed;
     expected.extend(edit.files_to_add.iter().map(|f| f.file_id));

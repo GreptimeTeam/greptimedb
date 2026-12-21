@@ -40,7 +40,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         };
 
-        match region.reenter_staging(&partition_directive) {
+        match region.leadership().reenter_staging(&partition_directive) {
             StagingReentry::Refreshed => {
                 sender.send(Ok(0));
                 return;
@@ -64,9 +64,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // Rows in the memtable need a flush first, which a region that awaits its Leader lease
         // cannot commit.
         if !region.version().memtables.is_empty()
-            && let Err(e) = region
-                .manifest_ctx
-                .ensure_leader_lease_or_downgrading(region_id)
+            && let Err(e) = region.leadership().ensure_leader_lease_or_downgrading()
         {
             sender.send(Err(e));
             return;
@@ -190,7 +188,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         partition_directive: StagingPartitionDirective,
         sender: OptionOutputTx,
     ) {
-        if let Err(e) = region.set_entering_staging() {
+        if let Err(e) = region.leadership().set_entering_staging() {
             sender.send(Err(e));
             return;
         }
@@ -273,6 +271,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             Ok(()) => {
                 let directive = enter_staging_result.partition_directive;
                 region
+                    .leadership()
                     .finish_entering_staging(StagingPartitionInfo::from_partition_directive(
                         directive.clone(),
                     ))
@@ -284,7 +283,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     })
             }
             Err(e) => {
-                region.cancel_entering_staging();
+                region.leadership().cancel_entering_staging();
                 Err(e)
             }
         };

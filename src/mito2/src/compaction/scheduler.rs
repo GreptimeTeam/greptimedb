@@ -605,7 +605,7 @@ impl CompactionScheduler {
             waiter.send(CompactionCancelledSnafu.fail());
             return Ok(false);
         }
-        let current_state = manifest_ctx.current_state();
+        let current_state = manifest_ctx.leadership.current_state();
         if current_state.is_staging_or_ending() {
             info!(
                 "Skipping compaction for region {} in staging mode, options: {:?}",
@@ -614,7 +614,7 @@ impl CompactionScheduler {
             waiter.send(Ok(0));
             return Ok(false);
         }
-        if manifest_ctx.awaits_leader_lease() {
+        if manifest_ctx.leadership.awaits_leader_lease() {
             info!(
                 "Skipping compaction for region {} that awaits its Leader lease, options: {:?}",
                 region_id, compact_options
@@ -700,7 +700,7 @@ impl CompactionScheduler {
         let Some(pending_request) = std::mem::take(&mut status.pending_request) else {
             return false;
         };
-        let awaits_leader_lease = manifest_ctx.awaits_leader_lease();
+        let awaits_leader_lease = manifest_ctx.leadership.awaits_leader_lease();
         if awaits_leader_lease {
             info!(
                 "Region {region_id} awaits its Leader lease, answering its queued compaction without compacting"
@@ -805,7 +805,7 @@ impl CompactionScheduler {
         let Some(status) = self.region_status.get_mut(&region_id) else {
             return false;
         };
-        let awaits_leader_lease = manifest_ctx.awaits_leader_lease();
+        let awaits_leader_lease = manifest_ctx.leadership.awaits_leader_lease();
         if awaits_leader_lease {
             info!("Region {region_id} awaits its Leader lease, starting no follow-up compaction");
         }

@@ -368,7 +368,7 @@ impl LocalGcWorker {
         let tmp_ref_files = self.read_tmp_ref_files().await?;
         for (region_id, region) in &self.regions {
             let per_region_time = std::time::Instant::now();
-            if region.as_ref().map(|r| r.manifest_ctx.current_state())
+            if region.as_ref().map(|r| r.leadership().current_state())
                 == Some(RegionState::Follower)
             {
                 return UnexpectedSnafu {

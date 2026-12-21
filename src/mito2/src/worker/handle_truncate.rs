@@ -197,7 +197,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         };
 
         // We are already in the worker loop so we can set the state first.
-        region.finish_operation(LeaderState::TRUNCATING);
+        region
+            .leadership()
+            .finish_operation(LeaderState::TRUNCATING);
 
         match truncate_result.result {
             Ok(indexes) => {
@@ -254,7 +256,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         };
 
-        region.finish_operation(LeaderState::TRUNCATING);
+        region
+            .leadership()
+            .finish_operation(LeaderState::TRUNCATING);
 
         if let Err(e) = result.result {
             result.sender.send(Err(e));

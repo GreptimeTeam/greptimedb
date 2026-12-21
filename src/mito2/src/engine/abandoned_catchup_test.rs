@@ -67,7 +67,7 @@ async fn catch_up(engine: &MitoEngine, region_id: RegionId, request: RegionCatch
 async fn wait_for_catchup_end(engine: &MitoEngine, region_id: RegionId) -> MitoRegionRef {
     let region = || engine.get_region(region_id).unwrap();
     wait_until(|| {
-        !region().manifest_ctx.is_catching_up() && !engine.is_region_catching_up(region_id)
+        !region().leadership().is_catching_up() && !engine.is_region_catching_up(region_id)
     })
     .await;
     region()
@@ -213,7 +213,7 @@ async fn give_up_before_manifest_read(
     request: RegionCatchupRequest,
 ) {
     let _manager = region.manifest_ctx.manifest_manager.write().await;
-    let delayed = wait_until(|| region.manifest_ctx.is_catching_up());
+    let delayed = wait_until(|| region.leadership().is_catching_up());
     give_up(engine, region.region_id, request, delayed).await;
 }
 

@@ -1791,7 +1791,7 @@ async fn test_leader_lease_during_durability_wait_does_not_promote(#[case] wait_
     // The demoted instance stays registered while the catchup runs.
     assert!(Arc::ptr_eq(waiting, &region(engine, REGION_A)));
     assert!(waiting.is_follower());
-    assert!(waiting.manifest_ctx.awaits_leader_lease());
+    assert!(waiting.leadership().awaits_leader_lease());
     engine
         .set_region_role_with_lease(
             REGION_A,
@@ -1802,7 +1802,7 @@ async fn test_leader_lease_during_durability_wait_does_not_promote(#[case] wait_
         )
         .unwrap();
     assert!(waiting.is_follower());
-    assert!(waiting.manifest_ctx.awaits_leader_lease());
+    assert!(waiting.leadership().awaits_leader_lease());
     let error = catchup_result(spawn_catchup(engine, true, None))
         .await
         .unwrap_err();
@@ -1835,7 +1835,7 @@ async fn test_leader_lease_during_durability_wait_does_not_promote(#[case] wait_
         assert!(!Arc::ptr_eq(waiting, &caught_up));
         assert!(caught_up.is_writable());
         // The leases held back during the wait end no wait: the catchup's promotion starts one.
-        assert!(caught_up.manifest_ctx.awaits_leader_lease());
+        assert!(caught_up.leadership().awaits_leader_lease());
     }
     assert_eq!(3, memtable_rows(engine).await);
 }
@@ -3139,12 +3139,10 @@ async fn test_wal_pressure_flushes_blockers_across_workers(
     let lease_deadline = std::time::Instant::now() + Duration::from_secs(600);
     if awaiting_leader_lease {
         region(&engine, REGION_B)
-            .manifest_ctx
+            .leadership()
             .leader_deadline
             .extend(lease_deadline);
-        region_a
-            .manifest_ctx
-            .start_leader_lease_wait_for_test(REGION_A, None);
+        region_a.leadership().start_leader_lease_wait_for_test(None);
     }
     clock.set_now(now + 240_000);
     if state != RegionState::Leader(LeaderState::NORMAL) || awaiting_leader_lease {

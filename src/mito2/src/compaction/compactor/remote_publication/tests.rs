@@ -274,7 +274,8 @@ async fn test_unguarded_hook_and_leader_policy() {
     let (unit, state) = submission(&base, &input, 1);
     assert!(
         base.manifest_ctx
-            .set_role(RegionRole::Follower, base.region_id)
+            .leadership
+            .set_role(RegionRole::Follower)
             .is_some()
     );
     assert!(matches!(

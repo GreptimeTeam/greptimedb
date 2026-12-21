@@ -84,7 +84,7 @@ impl<S> RegionWorkerLoop<S> {
             return;
         }
 
-        let Some(staging_session) = region.staging_session() else {
+        let Some(staging_session) = region.leadership().staging_session() else {
             let _ = sender.send(error::RegionBusySnafu { region_id }.fail());
             return;
         };
@@ -125,7 +125,7 @@ impl<S> RegionWorkerLoop<S> {
     ) -> Result<HashMap<RegionId, String>> {
         let now = Instant::now();
         let local = if input_regions == [region.region_id]
-            && region.manifest_ctx.has_valid_leader_lease()
+            && region.leadership().has_valid_leader_lease()
         {
             local_remap_manifest(&region, staging_session, &new_partition_exprs).await
         } else {
@@ -167,14 +167,14 @@ impl<S> RegionWorkerLoop<S> {
         let lock_wait = waiting.elapsed();
         // Staging may have ended while the mapper was building the targets.
         ensure!(
-            region.staging_session() == Some(staging_session),
+            region.leadership().staging_session() == Some(staging_session),
             error::RegionBusySnafu {
                 region_id: region.region_id
             }
         );
         if let Some(version) = local_version {
             ensure!(
-                region.manifest_ctx.has_valid_leader_lease()
+                region.leadership().has_valid_leader_lease()
                     && manifest_manager
                         .committed_manifest_if_certain()
                         .is_some_and(|m| m.manifest_version == version),
@@ -207,7 +207,7 @@ async fn local_remap_manifest(
     session: u64,
     targets: &HashMap<RegionId, PartitionExpr>,
 ) -> Option<Arc<RegionManifest>> {
-    let info = region.manifest_ctx.staging_partition_info()?;
+    let info = region.leadership().staging_partition_info()?;
     let target = targets
         .get(&region.region_id)
         .map(|expr| expr.as_json_str())
@@ -225,11 +225,11 @@ async fn local_remap_manifest(
         .has_version_after(snapshot.manifest_version)
         .await
         .ok()?
-        || !region.manifest_ctx.has_valid_leader_lease()
+        || !region.leadership().has_valid_leader_lease()
     {
         return None;
     }
-    (region.staging_session() == Some(session)).then_some(snapshot)
+    (region.leadership().staging_session() == Some(session)).then_some(snapshot)
 }
 
 /// Wait for every upload even on error so a retry cannot overlap an unfinished write.

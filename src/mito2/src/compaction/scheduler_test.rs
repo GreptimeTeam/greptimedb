@@ -4369,7 +4369,9 @@ async fn test_finishing_compaction_of_blocked_region_starts_nothing(
         .task_id
         .clone();
     if awaiting_leader_lease {
-        manifest_ctx.start_leader_lease_wait_for_test(region_id, None);
+        manifest_ctx
+            .leadership
+            .start_leader_lease_wait_for_test(None);
     } else {
         version_control.apply_edit(
             Some(pending_tails_edit(vec![tail(1, 0, 1)])),

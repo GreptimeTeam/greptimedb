@@ -350,7 +350,7 @@ pub(crate) enum RoleTransition {
     Refuse,
 }
 
-/// The role transition table of [super::ManifestContext::set_role].
+/// The role transition table of [super::RegionLeadership::set_role].
 /// A role notification cannot enter staging. EndStaging owns the decision
 /// until the commit result, lease and any concurrent downgrade are known.
 pub(crate) fn next_state(current: RegionState, role: RegionRole) -> RoleTransition {
