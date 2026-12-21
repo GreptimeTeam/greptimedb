@@ -82,6 +82,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Native fulltext index exceeds a format limit: {reason}"))]
+    NativeIndexTooLarge {
+        reason: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display(
         "A row needs {bytes} bytes of native index terms, over the budget of {budget}"
     ))]
@@ -142,7 +149,9 @@ impl ErrorExt for Error {
             SerializeToJson { .. } | DeserializeFromJson { .. } => StatusCode::Internal,
 
             InvalidNativeIndex { .. } | DecodeNativeDirectory { .. } => StatusCode::Internal,
-            RowOverBudget { .. } | BuildNativeDirectory { .. } => StatusCode::Unexpected,
+            RowOverBudget { .. } | NativeIndexTooLarge { .. } | BuildNativeDirectory { .. } => {
+                StatusCode::Unexpected
+            }
         }
     }
 

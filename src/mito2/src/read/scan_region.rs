@@ -773,11 +773,18 @@ impl ScanRegion {
                         .iter()
                         .map(|&index| input.files[index].clone())
                         .collect();
+                    // The count tried the same term filters on these.
+                    let uncounted = split
+                        .uncounted_file_indices
+                        .iter()
+                        .map(|&index| input.files[index].file_id().file_id())
+                        .collect();
                     if let Some(plan) =
                         input
                             .with_sources(files, input.memtables.clone())
                             .and_then(|remaining| {
-                                let decision = aggr::TermDecision::new(&remaining, &self.request)?;
+                                let decision = aggr::TermDecision::new(&remaining, &self.request)?
+                                    .without(&uncounted)?;
                                 TermSelectionPlan::new(&remaining, Arc::new(decision), reader)
                             })
                     {

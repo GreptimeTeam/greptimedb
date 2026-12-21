@@ -36,7 +36,7 @@ use crate::sst::index::intermediate::TempFileProvider;
 pub(crate) fn skips_target(err: &IndexError) -> bool {
     matches!(
         err,
-        IndexError::RowOverBudget { .. } | IndexError::InvalidNativeIndex { .. }
+        IndexError::RowOverBudget { .. } | IndexError::NativeIndexTooLarge { .. }
     )
 }
 

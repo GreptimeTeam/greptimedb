@@ -75,6 +75,9 @@ pub(crate) struct StatisticsSplitPlan {
     /// Indexes into `ScanInput::files` of the other files intersecting the query
     /// time range. Memtable ranges always stay in the residual scan.
     pub(crate) remaining_file_indices: Vec<usize>,
+    /// Indexes of the remaining files whose postings failed to count the term
+    /// filters. The residual scan reads them without trying the postings again.
+    pub(crate) uncounted_file_indices: Vec<usize>,
     pub(crate) residual: SplitResidual,
 }
 
@@ -202,7 +205,7 @@ async fn count_term_rows(
             let count = match applier {
                 Some(applier) if file.meta_ref().fulltext_index_available() => {
                     let file_id = file.file_id();
-                    let count = applier.exact_term_count(
+                    let rows = applier.exact_term_rows(
                         file.index_id(),
                         Some(file.meta_ref().index_file_size()),
                         file.num_rows(),
@@ -211,10 +214,13 @@ async fn count_term_rows(
                         &terms.negatives,
                     );
                     async move {
-                        count.await.unwrap_or_else(|err| {
-                            warn!(err; "Failed to count term postings of {file_id}");
-                            None
-                        })
+                        match rows.await {
+                            Ok(rows) => rows.map(|rows| rows.len()),
+                            Err(err) => {
+                                warn!(err; "Failed to count term postings of {file_id}");
+                                None
+                            }
+                        }
                     }
                     .boxed()
                 }
@@ -233,7 +239,10 @@ async fn count_term_rows(
                 exact_rows = exact_rows.checked_add(usize::try_from(rows).ok()?)?;
                 exact.push(index);
             }
-            None => classification.remaining.push(index),
+            None => {
+                classification.remaining.push(index);
+                classification.uncounted.push(index);
+            }
         }
     }
     classification.exact = exact;
@@ -254,6 +263,8 @@ pub(crate) struct TermDecision {
     terms: TermFormula,
     /// Files with a fulltext index; the others are never proven.
     files: Vec<FileHandle>,
+    /// Kept for the whole scan and not charged to its memory; a roaring
+    /// bitmap takes at most about one bit per row of its file.
     rows: HashMap<FileId, tokio::sync::OnceCell<Option<Arc<RoaringBitmap>>>>,
 }
 
@@ -288,6 +299,15 @@ impl TermDecision {
                 .collect(),
             files,
         })
+    }
+
+    /// Leaves `files` to the residual part without reading their postings.
+    /// Returns `None` if no file is left to decide.
+    pub(crate) fn without(mut self, files: &HashSet<FileId>) -> Option<Self> {
+        self.files
+            .retain(|file| !files.contains(&file.file_id().file_id()));
+        self.rows.retain(|file_id, _| !files.contains(file_id));
+        (!self.files.is_empty()).then_some(self)
     }
 
     pub(crate) fn files(&self) -> &[FileHandle] {
@@ -513,6 +533,7 @@ fn resolve(
     Some(MetadataAggr::Split(StatisticsSplitPlan {
         stats,
         remaining_file_indices: classification.remaining,
+        uncounted_file_indices: classification.uncounted,
         residual: SplitResidual::Remaining,
     }))
 }
@@ -701,6 +722,8 @@ struct Classification {
     key_filter: bool,
     /// Term filters whose rows the exact files must count from postings.
     terms: Option<TermFormula>,
+    /// Indexes of the files in `remaining` whose postings failed to count.
+    uncounted: Vec<usize>,
 }
 
 impl Classification {
@@ -777,6 +800,7 @@ fn classify(
         exact_rows: 0,
         key_filter: filters.codec.is_some(),
         terms: filters.terms,
+        uncounted: Vec::new(),
     };
     for (position, (index, candidate)) in intersecting.into_iter().enumerate() {
         let file = &input.files[index];
