@@ -1,0 +1,19 @@
+src/cmd/tests/app/main.rs
+  s_65c3d8db9d2f8f::t_ce3bf5baf48b56 24,27,29,35
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b49e04b828b868835ffb9a80e12a06edc2a51f7b",
+  "prompts": {},
+  "sessions": {
+    "s_65c3d8db9d2f8f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a62-47be-7b83-b16c-0214dccc49a8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "WenyXu <wenymedia@gmail.com>"
+    }
+  }
+}
