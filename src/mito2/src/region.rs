@@ -37,7 +37,7 @@ use datafusion_common::ScalarValue;
 use futures::stream::{BoxStream, StreamExt};
 use partition::expr::PartitionExpr;
 use snafu::{OptionExt, ResultExt, ensure};
-pub(crate) use state::{LeaderMode, RegionOperation};
+pub(crate) use state::{LeaderMode, RegionOperation, WriteAdmission};
 pub use state::{LeaderState, RegionState};
 use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
