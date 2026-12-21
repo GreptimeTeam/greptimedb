@@ -579,7 +579,7 @@ async fn resolve_pipeline_and_ingest(
     let pipeline_params =
         GreptimePipelineParams::from_map(extract_pipeline_params_map_from_headers(headers));
 
-    match ingest_events(
+    let result = ingest_events(
         log_state.log_handler,
         pipeline,
         requests,
@@ -588,24 +588,54 @@ async fn resolve_pipeline_and_ingest(
         tag_columns,
         apply_tags,
     )
-    .await
-    {
+    .await;
+    hec_ingest_response(result)
+}
+
+/// Insert failures come back as `Ok(HttpResponse::Error)`, so they are matched
+/// before the success arm.
+fn hec_ingest_response(result: Result<HttpResponse>) -> axum::response::Response {
+    let (status_code, msg) = match result {
+        Ok(HttpResponse::Error(resp)) => (
+            common_error::status_code::StatusCode::from_u32(resp.code())
+                .unwrap_or(common_error::status_code::StatusCode::Unknown),
+            resp.into_message(),
+        ),
         // HEC code 0 == "Success".
-        Ok(_) => hec_response(StatusCode::OK, 0, "Success"),
+        Ok(_) => return hec_response(StatusCode::OK, 0, "Success"),
         Err(e) => {
             error!(e; "failed to ingest splunk hec events");
-            // client errors -> HEC code 6, else 8.
-            let status = status_code_to_http_status(&e.status_code());
-            let code = if status.is_client_error() { 6 } else { 8 };
-            let msg = e.to_string();
-            hec_response(status, code, &msg)
+            (e.status_code(), e.to_string())
         }
-    }
+    };
+    // client errors -> HEC code 6, else 8.
+    let status = status_code_to_http_status(&status_code);
+    let code = if status.is_client_error() { 6 } else { 8 };
+    hec_response(status, code, &msg)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::result::error_result::ErrorResponse;
+
+    #[tokio::test]
+    async fn failed_insert_is_not_acknowledged_as_success() {
+        let result = Ok(HttpResponse::Error(ErrorResponse::from_error_message(
+            common_error::status_code::StatusCode::TableNotFound,
+            "Table not found: missing_idx".to_string(),
+        )));
+
+        let resp = hec_ingest_response(result);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            json!({"text": "Table not found: missing_idx", "code": 6})
+        );
+    }
 
     fn events_for(body: &[u8]) -> Vec<VrlValue> {
         parse_hec_events(body).unwrap()
