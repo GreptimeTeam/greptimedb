@@ -21,6 +21,7 @@ use common_time::Timestamp;
 use common_time::util::current_time_millis;
 use datatypes::data_type::ConcreteDataType;
 use datatypes::value::Value;
+use libfuzzer_sys::arbitrary::{Arbitrary, Unstructured};
 use libfuzzer_sys::fuzz_target;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaChaRng;
@@ -29,12 +30,32 @@ use sqlx::{Executor, MySql, MySqlPool};
 use tests_fuzz::error::{self, Result};
 use tests_fuzz::ir::{Column, Ident, RowValue};
 use tests_fuzz::utils::{
-    Connections, compact_table_strict_window, flush_memtable, init_greptime_connections_via_env,
+    Connections, compact_table_strict_window, flush_memtable, get_fuzz_override,
+    init_greptime_connections_via_env,
 };
 use tests_fuzz::validator::row;
 
 const FIRST_TIMESTAMP_MS: i64 = 1_700_000_000_000;
 static NEXT_CASE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug)]
+struct FuzzInput {
+    seed: u64,
+}
+
+impl Arbitrary<'_> for FuzzInput {
+    fn arbitrary(u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
+        let seed = match get_fuzz_override::<u64>("SEED") {
+            Some(seed) => seed,
+            None => u64::arbitrary(u)?,
+        };
+        Ok(Self { seed })
+    }
+
+    fn size_hint(depth: usize) -> (usize, Option<usize>) {
+        u64::size_hint(depth)
+    }
+}
 
 struct TestRow {
     timestamp_ms: i64,
@@ -42,11 +63,11 @@ struct TestRow {
     reading: i64,
 }
 
-async fn execute_sql(db: &MySqlPool, sql: &str) -> Result<()> {
+async fn execute_sql(db: &MySqlPool, sql: &str) -> Result<u64> {
     db.execute(sqlx::AssertSqlSafe(sql))
         .await
-        .context(error::ExecuteQuerySnafu { sql })?;
-    Ok(())
+        .map(|result| result.rows_affected())
+        .context(error::ExecuteQuerySnafu { sql })
 }
 
 async fn assert_surviving_rows(db: &MySqlPool, table: &Ident, expected: &[TestRow]) -> Result<()> {
@@ -80,7 +101,7 @@ async fn assert_surviving_rows(db: &MySqlPool, table: &Ident, expected: &[TestRo
         })
         .collect();
 
-    // Each inserted timestamp is unique, and retain preserves insertion order.
+    // The model stays sorted by timestamp, including after re-inserts.
     let sql = format!("SELECT ts, sensor, reading FROM {table} ORDER BY ts");
     let actual = row::fetch_values(db, &sql).await?;
     row::assert_eq::<MySql>(&columns, &actual, &expected)
@@ -89,18 +110,19 @@ async fn assert_surviving_rows(db: &MySqlPool, table: &Ident, expected: &[TestRo
 async fn exercise_deletes(db: &MySqlPool, table: &Ident, seed: u64) -> Result<()> {
     let mut rng = ChaChaRng::seed_from_u64(seed);
     let mut expected = Vec::new();
+    let mut rows_to_reinsert: Vec<TestRow> = Vec::new();
     let rounds = rng.random_range(3_i64..=6);
 
     for round in 0..rounds {
         let first_ts = FIRST_TIMESTAMP_MS + round * 100;
         let row_count = rng.random_range(4_i64..=12);
-        let batch: Vec<_> = (0..row_count)
-            .map(|offset| TestRow {
-                timestamp_ms: first_ts + offset,
-                sensor: offset % 3,
-                reading: rng.random_range(-1_000..=1_000),
-            })
-            .collect();
+        let mut batch = std::mem::take(&mut rows_to_reinsert);
+        let reinserted = batch.len();
+        batch.extend((0..row_count).map(|offset| TestRow {
+            timestamp_ms: first_ts + offset,
+            sensor: offset % 3,
+            reading: rng.random_range(-1_000..=1_000),
+        }));
         let values = batch
             .iter()
             .map(|row| format!("({}, {}, {})", row.timestamp_ms, row.sensor, row.reading))
@@ -109,13 +131,14 @@ async fn exercise_deletes(db: &MySqlPool, table: &Ident, seed: u64) -> Result<()
         let insert = format!("INSERT INTO {table} (ts, sensor, reading) VALUES {values}");
         execute_sql(db, &insert).await?;
         expected.extend(batch);
+        expected.sort_unstable_by_key(|row| row.timestamp_ms);
+        // Check re-inserts while the new versions are still in the memtable.
+        assert_surviving_rows(db, table, &expected).await?;
 
         let on_disk = round == 1 || (round > 1 && rng.random_bool(0.5));
         if on_disk {
             flush_memtable(db, table).await?;
         }
-
-        assert_surviving_rows(db, table, &expected).await?;
 
         // Exercise a real delete in the first in-memory and flushed rounds.
         // Subsequent rounds can also select sensor 3, which was never inserted.
@@ -123,19 +146,34 @@ async fn exercise_deletes(db: &MySqlPool, table: &Ident, seed: u64) -> Result<()
         let sensor = rng.random_range(0..sensor_count);
         let cutoff = first_ts + rng.random_range(2..row_count);
         let predicate = format!("sensor = {sensor} AND ts <= {cutoff}::timestamp");
-        info!("fuzz_delete seed={seed}, round={round}, table={table}, predicate={predicate}");
-        execute_sql(db, &format!("DELETE FROM {table} WHERE {predicate}")).await?;
+        info!(
+            "fuzz_delete seed={seed}, round={round}, table={table}, \
+             reinserted={reinserted}, predicate={predicate}"
+        );
+        let delete = format!("DELETE FROM {table} WHERE {predicate}");
+        let affected_rows = execute_sql(db, &delete).await?;
 
-        expected.retain(|row| row.sensor != sensor || row.timestamp_ms > cutoff);
-
-        let matches =
-            row::fetch_values(db, &format!("SELECT ts FROM {table} WHERE {predicate}")).await?;
+        let previous_count = expected.len();
+        // Round 1 always persists a matching delete before round 2 reuses its keys.
+        let reinsert_next_round = on_disk && round + 1 < rounds;
+        expected.retain(|row| {
+            let deleted = row.sensor == sensor && row.timestamp_ms <= cutoff;
+            if deleted && reinsert_next_round && row.timestamp_ms >= first_ts {
+                rows_to_reinsert.push(TestRow {
+                    timestamp_ms: row.timestamp_ms,
+                    sensor: row.sensor,
+                    reading: row.reading + 1,
+                });
+            }
+            !deleted
+        });
+        let expected_affected_rows = (previous_count - expected.len()) as u64;
         ensure!(
-            matches.is_empty(),
+            affected_rows == expected_affected_rows,
             error::AssertSnafu {
                 reason: format!(
-                    "seed {seed}, round {round}: {predicate} still matches {} rows",
-                    matches.len()
+                    "seed {seed}, round {round}: DELETE WHERE {predicate} affected \
+                     {affected_rows} rows, expected {expected_affected_rows}"
                 ),
             }
         );
@@ -170,10 +208,11 @@ async fn run_case(db: &MySqlPool, seed: u64) -> Result<()> {
 
     let result = exercise_deletes(db, &table, seed).await;
     let cleanup = execute_sql(db, &format!("DROP TABLE {table}")).await;
-    result.and(cleanup)
+    result.and(cleanup.map(|_| ()))
 }
 
-fuzz_target!(|seed: u64| {
+fuzz_target!(|input: FuzzInput| {
+    let seed = input.seed;
     common_telemetry::init_default_ut_logging();
     common_runtime::block_on_global(async {
         let Connections { mysql } = init_greptime_connections_via_env().await;
