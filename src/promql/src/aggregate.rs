@@ -49,6 +49,7 @@ use crate::grid_series::{GridSeriesBuilder, external, merge_same_labelset};
 use crate::histogram_eval::float_histogram::FloatHistogram;
 use crate::histogram_eval::histogram_string;
 use crate::map::{drop_metric_name, rebuild_labels, validate_grid_series, validate_scalar};
+use crate::native::execute::merge_workspace_bytes;
 use crate::range_eval::quantile;
 
 /// Float aggregations without a parameter.
@@ -412,12 +413,12 @@ impl FloatAggregator {
 
     pub(crate) fn finish_budgeted(
         self,
-        budget: impl FnMut(usize) -> Result<()>,
+        mut budget: impl FnMut(usize) -> Result<()>,
     ) -> Result<Vec<Series>> {
         let state = self.state_bytes();
         let schema = Arc::clone(&self.schema);
-        let output = finish_groups_budgeted(self.schema, self.op, self.groups, state, budget)?;
-        grouping_labels(!self.by, &schema, output)
+        let output = finish_groups_budgeted(self.schema, self.op, self.groups, state, &mut budget)?;
+        grouping_labels_budgeted(!self.by, &schema, output, state, budget)
     }
 }
 
@@ -1029,7 +1030,19 @@ impl Grouping<'_> {
 fn grouping_labels(
     without: bool,
     schema: &Arc<SeriesSchema>,
+    output: Vec<Series>,
+) -> Result<Vec<Series>> {
+    grouping_labels_budgeted(without, schema, output, 0, |_| Ok(()))
+}
+
+/// [`grouping_labels`] after a budgeted finish: the merge workspace is admitted on top of `state`
+/// and the finished results before the merge allocates it.
+fn grouping_labels_budgeted(
+    without: bool,
+    schema: &Arc<SeriesSchema>,
     mut output: Vec<Series>,
+    state: usize,
+    mut budget: impl FnMut(usize) -> Result<()>,
 ) -> Result<Vec<Series>> {
     if !without {
         return Ok(output);
@@ -1046,11 +1059,22 @@ fn grouping_labels(
             dropped = true;
         }
     }
-    if dropped {
-        merge_same_labelset(schema, output)
-    } else {
-        Ok(output)
+    if !dropped {
+        return Ok(output);
     }
+    let rows = output.iter().fold(0usize, |rows, series| {
+        rows.saturating_add(series.time.len())
+    });
+    let held = output.iter().fold(
+        state.saturating_add(output.capacity().saturating_mul(size_of::<Series>())),
+        |held, series| held.saturating_add(crate::grid_series::series_bytes(series)),
+    );
+    budget(held.saturating_add(merge_workspace_bytes(
+        rows,
+        output.len(),
+        schema.fields.len(),
+    )))?;
+    merge_same_labelset(schema, output)
 }
 
 type LabelKey = Vec<(Arc<str>, Arc<str>)>;

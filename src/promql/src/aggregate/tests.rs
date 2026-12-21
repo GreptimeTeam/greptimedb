@@ -1604,6 +1604,87 @@ fn without_keeps_groups_that_differ_only_in_type_or_unit_apart() {
     assert_eq!(values(&output[0], 0), (0, vec![Some(2.0), Some(3.0)]));
 }
 
+/// Results of `without` groups apart only by `__type__`/`__unit__` merge after the last group is
+/// admitted; the merge workspace is admitted before it runs, on both finish paths.
+#[test]
+fn without_merge_is_admitted_before_it_runs() {
+    const POINTS: usize = 64;
+    let schema = schema_with_grid_len(&["value"], POINTS as u64);
+    // Alternating points: every row of the merged result is its own run.
+    let series = |unit, instance, parity| {
+        let values: Vec<_> = (0..POINTS)
+            .map(|point| (point % 2 == parity).then_some(point as f64))
+            .collect();
+        input(
+            &schema,
+            metric(
+                "c",
+                &[("__unit__", unit), ("instance", instance), ("job", "x")],
+            ),
+            0,
+            &[values],
+        )
+    };
+    let inputs = [series("seconds", "a", 0), series("bytes", "b", 1)];
+    let without = Grouping::Without(&["instance"]);
+    // The same two results, labelled as they are when the merge starts.
+    let mut unmerged = aggregate_float(
+        &schema,
+        &inputs,
+        AggregateOp::Sum,
+        Grouping::By(&["__unit__", "job"]),
+    )
+    .unwrap();
+    for series in &mut unmerged {
+        series.metric = drop_metric_name(&series.metric).unwrap();
+    }
+    let results = unmerged
+        .iter()
+        .map(crate::grid_series::series_bytes)
+        .sum::<usize>()
+        + unmerged.len() * size_of::<Series>();
+    let workspace = crate::native::execute::merge_workspace_bytes(POINTS, unmerged.len(), 1);
+    let admits_merge = |state: usize, peak: usize, path: &str| {
+        assert!(
+            peak >= state + results + workspace,
+            "{path}: admitted at most {peak} bytes before merging {} rows",
+            POINTS
+        );
+    };
+
+    let mut aggregator = FloatAggregator::try_new(&schema, AggregateOp::Sum, without).unwrap();
+    for series in &inputs {
+        aggregator.update(series).unwrap();
+    }
+    let state = aggregator.state_bytes();
+    let mut peak = 0;
+    let output = aggregator
+        .finish_budgeted(|bytes| {
+            peak = peak.max(bytes);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(output.len(), 1);
+    admits_merge(state, peak, "fold");
+
+    let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum, without).unwrap();
+    for series in &inputs {
+        let mut partition = FloatAggregator::try_new(&schema, AggregateOp::Sum, without).unwrap();
+        partition.update(series).unwrap();
+        merge_partial(&mut merger, partition.finish_partial().unwrap());
+    }
+    let state = merger.state_bytes();
+    let mut peak = 0;
+    let output = merger
+        .finish_budgeted(|bytes| {
+            peak = peak.max(bytes);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(output.len(), 1);
+    admits_merge(state, peak, "merge");
+}
+
 #[test]
 fn empty_inputs_produce_no_groups() {
     let schema = schema(&["a", "b"]);

@@ -42,8 +42,8 @@ use crate::aggregate::{
     AggregateOp, BLOCK_POINTS, FloatAggregator, FloatState, Group, Grouping, HistogramAccumulator,
     HistogramEvidence, LabelKey, accumulator_bytes, block_bytes, btree_backing_bytes,
     evidence_summary, finish_groups, finish_groups_budgeted, grouping_labels,
-    hash_map_backing_bytes, histogram_backing_bytes, label_key, metric_bytes, next_hash_capacity,
-    state_seen,
+    grouping_labels_budgeted, hash_map_backing_bytes, histogram_backing_bytes, label_key,
+    metric_bytes, next_hash_capacity, state_seen,
 };
 use crate::functions::kahan_inc;
 
@@ -832,12 +832,13 @@ impl FloatMerger {
     /// [`Self::finish`], admitting the result on top of what the merge still holds.
     pub(crate) fn finish_budgeted(
         self,
-        budget: impl FnMut(usize) -> Result<()>,
+        mut budget: impl FnMut(usize) -> Result<()>,
     ) -> Result<Vec<Series>> {
         let schema = Arc::clone(&self.schema);
+        let retained = self.retained;
         let output =
-            finish_groups_budgeted(self.schema, self.op, self.groups, self.retained, budget)?;
-        grouping_labels(self.without, &schema, output)
+            finish_groups_budgeted(self.schema, self.op, self.groups, retained, &mut budget)?;
+        grouping_labels_budgeted(self.without, &schema, output, retained, budget)
     }
 }
 

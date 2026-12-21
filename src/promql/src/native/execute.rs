@@ -1972,20 +1972,32 @@ fn vector_workspace_bytes(op: &BoundVectorOp, schema: &SeriesSchema, series: &[S
                 },
             );
         }
-        BoundVectorOp::CountValues { .. } => {
+        BoundVectorOp::CountValues { group, .. } => {
             let label = std::mem::size_of::<(Arc<str>, Arc<str>)>();
             // A 17-digit value with sign, point and exponent. Large magnitudes formatted in full
             // can be longer.
             let value = 24;
-            let group = std::mem::size_of::<Vec<f64>>()
+            let group_bytes = std::mem::size_of::<Vec<f64>>()
                 + fields * std::mem::size_of::<f64>()
                 + std::mem::size_of::<Series>()
                 + fields * std::mem::size_of::<Samples>();
-            return series.iter().fold(0usize, |total, item| {
+            let groups = series.iter().fold(0usize, |total, item| {
                 let labels = 2 * (item.metric.tags().len() + 2) * label + value;
                 let samples = item.time.len().saturating_mul(fields);
-                total.saturating_add(samples.saturating_mul(group + labels))
+                total.saturating_add(samples.saturating_mul(group_bytes + labels))
             });
+            // `without` results apart only by `__type__`/`__unit__` merge after counting; each
+            // sample can be its own result.
+            let merge = match group {
+                Grouping::Without(_) => {
+                    let rows = series
+                        .iter()
+                        .fold(0usize, |rows, item| rows.saturating_add(item.time.len()));
+                    merge_workspace_bytes(rows, rows, fields)
+                }
+                Grouping::By(_) => 0,
+            };
+            return groups.saturating_add(merge);
         }
         BoundVectorOp::TopK { .. }
         | BoundVectorOp::LimitK { .. }
