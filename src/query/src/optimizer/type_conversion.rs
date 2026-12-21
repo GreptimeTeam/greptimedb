@@ -30,7 +30,6 @@ use session::context::QueryContextRef;
 use crate::QueryEngineContext;
 use crate::optimizer::ExtensionAnalyzerRule;
 use crate::optimizer::insert_assignment::rewrite_insert_assignments;
-use crate::plan::ExtractExpr;
 
 /// TypeConversionRule converts some literal values in logical plan to other types according
 /// to data type of corresponding columns.
@@ -84,7 +83,7 @@ impl ExtensionAnalyzerRule for TypeConversionRule {
                 let mut converter = TypeConverter::new(plan.schema().clone(), ctx.query_ctx());
                 let inputs = plan.inputs().into_iter().cloned().collect::<Vec<_>>();
                 let expr = plan
-                    .expressions_consider_join()
+                    .expressions()
                     .into_iter()
                     .map(|e| e.rewrite(&mut converter).map(|x| x.data))
                     .collect::<Result<Vec<_>>>()?;
@@ -102,7 +101,7 @@ impl ExtensionAnalyzerRule for TypeConversionRule {
                 let mut converter = TypeConverter::new(plan.schema().clone(), ctx.query_ctx());
                 let inputs = plan.inputs().into_iter().cloned().collect::<Vec<_>>();
                 let expr = plan
-                    .expressions_consider_join()
+                    .expressions()
                     .into_iter()
                     .map(|e| e.rewrite(&mut converter).map(|x| x.data))
                     .collect::<Result<Vec<_>>>()?;
@@ -118,7 +117,7 @@ impl ExtensionAnalyzerRule for TypeConversionRule {
                 let plan = LogicalPlan::Join(join);
                 let inputs = plan.inputs().into_iter().cloned().collect::<Vec<_>>();
                 let expr = plan
-                    .expressions_consider_join()
+                    .expressions()
                     .into_iter()
                     .map(|e| e.rewrite(&mut converter).map(|x| x.data))
                     .collect::<Result<Vec<_>>>()?;

@@ -396,7 +396,7 @@ impl GridSeriesBuilder {
     }
 
     /// Whether the next [`Self::finish`] or [`Self::take_buffered`] has rows to return.
-    pub fn has_pending(&self) -> bool {
+    fn has_pending(&self) -> bool {
         self.current_span.is_some()
     }
 

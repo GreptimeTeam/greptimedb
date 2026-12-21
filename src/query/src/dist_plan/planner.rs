@@ -37,6 +37,7 @@ use datafusion_common::{DataFusionError, TableReference};
 use datafusion_expr::{Extension, LogicalPlan, UserDefinedLogicalNode};
 use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
 use datatypes::prelude::ConcreteDataType;
+use datatypes::series::frame::SeriesIdentityEncoding;
 use datatypes::value::Value;
 use partition::expr::{Operand, PartitionExpr, RestrictedOp};
 use partition::function::IcebergHash;
@@ -50,16 +51,16 @@ use table::metadata::{TableInfo, TableInfoRef, TableType};
 use table::table::adapter::DfTableProviderAdapter;
 use table::table_name::TableName;
 
-use crate::dist_plan::MaterializedInput;
 use crate::dist_plan::PredicateExtractor;
 use crate::dist_plan::materialize_broadcast_join::MaterializeBroadcastJoin;
 use crate::dist_plan::materialize_exec::MaterializeExec;
 use crate::dist_plan::merge_scan::{
-    MergeScanBroadcast, MergeScanExec, MergeScanLogicalPlan, RouteLayout,
-    requires_whole_series_routes, routes_changed_error,
+    MergeScanBroadcast, MergeScanExec, RouteLayout, requires_whole_series_routes,
+    routes_changed_error,
 };
 use crate::dist_plan::merge_sort::{MergeSortExec, MergeSortLogicalPlan};
 use crate::dist_plan::region_pruner::{ConstraintPruner, partition_comparison_matches};
+use crate::dist_plan::{MaterializedInput, MergeScanLogicalPlan};
 use crate::error::{CatalogSnafu, PartitionRuleManagerSnafu, TableNotFoundSnafu};
 use crate::optimizer::expr_depth;
 use crate::region_query::RegionQueryHandlerRef;
@@ -165,6 +166,7 @@ struct RegionReadPlan {
     regions: Vec<RegionId>,
     series_disjoint: bool,
     route_layout: RouteLayout,
+    raw_identity: Option<SeriesIdentityEncoding>,
 }
 
 /// The partition layout captured by a scan's table metadata, including physical
@@ -391,8 +393,8 @@ impl ExtensionPlanner for DistExtensionPlanner {
         }
 
         let optimized_plan = input_plan;
-        // A raw source or a plan that requires whole-series routes only answers correctly on the
-        // regions, so a routing failure is returned rather than replaced by a local plan.
+        // A region-local series plan only answers correctly on the regions, so a routing failure
+        // is returned rather than replaced by a local plan.
         let requires_regions = matches!(input_plan, LogicalPlan::Extension(extension)
             if extension.node.as_any().is::<promql::extension_plan::RawSeriesSource>())
             || requires_whole_series_routes(input_plan)?;
@@ -419,6 +421,10 @@ impl ExtensionPlanner for DistExtensionPlanner {
 
         // TODO(ruihang): generate different execution plans for different variant merge operation
         let schema = merge_scan.schema().as_arrow();
+        let raw_schema = route_plan
+            .raw_identity
+            .map(|identity| identity.declare(Arc::new(schema.clone())));
+        let schema = raw_schema.as_deref().unwrap_or(schema);
         let session_state = session
             .as_any()
             .downcast_ref::<SessionState>()
@@ -736,7 +742,39 @@ impl DistExtensionPlanner {
                 )
                 .await
             };
+        // Logical metric tables inherit the identity layout of their physical data region.
+        let raw_identity = if matches!(logical_plan, LogicalPlan::Extension(extension)
+            if extension.node.as_any().is::<promql::extension_plan::RawSeriesSource>())
+        {
+            let physical = if physical_table_id == table_info.table_id() {
+                table_info
+            } else {
+                self.catalog_manager
+                    .table_info_by_id(physical_table_id)
+                    .await
+                    .context(CatalogSnafu)?
+                    .with_context(|| TableNotFoundSnafu {
+                        table: physical_table_id.to_string(),
+                    })?
+            };
+            Some(
+                if physical
+                    .meta
+                    .options
+                    .extra_options
+                    .get(store_api::mito_engine_options::SST_FORMAT_KEY)
+                    .is_some_and(|format| format == "narthex")
+                {
+                    SeriesIdentityEncoding::MetricId
+                } else {
+                    SeriesIdentityEncoding::PrimaryKey
+                },
+            )
+        } else {
+            None
+        };
         Ok(RegionReadPlan {
+            raw_identity,
             regions,
             series_disjoint,
             route_layout,
@@ -1302,6 +1340,7 @@ mod tests {
                 physical_partition_keys,
                 table_route,
                 stale_partition_cache,
+                None,
             )
             .await;
         (planner, filtered_probe_plan(table_source), table_name)
@@ -1340,6 +1379,7 @@ mod tests {
             physical_partition_keys,
             TableRouteValue::physical(routes),
             None,
+            None,
         )
         .await
     }
@@ -1349,13 +1389,21 @@ mod tests {
         physical_partition_keys: Vec<usize>,
         table_route: TableRouteValue,
         stale_partition_cache: Option<PhysicalPartitionInfo>,
+        format: Option<&str>,
     ) -> (DistExtensionPlanner, Arc<DefaultTableSource>, TableName) {
-        let physical_info = table_info(
+        let mut physical_info = table_info(
             PHYSICAL_TABLE_ID,
             "physical",
             &["host", "rack", DATA_SCHEMA_TABLE_ID_COLUMN_NAME],
             physical_partition_keys,
         );
+        if let Some(format) = format {
+            physical_info
+                .meta
+                .options
+                .extra_options
+                .insert("sst_format".into(), format.into());
+        }
         let logical_partition_keys = physical_info
             .meta
             .partition_column_names()
@@ -1487,6 +1535,37 @@ mod tests {
                     .and(partition_col("rack").gt_eq(Value::String("n".into()))),
             ),
         ]
+    }
+
+    #[tokio::test]
+    async fn raw_identity_uses_physical_table_format() {
+        use datatypes::series::frame::SeriesIdentityEncoding;
+        use promql::extension_plan::RawSeriesSource;
+        for (format, expected) in [
+            (None, SeriesIdentityEncoding::PrimaryKey),
+            (Some("narthex"), SeriesIdentityEncoding::MetricId),
+        ] {
+            let (planner, source, name) = planner_and_source_for_routes_with_partition_cache(
+                &["host"],
+                vec![0],
+                TableRouteValue::physical(vec![region_route(1, None)]),
+                None,
+                format,
+            )
+            .await;
+            let raw = RawSeriesSource::try_new(
+                Arc::from("logical"),
+                vec!["host".into()],
+                vec!["value".into()],
+                filtered_probe_plan(source),
+            )
+            .unwrap();
+            let plan = LogicalPlan::Extension(datafusion_expr::Extension {
+                node: Arc::new(raw),
+            });
+            let route = planner.get_region_plan(&name, &plan).await.unwrap();
+            assert_eq!(route.raw_identity, Some(expected));
+        }
     }
 
     #[tokio::test]

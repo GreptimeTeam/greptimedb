@@ -69,8 +69,6 @@ use crate::error::{QueryExecutionSnafu, Result};
 pub struct WindowedSortExec {
     /// Physical sort expressions(that is, sort by timestamp)
     expression: PhysicalSortExpr,
-    /// Optional number of rows to fetch. Stops producing rows after this fetch
-    fetch: Option<usize>,
     /// The input ranges indicate input stream will be composed of those ranges in given order.
     ///
     /// Each partition has one vector of `PartitionRange`.
@@ -122,7 +120,6 @@ pub fn check_partition_range_monotonicity(
 impl WindowedSortExec {
     pub fn try_new(
         expression: PhysicalSortExpr,
-        fetch: Option<usize>,
         ranges: Vec<Vec<PartitionRange>>,
         input: Arc<dyn ExecutionPlan>,
     ) -> Result<Self> {
@@ -149,7 +146,6 @@ impl WindowedSortExec {
 
         Ok(Self {
             expression,
-            fetch,
             ranges,
             all_avail_working_range,
             input,
@@ -187,11 +183,7 @@ impl DisplayAs for WindowedSortExec {
             "WindowedSortExec: expr={} num_ranges={}",
             self.expression,
             self.ranges.len()
-        )?;
-        if let Some(fetch) = self.fetch {
-            write!(f, " fetch={}", fetch)?;
-        }
-        Ok(())
+        )
     }
 }
 
@@ -226,7 +218,6 @@ impl ExecutionPlan for WindowedSortExec {
         };
         let new = Self::try_new(
             self.expression.clone(),
-            self.fetch,
             self.ranges.clone(),
             new_input.clone(),
         )?;
@@ -282,16 +273,12 @@ pub struct WindowedSortStream {
     working_idx: usize,
     /// input stream assumed reading in order of `PartitionRange`
     input: DfSendableRecordBatchStream,
-    /// Whether this stream is terminated. For reasons like limit reached or input stream is done.
+    /// Whether this stream is terminated because the input stream is done.
     is_terminated: bool,
     /// Output Schema, which is the same as input schema, since this is a sort plan
     schema: SchemaRef,
     /// Physical sort expressions(that is, sort by timestamp)
     expression: PhysicalSortExpr,
-    /// Optional number of rows to fetch. Stops producing rows after this fetch
-    fetch: Option<usize>,
-    /// number of rows produced
-    produced: usize,
     /// Resulting Stream(`merge_stream`)'s batch size, merely a suggestion
     batch_size: usize,
     /// All available working ranges and their corresponding working set
@@ -324,8 +311,6 @@ impl WindowedSortStream {
             input,
             is_terminated: false,
             expression: exec.expression.clone(),
-            fetch: exec.fetch,
-            produced: 0,
             batch_size: context.session_config().batch_size(),
             all_avail_working_range: exec.all_avail_working_range[partition].clone(),
             ranges: exec.ranges[partition].clone(),
@@ -403,22 +388,7 @@ impl WindowedSortStream {
         while let Some(merge_stream) = &mut self.merge_stream.front_mut() {
             match merge_stream.as_mut().poll_next(cx) {
                 Poll::Ready(Some(Ok(batch))) => {
-                    let ret = if let Some(remaining) = self.remaining_fetch() {
-                        if remaining == 0 {
-                            self.is_terminated = true;
-                            None
-                        } else if remaining < batch.num_rows() {
-                            self.produced += remaining;
-                            Some(Ok(batch.slice(0, remaining)))
-                        } else {
-                            self.produced += batch.num_rows();
-                            Some(Ok(batch))
-                        }
-                    } else {
-                        self.produced += batch.num_rows();
-                        Some(Ok(batch))
-                    };
-                    return Poll::Ready(ret);
+                    return Poll::Ready(Some(Ok(batch)));
                 }
                 Poll::Ready(Some(Err(e))) => {
                     return Poll::Ready(Some(Err(e)));
@@ -660,7 +630,6 @@ impl WindowedSortStream {
             return Ok(());
         }
 
-        let fetch = self.remaining_fetch();
         let reservation = MemoryConsumer::new(format!("WindowedSortStream[{}]", self.merge_count))
             .register(&self.memory_pool);
         self.merge_count += 1;
@@ -671,19 +640,11 @@ impl WindowedSortStream {
             .with_expressions(&[self.expression.clone()].into())
             .with_metrics(self.metrics.clone())
             .with_batch_size(self.batch_size)
-            .with_fetch(fetch)
             .with_reservation(reservation)
             .build()?;
         self.merge_stream.push_back(resulting_stream);
         // this working range is done, move to next working range
         Ok(())
-    }
-
-    /// Remaining number of rows to fetch, if no fetch limit, return None
-    /// if fetch limit is reached, return Some(0)
-    fn remaining_fetch(&self) -> Option<usize> {
-        let total_now = self.produced;
-        self.fetch.map(|p| p.saturating_sub(total_now))
     }
 }
 
@@ -2614,7 +2575,6 @@ mod test {
     #[derive(Debug)]
     struct TestStream {
         expression: PhysicalSortExpr,
-        fetch: Option<usize>,
         input: Vec<(PartitionRange, DfRecordBatch)>,
         output: Vec<DfRecordBatch>,
         schema: SchemaRef,
@@ -2623,7 +2583,6 @@ mod test {
     impl TestStream {
         fn new(
             opt: SortOptions,
-            fetch: Option<usize>,
             unit: TimeUnit,
             input: Vec<(PartitionRange, Vec<ArrayRef>)>,
             expected: Vec<Vec<ArrayRef>>,
@@ -2644,7 +2603,6 @@ mod test {
                 .collect_vec();
             Self {
                 expression,
-                fetch,
                 input,
                 output: output_batchs,
                 schema,
@@ -2653,13 +2611,11 @@ mod test {
 
         fn new_simple(
             descending: bool,
-            fetch: Option<usize>,
             input: Vec<(PartitionRange, Vec<ArrayRef>)>,
             expected: Vec<Vec<ArrayRef>>,
         ) -> Self {
             Self::new(
                 helpers::default_sort_opts(descending),
-                fetch,
                 TimeUnit::Millisecond,
                 input,
                 expected,
@@ -2673,7 +2629,6 @@ mod test {
 
             let exec = WindowedSortExec::try_new(
                 self.expression.clone(),
-                self.fetch,
                 vec![ranges],
                 Arc::new(mock_input),
             )
@@ -2695,11 +2650,10 @@ mod test {
         use helpers::*;
         let test_cases = [
             // Empty input
-            TestStream::new_simple(false, None, vec![], vec![]),
+            TestStream::new_simple(false, vec![], vec![]),
             // One empty batch, one with data
             TestStream::new_simple(
                 false,
-                None,
                 vec![
                     (partition_range(1, 2, 1, 0), vec![ts_array([])]),
                     (partition_range(1, 3, 1, 0), vec![ts_array([2])]),
@@ -2709,7 +2663,6 @@ mod test {
             // Both batches empty
             TestStream::new_simple(
                 false,
-                None,
                 vec![
                     (partition_range(1, 2, 1, 0), vec![ts_array([])]),
                     (partition_range(1, 3, 1, 0), vec![ts_array([])]),
@@ -2719,7 +2672,6 @@ mod test {
             // Indistinguishable boundary case - value at exact boundary
             TestStream::new_simple(
                 false,
-                None,
                 vec![
                     (partition_range(1, 2, 1, 0), vec![ts_array([1])]),
                     (partition_range(1, 3, 1, 0), vec![ts_array([2])]),
@@ -2741,7 +2693,6 @@ mod test {
             // Direct emit - overlapping ranges without merge
             TestStream::new_simple(
                 false,
-                None,
                 vec![
                     (partition_range(1, 3, 1, 0), vec![ts_array([1, 2])]),
                     (partition_range(1, 4, 1, 0), vec![ts_array([2, 3])]),
@@ -2755,7 +2706,6 @@ mod test {
             // Cross working range batch intersection - triggers merge
             TestStream::new_simple(
                 false,
-                None,
                 vec![
                     (partition_range(1, 3, 1, 0), vec![ts_array([1, 2])]),
                     (partition_range(1, 4, 1, 1), vec![ts_array([1, 2, 3])]),
@@ -2765,7 +2715,6 @@ mod test {
             // No overlap case - separate ranges
             TestStream::new_simple(
                 false,
-                None,
                 vec![
                     (partition_range(1, 3, 1, 0), vec![ts_array([1, 2])]),
                     (partition_range(1, 4, 1, 1), vec![ts_array([1, 2, 3])]),
@@ -2786,51 +2735,12 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_window_sort_with_fetch() {
-        use helpers::*;
-        let test_cases = [
-            // Fetch limit stops at 6 rows
-            TestStream::new_simple(
-                false,
-                Some(6),
-                vec![
-                    (partition_range(1, 3, 1, 0), vec![ts_array([1, 2])]),
-                    (partition_range(1, 4, 1, 1), vec![ts_array([1, 2, 3])]),
-                    (partition_range(3, 6, 1, 1), vec![ts_array([4, 5])]),
-                ],
-                vec![
-                    vec![ts_array([1, 1, 2, 2])],
-                    vec![ts_array([3])],
-                    vec![ts_array([4])],
-                ],
-            ),
-            // Fetch limit stops at 3 rows
-            TestStream::new_simple(
-                false,
-                Some(3),
-                vec![
-                    (partition_range(1, 3, 1, 0), vec![ts_array([1, 2])]),
-                    (partition_range(1, 4, 1, 1), vec![ts_array([1, 2, 3])]),
-                    (partition_range(3, 6, 1, 1), vec![ts_array([4, 5])]),
-                ],
-                vec![vec![ts_array([1, 1, 2])]],
-            ),
-        ];
-
-        for (idx, testcase) in test_cases.iter().enumerate() {
-            let output = testcase.run_test().await;
-            assert_eq!(output, testcase.output, "fetch case {idx} failed");
-        }
-    }
-
-    #[tokio::test]
     async fn test_window_sort_descending() {
         use helpers::*;
         let test_cases = [
             // Descending order sort
             TestStream::new_simple(
                 true,
-                None,
                 vec![
                     (partition_range(3, 6, 1, 1), vec![ts_array([5, 4])]),
                     (partition_range(1, 4, 1, 1), vec![ts_array([3, 2, 1])]),
@@ -2857,7 +2767,6 @@ mod test {
             // Long range with subset short run
             TestStream::new_simple(
                 false,
-                None,
                 vec![
                     (partition_range(1, 10, 1, 0), vec![ts_array([1, 5, 9])]),
                     (partition_range(3, 7, 1, 1), vec![ts_array([3, 4, 5, 6])]),
@@ -2867,7 +2776,6 @@ mod test {
             // Complex multi-range overlap
             TestStream::new_simple(
                 false,
-                None,
                 vec![
                     (partition_range(1, 3, 1, 0), vec![ts_array([1, 2])]),
                     (
@@ -2885,7 +2793,6 @@ mod test {
             // Subset with duplicate datapoints
             TestStream::new_simple(
                 false,
-                None,
                 vec![
                     (
                         partition_range(1, 11, 1, 0),
@@ -2913,7 +2820,6 @@ mod test {
         let range_size_bound = 100;
         let range_offset_bound = 100;
         let in_range_datapoint_cnt_bound = 100;
-        let fetch_bound = 100;
 
         let mut rng = fastrand::Rng::new();
         let rng_seed = rng.u64(..);
@@ -2935,11 +2841,6 @@ mod test {
                 1 => TimeUnit::Millisecond,
                 2 => TimeUnit::Microsecond,
                 _ => TimeUnit::Nanosecond,
-            };
-            let fetch = if rng.bool() {
-                Some(rng.usize(0..fetch_bound))
-            } else {
-                None
             };
 
             let mut input_ranged_data = vec![];
@@ -2985,14 +2886,10 @@ mod test {
             }
 
             output_data.sort_by(ret_cmp_fn(descending));
-            if let Some(fetch) = fetch {
-                output_data.truncate(fetch);
-            }
             let output_arr = new_ts_array(unit, output_data);
 
             let test_stream = TestStream::new(
                 helpers::default_sort_opts(descending),
-                fetch,
                 unit,
                 input_ranged_data.clone(),
                 vec![vec![output_arr]],

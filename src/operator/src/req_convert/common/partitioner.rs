@@ -120,6 +120,15 @@ impl<'a> Partitioner<'a> {
 }
 
 impl TablePartitioner {
+    /// Rebuilds a write request after a route refresh while preserving row
+    /// ownership when the attribution is tracked.
+    ///
+    /// Untracked requests rebuild with untracked attribution. Tracked row
+    /// writes carry their single owner onto each rebuilt request, and tracked
+    /// bulk inserts select payload and attribution with the same masks. A
+    /// tracked attribution whose row count does not match the request, or a
+    /// tracked row attribution that cannot be rebuilt without loss (for
+    /// example, one with multiple owners), returns an error.
     pub(crate) fn rebuild_attributed_write_with_notification(
         &self,
         request: RegionRequest,
@@ -134,6 +143,19 @@ impl TablePartitioner {
                 .map(|(request, notification)| (request, WriteAttribution::default(), notification))
                 .collect());
         }
+        let attribution_rows = attribution
+            .try_row_count()
+            .map_err(BoxedError::new)
+            .context(error::ExternalSnafu)?;
+        let request_rows = write_request::write_row_count(&request);
+        ensure!(
+            attribution_rows == request_rows,
+            error::UnexpectedSnafu {
+                violated: format!(
+                    "Write attribution row count {attribution_rows} does not match original request row count {request_rows}"
+                ),
+            }
+        );
         let RegionRequest { header, body } = request;
         if let Some(Body::BulkInsert(bulk)) = body {
             return Ok(self
@@ -158,8 +180,9 @@ impl TablePartitioner {
         )?
         .into_iter()
         .map(|(request, notification)| {
+            let request_rows = write_request::write_row_count(&request);
             let attribution = attribution
-                .for_rows(write_request::write_row_count(&request))
+                .for_rows(request_rows)
                 .map_err(BoxedError::new)
                 .context(error::ExternalSnafu)?;
             Ok((request, attribution, notification))
@@ -167,7 +190,13 @@ impl TablePartitioner {
         .collect()
     }
 
-    pub fn partition_attributed_bulk_requests(
+    /// Routes a bulk insert together with its row ownership.
+    ///
+    /// For tracked attribution, each returned request's Arrow payload and its
+    /// attribution are selected with the same partition mask, so their row
+    /// counts stay equal. Untracked attribution uses ordinary bulk partitioning
+    /// and returns `WriteAttribution::default()` for each request.
+    pub(crate) fn partition_attributed_bulk_requests(
         &self,
         batch: RecordBatch,
         skip_wal: bool,
@@ -180,6 +209,19 @@ impl TablePartitioner {
                 .map(|request| (request, WriteAttribution::default()))
                 .collect());
         }
+        let attribution_rows = attribution
+            .try_row_count()
+            .map_err(BoxedError::new)
+            .context(error::ExternalSnafu)?;
+        ensure!(
+            attribution_rows == batch.num_rows(),
+            error::UnexpectedSnafu {
+                violated: format!(
+                    "Write attribution row count {attribution_rows} does not match bulk insert row count {}",
+                    batch.num_rows()
+                ),
+            }
+        );
         let masks = self.split_bulk_batch(&batch)?;
         self.build_attributed_bulk_requests(batch, masks, None, skip_wal, attribution)
     }
@@ -1035,6 +1077,7 @@ fn restore_partition_tags_for_columns(
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error as _;
     use std::sync::Arc;
 
     use api::v1::region::{
@@ -1044,7 +1087,7 @@ mod tests {
     use api::v1::{ArrowIpc, PartitionExprVersion};
     use api::v1::{ColumnDataType, ColumnSchema, Row, Rows, Value};
     use common_catalog::consts::{MITO_ENGINE, MITO2_ENGINE};
-    use common_error::ext::{ErrorExt, RetryHint};
+    use common_error::ext::{BoxedError, ErrorExt, RetryHint};
     use common_error::status_code::StatusCode;
     use common_grpc::flight;
     use common_meta::cache::{self, TableInfoCache};
@@ -1066,6 +1109,7 @@ mod tests {
     use partition::expr;
     use partition::manager::{PartitionRuleManager, PartitionRuleManagerRef};
     use partition::partition::PartitionEvalContext;
+    use session::write_progress::WriteProgress;
     use store_api::metric_engine_consts;
 
     use super::*;
@@ -2943,5 +2987,1057 @@ mod tests {
             .position(|column| column.column_name == "a")
             .unwrap();
         assert_eq!(rows.rows[0].values[a], ValueData::I32Value(60).into());
+    }
+
+    fn attributed_rows(owners: &[Arc<WriteProgress>]) -> WriteAttribution {
+        let mut attribution = WriteAttribution::new(1, Some(Arc::clone(&owners[0])));
+        for owner in &owners[1..] {
+            attribution.extend(WriteAttribution::new(1, Some(Arc::clone(owner))));
+        }
+        attribution
+    }
+
+    fn assert_external_unexpected_attribution_error(error: &Error) -> &common_meta::error::Error {
+        assert!(
+            matches!(error, Error::External { .. }),
+            "unexpected error: {error}"
+        );
+        // The external wrapper carries the attribution violation as its boxed
+        // source; match the concrete error instead of its display text.
+        let boxed = error
+            .source()
+            .and_then(|source| source.downcast_ref::<BoxedError>())
+            .expect("external error wraps the attribution failure");
+        let violation = boxed
+            .as_any()
+            .downcast_ref::<common_meta::error::Error>()
+            .expect("boxed error wraps the attribution violation");
+        assert!(
+            matches!(violation, common_meta::error::Error::Unexpected { .. }),
+            "unexpected error: {violation}"
+        );
+        violation
+    }
+
+    fn assert_rebuild_attribution_row_count_mismatch(
+        error: &Error,
+        attribution_rows: usize,
+        request_rows: usize,
+    ) {
+        let Error::Unexpected { violated, .. } = error else {
+            panic!("unexpected error: {error}");
+        };
+        assert_eq!(
+            violated,
+            &format!(
+                "Write attribution row count {attribution_rows} does not match original request row count {request_rows}"
+            ),
+            "unexpected error: {error}"
+        );
+    }
+
+    fn bulk_payload_values(request: &BulkInsertRequest) -> Vec<i32> {
+        let Some(bulk_insert_request::Body::ArrowIpc(ipc)) = &request.body else {
+            panic!("expected Arrow IPC")
+        };
+        decode_ipc(ipc)
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .values()
+            .to_vec()
+    }
+
+    fn row_values(rows: &Rows) -> Vec<i32> {
+        rows.rows
+            .iter()
+            .map(|row| match &row.values[0].value_data {
+                Some(ValueData::I32Value(value)) => *value,
+                _ => panic!("fixture built an i32 row"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_partition_attributed_bulk_requests_preserve_payload_and_owners() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let (_, versions) = manager
+            .find_table_partition_rule(&table_info)
+            .await
+            .unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(vec![1, 20, 70, 1, 20, 70]))],
+        )
+        .unwrap();
+        let region_one = Arc::new(WriteProgress::default());
+        let region_two = Arc::new(WriteProgress::default());
+        let region_three = Arc::new(WriteProgress::default());
+        // Rows 0/3 select region 3, rows 1/4 region 2 and rows 2/5 region 1;
+        // each region's rows are owned by the progress named after it.
+        let attribution = attributed_rows(&[
+            region_three.clone(),
+            region_two.clone(),
+            region_one.clone(),
+            region_three.clone(),
+            region_two.clone(),
+            region_one.clone(),
+        ]);
+        let mut requests = partitioner
+            .partition_attributed_bulk_requests(batch, true, attribution)
+            .unwrap();
+        requests.sort_by_key(|(request, _)| RegionId::from_u64(request.region_id).region_number());
+        assert_eq!(requests.len(), 3);
+
+        let expected = [[70, 70], [20, 20], [1, 1]];
+        for (index, (request, attribution)) in requests.iter().enumerate() {
+            let region = index as u32 + 1;
+            assert_eq!(request.region_id, RegionId::new(1, region).as_u64());
+            assert!(request.skip_wal);
+            assert_eq!(
+                request.partition_expr_version.map(|v| v.value),
+                versions[&region]
+            );
+            assert_eq!(bulk_payload_values(request), expected[index].to_vec());
+            assert_eq!(attribution.row_count(), 2);
+
+            // Acknowledging this region advances only the owner of its rows.
+            let before = [
+                region_one.written(),
+                region_two.written(),
+                region_three.written(),
+            ];
+            attribution.record(2).unwrap();
+            let after = [
+                region_one.written(),
+                region_two.written(),
+                region_three.written(),
+            ];
+            for owner_index in 0..3 {
+                let delta = after[owner_index] - before[owner_index];
+                assert_eq!(delta, if owner_index == index { 2 } else { 0 });
+            }
+        }
+        assert_eq!(region_one.written(), 2);
+        assert_eq!(region_two.written(), 2);
+        assert_eq!(region_three.written(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_partition_attributed_bulk_requests_skip_unselected_regions() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(vec![1, 1, 20]))],
+        )
+        .unwrap();
+        let high = Arc::new(WriteProgress::default());
+        let low = Arc::new(WriteProgress::default());
+        // Rows 0/1 select region 3 and row 2 selects region 2; region 1 selects
+        // no row and must not produce an attribution.
+        let attribution = attributed_rows(&[high.clone(), high.clone(), low.clone()]);
+        let requests = partitioner
+            .partition_attributed_bulk_requests(batch, true, attribution)
+            .unwrap();
+
+        let mut payloads = requests
+            .iter()
+            .map(|(request, attribution)| {
+                let region = RegionId::from_u64(request.region_id).region_number();
+                assert_eq!(attribution.row_count(), bulk_payload_values(request).len());
+                (region, bulk_payload_values(request))
+            })
+            .collect::<Vec<_>>();
+        payloads.sort_unstable();
+        assert_eq!(payloads, [(2, vec![20]), (3, vec![1, 1])]);
+
+        for (request, attribution) in &requests {
+            assert!(request.skip_wal);
+            attribution
+                .record(attribution.try_row_count().unwrap())
+                .unwrap();
+        }
+        assert_eq!(low.written(), 1);
+        assert_eq!(high.written(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_partition_attributed_bulk_requests_preserve_mixed_ownership() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(vec![1, 20, 70, 80, 30, 2]))],
+        )
+        .unwrap();
+        let owner_a = Arc::new(WriteProgress::default());
+        let owner_b = Arc::new(WriteProgress::default());
+        // Values 70/80 route to region 1 and are untracked. The remaining
+        // regions mix owners: 1/20 belong to A and 30/2 belong to B.
+        let mut attribution = WriteAttribution::new(2, Some(Arc::clone(&owner_a)));
+        attribution.extend(WriteAttribution::new(2, None));
+        attribution.extend(WriteAttribution::new(2, Some(Arc::clone(&owner_b))));
+
+        let mut requests = partitioner
+            .partition_attributed_bulk_requests(batch, true, attribution)
+            .unwrap();
+        requests.sort_by_key(|(request, _)| RegionId::from_u64(request.region_id).region_number());
+        assert_eq!(requests.len(), 3);
+
+        let expected = [
+            (vec![70, 80], false, [0, 0]),
+            (vec![20, 30], true, [1, 1]),
+            (vec![1, 2], true, [1, 1]),
+        ];
+        for (index, (request, attribution)) in requests.iter().enumerate() {
+            let region = index as u32 + 1;
+            assert_eq!(request.region_id, RegionId::new(1, region).as_u64());
+            let payload = bulk_payload_values(request);
+            assert_eq!(payload, expected[index].0);
+            assert_eq!(attribution.row_count(), payload.len());
+            assert_eq!(attribution.is_tracked(), expected[index].1);
+
+            let before = [owner_a.written(), owner_b.written()];
+            attribution.record(payload.len()).unwrap();
+            let after = [owner_a.written(), owner_b.written()];
+            assert_eq!(
+                [after[0] - before[0], after[1] - before[1]],
+                expected[index].2
+            );
+        }
+        assert_eq!(owner_a.written(), 2);
+        assert_eq!(owner_b.written(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_partition_attributed_bulk_requests_untracked_attribution_returns_default() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let values = vec![1, 20, 70, 80, 30, 2];
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(values.clone()))],
+        )
+        .unwrap();
+        let row_count = batch.num_rows();
+        let mut requests = partitioner
+            .partition_attributed_bulk_requests(batch, true, WriteAttribution::new(row_count, None))
+            .unwrap();
+        requests.sort_by_key(|(request, _)| RegionId::from_u64(request.region_id).region_number());
+        assert_eq!(requests.len(), 3);
+
+        let expected = [
+            (RegionId::new(1, 1), vec![70, 80]),
+            (RegionId::new(1, 2), vec![20, 30]),
+            (RegionId::new(1, 3), vec![1, 2]),
+        ];
+        let mut assigned = Vec::new();
+        for (request, attribution) in &requests {
+            let index = expected
+                .iter()
+                .position(|(region, _)| region.as_u64() == request.region_id)
+                .expect("unexpected region");
+            assert!(request.skip_wal);
+            let payload = bulk_payload_values(request);
+            assert_eq!(payload, expected[index].1);
+            assigned.extend(payload);
+
+            assert!(!attribution.is_tracked());
+            assert_eq!(attribution.row_count(), 0);
+            attribution.record(expected[index].1.len()).unwrap();
+            assert!(!attribution.is_tracked());
+            assert_eq!(attribution.row_count(), 0);
+        }
+
+        assigned.sort_unstable();
+        let mut expected_values = values;
+        expected_values.sort_unstable();
+        assert_eq!(assigned, expected_values);
+    }
+
+    #[tokio::test]
+    async fn test_partition_attributed_bulk_requests_rejects_fewer_attribution_rows() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(vec![1, 20]))],
+        )
+        .unwrap();
+        let progress = Arc::new(WriteProgress::default());
+
+        let error = partitioner
+            .partition_attributed_bulk_requests(
+                batch,
+                true,
+                WriteAttribution::new(1, Some(Arc::clone(&progress))),
+            )
+            .expect_err("expected partition to reject fewer attribution rows");
+
+        assert!(
+            matches!(error, Error::Unexpected { .. }),
+            "unexpected error: {error}"
+        );
+        assert_eq!(progress.written(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_partition_attributed_bulk_requests_rejects_more_attribution_rows() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(vec![1, 20]))],
+        )
+        .unwrap();
+        let progress = Arc::new(WriteProgress::default());
+
+        let error = partitioner
+            .partition_attributed_bulk_requests(
+                batch,
+                true,
+                WriteAttribution::new(3, Some(Arc::clone(&progress))),
+            )
+            .expect_err("expected partition to reject more attribution rows");
+
+        assert!(
+            matches!(error, Error::Unexpected { .. }),
+            "unexpected error: {error}"
+        );
+        assert_eq!(progress.written(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_partition_attributed_bulk_requests_rejects_non_empty_attribution_for_empty_batch()
+    {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(Vec::<i32>::new()))],
+        )
+        .unwrap();
+        let progress = Arc::new(WriteProgress::default());
+
+        let error = partitioner
+            .partition_attributed_bulk_requests(
+                batch,
+                true,
+                WriteAttribution::new(1, Some(Arc::clone(&progress))),
+            )
+            .expect_err("expected partition to reject non-empty attribution for empty batch");
+
+        assert!(
+            matches!(error, Error::Unexpected { .. }),
+            "unexpected error: {error}"
+        );
+        assert_eq!(progress.written(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_partition_attributed_bulk_requests_rejects_overflowing_attribution() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)])),
+            vec![Arc::new(Int32Array::from(vec![1]))],
+        )
+        .unwrap();
+        let progress = Arc::new(WriteProgress::default());
+        let mut attribution = WriteAttribution::new(usize::MAX, Some(Arc::clone(&progress)));
+        attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&progress))));
+
+        let error = partitioner
+            .partition_attributed_bulk_requests(batch, true, attribution)
+            .expect_err("expected partition to reject overflowing attribution");
+
+        assert_external_unexpected_attribution_error(&error);
+        assert_eq!(progress.written(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_bulk_insert_repartitions_payload_and_owners() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let (_, versions) = manager
+            .find_table_partition_rule(&table_info)
+            .await
+            .unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let region_one = Arc::new(WriteProgress::default());
+        let region_two = Arc::new(WriteProgress::default());
+        let region_three = Arc::new(WriteProgress::default());
+        // The stale route carries all three rows: 1 selects region 3, 20 region
+        // 2 and 70 region 1.
+        let attribution =
+            attributed_rows(&[region_three.clone(), region_two.clone(), region_one.clone()]);
+        let request = build_bulk_request(99, Some(0), vec![1, 20, 70]);
+        let header = request.header.clone();
+        let mut rebuilt = partitioner
+            .rebuild_attributed_write_with_notification(request, &table_info, attribution, None)
+            .unwrap();
+        rebuilt.sort_by_key(|(request, _, _)| match &request.body {
+            Some(Body::BulkInsert(bulk)) => RegionId::from_u64(bulk.region_id).region_number(),
+            _ => u32::MAX,
+        });
+        assert_eq!(rebuilt.len(), 3);
+
+        let expected = [70, 20, 1];
+        for (index, (request, attribution, _)) in rebuilt.iter().enumerate() {
+            let region = index as u32 + 1;
+            assert_eq!(request.header, header);
+            let Some(Body::BulkInsert(bulk)) = request.body.as_ref() else {
+                panic!("expected bulk insert")
+            };
+            assert_eq!(bulk.region_id, RegionId::new(1, region).as_u64());
+            assert_eq!(
+                bulk.partition_expr_version.map(|v| v.value),
+                versions[&region]
+            );
+            assert!(bulk.skip_wal);
+            assert_eq!(bulk.aligned_schema_version, None);
+            assert_eq!(bulk_payload_values(bulk), vec![expected[index]]);
+            assert_eq!(attribution.row_count(), 1);
+
+            // Repartitioning keeps each row's owner attached to its region.
+            let before = [
+                region_one.written(),
+                region_two.written(),
+                region_three.written(),
+            ];
+            attribution.record(1).unwrap();
+            let after = [
+                region_one.written(),
+                region_two.written(),
+                region_three.written(),
+            ];
+            for owner_index in 0..3 {
+                let delta = after[owner_index] - before[owner_index];
+                assert_eq!(delta, if owner_index == index { 1 } else { 0 });
+            }
+        }
+        assert_eq!(region_one.written(), 1);
+        assert_eq!(region_two.written(), 1);
+        assert_eq!(region_three.written(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_bulk_insert_preserves_mixed_ownership() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let (_, versions) = manager
+            .find_table_partition_rule(&table_info)
+            .await
+            .unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let owner_a = Arc::new(WriteProgress::default());
+        let owner_b = Arc::new(WriteProgress::default());
+        let owner_c = Arc::new(WriteProgress::default());
+        // The payload order alternates tracked and untracked rows so every
+        // target region receives one of each after the route refresh.
+        let mut attribution = WriteAttribution::new(1, Some(Arc::clone(&owner_a)));
+        attribution.extend(WriteAttribution::new(1, None));
+        attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&owner_b))));
+        attribution.extend(WriteAttribution::new(1, None));
+        attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&owner_c))));
+        attribution.extend(WriteAttribution::new(1, None));
+        let request = build_bulk_request(99, Some(0), vec![70, 1, 20, 80, 2, 30]);
+        let header = request.header.clone();
+
+        let mut rebuilt = partitioner
+            .rebuild_attributed_write_with_notification(request, &table_info, attribution, None)
+            .unwrap();
+        rebuilt.sort_by_key(|(request, _, _)| match &request.body {
+            Some(Body::BulkInsert(bulk)) => RegionId::from_u64(bulk.region_id).region_number(),
+            _ => u32::MAX,
+        });
+        assert_eq!(rebuilt.len(), 3);
+
+        let expected = [
+            (vec![70, 80], [Some(0), None]),
+            (vec![20, 30], [Some(1), None]),
+            (vec![1, 2], [None, Some(2)]),
+        ];
+        for (index, (request, attribution, _)) in rebuilt.iter().enumerate() {
+            let region = index as u32 + 1;
+            assert_eq!(request.header, header);
+            let Some(Body::BulkInsert(bulk)) = request.body.as_ref() else {
+                panic!("expected bulk insert")
+            };
+            assert_eq!(bulk.region_id, RegionId::new(1, region).as_u64());
+            assert_eq!(
+                bulk.partition_expr_version.map(|v| v.value),
+                versions[&region]
+            );
+            assert!(bulk.skip_wal);
+            assert_eq!(bulk.aligned_schema_version, None);
+            let payload = bulk_payload_values(bulk);
+            assert_eq!(payload, expected[index].0);
+            assert_eq!(attribution.row_count(), payload.len());
+            assert!(attribution.is_tracked());
+
+            // Filter one row at a time to verify each row keeps its owner in
+            // payload order.
+            for (row_index, expected_owner) in expected[index].1.iter().enumerate() {
+                let mut selected = vec![false; payload.len()];
+                selected[row_index] = true;
+                let mask = RegionMask::from(BooleanArray::from(selected));
+                let row_attribution = attribution.filter(&mask).unwrap();
+                assert_eq!(row_attribution.row_count(), 1);
+                assert_eq!(row_attribution.is_tracked(), expected_owner.is_some());
+
+                let before = [owner_a.written(), owner_b.written(), owner_c.written()];
+                row_attribution.record(1).unwrap();
+                let after = [owner_a.written(), owner_b.written(), owner_c.written()];
+                let mut expected_delta = [0; 3];
+                if let Some(owner) = expected_owner {
+                    expected_delta[*owner] = 1;
+                }
+                assert_eq!(
+                    [
+                        after[0] - before[0],
+                        after[1] - before[1],
+                        after[2] - before[2],
+                    ],
+                    expected_delta
+                );
+            }
+        }
+        assert_eq!(owner_a.written(), 1);
+        assert_eq!(owner_b.written(), 1);
+        assert_eq!(owner_c.written(), 1);
+    }
+
+    /// Rebuilds a stale three-row insert or delete through the real
+    /// partitioner and checks that every rebuilt request keeps exactly its own
+    /// rows under the original single owner.
+    async fn assert_rebuild_attributed_rows_preserves_ownership(insert: bool) {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let (_, versions) = manager
+            .find_table_partition_rule(&table_info)
+            .await
+            .unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let progress = Arc::new(WriteProgress::default());
+        // The stale route names region 99 at version 0, so the rebuild must
+        // replace both the region and the partition-expression version.
+        let request = build_row_request(build_rows(&[1, 20, 70]), insert, 99, Some(0));
+
+        let rebuilt = partitioner
+            .rebuild_attributed_write_with_notification(
+                request,
+                &table_info,
+                WriteAttribution::new(3, Some(Arc::clone(&progress))),
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(rebuilt.len(), 3);
+        let mut routed = Vec::new();
+        for (request, attribution, _) in &rebuilt {
+            let (id, version, rows) = row_request_parts(request);
+            let region = RegionId::from_u64(id).region_number();
+            assert_eq!(version, versions[&region]);
+            assert!(attribution.is_tracked());
+            assert_eq!(attribution.row_count(), rows.rows.len());
+            let value = match &rows.rows[0].values[0].value_data {
+                Some(ValueData::I32Value(value)) => *value,
+                _ => panic!("fixture built an i32 row"),
+            };
+            routed.push((region, rows.rows.len(), value));
+        }
+        routed.sort_unstable();
+        // Each input row is owned once, by the region the rule routed it to.
+        assert_eq!(routed, [(1, 1, 70), (2, 1, 20), (3, 1, 1)]);
+
+        for (request, attribution, _) in rebuilt {
+            attribution
+                .record(write_request::write_row_count(&request))
+                .unwrap();
+        }
+        // The rebuilt attributions all kept the original owner, and the
+        // acknowledgements add up to exactly the original three rows.
+        assert_eq!(progress.written(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_insert_preserves_row_ownership() {
+        assert_rebuild_attributed_rows_preserves_ownership(true).await;
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_delete_preserves_row_ownership() {
+        assert_rebuild_attributed_rows_preserves_ownership(false).await;
+    }
+
+    /// Rebuilds a stale three-row insert or delete whose tracked attribution
+    /// has fewer or more rows than the payload, and verifies that the original
+    /// row-count check rejects both directions without advancing its owner.
+    async fn assert_rebuild_attributed_rows_rejects_row_count_mismatch(insert: bool) {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+
+        for attribution_rows in [2, 4] {
+            let progress = Arc::new(WriteProgress::default());
+            let request = build_row_request(build_rows(&[1, 20, 70]), insert, 99, Some(0));
+
+            let error = match partitioner.rebuild_attributed_write_with_notification(
+                request,
+                &table_info,
+                WriteAttribution::new(attribution_rows, Some(Arc::clone(&progress))),
+                None,
+            ) {
+                Ok(_) => panic!("expected rebuild to reject mismatched attribution row count"),
+                Err(error) => error,
+            };
+
+            assert_rebuild_attribution_row_count_mismatch(&error, attribution_rows, 3);
+            assert_eq!(progress.written(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_insert_rejects_attribution_row_count_mismatch() {
+        assert_rebuild_attributed_rows_rejects_row_count_mismatch(true).await;
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_delete_rejects_attribution_row_count_mismatch() {
+        assert_rebuild_attributed_rows_rejects_row_count_mismatch(false).await;
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_write_rejects_overflowing_attribution() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+
+        for insert in [true, false] {
+            let progress = Arc::new(WriteProgress::default());
+            let mut attribution = WriteAttribution::new(usize::MAX, Some(Arc::clone(&progress)));
+            attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&progress))));
+            let request = build_row_request(build_rows(&[1, 20, 70]), insert, 99, Some(0));
+
+            let error = match partitioner.rebuild_attributed_write_with_notification(
+                request,
+                &table_info,
+                attribution,
+                None,
+            ) {
+                Ok(_) => panic!("expected rebuild to reject overflowing attribution"),
+                Err(error) => error,
+            };
+
+            let violation = assert_external_unexpected_attribution_error(&error);
+            assert!(
+                violation.to_string().contains("overflows"),
+                "expected attribution overflow error, got: {violation}"
+            );
+            assert_eq!(progress.written(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_bulk_insert_rejects_overflowing_attribution() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let progress = Arc::new(WriteProgress::default());
+        let mut attribution = WriteAttribution::new(usize::MAX, Some(Arc::clone(&progress)));
+        attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&progress))));
+        // The stale region and partition version require a route refresh, so
+        // only the attribution row-count check can stop this rebuild.
+        let request = build_bulk_request(99, Some(0), vec![1, 20, 70]);
+
+        let error = match partitioner.rebuild_attributed_write_with_notification(
+            request,
+            &table_info,
+            attribution,
+            None,
+        ) {
+            Ok(_) => panic!("expected rebuild to reject overflowing attribution"),
+            Err(error) => error,
+        };
+
+        let violation = assert_external_unexpected_attribution_error(&error);
+        assert!(
+            violation
+                .to_string()
+                .contains("Write attribution row count overflows usize"),
+            "expected attribution overflow error, got: {violation}"
+        );
+        assert_eq!(progress.written(), 0);
+    }
+
+    /// Rebuilds a stale six-row insert or delete through the real partitioner
+    /// with one attribution span owned by a single progress owner. The
+    /// multi-region route refresh must preserve payload order and ownership,
+    /// and each rebuilt request must keep its own rows and acknowledge only
+    /// those rows to the shared owner.
+    async fn assert_rebuild_attributed_rows_preserves_single_span_owner_across_route_refresh(
+        insert: bool,
+    ) {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let (_, versions) = manager
+            .find_table_partition_rule(&table_info)
+            .await
+            .unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let progress = Arc::new(WriteProgress::default());
+        // Values are distinct and interleaved by destination region, so losing,
+        // duplicating or reordering rows within a region is observable.
+        let request = build_row_request(build_rows(&[70, 1, 20, 80, 2, 30]), insert, 99, Some(0));
+        let header = request.header.clone();
+        let original_rows = write_request::write_row_count(&request);
+        let attribution = WriteAttribution::new(original_rows, Some(Arc::clone(&progress)));
+        assert_eq!(original_rows, 6);
+        assert_eq!(original_rows, attribution.row_count());
+
+        let rebuilt = partitioner
+            .rebuild_attributed_write_with_notification(request, &table_info, attribution, None)
+            .unwrap();
+
+        assert_eq!(rebuilt.len(), 3);
+        let mut routed = Vec::new();
+        for (request, attribution, _) in &rebuilt {
+            assert_eq!(request.header, header);
+            let (id, version, rows) = row_request_parts(request);
+            let region_id = RegionId::from_u64(id);
+            assert_eq!(region_id.table_id(), 1);
+            let region = region_id.region_number();
+            assert_eq!(version, versions[&region]);
+            assert!(attribution.is_tracked());
+            assert_eq!(attribution.row_count(), rows.rows.len());
+            let values = row_values(rows);
+            let before = progress.written();
+            attribution.record(values.len()).unwrap();
+            assert_eq!(progress.written(), before + values.len() as u64);
+            routed.push((region, values));
+        }
+        routed.sort_by_key(|(region, _)| *region);
+        assert_eq!(
+            routed,
+            vec![(1, vec![70, 80]), (2, vec![20, 30]), (3, vec![1, 2]),]
+        );
+        assert_eq!(progress.written(), original_rows as u64);
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_insert_preserves_single_span_owner_across_route_refresh() {
+        assert_rebuild_attributed_rows_preserves_single_span_owner_across_route_refresh(true).await;
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_delete_preserves_single_span_owner_across_route_refresh() {
+        assert_rebuild_attributed_rows_preserves_single_span_owner_across_route_refresh(false)
+            .await;
+    }
+
+    /// Rebuilds a stale three-row insert or delete carrying two owners. Direct
+    /// row writes carry no row mask, so shared ownership cannot be
+    /// repartitioned and the rebuild must fail without acknowledging rows.
+    async fn assert_rebuild_attributed_rows_rejects_multiple_owners(insert: bool) {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let first = Arc::new(WriteProgress::default());
+        let second = Arc::new(WriteProgress::default());
+        let mut attribution = WriteAttribution::new(2, Some(Arc::clone(&first)));
+        attribution.extend(WriteAttribution::new(1, Some(Arc::clone(&second))));
+        let request = build_row_request(build_rows(&[1, 20, 70]), insert, 99, Some(0));
+
+        let error = partitioner
+            .rebuild_attributed_write_with_notification(request, &table_info, attribution, None)
+            .err()
+            .expect("expected the rebuild to reject shared ownership");
+        assert_external_unexpected_attribution_error(&error);
+        assert_eq!(first.written(), 0);
+        assert_eq!(second.written(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_insert_rejects_multiple_owners() {
+        assert_rebuild_attributed_rows_rejects_multiple_owners(true).await;
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_delete_rejects_multiple_owners() {
+        assert_rebuild_attributed_rows_rejects_multiple_owners(false).await;
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_unchanged_route_preserves_ownership() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let (_, versions) = manager
+            .find_table_partition_rule(&table_info)
+            .await
+            .unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+
+        for insert in [true, false] {
+            let progress = Arc::new(WriteProgress::default());
+            let request = build_row_request(build_rows(&[70, 70, 70]), insert, 1, versions[&1]);
+            let rebuilt = partitioner
+                .rebuild_attributed_write_with_notification(
+                    request,
+                    &table_info,
+                    WriteAttribution::new(3, Some(Arc::clone(&progress))),
+                    None,
+                )
+                .unwrap();
+
+            assert_eq!(rebuilt.len(), 1);
+            let (request, attribution, _) = &rebuilt[0];
+            let (region_id, version, rows) = row_request_parts(request);
+            assert_eq!(region_id, RegionId::new(1, 1).as_u64());
+            assert_eq!(version, versions[&1]);
+            assert_eq!(rows.rows.len(), 3);
+            assert!(attribution.is_tracked());
+            assert_eq!(attribution.row_count(), 3);
+            attribution.record(3).unwrap();
+            assert_eq!(progress.written(), 3);
+        }
+
+        let progress = Arc::new(WriteProgress::default());
+        let request = build_bulk_request(1, versions[&1], vec![70, 70, 70]);
+        let rebuilt = partitioner
+            .rebuild_attributed_write_with_notification(
+                request,
+                &table_info,
+                WriteAttribution::new(3, Some(Arc::clone(&progress))),
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(rebuilt.len(), 1);
+        let (request, attribution, _) = &rebuilt[0];
+        let Some(Body::BulkInsert(bulk)) = request.body.as_ref() else {
+            panic!("expected bulk insert")
+        };
+        assert_eq!(bulk.region_id, RegionId::new(1, 1).as_u64());
+        assert_eq!(bulk_payload_values(bulk), vec![70, 70, 70]);
+        assert!(attribution.is_tracked());
+        assert_eq!(attribution.row_count(), 3);
+        attribution.record(3).unwrap();
+        assert_eq!(progress.written(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_bulk_insert_rejects_row_count_mismatch() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+
+        for attribution_rows in [2, 4] {
+            let progress = Arc::new(WriteProgress::default());
+            // A stale region/version requires route rebuilding; the original
+            // payload row count must match the tracked attribution first.
+            let request = build_bulk_request(99, Some(0), vec![1, 20, 70]);
+
+            let error = match partitioner.rebuild_attributed_write_with_notification(
+                request,
+                &table_info,
+                WriteAttribution::new(attribution_rows, Some(Arc::clone(&progress))),
+                None,
+            ) {
+                Ok(_) => panic!("expected rebuild to reject mismatched attribution row count"),
+                Err(error) => error,
+            };
+
+            assert_rebuild_attribution_row_count_mismatch(&error, attribution_rows, 3);
+            assert_eq!(progress.written(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_untracked_request_stays_untracked() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let request = build_row_request(build_rows(&[1, 20, 70]), true, 99, Some(0));
+
+        let rebuilt = partitioner
+            .rebuild_attributed_write_with_notification(
+                request,
+                &table_info,
+                WriteAttribution::new(3, None),
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(rebuilt.len(), 3);
+        let mut row_count = 0;
+        for (request, attribution, _) in &rebuilt {
+            assert!(!attribution.is_tracked());
+            let (_, _, rows) = row_request_parts(request);
+            row_count += rows.rows.len();
+        }
+        assert_eq!(row_count, 3);
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_untracked_delete_stays_untracked() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let (_, versions) = manager
+            .find_table_partition_rule(&table_info)
+            .await
+            .unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let request = build_row_request(build_rows(&[70, 1, 20, 80, 2, 30]), false, 99, Some(0));
+        let header = request.header.clone();
+
+        let rebuilt = partitioner
+            .rebuild_attributed_write_with_notification(
+                request,
+                &table_info,
+                WriteAttribution::new(6, None),
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(rebuilt.len(), 3);
+        let mut routed = Vec::new();
+        for (request, attribution, _) in &rebuilt {
+            assert_eq!(request.header, header);
+            assert!(
+                matches!(request.body.as_ref(), Some(Body::Deletes(_))),
+                "untracked delete rebuild must stay a delete"
+            );
+            assert!(!attribution.is_tracked());
+            assert_eq!(attribution.row_count(), 0);
+            let (id, version, rows) = row_request_parts(request);
+            let region_id = RegionId::from_u64(id);
+            assert_eq!(region_id.table_id(), 1);
+            let region = region_id.region_number();
+            assert_eq!(version, versions[&region]);
+            routed.push((region, row_values(rows)));
+        }
+        routed.sort_by_key(|(region, _)| *region);
+        assert_eq!(
+            routed,
+            vec![(1, vec![70, 80]), (2, vec![20, 30]), (3, vec![1, 2]),]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rebuild_attributed_untracked_bulk_insert_stays_untracked() {
+        let (manager, cache) = create_fixture().await;
+        let table_info = cache.get(1).await.unwrap().unwrap();
+        let (_, versions) = manager
+            .find_table_partition_rule(&table_info)
+            .await
+            .unwrap();
+        let partitioner = TablePartitioner::try_new(&manager, &table_info)
+            .await
+            .unwrap();
+        let request = build_bulk_request(99, Some(0), vec![70, 1, 20, 80, 2, 30]);
+        let header = request.header.clone();
+
+        let rebuilt = partitioner
+            .rebuild_attributed_write_with_notification(
+                request,
+                &table_info,
+                WriteAttribution::new(6, None),
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(rebuilt.len(), 3);
+        let mut routed = Vec::new();
+        for (request, attribution, _) in &rebuilt {
+            assert_eq!(request.header, header);
+            assert!(!attribution.is_tracked());
+            assert_eq!(attribution.row_count(), 0);
+            let Some(Body::BulkInsert(bulk)) = request.body.as_ref() else {
+                panic!("expected bulk insert")
+            };
+            let region_id = RegionId::from_u64(bulk.region_id);
+            assert_eq!(region_id.table_id(), 1);
+            let region = region_id.region_number();
+            assert_eq!(
+                bulk.partition_expr_version.map(|v| v.value),
+                versions[&region]
+            );
+            assert!(bulk.skip_wal);
+            assert_eq!(bulk.aligned_schema_version, None);
+            let Some(bulk_insert_request::Body::ArrowIpc(ipc)) = &bulk.body else {
+                panic!("expected Arrow IPC")
+            };
+            assert!(!ipc.schema.is_empty());
+            assert!(!ipc.data_header.is_empty());
+            assert!(!ipc.payload.is_empty());
+            let batch = decode_ipc(ipc);
+            assert_eq!(batch.schema().field(0).name(), "a");
+            assert_eq!(batch.schema().field(0).data_type(), &DataType::Int32);
+            let values = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .values()
+                .to_vec();
+            routed.push((region, values));
+        }
+        routed.sort_by_key(|(region, _)| *region);
+        assert_eq!(
+            routed,
+            vec![(1, vec![70, 80]), (2, vec![20, 30]), (3, vec![1, 2]),]
+        );
     }
 }

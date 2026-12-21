@@ -20,8 +20,6 @@ pub(crate) mod state;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-pub(crate) use state::merge_count_values;
 pub use state::{AccumulatorState, FloatMerger, PartialAggregate, StateField};
 
 use std::cmp::Reverse;

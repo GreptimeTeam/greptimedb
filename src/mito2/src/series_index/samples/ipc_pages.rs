@@ -49,7 +49,7 @@ use crate::series_index::samples::{
 pub(super) const PAGE_ROWS: usize = 1024;
 const KEY_BYTES: usize = 64 * 1024;
 const KEY_COUNT: usize = 128;
-const TARGET_SAMPLE_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const TARGET_SAMPLE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SAMPLE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_KEY_AREA_BYTES: usize = 64 * 1024 * 1024;
 
@@ -419,7 +419,8 @@ impl Decoder {
         } else {
             group.payload_end
         };
-        let by_id = group.payload_end == group.key_end || request.selection.by_id();
+        let by_id =
+            request.page_batches || group.payload_end == group.key_end || request.selection.by_id();
         let full_scan = ids.is_none() && request.table_id.is_none();
         // Cap extra key bytes independently of the full-scan window. Coalesce a small
         // group if several selected IDs would use its chunks.
@@ -738,13 +739,7 @@ impl Decoder {
             let count = high - low;
             let offset = usize::from(start) + low;
             if let Some(keys) = &mut keys {
-                if let Some((key, _)) = legacy {
-                    require(
-                        keys.values_slice().len() + key.len() <= i32::MAX as usize,
-                        "IPC page key dictionary exceeds Arrow binary limit",
-                    )?;
-                    keys.append_value(key);
-                } else if previous_id != Some(run.id) {
+                if previous_id != Some(run.id) {
                     // Legacy pages can have adjacent runs with different tags for the same ID.
                     keys.append_value(encode_metric_prefix(run.id));
                     previous_id = Some(run.id);

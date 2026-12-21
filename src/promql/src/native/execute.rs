@@ -4619,11 +4619,6 @@ pub struct SourceFacts {
 }
 
 impl SourceFacts {
-    /// No facts; every decision stays conservative.
-    pub fn none() -> Self {
-        Self::default()
-    }
-
     /// The same tags and metric for each of `sources` inputs, for a statement reading one table.
     /// With `metric = None` nothing can be proven.
     pub fn uniform(tags: Vec<String>, metric: Option<Arc<str>>, sources: usize) -> Self {
@@ -4640,11 +4635,11 @@ impl NativeExecutionState {
         pool: Arc<dyn MemoryPool>,
         duplicate_evidence: Option<Arc<DuplicateEvidence>>,
     ) -> Result<Self> {
-        Self::try_new_with_sources(tree, pool, duplicate_evidence, &SourceFacts::none())
+        Self::try_new_with_sources(tree, pool, duplicate_evidence, &SourceFacts::default())
     }
 
     /// Builds the execution over `tree`. `sources` must not prove more than the canonical pass
-    /// assumed when it placed its merges; [`SourceFacts::none`] is always safe.
+    /// assumed when it placed its merges; the default, which proves nothing, is always safe.
     pub fn try_new_with_sources(
         tree: &NativeTree,
         pool: Arc<dyn MemoryPool>,

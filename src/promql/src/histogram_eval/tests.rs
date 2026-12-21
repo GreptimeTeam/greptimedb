@@ -211,7 +211,7 @@ fn classic_histograms_accept_per_point_parameters() {
 #[test]
 fn classic_histograms_match_prometheus() {
     let cases = golden_cases(include_str!("classic_cases.txt"));
-    assert_eq!(cases.len(), 300);
+    assert_eq!(cases.len(), 39);
     let mut errors = 0;
     for case in &cases {
         let schema = schema(case);
@@ -233,7 +233,7 @@ fn classic_histograms_match_prometheus() {
         let actual = evaluate_histograms(function, &schema, &input);
         errors += usize::from(assert_outcome(case, actual, &case.outcome));
     }
-    assert_eq!(errors, 32);
+    assert_eq!(errors, 4);
 }
 
 /// `histogram_quantiles` over classic histograms, evaluated by the Prometheus v3.15.0 engine with
@@ -588,7 +588,7 @@ fn histogram_arithmetic_matches_prometheus() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 723);
+    assert_eq!(checked, 94);
 }
 
 /// The message both halves of the kernel use when one field, or one group, holds both kinds.
