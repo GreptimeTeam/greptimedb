@@ -66,6 +66,22 @@ pub enum JsonNativeType {
     Variant,
 }
 
+/// Arrow representation for explicit JSON2 strings, including nested lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonStringEncoding {
+    Utf8,
+    Utf8View,
+}
+
+impl JsonStringEncoding {
+    pub fn arrow_type(self) -> ArrowDataType {
+        match self {
+            Self::Utf8 => ArrowDataType::Utf8,
+            Self::Utf8View => ArrowDataType::Utf8View,
+        }
+    }
+}
+
 impl JsonNativeType {
     pub fn is_null(&self) -> bool {
         matches!(self, JsonNativeType::Null)
@@ -125,15 +141,10 @@ impl JsonNativeType {
 
     /// Returns the Arrow type used by query expressions.
     pub fn as_arrow_type(&self) -> ArrowDataType {
-        self.arrow_type_with_strings(&ArrowDataType::Utf8View)
+        self.arrow_type_with_strings(JsonStringEncoding::Utf8View)
     }
 
-    /// Uses contiguous strings so small writes don't retain a view buffer per field.
-    pub(crate) fn as_storage_arrow_type(&self) -> ArrowDataType {
-        self.arrow_type_with_strings(&ArrowDataType::Utf8)
-    }
-
-    fn arrow_type_with_strings(&self, string_type: &ArrowDataType) -> ArrowDataType {
+    pub(crate) fn arrow_type_with_strings(&self, string_type: JsonStringEncoding) -> ArrowDataType {
         match self {
             JsonNativeType::Null => ArrowDataType::Null,
             JsonNativeType::Bool => ArrowDataType::Boolean,
@@ -142,7 +153,7 @@ impl JsonNativeType {
                 JsonNumberType::I64 => ArrowDataType::Int64,
                 JsonNumberType::F64 => ArrowDataType::Float64,
             },
-            JsonNativeType::String => string_type.clone(),
+            JsonNativeType::String => string_type.arrow_type(),
             JsonNativeType::Array(array) => ArrowDataType::List(Arc::new(Field::new(
                 "item",
                 array.arrow_type_with_strings(string_type),
@@ -406,7 +417,11 @@ impl DataType for JsonType {
     fn create_mutable_vector(&self, capacity: usize) -> Box<dyn MutableVector> {
         match &self.format {
             JsonFormat::Jsonb => Box::new(BinaryVectorBuilder::with_capacity(capacity)),
-            JsonFormat::Json2(x) => Box::new(JsonVectorBuilder::new(x.as_ref().clone(), capacity)),
+            JsonFormat::Json2(x) => Box::new(JsonVectorBuilder::new(
+                x.as_ref().clone(),
+                capacity,
+                JsonStringEncoding::Utf8View,
+            )),
         }
     }
 

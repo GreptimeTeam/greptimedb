@@ -16,6 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,16 +32,16 @@ use datafusion_common::pruning::PruningStatistics;
 use datafusion_expr::utils::expr_to_columns;
 use datatypes::arrow;
 use datatypes::arrow::array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, StringDictionaryBuilder,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray, UInt8Array, UInt32Array, UInt64Array,
+    Array, ArrayData, ArrayRef, BinaryArray, BooleanArray, DictionaryArray,
+    StringDictionaryBuilder, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt32Array, UInt64Array,
 };
 use datatypes::arrow::compute::{SortColumn, SortOptions, concat_batches};
 use datatypes::arrow::datatypes::{
-    DataType as ArrowDataType, Field, FieldRef, Schema, SchemaRef, TimeUnit, UInt32Type,
+    DataType as ArrowDataType, Field, Schema, SchemaRef, TimeUnit, UInt32Type,
 };
 use datatypes::data_type::DataType;
-use datatypes::extension::json::align_schema_with_json_array;
+use datatypes::extension::json::{align_schema_with_json_array, is_json2_extension_type};
 use datatypes::prelude::{MutableVector, Vector};
 use datatypes::value::ValueRef;
 use datatypes::vectors::Helper;
@@ -276,7 +277,7 @@ impl BulkPart {
         for column_meta in columns_to_fill {
             let default_vector = column_meta
                 .column_schema
-                .create_default_vector(num_rows)
+                .create_default_vector_for_write(num_rows)
                 .context(CreateDefaultSnafu {
                     region_id,
                     column: &column_meta.column_schema.name,
@@ -620,12 +621,86 @@ fn concat_and_sort_parts(parts: &[BulkPart], metadata: &RegionMetadataRef) -> Re
 
 /// More accurate estimation of the size of a record batch.
 pub fn record_batch_estimated_size(batch: &RecordBatch) -> usize {
-    batch
+    let columns = batch
         .columns()
         .iter()
-        // If can not get slice memory size, assume 0 here.
-        .map(|c| c.to_data().get_slice_memory_size().unwrap_or(0))
-        .sum()
+        .map(|c| c.to_data())
+        .collect::<Vec<_>>();
+    let mut seen = HashSet::new();
+    let backing = columns
+        .iter()
+        .map(|data| view_buffer_size(data, &mut seen))
+        .sum::<usize>();
+    backing
+        + columns
+            .iter()
+            .map(|data| {
+                let size = data.get_slice_memory_size().unwrap_or(0);
+                if seen.is_empty() {
+                    size
+                } else {
+                    size.saturating_sub(shared_slice_size(data, &seen))
+                }
+            })
+            .sum::<usize>()
+}
+
+// IPC can put descriptors, validity bitmaps and sibling columns in the same allocation
+// as a view payload. Exclude the slice bytes already charged to that allocation.
+fn shared_slice_size(data: &ArrayData, seen: &HashSet<NonNull<u8>>) -> usize {
+    let shared = |buffer: &arrow::buffer::Buffer| seen.contains(&buffer.data_ptr());
+    let bitmap = if data.nulls().is_some() {
+        data.len().div_ceil(8)
+    } else {
+        0
+    };
+    let validity = if data.nulls().is_some_and(|n| shared(n.buffer())) {
+        bitmap
+    } else {
+        0
+    };
+    let buffers = data.buffers();
+    let own = match data.data_type() {
+        ArrowDataType::BinaryView | ArrowDataType::Utf8View if shared(&buffers[0]) => {
+            data.len() * 16
+        }
+        ArrowDataType::List(_) | ArrowDataType::Map(_, _) if shared(&buffers[0]) => {
+            (data.len() + 1) * 4
+        }
+        _ if data.child_data().is_empty() && !buffers.is_empty() && buffers.iter().all(shared) => {
+            data.get_slice_memory_size()
+                .unwrap_or(0)
+                .saturating_sub(bitmap)
+        }
+        _ => 0,
+    };
+    validity
+        + own
+        + data
+            .child_data()
+            .iter()
+            .map(|child| shared_slice_size(child, seen))
+            .sum::<usize>()
+}
+
+// Arrow counts the view descriptors but omits the backing buffers, including
+// the metadata and value buffers of the JSON2 Variant remainder.
+// IPC buffers can be slices of one allocation. Count each backing allocation once per batch.
+fn view_buffer_size(data: &ArrayData, seen: &mut HashSet<NonNull<u8>>) -> usize {
+    match data.data_type() {
+        ArrowDataType::BinaryView | ArrowDataType::Utf8View => data
+            .buffers()
+            .iter()
+            .skip(1)
+            .filter(|buffer| buffer.capacity() == 0 || seen.insert(buffer.data_ptr()))
+            .map(|buffer| buffer.capacity().max(buffer.len()))
+            .sum(),
+        _ => data
+            .child_data()
+            .iter()
+            .map(|child| view_buffer_size(child, seen))
+            .sum(),
+    }
 }
 
 /// Primary key column builder for handling strings specially.
@@ -851,7 +926,7 @@ impl BulkPartConverter {
         // metadata, which is static. So here we have to align the schema.
         let schema = align_schema_with_json_array(self.schema, &columns);
         let batch = RecordBatch::try_new(schema, columns).context(NewRecordBatchSnafu)?;
-        // Sorts the record batch.
+
         let batch = sort_primary_key_record_batch(&batch)?;
 
         Ok(BulkPart {
@@ -1244,15 +1319,7 @@ pub fn convert_bulk_part(
             .context(ColumnNotFoundSnafu {
                 column: &col_meta.column_schema.name,
             })?;
-        let column = part.batch.column(*col_idx);
-        let column = if col_meta.column_schema.data_type.is_json2()
-            && let Some(target) = json2_storage_type(column.data_type())
-        {
-            arrow::compute::cast(column, &target).context(ComputeArrowSnafu)?
-        } else {
-            column.clone()
-        };
-        output_columns.push(column);
+        output_columns.push(part.batch.column(*col_idx).clone());
     }
 
     // Adds timestamp column
@@ -1288,14 +1355,13 @@ pub fn convert_bulk_part(
         let fields = schema
             .fields()
             .iter()
-            .zip(&output_columns)
-            .map(|(field, column)| {
-                if !datatypes::extension::json::is_json2_extension_type(field) {
+            .map(|field| {
+                if !is_json2_extension_type(field) {
                     return field.clone();
                 }
                 let source = input_schema.field(column_indices[field.name().as_str()]);
                 let mut metadata = field.metadata().clone();
-                if datatypes::extension::json::is_json2_extension_type(source) {
+                if is_json2_extension_type(source) {
                     for key in [
                         arrow_schema::extension::EXTENSION_TYPE_NAME_KEY,
                         arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY,
@@ -1311,7 +1377,7 @@ pub fn convert_bulk_part(
                     field
                         .as_ref()
                         .clone()
-                        .with_data_type(column.data_type().clone())
+                        .with_data_type(source.data_type().clone())
                         .with_metadata(metadata),
                 )
             })
@@ -1321,8 +1387,6 @@ pub fn convert_bulk_part(
         schema
     };
     let batch = RecordBatch::try_new(schema, output_columns).context(NewRecordBatchSnafu)?;
-
-    // Sorts the batch by (primary_key, timestamp, sequence desc)
     let sorted_batch = sort_primary_key_record_batch(&batch)?;
 
     Ok(Some(BulkPart {
@@ -1334,37 +1398,6 @@ pub fn convert_bulk_part(
         timestamp_index: new_timestamp_index,
         raw_data: None,
     }))
-}
-
-// Older Arrow batches and bulk WAL entries can bypass the JSON2 builder with unaccounted views.
-fn json2_storage_type(data_type: &ArrowDataType) -> Option<ArrowDataType> {
-    fn storage_field(field: &FieldRef) -> Option<FieldRef> {
-        let target = json2_storage_type(field.data_type())?;
-        Some(Arc::new(field.as_ref().clone().with_data_type(target)))
-    }
-
-    match data_type {
-        ArrowDataType::Utf8View => Some(ArrowDataType::Utf8),
-        ArrowDataType::Struct(fields) => {
-            let mut updated = None;
-            for (i, field) in fields.iter().enumerate() {
-                if let Some(field) = storage_field(field) {
-                    updated.get_or_insert_with(|| fields.to_vec())[i] = field;
-                }
-            }
-            updated.map(|fields| ArrowDataType::Struct(fields.into()))
-        }
-        ArrowDataType::List(field) => storage_field(field).map(ArrowDataType::List),
-        ArrowDataType::LargeList(field) => storage_field(field).map(ArrowDataType::LargeList),
-        ArrowDataType::ListView(field) => storage_field(field).map(ArrowDataType::ListView),
-        ArrowDataType::LargeListView(field) => {
-            storage_field(field).map(ArrowDataType::LargeListView)
-        }
-        ArrowDataType::FixedSizeList(field, n) => {
-            Some(ArrowDataType::FixedSizeList(storage_field(field)?, *n))
-        }
-        _ => None,
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -2388,9 +2421,10 @@ mod tests {
     use api::v1::{Row, WriteHint};
     use datafusion_common::ScalarValue;
     use datatypes::arrow::array::{
-        BinaryArray, DictionaryArray, Float64Array, TimestampMillisecondArray,
+        BinaryArray, BinaryViewBuilder, DictionaryArray, Float64Array, TimestampMillisecondArray,
     };
     use datatypes::arrow::datatypes::UInt32Type;
+    use datatypes::arrow::ipc::{reader::StreamReader, writer::StreamWriter};
     use datatypes::prelude::{ConcreteDataType, Value};
     use mito_codec::row_converter::build_primary_key_codec;
     use rand::rngs::StdRng;
@@ -2602,6 +2636,56 @@ mod tests {
             let actual = sort_primary_key_record_batch(&batch).unwrap();
             assert_eq!(expected.column(0), actual.column(0));
         }
+    }
+
+    #[test]
+    fn test_view_buffer_size_accounts_for_unused_capacity() -> Result<()> {
+        let mut bytes = Vec::with_capacity(4096);
+        bytes.extend_from_slice(b"longer than twelve bytes");
+        let mut builder = BinaryViewBuilder::new();
+        let buffer = arrow::buffer::Buffer::from(bytes);
+        let block = builder.append_block(buffer.clone());
+        builder.append_block(buffer);
+        builder
+            .try_append_view(block, 0, 24)
+            .context(ComputeArrowSnafu)?;
+        let array = builder.finish();
+        assert_eq!(
+            view_buffer_size(&array.to_data(), &mut HashSet::new()),
+            4096
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_ipc_view_allocation_counted_once() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        let mut builder = BinaryViewBuilder::new();
+        let block = builder.append_block(arrow::buffer::Buffer::from(vec![1u8; 1024]));
+        builder.append_null();
+        for _ in 1..1000 {
+            builder.try_append_view(block, 0, 1024)?;
+        }
+        let batch = RecordBatch::try_from_iter([
+            ("payload", Arc::new(builder.finish()) as ArrayRef),
+            (
+                "id",
+                Arc::new(UInt32Array::from_iter_values(0..1000)) as ArrayRef,
+            ),
+        ])?;
+        let mut writer = StreamWriter::try_new(Vec::new(), &batch.schema())?;
+        writer.write(&batch)?;
+        let bytes = writer.into_inner()?;
+        let decoded = StreamReader::try_new(bytes.as_slice(), None)?
+            .next()
+            .ok_or("missing batch")??;
+        let data = decoded.column(0).to_data();
+        assert_eq!(data.buffers()[0].data_ptr(), data.buffers()[1].data_ptr());
+        assert_eq!(
+            record_batch_estimated_size(&decoded),
+            data.buffers()[1].capacity()
+        );
+        Ok(())
     }
 
     #[test]

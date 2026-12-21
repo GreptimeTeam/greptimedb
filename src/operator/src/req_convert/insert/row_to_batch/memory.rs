@@ -23,6 +23,7 @@ use datatypes::extension::json::Json2ExtensionType;
 use datatypes::json::value::JsonVariant;
 use datatypes::json::{JSON2_DEFAULT_MAX_AUTO_EXPANDED_PATHS, JsonSettings};
 use datatypes::schema::ColumnDefaultConstraint;
+use datatypes::types::json_type::JsonStringEncoding;
 use datatypes::value::Value;
 use datatypes::vectors::json;
 use store_api::metric_engine_consts::{
@@ -156,14 +157,9 @@ fn estimate_rows_record_batch_bytes(rows: &Rows, table: &TableInfo, sparse: bool
         }
 
         let extension = column.extension_type::<Json2ExtensionType>().ok()?;
-        // Only supplied v2 JSON2 values use the settings-aware builder; defaults use the datatype.
         let settings = extension
             .as_ref()
-            .filter(|extension| {
-                source_index.is_some()
-                    && column.data_type.is_json2()
-                    && extension.metadata().is_version_2()
-            })
+            .filter(|extension| column.data_type.is_json2() && extension.metadata().is_version_2())
             .map(|extension| extension.metadata().json_settings());
         total = total.checked_add(estimate_column_arrow_bytes(
             field.data_type(),
@@ -287,7 +283,10 @@ fn estimate_column_arrow_bytes(
             .max_auto_expanded_paths()
             .unwrap_or(JSON2_DEFAULT_MAX_AUTO_EXPANDED_PATHS);
         (
-            array_bytes(&json::json2_physical_data_type(settings), count)?,
+            array_bytes(
+                &json::json2_physical_data_type_with_strings(settings, JsonStringEncoding::Utf8),
+                count,
+            )?,
             values.expanded_paths(usize::try_from(limit).ok()?)?,
         )
     } else {

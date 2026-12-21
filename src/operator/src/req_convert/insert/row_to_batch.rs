@@ -130,7 +130,7 @@ fn build_column_vector(
     source_index: Option<usize>,
 ) -> Result<VectorRef> {
     if let Some(index) = source_index {
-        let mut builder = column.create_mutable_vector(rows.rows.len());
+        let mut builder = column.create_mutable_vector_for_write(rows.rows.len());
         for row in &rows.rows {
             let value = &row.values[index];
             ensure!(
@@ -161,7 +161,7 @@ fn build_column_vector(
         Ok(builder.to_vector())
     } else {
         column
-            .create_default_vector(rows.rows.len())
+            .create_default_vector_for_write(rows.rows.len())
             .map_err(BoxedError::new)
             .context(error::ExternalSnafu)?
             .with_context(|| error::InvalidInsertRequestSnafu {
@@ -500,7 +500,7 @@ pub fn exemplars_to_sparse_record_batch(
     let mut pk_builder = BinaryBuilder::with_capacity(len, len * SPARSE_PK_MIN_ROW_BYTES);
     let mut ts_builder = ts_col.create_mutable_vector(len);
     let mut val_builder = val_col.create_mutable_vector(len);
-    let mut labels_builder = labels_col.create_mutable_vector(len);
+    let mut labels_builder = labels_col.create_mutable_vector_for_write(len);
     let mut pk_buf = Vec::with_capacity(128);
     let mut ordered_tags = Vec::with_capacity(exemplars.distinct_tags().len() + 1);
     let mut prev_series: Option<(&str, &BTreeMap<String, String>)> = None;
@@ -639,14 +639,14 @@ pub(crate) fn value_matches_type(
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
     use std::sync::Arc;
     use std::thread::yield_now;
 
     use api::helper::to_grpc_value;
     use api::v1::value::ValueData;
     use api::v1::{ColumnDataType, ColumnSchema as ProtoColumnSchema, Row, Value};
-    use arrow::array::{Array, Int32Array, StringArray};
-    use common_error::ext::WhateverResult;
+    use arrow::array::{Array, AsArray, Int32Array, StringArray};
     use datatypes::extension::json::{Json2ExtensionType, JsonMetadata};
     use datatypes::json::{JsonSettings, JsonTypeHint};
     use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema, Schema};
@@ -918,30 +918,54 @@ mod tests {
     }
 
     #[test]
-    fn test_conversion_estimate_for_small_json2_strings() -> WhateverResult<()> {
+    fn test_json2_writes_build_utf8_directly() -> std::result::Result<(), Box<dyn Error>> {
         let settings = JsonSettings::default();
-        let baseline = settings.encode(serde_json::json!({"id": 1}))?;
-        let value = settings.encode(serde_json::json!({"id": 1, "value": "x".repeat(13)}))?;
         for metadata in [
             JsonMetadata::new_v1(settings.clone()),
-            JsonMetadata::new(settings),
+            JsonMetadata::new(settings.clone()),
         ] {
-            let column = json_column(metadata);
-            let table = table_info(Schema::new(vec![column.clone()]));
-            let estimate = |value| -> WhateverResult<usize> {
-                let rows = json_rows(&column, [value]);
-                let bytes = estimated_record_batch_bytes(&rows, &table)
-                    .ok_or_else(|| "missing estimate".to_string())?;
-                assert!(bytes >= rows_to_record_batch(&rows, &table)?.get_array_memory_size());
-                Ok(bytes)
-            };
+            for len in [13, 64 * 1024] {
+                let text = "x".repeat(len);
+                let value = settings.encode(serde_json::json!({"value": text}))?;
+                let column = json_column(metadata.clone())
+                    .with_default_constraint(Some(ColumnDefaultConstraint::Value(value.clone())))?;
+                let table = table_info(Schema::new(vec![column.clone()]));
+                for rows in [
+                    json_rows(&column, [value]),
+                    Rows {
+                        schema: vec![],
+                        rows: vec![Row { values: vec![] }],
+                    },
+                ] {
+                    let estimate =
+                        estimated_record_batch_bytes(&rows, &table).ok_or("estimate overflow")?;
+                    let batch = rows_to_record_batch(&rows, &table)?;
+                    let message = batch.column(0).as_struct()["value"].as_string::<i32>();
+                    assert_eq!(message.value(0), text);
+                    if len == 13 {
+                        assert!(message.get_buffer_memory_size() < 1024);
+                    }
+                    assert!(estimate >= batch.get_array_memory_size());
+                }
+            }
+        }
+        Ok(())
+    }
 
-            // Exclude the fixed cost of the v2 Variant remainder from the per-path estimate.
-            let extra = estimate(value.clone())? - estimate(baseline.clone())?;
-            assert!(
-                extra < 16 * 1024,
-                "estimated {extra} bytes for one string path"
-            );
+    #[test]
+    fn test_json2_small_batch_string_capacity() -> std::result::Result<(), Box<dyn Error>> {
+        let settings = JsonSettings::default();
+        let column = json_column(JsonMetadata::new(settings.clone()));
+        let table = table_info(Schema::new(vec![column.clone()]));
+        let text = "x".repeat(31);
+        let value = settings.encode(serde_json::json!({
+            "a": text, "b": text, "c": text, "d": text, "e": text, "f": text,
+        }))?;
+        let batch = rows_to_record_batch(&json_rows(&column, [value]), &table)?;
+        for key in ["a", "b", "c", "d", "e", "f"] {
+            let message = batch.column(0).as_struct()[key].as_string::<i32>();
+            assert_eq!(message.value(0), text);
+            assert!(message.get_buffer_memory_size() < 1024);
         }
         Ok(())
     }

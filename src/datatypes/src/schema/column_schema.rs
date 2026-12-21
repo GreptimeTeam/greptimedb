@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::str::FromStr;
 use std::{fmt, mem};
 
+use arrow::array::new_null_array;
 use arrow::datatypes::Field;
 use arrow_schema::extension::{
     EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY, ExtensionType,
@@ -34,9 +35,11 @@ use crate::schema::TYPE_KEY;
 use crate::schema::constraint::ColumnDefaultConstraint;
 #[cfg(feature = "enterprise")]
 use crate::schema::sketch::{HllOptions, KllOptions, MgOptions};
+use crate::types::json_type::{JsonStringEncoding, JsonType};
 use crate::value::Value;
 use crate::vectors::json::builder::JsonVectorBuilder;
-use crate::vectors::{MutableVector, VectorRef};
+use crate::vectors::json::json2_physical_data_type_with_strings;
+use crate::vectors::{Helper, MutableVector, UInt32Vector, VectorRef};
 
 pub type Metadata = HashMap<String, String>;
 
@@ -150,16 +153,46 @@ impl ColumnSchema {
 
     /// Creates a mutable vector using this column's extension metadata.
     pub fn create_mutable_vector(&self, capacity: usize) -> Box<dyn MutableVector> {
-        if self.data_type.is_json2()
-            && let Some(extension) = self.extension_type::<Json2ExtensionType>().ok().flatten()
-            && extension.metadata().is_version_2()
-        {
-            Box::new(JsonVectorBuilder::with_settings(
+        self.create_vector_with_json_strings(capacity, JsonStringEncoding::Utf8View)
+    }
+
+    /// Materialize JSON2 strings directly in the representation retained by the memtable.
+    pub fn create_mutable_vector_for_write(&self, capacity: usize) -> Box<dyn MutableVector> {
+        self.create_vector_with_json_strings(capacity, JsonStringEncoding::Utf8)
+    }
+
+    fn create_vector_with_json_strings(
+        &self,
+        capacity: usize,
+        strings: JsonStringEncoding,
+    ) -> Box<dyn MutableVector> {
+        let Some(json) = self.data_type.as_json().filter(|ty| ty.is_json2()) else {
+            return self.data_type.create_mutable_vector(capacity);
+        };
+        Box::new(self.json2_builder(json, capacity, strings))
+    }
+
+    fn json2_v2_extension(&self) -> Option<Json2ExtensionType> {
+        self.extension_type::<Json2ExtensionType>()
+            .ok()
+            .flatten()
+            .filter(|ext| ext.metadata().is_version_2())
+    }
+
+    fn json2_builder(
+        &self,
+        json: &JsonType,
+        capacity: usize,
+        strings: JsonStringEncoding,
+    ) -> JsonVectorBuilder {
+        if let Some(extension) = self.json2_v2_extension() {
+            JsonVectorBuilder::with_settings(
                 extension.metadata().json_settings(),
                 capacity,
-            ))
+                strings,
+            )
         } else {
-            self.data_type.create_mutable_vector(capacity)
+            JsonVectorBuilder::new(json.native_type().clone(), capacity, strings)
         }
     }
 
@@ -362,6 +395,39 @@ impl ColumnSchema {
                 }
             }
         }
+    }
+
+    /// Build JSON2 defaults with the same layout and encoding as supplied rows.
+    pub fn create_default_vector_for_write(&self, num_rows: usize) -> Result<Option<VectorRef>> {
+        let Some(json) = self.data_type.as_json().filter(|ty| ty.is_json2()) else {
+            return self.create_default_vector(num_rows);
+        };
+        let Some(value) = self.create_default()? else {
+            return Ok(None);
+        };
+
+        let strings = JsonStringEncoding::Utf8;
+        if matches!(value, Value::Null) {
+            // SQL NULL has no paths to infer, but V2 still needs its hints and remainder.
+            let ty = match self.json2_v2_extension() {
+                Some(ext) => {
+                    json2_physical_data_type_with_strings(ext.metadata().json_settings(), strings)
+                }
+                None => json.native_type().arrow_type_with_strings(strings),
+            };
+            return Helper::try_into_vector(new_null_array(&ty, num_rows)).map(Some);
+        }
+
+        // Infer and encode the constant once, then repeat its physical representation.
+        let mut builder = self.json2_builder(json, 1, strings);
+        builder.try_push_value_ref(&value.as_value_ref())?;
+        let vector = builder.try_build()?;
+        if num_rows == 1 {
+            return Ok(Some(vector));
+        }
+        vector
+            .take(&UInt32Vector::from_vec(vec![0; num_rows]))
+            .map(Some)
     }
 
     /// Creates a vector for padding.
@@ -1406,9 +1472,12 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::datatypes::{DataType as ArrowDataType, TimeUnit};
+    use serde_json::json;
 
     use super::*;
-    use crate::extension::json::{Json2ExtensionType, JsonExtensionType};
+    use crate::extension::json::{Json2ExtensionType, JsonExtensionType, JsonMetadata};
+    use crate::json::{JsonSettings, JsonTypeHint};
+    use crate::types::json_type::JsonNativeType;
     use crate::types::{StructField, StructType};
     use crate::value::Value;
     use crate::vectors::Int32Vector;
@@ -1550,6 +1619,48 @@ mod tests {
         let from_value = ColumnDefaultConstraint::try_from(&bytes[..]).unwrap();
 
         assert_eq!(default_constraint, from_value);
+    }
+
+    #[test]
+    fn test_json2_write_defaults_match_row_builder() -> Result<()> {
+        let settings = JsonSettings::try_new(
+            vec![JsonTypeHint {
+                path: vec!["message".to_string()],
+                data_type: ConcreteDataType::string_datatype(),
+                inverted_index: false,
+                skipping_index: None,
+                fulltext_index: None,
+            }],
+            Some(0),
+        )?;
+        let value = settings.encode(json!({"message": "a long default value", "extra": 42}))?;
+        for metadata in [
+            JsonMetadata::new_v1(settings.clone()),
+            JsonMetadata::new(settings.clone()),
+        ] {
+            let mut column = ColumnSchema::new(
+                "data",
+                ConcreteDataType::json2(JsonNativeType::object()),
+                true,
+            );
+            column.with_extension_type(&Json2ExtensionType::new(Arc::new(metadata)));
+            for default in [None, Some(Value::Null), Some(value.clone())] {
+                let column = column
+                    .clone()
+                    .with_default_constraint(default.clone().map(ColumnDefaultConstraint::Value))?;
+                let mut expected = column.create_mutable_vector_for_write(3);
+                let value = default.as_ref().unwrap_or(&Value::Null);
+                for _ in 0..3 {
+                    expected.try_push_value_ref(&value.as_value_ref())?;
+                }
+                let actual = column.create_default_vector_for_write(3)?;
+                assert_eq!(
+                    actual.map(|v| v.to_arrow_array()),
+                    Some(expected.to_vector().to_arrow_array())
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]
