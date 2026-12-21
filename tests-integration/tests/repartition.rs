@@ -470,6 +470,26 @@ async fn test_narthex_partition_keys_before_first_logical_table() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_narthex_rejects_explicit_partition_columns() {
+    let (cluster, _home) = repartition_cluster("narthex_explicit_partition").await;
+    let err = run_sql(
+        cluster.fe_instance(),
+        "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, host STRING PRIMARY KEY, val DOUBLE)
+         PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+         ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex')",
+        QueryContext::arc(),
+    )
+    .await
+    .unwrap_err();
+    let root = root_source(&err).unwrap_or(&err);
+    assert!(
+        root.to_string()
+            .contains("Narthex does not support explicit partition columns"),
+        "{root}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn test_repartition_physical_metric_without_logical_table() {
     common_telemetry::init_default_ut_logging();
     let (store_config, _guard) = get_test_store_config(&StorageType::File);
