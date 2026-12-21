@@ -1986,14 +1986,14 @@ fn vector_workspace_bytes(op: &BoundVectorOp, schema: &SeriesSchema, series: &[S
                 let samples = item.time.len().saturating_mul(fields);
                 total.saturating_add(samples.saturating_mul(group_bytes + labels))
             });
-            // `without` results apart only by `__type__`/`__unit__` merge after counting; each
-            // sample can be its own result.
+            // `without` results apart only by `__type__`/`__unit__` merge after counting. Each
+            // sample is one row of one result, so samples bound both the results and their rows.
             let merge = match group {
                 Grouping::Without(_) => {
-                    let rows = series
-                        .iter()
-                        .fold(0usize, |rows, item| rows.saturating_add(item.time.len()));
-                    merge_workspace_bytes(rows, rows, fields)
+                    let samples = series.iter().fold(0usize, |samples, item| {
+                        samples.saturating_add(item.time.len().saturating_mul(fields))
+                    });
+                    merge_workspace_bytes(samples, samples, fields)
                 }
                 Grouping::By(_) => 0,
             };
