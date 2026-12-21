@@ -14082,7 +14082,6 @@ dependencies = [
  "common-runtime",
  "common-sql",
  "common-telemetry",
- "common-test-util",
  "common-time",
  "common-version",
  "criterion 0.5.1",
