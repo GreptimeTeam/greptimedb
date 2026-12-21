@@ -136,7 +136,7 @@ pub async fn check_auth(
         &[AUTHORIZATION_HEADER, http::header::AUTHORIZATION.as_str()],
     )?
     .map(|x| {
-        if x.len() > 5 && x[0..5].eq_ignore_ascii_case("Basic") {
+        if x.len() > 5 && x.as_bytes()[..5].eq_ignore_ascii_case(b"Basic") {
             x.try_into()
         } else {
             // compatible with old version
@@ -428,5 +428,25 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(ctx.current_schema(), "analytics");
+    }
+
+    #[tokio::test]
+    async fn test_check_auth_rejects_multibyte_scheme_prefix() {
+        let provider: UserProviderRef = Arc::new(
+            auth::static_user_provider_from_option("static_user_provider:cmd:greptime=greptime")
+                .unwrap(),
+        );
+        let mut headers = MetadataMap::new();
+        // Byte 5 falls inside `é`.
+        headers.insert(
+            http::header::AUTHORIZATION.as_str(),
+            "abcdéZ3JlcHRpbWU6Z3JlcHRpbWU="
+                .as_bytes()
+                .try_into()
+                .unwrap(),
+        );
+        let ctx = create_query_context_from_grpc_metadata(&headers, &Default::default()).unwrap();
+        let err = check_auth(Some(provider), &headers, ctx).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
     }
 }
