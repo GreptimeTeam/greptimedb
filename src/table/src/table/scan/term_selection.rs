@@ -236,3 +236,47 @@ impl PhysicalOptimizerRule for TermSelectionRule {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use datafusion_common::arrow::datatypes::{DataType, Field};
+    use datafusion_physical_plan::empty::EmptyExec;
+    use datafusion_physical_plan::expressions::{IsNullExpr, col};
+
+    use super::*;
+
+    #[test]
+    fn onto_scan_maps_by_name_and_declines_the_term_column() {
+        let scan_schema = Arc::new(Schema::new(vec![
+            Field::new("host", DataType::Utf8, true),
+            Field::new("msg", DataType::Utf8, true),
+            Field::new("ts", DataType::Int64, false),
+        ]));
+        // Common subexpression elimination projects a value computed from the
+        // term column, like `lower(msg)`.
+        let projection = ProjectionExec::try_new(
+            vec![
+                (col("ts", &scan_schema).unwrap(), "ts".to_string()),
+                (
+                    Arc::new(IsNullExpr::new(col("msg", &scan_schema).unwrap())) as _,
+                    "__common_expr_1".to_string(),
+                ),
+            ],
+            Arc::new(EmptyExec::new(scan_schema.clone())),
+        )
+        .unwrap();
+        let proven: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("host", DataType::Utf8, true),
+            Field::new("ts", DataType::Int64, false),
+        ]));
+        let chain: [&dyn ExecutionPlan; 1] = [&projection];
+
+        let ts: Arc<dyn PhysicalExpr> = Arc::new(Column::new("ts", 0));
+        let mapped = onto_scan(&ts, &chain, 0, &proven).unwrap();
+        let mapped = mapped.downcast_ref::<Column>().unwrap();
+        assert_eq!((mapped.name(), mapped.index()), ("ts", 1));
+
+        let common: Arc<dyn PhysicalExpr> = Arc::new(Column::new("__common_expr_1", 1));
+        assert!(onto_scan(&common, &chain, 0, &proven).is_none());
+    }
+}
