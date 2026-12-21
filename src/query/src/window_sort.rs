@@ -454,7 +454,8 @@ impl WindowedSortStream {
             let mut last_remaining = None;
             let mut run_iter = runs_with_batch.into_iter();
             loop {
-                let Some((sorted_rb, run_info)) = last_remaining.take().or(run_iter.next()) else {
+                let Some((sorted_rb, run_info)) = last_remaining.take().or_else(|| run_iter.next())
+                else {
                     break;
                 };
                 if sorted_rb.num_rows() == 0 {
@@ -2972,6 +2973,70 @@ mod test {
                 "case failed, case id: {}, rng seed: {}",
                 case_id, rng_seed
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_windowed_sort_preserves_all_runs_in_coalesced_overlapping_batch() {
+        use datafusion_physical_expr::expressions::Column;
+        use helpers::partition_range;
+
+        let unit = TimeUnit::Millisecond;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "ts",
+            DataType::Timestamp(unit, None),
+            false,
+        )]));
+
+        let cases = [
+            // Ascending two overlapping ranges coalesced into one batch: [1, 3] + [2, 4]
+            (
+                false,
+                vec![partition_range(1, 4, 2, 0), partition_range(2, 5, 2, 1)],
+                vec![1, 3, 2, 4],
+                vec![1, 2, 3, 4],
+            ),
+            // Descending two overlapping ranges coalesced into one batch: [4, 2] + [3, 1]
+            (
+                true,
+                vec![partition_range(2, 5, 2, 0), partition_range(1, 4, 2, 1)],
+                vec![4, 2, 3, 1],
+                vec![4, 3, 2, 1],
+            ),
+            // Ascending three overlapping runs coalesced into one batch
+            (
+                false,
+                vec![
+                    partition_range(1, 4, 2, 0),
+                    partition_range(2, 6, 2, 1),
+                    partition_range(4, 7, 2, 2),
+                ],
+                vec![1, 3, 2, 5, 4, 6],
+                vec![1, 2, 3, 4, 5, 6],
+            ),
+        ];
+
+        for (descending, ranges, input_ts, expected_ts) in cases {
+            let input_batch =
+                DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, input_ts)]).unwrap();
+            let mock_input = Arc::new(MockInputExec::new(vec![vec![input_batch]], schema.clone()));
+            let sort_expr = PhysicalSortExpr {
+                expr: Arc::new(Column::new("ts", 0)),
+                options: SortOptions {
+                    descending,
+                    nulls_first: false,
+                },
+            };
+            let exec = WindowedSortExec::try_new(sort_expr, vec![ranges], mock_input).unwrap();
+            let stream = exec.execute(0, Arc::new(TaskContext::default())).unwrap();
+            let batches = datafusion::physical_plan::common::collect(stream)
+                .await
+                .unwrap();
+            let combined = concat_batches(&schema, &batches).unwrap();
+            let expected =
+                DfRecordBatch::try_new(schema.clone(), vec![new_ts_array(unit, expected_ts)])
+                    .unwrap();
+            assert_eq!(combined, expected, "descending={descending}");
         }
     }
 }

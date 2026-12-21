@@ -82,6 +82,38 @@ INSERT INTO adaptive_series_t VALUES
 -- SQLNESS REPLACE \\?"(dyn_filters|time_range|file_summary|max_part_range)\\?":.* "$1":REDACTED
 TQL ANALYZE (0, 10, '5s') adaptive_series_t;
 
+-- 5. Overlapping small ranges grouped into one partition under FilterExec + ORDER BY ts ASC
+--    must preserve every sorted run when FilterExec coalesces ranges into one batch.
+CREATE TABLE adaptive_overlap_append (
+    v INT,
+    ts TIMESTAMP TIME INDEX
+) WITH ('append_mode' = 'true');
+
+INSERT INTO adaptive_overlap_append VALUES (1, 1000), (1, 3000);
+
+ADMIN FLUSH_TABLE('adaptive_overlap_append');
+
+INSERT INTO adaptive_overlap_append VALUES (1, 2000), (1, 4000);
+
+SELECT ts FROM adaptive_overlap_append WHERE v > 0 ORDER BY ts;
+
+-- 6. Ordered descending aggregate whose SortExec is introduced after ParallelizeScan
+--    must succeed when multiple small ranges are grouped into one partition.
+CREATE TABLE adaptive_desc_aggr (
+    v INT,
+    ts TIMESTAMP TIME INDEX
+);
+
+INSERT INTO adaptive_desc_aggr VALUES (10, 1000), (20, 2000);
+
+ADMIN FLUSH_TABLE('adaptive_desc_aggr');
+
+INSERT INTO adaptive_desc_aggr VALUES (30, 3000), (40, 4000);
+
+SELECT array_agg(v ORDER BY ts DESC) FROM adaptive_desc_aggr;
+
+DROP TABLE adaptive_desc_aggr;
+DROP TABLE adaptive_overlap_append;
 DROP TABLE adaptive_series_t;
 DROP TABLE adaptive_append_small;
 DROP TABLE adaptive_pk_small;
