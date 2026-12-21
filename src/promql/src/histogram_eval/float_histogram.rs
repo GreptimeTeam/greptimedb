@@ -702,6 +702,50 @@ impl FloatHistogram {
         Ok((c, outcome))
     }
 
+    /// The layout of `self` with every count at `-0.0`. A state carries it where a fold no add
+    /// reached has no compensation -- Go's `nil` `histogramKahanC` -- and
+    /// [`Self::is_identity_compensation`] reads it back as none. Adding `-0.0` changes no value, so
+    /// reading any all-`-0.0` compensation as none changes no answer.
+    pub(crate) fn identity_compensation(&self) -> Self {
+        let mut compensation = self.new_compensation();
+        compensation.zero_count = -0.0;
+        compensation.count = -0.0;
+        compensation.sum = -0.0;
+        for side in [&mut compensation.positive, &mut compensation.negative] {
+            side.iter_mut().for_each(|(_, count)| *count = -0.0);
+        }
+        compensation
+    }
+
+    /// Whether every count of `self` is `-0.0`, as [`Self::identity_compensation`] builds it.
+    pub(crate) fn is_identity_compensation(&self) -> bool {
+        let negative_zero = |count: f64| count.to_bits() == (-0.0f64).to_bits();
+        [self.zero_count, self.count, self.sum]
+            .into_iter()
+            .chain(
+                self.positive
+                    .iter()
+                    .chain(&self.negative)
+                    .map(|&(_, count)| count),
+            )
+            .all(negative_zero)
+    }
+
+    /// The layout check a compensated add runs on its addend: the first bucket of each
+    /// exponential side must have a bound, which rejects a schema Go does not define. A fold no
+    /// add reached skips its compensation add, so it runs this check when it finishes.
+    pub(crate) fn check_layout(&self) -> Result<()> {
+        if self.uses_custom_buckets() {
+            return Ok(());
+        }
+        for side in [&self.positive, &self.negative] {
+            if let Some(&(idx, _)) = side.first() {
+                bound(idx, self.schema, &[])?;
+            }
+        }
+        Ok(())
+    }
+
     /// Go `newCompensationHistogram`: the layout of `self` with zero counts.
     ///
     /// A compensated add must start from this, not from [`Self::empty_like`]: the Kahan update

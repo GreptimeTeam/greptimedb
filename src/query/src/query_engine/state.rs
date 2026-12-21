@@ -18,8 +18,8 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use catalog::CatalogManagerRef;
-use catalog::information_schema::InformationExtensionRef;
+use catalog_api::CatalogManagerRef;
+use catalog_api::information_schema::InformationExtensionRef;
 use common_base::Plugins;
 use common_function::aggrs::aggr_wrapper::fix_order::FixStateUdafOrderingAnalyzer;
 use common_function::function_factory::ScalarFunctionFactory;
@@ -303,7 +303,6 @@ impl QueryEngineState {
             .rules
             .push(Arc::new(WindowedSortPhysicalRule));
         // explicitly not do filter pushdown for windowed sort&part sort
-        // (notice that `PartSortExec` create another new dyn filter that need to be pushdown if want to use dyn filter optimization)
         // benchmark shows it can cause performance regression due to useless filtering and extra shuffle.
         // We can add a rule to do filter pushdown for windowed sort in the future if we find a way to avoid the performance regression.
         physical_optimizer
@@ -556,16 +555,6 @@ impl QueryEngineState {
             .cloned()
     }
 
-    /// Retrieve table function names.
-    pub fn table_function_names(&self) -> Vec<String> {
-        self.table_functions
-            .read()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect()
-    }
-
     /// Register an scalar function.
     /// Will override if the function with same name is already registered.
     pub fn register_scalar_function(&self, func: ScalarFunctionFactory) {
@@ -800,9 +789,7 @@ fn register_pg_catalog_compat(ctx: &SessionContext) {
 
 fn inspect_query_extension(catalog_manager: &CatalogManagerRef) -> Option<InformationExtensionRef> {
     catalog_manager
-        .as_any()
-        .downcast_ref::<catalog::kvbackend::KvBackendCatalogManager>()
-        .map(|catalog| catalog.information_extension())
+        .information_extension()
         .filter(|extension| extension.supports_inspect_query_plan())
 }
 

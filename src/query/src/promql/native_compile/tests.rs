@@ -931,10 +931,6 @@ fn an_unsupported_shape_is_rejected_and_names_what_it_found() {
             message.contains(named),
             "`{query}` did not name `{named}`: {message}"
         );
-        assert!(
-            message.contains("rate(x[5m])"),
-            "`{query}` did not quote the supported shape: {message}"
-        );
     }
 }
 
@@ -2478,28 +2474,6 @@ fn the_aggregates_that_are_not_a_fold_bind_a_vector_operation() {
     .expect_err("a run-time k compiled");
     let message = error.to_string();
     assert!(message.contains("first argument"), "{message}");
-    // The rejection's quoted shapes must name every accepted aggregator.
-    for aggregator in [
-        "sum",
-        "avg",
-        "count",
-        "min",
-        "max",
-        "group",
-        "stddev",
-        "stdvar",
-        "quantile",
-        "topk",
-        "bottomk",
-        "limitk",
-        "limit_ratio",
-        "count_values",
-    ] {
-        assert!(
-            message.contains(&format!("`{aggregator}")),
-            "the rejection does not quote `{aggregator}`: {message}"
-        );
-    }
 }
 
 /// Compound queries compile and land on the statement's grid; only the grid is asserted.

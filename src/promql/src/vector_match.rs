@@ -1540,16 +1540,6 @@ impl DuplicateEvidence {
         self.exit_claim(false)
     }
 
-    /// Whether every output partition has completed or aborted.
-    pub fn finished(&self) -> bool {
-        self.remaining.load(std::sync::atomic::Ordering::Acquire) == 0
-    }
-
-    /// Whether any partition aborted.
-    pub fn aborted(&self) -> bool {
-        self.aborted.load(std::sync::atomic::Ordering::Acquire)
-    }
-
     #[cfg(test)]
     pub(crate) fn slot_count(&self) -> usize {
         self.slots.lock().unwrap().len()
@@ -1610,7 +1600,8 @@ impl DuplicateEvidence {
         last && !self.aborted.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub fn verdict(&self) -> Option<DuplicateCandidate> {
+    #[cfg(test)]
+    pub(crate) fn verdict(&self) -> Option<DuplicateCandidate> {
         if self.remaining.load(std::sync::atomic::Ordering::Acquire) == 0 {
             return self.final_verdict.lock().unwrap().clone();
         }

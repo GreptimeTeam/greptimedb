@@ -21,7 +21,9 @@ use opentelemetry_proto::tonic::common::v1::InstrumentationScope;
 use opentelemetry_proto::tonic::trace::v1::span::{Event, Link};
 use opentelemetry_proto::tonic::trace::v1::{Span, Status};
 use serde::Serialize;
+use snafu::OptionExt;
 
+use crate::error::{Result, TimestampOverflowSnafu};
 use crate::otlp::trace::attributes::{Attributes, SharedAttributes};
 use crate::otlp::utils::{bytes_to_hex_string, resource_service_name};
 
@@ -48,6 +50,25 @@ pub struct TraceSpan {
     pub span_links: SpanLinks,    // TODO(yuanbohan): List in the future
     pub start_in_nanosecond: u64, // this is also the Timestamp Index
     pub end_in_nanosecond: u64,
+}
+
+impl TraceSpan {
+    /// Returns the start and end timestamps as the signed nanoseconds stored
+    /// in trace tables, rejecting values beyond `i64::MAX`.
+    pub fn timestamps_nano(&self) -> Result<(i64, i64)> {
+        let start =
+            i64::try_from(self.start_in_nanosecond)
+                .ok()
+                .context(TimestampOverflowSnafu {
+                    error: "`span.start_in_nanosecond`",
+                })?;
+        let end = i64::try_from(self.end_in_nanosecond)
+            .ok()
+            .context(TimestampOverflowSnafu {
+                error: "`span.end_in_nanosecond`",
+            })?;
+        Ok((start, end))
+    }
 }
 
 pub type TraceSpans = Vec<TraceSpan>;
@@ -129,16 +150,6 @@ impl Display for SpanLinks {
     }
 }
 
-impl SpanLinks {
-    pub fn get_ref(&self) -> &Vec<SpanLink> {
-        &self.0
-    }
-
-    pub fn get_mut(&mut self) -> &mut Vec<SpanLink> {
-        &mut self.0
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct SpanEvent {
     pub name: String,
@@ -189,16 +200,6 @@ impl From<SpanEvents> for jsonb::Value<'static> {
 impl Display for SpanEvents {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", serde_json::to_string(self).unwrap_or_default())
-    }
-}
-
-impl SpanEvents {
-    pub fn get_ref(&self) -> &Vec<SpanEvent> {
-        &self.0
-    }
-
-    pub fn get_mut(&mut self) -> &mut Vec<SpanEvent> {
-        &mut self.0
     }
 }
 
