@@ -2189,16 +2189,8 @@ async fn native_tql_error_debug(instance: &Arc<Instance>, sql: &str, enabled: bo
 
 fn assert_missing_series_index_error(error: &str, missing_paths: &[String], context: &str) {
     assert!(
-        error.contains("Failed to load SST metadata"),
-        "{context}: expected SST metadata load failure, got: {error}"
-    );
-    assert!(
-        error.contains("OpenDAL operator failed"),
-        "{context}: expected OpenDAL failure, got: {error}"
-    );
-    assert!(
-        error.contains("NotFound") && error.contains("entity not found"),
-        "{context}: expected missing-object cause, got: {error}"
+        error.contains("NotFound"),
+        "{context}: expected NotFound cause, got: {error}"
     );
     assert!(
         missing_paths

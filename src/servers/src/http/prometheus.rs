@@ -3051,6 +3051,8 @@ mod tests {
         /// so a test can tell which path answered.
         label_metric_names: Vec<String>,
         label_lookups: Mutex<Vec<Vec<Matcher>>>,
+        /// Which discovery lookup path each request entered.
+        discovery_calls: Mutex<Vec<&'static str>>,
         queries: Mutex<Vec<String>>,
         /// Each permission batch, with how many queries had executed when it was checked.
         permission_batches: Mutex<Vec<(Vec<String>, usize)>>,
@@ -3194,17 +3196,25 @@ mod tests {
             _: &str,
             _: &QueryContextRef,
         ) -> Result<Vec<String>> {
+            self.discovery_calls
+                .lock()
+                .unwrap()
+                .push("query_metric_names");
             Ok(self.metric_names.clone())
         }
 
         async fn legacy_discovery_metric_names(
             &self,
             static_targets: Vec<PermissionTableTarget>,
-            matchers: Vec<Matcher>,
+            _: Vec<Matcher>,
             schema: &str,
             ctx: &QueryContextRef,
         ) -> Result<Vec<String>> {
-            let metric_names = self.query_metric_names(matchers, schema, ctx).await?;
+            self.discovery_calls
+                .lock()
+                .unwrap()
+                .push("legacy_discovery_metric_names");
+            let metric_names = self.metric_names.clone();
             let mut targets = static_targets;
             targets.extend(metric_names.iter().map(|name| {
                 PermissionTableTarget::new(ctx.current_catalog(), schema, name.as_str())
@@ -3254,149 +3264,6 @@ mod tests {
                 .filter(|(queries, _)| !queries.is_empty())
                 .cloned()
                 .collect()
-        }
-    }
-
-    /// Wraps [`TestPrometheusHandler`] and records which discovery lookup path a request uses.
-    struct DiscoveryRecordingHandler {
-        inner: Arc<TestPrometheusHandler>,
-        discovery_calls: Mutex<Vec<&'static str>>,
-    }
-
-    impl DiscoveryRecordingHandler {
-        fn new(inner: Arc<TestPrometheusHandler>) -> Arc<Self> {
-            Arc::new(Self {
-                inner,
-                discovery_calls: Mutex::new(Vec::new()),
-            })
-        }
-
-        fn calls(&self) -> Vec<&'static str> {
-            self.discovery_calls.lock().unwrap().clone()
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl PrometheusHandler for DiscoveryRecordingHandler {
-        async fn query_exemplars(
-            &self,
-            query: crate::exemplar::query::Query,
-            ctx: QueryContextRef,
-        ) -> Result<Vec<crate::exemplar::query::Series>> {
-            self.inner.query_exemplars(query, ctx).await
-        }
-
-        async fn do_query(&self, query: &PromQuery, ctx: QueryContextRef) -> Result<Output> {
-            self.inner.do_query(query, ctx).await
-        }
-
-        async fn do_query_parsed(
-            &self,
-            query: ParsedPromQuery,
-            ctx: QueryContextRef,
-        ) -> Result<Output> {
-            self.inner.do_query_parsed(query, ctx).await
-        }
-
-        async fn uses_fused_series_planner(&self, ctx: &QueryContextRef) -> Result<bool> {
-            self.inner.uses_fused_series_planner(ctx).await
-        }
-
-        async fn check_query_permission(
-            &self,
-            queries: &[PromQuery],
-            ctx: &QueryContextRef,
-        ) -> Result<()> {
-            self.inner.check_query_permission(queries, ctx).await
-        }
-
-        async fn check_query_target_permission(
-            &self,
-            targets: PermissionTableTargets,
-            ctx: &QueryContextRef,
-        ) -> Result<()> {
-            self.inner.check_query_target_permission(targets, ctx).await
-        }
-
-        async fn filter_metadata_metric_names(
-            &self,
-            metric_names: Vec<String>,
-            schema: &str,
-            ctx: &QueryContextRef,
-        ) -> Result<Vec<String>> {
-            self.inner
-                .filter_metadata_metric_names(metric_names, schema, ctx)
-                .await
-        }
-
-        async fn filter_metadata_schema_names(
-            &self,
-            schema_names: Vec<String>,
-            ctx: &QueryContextRef,
-        ) -> Result<Vec<String>> {
-            self.inner
-                .filter_metadata_schema_names(schema_names, ctx)
-                .await
-        }
-
-        async fn query_metric_names(
-            &self,
-            matchers: Vec<Matcher>,
-            schema: &str,
-            ctx: &QueryContextRef,
-        ) -> Result<Vec<String>> {
-            self.discovery_calls
-                .lock()
-                .unwrap()
-                .push("query_metric_names");
-            self.inner.query_metric_names(matchers, schema, ctx).await
-        }
-
-        async fn legacy_discovery_metric_names(
-            &self,
-            static_targets: Vec<PermissionTableTarget>,
-            matchers: Vec<Matcher>,
-            schema: &str,
-            ctx: &QueryContextRef,
-        ) -> Result<Vec<String>> {
-            self.discovery_calls
-                .lock()
-                .unwrap()
-                .push("legacy_discovery_metric_names");
-            self.inner
-                .legacy_discovery_metric_names(static_targets, matchers, schema, ctx)
-                .await
-        }
-
-        async fn query_metric_names_by_labels(
-            &self,
-            matchers: Vec<Matcher>,
-            schema: &str,
-            start: std::time::SystemTime,
-            end: std::time::SystemTime,
-            ctx: &QueryContextRef,
-        ) -> Result<Vec<String>> {
-            self.inner
-                .query_metric_names_by_labels(matchers, schema, start, end, ctx)
-                .await
-        }
-
-        async fn query_label_values(
-            &self,
-            metric: String,
-            label_name: String,
-            matchers: Vec<Matcher>,
-            start: std::time::SystemTime,
-            end: std::time::SystemTime,
-            ctx: &QueryContextRef,
-        ) -> Result<Vec<String>> {
-            self.inner
-                .query_label_values(metric, label_name, matchers, start, end, ctx)
-                .await
-        }
-
-        fn catalog_manager(&self) -> CatalogManagerRef {
-            self.inner.catalog_manager()
         }
     }
 
@@ -3484,6 +3351,7 @@ mod tests {
                     metric_names: Vec::new(),
                     label_metric_names: Vec::new(),
                     label_lookups: Mutex::new(Vec::new()),
+                    discovery_calls: Mutex::new(Vec::new()),
                     queries: Mutex::new(Vec::new()),
                     permission_batches: Mutex::new(Vec::new()),
                     ordered_outputs: Mutex::new(Vec::new()),
@@ -3616,6 +3484,7 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
+            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -3731,6 +3600,7 @@ mod tests {
                 metric_names: Vec::new(),
                 label_metric_names: Vec::new(),
                 label_lookups: Mutex::new(Vec::new()),
+                discovery_calls: Mutex::new(Vec::new()),
                 queries: Mutex::new(Vec::new()),
                 permission_batches: Mutex::new(Vec::new()),
                 ordered_outputs: Mutex::new(Vec::new()),
@@ -3770,6 +3640,7 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
+            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -4077,6 +3948,7 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
+            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -4138,6 +4010,7 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
+            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -4181,6 +4054,7 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
+            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -4325,6 +4199,7 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
+            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -4372,6 +4247,7 @@ mod tests {
             metric_names: metric_names.iter().map(|name| name.to_string()).collect(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
+            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -4435,46 +4311,15 @@ mod tests {
         (response, queries)
     }
 
-    async fn evaluated_recorded_query(
-        handler: Arc<DiscoveryRecordingHandler>,
+    async fn evaluated_query(
+        handler: Arc<TestPrometheusHandler>,
         query: &str,
         range: bool,
-    ) -> PrometheusJsonResponse {
-        let state: PrometheusHandlerRef = handler;
+    ) -> (PrometheusJsonResponse, Vec<String>) {
         if range {
-            range_query(
-                None,
-                State(state),
-                Query(RangeQuery {
-                    query: Some(query.to_string()),
-                    start: Some("0".to_string()),
-                    end: Some("45".to_string()),
-                    step: Some("15s".to_string()),
-                    ..Default::default()
-                }),
-                Extension(QueryContext::with(
-                    DEFAULT_CATALOG_NAME,
-                    DEFAULT_SCHEMA_NAME,
-                )),
-                OptionalForm(RangeQuery::default()),
-            )
-            .await
+            evaluated_range_query(handler, query, None).await
         } else {
-            instant_query(
-                None,
-                State(state),
-                Query(InstantQuery {
-                    query: Some(query.to_string()),
-                    time: Some("15".to_string()),
-                    ..Default::default()
-                }),
-                Extension(QueryContext::with(
-                    DEFAULT_CATALOG_NAME,
-                    DEFAULT_SCHEMA_NAME,
-                )),
-                OptionalForm(InstantQuery::default()),
-            )
-            .await
+            evaluated_instant_query(handler, query, None).await
         }
     }
 
@@ -4492,43 +4337,36 @@ mod tests {
                 (true, vec!["query_metric_names"]),
                 (false, vec!["legacy_discovery_metric_names"]),
             ] {
-                let handler = DiscoveryRecordingHandler::new(recording_handler(
-                    &["cpu_user", "cpu_system"],
-                    fused,
-                ));
-                let response = evaluated_recorded_query(handler.clone(), query, range).await;
+                let handler = recording_handler(&["cpu_user", "cpu_system"], fused);
+                let (response, queries) = evaluated_query(handler.clone(), query, range).await;
                 let context = format!("{query} fused={fused} range={range}");
                 assert_eq!(
                     None, response.status_code,
                     "{context}: {:?}",
                     response.error
                 );
+                assert_eq!(expected, queries, "{context}");
                 assert_eq!(
-                    expected,
-                    *handler.inner.queries.lock().unwrap(),
+                    expected_calls,
+                    *handler.discovery_calls.lock().unwrap(),
                     "{context}"
                 );
-                assert_eq!(expected_calls, handler.calls(), "{context}");
             }
 
-            let handler = DiscoveryRecordingHandler::new(recording_handler(
-                &["cpu_user", "cpu_system"],
-                true,
-            ));
+            let handler = recording_handler(&["cpu_user", "cpu_system"], true);
             let query = r#"sum({__name__=~"cpu_user|cpu_system"})"#;
-            let response = evaluated_recorded_query(handler.clone(), query, range).await;
+            let (response, queries) = evaluated_query(handler.clone(), query, range).await;
             let context = format!("{query} range={range}");
             assert_eq!(
                 None, response.status_code,
                 "{context}: {:?}",
                 response.error
             );
-            assert_eq!(
-                vec![query.to_string()],
-                *handler.inner.queries.lock().unwrap(),
+            assert_eq!(vec![query.to_string()], queries, "{context}");
+            assert!(
+                handler.discovery_calls.lock().unwrap().is_empty(),
                 "{context}"
             );
-            assert!(handler.calls().is_empty(), "{context}");
         }
     }
 
@@ -4731,6 +4569,7 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
+            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -4787,6 +4626,7 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
+            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -4943,6 +4783,7 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: label_metric_names.into_iter().map(String::from).collect(),
             label_lookups: Mutex::new(Vec::new()),
+            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -5089,6 +4930,7 @@ mod tests {
             metric_names: vec!["cpu_user".to_string(), "cpu_system".to_string()],
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
+            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -5154,6 +4996,7 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
+            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -5908,6 +5751,7 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
+            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -6455,6 +6299,7 @@ mod tests {
                     metric_names: Vec::new(),
                     label_metric_names: Vec::new(),
                     label_lookups: Mutex::new(Vec::new()),
+                    discovery_calls: Mutex::new(Vec::new()),
                     queries: Mutex::new(Vec::new()),
                     permission_batches: Mutex::new(Vec::new()),
                     ordered_outputs: Mutex::new(Vec::new()),
@@ -6586,6 +6431,7 @@ mod tests {
                     metric_names: Vec::new(),
                     label_metric_names: Vec::new(),
                     label_lookups: Mutex::new(Vec::new()),
+                    discovery_calls: Mutex::new(Vec::new()),
                     queries: Mutex::new(Vec::new()),
                     permission_batches: Mutex::new(Vec::new()),
                     ordered_outputs: Mutex::new(Vec::new()),
@@ -6879,6 +6725,7 @@ mod tests {
                 metric_names: Vec::new(),
                 label_metric_names: Vec::new(),
                 label_lookups: Mutex::new(Vec::new()),
+                discovery_calls: Mutex::new(Vec::new()),
                 queries: Mutex::new(Vec::new()),
                 permission_batches: Mutex::new(Vec::new()),
                 ordered_outputs: Mutex::new(Vec::new()),
@@ -6899,6 +6746,7 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
+            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -6947,6 +6795,7 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
+            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),

@@ -8466,7 +8466,7 @@ mod tests {
             .set_extension(NATIVE_PROMQL_OPTION.to_string(), "false".to_string());
         assert!(!instance.uses_fused_series_planner(&ctx).await.unwrap());
 
-        let mut ctx = test_query_ctx(1);
+        let ctx = test_query_ctx(1);
         ctx.configuration_parameter()
             .set_query_option(NATIVE_PROMQL_OPTION, "false")
             .unwrap();
