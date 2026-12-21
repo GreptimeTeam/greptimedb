@@ -29,6 +29,7 @@ import sys
 import time
 import uuid
 import urllib.request
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -447,6 +448,7 @@ def run_remote_case(
     candidate_bin: Path,
     fixture_generator: Path,
     runner: Path,
+    measure_context: Any = None,
 ) -> int:
     ports = allocate_ports(16)
     targets = [
@@ -510,7 +512,8 @@ def run_remote_case(
             "--candidate-http-port", str(targets[1].http_port),
             "--output", str(report), "--http-timeout", str(args.http_timeout),
         ]
-        measure_status = subprocess.run(measure, check=False).returncode
+        with measure_context if measure_context is not None else nullcontext():
+            measure_status = subprocess.run(measure, check=False).returncode
         if measure_status != 0 and not report.exists():
             return measure_status
 

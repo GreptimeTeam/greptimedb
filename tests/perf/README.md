@@ -309,6 +309,47 @@ uv run --no-project python .github/scripts/query-regression-run.py \
 The base build may predate the `[promql_rollup_cache]` option: the base render
 never emits it, so such a build only ever sees keys it can parse.
 
+### Real-tail sliding rollup cache case
+
+`tests/perf/query_cases/prom_rollup_cache_real_tail_slide/` covers the same
+candidate-only frontend cache when a 2048-series `rate(metric[5m])` range on a
+60-second raw/step grid slides one step while `tail = "5m"` is configured. Its
+`case.toml.in` is a runtime template: the local driver chooses the raw fixture
+coverage at startup and delegates process lifecycle, ingestion, measurement,
+finalization, report generation, and the existing summary to the query-regression
+tooling.
+
+```bash
+python tests/perf/query_cases/prom_rollup_cache_real_tail_slide/run.py \
+  --base-bin "$BASE_GREPTIME" --candidate-bin "$CANDIDATE_GREPTIME" \
+  --fixture-generator "$FIXTURE_GENERATOR" --runner "$RUNNER" \
+  --work-dir "$WORK_DIR"
+```
+
+The outer driver exposes an optional context manager around only the
+`query_regression_runner measure` invocation. Immediately before measurement the
+case hook anchors the output end at `M = int(wall_time) - 1`, checks the
+minute-aligned raw fixture covers the actual required first sample
+`ceil((M-3900)/60)*60` through the last sample `floor(M/60)*60`, and writes the
+60-point prime window `[M-3600s, M-60s]` and measured slide `[M-3540s, M]`. Both
+windows share one output phase one step apart; `M` need not lie on the
+minute-aligned raw grid. The first query is validated once by the runner and is
+untimed (`iterations = 0`); the measured second query has `warmup = 0` and
+`iterations = 1` so validation or warmup cannot turn the timed slide into an
+exact repeat.
+
+Using wall and monotonic clocks, the hook enforces `0 < wall_time - M < 60s` at
+measurement start and immediately after measurement, before teardown, so the
+entire measurement stays within the phase window that leaves exactly five real
+tail points; crossing a wall-clock minute inside that window is allowed, while
+leaving a 60-second phase window fails closed. The report is then validated:
+successful base/candidate targets, one actual prime validation, exactly one
+measured slide per target, positive finite timings, and 2048 unique label sets ×
+60 finite timestamps for both windows, with the full normalized base and
+candidate results equal. Mismatches mark the report failed and return nonzero. No
+speedup or latency threshold is asserted, and there is no sleep or polling. This
+case does not replace `prom_rollup_cache_warm_range`.
+
 ## OTLP trace load scenario
 
 `scenario.kind = "otlp_trace_load"` runs a bounded native `otelgen` process
