@@ -624,10 +624,23 @@ async fn convert_and_install(
 ) -> Vec<Option<Arc<Error>>> {
     let num_writes = writes.len();
     let (positions, groups) = if let Some(num_rows) = rows_to_share(&writes, &metadata) {
-        group_writes(
-            with_partition_starts(mutable.clone(), writes).await,
-            num_rows,
-        )
+        let chunks = split_by_rows(writes);
+        let partitions = mutable.clone();
+        let with_starts = move |chunk| with_partition_starts(partitions.partitions(), chunk);
+        // The task that groups the writes reads the timestamps of a single chunk itself.
+        let (read, unread) = if chunks.len() > 1 {
+            let read = run_all(chunks, with_starts.clone()).await;
+            (read.into_iter().flatten().collect(), Vec::new())
+        } else {
+            (Vec::new(), chunks.into_iter().flatten().collect())
+        };
+        common_runtime::spawn_blocking_global(move || {
+            let mut writes = read;
+            writes.extend(with_starts(unread));
+            group_writes(writes, num_rows)
+        })
+        .await
+        .unwrap()
     } else {
         (None, separate_groups(writes))
     };
@@ -744,7 +757,7 @@ fn rows_to_share(writes: &[Write], metadata: &RegionMetadataRef) -> Option<usize
 }
 
 /// Returns a group for each write in the same order.
-fn separate_groups(writes: Vec<Write>) -> Vec<Group> {
+fn separate_groups(writes: impl IntoIterator<Item = Write>) -> Vec<Group> {
     let group = |write| match write {
         Write::Mutation(kvs) => Group::Mutations(vec![kvs]),
         Write::Bulk(part) => Group::Bulk(part),
@@ -760,32 +773,46 @@ fn partition_start(partitions: &TimePartitions, write: &Write) -> Option<Timesta
     }
 }
 
-/// Pairs each write with its [partition_start]. This reads the timestamp of every row, which takes
-/// one task about a millisecond for 64,000 rows, so several tasks share many rows.
-async fn with_partition_starts(
-    mutable: MutableMemtablesRef,
-    writes: Vec<Write>,
-) -> Vec<(Option<Timestamp>, Write)> {
-    let num_rows = writes.iter().map(|write| match write {
+/// Splits the writes in order into chunks of about the same number of mutation rows. A mutation is
+/// only known to be in one time partition once the timestamps of all of its rows are read, so
+/// several tasks read those of a large batch.
+fn split_by_rows(writes: Vec<Write>) -> Vec<Vec<Write>> {
+    let rows = |write: &Write| match write {
         Write::Mutation(kvs) => kvs.num_rows(),
         Write::Bulk(_) => 0,
-    });
-    let num_tasks = (num_rows.sum::<usize>() / MAX_SHARED_ROWS).clamp(1, TARGET_SHARED_TASKS);
-    let chunk_len = writes.len().div_ceil(num_tasks);
-    let mut writes = writes.into_iter().peekable();
-    let mut chunks = Vec::with_capacity(num_tasks);
-    while writes.peek().is_some() {
-        chunks.push(writes.by_ref().take(chunk_len).collect::<Vec<_>>());
-    }
-    let with_starts = move |chunk: Vec<Write>| {
-        let start = |write| (partition_start(mutable.partitions(), &write), write);
-        chunk.into_iter().map(start).collect::<Vec<_>>()
     };
-    run_all(chunks, with_starts)
-        .await
-        .into_iter()
-        .flatten()
-        .collect()
+    let total_rows = writes.iter().map(rows).sum::<usize>();
+    let num_chunks = (total_rows / MAX_SHARED_ROWS).clamp(1, TARGET_SHARED_TASKS);
+    let rows_per_chunk = total_rows.div_ceil(num_chunks);
+    let mut chunks = Vec::with_capacity(num_chunks);
+    let (mut chunk, mut chunk_rows) = (Vec::new(), 0);
+    for write in writes {
+        chunk_rows += rows(&write);
+        chunk.push(write);
+        if chunk_rows >= rows_per_chunk && chunks.len() + 1 < num_chunks {
+            chunks.push(mem::take(&mut chunk));
+            chunk_rows = 0;
+        }
+    }
+    chunks.push(chunk);
+    chunks
+}
+
+/// Pairs each write with its [partition_start]. After the first write without one, the others get
+/// none either, as no write then shares a part.
+fn with_partition_starts(
+    partitions: &TimePartitions,
+    writes: Vec<Write>,
+) -> Vec<(Option<Timestamp>, Write)> {
+    let mut spanning = false;
+    let start = |write| {
+        let start = (!spanning)
+            .then(|| partition_start(partitions, &write))
+            .flatten();
+        spanning |= start.is_none();
+        (start, write)
+    };
+    writes.into_iter().map(start).collect()
 }
 
 /// Puts small mutations to the same time partition into one [Group::Mutations]. The small mutations
@@ -801,23 +828,17 @@ fn group_writes(
     writes: Vec<(Option<Timestamp>, Write)>,
     small_rows: usize,
 ) -> (Option<Vec<usize>>, Vec<Group>) {
-    let Some(starts) = writes
-        .iter()
-        .map(|(start, _)| *start)
-        .collect::<Option<Vec<_>>>()
-    else {
+    if writes.iter().any(|(start, _)| start.is_none()) {
         return (
             None,
-            separate_groups(writes.into_iter().map(|(_, write)| write).collect()),
+            separate_groups(writes.into_iter().map(|(_, write)| write)),
         );
-    };
-    let is_sorted = starts.is_sorted();
-    let writes = writes.into_iter().map(|(_, write)| write);
-    let mut writes = starts
+    }
+    let is_sorted = writes.is_sorted_by_key(|(start, _)| *start);
+    let writes = writes
         .into_iter()
-        .zip(writes)
-        .enumerate()
-        .collect::<Vec<_>>();
+        .filter_map(|(start, write)| Some((start?, write)));
+    let mut writes = writes.enumerate().collect::<Vec<_>>();
     let positions = (!is_sorted).then(|| {
         writes.sort_by_key(|(_, (start, _))| *start);
         writes.iter().map(|(position, _)| *position).collect()
@@ -1869,7 +1890,8 @@ mod tests {
         ctx.write_memtables().await;
 
         let mut ctx = new_write_ctx(&region);
-        let large = (0..5000).collect::<Vec<_>>();
+        // Enough rows for several tasks to read the time partitions.
+        let large = (0..9000).collect::<Vec<_>>();
         for (via, timestamps, value) in [
             (Via::Wal, &[0, 1][..], Some(1.0)),
             (Via::Wal, &[DAY], Some(2.0)),
@@ -1891,7 +1913,7 @@ mod tests {
         let values = merged_values(&ctx);
         assert_eq!([Some(7.0), Some(4.0), Some(4.0)], values[..3]);
         // A merge keeps a delete and the value before it, so the last put stays null.
-        assert_eq!([Some(6.0), None, None, Some(8.0)], values[5000..]);
+        assert_eq!([Some(6.0), None, None, Some(8.0)], values[9000..]);
     }
 
     #[tokio::test]
@@ -2001,6 +2023,29 @@ mod tests {
         }
     }
 
+    /// Several tasks read the time partitions of a large batch, and each waiter still gets the
+    /// result of its own write.
+    #[tokio::test]
+    async fn test_large_batch_notifies_its_waiters() {
+        let mut ctx = new_write_ctx(&new_last_non_null_region());
+        let large = (0..5000).collect::<Vec<_>>();
+        let mut waiters = vec![
+            push_value(&mut ctx, Via::Wal, &large, Some(0.0)),
+            push_value(&mut ctx, Via::Wal, &large, Some(1.0)),
+        ];
+        waiters.extend((0..6).map(|ts| push_value(&mut ctx, Via::Wal, &[ts], Some(2.0))));
+        // `k0` is a string.
+        let rows = ctx.wal_entry.mutations[0].rows.as_mut().unwrap();
+        rows.rows[0].values[0] = crate::test_util::ts_ms_value(0);
+
+        ctx.write_memtables().await;
+        assert_eq!([Some(2.0), Some(1.0)], merged_values(&ctx)[5..7]);
+        drop(ctx);
+        for (i, waiter) in waiters.into_iter().enumerate() {
+            assert_eq!(i == 0, waiter.await.unwrap().is_err(), "{i}");
+        }
+    }
+
     /// Writes to several time partitions do not enter the memtables in the order of their
     /// notifiers.
     #[tokio::test]
@@ -2047,10 +2092,7 @@ mod tests {
         }
         let num_writes = writes.len();
         let (positions, groups) = match rows_to_share(&writes, metadata) {
-            Some(num_rows) => {
-                let start = |write| (partition_start(&partitions, &write), write);
-                group_writes(writes.into_iter().map(start).collect(), num_rows)
-            }
+            Some(num_rows) => group_writes(with_partition_starts(&partitions, writes), num_rows),
             None => (None, separate_groups(writes)),
         };
         let groups = groups.iter().map(|group| match group {
@@ -2136,40 +2178,48 @@ mod tests {
         assert_eq!(7, groups(&metadata, writes).len());
     }
 
-    /// Several tasks read the time partitions of many rows and keep the order of the writes.
-    #[tokio::test]
-    async fn test_with_partition_starts() {
-        let mutable = new_last_non_null_region()
-            .current()
-            .version
-            .memtables
-            .mutable
-            .clone();
-        let mut writes = (0..20)
-            .map(|i| match i % 3 {
-                0 => mutation("a", 0..2000),
-                1 => mutation("a", DAY..DAY + 2000),
-                _ => mutation("a", DAY - 1..DAY + 1999),
-            })
-            .collect::<Vec<_>>();
-        for (i, write) in writes.iter_mut().enumerate() {
-            if let Write::Mutation(kvs) = write {
-                kvs.mutation.sequence = i as u64;
-            }
-        }
-        let start = |write: &Write| partition_start(mutable.partitions(), write);
-        let expected = writes.iter().map(start).collect::<Vec<_>>();
-        assert_eq!(None, expected[2]);
-
-        let writes = with_partition_starts(mutable.clone(), writes).await;
-        for (i, (start, write)) in writes.iter().enumerate() {
-            let Write::Mutation(kvs) = write else {
-                unreachable!()
+    #[test]
+    fn test_split_by_rows() {
+        let rows = |chunks: &[Vec<Write>]| {
+            let rows = |write: &Write| match write {
+                Write::Mutation(kvs) => kvs.num_rows(),
+                Write::Bulk(part) => 100_000 + part.num_rows(),
             };
-            assert_eq!(i as u64, kvs.mutation.sequence);
-            assert_eq!(expected[i], *start);
-        }
-        assert_eq!(20, writes.len());
+            let rows = chunks.iter().map(|chunk| chunk.iter().map(rows).collect());
+            rows.collect::<Vec<Vec<_>>>()
+        };
+        let small = (0..10).map(|_| mutation("a", 0..100)).collect();
+        assert_eq!(vec![vec![100; 10]], rows(&split_by_rows(small)));
+        // Mutations with many rows spread over the chunks, and bulk parts count no rows.
+        let mut writes = (0..8).map(|_| mutation("a", 0..4095)).collect::<Vec<_>>();
+        writes.extend((0..4).map(|_| Write::Bulk(new_bulk_part())));
+        let bulk = 100_000 + new_bulk_part().num_rows();
+        let expected = vec![
+            vec![4095; 2],
+            vec![4095; 2],
+            vec![4095; 2],
+            vec![4095; 2],
+            vec![bulk; 4],
+        ];
+        assert_eq!(expected, rows(&split_by_rows(writes)));
+        let writes = (0..64).map(|_| mutation("a", 0..1000)).collect();
+        assert_eq!(vec![vec![1000; 8]; 8], rows(&split_by_rows(writes)));
+    }
+
+    #[test]
+    fn test_with_partition_starts() {
+        let metadata = metadata_for_test();
+        let builder = Arc::new(MergingMemtableBuilder);
+        let partitions = TimePartitions::new(metadata, builder, 0, None);
+        let writes = vec![
+            mutation("a", DAY..DAY + 10),
+            mutation("a", 0..10),
+            mutation("a", DAY - 1..DAY + 1),
+            mutation("a", 0..10),
+        ];
+        let starts = with_partition_starts(&partitions, writes);
+        let starts = starts.iter().map(|(start, _)| start.map(|ts| ts.value()));
+        assert!(starts.eq([Some(DAY), Some(0), None, None]));
     }
 
     #[test]
