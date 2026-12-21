@@ -120,6 +120,11 @@ pub fn analyze_plan_metrics_to_json_value(
     plan: &Arc<dyn ExecutionPlan>,
     verbose: bool,
 ) -> serde_json::Result<Value> {
+    let estimated_rows_mode = if verbose {
+        EstimatedRowsMode::All
+    } else {
+        EstimatedRowsMode::Omit
+    };
     let (input, stage_0_estimated_rows) = match plan.downcast_ref::<DistAnalyzeExec>() {
         Some(exec) => (
             exec.input().clone(),
@@ -138,9 +143,9 @@ pub fn analyze_plan_metrics_to_json_value(
     stages.push(json!({
         "stage": 0,
         "node": 0,
-        "plan": JsonMetrics::from_record_batch_metrics_with_verbose(
+        "plan": JsonMetrics::from_record_batch_metrics_with_mode(
             collector.record_batch_metrics,
-            verbose,
+            estimated_rows_mode,
         ),
     }));
 
@@ -150,7 +155,10 @@ pub fn analyze_plan_metrics_to_json_value(
                 stages.push(json!({
                     "stage": 1,
                     "node": node,
-                    "plan": JsonMetrics::from_record_batch_metrics_with_verbose(metric, verbose),
+                    "plan": JsonMetrics::from_record_batch_metrics_with_mode(
+                        metric,
+                        estimated_rows_mode,
+                    ),
                 }));
             }
         }
@@ -368,13 +376,30 @@ fn metrics_to_string(
 ) -> DfResult<String> {
     match format {
         AnalyzeFormat::JSON => {
-            Ok(JsonMetrics::from_record_batch_metrics_with_verbose(metrics, verbose).to_string())
+            let mode = if verbose {
+                EstimatedRowsMode::All
+            } else {
+                EstimatedRowsMode::KnownOnly
+            };
+            Ok(JsonMetrics::from_record_batch_metrics_with_mode(metrics, mode).to_string())
         }
         AnalyzeFormat::TEXT => Ok(metrics.display_with_verbose(verbose).to_string()),
         format => Err(DataFusionError::NotImplemented(format!(
             "AnalyzeFormat {format}",
         ))),
     }
+}
+
+/// Controls how [`JsonMetrics`] renders per-node `estimated_rows`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EstimatedRowsMode {
+    /// Omit `estimated_rows` on every node (compact periodic HTTP snapshots).
+    Omit,
+    /// Render known estimates and omit absent ones (non-verbose SQL `EXPLAIN ANALYZE FORMAT JSON`).
+    KnownOnly,
+    /// Render known estimates and `{"rows": null, "precision": "absent"}`
+    /// (verbose SQL `EXPLAIN ANALYZE VERBOSE FORMAT JSON` and terminal/timeout snapshots).
+    All,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -430,18 +455,35 @@ impl JsonMetrics {
     /// Rebuilds the plan tree from the collector's flat, level-tagged list.
     #[cfg(test)]
     fn from_record_batch_metrics(record_batch_metrics: RecordBatchMetrics) -> Self {
-        Self::from_record_batch_metrics_with_verbose(record_batch_metrics, false)
+        Self::from_record_batch_metrics_with_mode(
+            record_batch_metrics,
+            EstimatedRowsMode::KnownOnly,
+        )
     }
 
+    #[cfg(test)]
     fn from_record_batch_metrics_with_verbose(
         record_batch_metrics: RecordBatchMetrics,
         verbose: bool,
+    ) -> Self {
+        let mode = if verbose {
+            EstimatedRowsMode::All
+        } else {
+            EstimatedRowsMode::KnownOnly
+        };
+        Self::from_record_batch_metrics_with_mode(record_batch_metrics, mode)
+    }
+
+    fn from_record_batch_metrics_with_mode(
+        record_batch_metrics: RecordBatchMetrics,
+        estimated_rows_mode: EstimatedRowsMode,
     ) -> Self {
         let mut layers: HashMap<usize, Vec<Self>> = HashMap::default();
 
         let memory_usage = record_batch_metrics.memory_usage;
         for plan_metrics in record_batch_metrics.plan_metrics.into_iter().rev() {
-            let (level, mut metrics) = Self::from_plan_metrics_with_verbose(plan_metrics, verbose);
+            let (level, mut metrics) =
+                Self::from_plan_metrics_with_mode(plan_metrics, estimated_rows_mode);
             if let Some(next_layer) = layers.remove(&(level + 1)) {
                 // The nodes an operator runs come first (it already collected them), then the
                 // physical children the plan gives it in forward child order (`[left, right, ...]`).
@@ -492,10 +534,13 @@ impl JsonMetrics {
     /// Returns the level of the plan and the [`JsonMetrics`].
     #[cfg(test)]
     fn from_plan_metrics(plan_metrics: PlanMetrics) -> (usize, Self) {
-        Self::from_plan_metrics_with_verbose(plan_metrics, false)
+        Self::from_plan_metrics_with_mode(plan_metrics, EstimatedRowsMode::KnownOnly)
     }
 
-    fn from_plan_metrics_with_verbose(plan_metrics: PlanMetrics, verbose: bool) -> (usize, Self) {
+    fn from_plan_metrics_with_mode(
+        plan_metrics: PlanMetrics,
+        estimated_rows_mode: EstimatedRowsMode,
+    ) -> (usize, Self) {
         // An operator's line is its own line: one that draws nodes below itself carries them in the
         // same string for the text, and they are nodes of their own here (`from_native_metrics`).
         let raw_name = plan_metrics.plan.trim_end();
@@ -517,10 +562,12 @@ impl JsonMetrics {
             }
         }
 
-        let estimated_rows = match plan_metrics.estimated_rows {
-            Some(est) => Some(JsonEstimatedRows::from(est)),
-            None if verbose => Some(JsonEstimatedRows::absent()),
-            None => None,
+        let estimated_rows = match (estimated_rows_mode, plan_metrics.estimated_rows) {
+            (EstimatedRowsMode::Omit, _) => None,
+            (EstimatedRowsMode::KnownOnly, Some(est)) => Some(JsonEstimatedRows::from(est)),
+            (EstimatedRowsMode::KnownOnly, None) => None,
+            (EstimatedRowsMode::All, Some(est)) => Some(JsonEstimatedRows::from(est)),
+            (EstimatedRowsMode::All, None) => Some(JsonEstimatedRows::absent()),
         };
 
         // The nodes an operator runs consume what it consumes, which is what a child position
@@ -1130,6 +1177,233 @@ mod tests {
         assert_eq!(
             terminal[0]["plan"]["estimated_rows"], output_stage0["estimated_rows"],
             "terminal metrics must match output Stage 0 estimated_rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_periodic_and_terminal_stage1_remote_estimated_rows_and_sql_analyze() {
+        use arrow::array::StringArray;
+        use async_trait::async_trait;
+        use common_meta::peer::Peer;
+        use common_recordbatch::{OrderOption, RecordBatch, RecordBatchStream};
+        use datafusion::prelude::SessionContext;
+        use datatypes::schema::{ColumnSchema, Schema as GreptimeSchema};
+        use session::ReadPreference;
+        use session::context::QueryContext;
+        use store_api::storage::RegionId;
+        use table::table_name::TableName;
+
+        use crate::region_query::{RegionQueryHandler, RegionQueryTarget};
+
+        struct RemoteMetricsStream {
+            schema: datatypes::schema::SchemaRef,
+            metrics: RecordBatchMetrics,
+        }
+
+        impl RecordBatchStream for RemoteMetricsStream {
+            fn schema(&self) -> datatypes::schema::SchemaRef {
+                self.schema.clone()
+            }
+
+            fn output_ordering(&self) -> Option<&[OrderOption]> {
+                None
+            }
+
+            fn metrics(&self) -> Option<RecordBatchMetrics> {
+                Some(self.metrics.clone())
+            }
+        }
+
+        impl futures::Stream for RemoteMetricsStream {
+            type Item = common_recordbatch::error::Result<RecordBatch>;
+
+            fn poll_next(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Self::Item>> {
+                std::task::Poll::Ready(None)
+            }
+        }
+
+        struct RemoteMetricsHandler {
+            remote_metrics: RecordBatchMetrics,
+            schema: datatypes::schema::SchemaRef,
+        }
+
+        #[async_trait]
+        impl RegionQueryHandler for RemoteMetricsHandler {
+            async fn select_target(
+                &self,
+                _read_preference: ReadPreference,
+                _region_id: RegionId,
+            ) -> crate::error::Result<RegionQueryTarget> {
+                Ok(RegionQueryTarget::new(Peer::new(1, "127.0.0.1:4001")))
+            }
+
+            async fn do_get(
+                &self,
+                _target: &RegionQueryTarget,
+                _request: common_query::request::QueryRequest,
+            ) -> crate::error::Result<common_recordbatch::SendableRecordBatchStream> {
+                Ok(Box::pin(RemoteMetricsStream {
+                    schema: self.schema.clone(),
+                    metrics: self.remote_metrics.clone(),
+                }))
+            }
+
+            async fn handle_remote_dyn_filter_update(
+                &self,
+                _target: &RegionQueryTarget,
+                _query_id: String,
+                _update: api::v1::region::RemoteDynFilterUpdate,
+            ) -> crate::error::Result<()> {
+                Ok(())
+            }
+
+            async fn handle_remote_dyn_filter_unregister(
+                &self,
+                _target: &RegionQueryTarget,
+                _query_id: String,
+                _unregister: api::v1::region::RemoteDynFilterUnregister,
+            ) -> crate::error::Result<()> {
+                Ok(())
+            }
+        }
+
+        let greptime_schema = Arc::new(GreptimeSchema::new(vec![ColumnSchema::new(
+            "a",
+            datatypes::prelude::ConcreteDataType::int32_datatype(),
+            false,
+        )]));
+        let arrow_schema = greptime_schema.arrow_schema().clone();
+        let remote_metrics = RecordBatchMetrics {
+            elapsed_compute: 1_000,
+            memory_usage: 256,
+            plan_metrics: vec![
+                PlanMetrics {
+                    plan: "ProjectionExec: expr=[a@0 as a]".to_string(),
+                    plan_name: "ProjectionExec".to_string(),
+                    level: 0,
+                    metrics: vec![
+                        ("output_rows".to_string(), 7),
+                        ("elapsed_compute".to_string(), 400),
+                    ],
+                    native: None,
+                    estimated_rows: None,
+                },
+                PlanMetrics {
+                    plan: "RegionScanExec".to_string(),
+                    plan_name: "RegionScanExec".to_string(),
+                    level: 1,
+                    metrics: vec![
+                        ("output_rows".to_string(), 7),
+                        ("elapsed_compute".to_string(), 600),
+                    ],
+                    native: None,
+                    estimated_rows: Some(EstimatedRows::Exact(7)),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let session_state = SessionContext::new().state();
+        let logical_plan = datafusion::logical_expr::LogicalPlan::EmptyRelation(
+            datafusion::logical_expr::EmptyRelation {
+                produce_one_row: false,
+                schema: Arc::new(
+                    datafusion_common::DFSchema::try_from(arrow_schema.clone()).unwrap(),
+                ),
+            },
+        );
+        let handler = Arc::new(RemoteMetricsHandler {
+            remote_metrics,
+            schema: greptime_schema,
+        });
+        let merge_scan = Arc::new(
+            MergeScanExec::new(
+                &session_state,
+                TableName::new("greptime", "public", "t"),
+                vec![RegionId::new(1024, 0)],
+                logical_plan,
+                arrow_schema.as_ref(),
+                handler,
+                QueryContext::arc(),
+                1,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+
+        // Execute non-verbose SQL `EXPLAIN ANALYZE FORMAT JSON` so MergeScan populates Stage 1
+        // metrics and verify ordinary non-verbose SQL ANALYZE keeps known remote estimates.
+        let non_verbose_analyze: Arc<dyn ExecutionPlan> = Arc::new(DistAnalyzeExec::new(
+            merge_scan.clone(),
+            false,
+            AnalyzeFormat::JSON,
+        ));
+        let mut sql_stream = non_verbose_analyze
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap();
+        let mut batches = Vec::new();
+        while let Some(batch) = sql_stream.next().await {
+            batches.push(batch.unwrap());
+        }
+        assert_eq!(batches.len(), 1);
+        let plan_col = batches[0]
+            .column_by_name(PLAN)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        // Row 0 = Stage 0, Row 1 = Stage 1, Row 2 = Total rows.
+        let sql_stage1: Value = serde_json::from_str(plan_col.value(1)).unwrap();
+        assert!(
+            sql_stage1.get("estimated_rows").is_none(),
+            "non-verbose SQL ANALYZE must omit absent Stage 1 estimates: {sql_stage1}"
+        );
+        assert_eq!(
+            sql_stage1["children"][0]["estimated_rows"],
+            json!({"rows": 7, "precision": "exact"}),
+            "non-verbose SQL ANALYZE must keep known Stage 1 remote estimates: {sql_stage1}"
+        );
+
+        // Periodic HTTP snapshot (`verbose = false`): BOTH Stage 0 and Stage 1 omit estimates,
+        // even when Stage 1 carries a known remote estimate.
+        let periodic = analyze_plan_metrics_to_json_value(&non_verbose_analyze, false).unwrap();
+        assert_eq!(periodic.as_array().map(Vec::len), Some(2));
+        assert!(
+            periodic[0]["plan"].get("estimated_rows").is_none(),
+            "periodic HTTP Stage 0 must omit estimated_rows: {periodic}"
+        );
+        assert!(
+            periodic[1]["plan"].get("estimated_rows").is_none(),
+            "periodic HTTP Stage 1 root must omit estimated_rows: {periodic}"
+        );
+        assert!(
+            periodic[1]["plan"]["children"][0]
+                .get("estimated_rows")
+                .is_none(),
+            "periodic HTTP Stage 1 child must omit known remote estimated_rows: {periodic}"
+        );
+
+        // Terminal HTTP snapshot (`verbose = true`): BOTH Stage 0 and Stage 1 include estimates,
+        // preserving the known remote estimate and rendering absent nodes explicitly.
+        let terminal = analyze_plan_metrics_to_json_value(&non_verbose_analyze, true).unwrap();
+        assert_eq!(terminal.as_array().map(Vec::len), Some(2));
+        assert!(
+            terminal[0]["plan"].get("estimated_rows").is_some(),
+            "terminal HTTP Stage 0 must emit estimated_rows: {terminal}"
+        );
+        assert_eq!(
+            terminal[1]["plan"]["estimated_rows"],
+            json!({"rows": null, "precision": "absent"}),
+            "terminal HTTP Stage 1 absent node must emit absent marker: {terminal}"
+        );
+        assert_eq!(
+            terminal[1]["plan"]["children"][0]["estimated_rows"],
+            json!({"rows": 7, "precision": "exact"}),
+            "terminal HTTP Stage 1 must preserve known remote estimated_rows: {terminal}"
         );
     }
 }
