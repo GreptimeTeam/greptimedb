@@ -418,6 +418,96 @@ async fn multi_region_export_returns_current_rows() {
     }
 }
 
+/// The table watermark of a bulk scan must never exceed a table that still has rows.
+async fn bulk_scan_reports_passed_tables(instance: &Arc<Instance>) {
+    const TABLES: u32 = 12;
+    sql(instance, "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY) PARTITION ON COLUMNS (host) (host < 'm', host >= 'm') ENGINE=metric WITH (physical_metric_table='')").await;
+    let mut ids = Vec::new();
+    for index in 0..TABLES {
+        sql(instance, &format!("CREATE TABLE t{index} (host STRING PRIMARY KEY, val DOUBLE, ts TIMESTAMP TIME INDEX) ENGINE=metric WITH (on_physical_table='phy')")).await;
+        ids.push(
+            table(instance, &format!("t{index}"))
+                .await
+                .table_info()
+                .table_id(),
+        );
+    }
+    // Every file has one table and its own time range, and later files have the tables
+    // with smaller ids. The memtable has rows of all tables.
+    for index in (0..TABLES).rev() {
+        for host in ['a', 'z'] {
+            sql(instance, &format!("INSERT INTO t{index} (host, val, ts) SELECT concat('{host}', value::STRING), 1.0, ({}000 + value)::TIMESTAMP FROM generate_series(1, 500)", TABLES - index)).await;
+        }
+        sql(instance, "ADMIN flush_table('phy')").await;
+    }
+    for index in 0..TABLES {
+        sql(
+            instance,
+            &format!(
+                "INSERT INTO t{index} (host, val, ts) VALUES ('a', 1, 100000), ('z', 1, 100000)"
+            ),
+        )
+        .await;
+    }
+
+    for (filter, partitions) in [("", "1"), ("", "2"), ("WHERE ts < 100001", "2")] {
+        let mut ctx = QueryContext::with("greptime", "public");
+        ctx.set_extension(
+            query::datafusion::QUERY_PARALLELISM_HINT,
+            partitions.to_string(),
+        );
+        let output = servers::query_handler::sql::SqlQueryHandler::do_query(
+            instance.as_ref(),
+            &format!("SELECT __table_id, ts FROM phy {filter}"),
+            query::options::with_bulk_once_scans(&Arc::new(ctx)),
+        )
+        .await
+        .remove(0)
+        .unwrap();
+        let OutputData::Stream(mut stream) = output.data else {
+            panic!("expected a stream");
+        };
+        let (mut rows, mut watermark) = (0, 0);
+        while let Some(batch) = futures::StreamExt::next(&mut stream).await {
+            let batch = batch.unwrap().into_df_record_batch();
+            let tables = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<datatypes::arrow::array::UInt32Array>()
+                .unwrap();
+            let first = tables.values().iter().copied().min().unwrap();
+            assert!(first >= watermark, "table {first} after {watermark}");
+            rows += batch.num_rows();
+            let metrics = common_recordbatch::RecordBatchStream::metrics(stream.as_ref().get_ref());
+            watermark = metrics.unwrap().table_watermark.unwrap();
+            // Lets the scan read ahead of its consumer.
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(rows, TABLES as usize * 1002);
+        assert!(watermark >= ids[0], "{watermark} {ids:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bulk_scan_reports_passed_tables_standalone() {
+    let standalone = GreptimeDbStandaloneBuilder::new("bulk_scan_tables")
+        .build()
+        .await;
+    bulk_scan_reports_passed_tables(standalone.fe_instance()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bulk_scan_reports_passed_tables_distributed() {
+    let cluster = GreptimeDbClusterBuilder::new("bulk_scan_tables")
+        .await
+        .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        .build(false)
+        .await;
+    bulk_scan_reports_passed_tables(cluster.fe_instance()).await;
+}
+
 /// Number of cached range-scan entries across the given datanode cache managers.
 fn range_cache_entries(caches: &[mito2::cache::CacheManagerRef]) -> u64 {
     caches

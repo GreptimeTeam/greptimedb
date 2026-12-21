@@ -14,6 +14,11 @@
 
 use std::sync::{Arc, Weak};
 
+pub use catalog_api::information_schema::flows::{
+    COMMENT, CREATED_TIME, EXPIRE_AFTER, FLOW_DEFINITION, FLOW_ID, FLOW_NAME, FLOWNODE_ADDRS,
+    FLOWNODE_IDS, LAST_EXECUTION_TIME, OPTIONS, SINK_TABLE_NAME, SOURCE_TABLE_IDS,
+    SOURCE_TABLE_NAMES, STATE_SIZE, TABLE_CATALOG, UPDATED_TIME,
+};
 use common_catalog::consts::INFORMATION_SCHEMA_FLOW_TABLE_ID;
 use common_error::ext::BoxedError;
 use common_meta::ddl::create_flow::{FlowType, effective_eval_schedule_from_flow_info};
@@ -55,25 +60,6 @@ use crate::system_schema::information_schema::{InformationSchemaTableScope, Info
 use crate::system_schema::utils;
 
 const INIT_CAPACITY: usize = 42;
-
-// rows of information_schema.flows
-// pk is (flow_name, flow_id, table_catalog)
-pub const FLOW_NAME: &str = "flow_name";
-pub const FLOW_ID: &str = "flow_id";
-pub const STATE_SIZE: &str = "state_size";
-pub const TABLE_CATALOG: &str = "table_catalog";
-pub const FLOW_DEFINITION: &str = "flow_definition";
-pub const COMMENT: &str = "comment";
-pub const EXPIRE_AFTER: &str = "expire_after";
-pub const SOURCE_TABLE_IDS: &str = "source_table_ids";
-pub const SINK_TABLE_NAME: &str = "sink_table_name";
-pub const FLOWNODE_IDS: &str = "flownode_ids";
-pub const OPTIONS: &str = "options";
-pub const CREATED_TIME: &str = "created_time";
-pub const UPDATED_TIME: &str = "updated_time";
-pub const LAST_EXECUTION_TIME: &str = "last_execution_time";
-pub const SOURCE_TABLE_NAMES: &str = "source_table_names";
-pub const FLOWNODE_ADDRS: &str = "flownode_addrs";
 
 /// The `information_schema.flows` to provides information about flows in databases.
 #[derive(Debug)]

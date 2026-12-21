@@ -26,7 +26,6 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
-use catalog::kvbackend::KvBackendCatalogManager;
 use common_base::Plugins;
 use common_catalog::consts::is_readonly_table;
 use common_error::ext::BoxedError;
@@ -62,6 +61,7 @@ use futures_util::StreamExt;
 use session::context::{QueryContextRef, QueryMemoryScope};
 use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use sqlparser::ast::AnalyzeFormat;
+use store_api::storage::ScanReadPolicy;
 use table::TableRef;
 use table::metadata::TableId;
 use table::requests::{DeleteRequest, InsertRequest};
@@ -91,12 +91,13 @@ use crate::metrics::{
 };
 use crate::optimizer::expr_depth;
 use crate::options::FLOW_ID;
-use crate::options::{FLOW_MAX_MEMORY_BYTES, ScheduledTimeExtension};
+use crate::options::{FLOW_MAX_MEMORY_BYTES, ScheduledTimeExtension, scan_read_policy};
 use crate::physical_wrapper::PhysicalPlanWrapperRef;
 use crate::planner::{DfLogicalPlanner, LogicalPlanner};
 use crate::query_engine::bounded_memory_pool;
 use crate::query_engine::{DescribeResult, QueryEngineContext, QueryEngineState};
 use crate::region_query::RegionReadLimiter;
+use crate::table_progress::{TableProgress, TableWatermarkStream, merge_partitions};
 use crate::{QueryEngine, metrics};
 
 /// Query parallelism hint key.
@@ -517,7 +518,7 @@ impl DatafusionQueryEngine {
         /// and `null_equality` only when the decoded join has keys at all: without keys the flag
         /// of the decoded join carries nothing, and the region derives it from the `filter`.
         async fn remote_join_round_trips(plan: &LogicalPlan, ctx: &QueryEngineContext) -> bool {
-            use catalog::table_source::dummy_catalog::DummyCatalogList;
+            use catalog_api::table_source::dummy_catalog::DummyCatalogList;
             use common_query::logical_plan::SubstraitPlanDecoder;
             use datafusion::catalog::CatalogProviderList;
 
@@ -807,12 +808,8 @@ impl DatafusionQueryEngine {
             return None;
         }
 
-        let catalog_manager = self
-            .state
-            .catalog_manager()
-            .as_any()
-            .downcast_ref::<KvBackendCatalogManager>()?;
-        let partition_manager = catalog_manager.partition_manager();
+        let catalog_manager = self.state.catalog_manager();
+        let partition_manager = catalog_manager.partition_rule_manager()?;
 
         // Resolve the routes before fetching the statistics: a table whose route does not
         // describe the id the plan captured is not priced, and without one candidate pair whose
@@ -847,7 +844,11 @@ impl DatafusionQueryEngine {
             return None;
         }
 
-        let reports = match catalog_manager.information_extension().region_stats().await {
+        let reports = match catalog_manager
+            .information_extension()?
+            .region_stats()
+            .await
+        {
             Ok(reports) => reports,
             Err(err) => {
                 common_telemetry::debug!(
@@ -1848,6 +1849,27 @@ impl QueryExecutor for DatafusionQueryEngine {
         let task_ctx = ctx.build_task_ctx();
         let span = Span::current();
 
+        if scan_read_policy(&query_ctx) == ScanReadPolicy::BulkOnce
+            && let Some(progress) = TableProgress::of(plan)
+        {
+            let (df_stream, watermark) = merge_partitions(plan, task_ctx, progress)?;
+            let mut stream = RecordBatchStreamAdapter::try_new_with_span(df_stream, span)
+                .context(error::ConvertDfRecordBatchStreamSnafu)
+                .map_err(BoxedError::new)
+                .context(QueryExecutionSnafu)?;
+            stream.set_metrics2(plan.clone());
+            stream.set_query_load_region_id(query_load_region_id(plan));
+            stream.set_query_stat_counters(query_stat_counters(plan));
+            stream.set_explain_verbose(explain_verbose);
+            let stream = OnDone::new(Box::pin(stream), move || {
+                exec_timer.stop_and_record();
+            });
+            return Ok(Box::pin(TableWatermarkStream::new(
+                Box::pin(stream),
+                watermark,
+            )));
+        }
+
         match plan.properties().output_partitioning().partition_count() {
             0 => {
                 let schema = Arc::new(
@@ -1936,7 +1958,7 @@ mod tests {
     use catalog::information_schema::{
         DatanodeInspectRequest, InformationExtension, InformationExtensionRef,
     };
-    use catalog::kvbackend::KvBackendCatalogManagerBuilder;
+    use catalog::kvbackend::{KvBackendCatalogManager, KvBackendCatalogManagerBuilder};
     use common_base::memory_limit::MemoryLimit;
     use common_base::readable_size::ReadableSize;
     use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, NUMBERS_TABLE_ID};

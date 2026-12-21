@@ -20,6 +20,7 @@ use client::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, OutputData};
 use common_error::root_source;
 use common_event_recorder::{PersistentEventContext, TriggerReason};
 use common_meta::key::table_name::TableNameKey;
+use common_meta::key::table_route::PhysicalTableRouteValue;
 use common_procedure::{ProcedureContext, ProcedureId, ProcedureWithId, watcher};
 use common_query::Output;
 use common_telemetry::info;
@@ -41,7 +42,10 @@ use session::Session;
 use session::context::{Channel, QueryContext, QueryContextRef};
 use sqlx::Row;
 use store_api::codec::PrimaryKeyEncoding;
-use store_api::metric_engine_consts::{DATA_SCHEMA_TABLE_ID_COLUMN_NAME, METRIC_DATA_REGION_GROUP};
+use store_api::metric_engine_consts::{
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, METRIC_DATA_REGION_GROUP,
+};
+use store_api::region_engine::RegionEngine;
 use store_api::storage::{RegionId, TableId};
 use tests_integration::cluster::partition::{
     assert_partition_expression, check_partition_column_change, create_on_columns_test_table,
@@ -377,6 +381,345 @@ async fn partition_expressions_of(
         }
     }
     expressions
+}
+
+fn metric_written_bytes(
+    cluster: &GreptimeDbCluster,
+    physical_route: &PhysicalTableRouteValue,
+) -> BTreeMap<RegionId, u64> {
+    physical_route
+        .region_routes
+        .iter()
+        .map(|route| {
+            let datanode = &cluster.datanode_instances[&route.leader_peer.as_ref().unwrap().id];
+            let data_region = RegionId::with_group_and_seq(
+                route.region.id.table_id(),
+                METRIC_DATA_REGION_GROUP,
+                route.region.id.region_sequence(),
+            );
+            let stats = datanode
+                .region_server()
+                .mito_engine()
+                .unwrap()
+                .get_region_statistic(data_region)
+                .unwrap();
+            (route.region.id, stats.written_bytes)
+        })
+        .collect::<BTreeMap<_, _>>()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_narthex_partition_keys_before_first_logical_table() {
+    let (cluster, _home) = repartition_cluster("narthex_partition_keys").await;
+    let instance = cluster.fe_instance();
+    let ctx = QueryContext::arc();
+    run_sql(
+        instance,
+        "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
+        ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex')",
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    let id = get_table_id(&cluster.metasrv, "phy").await;
+    let manager = cluster.metasrv.table_metadata_manager();
+    let keys = [
+        DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+        DATA_SCHEMA_TSID_COLUMN_NAME,
+    ];
+    let mut initial = None;
+    let steps = [
+        (1, &keys[..0], None),
+        (
+            2,
+            &keys[..1],
+            Some(
+                "ALTER TABLE phy PARTITION ON COLUMNS (__table_id)
+                  (__table_id < 100, __table_id >= 100)",
+            ),
+        ),
+        (
+            3,
+            &keys[..],
+            Some(
+                "ALTER TABLE phy SPLIT PARTITION (__table_id >= 100)
+                  ON COLUMNS (__table_id, __tsid) INTO (
+                      __table_id >= 100 AND __tsid < 500,
+                      __table_id >= 100 AND __tsid >= 500)",
+            ),
+        ),
+    ];
+    for (count, partition_keys, ddl) in steps {
+        if let Some(sql) = ddl {
+            run_sql(instance, sql, ctx.clone()).await.unwrap();
+        }
+        let info = manager.table_info_manager().get(id).await.unwrap().unwrap();
+        let meta = &info.table_info.meta;
+        assert_eq!(
+            meta.partition_column_names()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            partition_keys
+        );
+        let catalog = keys.map(|key| meta.schema.column_schema_by_name(key).unwrap().clone());
+        let index = catalog[0].skipping_index_options().unwrap().unwrap();
+        assert_eq!(
+            index.index_type,
+            datatypes::schema::SkippingIndexType::BloomFilter
+        );
+        let expected = initial.get_or_insert_with(|| catalog.clone());
+        assert_eq!(&catalog, expected);
+        let (_, route) = manager
+            .table_route_manager()
+            .get_physical_table_route(id)
+            .await
+            .unwrap();
+        assert_eq!(route.region_routes.len(), count);
+        for region in route.region_routes {
+            let leader = &cluster.datanode_instances[&region.leader_peer.unwrap().id];
+            let data_id = RegionId::with_group_and_seq(
+                id,
+                METRIC_DATA_REGION_GROUP,
+                region.region.id.region_sequence(),
+            );
+            let metadata = leader
+                .region_server()
+                .mito_engine()
+                .unwrap()
+                .get_metadata(data_id)
+                .await
+                .unwrap();
+            let actual = keys.map(|key| &metadata.column_by_name(key).unwrap().column_schema);
+            assert_eq!(actual, catalog.each_ref(), "region {data_id}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_narthex_rejects_explicit_partition_columns() {
+    let (cluster, _home) = repartition_cluster("narthex_explicit_partition").await;
+    let err = run_sql(
+        cluster.fe_instance(),
+        "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, host STRING PRIMARY KEY, val DOUBLE)
+         PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+         ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex')",
+        QueryContext::arc(),
+    )
+    .await
+    .unwrap_err();
+    let root = root_source(&err).unwrap_or(&err);
+    assert!(
+        root.to_string()
+            .contains("Narthex does not support explicit partition columns"),
+        "{root}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_metric_table_partitions() {
+    let (cluster, _home) = repartition_cluster("metric_table_partitions").await;
+    let instance = cluster.fe_instance();
+    let ctx = QueryContext::arc();
+    let create = "CREATE TABLE hash_phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
+        ENGINE=metric WITH (physical_metric_table='true', metric_table_partitions='3')";
+    run_sql(instance, create, ctx.clone()).await.unwrap();
+    let id = get_table_id(&cluster.metasrv, "hash_phy").await;
+    let info = cluster
+        .metasrv
+        .table_metadata_manager()
+        .table_info_manager()
+        .get(id)
+        .await
+        .unwrap()
+        .unwrap();
+    let meta = &info.table_info.meta;
+    assert_eq!(
+        meta.partition_column_names()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["__table_id", "__tsid"]
+    );
+    assert!(
+        !meta
+            .options
+            .extra_options
+            .contains_key("metric_table_partitions")
+    );
+    assert_eq!(
+        meta.column_ids,
+        vec![
+            0,
+            1,
+            store_api::storage::consts::ReservedColumnId::table_id(),
+            store_api::storage::consts::ReservedColumnId::tsid()
+        ]
+    );
+    assert!(
+        meta.schema
+            .column_schema_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+            .unwrap()
+            .is_skipping_indexed()
+    );
+    let rules = |name: &str| {
+        format!(
+            "SELECT partition_description FROM information_schema.partitions
+         WHERE table_name = '{name}' ORDER BY partition_ordinal_position"
+        )
+    };
+    let original = query_output(instance, &rules("hash_phy")).await;
+    assert_eq!(
+        original
+            .lines()
+            .filter(|line| line.contains("iceberg_hash"))
+            .count(),
+        3
+    );
+
+    let show = run_sql(instance, "SHOW CREATE TABLE hash_phy", ctx.clone())
+        .await
+        .unwrap();
+    let OutputData::RecordBatches(batches) = show.data else {
+        panic!("missing SHOW CREATE output")
+    };
+    let ddl = batches
+        .iter()
+        .next()
+        .unwrap()
+        .column(1)
+        .as_string::<i32>()
+        .value(0);
+    assert!(
+        ddl.contains("metric_table_partitions") && !ddl.contains("__table_id"),
+        "{ddl}"
+    );
+    for (name, sql) in [
+        ("hash_replay", ddl.replace("hash_phy", "hash_replay")),
+        (
+            "hash_copy",
+            "CREATE TABLE hash_copy LIKE hash_phy".to_string(),
+        ),
+    ] {
+        run_sql(instance, &sql, ctx.clone()).await.unwrap();
+        assert_eq!(query_output(instance, &rules(name)).await, original);
+    }
+    for sql in [
+        "ALTER TABLE hash_phy SET 'metric_table_partitions' = '8'",
+        "CREATE TABLE invalid_logical (ts TIMESTAMP TIME INDEX, val DOUBLE)
+         ENGINE=metric WITH (on_physical_table='hash_phy', metric_table_partitions='2')",
+    ] {
+        let err = run_sql(instance, sql, ctx.clone()).await.unwrap_err();
+        let root = root_source(&err).unwrap_or(&err);
+        assert!(
+            root.to_string().contains("metric_table_partitions"),
+            "{root}"
+        );
+    }
+    let (_, route) = cluster
+        .metasrv
+        .table_metadata_manager()
+        .table_route_manager()
+        .get_physical_table_route(id)
+        .await
+        .unwrap();
+    let (rule, _) = instance
+        .partition_manager()
+        .find_table_partition_rule(&info.table_info)
+        .await
+        .unwrap();
+
+    // Consecutive logical table IDs can hash to the same region.
+    let mut tables = BTreeMap::new();
+    for i in 0..16 {
+        let name = format!("load_{i}");
+        run_sql(
+            instance,
+            &format!(
+                "CREATE TABLE {name} (host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, val DOUBLE)
+            ENGINE=metric WITH (on_physical_table='hash_phy')"
+            ),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+        let logical_id = get_table_id(&cluster.metasrv, &name).await;
+        let region = rule
+            .find_region(&[Value::UInt32(logical_id), Value::UInt64(0)])
+            .unwrap();
+        tables.insert(RegionId::new(id, region), name);
+        if tables.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(tables.len(), 2, "expected two distinct hash partitions");
+
+    for (expected, name) in &tables {
+        let before = metric_written_bytes(&cluster, &route);
+        run_sql(
+            instance,
+            &format!("INSERT INTO {name} VALUES ('a', 1000, 42), ('b', 2000, 43)"),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+        let written = metric_written_bytes(&cluster, &route)
+            .into_iter()
+            .filter_map(|(region, bytes)| (bytes > before[&region]).then_some(region))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            written,
+            [*expected],
+            "unexpected write destination for {name}"
+        );
+    }
+    run_sql(instance, "ADMIN flush_table('hash_phy')", ctx.clone())
+        .await
+        .unwrap();
+    for name in tables.values() {
+        let rows = query_output(instance, &format!("SELECT host FROM {name} ORDER BY ts")).await;
+        assert_eq!(
+            rows,
+            "+------+\n| host |\n+------+\n| a    |\n| b    |\n+------+"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_metric_table_partitions_like_after_split() {
+    let (cluster, _home) = repartition_cluster("metric_partitions_like").await;
+    let instance = cluster.fe_instance();
+    let ctx = QueryContext::arc();
+    for sql in [
+        "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
+         ENGINE=metric WITH (physical_metric_table='true', metric_table_partitions='2')",
+        "ALTER TABLE phy SPLIT PARTITION (iceberg_hash(__table_id) >= 0) INTO (
+            iceberg_hash(__table_id) >= 0 AND iceberg_hash(__table_id) < 123,
+            iceberg_hash(__table_id) >= 123
+         )",
+    ] {
+        run_sql(instance, sql, ctx.clone()).await.unwrap();
+    }
+
+    let ddl = query_output(instance, "SHOW CREATE TABLE phy").await;
+    assert!(!ddl.contains("metric_table_partitions"), "{ddl}");
+    assert!(ddl.contains("__table_id") && ddl.contains("123"), "{ddl}");
+    let err = run_sql(instance, "CREATE TABLE after_split LIKE phy", ctx.clone())
+        .await
+        .unwrap_err();
+    let root = root_source(&err).unwrap_or(&err);
+    assert!(
+        root.to_string().contains("Not supported: CREATE TABLE LIKE for physical metric tables with custom partitions on internal columns"),
+        "{root}"
+    );
+
+    // Visible tag partitions can still be copied through the ordinary LIKE path.
+    for sql in [
+        "CREATE TABLE tagged (ts TIMESTAMP TIME INDEX, val DOUBLE, host STRING PRIMARY KEY)
+         PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+         ENGINE=metric WITH (physical_metric_table='true')",
+        "CREATE TABLE tagged_copy LIKE tagged",
+    ] {
+        run_sql(instance, sql, ctx.clone()).await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2308,28 +2651,7 @@ pub async fn test_partition_unpartitioned_metric_by_table_id(
             .get_physical_table_route(physical_id)
             .await
             .unwrap();
-        let written_bytes = || {
-            physical_route
-                .region_routes
-                .iter()
-                .map(|route| {
-                    let datanode =
-                        &cluster.datanode_instances[&route.leader_peer.as_ref().unwrap().id];
-                    let data_region = RegionId::with_group_and_seq(
-                        physical_id,
-                        METRIC_DATA_REGION_GROUP,
-                        route.region.id.region_sequence(),
-                    );
-                    let stats = datanode
-                        .region_server()
-                        .mito_engine()
-                        .unwrap()
-                        .get_region_statistic(data_region)
-                        .unwrap();
-                    (route.region.id, stats.written_bytes)
-                })
-                .collect::<BTreeMap<_, _>>()
-        };
+        let written_bytes = || metric_written_bytes(&cluster, &physical_route);
         // The high table is exactly on the >= boundary. Its two hosts target both
         // host partitions when mixed, and the single >= partition otherwise.
         let expected_regions = physical_route

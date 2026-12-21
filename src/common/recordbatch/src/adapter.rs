@@ -698,6 +698,10 @@ pub struct RecordBatchMetrics {
     /// Omitted when empty for backward compatibility.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub region_watermarks: Vec<RegionWatermarkEntry>,
+    /// While a bulk scan of a physical metric table runs in table order: a table id that
+    /// no later row of the stream is below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_watermark: Option<u32>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -1973,6 +1977,27 @@ mod test {
         let read: RecordBatchMetrics = serde_json::from_str(&written).unwrap();
 
         assert_eq!(read.plan_metrics[0].native, Some(tree));
+    }
+
+    #[test]
+    fn test_table_watermark_wire() {
+        // A generated encoding in the layout before the field (see the fixture's README), not a
+        // capture from a release.
+        let legacy: &[u8] = include_bytes!(
+            "../../../../tests/compatibility/wire/table_watermark/legacy_record_batch_metrics.json"
+        );
+        let mut metrics: RecordBatchMetrics = serde_json::from_slice(legacy).unwrap();
+        assert_eq!(metrics.table_watermark, None);
+        assert_eq!(serde_json::to_vec(&metrics).unwrap(), legacy);
+
+        metrics.table_watermark = Some(1025);
+        let mut encoded = serde_json::to_value(&metrics).unwrap();
+        let watermark = encoded.as_object_mut().unwrap().remove("table_watermark");
+        assert_eq!(watermark, Some(json!(1025)));
+        assert_eq!(
+            encoded,
+            serde_json::from_slice::<serde_json::Value>(legacy).unwrap()
+        );
     }
 
     #[test]
