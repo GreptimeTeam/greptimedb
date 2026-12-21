@@ -41,11 +41,11 @@ use crate::extension_plan::{
     FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, InputLocality, RawSeriesSource,
     RowSeriesSource, input_locality, tree_source_fields,
 };
-use crate::native::plan::candidate_ranking;
+use crate::native::plan::isolated_candidate_ranking;
 use crate::native::plan::native_tree_supported;
 use crate::native::plan::{
     BoundInput, InstantValue, METRIC_NAME, MapOp, NativeExpr, NativeNode, NativeTree, NativeType,
-    pointwise_input, reads_across_series,
+    map_writes_only_fresh_ordinary_labels, pointwise_input, reads_across_series,
 };
 use crate::vector_match::{BinaryOp, Cardinality, MatchingLabels};
 
@@ -260,31 +260,35 @@ fn identity_preserving_placement(placement: Placement, routes: &[SelectorRoute])
 
 /// Places a float tree, cutting each safe per-series prefix into a regional producer. A canonical
 /// merge keeps to the frontend over the prefix it reads. `routes` is indexed by selector
-/// occurrence. `allow_candidates` admits a fixed-`k` `topk` or `bottomk` over a placed per-series
+/// occurrence, and `source_tags` gives each occurrence's runtime labels, including `__name__` for
+/// a named scan. `allow_candidates` admits a fixed-`k` `topk` or `bottomk` over a placed per-series
 /// prefix as a candidate: the region ranks its own whole series and the frontend keeps the same
 /// ranking over the frames it publishes. `pair` is the admitted pair built from `tree.root()`, if
 /// any. Returns `None` if there is no safe export; construction failures are errors.
 pub fn regional_placement(
     tree: &NativeTree,
     routes: &[SelectorRoute],
+    source_tags: &[Vec<String>],
     allow_candidates: bool,
     pair: Option<&RegionalBinaryPair>,
 ) -> datafusion::common::Result<Option<RegionalPlacement>> {
     fn fold(
         node: &NativeNode,
         routes: &[SelectorRoute],
+        source_tags: &[Vec<String>],
         cuts: &mut Vec<(usize, NativeNode)>,
         allow_candidates: bool,
         pair: Option<&RegionalBinaryPair>,
     ) -> (NativeNode, Placement) {
         stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
-            fold_within_stack(node, routes, cuts, allow_candidates, pair)
+            fold_within_stack(node, routes, source_tags, cuts, allow_candidates, pair)
         })
     }
 
     fn fold_within_stack(
         node: &NativeNode,
         routes: &[SelectorRoute],
+        source_tags: &[Vec<String>],
         cuts: &mut Vec<(usize, NativeNode)>,
         allow_candidates: bool,
         pair: Option<&RegionalBinaryPair>,
@@ -299,14 +303,14 @@ pub fn regional_placement(
             .expr
             .children()
             .into_iter()
-            .map(|child| fold(child, routes, cuts, child_candidates, None))
+            .map(|child| fold(child, routes, source_tags, cuts, child_candidates, None))
             .collect::<Vec<_>>();
         if allow_candidates
             && routes.len() == 1
             && children
                 .first()
                 .is_some_and(|(_, placement)| *placement == Placement::Evaluated(0))
-            && candidate_ranking(node)
+            && isolated_candidate_ranking(node)
         {
             let NativeExpr::Vector { op, .. } = &node.expr else {
                 unreachable!("a candidate ranking is a vector operation");
@@ -372,12 +376,20 @@ pub fn regional_placement(
                 }
                 _ => Placement::NotRegionLocal,
             },
-            NativeExpr::Map { op, .. } if op.ops.iter().all(|op| matches!(op, MapOp::Math(_))) => {
-                identity_preserving_placement(child_placement(0), routes)
+            // A label rewrite that writes a carried or metadata label can collapse two series onto
+            // one canonical label set, so the canonical boundary that judges that overlap stays
+            // above it.
+            NativeExpr::Map { input, op } => {
+                let child = child_placement(0);
+                if op.ops.iter().all(|op| matches!(op, MapOp::Math(_)))
+                    || (matches!(child, Placement::Evaluated(_))
+                        && map_writes_only_fresh_ordinary_labels(input, op, source_tags))
+                {
+                    identity_preserving_placement(child, routes)
+                } else {
+                    Placement::NotRegionLocal
+                }
             }
-            // A label rewrite can collapse two series onto one canonical label set, so the
-            // canonical boundary that judges that overlap stays above it.
-            NativeExpr::Map { .. } => Placement::NotRegionLocal,
             NativeExpr::Timestamp { .. } => {
                 identity_preserving_placement(child_placement(0), routes)
             }
@@ -438,7 +450,14 @@ pub fn regional_placement(
     }
 
     let mut cuts = Vec::new();
-    let (root, placement) = fold(tree.root(), routes, &mut cuts, allow_candidates, pair);
+    let (root, placement) = fold(
+        tree.root(),
+        routes,
+        source_tags,
+        &mut cuts,
+        allow_candidates,
+        pair,
+    );
     if matches!(
         placement,
         Placement::Evaluated(_) | Placement::RegionalBinaryPair
@@ -1963,6 +1982,7 @@ mod tests {
                 whole_series: true,
                 keys_survive_metadata_drop: true,
             }],
+            &[],
             true,
             None,
         )

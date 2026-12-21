@@ -2184,8 +2184,14 @@ impl PromPlanner {
                 }
                 let candidates = single_bare_scan && subquery_root.is_none();
                 if routes.iter().any(|route| route.whole_series) {
-                    regional_placement(&tree, &routes, candidates, regional_pair.as_ref())
-                        .context(DataFusionPlanningSnafu)?
+                    regional_placement(
+                        &tree,
+                        &routes,
+                        &runtime_source_tags,
+                        candidates,
+                        regional_pair.as_ref(),
+                    )
+                    .context(DataFusionPlanningSnafu)?
                 } else {
                     None
                 }
@@ -4264,7 +4270,7 @@ mod tests {
                 whole_series: true,
                 keys_survive_metadata_drop: true,
             }];
-            let placement = regional_placement(&tree, &routes, true, None)
+            let placement = regional_placement(&tree, &routes, &[], true, None)
                 .unwrap()
                 .unwrap_or_else(|| panic!("`{query}` has a proven instant prefix"));
             assert!(
