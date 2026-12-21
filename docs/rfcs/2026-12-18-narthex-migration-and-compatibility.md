@@ -101,26 +101,26 @@ Baseline: `origin/main` at `14b050f00e4` (merged #11275; includes #11441 at
 
 Unmerged work at this baseline:
 
-- **#11315** (`7d7d4ef9f98`, open, based on older `a49ca1ee68b` before #11275,
-  not baseline) implements automatic query routing. With no request/session
-  option stated and global `false`, a non-bare discovery statement goes to
-  Native without enumerating formats; a named statement selects Native if any
-  resolved backing table is Narthex (renamed routes included, `info` base and
-  aggregate parameters counted, `info` label selector excluded). Resolving a
-  missing named table is exempt from route errors (`TableNotFound` leaves a
-  normal legacy missing-metric answer). A bare discovery selector uses the
-  HTTP per-metric expansion path; if it enumerates no metric names, the
-  handler returns empty before planning (short-circuit). Explicit/session
-  `false` keeps the legacy route, rejects resolved Narthex targets with
-  `Unsupported`, and legacy discovery checks static and discovered targets
-  before the 1024-name expansion cap. Its branch predates #11275, so metadata
-  interaction is unresolved.
-- **#11276** (`dfcf7949686`, open, based on `14b050f00e4`, not baseline) adds a
-  metadata-only reader for Narthex native metadata scans only: it streams live
-  `.series` blocks and memtable keys without opening `.samples` for marked
-  reads. Time filtering returns an approximate index-window superset; missing
-  or unreadable required metadata errors without partial results or a sample
-  retry. It adds no Flat discovery and is not the unified metadata contract.
+- **#11315** (open, unmerged, not baseline) implements automatic query routing.
+  With no request/session option stated and global `false`, a non-bare discovery
+  statement goes to Native without enumerating formats; a named statement
+  selects Native if any resolved backing table is Narthex (renamed routes
+  included, `info` base and aggregate parameters counted, `info` label selector
+  excluded). Resolving a missing named table is exempt from route errors
+  (`TableNotFound` leaves a normal legacy missing-metric answer). A bare
+  discovery selector uses the HTTP per-metric expansion path; if it enumerates
+  no metric names, the handler returns empty before planning (short-circuit).
+  Explicit/session `false` keeps the legacy route, rejects resolved Narthex
+  targets with `Unsupported`, and legacy discovery checks static and discovered
+  targets before the 1024-name expansion cap. Automatic PromQL routing does not
+  enable #11275's option-controlled Narthex metadata.
+- **#11276** (open, unmerged, not baseline) adds a metadata-only reader for
+  Narthex native metadata scans only: it reads raw memtable keys or encoded
+  in-memory series indexes alongside live `.series` blocks, without opening
+  `.samples` for marked reads. Time filtering returns an approximate
+  index-window superset; missing or unreadable required metadata errors without
+  partial results or a sample retry. It adds no Flat discovery and is not the
+  unified metadata contract.
 
 # Proposal A: whole-statement automatic Native PromQL
 
@@ -410,8 +410,8 @@ Future direction:
   storage owner's reader choice, and measure Flat projected `DISTINCT` versus
   legacy cost. #11275 is merged as a Narthex-only path; #11276 remains an
   unmerged Narthex-only metadata reader; reconcile #11315's automatic query
-  routing with #11275's option-controlled metadata path (#11315 predates
-  #11275).
+  routing with #11275's option-controlled Narthex metadata path, which
+  automatic PromQL routing does not enable.
 - Confirm automatic routing details on #11315 before merge: empty bare
   discovery short-circuit and HTTP per-metric expansion versus whole-statement
   Native, `TableNotFound` exemption from route lookup, the `Unsupported`
