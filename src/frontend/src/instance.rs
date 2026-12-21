@@ -3533,6 +3533,57 @@ mod tests {
         Ok(EmptyTable::from_table_info(&table_info))
     }
 
+    #[tokio::test]
+    async fn test_bulk_insert_releases_memory_quota_before_response_is_consumed() {
+        use common_grpc::flight::{FlightEncoder, FlightMessage};
+        use servers::query_handler::grpc::GrpcQueryHandler;
+        use servers_api::grpc::flight::PutRecordBatchRequestStream;
+        use servers_api::request_memory_limiter::ServerMemoryLimiter;
+
+        let table_info = test_table_info(1024, "bulk").unwrap();
+        let catalog = catalog::memory::MemoryCatalogManager::new_with_table(
+            test_table(1024, "bulk").unwrap(),
+        );
+        let kv = Arc::new(MemoryKvBackend::new());
+        let instance = FrontendBuilder::new(
+            FrontendOptions::default(),
+            kv.clone(),
+            test_cache_registry(kv).unwrap(),
+            catalog,
+            Arc::new(client::client_manager::NodeClients::default()),
+            Arc::new(NoopProcedureExecutor),
+            Arc::new(ProcessManager::new("bulk-memory".into(), None)),
+        )
+        .try_build()
+        .await
+        .unwrap();
+
+        let schema = table_info.meta.schema.arrow_schema().clone();
+        let mut schema_data = FlightEncoder::default().encode_schema(&schema);
+        schema_data.flight_descriptor = Some(arrow_flight::FlightDescriptor::new_path(vec![
+            "bulk".to_string(),
+        ]));
+        // An empty batch completes without a datanode, but its flight data still takes quota.
+        let batch = datafusion::arrow::record_batch::RecordBatch::new_empty(schema);
+        let mut flight_data = vec![schema_data];
+        flight_data.extend(FlightEncoder::default().encode(FlightMessage::RecordBatch(batch)));
+
+        let limiter = ServerMemoryLimiter::new(1 << 20, Default::default());
+        let requests = PutRecordBatchRequestStream::new(
+            futures::stream::iter(flight_data.into_iter().map(Ok)),
+            "greptime".to_string(),
+            "public".to_string(),
+            Some(limiter.clone()),
+        )
+        .await
+        .unwrap();
+        let mut responses = instance.handle_put_record_batch_stream(requests, QueryContext::arc());
+        responses.next().await.unwrap().unwrap();
+
+        // The stream is not polled again until the client reads this response.
+        assert_eq!(limiter.used_bytes(), 0);
+    }
+
     fn test_physical_table(table_id: u32, table_name: &str) -> TestResult<table::TableRef> {
         let mut table_info = test_table_info(table_id, table_name)?;
         table_info
