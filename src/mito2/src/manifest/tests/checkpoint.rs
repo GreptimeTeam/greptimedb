@@ -710,7 +710,7 @@ async fn install_preserves_listed_delta_not_found_retry_hint() {
         .unwrap();
     let mut store = manager.store();
     store
-        .save(1, &nop_action().encode().unwrap())
+        .save(1, nop_action().encode().unwrap().as_slice())
         .await
         .unwrap();
 

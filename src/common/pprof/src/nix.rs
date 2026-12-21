@@ -40,11 +40,16 @@ impl Profiling {
 
     /// Profiles and returns a generated pprof report.
     pub async fn report(&self) -> Result<pprof::Report> {
-        let guard = pprof::ProfilerGuardBuilder::default()
-            .frequency(self.frequency)
-            .blocklist(&["libc", "libgcc", "pthread", "vdso"])
-            .build()
-            .context(PprofSnafu)?;
+        let builder = pprof::ProfilerGuardBuilder::default().frequency(self.frequency);
+        // `pprof` provides the blocklist only on these architectures.
+        #[cfg(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        ))]
+        let builder = builder.blocklist(&["libc", "libgcc", "pthread", "vdso"]);
+        let guard = builder.build().context(PprofSnafu)?;
         tokio::time::sleep(self.duration).await;
         guard.report().build().context(PprofSnafu)
     }

@@ -41,7 +41,10 @@ use session::Session;
 use session::context::{Channel, QueryContext, QueryContextRef};
 use sqlx::Row;
 use store_api::codec::PrimaryKeyEncoding;
-use store_api::metric_engine_consts::{DATA_SCHEMA_TABLE_ID_COLUMN_NAME, METRIC_DATA_REGION_GROUP};
+use store_api::metric_engine_consts::{
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, METRIC_DATA_REGION_GROUP,
+};
+use store_api::region_engine::RegionEngine;
 use store_api::storage::{RegionId, TableId};
 use tests_integration::cluster::partition::{
     assert_partition_expression, check_partition_column_change, create_on_columns_test_table,
@@ -377,6 +380,113 @@ async fn partition_expressions_of(
         }
     }
     expressions
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_narthex_partition_keys_before_first_logical_table() {
+    let (cluster, _home) = repartition_cluster("narthex_partition_keys").await;
+    let instance = cluster.fe_instance();
+    let ctx = QueryContext::arc();
+    run_sql(
+        instance,
+        "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
+        ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex')",
+        ctx.clone(),
+    )
+    .await
+    .unwrap();
+    let id = get_table_id(&cluster.metasrv, "phy").await;
+    let manager = cluster.metasrv.table_metadata_manager();
+    let keys = [
+        DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+        DATA_SCHEMA_TSID_COLUMN_NAME,
+    ];
+    let mut initial = None;
+    let steps = [
+        (1, &keys[..0], None),
+        (
+            2,
+            &keys[..1],
+            Some(
+                "ALTER TABLE phy PARTITION ON COLUMNS (__table_id)
+                  (__table_id < 100, __table_id >= 100)",
+            ),
+        ),
+        (
+            3,
+            &keys[..],
+            Some(
+                "ALTER TABLE phy SPLIT PARTITION (__table_id >= 100)
+                  ON COLUMNS (__table_id, __tsid) INTO (
+                      __table_id >= 100 AND __tsid < 500,
+                      __table_id >= 100 AND __tsid >= 500)",
+            ),
+        ),
+    ];
+    for (count, partition_keys, ddl) in steps {
+        if let Some(sql) = ddl {
+            run_sql(instance, sql, ctx.clone()).await.unwrap();
+        }
+        let info = manager.table_info_manager().get(id).await.unwrap().unwrap();
+        let meta = &info.table_info.meta;
+        assert_eq!(
+            meta.partition_column_names()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            partition_keys
+        );
+        let catalog = keys.map(|key| meta.schema.column_schema_by_name(key).unwrap().clone());
+        let index = catalog[0].skipping_index_options().unwrap().unwrap();
+        assert_eq!(
+            index.index_type,
+            datatypes::schema::SkippingIndexType::BloomFilter
+        );
+        let expected = initial.get_or_insert_with(|| catalog.clone());
+        assert_eq!(&catalog, expected);
+        let (_, route) = manager
+            .table_route_manager()
+            .get_physical_table_route(id)
+            .await
+            .unwrap();
+        assert_eq!(route.region_routes.len(), count);
+        for region in route.region_routes {
+            let leader = &cluster.datanode_instances[&region.leader_peer.unwrap().id];
+            let data_id = RegionId::with_group_and_seq(
+                id,
+                METRIC_DATA_REGION_GROUP,
+                region.region.id.region_sequence(),
+            );
+            let metadata = leader
+                .region_server()
+                .mito_engine()
+                .unwrap()
+                .get_metadata(data_id)
+                .await
+                .unwrap();
+            let actual = keys.map(|key| &metadata.column_by_name(key).unwrap().column_schema);
+            assert_eq!(actual, catalog.each_ref(), "region {data_id}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_narthex_rejects_explicit_partition_columns() {
+    let (cluster, _home) = repartition_cluster("narthex_explicit_partition").await;
+    let err = run_sql(
+        cluster.fe_instance(),
+        "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, host STRING PRIMARY KEY, val DOUBLE)
+         PARTITION ON COLUMNS (host) (host < 'm', host >= 'm')
+         ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex')",
+        QueryContext::arc(),
+    )
+    .await
+    .unwrap_err();
+    let root = root_source(&err).unwrap_or(&err);
+    assert!(
+        root.to_string()
+            .contains("Narthex does not support explicit partition columns"),
+        "{root}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -755,7 +865,7 @@ async fn create_partitioned_sparse_write_table(
         &format!(
             "CREATE TABLE sparse_writes (
             __table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL,
-            host STRING DEFAULT 'a', site STRING, ts TIMESTAMP TIME INDEX, val INT,
+            host STRING, site STRING, ts TIMESTAMP TIME INDEX, val INT,
             PRIMARY KEY (__table_id, __tsid, site, host)
          ) PARTITION ON COLUMNS(host) ({partitions})
          WITH ('primary_key_encoding'='sparse', 'append_mode'='false')"
@@ -803,10 +913,10 @@ async fn test_sparse_write_with_an_unavailable_partition() {
         .await
         .unwrap();
 
-    // The omitted partition column defaults to 'a', routing only to the healthy partition.
+    // The partition column is supplied explicitly, routing only to the healthy partition.
     for value in [1, 2] {
         let sql = format!(
-            "INSERT INTO sparse_writes (__table_id,__tsid,site,ts,val) VALUES (1,7,'east',1000,{value})"
+            "INSERT INTO sparse_writes (__table_id,__tsid,host,site,ts,val) VALUES (1,7,'a','east',1000,{value})"
         );
         run_sql(&instance, &sql, QueryContext::arc()).await.unwrap();
     }
@@ -1050,13 +1160,13 @@ async fn test_sparse_alter_first_after_split_and_compaction() {
     for sql in [
         "CREATE TABLE sparse_alter_repartition (
             __table_id INT UNSIGNED NOT NULL, __tsid BIGINT UNSIGNED NOT NULL,
-            host STRING, site STRING DEFAULT 'east', ts TIMESTAMP TIME INDEX, val DOUBLE,
+            host STRING, site STRING, ts TIMESTAMP TIME INDEX, val DOUBLE,
             PRIMARY KEY (__table_id, __tsid, host, site)
          ) PARTITION ON COLUMNS(host) (host < 'm', host >= 'm')
          WITH ('primary_key_encoding'='SpArSe', 'append_mode'='true')",
-        "INSERT INTO sparse_alter_repartition (__table_id, __tsid, host, ts, val) VALUES
-            (1, 10, 'b', 1, 1.0),
-            (2, 20, 'z', 2, 2.0)",
+        "INSERT INTO sparse_alter_repartition (__table_id, __tsid, host, site, ts, val) VALUES
+            (1, 10, 'b', 'east', 1, 1.0),
+            (2, 20, 'z', 'east', 2, 2.0)",
         "ADMIN FLUSH_TABLE('sparse_alter_repartition')",
         "ALTER TABLE sparse_alter_repartition ADD COLUMN env STRING PRIMARY KEY FIRST",
         "ALTER TABLE sparse_alter_repartition ADD COLUMN az STRING PRIMARY KEY AFTER host",
@@ -1071,10 +1181,10 @@ async fn test_sparse_alter_first_after_split_and_compaction() {
     }
     instance.cache_invalidator().invalidate_all().unwrap();
     for sql in [
-        "INSERT INTO sparse_alter_repartition (__table_id, __tsid, host, ts, val, env) VALUES
-            (4, 40, 'b', 5, 5.0, 'prod'),
-            (5, 50, 'j', 6, 6.0, 'prod'),
-            (6, 60, 'z', 7, 7.0, 'prod')",
+        "INSERT INTO sparse_alter_repartition (__table_id, __tsid, host, site, ts, val, env) VALUES
+            (4, 40, 'b', 'east', 5, 5.0, 'prod'),
+            (5, 50, 'j', 'east', 6, 6.0, 'prod'),
+            (6, 60, 'z', 'east', 7, 7.0, 'prod')",
         "ADMIN FLUSH_TABLE('sparse_alter_repartition')",
     ] {
         run_sql(instance, sql, ctx.clone()).await.unwrap();

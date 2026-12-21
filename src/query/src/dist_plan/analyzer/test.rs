@@ -80,6 +80,36 @@ fn analyzer() -> DistPlannerAnalyzer {
 }
 
 #[test]
+fn test_catalog_table_function_distribution() {
+    use datafusion::catalog::TableProvider;
+    use datafusion::catalog::streaming::StreamingTable;
+    use datafusion::datasource::provider_as_source;
+
+    // Same table type, schema and display name: only the bound instance runs locally.
+    let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+        "x",
+        DataType::Int64,
+        false,
+    )]));
+    let ordinary: Arc<dyn TableProvider> =
+        Arc::new(StreamingTable::try_new(schema, vec![]).unwrap());
+    let bound: Arc<dyn TableProvider> =
+        Arc::new(crate::query_engine::BoundTableProvider(ordinary.clone()));
+    for (provider, distributed) in [(bound, false), (ordinary, true)] {
+        let scan = LogicalPlanBuilder::scan("probe()", provider_as_source(provider), None)
+            .unwrap()
+            .build()
+            .unwrap();
+        for plan in [
+            analyzer().try_push_down(scan.clone()).unwrap(),
+            analyzer().use_fallback(scan).unwrap(),
+        ] {
+            assert_eq!(count_merge_scans(&plan), usize::from(distributed), "{plan}");
+        }
+    }
+}
+
+#[test]
 fn ordinary_encodable_plan_reports_encodability() {
     let table = TestTable::table_with_name(0, "t".to_string());
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
@@ -1958,9 +1988,6 @@ fn test_simplify_select_now_expression() {
     let test_table = TestTable::table_with_name(0, "t".to_string());
     let table_provider = Arc::new(DfTableProviderAdapter::new(test_table));
     let table_source = Arc::new(DefaultTableSource::new(table_provider.clone()));
-    let ctx = SessionContext::new();
-    ctx.register_table(TableReference::bare("t"), table_provider.clone() as _)
-        .unwrap();
 
     let plan = LogicalPlanBuilder::scan_with_filters("t", table_source.clone(), None, vec![])
         .unwrap()
@@ -3071,9 +3098,6 @@ fn test_table_scan_projection() {
     let test_table = TestTable::table_with_name(0, "t".to_string());
     let table_provider = Arc::new(DfTableProviderAdapter::new(test_table));
     let table_source = Arc::new(DefaultTableSource::new(table_provider.clone() as _));
-    let ctx = SessionContext::new();
-    ctx.register_table(TableReference::bare("t"), table_provider.clone() as _)
-        .unwrap();
 
     let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, Some(vec![3]), vec![])
         .unwrap()
@@ -3098,9 +3122,6 @@ fn test_table_scan_cast_projection_pushdown() {
     let test_table = TestTable::table_with_name(0, "t".to_string());
     let table_provider = Arc::new(DfTableProviderAdapter::new(test_table));
     let table_source = Arc::new(DefaultTableSource::new(table_provider.clone() as _));
-    let ctx = SessionContext::new();
-    ctx.register_table(TableReference::bare("t"), table_provider.clone() as _)
-        .unwrap();
 
     let scan = LogicalPlanBuilder::scan_with_filters("t", table_source, Some(vec![3]), vec![])
         .unwrap()
@@ -3140,9 +3161,6 @@ fn test_cast_filter_simplified_after_pushdown() {
         TestTable::table_with_filter_pushdown(0, "t".to_string(), FilterPushDownType::Inexact);
     let table_provider = Arc::new(DfTableProviderAdapter::new(test_table));
     let table_source = Arc::new(DefaultTableSource::new(table_provider.clone() as _));
-    let ctx = SessionContext::new();
-    ctx.register_table(TableReference::bare("t"), table_provider.clone() as _)
-        .unwrap();
 
     let scan = LogicalPlanBuilder::scan_with_filters("t", table_source, Some(vec![3]), vec![])
         .unwrap()
@@ -3368,7 +3386,7 @@ fn test_join_cross_table_predicate_not_pushed_to_single_side() {
 }
 
 /// When `ScheduledTimeExtension` is injected into `ConfigOptions`, the
-/// `SimplifyExpressions` pass (driven by `PatchOptimizerContext`) uses the
+/// `SimplifyExpressions` pass uses the
 /// scheduled time instead of wall-clock time. The remote sub-plan must contain
 /// the scheduled literal — not a variable wall-clock value.
 #[test]

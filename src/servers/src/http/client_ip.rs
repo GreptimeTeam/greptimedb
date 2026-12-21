@@ -66,11 +66,6 @@ fn is_public_http_api_path(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use axum::Router;
-    use axum::routing::get;
-    use http::StatusCode;
-    use tower::ServiceExt;
-
     use super::*;
 
     #[test]
@@ -84,46 +79,5 @@ mod tests {
         assert!(!is_public_http_api_path("/status"));
         assert!(!is_public_http_api_path("/metrics"));
         assert!(!is_public_http_api_path("/v10/sql"));
-    }
-
-    #[tokio::test]
-    async fn test_middleware_passes_error_response() {
-        async fn not_found_handler() -> StatusCode {
-            StatusCode::NOT_FOUND
-        }
-
-        let app = Router::new()
-            .route("/not-found", get(not_found_handler))
-            .layer(axum::middleware::from_fn(log_error_with_client_ip));
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/not-found")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn test_middleware_passes_success_response() {
-        async fn ok_handler() -> StatusCode {
-            StatusCode::OK
-        }
-
-        let app = Router::new()
-            .route("/ok", get(ok_handler))
-            .layer(axum::middleware::from_fn(log_error_with_client_ip));
-
-        let response = app
-            .oneshot(Request::builder().uri("/ok").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
     }
 }

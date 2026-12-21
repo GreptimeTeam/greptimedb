@@ -35,6 +35,7 @@ datafusion-physical-plan.workspace = true
 datafusion-proto.workspace = true
 datatypes.workspace = true
 futures-util.workspace = true
+jsonb.workspace = true
 once_cell.workspace = true
 prost.workspace = true
 serde.workspace = true

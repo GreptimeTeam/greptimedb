@@ -1464,23 +1464,35 @@ async fn test_narthex_shared_samples_and_pinned_index_gc_after_owner_drop() {
         .unwrap()
         .meta_ref()
         .clone();
+    // ID-only samples and their label owners must be shared together.
+    let indexes = region
+        .version()
+        .ssts
+        .series_indexes()
+        .values()
+        .map(|file| (file.file_id(), file.meta_ref().clone()))
+        .collect::<Vec<_>>();
     let sample_metas: Vec<_> = sources.iter().map(|file| file.meta_ref().clone()).collect();
     engine
         .edit_region(
             destination,
             RegionEdit {
+                series_indexes_to_add: indexes
+                    .iter()
+                    .map(|(_, file)| file.clone().into())
+                    .collect(),
                 files_to_add: sample_metas.iter().cloned().map(Into::into).collect(),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
-    let samples_only = engine
+    let shared = engine
         .scan_to_stream(destination, ScanRequest::default())
         .await
         .unwrap();
     assert_eq!(
-        RecordBatches::try_collect(samples_only)
+        RecordBatches::try_collect(shared)
             .await
             .unwrap()
             .iter()
@@ -1546,6 +1558,7 @@ async fn test_narthex_shared_samples_and_pinned_index_gc_after_owner_drop() {
                 .edit_region(
                     destination,
                     RegionEdit {
+                        series_indexes_to_remove: indexes.iter().map(|(id, _)| *id).collect(),
                         files_to_remove: sample_metas.clone(),
                         ..Default::default()
                     },

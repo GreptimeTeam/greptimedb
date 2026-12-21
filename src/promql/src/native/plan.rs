@@ -82,7 +82,7 @@ pub fn fused_output_tags(node: &NativeNode, source_tags: &[Vec<String>]) -> Opti
                 | InstantValue::InfoTimestamp => tags,
             })
         }
-        NativeExpr::Window { input, op } => {
+        NativeExpr::Window { input, op } | NativeExpr::ParameterizedWindow { input, op, .. } => {
             let tags = fused_output_tags(input, source_tags)?;
             Some(if op.function.drops_metric_name() {
                 without_metadata_labels(tags)
@@ -161,7 +161,8 @@ pub fn fused_output_tags(node: &NativeNode, source_tags: &[Vec<String>]) -> Opti
                     Grouping::Without(names) => tags
                         .into_iter()
                         .filter(|tag| {
-                            tag != METRIC_NAME && !names.iter().any(|name| name.as_ref() == tag)
+                            !PROMQL_METADATA_LABELS.contains(&tag.as_str())
+                                && !names.iter().any(|name| name.as_ref() == tag)
                         })
                         .collect(),
                 })
@@ -181,7 +182,7 @@ pub fn fused_output_tags(node: &NativeNode, source_tags: &[Vec<String>]) -> Opti
             right,
             matching,
         } => {
-            let keeps_name = keeps_metric_name(matching);
+            let keeps_name = !matching.drops_metric_name();
             let scalar_side = matches!(&left.output, NativeType::Scalar(_))
                 || matches!(&right.output, NativeType::Scalar(_));
             let tags = match (&left.output, &right.output) {
@@ -327,8 +328,9 @@ pub fn fused_output_tags(node: &NativeNode, source_tags: &[Vec<String>]) -> Opti
     }
 }
 
-/// `without(...)` also drops the metric name, as Prometheus does. A named scan reports `__name__`
-/// only among the runtime labels, so `by (__name__)` keeps it there and publishes no column for it.
+/// `without(...)` also drops the metric name, `__type__` and `__unit__`, as Prometheus
+/// `generateGroupingLabels` does. A named scan reports `__name__` only among the runtime labels, so
+/// `by (__name__)` keeps it there and publishes no column for it.
 fn grouped_output_tags(
     input: &NativeNode,
     op: &BoundAggregate,
@@ -343,15 +345,11 @@ fn grouped_output_tags(
         Grouping::Without(dropped) => input_tags
             .into_iter()
             .filter(|tag| {
-                tag != METRIC_NAME && !dropped.iter().any(|name| name.as_ref() == tag.as_str())
+                !PROMQL_METADATA_LABELS.contains(&tag.as_str())
+                    && !dropped.iter().any(|name| name.as_ref() == tag.as_str())
             })
             .collect(),
     })
-}
-
-/// Whether a binary operation keeps the metric name: only a filtering comparison does.
-fn keeps_metric_name(matching: &BinaryMatching) -> bool {
-    matching.op.is_comparison() && !matching.return_bool
 }
 
 /// Mirrors `map::drop_metric_name`, which removes `__type__` and `__unit__` along with the name.
@@ -500,7 +498,8 @@ impl NativeNode {
             | NativeExpr::EvalTime { .. }
             | NativeExpr::VectorOf { .. }
             | NativeExpr::Timestamp { .. } => Some(FieldKind::Float),
-            NativeExpr::Window { input, op } => {
+            NativeExpr::Window { input, op }
+            | NativeExpr::ParameterizedWindow { input, op, .. } => {
                 let inner = kind_of(input)?;
                 (!op.function.yields_histograms())
                     .then_some(FieldKind::Float)
@@ -983,6 +982,14 @@ pub enum NativeExpr {
         op: BoundAggregate,
         parameter: Box<NativeNode>,
     },
+    /// A range function that reads a parameter at each output grid point, as
+    /// `quantile_over_time(scalar(a), m[5m])` does. `op` is a `QuantileOverTime` whose own φ is
+    /// ignored, and the window is replayed at every point of its output grid.
+    ParameterizedWindow {
+        input: Box<NativeNode>,
+        op: BoundWindow,
+        parameter: Box<NativeNode>,
+    },
 }
 
 /// One node of a bound tree.
@@ -1020,6 +1027,9 @@ impl NativeExpr {
                 input, parameter, ..
             }
             | NativeExpr::ParameterizedAggregate {
+                input, parameter, ..
+            }
+            | NativeExpr::ParameterizedWindow {
                 input, parameter, ..
             } => vec![input, parameter],
             NativeExpr::Binary { left, right, .. } | NativeExpr::Set { left, right, .. } => {
@@ -1075,6 +1085,11 @@ impl NativeExpr {
                 op: op.clone(),
                 parameter: Box::new(next()),
             },
+            NativeExpr::ParameterizedWindow { op, .. } => NativeExpr::ParameterizedWindow {
+                input: Box::new(next()),
+                op: op.clone(),
+                parameter: Box::new(next()),
+            },
             NativeExpr::ParameterizedHistogram { op, parameters, .. } => {
                 NativeExpr::ParameterizedHistogram {
                     input: Box::new(next()),
@@ -1123,47 +1138,55 @@ impl NativeNode {
                 .any(|child| child.any(predicate))
     }
 
+    /// This node with every input leaf replaced by `f(leaf, input)`, called in [`Self::inputs`]
+    /// order.
+    pub(crate) fn map_inputs(
+        &self,
+        f: &mut impl FnMut(&NativeNode, &BoundInput) -> NativeNode,
+    ) -> NativeNode {
+        if let NativeExpr::Input(input) = &self.expr {
+            return f(self, input);
+        }
+        let children = self
+            .expr
+            .children()
+            .into_iter()
+            .map(|child| child.map_inputs(f))
+            .collect();
+        NativeNode {
+            expr: self.expr.with_children(children),
+            output: self.output.clone(),
+        }
+    }
+
     /// This node with the time unit of every input leaf set to `units[source_index]`; a leaf whose
     /// index `units` does not reach keeps its unit.
     pub fn with_input_time_units(&self, units: &[RawTimeUnit]) -> NativeNode {
-        let expr = match &self.expr {
-            NativeExpr::Input(input) => NativeExpr::Input(BoundInput {
-                time_unit: units
+        self.map_inputs(&mut |leaf, input| {
+            leaf.with_time_unit(
+                input,
+                units
                     .get(input.source_index)
                     .copied()
                     .unwrap_or(input.time_unit),
-                ..input.clone()
-            }),
-            expr => expr.with_children(
-                expr.children()
-                    .into_iter()
-                    .map(|child| child.with_input_time_units(units))
-                    .collect(),
-            ),
-        };
-        NativeNode {
-            expr,
-            output: self.output.clone(),
-        }
+            )
+        })
     }
 
     /// This node with the time units of its input leaves taken from `units` in [`Self::inputs`]
     /// order; a leaf `units` does not reach keeps its unit.
     pub fn with_leaf_time_units(&self, units: &mut dyn Iterator<Item = RawTimeUnit>) -> NativeNode {
-        let expr = match &self.expr {
-            NativeExpr::Input(input) => NativeExpr::Input(BoundInput {
-                time_unit: units.next().unwrap_or(input.time_unit),
+        self.map_inputs(&mut |leaf, input| {
+            leaf.with_time_unit(input, units.next().unwrap_or(input.time_unit))
+        })
+    }
+
+    fn with_time_unit(&self, input: &BoundInput, time_unit: RawTimeUnit) -> NativeNode {
+        NativeNode {
+            expr: NativeExpr::Input(BoundInput {
+                time_unit,
                 ..input.clone()
             }),
-            expr => expr.with_children(
-                expr.children()
-                    .into_iter()
-                    .map(|child| child.with_leaf_time_units(units))
-                    .collect(),
-            ),
-        };
-        NativeNode {
-            expr,
             output: self.output.clone(),
         }
     }
@@ -1194,6 +1217,40 @@ impl NativeNode {
     }
 }
 
+/// The operand whose partitioning passes through this operation. A scalar read from a
+/// different series is a dependency, not a broadcast available on every partition.
+pub fn pointwise_input(
+    expr: &NativeExpr,
+    data_free: impl Fn(usize, &NativeNode) -> bool,
+) -> Option<(usize, &NativeNode)> {
+    match expr {
+        NativeExpr::Map { input, .. } | NativeExpr::Timestamp { input } => Some((0, input)),
+        NativeExpr::ParameterizedMap {
+            input, parameters, ..
+        } if parameters
+            .iter()
+            .enumerate()
+            .all(|(index, child)| data_free(index + 1, child)) =>
+        {
+            Some((0, input))
+        }
+        NativeExpr::Binary {
+            left,
+            right,
+            matching,
+        } if matching.cardinality == Cardinality::OneToOne => match (&left.output, &right.output) {
+            (NativeType::Scalar(_), NativeType::Samples(_)) if data_free(0, left) => {
+                Some((1, right))
+            }
+            (NativeType::Samples(_), NativeType::Scalar(_)) if data_free(1, right) => {
+                Some((0, left))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Whether this tree can hand over two series that share one canonical label set (the metric name
 /// plus the ordinary labels, which is what [`NativeExpr::Merge`] groups by).
 ///
@@ -1216,41 +1273,39 @@ pub fn duplicates_canonical_labels(
     source_tags: &[Vec<String>],
     source_metrics: &[Option<Arc<str>>],
 ) -> bool {
+    stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+        duplicates_canonical_labels_within_stack(node, source_tags, source_metrics)
+    })
+}
+
+fn duplicates_canonical_labels_within_stack(
+    node: &NativeNode,
+    source_tags: &[Vec<String>],
+    source_metrics: &[Option<Arc<str>>],
+) -> bool {
+    if metadata_drop_input(node)
+        .is_some_and(|input| !metadata_labels_keep_series_apart(input, source_tags, source_metrics))
+    {
+        return true;
+    }
     match &node.expr {
         NativeExpr::Input(_)
         | NativeExpr::Scalar(_)
         | NativeExpr::EvalTime { .. }
         | NativeExpr::VectorOf { .. } => false,
         NativeExpr::Merge { .. } => false,
-        NativeExpr::Instant { input, op } => {
-            (op.value == InstantValue::Timestamp
-                && !metadata_labels_keep_series_apart(input, source_tags, source_metrics))
-                || duplicates_canonical_labels(input, source_tags, source_metrics)
-        }
-        NativeExpr::Window { input, op } => {
-            (op.function.drops_metric_name()
-                && !metadata_labels_keep_series_apart(input, source_tags, source_metrics))
-                || duplicates_canonical_labels(input, source_tags, source_metrics)
-        }
-        NativeExpr::Timestamp { input } => {
-            !metadata_labels_keep_series_apart(input, source_tags, source_metrics)
-                || duplicates_canonical_labels(input, source_tags, source_metrics)
-        }
-        NativeExpr::ParameterizedMap { input, .. } => {
-            !metadata_labels_keep_series_apart(input, source_tags, source_metrics)
-                || duplicates_canonical_labels(input, source_tags, source_metrics)
-        }
-        NativeExpr::ParameterizedTopK { input, .. } => {
+        NativeExpr::Instant { input, .. }
+        | NativeExpr::Window { input, .. }
+        | NativeExpr::ParameterizedWindow { input, .. }
+        | NativeExpr::Timestamp { input }
+        | NativeExpr::ParameterizedMap { input, .. }
+        | NativeExpr::ParameterizedTopK { input, .. } => {
             duplicates_canonical_labels(input, source_tags, source_metrics)
         }
         NativeExpr::ScalarOf { .. } => false,
         NativeExpr::ParameterizedHistogram { .. } => false,
         NativeExpr::Map { input, op } => {
-            (op.ops
-                .iter()
-                .any(|operation| matches!(operation, MapOp::Math(_) | MapOp::Histogram(_)))
-                && !metadata_labels_keep_series_apart(input, source_tags, source_metrics))
-                || map_writes_existing_label(input, op, source_tags).unwrap_or(true)
+            map_writes_existing_label(input, op, source_tags).unwrap_or(true)
                 || duplicates_canonical_labels(input, source_tags, source_metrics)
         }
         NativeExpr::Aggregate { .. } | NativeExpr::ParameterizedAggregate { .. } => false,
@@ -1265,28 +1320,58 @@ pub fn duplicates_canonical_labels(
             | BoundVectorOp::Histogram(_)
             | BoundVectorOp::CountValues { .. } => false,
         },
-        NativeExpr::Binary {
-            left,
-            right,
-            matching,
-        } => {
-            let vector = |side: &NativeNode| side.output.samples().is_some();
-            match (vector(left), vector(right)) {
-                (true, true) => false,
-                // Arithmetic and `bool` broadcasts drop the metadata labels; a filtering comparison
-                // keeps them.
-                (true, false) | (false, true) => {
-                    let carried = if vector(left) { left } else { right };
-                    let drops_metadata = !matching.op.is_comparison() || matching.return_bool;
-                    (drops_metadata
-                        && !metadata_labels_keep_series_apart(carried, source_tags, source_metrics))
-                        || duplicates_canonical_labels(carried, source_tags, source_metrics)
-                }
-                (false, false) => false,
+        NativeExpr::Binary { left, right, .. } => {
+            match (
+                left.output.samples().is_some(),
+                right.output.samples().is_some(),
+            ) {
+                (true, false) => duplicates_canonical_labels(left, source_tags, source_metrics),
+                (false, true) => duplicates_canonical_labels(right, source_tags, source_metrics),
+                (true, true) | (false, false) => false,
             }
         }
         NativeExpr::Set { .. } => false,
         NativeExpr::Info { .. } => false,
+    }
+}
+
+/// The input whose series `node` hands over without [`PROMQL_METADATA_LABELS`], one output series
+/// per input series: an instant `timestamp`, a name-dropping window, `timestamp`, a parameterized
+/// map, a math or histogram map, and the vector side of an arithmetic or `bool` scalar broadcast (a
+/// filtering comparison keeps the labels). `None` for any other node, including those that drop the
+/// labels while filing their rows by result label set.
+fn metadata_drop_input(node: &NativeNode) -> Option<&NativeNode> {
+    match &node.expr {
+        NativeExpr::Instant { input, op } if op.value == InstantValue::Timestamp => Some(input),
+        NativeExpr::Window { input, op } | NativeExpr::ParameterizedWindow { input, op, .. }
+            if op.function.drops_metric_name() =>
+        {
+            Some(input)
+        }
+        NativeExpr::Timestamp { input } | NativeExpr::ParameterizedMap { input, .. } => Some(input),
+        NativeExpr::Map { input, op }
+            if op
+                .ops
+                .iter()
+                .any(|operation| matches!(operation, MapOp::Math(_) | MapOp::Histogram(_))) =>
+        {
+            Some(input)
+        }
+        NativeExpr::Binary {
+            left,
+            right,
+            matching,
+        } if matching.drops_metric_name() => {
+            match (
+                left.output.samples().is_some(),
+                right.output.samples().is_some(),
+            ) {
+                (true, false) => Some(left),
+                (false, true) => Some(right),
+                (true, true) | (false, false) => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -1327,10 +1412,6 @@ fn map_writes_existing_label(
 ///
 /// `false` when `node`'s labels are not derivable. [`duplicates_canonical_labels`] and
 /// [`unifies_its_own_contributions`] both use this, so planning and runtime agree on a merge.
-///
-/// A key column holding `NULL` in one series and `''` in another is deliberately outside the proof:
-/// every metric-engine tag column is nullable, so counting it would put a merge over every
-/// name-dropping statement. [`leaves_a_drop_to_the_storage_keys`] reports those statements instead.
 fn metadata_labels_keep_series_apart(
     node: &NativeNode,
     source_tags: &[Vec<String>],
@@ -1380,149 +1461,20 @@ fn answers_one_series_per_label_set(node: &NativeNode) -> bool {
     }
 }
 
-/// Whether a [`NativeExpr::Merge`] sits at or below `node` on its sample-carrying path.
-///
-/// A merge's output is unique under Prometheus' `label_set` comparison, which treats an empty value
-/// as absent, so the `NULL`/`''` key pair cannot collide above it. Parameter children are skipped:
-/// their series are not the ones `node` hands over.
-fn canonical_below(node: &NativeNode) -> bool {
-    matches!(node.expr, NativeExpr::Merge { .. })
-        || node
-            .expr
-            .children()
-            .into_iter()
-            .filter(|child| matches!(child.output, NativeType::Samples(_)))
-            .any(canonical_below)
-}
-
-/// Whether `node` or a descendant drops [`PROMQL_METADATA_LABELS`] where the labels prove the drop
-/// ([`metadata_labels_keep_series_apart`]) but the storage keys may not: `keys_survive` is `false`
-/// and no merge sits below the drop ([`canonical_below`]).
-fn drops_metadata_labels_over_one_metric(
-    node: &NativeNode,
-    source_tags: &[Vec<String>],
-    source_metrics: &[Option<Arc<str>>],
-    keys_survive: bool,
-) -> bool {
-    let decided_by_the_keys = |carried: &NativeNode| {
-        !keys_survive
-            && metadata_labels_keep_series_apart(carried, source_tags, source_metrics)
-            && !canonical_below(carried)
-    };
-    let dropped = match &node.expr {
-        NativeExpr::Instant { input, op } => {
-            op.value == InstantValue::Timestamp && decided_by_the_keys(input)
-        }
-        NativeExpr::Timestamp { input } => decided_by_the_keys(input),
-        NativeExpr::Window { input, op } => {
-            op.function.drops_metric_name() && decided_by_the_keys(input)
-        }
-        NativeExpr::ParameterizedMap { input, .. } => decided_by_the_keys(input),
-        NativeExpr::Map { input, op } => {
-            op.ops
-                .iter()
-                .any(|operation| matches!(operation, MapOp::Math(_) | MapOp::Histogram(_)))
-                && decided_by_the_keys(input)
-        }
-        NativeExpr::Binary {
-            left,
-            right,
-            matching,
-        } => {
-            let carried = match (
-                left.output.samples().is_some(),
-                right.output.samples().is_some(),
-            ) {
-                (true, false) => Some(left.as_ref()),
-                (false, true) => Some(right.as_ref()),
-                _ => None,
-            };
-            carried.is_some_and(|carried| {
-                (!matching.op.is_comparison() || matching.return_bool)
-                    && decided_by_the_keys(carried)
-            })
-        }
-        _ => false,
-    };
-    dropped
-        || node.expr.children().into_iter().any(|child| {
-            drops_metadata_labels_over_one_metric(child, source_tags, source_metrics, keys_survive)
-        })
-}
-
-/// Whether `tree` drops the metadata labels where the labels prove the drop but a key column that
-/// can hold both `NULL` and `''` may not (`keys_survive` is `false`). Nothing is merged for that
-/// case; the caller reports it.
-pub fn leaves_a_drop_to_the_storage_keys(
-    tree: &NativeTree,
-    source_tags: &[Vec<String>],
-    source_metrics: &[Option<Arc<str>>],
-    keys_survive: bool,
-) -> bool {
-    drops_metadata_labels_over_one_metric(tree.root(), source_tags, source_metrics, keys_survive)
-}
-
 /// The one metric every source below `node` is bound to, or `None` when they are not all one.
 fn single_source_metric(
     node: &NativeNode,
     source_metrics: &[Option<Arc<str>>],
 ) -> Option<Arc<str>> {
-    let mut pending = vec![node];
-    let mut metric: Option<&Arc<str>> = None;
-    while let Some(node) = pending.pop() {
-        match &node.expr {
-            NativeExpr::Input(input) => {
-                let bound = source_metrics.get(input.source_index)?.as_ref()?;
-                match metric {
-                    None => metric = Some(bound),
-                    Some(seen) if seen == bound => {}
-                    Some(_) => return None,
-                }
-            }
-            NativeExpr::Scalar(_) | NativeExpr::EvalTime { .. } => {}
-            NativeExpr::Instant { input, .. }
-            | NativeExpr::Window { input, .. }
-            | NativeExpr::Map { input, .. }
-            | NativeExpr::Timestamp { input }
-            | NativeExpr::VectorOf { input }
-            | NativeExpr::Merge { input }
-            | NativeExpr::Aggregate { input, .. }
-            | NativeExpr::Vector { input, .. }
-            | NativeExpr::ScalarOf { input } => pending.push(input),
-            NativeExpr::ParameterizedMap {
-                input, parameters, ..
-            }
-            | NativeExpr::ParameterizedHistogram {
-                input, parameters, ..
-            } => {
-                pending.push(input);
-                pending.extend(parameters.iter());
-            }
-            NativeExpr::ParameterizedTopK {
-                input, parameter, ..
-            } => {
-                pending.push(input);
-                pending.push(parameter);
-            }
-            NativeExpr::ParameterizedAggregate {
-                input, parameter, ..
-            } => {
-                pending.push(input);
-                pending.push(parameter);
-            }
-            NativeExpr::Binary { left, right, .. }
-            | NativeExpr::Set { left, right, .. }
-            | NativeExpr::Info {
-                base: left,
-                info: right,
-                ..
-            } => {
-                pending.push(left);
-                pending.push(right);
-            }
-        }
-    }
-    metric.cloned()
+    let mut metrics = node.inputs().into_iter().map(|input| {
+        source_metrics
+            .get(input.source_index)
+            .and_then(Option::as_ref)
+    });
+    let metric = metrics.next()??;
+    metrics
+        .all(|bound| bound == Some(metric))
+        .then(|| Arc::clone(metric))
 }
 
 /// The one metric name every series `node` hands over carries, followed only through nodes that
@@ -1543,7 +1495,9 @@ fn single_metric_name(node: &NativeNode, source_metrics: &[Option<Arc<str>>]) ->
         NativeExpr::Instant { input, op } if op.value != InstantValue::Timestamp => {
             single_metric_name(input, source_metrics)
         }
-        NativeExpr::Window { input, op } if !op.function.drops_metric_name() => {
+        NativeExpr::Window { input, op } | NativeExpr::ParameterizedWindow { input, op, .. }
+            if !op.function.drops_metric_name() =>
+        {
             single_metric_name(input, source_metrics)
         }
         NativeExpr::Map { input, op }
@@ -1560,12 +1514,133 @@ fn single_metric_name(node: &NativeNode, source_metrics: &[Option<Arc<str>>]) ->
     }
 }
 
+/// Whether `node` is a `topk` or `bottomk` with a fixed finite `k` below the int64 overflow ceiling
+/// whose evaluated single-field result can be a regional candidate.
+///
+/// A per-partition ranking of disjoint whole series composes with a global ranking of the
+/// candidates: `topk(k, A ∪ B)` is `topk(k, topk(k, A) ∪ topk(k, B))`, and the same composition
+/// holds for `bottomk`, any grouping, a fractional `k` and a `k` below 1. Only the operation's own
+/// type is checked here; [`isolated_candidate_ranking`] adds the per-series input shape and
+/// [`paired_candidate_ranking`] the global ranking the candidate needs.
+pub fn candidate_ranking(node: &NativeNode) -> bool {
+    let NativeExpr::Vector {
+        input,
+        op: BoundVectorOp::TopK { k, .. },
+    } = &node.expr
+    else {
+        return false;
+    };
+    if !k.is_finite() || *k >= 9_223_372_036_854_774_784.0 {
+        return false;
+    }
+    input
+        .output
+        .samples()
+        .is_some_and(|schema| schema.eval_grid.is_some() && schema.fields.len() == 1)
+        && node
+            .output
+            .samples()
+            .is_some_and(|schema| schema.eval_grid.is_some() && schema.fields.len() == 1)
+}
+
+/// Whether `node` reads one raw source as a directly placeable per-series input: an instant
+/// selection, a window, or a pointwise operation over one of those and constants only.
+fn direct_series_input(node: &NativeNode) -> bool {
+    fn raw_source(node: &NativeNode) -> bool {
+        matches!(
+            &node.expr,
+            NativeExpr::Input(input)
+                if input.source_index == 0
+                    && input
+                        .output
+                        .samples()
+                        .is_some_and(|schema| schema.eval_grid.is_none())
+        )
+    }
+    let mut node = node;
+    loop {
+        match &node.expr {
+            NativeExpr::Instant { input, op } => {
+                return op.value != InstantValue::InfoTimestamp && raw_source(input);
+            }
+            NativeExpr::Window { input, op } if op.input_grid.is_none() => {
+                return raw_source(input);
+            }
+            NativeExpr::Map { op, .. } if !op.ops.iter().all(|op| matches!(op, MapOp::Math(_))) => {
+                return false;
+            }
+            _ => {}
+        }
+        let Some((_, input)) = pointwise_input(&node.expr, |_, child| child.is_data_free()) else {
+            return false;
+        };
+        node = input;
+    }
+}
+
+/// Whether `node` is a fixed-`k` `topk` or `bottomk` over a directly placeable per-series input of
+/// one raw source.
+///
+/// The shape carries no field kind or routing proof, so the planner also checks the source's
+/// complete-series route, the statement's kind and the key safety of any label drop before placing
+/// it. Commuting it needs the paired global ranking proved by [`paired_candidate_ranking`].
+pub fn isolated_candidate_ranking(node: &NativeNode) -> bool {
+    if !candidate_ranking(node) {
+        return false;
+    }
+    let NativeExpr::Vector { input, .. } = &node.expr else {
+        return false;
+    };
+    direct_series_input(input)
+}
+
+/// Whether `final_node` is the global ranking of the isolated candidate `candidate`.
+///
+/// The candidate's evaluated frame must be the only source `final_node` reads, and the ranking
+/// consuming it must read that frame directly with the candidate's own fixed `topk` or `bottomk`
+/// and publish the candidate's output. Operations above that ranking, such as a `sum` over it, may
+/// stay in the same frontend tree. Expression shape or output format alone does not establish this
+/// pairing.
+pub fn paired_candidate_ranking(candidate: &NativeNode, final_node: &NativeNode) -> bool {
+    if !isolated_candidate_ranking(candidate) {
+        return false;
+    }
+    let NativeExpr::Vector {
+        op: candidate_op, ..
+    } = &candidate.expr
+    else {
+        return false;
+    };
+    let inputs = final_node.inputs();
+    let [bound] = inputs.as_slice() else {
+        return false;
+    };
+    if bound.source_index != 0 || bound.output != candidate.output {
+        return false;
+    }
+    final_node.any(&|node| {
+        matches!(
+            &node.expr,
+            NativeExpr::Vector { input, op }
+                if op == candidate_op
+                    && node.output == candidate.output
+                    && matches!(
+                        &input.expr,
+                        NativeExpr::Input(bound)
+                            if bound.source_index == 0 && bound.output == candidate.output
+                    )
+        )
+    })
+}
+
 /// Whether `node` reads the whole input vector at a point rather than one series at a time.
 ///
 /// Aggregates, vector-vector binaries, sets, `info`, vector operations, `scalar()`, per-point
-/// `topk`/histogram functions and `Merge` do; so does a window over an input that may hand over
-/// fragments of one label set. A region-side placement and the native route's admission both ask
-/// this and must agree, so it passes no source facts to [`unifies_its_own_contributions`].
+/// `topk`/histogram/aggregate/window operations and `Merge` do; so does a window over an input
+/// that may hand over fragments of one label set. A per-point window is included even when its
+/// parameter reads no data: that placement keeps a dynamic φ above the regions. A region-side
+/// placement and the native route's admission both ask this and must agree, so it passes no
+/// source facts to [`unifies_its_own_contributions`].
 pub fn reads_across_series(node: &NativeNode) -> bool {
     match &node.expr {
         NativeExpr::Input(_) | NativeExpr::Scalar(_) | NativeExpr::EvalTime { .. } => false,
@@ -1590,7 +1665,9 @@ pub fn reads_across_series(node: &NativeNode) -> bool {
                 true
             }
         }
-        NativeExpr::ParameterizedTopK { .. } | NativeExpr::ParameterizedHistogram { .. } => true,
+        NativeExpr::ParameterizedTopK { .. }
+        | NativeExpr::ParameterizedHistogram { .. }
+        | NativeExpr::ParameterizedWindow { .. } => true,
         NativeExpr::Aggregate { .. }
         | NativeExpr::ParameterizedAggregate { .. }
         | NativeExpr::Vector { .. }
@@ -1697,6 +1774,20 @@ fn native_node_supported_within_stack(node: &NativeNode) -> bool {
             native_node_supported(input)
                 && window_modifier_supported(input, op)
                 && window_fold_offset_fits(op)
+        }
+        NativeExpr::ParameterizedWindow {
+            input,
+            op,
+            parameter,
+        } => {
+            native_node_supported(input)
+                && window_modifier_supported(input, op)
+                && window_fold_offset_fits(op)
+                // Only a fold that reads a parameter per point is bound this way, and a literal
+                // hands over no chunk to read one from.
+                && matches!(op.function, RangeFunction::QuantileOverTime(_))
+                && !matches!(parameter.expr, NativeExpr::Scalar(_))
+                && native_node_supported(parameter)
         }
         NativeExpr::ParameterizedMap {
             input, parameters, ..
@@ -1940,31 +2031,31 @@ impl NativeNode {
                 let (_, input_grid) = ensure_evaluated(&input.output, "a merge")?;
                 ensure_vector_of(self, input, input_grid, "a merge")?;
             }
-            NativeExpr::Window { input, op } => {
-                input.validate()?;
-                let NativeType::Samples(schema) = &input.output else {
-                    return Err(invalid(&format!(
-                        "a window consumes samples, not {}",
-                        input.output.describe()
-                    )));
-                };
-                if op.window.range_ms <= 0 {
+            NativeExpr::Window { input, op } => validate_window(self, input, op)?,
+            NativeExpr::ParameterizedWindow {
+                input,
+                op,
+                parameter,
+            } => {
+                validate_window(self, input, op)?;
+                if !matches!(op.function, RangeFunction::QuantileOverTime(_)) {
                     return Err(invalid(
-                        "a window reads an empty range: its range must be positive",
+                        "a parameterized window folds a function that reads no parameter",
                     ));
                 }
-                ensure_not_interleaved(input)?;
-                // That a subquery's input grid covers the read range is the compiler's to ensure.
-                match (op.input_grid.as_ref(), schema.eval_grid.as_ref()) {
-                    (None, None) => {}
-                    (Some(bound), Some(actual)) if bound.spec() == actual.spec() => {}
-                    _ => {
-                        return Err(invalid(
-                            "a window's declared input grid is not the input's grid",
-                        ));
-                    }
+                // φ is read off the parameter's chunks, and a literal hands over none; the compiler
+                // binds a constant φ on the `Window` instead.
+                if matches!(parameter.expr, NativeExpr::Scalar(_)) {
+                    return Err(invalid(
+                        "a parameterized window reads a parameter node that hands over a scalar \
+                         series, not a literal",
+                    ));
                 }
-                ensure_vector_of(self, input, &op.output_grid, "a window")?;
+                ensure_scalar_parameters(
+                    std::slice::from_ref(parameter.as_ref()),
+                    &op.output_grid,
+                    "a window parameter",
+                )?;
             }
             NativeExpr::Map { input, op } => {
                 input.validate()?;
@@ -2270,12 +2361,6 @@ impl NativeNode {
     }
 }
 
-/// Whether a scalar broadcast drops the metric name; mirrors `BroadcastRuntime::drops_labels` in
-/// [`execute`](crate::native::execute).
-fn broadcast_drops_labels(matching: &BinaryMatching) -> bool {
-    !matching.op.is_comparison() || matching.return_bool
-}
-
 /// Whether `node` hands over one series per canonical label set.
 ///
 /// - `Some(true)`: one series per label set; a consumer collects nothing.
@@ -2315,7 +2400,7 @@ pub fn unifies_its_own_contributions(
         // Over a boundary the window folds each fragment on its own, so its output may alias.
         // Otherwise its input is unified or collected through `MergeInput`, so only a
         // name-dropping function can make two series collide.
-        NativeExpr::Window { input, op } => {
+        NativeExpr::Window { input, op } | NativeExpr::ParameterizedWindow { input, op, .. } => {
             let child = unifies_its_own_contributions(input, source_tags, source_metrics);
             if child.is_none() {
                 Some(false)
@@ -2348,7 +2433,7 @@ pub fn unifies_its_own_contributions(
             if evaluated_vector(&left.output).is_some() && evaluated_vector(&right.output).is_some()
             {
                 Some(true)
-            } else if broadcast_drops_labels(matching) {
+            } else if matching.drops_metric_name() {
                 Some(false)
             } else {
                 // A filtering comparison answers for the side that carries series, picked as
@@ -2418,6 +2503,35 @@ fn ensure_vector_of(
 
 fn is_scalar_on(ty: &NativeType, grid: &EvalGrid) -> bool {
     matches!(ty, NativeType::Scalar(actual) if actual.spec() == grid.spec())
+}
+
+/// Checks the contract a range function's window states about its input and output grids.
+fn validate_window(node: &NativeNode, input: &NativeNode, op: &BoundWindow) -> Result<()> {
+    input.validate()?;
+    let NativeType::Samples(schema) = &input.output else {
+        return Err(invalid(&format!(
+            "a window consumes samples, not {}",
+            input.output.describe()
+        )));
+    };
+    if op.window.range_ms <= 0 {
+        return Err(invalid(
+            "a window reads an empty range: its range must be positive",
+        ));
+    }
+    ensure_not_interleaved(input)?;
+    // That a subquery's input grid covers the read range is the compiler's to ensure.
+    match (op.input_grid.as_ref(), schema.eval_grid.as_ref()) {
+        (None, None) => {}
+        (Some(bound), Some(actual)) if bound.spec() == actual.spec() => {}
+        _ => {
+            return Err(invalid(
+                "a window's declared input grid is not the input's grid",
+            ));
+        }
+    }
+    ensure_vector_of(node, input, &op.output_grid, "a window")?;
+    Ok(())
 }
 
 /// Validates each parameter and checks that it is a scalar on `grid`.

@@ -18,6 +18,7 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use arrow::array::{Array, AsArray};
 use arrow::datatypes::{
@@ -27,7 +28,8 @@ use arrow::datatypes::{
 };
 use arrow_schema::{DataType, IntervalUnit};
 use auth::{PermissionTableTarget, PermissionTableTargets, UserProviderRef};
-use axum::extract::{Path, Query, State};
+use axum::extract::rejection::FormRejection;
+use axum::extract::{FromRequest, Path, Query, Request, State};
 use axum::{Extension, Form};
 use catalog::CatalogManagerRef;
 use common_catalog::consts;
@@ -61,7 +63,7 @@ use query::parser::{
 };
 use query::promql::label_values::signed_millis_since_epoch;
 use query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
-use serde::de::{self, MapAccess, Visitor};
+use serde::de::{self, DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use servers_api::error::{
@@ -87,7 +89,8 @@ use crate::http::header::collect_plan_metrics;
 use crate::otlp::metrics::ucum_to_openmetrics_unit;
 use crate::prom_store::{FIELD_NAME_LABEL, METRIC_NAME_LABEL, is_database_selection_label};
 use crate::prometheus_handler::{
-    ParsedPromQuery, PrometheusHandlerRef, resolve_schema_from_matchers,
+    MetadataPurpose, MetadataQueryResult, MetadataQueryTime, MetadataSelector, ParsedPromQuery,
+    PrometheusHandlerRef, metric_name_matches, resolve_schema_from_matchers,
 };
 
 /// For [ValueType::Vector] result type
@@ -238,6 +241,31 @@ pub struct ExemplarQuery {
     timeout: Option<String>,
 }
 
+/// Like [`axum::Form`], but falls back to `T::default()` when a non-GET/HEAD
+/// request does not carry `Content-Type: application/x-www-form-urlencoded`.
+///
+/// This matches Prometheus's `r.FormValue` behavior so POST requests with
+/// parameters in the URL query string and an empty body (e.g. from vmalert)
+/// succeed instead of returning `415 Unsupported Media Type`.
+#[derive(Debug, Default)]
+pub struct OptionalForm<T>(pub T);
+
+impl<T, S> FromRequest<S> for OptionalForm<T>
+where
+    T: DeserializeOwned + Default,
+    S: Send + Sync,
+{
+    type Rejection = FormRejection;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Form::<T>::from_request(req, state).await {
+            Ok(Form(value)) => Ok(Self(value)),
+            Err(FormRejection::InvalidFormContentType(_)) => Ok(Self(T::default())),
+            Err(err) => Err(err),
+        }
+    }
+}
+
 #[axum_macros::debug_handler]
 #[tracing::instrument(
     skip_all,
@@ -248,7 +276,7 @@ pub async fn query_exemplars(
     State(handler): State<PrometheusHandlerRef>,
     Query(params): Query<ExemplarQuery>,
     Extension(mut ctx): Extension<QueryContext>,
-    Form(form): Form<ExemplarQuery>,
+    OptionalForm(form): OptionalForm<ExemplarQuery>,
 ) -> PrometheusJsonResponse {
     if let Err(error) = select_database(
         &mut ctx,
@@ -335,7 +363,7 @@ pub async fn format_query(
     State(_handler): State<PrometheusHandlerRef>,
     Query(params): Query<InstantQuery>,
     Extension(_query_ctx): Extension<QueryContext>,
-    Form(form_params): Form<InstantQuery>,
+    OptionalForm(form_params): OptionalForm<InstantQuery>,
 ) -> PrometheusJsonResponse {
     let query = params.query.or(form_params.query).unwrap_or_default();
     match promql_parser::parser::parse(&query) {
@@ -480,7 +508,7 @@ pub async fn instant_query(
     State(handler): State<PrometheusHandlerRef>,
     Query(params): Query<InstantQuery>,
     Extension(mut query_ctx): Extension<QueryContext>,
-    Form(form_params): Form<InstantQuery>,
+    OptionalForm(form_params): OptionalForm<InstantQuery>,
 ) -> PrometheusJsonResponse {
     // Extract time from query string, or use current server time if not specified.
     let time = params
@@ -587,7 +615,7 @@ pub async fn range_query(
     State(handler): State<PrometheusHandlerRef>,
     Query(params): Query<RangeQuery>,
     Extension(mut query_ctx): Extension<QueryContext>,
-    Form(form_params): Form<RangeQuery>,
+    OptionalForm(form_params): OptionalForm<RangeQuery>,
 ) -> PrometheusJsonResponse {
     let prom_query = PromQuery {
         query: params.query.or(form_params.query).unwrap_or_default(),
@@ -870,7 +898,7 @@ pub async fn labels_query(
     State(handler): State<PrometheusHandlerRef>,
     Query(params): Query<LabelsQuery>,
     Extension(mut query_ctx): Extension<QueryContext>,
-    Form(form_params): Form<LabelsQuery>,
+    OptionalForm(form_params): OptionalForm<LabelsQuery>,
 ) -> PrometheusJsonResponse {
     if let Err(error) = select_database(
         &mut query_ctx,
@@ -885,21 +913,36 @@ pub async fn labels_query(
     if queries.is_empty() {
         queries = form_params.matches.0;
     }
-    // Only `match[]` reaches the query engine here; listing every tag column of
-    // the schema reads the catalog, so it keeps the route its engine default names.
-    if !queries.is_empty() {
-        request_native_promql(
-            &mut query_ctx,
-            params
-                .experimental_narthex
-                .or(form_params.experimental_narthex),
-        );
-    }
+    request_native_promql(
+        &mut query_ctx,
+        params
+            .experimental_narthex
+            .or(form_params.experimental_narthex),
+    );
     let query_ctx = Arc::new(query_ctx);
 
     let _timer = crate::metrics::METRIC_HTTP_PROMETHEUS_PROMQL_ELAPSED
         .with_label_values(&[query_ctx.get_db_string().as_str(), "labels_query"])
         .start_timer();
+
+    if try_call_return_response!(handler.native_promql_enabled(&query_ctx)) {
+        let selectors = try_call_return_response!(normalize_match_selectors(&queries, &query_ctx));
+        let MetadataQueryResult { values, .. } = try_call_return_response!(
+            query_metadata_batch(
+                &handler,
+                &query_ctx,
+                selectors,
+                MetadataPurpose::Labels,
+                params.start.as_deref().or(form_params.start.as_deref()),
+                params.end.as_deref().or(form_params.end.as_deref()),
+            )
+            .await
+        );
+        let mut labels = values;
+        labels.sort_unstable();
+        labels.dedup();
+        return PrometheusJsonResponse::success(PrometheusResponse::Labels(labels));
+    }
 
     let prom_queries = if queries.is_empty() {
         try_call_return_response!(handler.check_query_permission(&[], &query_ctx).await);
@@ -1926,6 +1969,7 @@ pub struct LabelValueQuery {
     matches: Matches,
     db: Option<String>,
     limit: Option<usize>,
+    experimental_narthex: Option<bool>,
 }
 
 #[axum_macros::debug_handler]
@@ -1949,6 +1993,7 @@ pub async fn label_values_query(
     {
         return PrometheusJsonResponse::error(error.status_code(), error.output_msg());
     }
+    request_native_promql(&mut query_ctx, params.experimental_narthex);
     let query_ctx = Arc::new(query_ctx);
 
     let _timer = crate::metrics::METRIC_HTTP_PROMETHEUS_PROMQL_ELAPSED
@@ -1956,6 +2001,26 @@ pub async fn label_values_query(
         .start_timer();
 
     let matches = params.matches.0;
+    if try_call_return_response!(handler.native_promql_enabled(&query_ctx)) {
+        let selectors = try_call_return_response!(normalize_match_selectors(&matches, &query_ctx));
+        let MetadataQueryResult { values, .. } = try_call_return_response!(
+            query_metadata_batch(
+                &handler,
+                &query_ctx,
+                selectors,
+                MetadataPurpose::LabelValues(label_name.clone()),
+                params.start.as_deref(),
+                params.end.as_deref(),
+            )
+            .await
+        );
+        let mut label_values = values;
+        label_values.sort_unstable();
+        label_values.dedup();
+        truncate_results(&mut label_values, params.limit);
+        return PrometheusJsonResponse::success(PrometheusResponse::LabelValues(label_values));
+    }
+
     if label_name == METRIC_NAME_LABEL {
         try_call_return_response!(handler.check_query_permission(&[], &query_ctx).await);
         let exact_metric_names = matches
@@ -2119,6 +2184,189 @@ fn truncate_results(label_values: &mut Vec<String>, limit: Option<usize>) {
     }
 }
 
+fn series_labels_with_metric(
+    metric: &str,
+    labels: BTreeMap<String, String>,
+) -> HashMap<Column, String> {
+    let mut series = labels
+        .into_iter()
+        .map(|(name, value)| (Column::from(name.as_str()), value))
+        .collect::<HashMap<_, _>>();
+    series.insert(Column::from(METRIC_NAME_LABEL), metric.to_string());
+    series
+}
+
+fn deduplicate_series(series: &mut Vec<HashMap<Column, String>>) {
+    let mut seen = HashSet::new();
+    series.retain(|labels| {
+        let mut key = labels
+            .iter()
+            .map(|(column, value)| (column.0.as_ref().clone(), value.clone()))
+            .collect::<Vec<_>>();
+        key.sort_unstable();
+        seen.insert(key)
+    });
+}
+
+fn parse_optional_promql_timestamp(timestamp: Option<&str>) -> Result<Option<SystemTime>> {
+    timestamp
+        .map(|timestamp| {
+            QueryLanguageParser::parse_promql_timestamp(timestamp).with_context(|_| {
+                ParseTimestampSnafu {
+                    timestamp: timestamp.to_string(),
+                }
+            })
+        })
+        .transpose()
+}
+
+#[derive(Debug, Clone, Default)]
+struct MetadataSelectorGroup {
+    name_matchers: Vec<Matcher>,
+    matchers: Vec<Matcher>,
+}
+
+fn selector_groups(selector: VectorSelector) -> Result<Vec<MetadataSelectorGroup>> {
+    ensure!(
+        selector.offset.is_none(),
+        InvalidQuerySnafu {
+            reason: "offset modifier is not supported".to_string(),
+        }
+    );
+    ensure!(
+        selector.at.is_none(),
+        InvalidQuerySnafu {
+            reason: "@ modifier is not supported".to_string(),
+        }
+    );
+
+    let name_matcher = selector
+        .name
+        .map(|name| Matcher::new(MatchOp::Equal, METRIC_NAME, &name));
+    let Matchers {
+        matchers,
+        or_matchers,
+    } = selector.matchers;
+    ensure!(
+        or_matchers.is_empty() || matchers.is_empty(),
+        InvalidQuerySnafu {
+            reason: "unsupported selector matcher shape".to_string(),
+        }
+    );
+    let groups = if or_matchers.is_empty() {
+        vec![matchers]
+    } else {
+        or_matchers
+    };
+
+    groups
+        .into_iter()
+        .map(|mut matchers| {
+            if let Some(name_matcher) = &name_matcher {
+                matchers.push(name_matcher.clone());
+            }
+            ensure!(
+                !matchers
+                    .iter()
+                    .any(|matcher| matcher.name == FIELD_NAME_LABEL),
+                InvalidQuerySnafu {
+                    reason: "__field__ matcher is not supported".to_string(),
+                }
+            );
+            let (name_matchers, matchers) = matchers
+                .into_iter()
+                .partition(|matcher| matcher.name == METRIC_NAME);
+            Ok(MetadataSelectorGroup {
+                name_matchers,
+                matchers,
+            })
+        })
+        .collect()
+}
+
+fn exact_metric_name(name_matchers: &[Matcher]) -> Result<Option<String>> {
+    let mut exact = None;
+    for matcher in name_matchers {
+        if matcher.op != MatchOp::Equal || matcher.value.is_empty() {
+            continue;
+        }
+        if let Some(existing) = &exact
+            && existing != &matcher.value
+        {
+            return InvalidQuerySnafu {
+                reason: "conflicting metric name matchers".to_string(),
+            }
+            .fail();
+        }
+        exact = Some(matcher.value.clone());
+    }
+    Ok(exact)
+}
+
+fn normalize_match_selectors(
+    queries: &[String],
+    query_ctx: &QueryContext,
+) -> Result<Vec<MetadataSelector>> {
+    let mut selectors = Vec::new();
+    if queries.is_empty() {
+        selectors.push(MetadataSelector {
+            schema: query_ctx.current_schema(),
+            name_matchers: Vec::new(),
+            matchers: Vec::new(),
+            exact_metric: None,
+        });
+        return Ok(selectors);
+    }
+    for query in queries {
+        normalize_match_selector(query, query_ctx, &mut selectors)?;
+    }
+    Ok(selectors)
+}
+
+fn normalize_match_selector(
+    query: &str,
+    query_ctx: &QueryContext,
+    selectors: &mut Vec<MetadataSelector>,
+) -> Result<()> {
+    let expr = promql_parser::parser::parse(query)
+        .map_err(|reason| InvalidQuerySnafu { reason }.build())?;
+    let PromqlExpr::VectorSelector(selector) = expr else {
+        return InvalidQuerySnafu {
+            reason: "expected vector selector".to_string(),
+        }
+        .fail();
+    };
+    for group in selector_groups(selector)? {
+        let schema = resolve_schema_from_matchers(&group.matchers)?
+            .unwrap_or_else(|| query_ctx.current_schema());
+        let exact_metric = exact_metric_name(&group.name_matchers)?;
+        selectors.push(MetadataSelector {
+            schema,
+            name_matchers: group.name_matchers,
+            matchers: group.matchers,
+            exact_metric,
+        });
+    }
+    Ok(())
+}
+
+async fn query_metadata_batch(
+    handler: &PrometheusHandlerRef,
+    query_ctx: &QueryContextRef,
+    selectors: Vec<MetadataSelector>,
+    purpose: MetadataPurpose,
+    start: Option<&str>,
+    end: Option<&str>,
+) -> Result<MetadataQueryResult> {
+    let time = MetadataQueryTime {
+        start: parse_optional_promql_timestamp(start)?,
+        end: parse_optional_promql_timestamp(end)?,
+    };
+    handler
+        .query_metadata(selectors, purpose, time, query_ctx)
+        .await
+}
+
 /// Take metric name from the [VectorSelector].
 /// It takes the name in the selector or removes the name matcher.
 fn take_metric_name(selector: &mut VectorSelector) -> Option<String> {
@@ -2154,21 +2402,6 @@ fn take_metric_name_matchers(selector: &mut VectorSelector) -> Vec<Matcher> {
     taken.extend(name_matchers);
 
     taken
-}
-
-/// Whether a metric name satisfies every `__name__` matcher of one selector.
-///
-/// Negated matchers are honoured here, unlike in [`retrieve_table_names`] where
-/// they keep every table so the caller authorizes the full candidate set: the
-/// names reaching this point are already narrowed by the data, so filtering them
-/// can only remove names, never widen what a caller gets to see.
-fn metric_name_matches(table_name: &str, matchers: &[Matcher]) -> bool {
-    matchers.iter().all(|matcher| match &matcher.op {
-        MatchOp::Equal => table_name == matcher.value,
-        MatchOp::NotEqual => table_name != matcher.value,
-        MatchOp::Re(re) => re.is_match(table_name),
-        MatchOp::NotRe(re) => !re.is_match(table_name),
-    })
 }
 
 /// Whether a matcher constrains an ordinary label. The others name the metric,
@@ -2606,7 +2839,7 @@ pub async fn series_query(
     State(handler): State<PrometheusHandlerRef>,
     Query(params): Query<SeriesQuery>,
     Extension(mut query_ctx): Extension<QueryContext>,
-    Form(form_params): Form<SeriesQuery>,
+    OptionalForm(form_params): OptionalForm<SeriesQuery>,
 ) -> PrometheusJsonResponse {
     let mut queries: Vec<String> = params.matches.0;
     if queries.is_empty() {
@@ -2618,15 +2851,6 @@ pub async fn series_query(
             "match[] parameter is required",
         );
     }
-    let start = params
-        .start
-        .or(form_params.start)
-        .unwrap_or_else(yesterday_rfc3339);
-    let end = params
-        .end
-        .or(form_params.end)
-        .unwrap_or_else(current_time_rfc3339);
-    let lookback = lookback_or_default(params.lookback.or(form_params.lookback));
 
     // update catalog and schema in query context if necessary
     if let Err(error) = select_database(
@@ -2649,6 +2873,37 @@ pub async fn series_query(
     let _timer = crate::metrics::METRIC_HTTP_PROMETHEUS_PROMQL_ELAPSED
         .with_label_values(&[query_ctx.get_db_string().as_str(), "series_query"])
         .start_timer();
+
+    if try_call_return_response!(handler.native_promql_enabled(&query_ctx)) {
+        let selectors = try_call_return_response!(normalize_match_selectors(&queries, &query_ctx));
+        let MetadataQueryResult { series, .. } = try_call_return_response!(
+            query_metadata_batch(
+                &handler,
+                &query_ctx,
+                selectors,
+                MetadataPurpose::Series,
+                params.start.as_deref().or(form_params.start.as_deref()),
+                params.end.as_deref().or(form_params.end.as_deref()),
+            )
+            .await
+        );
+        let mut series = series
+            .into_iter()
+            .map(|(metric, labels)| series_labels_with_metric(&metric, labels))
+            .collect::<Vec<_>>();
+        deduplicate_series(&mut series);
+        return PrometheusJsonResponse::success(PrometheusResponse::Series(series));
+    }
+
+    let start = params
+        .start
+        .or(form_params.start)
+        .unwrap_or_else(yesterday_rfc3339);
+    let end = params
+        .end
+        .or(form_params.end)
+        .unwrap_or_else(current_time_rfc3339);
+    let lookback = lookback_or_default(params.lookback.or(form_params.lookback));
 
     let prom_queries = queries
         .into_iter()
@@ -2739,6 +2994,20 @@ pub async fn series_query(
             .await
         );
     }
+    // The range query returns a row per step for each series, and several `match[]` can select
+    // the same series. Prometheus lists each series once; sorting by labels keeps the order stable.
+    let mut unique_series = series
+        .into_iter()
+        .map(|labels| {
+            let mut labels = labels.into_iter().collect::<Vec<_>>();
+            labels.sort_unstable();
+            labels
+        })
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    unique_series.sort_unstable();
+    let series = unique_series.into_iter().map(HashMap::from_iter).collect();
     let merge_map = merge_map
         .into_iter()
         .map(|(k, v)| (k, Value::from(v)))
@@ -2763,7 +3032,7 @@ pub async fn parse_query(
     State(_handler): State<PrometheusHandlerRef>,
     Query(params): Query<ParseQuery>,
     Extension(_query_ctx): Extension<QueryContext>,
-    Form(form_params): Form<ParseQuery>,
+    OptionalForm(form_params): OptionalForm<ParseQuery>,
 ) -> PrometheusJsonResponse {
     if let Some(query) = params.query.or(form_params.query) {
         let ast = try_call_return_response!(
@@ -2827,6 +3096,8 @@ mod tests {
         ordered_outputs: Mutex<Vec<bool>>,
         /// Whether each executed query asked the rollup cache to stay out of it.
         nocache: Mutex<Vec<bool>>,
+        /// `host` values every executed query returns, one row each; `None` is a NULL tag.
+        series_hosts: Vec<Option<&'static str>>,
     }
 
     #[async_trait::async_trait]
@@ -2875,7 +3146,22 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(query.query().query.clone());
-            Ok(Output::new_with_record_batches(RecordBatches::empty()))
+            if self.series_hosts.is_empty() {
+                return Ok(Output::new_with_record_batches(RecordBatches::empty()));
+            }
+            let schema = Arc::new(Schema::new(vec![ColumnSchema::new(
+                "host",
+                ConcreteDataType::string_datatype(),
+                true,
+            )]));
+            let batch = RecordBatch::new(
+                schema.clone(),
+                vec![Arc::new(StringVector::from(self.series_hosts.clone())) as _],
+            )
+            .context(CollectRecordbatchSnafu)?;
+            Ok(Output::new_with_record_batches(
+                RecordBatches::try_new(schema, vec![batch]).context(CollectRecordbatchSnafu)?,
+            ))
         }
 
         async fn check_query_permission(
@@ -2992,7 +3278,6 @@ mod tests {
                 .collect()
         }
     }
-
     fn permission_denied_response() -> PrometheusJsonResponse {
         let result: auth::error::Result<()> = auth::error::PermissionDeniedSnafu.fail();
         try_call_return_response!(result);
@@ -3081,6 +3366,7 @@ mod tests {
                     permission_batches: Mutex::new(Vec::new()),
                     ordered_outputs: Mutex::new(Vec::new()),
                     nocache: Mutex::new(Vec::new()),
+                    series_hosts: Vec::new(),
                 });
                 let app = axum::Router::new()
                     .route(
@@ -3212,6 +3498,7 @@ mod tests {
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         });
         let server = crate::http::HttpServerBuilder::new(crate::http::HttpOptions::default())
             .with_prometheus_handler(handler.clone())
@@ -3326,6 +3613,7 @@ mod tests {
                 permission_batches: Mutex::new(Vec::new()),
                 ordered_outputs: Mutex::new(Vec::new()),
                 nocache: Mutex::new(Vec::new()),
+                series_hosts: Vec::new(),
             });
             let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
             if !explicit {
@@ -3342,7 +3630,7 @@ mod tests {
                     ..Default::default()
                 }),
                 Extension(ctx),
-                Form(ExemplarQuery::default()),
+                OptionalForm(ExemplarQuery::default()),
             )
             .await;
             assert_eq!(response.status_code, Some(StatusCode::Cancelled));
@@ -3364,6 +3652,7 @@ mod tests {
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         });
         let state: PrometheusHandlerRef = handler.clone();
 
@@ -3389,7 +3678,7 @@ mod tests {
                     DEFAULT_CATALOG_NAME,
                     DEFAULT_SCHEMA_NAME,
                 )),
-                Form(RangeQuery {
+                OptionalForm(RangeQuery {
                     query: Some("sort(vector(1))".to_string()),
                     start: Some("0".to_string()),
                     end: Some("1".to_string()),
@@ -3564,7 +3853,7 @@ mod tests {
                     ..Default::default()
                 }),
                 Extension(query_ctx()),
-                Form(LabelsQuery {
+                OptionalForm(LabelsQuery {
                     experimental_narthex: form,
                     ..Default::default()
                 }),
@@ -3591,7 +3880,7 @@ mod tests {
                     ..Default::default()
                 }),
                 Extension(query_ctx()),
-                Form(SeriesQuery {
+                OptionalForm(SeriesQuery {
                     experimental_narthex: form,
                     ..Default::default()
                 }),
@@ -3617,8 +3906,7 @@ mod tests {
         let mut query_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
         query_ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "true");
 
-        // Only `match[]` reads the option, so an explicit `false` here keeps the
-        // hint and enumerates labels without running a query.
+        // An explicit `false` overrides the hint even without `match[]`.
         let response = labels_query(
             None,
             State(handler.clone() as PrometheusHandlerRef),
@@ -3627,7 +3915,7 @@ mod tests {
                 ..Default::default()
             }),
             Extension(query_ctx),
-            Form(LabelsQuery {
+            OptionalForm(LabelsQuery {
                 experimental_narthex: Some(false),
                 ..Default::default()
             }),
@@ -3638,7 +3926,7 @@ mod tests {
         assert_eq!("success", response.status);
         assert!(handler.executed.lock().unwrap().is_empty());
         assert_eq!(
-            vec![Some("true".to_string())],
+            vec![Some("false".to_string())],
             *handler.checked.lock().unwrap()
         );
     }
@@ -3657,6 +3945,7 @@ mod tests {
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         });
         let state: PrometheusHandlerRef = handler.clone();
         instant_query(
@@ -3671,7 +3960,7 @@ mod tests {
                 DEFAULT_CATALOG_NAME,
                 DEFAULT_SCHEMA_NAME,
             )),
-            Form(InstantQuery::default()),
+            OptionalForm(InstantQuery::default()),
         )
         .await;
 
@@ -3691,7 +3980,7 @@ mod tests {
                     DEFAULT_CATALOG_NAME,
                     DEFAULT_SCHEMA_NAME,
                 )),
-                Form(RangeQuery::default()),
+                OptionalForm(RangeQuery::default()),
             )
             .await;
         }
@@ -3717,6 +4006,7 @@ mod tests {
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         });
         let response = range_query(
             None,
@@ -3732,7 +4022,7 @@ mod tests {
                 DEFAULT_CATALOG_NAME,
                 DEFAULT_SCHEMA_NAME,
             )),
-            Form(RangeQuery::default()),
+            OptionalForm(RangeQuery::default()),
         )
         .await;
 
@@ -3759,6 +4049,7 @@ mod tests {
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         })
     }
 
@@ -3779,7 +4070,7 @@ mod tests {
                 DEFAULT_CATALOG_NAME,
                 DEFAULT_SCHEMA_NAME,
             )),
-            Form(InstantQuery::default()),
+            OptionalForm(InstantQuery::default()),
         )
         .await
     }
@@ -3870,7 +4161,7 @@ mod tests {
                 DEFAULT_CATALOG_NAME,
                 DEFAULT_SCHEMA_NAME,
             )),
-            Form(RangeQuery::default()),
+            OptionalForm(RangeQuery::default()),
         )
         .await;
 
@@ -3902,6 +4193,7 @@ mod tests {
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         });
         let response = range_query(
             None,
@@ -3917,7 +4209,7 @@ mod tests {
                 DEFAULT_CATALOG_NAME,
                 DEFAULT_SCHEMA_NAME,
             )),
-            Form(RangeQuery::default()),
+            OptionalForm(RangeQuery::default()),
         )
         .await;
 
@@ -3948,6 +4240,7 @@ mod tests {
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         })
     }
 
@@ -3973,7 +4266,7 @@ mod tests {
                 DEFAULT_CATALOG_NAME,
                 DEFAULT_SCHEMA_NAME,
             )),
-            Form(RangeQuery::default()),
+            OptionalForm(RangeQuery::default()),
         )
         .await;
         let queries = handler.queries.lock().unwrap().clone();
@@ -3999,7 +4292,7 @@ mod tests {
                 DEFAULT_CATALOG_NAME,
                 DEFAULT_SCHEMA_NAME,
             )),
-            Form(InstantQuery::default()),
+            OptionalForm(InstantQuery::default()),
         )
         .await;
         let queries = handler.queries.lock().unwrap().clone();
@@ -4209,6 +4502,7 @@ mod tests {
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         });
         let query_ctx = QueryContext::with("promql_timer_test", "parse_error");
         let db = query_ctx.get_db_string();
@@ -4224,7 +4518,7 @@ mod tests {
                 ..Default::default()
             }),
             Extension(query_ctx),
-            Form(InstantQuery::default()),
+            OptionalForm(InstantQuery::default()),
         )
         .await;
         assert_eq!(Some(StatusCode::InvalidArguments), response.status_code);
@@ -4244,7 +4538,7 @@ mod tests {
                 ..Default::default()
             }),
             Extension(QueryContext::with("promql_timer_test", "parse_error")),
-            Form(RangeQuery::default()),
+            OptionalForm(RangeQuery::default()),
         )
         .await;
         assert_eq!(Some(StatusCode::InvalidArguments), response.status_code);
@@ -4264,6 +4558,7 @@ mod tests {
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         })
     }
 
@@ -4419,6 +4714,7 @@ mod tests {
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         })
     }
 
@@ -4519,6 +4815,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn database_label_values_keep_the_special_aliases() {
+        let handler = metadata_test_handler(MemoryCatalogManager::with_default_setup());
+        let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+        for alias in ["__schema__", "__database__", "x_greptime_database"] {
+            let response = label_values_query(
+                None,
+                State(handler.clone()),
+                Path(alias.to_string()),
+                Extension(ctx.fork()),
+                Query(LabelValueQuery::default()),
+            )
+            .await;
+            assert_eq!(None, response.status_code, "{alias}: {:?}", response.error);
+            let PrometheusResponse::LabelValues(schemas) = response.data else {
+                panic!("expected label values for {alias}");
+            };
+            assert!(
+                schemas.contains(&DEFAULT_SCHEMA_NAME.to_string()),
+                "{alias}: {schemas:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn empty_match_still_enumerates_every_metric() {
         let handler = label_values_handler(Vec::new());
         let values = query_metric_name_values(handler, Vec::new()).await;
@@ -4564,6 +4884,7 @@ mod tests {
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         });
         let state: PrometheusHandlerRef = handler.clone();
         let query_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
@@ -4576,7 +4897,7 @@ mod tests {
                 ..Default::default()
             }),
             Extension(query_ctx),
-            Form(SeriesQuery::default()),
+            OptionalForm(SeriesQuery::default()),
         )
         .await;
 
@@ -4609,6 +4930,78 @@ mod tests {
             .collect_vec();
         targets.sort_unstable();
         assert_eq!(vec!["cpu_system", "cpu_user"], targets);
+    }
+
+    #[tokio::test]
+    async fn test_series_query_lists_each_series_once() {
+        let table_info = prometheus_metric_table_info(1025, "http_requests_total");
+        let handler: PrometheusHandlerRef = Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
+            catalog_manager: MemoryCatalogManager::new_with_table(EmptyTable::from_table_info(
+                &table_info,
+            )),
+            deny_operation: false,
+            denied_table: None,
+            metric_names: Vec::new(),
+            label_metric_names: Vec::new(),
+            label_lookups: Mutex::new(Vec::new()),
+            queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
+            ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
+            // One row per evaluation step: `b` at one step, `a` at three. A NULL `host` and the
+            // string `"Null"` are different series.
+            series_hosts: vec![
+                Some("a"),
+                Some("b"),
+                Some("a"),
+                Some("a"),
+                None,
+                Some("Null"),
+            ],
+        });
+        let response = series_query(
+            None,
+            State(handler),
+            Query(SeriesQuery {
+                matches: Matches(vec![
+                    "http_requests_total".to_string(),
+                    r#"http_requests_total{host=~"a|b"}"#.to_string(),
+                ]),
+                ..Default::default()
+            }),
+            Extension(QueryContext::with(
+                DEFAULT_CATALOG_NAME,
+                DEFAULT_SCHEMA_NAME,
+            )),
+            OptionalForm(SeriesQuery::default()),
+        )
+        .await;
+
+        assert!(
+            response.status_code.is_none(),
+            "status={:?}, error={:?}",
+            response.status_code,
+            response.error
+        );
+        let PrometheusResponse::Series(series) = response.data else {
+            panic!("expected series response");
+        };
+        let series_of = |host: &str| {
+            HashMap::from([
+                (Column::from("__name__"), "http_requests_total".to_string()),
+                (Column::from("host"), host.to_string()),
+            ])
+        };
+        assert_eq!(
+            series,
+            vec![
+                HashMap::from([(Column::from("__name__"), "http_requests_total".to_string())]),
+                series_of("Null"),
+                series_of("a"),
+                series_of("b"),
+            ]
+        );
     }
 
     #[test]
@@ -5310,6 +5703,7 @@ mod tests {
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         });
         let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
         let response = labels_query(
@@ -5317,7 +5711,7 @@ mod tests {
             State(handler.clone()),
             Query(LabelsQuery::default()),
             Extension(ctx.fork()),
-            Form(LabelsQuery::default()),
+            OptionalForm(LabelsQuery::default()),
         )
         .await;
         assert_eq!(None, response.status_code, "{:?}", response.error);
@@ -5521,6 +5915,203 @@ mod tests {
             ),
             static_promql_targets(&expr, &QueryContext::arc()).unwrap()
         );
+    }
+
+    #[test]
+    fn test_normalize_match_selectors_use_promql_schema_selectors() {
+        let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+        for alias in ["__database__", "__schema__"] {
+            let query = format!(r#"{{__name__="cpu",{alias}="private"}}"#);
+            let selectors = normalize_match_selectors(&[query], &ctx).unwrap();
+            assert_eq!(selectors.len(), 1);
+            assert_eq!(selectors[0].schema, "private");
+            assert!(selectors[0].matchers.iter().any(|matcher| {
+                matcher.name == alias && matcher.op == MatchOp::Equal && matcher.value == "private"
+            }));
+        }
+
+        let query = r#"{__name__="cpu",x_greptime_database="private"}"#.to_string();
+        let selectors = normalize_match_selectors(&[query], &ctx).unwrap();
+        assert_eq!(selectors.len(), 1);
+        assert_eq!(selectors[0].schema, DEFAULT_SCHEMA_NAME);
+        assert!(selectors[0].matchers.iter().any(|matcher| {
+            matcher.name == "x_greptime_database"
+                && matcher.op == MatchOp::Equal
+                && matcher.value == "private"
+        }));
+
+        for (query, expected) in [
+            (
+                r#"cpu{__database__="private",__schema__="public"}"#,
+                DEFAULT_SCHEMA_NAME,
+            ),
+            (
+                r#"cpu{__schema__="public",__database__="private"}"#,
+                "private",
+            ),
+            (
+                r#"cpu{x_greptime_database="private",__database__="public"}"#,
+                DEFAULT_SCHEMA_NAME,
+            ),
+            (
+                r#"cpu{__schema__="private",x_greptime_database="public"}"#,
+                "private",
+            ),
+        ] {
+            assert_eq!(
+                normalize_match_selectors(&[query.to_string()], &ctx).unwrap()[0].schema,
+                expected,
+                "{query}"
+            );
+        }
+
+        for (query, expected_op, expected_value) in [
+            (
+                r#"cpu{x_greptime_database!="private"}"#,
+                MatchOp::NotEqual,
+                "private",
+            ),
+            (r#"cpu{x_greptime_database=""}"#, MatchOp::Equal, ""),
+        ] {
+            let selectors = normalize_match_selectors(&[query.to_string()], &ctx).unwrap();
+            assert_eq!(selectors[0].schema, DEFAULT_SCHEMA_NAME, "{query}");
+            assert!(
+                selectors[0].matchers.iter().any(|matcher| {
+                    matcher.name == "x_greptime_database"
+                        && matcher.op == expected_op
+                        && matcher.value == expected_value
+                }),
+                "{query}"
+            );
+        }
+
+        for query in [
+            r#"cpu{__database__!="private"}"#,
+            r#"cpu{__database__=""}"#,
+            r#"cpu{__database__=~"private"}"#,
+            r#"cpu{__schema__=""}"#,
+        ] {
+            assert!(
+                normalize_match_selectors(&[query.to_string()], &ctx).is_err(),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_normalize_match_selectors_expand_named_or_branches() {
+        let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+        let selectors =
+            normalize_match_selectors(&[r#"foo{a="1" or b="2"}"#.to_string()], &ctx).unwrap();
+
+        assert_eq!(selectors.len(), 2);
+        for (selector, (label, value)) in selectors.iter().zip([("a", "1"), ("b", "2")]) {
+            assert_eq!(selector.schema, DEFAULT_SCHEMA_NAME);
+            assert_eq!(selector.exact_metric.as_deref(), Some("foo"));
+            assert_eq!(
+                selector.name_matchers,
+                vec![Matcher::new(MatchOp::Equal, METRIC_NAME, "foo")]
+            );
+            assert_eq!(
+                selector.matchers,
+                vec![Matcher::new(MatchOp::Equal, label, value)]
+            );
+        }
+
+        let selectors =
+            normalize_match_selectors(&[r#"foo{pod="p" or host=""}"#.to_string()], &ctx).unwrap();
+        assert_eq!(selectors.len(), 2);
+        assert!(
+            selectors
+                .iter()
+                .all(|selector| selector.exact_metric.as_deref() == Some("foo"))
+        );
+        assert_eq!(
+            selectors[1].matchers,
+            vec![Matcher::new(MatchOp::Equal, "host", "")]
+        );
+    }
+
+    #[test]
+    fn test_normalize_match_selectors_keep_branch_name_matchers() {
+        let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+
+        let selectors =
+            normalize_match_selectors(&[r#"{__name__="a" or __name__="b"}"#.to_string()], &ctx)
+                .unwrap();
+        assert_eq!(selectors.len(), 2);
+        for (selector, metric) in selectors.iter().zip(["a", "b"]) {
+            assert_eq!(selector.exact_metric.as_deref(), Some(metric));
+            assert_eq!(
+                selector.name_matchers,
+                vec![Matcher::new(MatchOp::Equal, METRIC_NAME, metric)]
+            );
+            assert!(selector.matchers.is_empty());
+        }
+
+        let selectors =
+            normalize_match_selectors(&[r#"{__name__=~"cpu.*" or job="api"}"#.to_string()], &ctx)
+                .unwrap();
+        assert_eq!(selectors.len(), 2);
+        assert_eq!(selectors[0].exact_metric, None);
+        assert_eq!(selectors[0].name_matchers.len(), 1);
+        assert_eq!(selectors[0].name_matchers[0].name, METRIC_NAME);
+        assert_eq!(selectors[0].name_matchers[0].value, "cpu.*");
+        assert!(matches!(selectors[0].name_matchers[0].op, MatchOp::Re(_)));
+        assert!(selectors[0].matchers.is_empty());
+        assert!(selectors[1].name_matchers.is_empty());
+        assert_eq!(selectors[1].exact_metric, None);
+        assert_eq!(
+            selectors[1].matchers,
+            vec![Matcher::new(MatchOp::Equal, "job", "api")]
+        );
+    }
+
+    #[test]
+    fn test_normalize_match_selectors_keep_empty_match_or_branches() {
+        let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+
+        let selectors =
+            normalize_match_selectors(&[r#"{job="demo" or pod=~".*"}"#.to_string()], &ctx).unwrap();
+        assert_eq!(selectors.len(), 2);
+        assert!(
+            selectors.iter().all(
+                |selector| selector.exact_metric.is_none() && selector.name_matchers.is_empty()
+            )
+        );
+        assert_eq!(
+            selectors[0].matchers,
+            vec![Matcher::new(MatchOp::Equal, "job", "demo")]
+        );
+        assert_eq!(selectors[1].matchers.len(), 1);
+        assert_eq!(selectors[1].matchers[0].name, "pod");
+        assert_eq!(selectors[1].matchers[0].value, ".*");
+        assert!(matches!(selectors[1].matchers[0].op, MatchOp::Re(_)));
+
+        let selectors =
+            normalize_match_selectors(&[r#"foo{job="demo" or pod=~".*"}"#.to_string()], &ctx)
+                .unwrap();
+        assert_eq!(selectors.len(), 2);
+        assert!(selectors.iter().all(|selector| {
+            selector.exact_metric.as_deref() == Some("foo")
+                && selector.name_matchers == vec![Matcher::new(MatchOp::Equal, METRIC_NAME, "foo")]
+        }));
+    }
+
+    #[test]
+    fn test_normalize_match_selectors_reject_invalid_or_selectors() {
+        let ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+        for query in [
+            r#"foo{__field__="value" or pod="p"}"#,
+            r#"{__field__="value" or job="api"}"#,
+            r#"foo{a="1" or b="2"} offset 1m"#,
+            r#"foo{a="1" or b="2"} @ 100"#,
+        ] {
+            assert!(
+                normalize_match_selectors(&[query.to_string()], &ctx).is_err(),
+                "{query}"
+            );
+        }
     }
 
     #[test]
@@ -5883,6 +6474,7 @@ mod tests {
                 permission_batches: Mutex::new(Vec::new()),
                 ordered_outputs: Mutex::new(Vec::new()),
                 nocache: Mutex::new(Vec::new()),
+                series_hosts: Vec::new(),
             })),
             Query(MetadataQuery::default()),
             Extension(query_ctx.clone()),
@@ -5902,6 +6494,7 @@ mod tests {
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         });
         let response = metadata_query(
             None,
@@ -5930,5 +6523,88 @@ mod tests {
         )
         .await;
         assert_eq!(Some(StatusCode::PermissionDenied), response.status_code);
+    }
+
+    #[tokio::test]
+    async fn test_post_with_non_form_content_type_uses_query_params() {
+        use axum::http::{Request, StatusCode as HttpStatusCode};
+        use tower::ServiceExt;
+
+        let handler = Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
+            catalog_manager: MemoryCatalogManager::with_default_setup(),
+            deny_operation: false,
+            denied_table: None,
+            metric_names: Vec::new(),
+            label_metric_names: Vec::new(),
+            label_lookups: Mutex::new(Vec::new()),
+            queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
+            ordered_outputs: Mutex::new(Vec::new()),
+            nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
+        });
+        let server = crate::http::HttpServerBuilder::new(crate::http::HttpOptions::default())
+            .with_prometheus_handler(handler.clone())
+            .build();
+        let app = server.build(server.make_app()).unwrap();
+
+        let uris = [
+            "/v1/prometheus/api/v1/query?db=public&query=up",
+            "/v1/prometheus/api/v1/query_range?db=public&query=up&start=0&end=1&step=1",
+            "/v1/prometheus/api/v1/labels?db=public",
+            "/v1/prometheus/api/v1/series?db=public&match[]=up",
+            "/v1/prometheus/api/v1/query_exemplars?db=analytics&query=up&start=0&end=1",
+            "/v1/prometheus/api/v1/format_query?query=up",
+            "/v1/prometheus/api/v1/parse_query?query=up",
+        ];
+
+        for uri in uris {
+            for content_type in [Some("application/json"), None] {
+                let mut builder = Request::builder().method("POST").uri(uri);
+                if let Some(ct) = content_type {
+                    builder = builder.header("content-type", ct);
+                }
+                let response = app
+                    .clone()
+                    .oneshot(builder.body(axum::body::Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    HttpStatusCode::OK,
+                    response.status(),
+                    "POST {uri} with content-type {content_type:?}"
+                );
+            }
+        }
+
+        // Form-urlencoded body still works.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/prometheus/api/v1/format_query")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from("query=up"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(HttpStatusCode::OK, response.status());
+
+        // Malformed form-urlencoded body still returns 422.
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/prometheus/api/v1/query")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from("experimental_narthex=notabool"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(HttpStatusCode::UNPROCESSABLE_ENTITY, response.status());
     }
 }

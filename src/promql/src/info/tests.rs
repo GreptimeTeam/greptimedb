@@ -15,16 +15,16 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use datatypes::series::samples::{FieldSpec, SampleRef, Series, SeriesSchema};
+use datatypes::series::samples::{SampleRef, Series, SeriesSchema};
 use datatypes::series::time::{EvalGrid, GridSpec};
 
 use crate::golden::blocks;
 use crate::grid_series::reference::{
-    Labels, OwnedHistogram, Points, labels_of, metric_of, points_of, sparse_series,
+    Labels, OwnedHistogram, Points, field_schema, labels_of, metric_of, points_of, sparse_series,
 };
 use crate::grid_series::{GridSample, GridSeriesBuilder};
 use crate::histogram_eval::float_histogram::FloatHistogram;
-use crate::info::{InfoSelector, info};
+use crate::info::{InfoSelector, info_with_reservation};
 use crate::select::MatchOp;
 
 fn list(text: &str) -> Vec<&str> {
@@ -56,13 +56,7 @@ fn info_matches_prometheus() {
             keep_unmatched: spec[1] == "true",
             name_matchers: list(spec[2]).into_iter().map(name_matcher).collect(),
         };
-        let schema = Arc::new(SeriesSchema {
-            fields: vec![FieldSpec {
-                name: Arc::from("value"),
-            }]
-            .into(),
-            eval_grid: Some(Arc::new(EvalGrid::try_new(case.grid).unwrap())),
-        });
+        let schema = field_schema(1, &Arc::new(EvalGrid::try_new(case.grid).unwrap()));
         let (mut base, mut infos) = (Vec::new(), Vec::new());
         let mut expected: BTreeMap<Labels, Points> = BTreeMap::new();
         for line in &case.lines {
@@ -77,7 +71,10 @@ fn info_matches_prometheus() {
             }
         }
         let context = format!("{} ({})", case.expr.unwrap(), case.header);
-        match (info(&schema, &base, &infos, &selector), case.error) {
+        match (
+            info_with_reservation(&schema, &base, &infos, &selector, &mut |_| Ok(())),
+            case.error,
+        ) {
             (Ok(actual), None) => {
                 let mut folded: BTreeMap<Labels, Points> = BTreeMap::new();
                 for series in &actual {
@@ -109,17 +106,8 @@ fn info_matches_prometheus() {
 }
 
 fn grid_schema(fields: usize) -> Arc<SeriesSchema> {
-    Arc::new(SeriesSchema {
-        fields: (0..fields)
-            .map(|field| FieldSpec {
-                name: Arc::from(format!("f{field}")),
-            })
-            .collect::<Vec<_>>()
-            .into(),
-        eval_grid: Some(Arc::new(
-            EvalGrid::try_new(GridSpec::try_new(0, 10_000, 1).unwrap()).unwrap(),
-        )),
-    })
+    let grid = GridSpec::try_new(0, 10_000, 1).unwrap();
+    field_schema(fields, &Arc::new(EvalGrid::try_new(grid).unwrap()))
 }
 
 fn one_point(
@@ -174,11 +162,12 @@ fn results_with_one_label_set_merge_by_field() {
             row,
         )
     };
-    let merged = info(
+    let merged = info_with_reservation(
         &schema,
         &[enriched.clone(), labelled(vec![None, float(2.0)])],
         &[target_info()],
         &all_labels(),
+        &mut |_| Ok(()),
     )
     .unwrap();
     assert_eq!(merged.len(), 1);
@@ -192,11 +181,12 @@ fn results_with_one_label_set_merge_by_field() {
         .collect();
     assert_eq!(fields, [Some(1.0), Some(2.0)]);
 
-    let error = info(
+    let error = info_with_reservation(
         &schema,
         &[enriched, labelled(vec![float(3.0), None])],
         &[target_info()],
         &all_labels(),
+        &mut |_| Ok(()),
     )
     .unwrap_err();
     assert!(error.to_string().contains("same labelset"), "{error}");
@@ -236,11 +226,12 @@ fn a_base_series_without_samples_selects_no_info_series() {
             vec![Some(GridSample::Float(1.0))],
         )
     };
-    let result = info(
+    let result = info_with_reservation(
         &schema,
         &[kept, filtered],
         &[info_of("v1"), info_of("v2")],
         &all_labels(),
+        &mut |_| Ok(()),
     )
     .unwrap();
     assert_eq!(result.len(), 1);
@@ -263,7 +254,14 @@ fn histogram_base_samples_are_enriched() {
             FloatHistogram::try_from_view(&histogram.view()).unwrap(),
         )))],
     );
-    let output = info(&schema, &[base], &[target_info()], &all_labels()).unwrap();
+    let output = info_with_reservation(
+        &schema,
+        &[base],
+        &[target_info()],
+        &all_labels(),
+        &mut |_| Ok(()),
+    )
+    .unwrap();
     assert_eq!(output.len(), 1);
     assert_eq!(
         labels_of(&output[0].metric)
