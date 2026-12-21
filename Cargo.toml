@@ -70,6 +70,7 @@ members = [
     "src/query",
     "src/relational-engine",
     "src/standalone",
+    "src/standalone/adapter",
     "src/servers",
     "src/servers-api",
     "src/session",
@@ -180,6 +181,7 @@ futures-util = "0.3"
 fxhash = "0.2"
 greptime-proto = { git = "https://github.com/GreptimeTeam/greptime-proto.git", rev = "7d53b92f646416695132dcbad384746da8013da5" }
 h2 = "0.4"
+hashbrown = "0.16"
 headers = "0.4"
 hex = "0.4"
 hostname = "0.4.0"
@@ -403,6 +405,7 @@ servers-api = { path = "src/servers-api" }
 session = { path = "src/session" }
 sql = { path = "src/sql" }
 standalone = { path = "src/standalone" }
+standalone-adapter = { path = "src/standalone/adapter" }
 store-api = { path = "src/store-api" }
 substrait = { path = "src/common/substrait" }
 table = { path = "src/table" }

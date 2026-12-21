@@ -12,9 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::promql::planner::native::{
-    take_native_attempts, take_reported_decline, take_reported_unproved_labelset_check,
-};
+use crate::promql::planner::native::{take_native_attempts, take_reported_decline};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1393,66 +1391,6 @@ async fn native_engine_temporality_marker_provider() -> DfTableSourceProvider {
     )
 }
 
-/// One Mito table of one float field whose only tag is a nullable primary-key column.
-///
-/// A metric-engine table is built with nullable tags, so one series of such a table can hold `NULL`
-/// in the tag where another holds `''` - the pair a metadata drop normalizes into one label set and
-/// that the drop's proof does not cover. Nothing is collected for it - see
-/// [`a_nullable_key_statement_records_the_pair_it_leaves_unproved`] - so this fixture states the
-/// case the labels alone decide.
-async fn build_test_table_provider_with_nullable_tag(table_name: &str) -> DfTableSourceProvider {
-    let catalog_list = MemoryCatalogManager::with_default_setup();
-    let schema = Arc::new(Schema::new(vec![
-        ColumnSchema::new(
-            "tag_0".to_string(),
-            ConcreteDataType::string_datatype(),
-            true,
-        ),
-        ColumnSchema::new(
-            "timestamp".to_string(),
-            ConcreteDataType::timestamp_millisecond_datatype(),
-            false,
-        )
-        .with_time_index(true),
-        ColumnSchema::new(
-            "field_0".to_string(),
-            ConcreteDataType::float64_datatype(),
-            true,
-        ),
-    ]));
-    let table_meta = TableMetaBuilder::empty()
-        .schema(schema)
-        .engine(NATIVE_ENGINE.to_string())
-        .primary_key_indices(vec![0])
-        .value_indices(vec![2])
-        .next_column_id(1024)
-        .build()
-        .unwrap();
-    let table_info = TableInfoBuilder::default()
-        .name(table_name.to_string())
-        .meta(table_meta)
-        .build()
-        .unwrap();
-    assert!(
-        catalog_list
-            .register_table_sync(RegisterTableRequest {
-                catalog: DEFAULT_CATALOG_NAME.to_string(),
-                schema: DEFAULT_SCHEMA_NAME.to_string(),
-                table_name: table_name.to_string(),
-                table_id: 1024,
-                table: EmptyTable::from_table_info(&table_info),
-            })
-            .is_ok()
-    );
-    DfTableSourceProvider::new(
-        catalog_list,
-        false,
-        QueryContext::arc(),
-        DummyDecoder::arc(),
-        false,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn build_test_table_provider_with_options(
     table_name_tuples: &[(String, String)],
@@ -1728,10 +1666,6 @@ async fn build_test_native_histogram_table_provider(table_name: &str) -> DfTable
 }
 
 /// The same table with tag columns that always decode a value.
-///
-/// A nullable key column is not what a metadata drop is proved by - see
-/// `build_test_native_histogram_table_provider_with_metadata_tag` for the tag that is - so this
-/// fixture states the table the labels alone prove the drop over: nothing has to be collected.
 async fn build_test_native_histogram_table_provider_with_stable_keys(
     table_name: &str,
 ) -> DfTableSourceProvider {
@@ -1743,8 +1677,7 @@ async fn build_test_native_histogram_table_provider_with_stable_keys(
 /// `__unit__` leaves with the metric name when a kernel drops it, and it is a label a scan can hold
 /// two series apart by, so a fixed metric name proves nothing about the drop: the canonical pass
 /// collects it (`native_fused_metadata_tag_in_the_binding_keeps_the_collection` states the same fact
-/// for a float table). That is the collision the histogram boundary below is carried by, since a
-/// nullable key column is not one.
+/// for a float table).
 async fn build_test_native_histogram_table_provider_with_metadata_tag(
     table_name: &str,
 ) -> DfTableSourceProvider {
@@ -4205,67 +4138,7 @@ async fn native_fused_multi_metric_rate_keeps_its_canonical_merge() {
     );
 }
 
-/// A statement whose scan keys its series by a nullable column is not collected for it, and the
-/// counter says the pair was left unproved once per statement.
-///
-/// The labels are the whole of the drop's proof, and they hold here: `rate(some_metric[5m])` over
-/// one metric proves the name it drops is the one every series of the scan shares. The scan's key
-/// columns are the one thing they cannot state - this fixture's tag is a nullable primary key, so
-/// one series can hold `NULL` there and another `''`, which decode to no label once the drop removes
-/// the empty value with the name - and that pair is deliberately outside the proof, because
-/// collecting for it costs every statement whose kernel drops the metadata labels a canonical merge.
-/// Nothing is collected, and the count is what keeps the statements it would have covered
-/// observable.
-///
-/// A window that keeps the name drops nothing, so it relies on nothing and counts nothing.
-#[tokio::test]
-async fn a_nullable_key_statement_records_the_pair_it_leaves_unproved() {
-    let table_provider = build_test_table_provider_with_nullable_tag("some_metric").await;
-    let plan =
-        build_native_fused_plan_with_provider("rate(some_metric[5m])", true, table_provider).await;
-    let trees = fused_trees(&plan);
-    assert!(
-        !trees.is_empty(),
-        "`rate(some_metric[5m])` left the native route"
-    );
-    assert!(
-        !trees.iter().any(|tree| tree.contains("Merge")),
-        "the nullable key is not what the drop is proved by, so nothing is collected: {trees:?}"
-    );
-    assert_eq!(
-        Some("nullable_key"),
-        take_reported_unproved_labelset_check(),
-        "the pair the labels cannot state went uncounted: {}",
-        plan.display_indent_schema()
-    );
-
-    let table_provider = build_test_table_provider_with_nullable_tag("some_metric").await;
-    let plan = build_native_fused_plan_with_provider(
-        "last_over_time(some_metric[5m])",
-        true,
-        table_provider,
-    )
-    .await;
-    assert!(
-        find_fused_series(&plan).is_some(),
-        "`last_over_time(some_metric[5m])` left the native route: {}",
-        plan.display_indent_schema()
-    );
-    assert_eq!(
-        None,
-        take_reported_unproved_labelset_check(),
-        "a window that keeps the name collects nothing for the keys: {}",
-        plan.display_indent_schema()
-    );
-}
-
 /// A fold already answers one series per group, so a drop above it has nothing left to collect.
-///
-/// `sum(x) * 2`, `-sum(x)` and `abs(sum by (tag_0) (x))` each drop the metadata labels above a fold,
-/// and what the fold hands over is one series per group under its grouping labels - no name among
-/// them. The proof therefore holds on the labels the fold reports, and the scan's key columns are not
-/// what decides it: a metric-engine table, whose tag columns are all nullable, plans these
-/// statements without a `Merge`, at the root or anywhere below it.
 #[tokio::test]
 async fn a_drop_above_a_fold_needs_no_collection() {
     for query in [
@@ -4273,8 +4146,7 @@ async fn a_drop_above_a_fold_needs_no_collection() {
         "-sum(some_metric)",
         "abs(sum by (tag_0) (some_metric))",
     ] {
-        let table_provider = build_test_table_provider_with_nullable_tag("some_metric").await;
-        let plan = build_native_fused_plan_with_provider(query, true, table_provider).await;
+        let plan = build_native_fused_plan(query, true).await;
         let trees = fused_trees(&plan);
         assert!(
             !trees.is_empty(),
@@ -7734,6 +7606,54 @@ async fn native_fused_whole_vector_nodes_over_a_bare_scan_stay_native() {
     }
 }
 
+/// Without a dist planner to place an isolated candidate on a region boundary, a `topk` or
+/// `bottomk` over a bare float metric keeps a single frontend ranking instead of a standalone
+/// candidate followed by its final ranking in the same execution.
+#[tokio::test]
+async fn native_fused_ranking_over_a_bare_float_metric_keeps_one_ranking_without_the_dist_planner()
+{
+    for query in [
+        "topk(3, some_metric)",
+        "bottomk(2, some_metric)",
+        "topk by (tag_0) (3, some_metric)",
+        "topk without (tag_0) (3, some_metric)",
+        "topk(1.5, some_metric)",
+        "topk(0.5, some_metric)",
+    ] {
+        let plan = build_native_fused_plan(query, true).await;
+        let display = plan.display_indent().to_string();
+        let frontend = find_fused_series(&plan)
+            .unwrap_or_else(|| panic!("`{query}` must keep its frontend ranking: {display}"));
+        let NativeExpr::Vector {
+            input,
+            op: BoundVectorOp::TopK { .. },
+        } = &frontend.tree().root().expr
+        else {
+            panic!("`{query}` must rank on the frontend: {display}");
+        };
+        assert!(
+            matches!(&input.expr, NativeExpr::Input(bound) if bound.source_index == 0),
+            "`{query}` must rank one frame: {display}"
+        );
+        let [LogicalPlan::Extension(Extension { node })] = frontend.children() else {
+            panic!("`{query}` must have one prefix segment: {display}");
+        };
+        let prefix = node
+            .as_any()
+            .downcast_ref::<FusedSeries>()
+            .unwrap_or_else(|| panic!("`{query}` must fuse its selector prefix: {display}"));
+        assert!(
+            matches!(&prefix.tree().root().expr, NativeExpr::Instant { .. }),
+            "`{query}` must only evaluate its selector in the prefix: {display}"
+        );
+        assert!(
+            !promql::native::plan::isolated_candidate_ranking(prefix.tree().root()),
+            "`{query}` must not run a standalone candidate: {}",
+            prefix.tree()
+        );
+    }
+}
+
 /// Whether a per-point fold sits anywhere in `plan`, including inside a native tree.
 fn holds_parameterized_window(plan: &LogicalPlan) -> bool {
     let own = match plan {
@@ -7817,7 +7737,8 @@ async fn native_fused_parameterized_window_stays_above_the_merge_scan() {
 }
 
 /// A ranking above the split reads the merged vector as a whole - `topk(k, A ∪ B)` is
-/// `topk(k, topk(k, A) ∪ topk(k, B))` - so it is carried above the `Final` in every form of `k`.
+/// `topk(k, topk(k, A) ∪ topk(k, B))`, and `bottomk`, any grouping and a fractional or sub-unit `k`
+/// compose the same way - so it is carried above the `Final` in every form of `k`.
 #[tokio::test]
 async fn native_fused_topk_above_aggregate_splits_in_every_form() {
     for (query, per_point) in [
@@ -13298,10 +13219,6 @@ async fn a_histogram_sum_or_avg_folds_natively() {
         "avg(some_metric) + 1",
         "-sum(some_metric)",
     ] {
-        // The metric-engine table every drop over it collects for: its `le` tag is nullable, so
-        // the canonical pass inserts a `Merge` above the window and the split has to carry one.
-        // This is the fixture the regression this test guards appeared on: a split that declined
-        // across that merge sent `sum(rate(h[5m]))` back to the existing plan.
         let table_provider = build_test_native_histogram_table_provider("some_metric").await;
         let plan = build_native_fused_plan_with_provider(query, true, table_provider).await;
         let display = plan.display_indent_schema().to_string();
@@ -13391,10 +13308,6 @@ async fn presence_and_order_aggregates_fold_histograms_natively() {
 }
 
 /// The split a histogram fold needs is planned over a table whose keys always decode a value too.
-///
-/// The other fixture (`a_histogram_sum_or_avg_folds_natively`) states the nullable key, where the
-/// canonical pass inserts the merge the split now carries; this one states the table where nothing
-/// is collected, so a regression on either side is told apart from the other.
 #[tokio::test]
 async fn a_histogram_sum_over_stable_keys_keeps_its_split() {
     for query in ["sum(some_metric)", "sum(rate(some_metric[5m]))"] {
@@ -14027,9 +13940,7 @@ async fn date_functions_skip_native_histogram_columns_with_float_alternative() {
 #[tokio::test]
 async fn native_histogram_all_function_arms_route_correctly() {
     // Every native-histogram match arm in `create_function_expr` must route to the
-    // expected UDF when all field columns are native histograms. `holt_winters` shares
-    // the `double_exponential_smoothing` arm but is not registered in the promql
-    // parser (0.10), so it cannot be exercised through a query string.
+    // expected UDF when all field columns are native histograms.
     let cases = [
         // Range functions routed to native histogram UDFs.
         (
@@ -15837,6 +15748,91 @@ async fn test_matchers_to_expr() {
         \n          Filter: prometheus_tsdb_head_series.tag_1 ~ Utf8(\"^(?:(10.0.160.237:8080|10.0.160.237:9090))$\") AND prometheus_tsdb_head_series.timestamp >= TimestampMillisecond(-999, None) AND prometheus_tsdb_head_series.timestamp <= TimestampMillisecond(100000000, None) [tag_0:Utf8, tag_1:Utf8, tag_2:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N, field_2:Float64;N]\
         \n            TableScan: prometheus_tsdb_head_series [tag_0:Utf8, tag_1:Utf8, tag_2:Utf8, timestamp:Timestamp(ms), field_0:Float64;N, field_1:Float64;N, field_2:Float64;N]";
     assert_eq!(plan.display_indent_schema().to_string(), expected);
+}
+
+#[tokio::test]
+async fn test_matchers_to_expr_redundant_non_capturing_groups() {
+    // Regression test for #10573: `.*` and `(?:.*)` match exactly the same
+    // label values, so they must produce the same label predicate. The same
+    // holds for `.+` / `(?:.+)` and the negated matchers.
+    let state = build_query_engine_state();
+    let table = [(DEFAULT_SCHEMA_NAME.to_string(), "regex_metric".to_string())];
+
+    async fn plan(case: &str, table: &[(String, String)], state: &QueryEngineState) -> String {
+        let provider = build_test_table_provider_with_fields(table, &["region"]).await;
+        let stmt = build_eval_stmt(case);
+        PromPlanner::stmt_to_plan(provider, &stmt, state)
+            .await
+            .unwrap()
+            .display_indent_schema()
+            .to_string()
+    }
+
+    // Match-all: the regex predicate is dropped entirely. The `.`/newline
+    // caveat applies equally to every spelling.
+    let plain = plan(r#"regex_metric{region=~".*"}"#, &table, &state).await;
+    assert!(
+        !plain.contains("region ~"),
+        "match-all must drop the regex predicate: {plain}"
+    );
+    for grouped in [
+        r#"regex_metric{region=~"(?:.*)"}"#,
+        r#"regex_metric{region=~"(?:(?:.*))"}"#,
+    ] {
+        assert_eq!(
+            plan(grouped, &table, &state).await,
+            plain,
+            "grouped match-all must plan like `.*`"
+        );
+    }
+
+    // Match-nonempty: simplified to `region != ''`.
+    let plus = plan(r#"regex_metric{region=~".+"}"#, &table, &state).await;
+    assert!(
+        plus.contains(r#"region != Utf8("")"#),
+        "match-nonempty must become != '': {plus}"
+    );
+    assert_eq!(
+        plan(r#"regex_metric{region=~"(?:.+)"}"#, &table, &state).await,
+        plus
+    );
+
+    // Negated match-all: constant false.
+    let not_all = plan(r#"regex_metric{region!~".*"}"#, &table, &state).await;
+    assert!(
+        not_all.contains("Boolean(false)"),
+        "negated match-all must be false: {not_all}"
+    );
+    assert_eq!(
+        plan(r#"regex_metric{region!~"(?:.*)"}"#, &table, &state).await,
+        not_all
+    );
+
+    // Negated match-nonempty: `region = ''`.
+    let not_plus = plan(r#"regex_metric{region!~".+"}"#, &table, &state).await;
+    assert!(
+        not_plus.contains(r#"region = Utf8("")"#),
+        "negated match-nonempty must become = '': {not_plus}"
+    );
+    assert_eq!(
+        plan(r#"regex_metric{region!~"(?:.+)"}"#, &table, &state).await,
+        not_plus
+    );
+
+    // A group around a real pattern is not a match-all spelling: the regex
+    // predicate must survive untouched.
+    let real = plan(r#"regex_metric{region=~"(?:foo|bar)"}"#, &table, &state).await;
+    assert!(
+        real.contains(r#"region ~ Utf8("^(?:(?:foo|bar))$")"#),
+        "real pattern must keep its regex: {real}"
+    );
+
+    // A flagged group can change what `.` matches, so it must not be peeled.
+    let dotall = plan(r#"regex_metric{region=~"(?s:.*)"}"#, &table, &state).await;
+    assert!(
+        dotall.contains(r#"region ~ Utf8("^(?:(?s:.*))$")"#),
+        "flagged group must keep its regex: {dotall}"
+    );
 }
 
 #[tokio::test]

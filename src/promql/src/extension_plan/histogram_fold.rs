@@ -266,23 +266,6 @@ impl UserDefinedLogicalNodeCore for HistogramFold {
 }
 
 impl HistogramFold {
-    pub fn new(
-        le_column: String,
-        field_column: String,
-        ts_column: String,
-        quantile: f64,
-        input: LogicalPlan,
-    ) -> DataFusionResult<Self> {
-        Self::new_with_operation(
-            le_column,
-            field_column,
-            ts_column,
-            HistogramFoldOperation::Quantile(quantile.into()),
-            None,
-            input,
-        )
-    }
-
     pub fn new_with_operation(
         le_column: String,
         field_column: String,
@@ -1738,11 +1721,12 @@ mod test {
             produce_one_row: false,
             schema: df_schema,
         });
-        let plan = HistogramFold::new(
+        let plan = HistogramFold::new_with_operation(
             "le".to_string(),
             "val".to_string(),
             "ts".to_string(),
-            0.5,
+            HistogramFoldOperation::Quantile(0.5.into()),
+            None,
             input,
         )
         .unwrap();
@@ -1827,11 +1811,12 @@ mod test {
             produce_one_row: false,
             schema: Arc::new(input.schema().to_dfschema().unwrap()),
         });
-        let logical_fold = HistogramFold::new(
+        let logical_fold = HistogramFold::new_with_operation(
             "le".to_string(),
             "val".to_string(),
             "host".to_string(),
-            0.5,
+            HistogramFoldOperation::Quantile(0.5.into()),
+            None,
             logical_input,
         )
         .unwrap();
@@ -2567,11 +2552,12 @@ mod test {
             Field::new("val", DataType::Float64, false),
         ]));
         let input_plan = build_empty_relation(&schema);
-        let plan_node = HistogramFold::new(
+        let plan_node = HistogramFold::new_with_operation(
             "le".to_string(),
             "val".to_string(),
             "ts".to_string(),
-            0.8,
+            HistogramFoldOperation::Quantile(0.8.into()),
+            None,
             input_plan.clone(),
         )
         .unwrap();

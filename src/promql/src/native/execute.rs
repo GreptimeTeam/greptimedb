@@ -135,7 +135,7 @@ impl NativeChunk {
 /// fields.
 pub(crate) fn raw_bytes(chunk: &RawSeriesChunk) -> usize {
     std::mem::size_of::<RawSeriesChunk>()
-        .saturating_add(buffer_bytes(&chunk.primary_key))
+        .saturating_add(chunk.identity.retained_bytes())
         .saturating_add(chunk.metric.as_ref().map_or(0, metric_bytes))
         .saturating_add(buffer_bytes(chunk.time.as_buffer().inner()))
         .saturating_add(fields_bytes(&chunk.fields))
@@ -521,6 +521,11 @@ impl NodeBuffer {
 
     /// Reserves `bytes` beside what this node already holds.
     pub(super) fn grow(&mut self, bytes: usize) -> Result<()> {
+        // A figure that does not move reserves nothing, so it is not a request the pool can refuse
+        // and not a figure worth recording.
+        if bytes == 0 {
+            return Ok(());
+        }
         self.reservation.try_grow(bytes)?;
         self.record();
         Ok(())
@@ -528,14 +533,22 @@ impl NodeBuffer {
 
     /// Sets the reservation to `bytes` plus the grid timestamps reserved by [`Self::reserve_grid`].
     pub(super) fn resize(&mut self, bytes: usize) -> Result<()> {
-        self.reservation
-            .try_resize(bytes.saturating_add(self.grid.unwrap_or(0)))?;
+        let target = bytes.saturating_add(self.grid.unwrap_or(0));
+        // The node already holds this figure: there is nothing to move and nothing to record.
+        if target == self.reservation.size() {
+            return Ok(());
+        }
+        self.reservation.try_resize(target)?;
         self.record();
         Ok(())
     }
 
     /// Gives `bytes` of what this node holds back to the pool.
     fn shrink(&mut self, bytes: usize) -> Result<()> {
+        // Giving back nothing leaves the figure where it is.
+        if bytes == 0 {
+            return Ok(());
+        }
         self.reservation.try_shrink(bytes)?;
         self.record();
         Ok(())
@@ -750,8 +763,7 @@ impl InstantRuntime {
     /// series is open.
     fn push(&mut self, chunk: RawSeriesChunk) -> Result<Option<EvaluatedChunk>> {
         if let Some(open) = self.chunks.first()
-            && (open.primary_key.as_slice() != chunk.primary_key.as_slice()
-                || open.metric != chunk.metric)
+            && (open.identity != chunk.identity || open.metric != chunk.metric)
         {
             return Err(series_changed());
         }
@@ -1092,6 +1104,9 @@ struct HeldInput {
     chunks: VecDeque<HeldChunk>,
     /// Per sample allocation and histogram table: its bytes and how many held chunks reference it.
     allocations: HashMap<usize, (usize, usize)>,
+    /// Removing keys can reduce HashMap's reported capacity due to tombstones
+    /// without freeing any storage. Keep the charged capacity until the queue drains.
+    charged_capacity: usize,
     /// The deque's slots and the allocation map's capacity, plus what each held chunk and each
     /// referenced allocation is billed.
     bytes: usize,
@@ -1113,8 +1128,7 @@ impl HeldInput {
             .capacity()
             .saturating_mul(std::mem::size_of::<HeldChunk>())
             .saturating_add(
-                self.allocations
-                    .capacity()
+                self.charged_capacity
                     .saturating_mul(std::mem::size_of::<(usize, (usize, usize))>()),
             )
     }
@@ -1130,7 +1144,9 @@ impl HeldInput {
             }
             NativeChunk::Raw(chunk) => {
                 let mut allocations = Vec::new();
-                buffer_allocation(&chunk.primary_key, &mut allocations);
+                if let Some(key) = chunk.identity.primary_key() {
+                    buffer_allocation(key, &mut allocations);
+                }
                 buffer_allocation(chunk.time.as_buffer().inner(), &mut allocations);
                 sample_allocations_into(&chunk.fields, &mut allocations);
                 allocations.extend(table_allocations(&chunk.fields));
@@ -1155,6 +1171,7 @@ impl HeldInput {
         self.allocations.try_reserve(fresh_count).map_err(|error| {
             DataFusionError::Execution(format!("cannot hold a pending input chunk: {error}"))
         })?;
+        self.charged_capacity = self.charged_capacity.max(self.allocations.capacity());
         self.chunks.try_reserve(1).map_err(|error| {
             DataFusionError::Execution(format!("cannot hold a pending input chunk: {error}"))
         })?;
@@ -4590,11 +4607,6 @@ pub struct SourceFacts {
 }
 
 impl SourceFacts {
-    /// No facts; every decision stays conservative.
-    pub fn none() -> Self {
-        Self::default()
-    }
-
     /// The same tags and metric for each of `sources` inputs, for a statement reading one table.
     /// With `metric = None` nothing can be proven.
     pub fn uniform(tags: Vec<String>, metric: Option<Arc<str>>, sources: usize) -> Self {
@@ -4611,11 +4623,11 @@ impl NativeExecutionState {
         pool: Arc<dyn MemoryPool>,
         duplicate_evidence: Option<Arc<DuplicateEvidence>>,
     ) -> Result<Self> {
-        Self::try_new_with_sources(tree, pool, duplicate_evidence, &SourceFacts::none())
+        Self::try_new_with_sources(tree, pool, duplicate_evidence, &SourceFacts::default())
     }
 
     /// Builds the execution over `tree`. `sources` must not prove more than the canonical pass
-    /// assumed when it placed its merges; [`SourceFacts::none`] is always safe.
+    /// assumed when it placed its merges; the default, which proves nothing, is always safe.
     pub fn try_new_with_sources(
         tree: &NativeTree,
         pool: Arc<dyn MemoryPool>,
@@ -5347,6 +5359,10 @@ impl NodeState {
         if !instant.selection.value.reports_samples() {
             self.buffer.reserve_grid(&instant.selection.output_grid)?;
         }
+        // The chunk is held from here on: a selection keeps every chunk of a series until the one
+        // that closes it, so what this node reserves for is the series it has buffered. It is
+        // admitted before the gather is estimated, because estimating walks the buffered samples and
+        // allocates a workspace of its own -- work a chunk the pool cannot take should not pay for.
         self.buffer.grow(raw_bytes(&chunk))?;
         // The closing chunk triggers the gather; reserve its workspace up front.
         let scratch = if closing {
@@ -5354,6 +5370,19 @@ impl NodeState {
         } else {
             0
         };
+        // `gather_bytes` saturates, and the pool adds to what is already reserved without checking:
+        // the sum this site asks for has to be representable before it is asked for.
+        self.buffer
+            .reservation
+            .size()
+            .checked_add(scratch)
+            .ok_or_else(|| {
+                DataFusionError::Execution(
+                    "the buffered series and the gather's workspace do not fit one address \
+                     space: the bytes they would reserve overflow"
+                        .to_string(),
+                )
+            })?;
         self.buffer.grow(scratch)?;
         let metrics = Arc::clone(&self.buffer.metrics);
         let outcome = {
