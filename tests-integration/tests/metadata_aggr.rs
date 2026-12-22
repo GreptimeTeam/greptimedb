@@ -701,7 +701,8 @@ async fn check_fulltext_term_counts(frontend: &Instance) {
     ] {
         let run = async |table: &str| {
             let sql = query.replace("{t}", table);
-            match execute_sql(frontend, &sql).await.data {
+            // Headers such as `min(ft_count.ts)` name the table.
+            let output = match execute_sql(frontend, &sql).await.data {
                 OutputData::RecordBatches(batches) => batches.pretty_print().unwrap(),
                 OutputData::Stream(stream) => RecordBatches::try_collect(stream)
                     .await
@@ -709,7 +710,8 @@ async fn check_fulltext_term_counts(frontend: &Instance) {
                     .pretty_print()
                     .unwrap(),
                 OutputData::AffectedRows(rows) => panic!("{sql}: got {rows} affected rows"),
-            }
+            };
+            output.replace(table, "{t}")
         };
         assert_eq!(run("ft_count").await, run("ft_truth").await, "{query}");
     }
