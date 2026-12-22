@@ -41,7 +41,7 @@ use crate::metrics::ColumnarReadMetrics;
 use crate::series_index::columnar::codec::{self, Dictionary};
 use crate::series_index::columnar::metadata::{self, Block, Column, Page, PageReference, Trailer};
 use crate::series_index::columnar::{
-    Catalog, Tag, TimeBounds, VERSION, catalog, invalid, require, unsupported,
+    Catalog, Part, Tag, TimeBounds, VERSION, catalog, invalid, require, unsupported,
 };
 use crate::series_index::format::{self, FormatReader, SeriesReadRequest};
 use crate::series_index::identity::ExactSeriesKey;
@@ -51,6 +51,7 @@ use crate::series_index::{
 use crate::sst::file::{FileFormat, FileHandle, FileTimeRange};
 use crate::sst::location;
 
+#[derive(Clone)]
 pub(crate) struct ColumnarReader {
     store: ObjectStore,
     prefix: String,
@@ -360,7 +361,7 @@ impl FormatReader for ColumnarReader {
                     )
                 });
         let request = Arc::new(request);
-        let mut pages = self.leaf_pages(request.clone());
+        let mut pages = self.leaf_pages(LeafRead::Query(request.clone()));
         Ok(Box::pin(async_stream::try_stream! {
             let mut metrics = ColumnarReadMetrics::default();
             while let Some((area, page)) = pages.try_next().await? {
@@ -524,7 +525,7 @@ impl ColumnarReader {
         &self,
         file_range: FileTimeRange,
     ) -> BoxStream<'static, Result<MergeBlock>> {
-        let mut pages = self.leaf_pages(Default::default());
+        let mut pages = self.leaf_pages(LeafRead::Merge);
         let manifest = self.manifest.clone();
         Box::pin(async_stream::try_stream! {
             let mut metrics = ColumnarReadMetrics::default();
@@ -595,38 +596,82 @@ impl ColumnarReader {
         })
     }
 
-    /// Traverse pinned, validated metadata pages in SST order for both readers.
-    fn leaf_pages(
-        &self,
-        request: Arc<SeriesReadRequest>,
-    ) -> BoxStream<'static, Result<(PartArea, Arc<Page>)>> {
-        let cache = self.cache.clone();
-        let manifest = self.manifest.clone();
-        let time_bounds = manifest.time_bounds.is_some();
-        let store = self.store.clone();
-        let handle = self.handle.clone();
-        let prefix = self.prefix.clone();
+    /// Traverses validated metadata pages in SST order for queries and merges.
+    fn leaf_pages(&self, read: LeafRead) -> BoxStream<'static, Result<(PartArea, Arc<Page>)>> {
+        let reader = self.clone();
         Box::pin(async_stream::try_stream! {
             let mut metrics = ColumnarReadMetrics::default();
-            // Resolve this handle's location even when the descriptor was cached from another store.
-            for part in &manifest.files {
-                if part.num_series == 0 || !matches_range(part.first, part.last, &request) { continue; }
+            for part in &reader.manifest.files {
+                if part.num_series == 0 || !read.includes(part) {
+                    continue;
+                }
                 *metrics.counts.entry("series_parts").or_default() += 1;
                 let timer = metrics.timer("columnar_series_metadata_wall");
-                let path = location::narthex_part_path(&prefix, part.part_id as usize, "series");
-                let size = part.file_size;
-                let object = MetadataPart { samples_location: None, generation: manifest.generation, part_id: part.part_id };
-                let reader = ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Series(part.part_id), &store, &path, size).await?;
-                let framing_reader = reader.clone();
-                let object_generation = manifest.generation;
-                let part_id = part.part_id;
-                let trailer = if manifest.final_trailer.part_id == part.part_id {
-                    Arc::new(manifest.final_trailer)
-                } else { metadata_cache::load(cache.as_ref(), MetadataIdentity::SeriesTrailer(object.clone()), |_| std::mem::size_of::<Trailer>(), move || async move {
-                    let trailer_start = size.checked_sub(metadata::TRAILER_SIZE)
+                let opened = reader.open_part(part).await?;
+                drop(timer);
+                let mut pages = read.cursor(&opened.root);
+                let mut observed_rows = 0u64;
+                let mut previous_payload_end = metadata::HEADER_SIZE;
+                while let Some(page) = pages.next(&reader, &opened, &mut metrics).await? {
+                    for block in page.blocks()? {
+                        *metrics.counts.entry("series_blocks_considered").or_default() += 1;
+                        observed_rows = observed_rows.checked_add(u64::from(block.rows)).ok_or_else(|| invalid("series part row count overflow"))?;
+                        for column in &block.columns {
+                            column.payload.validate(previous_payload_end, opened.area.bounds().end, false)?;
+                            previous_payload_end = column.payload.end()?;
+                        }
+                    }
+                    yield (opened.area.clone(), page);
+                }
+                if read.covers_all_rows() {
+                    require(observed_rows == part.num_series, "series part row count mismatch")?;
+                }
+            }
+        })
+    }
+
+    /// Resolves this handle's location even if the catalog was cached from another store.
+    async fn open_part(&self, part: &Part) -> Result<OpenedPart> {
+        let cache = &self.cache;
+        let manifest = &self.manifest;
+        let time_bounds = manifest.time_bounds.is_some();
+        let path = location::narthex_part_path(&self.prefix, part.part_id as usize, "series");
+        let size = part.file_size;
+        let object = MetadataPart {
+            samples_location: None,
+            generation: manifest.generation,
+            part_id: part.part_id,
+        };
+        let reader = ObjectReader::open(
+            cache.as_ref(),
+            Some(&self.handle),
+            crate::cache::file_cache::FileType::Series(part.part_id),
+            &self.store,
+            &path,
+            size,
+        )
+        .await?;
+        let framing_reader = reader.clone();
+        let object_generation = manifest.generation;
+        let part_id = part.part_id;
+        let trailer = if manifest.final_trailer.part_id == part.part_id {
+            Arc::new(manifest.final_trailer)
+        } else {
+            metadata_cache::load(
+                cache.as_ref(),
+                MetadataIdentity::SeriesTrailer(object.clone()),
+                |_| std::mem::size_of::<Trailer>(),
+                move || async move {
+                    let trailer_start = size
+                        .checked_sub(metadata::TRAILER_SIZE)
                         .filter(|&start| start >= metadata::HEADER_SIZE)
-                        .ok_or_else(|| invalid("series part is too small for its header and trailer"))?;
-                    let framing = framing_reader.fetch(vec![0..metadata::HEADER_SIZE, trailer_start..size]).await.context(OpenDalSnafu)?;
+                        .ok_or_else(|| {
+                            invalid("series part is too small for its header and trailer")
+                        })?;
+                    let framing = framing_reader
+                        .fetch(vec![0..metadata::HEADER_SIZE, trailer_start..size])
+                        .await
+                        .context(OpenDalSnafu)?;
                     require(
                         framing.len() == 2
                             && framing[0].len() as u64 == metadata::HEADER_SIZE
@@ -634,49 +679,136 @@ impl ColumnarReader {
                         "series framing length mismatch",
                     )?;
                     let version = metadata::validate_header(&framing[0])?;
-                    require(time_bounds == (version == VERSION), "series part version mismatch")?;
+                    require(
+                        time_bounds == (version == VERSION),
+                        "series part version mismatch",
+                    )?;
                     let trailer = Trailer::decode(&framing[1], size)?;
-                    require(trailer.generation == object_generation && trailer.part_id == part_id
-                        && trailer.mapping_size == 0 && trailer.metadata_size == 0 && trailer.depth > 0,
-                        "series nonfinal trailer does not match inventory")?;
+                    require(
+                        trailer.generation == object_generation
+                            && trailer.part_id == part_id
+                            && trailer.mapping_size == 0
+                            && trailer.metadata_size == 0
+                            && trailer.depth > 0,
+                        "series nonfinal trailer does not match inventory",
+                    )?;
                     Ok(trailer)
-                }).await? };
-                require(trailer.file_length == size && (trailer.root.first, trailer.root.last) == (part.first, part.last),
-                    "series part/root bounds mismatch")?;
-                let area = PartArea::new(reader.clone(), cache.clone(), object.clone(), metadata::HEADER_SIZE..trailer.payload_end);
-                let root = load_metadata_page(cache.as_ref(), &reader, object.clone(), &trailer.root, trailer.depth, trailer.payload_end, &manifest).await?;
-                drop(timer);
-                let (mut active, children) = match root.as_ref() {
-                    Page::Leaf(_) => (Some(root.clone()), Vec::new()),
-                    Page::Internal(children) => (None, children.clone()),
-                };
-                let mut child_iter = children.into_iter();
-                let mut observed_rows = 0u64;
-                let mut previous_payload_end = metadata::HEADER_SIZE;
-                loop {
-                    let page = if let Some(page) = active.take() { page } else {
-                        let Some(child) = child_iter.next() else { break; };
-                        if !matches_range(child.first, child.last, &request) { continue; }
-                        let timer = metrics.timer("columnar_series_metadata_wall");
-                        let page = load_metadata_page(cache.as_ref(), &reader, object.clone(), &child, 1, trailer.payload_end, &manifest).await?;
-                        drop(timer);
-                        page
-                    };
-                    for block in page.blocks()? {
-                        *metrics.counts.entry("series_blocks_considered").or_default() += 1;
-                        observed_rows = observed_rows.checked_add(u64::from(block.rows)).ok_or_else(|| invalid("series part row count overflow"))?;
-                        for column in &block.columns {
-                            column.payload.validate(previous_payload_end, trailer.payload_end, false)?;
-                            previous_payload_end = column.payload.end()?;
-                        }
-                    }
-                    yield (area.clone(), page);
-                }
-                if request.ids.is_none() && request.table_id.is_none() {
-                    require(observed_rows == part.num_series, "series part row count mismatch")?;
-                }
-            }
+                },
+            )
+            .await?
+        };
+        require(
+            trailer.file_length == size
+                && (trailer.root.first, trailer.root.last) == (part.first, part.last),
+            "series part/root bounds mismatch",
+        )?;
+        let area = PartArea::new(
+            reader.clone(),
+            cache.clone(),
+            object.clone(),
+            metadata::HEADER_SIZE..trailer.payload_end,
+        );
+        let root = load_metadata_page(
+            cache.as_ref(),
+            &reader,
+            object.clone(),
+            &trailer.root,
+            trailer.depth,
+            trailer.payload_end,
+            manifest,
+        )
+        .await?;
+
+        Ok(OpenedPart {
+            reader,
+            object,
+            area,
+            root,
         })
+    }
+}
+
+struct OpenedPart {
+    reader: ObjectReader,
+    object: MetadataPart,
+    area: PartArea,
+    root: Arc<Page>,
+}
+
+enum LeafRead {
+    Query(Arc<SeriesReadRequest>),
+    Merge,
+}
+
+impl LeafRead {
+    fn includes(&self, part: &Part) -> bool {
+        match self {
+            Self::Query(request) => matches_range(part.first, part.last, request),
+            Self::Merge => true,
+        }
+    }
+
+    fn covers_all_rows(&self) -> bool {
+        match self {
+            Self::Query(request) => request.ids.is_none() && request.table_id.is_none(),
+            Self::Merge => true,
+        }
+    }
+
+    fn cursor<'a>(&'a self, root: &'a Arc<Page>) -> LeafCursor<'a> {
+        let Page::Internal(children) = root.as_ref() else {
+            return LeafCursor::Root(Some(root.clone()));
+        };
+        match self {
+            Self::Query(request) => LeafCursor::Cached {
+                request,
+                children: children.iter(),
+            },
+            Self::Merge => LeafCursor::Merge(children.iter()),
+        }
+    }
+}
+
+/// Only queries can skip leaves. A merge consumes every leaf in order.
+enum LeafCursor<'a> {
+    Root(Option<Arc<Page>>),
+    Cached {
+        request: &'a SeriesReadRequest,
+        children: std::slice::Iter<'a, PageReference>,
+    },
+    Merge(std::slice::Iter<'a, PageReference>),
+}
+
+impl LeafCursor<'_> {
+    async fn next(
+        &mut self,
+        reader: &ColumnarReader,
+        part: &OpenedPart,
+        metrics: &mut ColumnarReadMetrics,
+    ) -> Result<Option<Arc<Page>>> {
+        let payload_end = part.area.bounds().end;
+        let child = match self {
+            Self::Root(page) => return Ok(page.take()),
+            Self::Cached { request, children } => {
+                children.find(|child| matches_range(child.first, child.last, request))
+            }
+            Self::Merge(children) => children.next(),
+        };
+        let Some(child) = child else {
+            return Ok(None);
+        };
+        let _timer = metrics.timer("columnar_series_metadata_wall");
+        load_metadata_page(
+            reader.cache.as_ref(),
+            &part.reader,
+            part.object.clone(),
+            child,
+            1,
+            payload_end,
+            &reader.manifest,
+        )
+        .await
+        .map(Some)
     }
 }
 
@@ -742,28 +874,43 @@ async fn load_metadata_page(
         },
         Page::retained_size,
         move || async move {
-            if reference.payload.encoding != 1 {
-                return Err(unsupported(format!(
-                    "series metadata encoding {}",
-                    reference.payload.encoding
-                )));
-            }
+            check_metadata_encoding(&reference)?;
             let bytes = reader
                 .read(reference.payload.offset..reference.payload.end()?)
                 .await
                 .context(OpenDalSnafu)?;
-            let decoded = reference.payload.unpack(&bytes)?;
-            Page::decode(
-                &decoded,
-                &reference,
-                depth,
-                payload_end,
-                &catalog.tags,
-                catalog.time_bounds.is_some(),
-            )
+            decode_metadata_page(&reference, &bytes, depth, payload_end, &catalog)
         },
     )
     .await
+}
+
+fn check_metadata_encoding(reference: &PageReference) -> Result<()> {
+    if reference.payload.encoding != 1 {
+        return Err(unsupported(format!(
+            "series metadata encoding {}",
+            reference.payload.encoding
+        )));
+    }
+    Ok(())
+}
+
+fn decode_metadata_page(
+    reference: &PageReference,
+    bytes: &[u8],
+    depth: u32,
+    payload_end: u64,
+    catalog: &Catalog,
+) -> Result<Page> {
+    let decoded = reference.payload.unpack(bytes)?;
+    Page::decode(
+        &decoded,
+        reference,
+        depth,
+        payload_end,
+        &catalog.tags,
+        catalog.time_bounds.is_some(),
+    )
 }
 
 #[derive(Debug)]
