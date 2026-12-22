@@ -6489,55 +6489,13 @@ async fn native_fused_binary_keeps_independent_scan_occurrences() {
             })
             .collect::<Vec<_>>();
         assert_eq!(scans[0].table_name, scans[1].table_name, "{query}");
-        fn sources(node: &promql::native::plan::NativeNode, out: &mut Vec<usize>) {
-            match &node.expr {
-                NativeExpr::Input(input) => out.push(input.source_index),
-                NativeExpr::Instant { input, .. }
-                | NativeExpr::Window { input, .. }
-                | NativeExpr::Merge { input }
-                | NativeExpr::Map { input, .. }
-                | NativeExpr::Timestamp { input } => sources(input, out),
-                NativeExpr::Binary { left, right, .. }
-                | NativeExpr::Set { left, right, .. }
-                | NativeExpr::Info {
-                    base: left,
-                    info: right,
-                    ..
-                } => {
-                    sources(left, out);
-                    sources(right, out);
-                }
-                NativeExpr::ParameterizedTopK {
-                    input, parameter, ..
-                }
-                | NativeExpr::ParameterizedAggregate {
-                    input, parameter, ..
-                }
-                | NativeExpr::ParameterizedWindow {
-                    input, parameter, ..
-                } => {
-                    sources(input, out);
-                    sources(parameter, out);
-                }
-                NativeExpr::ParameterizedHistogram {
-                    input, parameters, ..
-                } => {
-                    sources(input, out);
-                    for parameter in parameters {
-                        sources(parameter, out);
-                    }
-                }
-                NativeExpr::ScalarOf { input } => sources(input, out),
-                NativeExpr::Scalar(_)
-                | NativeExpr::EvalTime { .. }
-                | NativeExpr::VectorOf { .. }
-                | NativeExpr::ParameterizedMap { .. }
-                | NativeExpr::Aggregate { .. }
-                | NativeExpr::Vector { .. } => {}
-            }
-        }
-        let mut source_indices = Vec::new();
-        sources(fused.tree().root(), &mut source_indices);
+        let source_indices = fused
+            .tree()
+            .root()
+            .inputs()
+            .iter()
+            .map(|input| input.source_index)
+            .collect::<Vec<_>>();
         assert_eq!(vec![0, 1], source_indices, "{query}");
         assert!(matches!(
             fused.tree().root().expr,

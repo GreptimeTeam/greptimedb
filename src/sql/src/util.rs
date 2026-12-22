@@ -25,8 +25,9 @@ use promql_parser::util::{ExprVisitor, walk_expr};
 use serde::Serialize;
 use snafu::ensure;
 use sqlparser::ast::{
-    Array, Expr, FunctionArg, FunctionArgExpr, Ident, ObjectName, ObjectNamePart, SqlOption,
-    TableFactor, TableFunctionArgs, Value, ValueWithSpan, Visit as AstVisit, Visitor,
+    Array, Expr, FromTable, FunctionArg, FunctionArgExpr, Ident, ObjectName, ObjectNamePart,
+    SqlOption, Statement as SpStatement, TableFactor, TableFunctionArgs, Value, ValueWithSpan,
+    Visit as AstVisit, VisitMut as AstVisitMut, Visitor, VisitorMut,
 };
 use sqlparser_derive::{Visit, VisitMut};
 
@@ -434,7 +435,7 @@ fn extract_tables_from_query_ast(
     let mut collector = RelationCollector::new(names);
     if let Some(hybrid) = &query.hybrid_cte {
         // These aliases shadow relation names, never catalog names inside string literals.
-        collector.ctes_in_scope.extend(
+        collector.scope.ctes_in_scope.extend(
             hybrid
                 .cte_tables
                 .iter()
@@ -703,39 +704,58 @@ pub fn table_literal_target(args: &TableFunctionArgs) -> Option<ObjectName> {
     }
 }
 
-struct RelationCollector<'a> {
-    names: &'a mut HashSet<ObjectName>,
+#[derive(Default)]
+struct CteScope {
     ctes_in_scope: Vec<String>,
     query_scopes: Vec<QueryScope>,
-    skip_function_name: bool,
-    complete: bool,
-    #[cfg(test)]
-    query_visits: usize,
+    // A write target and a read can have the same name in the same statement.
+    dml_target_factors: Vec<usize>,
+    dml_target_stack: Vec<usize>,
+    table_factor_relation: Option<usize>,
 }
 
-impl<'a> RelationCollector<'a> {
-    fn new(names: &'a mut HashSet<ObjectName>) -> Self {
-        Self {
-            names,
-            ctes_in_scope: Vec::new(),
-            query_scopes: Vec::new(),
-            skip_function_name: false,
-            complete: true,
-            #[cfg(test)]
-            query_visits: 0,
+impl CteScope {
+    fn for_statement(stmt: &Statement) -> Self {
+        match stmt {
+            Statement::Query(query) => Self::for_query(query),
+            Statement::DeclareCursor(cursor) => Self::for_query(&cursor.query),
+            Statement::Explain(explain) => Self::for_statement(&explain.statement),
+            Statement::Copy(Copy::CopyQueryTo(copy)) => Self::for_statement(&copy.query),
+            Statement::CreateView(view) => Self::for_statement(&view.query),
+            Statement::CreateFlow(flow) => Self::for_sql_or_tql(&flow.query),
+            #[cfg(feature = "enterprise")]
+            Statement::CreateTrigger(trigger) => Self::for_sql_or_tql(&trigger.trigger_on.query),
+            #[cfg(feature = "enterprise")]
+            Statement::AlterTrigger(alter) => alter
+                .operation
+                .trigger_on
+                .as_ref()
+                .map_or_else(Self::default, |trigger_on| {
+                    Self::for_sql_or_tql(&trigger_on.query)
+                }),
+            _ => Self::default(),
         }
     }
-}
 
-impl Visitor for RelationCollector<'_> {
-    type Break = ();
-
-    fn pre_visit_query(&mut self, query: &sqlparser::ast::Query) -> ControlFlow<Self::Break> {
-        #[cfg(test)]
-        {
-            self.query_visits += 1;
+    fn for_sql_or_tql(query: &SqlOrTql) -> Self {
+        match query {
+            SqlOrTql::Sql(query, _) => Self::for_query(query),
+            SqlOrTql::Tql(_, _) => Self::default(),
         }
+    }
 
+    fn for_query(query: &Query) -> Self {
+        let mut scope = Self::default();
+        // The planner registers TQL aliases before planning the SQL WITH clause and body.
+        if let Some(with) = &query.hybrid_cte {
+            scope
+                .ctes_in_scope
+                .extend(with.cte_tables.iter().map(|cte| normalize_ident(&cte.name)));
+        }
+        scope
+    }
+
+    fn enter_query(&mut self, query: &sqlparser::ast::Query) {
         // Query::visit enters WITH definitions in declaration order before its body.
         let parent_cte = self.query_scopes.last_mut().and_then(|scope| {
             let cte_name = scope.cte_names.get(scope.next_cte)?.clone();
@@ -772,47 +792,241 @@ impl Visitor for RelationCollector<'_> {
             scope_start,
             add_to_parent_after,
         });
+    }
+
+    fn exit_query(&mut self) {
+        if let Some(scope) = self.query_scopes.pop() {
+            self.ctes_in_scope.truncate(scope.scope_start);
+            self.ctes_in_scope.extend(scope.add_to_parent_after);
+        }
+    }
+
+    fn enter_statement(&mut self, stmt: &SpStatement) {
+        self.dml_target_stack.push(self.dml_target_factors.len());
+        match stmt {
+            SpStatement::Delete(delete) => {
+                let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) =
+                    &delete.from;
+                for table in from {
+                    self.dml_target_factors
+                        .push(std::ptr::from_ref(&table.relation).addr());
+                }
+            }
+            SpStatement::Update(update) => self
+                .dml_target_factors
+                .push(std::ptr::from_ref(&update.table.relation).addr()),
+            SpStatement::Merge(merge) => self
+                .dml_target_factors
+                .push(std::ptr::from_ref(&merge.table).addr()),
+            _ => {}
+        }
+    }
+
+    fn exit_statement(&mut self) {
+        if let Some(start) = self.dml_target_stack.pop() {
+            self.dml_target_factors.truncate(start);
+        }
+    }
+
+    fn is_dml_target_factor(&self, factor: &TableFactor) -> bool {
+        self.dml_target_factors
+            .contains(&std::ptr::from_ref(factor).addr())
+    }
+
+    // sqlparser visits the factor's name again as a relation, even for table functions.
+    fn mark_table_factor_relation(&mut self, name: &ObjectName) {
+        self.table_factor_relation = Some(std::ptr::from_ref(name).addr());
+    }
+
+    fn consume_table_factor_relation(&mut self, relation: &ObjectName) -> bool {
+        if self.table_factor_relation == Some(std::ptr::from_ref(relation).addr()) {
+            self.table_factor_relation = None;
+            return true;
+        }
+        false
+    }
+
+    fn is_cte(&self, relation: &ObjectName) -> bool {
+        !self.ctes_in_scope.is_empty()
+            && matches!(
+                relation.0.as_slice(),
+                [ObjectNamePart::Identifier(ident)] if self.ctes_in_scope.contains(&normalize_ident(ident))
+            )
+    }
+}
+
+struct RelationCollector<'a> {
+    names: &'a mut HashSet<ObjectName>,
+    scope: CteScope,
+    complete: bool,
+    #[cfg(test)]
+    query_visits: usize,
+}
+
+impl<'a> RelationCollector<'a> {
+    fn new(names: &'a mut HashSet<ObjectName>) -> Self {
+        Self {
+            names,
+            scope: CteScope::default(),
+            complete: true,
+            #[cfg(test)]
+            query_visits: 0,
+        }
+    }
+}
+
+impl Visitor for RelationCollector<'_> {
+    type Break = ();
+
+    fn pre_visit_statement(&mut self, stmt: &SpStatement) -> ControlFlow<Self::Break> {
+        self.scope.enter_statement(stmt);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_statement(&mut self, _stmt: &SpStatement) -> ControlFlow<Self::Break> {
+        self.scope.exit_statement();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_query(&mut self, query: &sqlparser::ast::Query) -> ControlFlow<Self::Break> {
+        #[cfg(test)]
+        {
+            self.query_visits += 1;
+        }
+        self.scope.enter_query(query);
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _query: &sqlparser::ast::Query) -> ControlFlow<Self::Break> {
-        let Some(scope) = self.query_scopes.pop() else {
-            return ControlFlow::Break(());
-        };
-        self.ctes_in_scope.truncate(scope.scope_start);
-        if let Some(cte_name) = scope.add_to_parent_after {
-            self.ctes_in_scope.push(cte_name);
-        }
+        self.scope.exit_query();
         ControlFlow::Continue(())
     }
 
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
-        if let Some((_, args)) = table_literal_function(factor) {
-            // The visitor visits the function's own name next, before its arguments.
-            // Skip that one occurrence, never a real table of the same name in a join.
-            self.skip_function_name = true;
-            if let Some(table) = table_literal_target(args) {
-                self.names.insert(table);
-            } else {
-                self.complete = false;
+        let is_dml_target = self.scope.is_dml_target_factor(factor);
+        if let TableFactor::Table { name, args, .. } = factor {
+            self.scope.mark_table_factor_relation(name);
+            if is_dml_target {
+                self.names.insert(name.clone());
+            } else if args.is_none() {
+                if !self.scope.is_cte(name) {
+                    self.names.insert(name.clone());
+                }
+            } else if let Some((_, call_args)) = table_literal_function(factor) {
+                if let Some(table) = table_literal_target(call_args) {
+                    self.names.insert(table);
+                } else {
+                    self.complete = false;
+                }
             }
         }
         ControlFlow::Continue(())
     }
 
     fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Self::Break> {
-        if std::mem::take(&mut self.skip_function_name) {
+        if self.scope.consume_table_factor_relation(relation) {
             return ControlFlow::Continue(());
         }
-        let is_cte = matches!(
-            relation.0.as_slice(),
-            [part]
-                if part.as_ident().is_some_and(|ident| {
-                    self.ctes_in_scope.contains(&normalize_ident(ident))
-                })
-        );
-        if !is_cte {
-            self.names.insert(relation.clone());
+        // INSERT targets are visited as relations without a table factor.
+        self.names.insert(relation.clone());
+        ControlFlow::Continue(())
+    }
+}
+
+/// Visits read tables in a query and its subqueries, excluding CTE references and table functions.
+pub fn visit_query_table_names_mut(query: &mut Query, mut visit: impl FnMut(&mut ObjectName)) {
+    let mut visitor = TableNameVisitor {
+        scope: CteScope::for_query(query),
+        reads_only: true,
+        visit: |name: &mut ObjectName| {
+            visit(name);
+            ControlFlow::<()>::Continue(())
+        },
+    };
+    let _ = AstVisitMut::visit(&mut query.inner, &mut visitor);
+}
+
+/// Visits read tables in a statement and its subqueries, excluding write targets,
+/// CTE references, and table function names.
+pub fn visit_statement_read_table_names_mut(
+    stmt: &mut Statement,
+    mut visit: impl FnMut(&mut ObjectName),
+) {
+    let mut visitor = TableNameVisitor {
+        scope: CteScope::for_statement(stmt),
+        reads_only: true,
+        visit: |name: &mut ObjectName| {
+            visit(name);
+            ControlFlow::<()>::Continue(())
+        },
+    };
+    let _ = AstVisitMut::visit(stmt, &mut visitor);
+}
+
+/// Visits sqlparser relations in a statement, including write targets but excluding
+/// CTE references and table function names. Subqueries in arguments are still visited.
+pub fn visit_statement_relations_mut<B>(
+    stmt: &mut Statement,
+    visit: impl FnMut(&mut ObjectName) -> ControlFlow<B>,
+) -> ControlFlow<B> {
+    let mut visitor = TableNameVisitor {
+        scope: CteScope::for_statement(stmt),
+        reads_only: false,
+        visit,
+    };
+    AstVisitMut::visit(stmt, &mut visitor)
+}
+
+struct TableNameVisitor<F> {
+    scope: CteScope,
+    reads_only: bool,
+    visit: F,
+}
+
+impl<B, F: FnMut(&mut ObjectName) -> ControlFlow<B>> VisitorMut for TableNameVisitor<F> {
+    type Break = B;
+
+    fn pre_visit_statement(&mut self, stmt: &mut SpStatement) -> ControlFlow<Self::Break> {
+        self.scope.enter_statement(stmt);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_statement(&mut self, _stmt: &mut SpStatement) -> ControlFlow<Self::Break> {
+        self.scope.exit_statement();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_query(&mut self, query: &mut sqlparser::ast::Query) -> ControlFlow<Self::Break> {
+        self.scope.enter_query(query);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &mut sqlparser::ast::Query) -> ControlFlow<Self::Break> {
+        self.scope.exit_query();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, factor: &mut TableFactor) -> ControlFlow<Self::Break> {
+        let is_dml_target = self.scope.is_dml_target_factor(factor);
+        if let TableFactor::Table { name, args, .. } = factor {
+            self.scope.mark_table_factor_relation(name);
+            if is_dml_target {
+                if !self.reads_only {
+                    return (self.visit)(name);
+                }
+            } else if args.is_none() && !self.scope.is_cte(name) {
+                return (self.visit)(name);
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_relation(&mut self, relation: &mut ObjectName) -> ControlFlow<Self::Break> {
+        if self.scope.consume_table_factor_relation(relation) {
+            return ControlFlow::Continue(());
+        }
+        if !self.reads_only {
+            return (self.visit)(relation);
         }
         ControlFlow::Continue(())
     }
@@ -1024,10 +1238,7 @@ TQL EVAL (now() - '15s'::interval, now(), '5s') count_values("status_code", {__n
                 "EXPLAIN SELECT * FROM catalog_probe('denied')",
                 Some(vec!["denied"]),
             ),
-            (
-                "SELECT * FROM other_probe('public.granted')",
-                Some(vec!["other_probe"]),
-            ),
+            ("SELECT * FROM other_probe('public.granted')", Some(vec![])),
             (
                 "SELECT * FROM catalog_probe('granted') a JOIN catalog_probe b ON a.id = b.id",
                 Some(vec!["catalog_probe", "granted"]),
@@ -1075,6 +1286,42 @@ TQL EVAL (now() - '15s'::interval, now(), '5s') count_values("status_code", {__n
     fn test_extract_tables_from_statement() {
         for (sql, expected) in [
             ("SELECT * FROM physical_metric", vec!["physical_metric"]),
+            ("SELECT * FROM generate_series(1, 3)", vec![]),
+            ("SELECT * FROM pg_catalog.pg_get_keywords()", vec![]),
+            (
+                "SELECT * FROM generate_series(1, (SELECT count(*) FROM db.metrics))",
+                vec!["db.metrics"],
+            ),
+            (
+                "SELECT * FROM generate_series(1, 3) AS s CROSS JOIN generate_series AS t",
+                vec!["generate_series"],
+            ),
+            (
+                "INSERT INTO target SELECT * FROM generate_series(1, 3)",
+                vec!["target"],
+            ),
+            (
+                "WITH dst AS (SELECT 1) INSERT INTO dst SELECT * FROM dst",
+                vec!["dst"],
+            ),
+            (
+                "WITH dst AS (SELECT * FROM physical_metric) DELETE FROM dst WHERE id IN (SELECT id FROM dst)",
+                vec!["dst", "physical_metric"],
+            ),
+            (
+                "WITH cte AS (SELECT * FROM physical_metric) DELETE FROM dst USING cte, other, generate_series(1, (SELECT count(*) FROM sub))",
+                vec!["dst", "other", "physical_metric", "sub"],
+            ),
+            // DataFusion resolves DELETE targets as tables even with an argument list.
+            ("DELETE FROM target()", vec!["target"]),
+            (
+                "WITH target AS (SELECT 1) DELETE FROM target()",
+                vec!["target"],
+            ),
+            (
+                "WITH s AS (SELECT * FROM generate_series(1, 3)) DELETE FROM target()",
+                vec!["target"],
+            ),
             (
                 "INSERT INTO target SELECT * FROM physical_metric",
                 vec!["physical_metric", "target"],
@@ -1286,6 +1533,201 @@ SELECT * FROM (
                 .collect_vec();
             tables.sort();
             assert_eq!(expected_tables, tables);
+        }
+    }
+
+    #[test]
+    fn test_visit_statement_relations_mut() {
+        for expected in [
+            "INSERT INTO db.dst SELECT * FROM series(1, (SELECT count(*) FROM db.series))",
+            "WITH dst AS (SELECT 1) INSERT INTO db.dst SELECT * FROM dst",
+            "WITH dst AS (SELECT * FROM db.src) DELETE FROM db.dst USING dst, db.other, series(1, 2)",
+        ] {
+            let sql = expected.replace("db.", "");
+            let mut stmt = ParserContext::create_with_dialect(
+                &sql,
+                &GreptimeDbDialect {},
+                ParseOptions::default(),
+            )
+            .unwrap()
+            .remove(0);
+            let _ = visit_statement_relations_mut(&mut stmt, |name| {
+                name.0
+                    .insert(0, ObjectNamePart::Identifier(Ident::new("db")));
+                ControlFlow::<()>::Continue(())
+            });
+            assert_eq!(stmt.to_string(), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_visit_statement_read_table_names_mut() {
+        for expected in [
+            "INSERT INTO dst VALUES (1)",
+            "INSERT INTO dst SELECT * FROM db.src",
+            "INSERT INTO dst SELECT * FROM series(1, (SELECT count(*) FROM db.series))",
+            "WITH cte AS (SELECT * FROM db.src) INSERT INTO dst SELECT * FROM cte, db.other",
+            "WITH dst AS (SELECT 1) INSERT INTO dst SELECT * FROM dst, db.other",
+            "DELETE FROM dst",
+            "DELETE FROM dst USING db.src",
+            "DELETE FROM dst WHERE id IN (SELECT id FROM db.src)",
+            "WITH cte AS (SELECT * FROM db.src) DELETE FROM dst",
+            "WITH dst AS (SELECT * FROM db.src) DELETE FROM dst USING dst, db.other, series(1, (SELECT count(*) FROM db.sub))",
+            "WITH cte AS (SELECT 1) UPDATE dst SET id = src.id FROM db.src, cte",
+            "WITH cte AS (SELECT 1) MERGE INTO dst USING db.src ON dst.id = src.id WHEN MATCHED THEN DELETE",
+        ] {
+            let sql = expected.replace("db.", "");
+            let mut stmt = ParserContext::create_with_dialect(
+                &sql,
+                &GreptimeDbDialect {},
+                ParseOptions::default(),
+            )
+            .unwrap()
+            .remove(0);
+            visit_statement_read_table_names_mut(&mut stmt, |name| {
+                name.0
+                    .insert(0, ObjectNamePart::Identifier(Ident::new("db")));
+            });
+            assert_eq!(stmt.to_string(), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn test_visit_statement_relations_mut_skips_hybrid_ctes() {
+        let visit_and_prefix = |mut stmt: Statement| {
+            let mut visited = Vec::new();
+            let _ = visit_statement_relations_mut(&mut stmt, |name| {
+                visited.push(format_raw_object_name(name));
+                name.0
+                    .insert(0, ObjectNamePart::Identifier(Ident::new("db")));
+                ControlFlow::<()>::Continue(())
+            });
+            (stmt, visited)
+        };
+
+        let parse_one = |sql: &str| {
+            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
+                .unwrap()
+                .remove(0)
+        };
+
+        let (stmt, visited) = visit_and_prefix(parse_one(
+            "CREATE FLOW calc_cte SINK TO metric_cte_sink EVAL INTERVAL '1m' AS WITH tql(ts, the_value) AS (TQL EVAL (now() - '1m'::interval, now(), '5s') metric_cte) SELECT * FROM tql",
+        ));
+        assert!(visited.is_empty(), "{visited:?}");
+        let Statement::CreateFlow(flow) = stmt else {
+            unreachable!()
+        };
+        let SqlOrTql::Sql(query, _) = flow.query.as_ref() else {
+            unreachable!()
+        };
+        assert!(query.to_string().ends_with("SELECT * FROM tql"), "{query}");
+
+        let (stmt, visited) = visit_and_prefix(parse_one(
+            "CREATE FLOW calc_sql SINK TO metric_cte_sink EVAL INTERVAL '1m' AS SELECT * FROM real_tbl",
+        ));
+        assert_eq!(visited, vec!["real_tbl"]);
+        let Statement::CreateFlow(flow) = stmt else {
+            unreachable!()
+        };
+        let SqlOrTql::Sql(query, _) = flow.query.as_ref() else {
+            unreachable!()
+        };
+        assert_eq!(query.to_string(), "SELECT * FROM db.real_tbl");
+
+        let Statement::Query(hybrid_query) = parse_one(
+            "WITH tql AS (TQL EVAL (0, 60, '5s') metric_cte) SELECT * FROM tql JOIN real_tbl ON true",
+        ) else {
+            unreachable!()
+        };
+
+        let cursor_stmt = Statement::DeclareCursor(crate::statements::cursor::DeclareCursor {
+            cursor_name: ObjectName::from(vec![Ident::new("c")]),
+            query: hybrid_query.clone(),
+        });
+        let (stmt, visited) = visit_and_prefix(cursor_stmt);
+        assert_eq!(visited, vec!["real_tbl"]);
+        assert_eq!(
+            stmt.to_string(),
+            "DECLARE c CURSOR FOR WITH tql AS (TQL EVAL (0, 60, '5s') metric_cte) SELECT * FROM tql JOIN db.real_tbl ON true"
+        );
+
+        #[cfg(feature = "enterprise")]
+        {
+            let Statement::CreateTrigger(mut create_trigger) = parse_one(
+                "CREATE TRIGGER tr ON (SELECT 1) EVERY '1m'::INTERVAL NOTIFY (WEBHOOK am URL 'http://127.0.0.1:9093')",
+            ) else {
+                unreachable!()
+            };
+            create_trigger.trigger_on.query =
+                SqlOrTql::Sql((*hybrid_query).clone(), hybrid_query.to_string());
+            let (stmt, visited) = visit_and_prefix(Statement::CreateTrigger(create_trigger));
+            assert_eq!(visited, vec!["real_tbl"]);
+            let Statement::CreateTrigger(trigger) = stmt else {
+                unreachable!()
+            };
+            let SqlOrTql::Sql(query, _) = &trigger.trigger_on.query else {
+                unreachable!()
+            };
+            assert!(
+                query
+                    .to_string()
+                    .ends_with("SELECT * FROM tql JOIN db.real_tbl ON true"),
+                "{query}"
+            );
+
+            let Statement::AlterTrigger(mut alter_trigger) =
+                parse_one("ALTER TRIGGER tr ON (SELECT 1) EVERY '1m'::INTERVAL")
+            else {
+                unreachable!()
+            };
+            alter_trigger.operation.trigger_on.as_mut().unwrap().query =
+                SqlOrTql::Sql((*hybrid_query).clone(), hybrid_query.to_string());
+            let (stmt, visited) = visit_and_prefix(Statement::AlterTrigger(alter_trigger));
+            assert_eq!(visited, vec!["real_tbl"]);
+            let Statement::AlterTrigger(alter) = stmt else {
+                unreachable!()
+            };
+            let Some(trigger_on) = &alter.operation.trigger_on else {
+                unreachable!()
+            };
+            let SqlOrTql::Sql(query, _) = &trigger_on.query else {
+                unreachable!()
+            };
+            assert!(
+                query
+                    .to_string()
+                    .ends_with("SELECT * FROM tql JOIN db.real_tbl ON true"),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_visit_query_table_names_mut() {
+        for expected in [
+            "WITH pg_class AS (SELECT relname FROM db.pg_class) SELECT * FROM pg_class",
+            "WITH RECURSIVE pg_class AS (SELECT * FROM pg_class) SELECT * FROM pg_class",
+            "WITH a AS (SELECT * FROM db.b), b AS (SELECT * FROM a) SELECT * FROM b",
+            "SELECT * FROM (WITH t AS (SELECT 1) SELECT * FROM t) AS a JOIN db.t ON true",
+            "SELECT * FROM pg_class((SELECT count(*) FROM db.pg_class))",
+            "WITH pg_class AS (TQL EVAL (0, 10, '5s') pg_tables) SELECT * FROM pg_class JOIN db.pg_tables ON true",
+        ] {
+            let sql = expected.replace("db.", "");
+            let mut stmts = ParserContext::create_with_dialect(
+                &sql,
+                &GreptimeDbDialect {},
+                ParseOptions::default(),
+            )
+            .unwrap();
+            let Statement::Query(query) = &mut stmts[0] else {
+                unreachable!()
+            };
+            visit_query_table_names_mut(query, |name| {
+                name.0
+                    .insert(0, ObjectNamePart::Identifier(Ident::new("db")));
+            });
+            assert_eq!(query.to_string(), expected);
         }
     }
 

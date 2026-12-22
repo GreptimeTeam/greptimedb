@@ -280,8 +280,9 @@ fn create_table_constraints(
             column: Ident::with_quote(quote_style, column_name),
         });
     }
-    if !table_meta.primary_key_indices.is_empty() {
-        let columns = primary_key_columns_for_show_create(table_meta, engine)
+    let visible_keys = primary_key_columns_for_show_create(table_meta, engine);
+    if !visible_keys.is_empty() {
+        let columns = visible_keys
             .into_iter()
             .map(|name| Ident::with_quote(quote_style, name))
             .collect();
