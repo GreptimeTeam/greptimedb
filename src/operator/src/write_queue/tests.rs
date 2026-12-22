@@ -641,36 +641,6 @@ async fn test_settle_with_retained_clone_publishes_with_request_charge_retained(
 }
 
 #[test]
-fn test_retained_request_handle_keeps_request_charge_after_settlement() {
-    let budget = MemoryBudget::new(u64::MAX, 1);
-    let admission = Admission::new(budget.clone());
-    let mut admitted = admission.admit(record(10)).unwrap();
-    let completion = admitted.take_completion().unwrap();
-    let request = admitted.retained_request_for_test();
-    let request_weak = request.request_weak();
-
-    admitted.settle(FinalSettlement::ReplayNotSent);
-
-    // The record charge is gone; the request handle still holds the request
-    // charge and the request allocation, and the completion entry still holds
-    // its charge and the slot.
-    assert_eq!(request_weak.strong_count(), 1);
-    assert_eq!(
-        budget.retained_bytes(),
-        10 + REQUEST_HANDLE_ALLOWANCE + COMPLETION_STATE_ALLOWANCE
-    );
-    assert_eq!(budget.retained_records(), 1);
-
-    drop(request);
-    assert_eq!(request_weak.strong_count(), 0);
-    assert_eq!(budget.retained_bytes(), COMPLETION_STATE_ALLOWANCE);
-
-    drop(completion);
-    assert_eq!(budget.retained_bytes(), 0);
-    assert_eq!(budget.retained_records(), 0);
-}
-
-#[test]
 fn test_shared_charge_stays_charged_while_any_retained_handle_exists() {
     let budget = MemoryBudget::new(u64::MAX, 4);
     let admission = Admission::new(budget.clone());

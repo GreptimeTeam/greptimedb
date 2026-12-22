@@ -12,6 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Admission boundary for the process-local write queue.
+//!
+//! [`Admission::admit`] checks the admission gate, validates the record,
+//! reserves its budget charges, allocates an entry id and transfers ownership
+//! into an [`AdmittedRecord`]. Acceptance is the admission linearization point
+//! with respect to [`Admission::transition`]; it does not insert the record
+//! into a queue store, establish FIFO order, make it replay-eligible or mean
+//! that the write was enqueued or completed.
+//!
+//! Transitioning `Open -> Draining` closes the admission gate: later
+//! admissions are rejected, while records admitted before the transition may
+//! still be held by their callers awaiting handoff to later layers. This module
+//! does not insert records into a store, drain them in FIFO order or drain a
+//! background worker during shutdown; a later queue-store integration owns
+//! those steps.
+
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -65,43 +81,14 @@ pub(crate) const RECORD_STATE_ALLOWANCE: u64 = 512;
 /// after the record itself is settled.
 pub(crate) const COMPLETION_STATE_ALLOWANCE: u64 = 256;
 
-/// The admission boundary for the process-local write queue.
+/// The admission gate for the process-local write queue.
 ///
 /// [`Self::admit`] is the only path that accepts a [`Record`] and reserves its
-/// budget charges. It is the admission linearization point, not the
-/// queue-store publication point: acceptance does not insert the record into
-/// the queue store, does not establish FIFO order and does not make the record
-/// replay-eligible. Clones share one queue state, budget and entry-id counter.
+/// budget charges. Clones share one queue state, budget and entry-id counter.
 /// Independently constructed admissions have separate entry-id counters even
 /// when they share one budget, so an [`EntryId`] is unique only within one
-/// admission and its clones.
-///
-/// # Queue-store integration
-///
-/// The component that owns the queue store coordinates admission, store
-/// insertion, FIFO ordering and shutdown draining in one ordered path per
-/// record:
-///
-/// - A queue store binds to exactly one [`Admission`] and its clones. If
-///   records from independently constructed admissions ever enter one store,
-///   the store key must include the admitting admission's namespace, because
-///   their entry ids may collide.
-/// - No record accepted before the shutdown drain boundary may be inserted
-///   after it.
-/// - Draining must not observe an empty store and finish while an accepted
-///   record is still waiting to be inserted.
-/// - [`Admission::transition`] to `Draining` only closes the admission gate.
-///   A later `Draining → Closed` transition does not prove the store is empty
-///   or drained. The owner must confirm both that the store has drained and
-///   that no accepted record is still waiting to be inserted before closing.
-/// - FIFO order follows actual store-insertion order, not [`EntryId`]
-///   allocation order; entry-id order is not a publication order.
-/// - Admission acceptance alone does not make a record replay-eligible.
-///   Insertion must succeed first.
-/// - If insertion fails or is refused by shutdown, the owner releases the
-///   admitted record. Dropping an unsettled record publishes a terminal
-///   settlement (see [`AdmittedRecord`]), so no completion observer is left
-///   unresolved.
+/// admission and its clones. Admission acceptance and its boundary with later
+/// queue-store integration are described in the module documentation.
 #[derive(Clone)]
 pub(crate) struct Admission {
     inner: Arc<AdmissionInner>,
@@ -111,8 +98,8 @@ pub(crate) struct Admission {
 /// owned by its caller.
 ///
 /// Acceptance reserves budget charges, allocates the entry id and creates the
-/// completion entry. It does not insert the record into the queue store or
-/// make it replay-eligible; see [`Admission`].
+/// completion entry. What acceptance does and does not establish is described
+/// in the [module documentation](self).
 ///
 /// # Charge ownership
 ///
@@ -139,26 +126,22 @@ pub(crate) struct Admission {
 ///
 /// Dropping this value publishes [`FinalSettlement::ReplayNotSent`]
 /// unconditionally unless [`Self::settle`] already published the owner's
-/// outcome; both paths cannot publish.
+/// outcome; both paths cannot publish. The fallback runs only after the record,
+/// its charge and the retained-request handle have been released, because
+/// [`CompletionOwner`] is declared after those fields and Rust drops fields in
+/// declaration order. The completion observer is declared after the owner and
+/// is dropped afterward.
 ///
-/// That fallback is valid only for this pre-replay core. The queue core
-/// starts no replay and tracks no authorization, invocation phase or
-/// submission state, and this value exposes no production access to the
-/// retained request, so nothing in this change can start a transport from it.
-/// The fallback is still a caller contract rather than a type-system
-/// guarantee: a future replay integration must keep this owner alive and owned
-/// for the whole replay lifecycle and must not let an invocation escape it.
-/// Once an invocation may have entered the transport boundary, or a worker
-/// panic, cancellation or exit leaves it unprovable whether the invocation
-/// started, the final settlement must be [`FinalSettlement::IssueUnknown`].
-/// Evidence-based settlement goes through [`FinalSettlement::from_evidence`],
-/// which applies the variant precedence, and never relies on this fallback. A
-/// future integration that hands out request handles must also design an
-/// invocation/evidence guard so an abnormal exit cannot reuse the fallback
-/// when it cannot prove that no invocation started.
-///
-/// The record's first-round disposition describes an earlier stage and never
-/// determines the settlement.
+/// That fallback is valid only for this pre-replay core. The queue core starts
+/// no replay, tracks no authorization, invocation phase or submission state,
+/// and this value exposes no production access to the retained request. A
+/// future replay integration must keep this owner alive for the whole replay
+/// lifecycle and settle [`FinalSettlement::IssueUnknown`] once an invocation
+/// may have entered the transport boundary or an abnormal exit leaves it
+/// unprovable whether the invocation started. Evidence-based settlement goes
+/// through [`FinalSettlement::from_evidence`] and never relies on this
+/// fallback. See the settlement contract in [`crate::write_queue`] for when
+/// `ReplayNotSent` is valid.
 #[must_use = "dropping without settling publishes ReplayNotSent; call settle when the outcome is known"]
 pub(crate) struct AdmittedRecord {
     /// The record accepted by admission. Present for as long as this value is
@@ -184,12 +167,10 @@ pub(crate) struct AdmittedRecord {
 
 /// Publishes the drop fallback for an [`AdmittedRecord`].
 ///
-/// The owner is a field of the admitted value rather than an implementation of
-/// [`Drop`] on it. Rust drops struct fields in declaration order, so the
-/// sibling fields holding the record, its charge and the request handle are
-/// released before this field publishes. [`AdmittedRecord::settle`] takes the
-/// entry out of the owner before publishing an explicit settlement, so the two
-/// paths cannot both publish.
+/// This field is declared after the record, its charge and the request handle,
+/// so dropping an unsettled value releases those siblings before this field
+/// publishes. [`AdmittedRecord::settle`] takes the entry out before
+/// publishing an explicit settlement, so the two paths cannot both publish.
 struct CompletionOwner {
     entry: Option<Arc<CompletionEntry>>,
 }
@@ -207,17 +188,9 @@ impl Drop for CompletionOwner {
             // An explicit settlement already published the terminal state.
             return;
         };
-        // This fallback publishes `ReplayNotSent` unconditionally, regardless
-        // of the first-round disposition and even when the record is already
-        // gone (an interrupted `settle`). It is valid only in this pre-replay
-        // core: the core starts no replay and tracks no authorization,
-        // invocation phase or submission state, and the request is not
-        // exposed to production code here. A future replay path must keep this
-        // owner alive across the whole lifecycle and publish `IssueUnknown`
-        // once an invocation may have entered the transport boundary or an
-        // abnormal exit leaves that unprovable; see the type documentation.
-        // The first-round disposition describes an earlier stage and is not
-        // replay evidence, so it is not consulted here.
+        // The drop fallback publishes `ReplayNotSent` regardless of the
+        // first-round disposition; see the `AdmittedRecord` drop fallback
+        // contract.
         let _ = entry.settle(FinalSettlement::ReplayNotSent);
     }
 }
@@ -297,16 +270,27 @@ impl Reservation {
 /// Lock order is always admission state → budget, never the reverse. Dropping
 /// a [`ChargeGuard`] takes only the budget lock, including on admission error
 /// paths that unwind while the admission lock is held, so that order is
-/// preserved there too. The critical section in [`Admission::admit`] runs no
-/// user callbacks; no fallible step mutates shared admission state, and the
-/// entry-id counter is committed last. A lock guard is released on unwind in
-/// either mutex implementation; `parking_lot::Mutex` additionally does not
+/// preserved there too. In production builds the critical section in
+/// [`Admission::admit`] runs no user callbacks; test-only hooks compile only
+/// under `#[cfg(test)]`. No fallible step mutates shared admission state, and
+/// the entry-id counter is committed last. A lock guard is released on unwind
+/// in either mutex implementation; `parking_lot::Mutex` additionally does not
 /// poison, so a panic in one caller cannot leave later `admit` or `transition`
 /// calls observing a poisoned lock.
 struct AdmissionInner {
     state: Mutex<AdmissionState>,
     budget: MemoryBudget,
+    /// Test-only hook called inside the state-lock critical section before
+    /// the entry id is committed.
+    #[cfg(test)]
+    admit_hook: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Test-only hook called before `transition` acquires the state lock.
+    #[cfg(test)]
+    transition_hook: Option<TransitionHook>,
 }
+
+#[cfg(test)]
+type TransitionHook = Box<dyn Fn(&Mutex<AdmissionState>) + Send + Sync>;
 
 struct AdmissionState {
     queue: QueueState,
@@ -329,6 +313,10 @@ impl Admission {
                     next_entry_id,
                 }),
                 budget,
+                #[cfg(test)]
+                admit_hook: None,
+                #[cfg(test)]
+                transition_hook: None,
             }),
         }
     }
@@ -339,24 +327,53 @@ impl Admission {
         Self::with_id_counter(budget, Some(next_entry_id))
     }
 
+    #[cfg(test)]
+    fn with_hooks(
+        budget: MemoryBudget,
+        admit_hook: impl Fn() + Send + Sync + 'static,
+        transition_hook: impl Fn(&Mutex<AdmissionState>) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            inner: Arc::new(AdmissionInner {
+                state: Mutex::new(AdmissionState {
+                    queue: QueueState::Open,
+                    next_entry_id: Some(0),
+                }),
+                budget,
+                admit_hook: Some(Box::new(admit_hook)),
+                transition_hook: Some(Box::new(transition_hook)),
+            }),
+        }
+    }
+
     /// Applies one queue lifecycle transition to the state shared by all
     /// clones.
     ///
-    /// `Draining → Closed` only closes the admission gate. It does not prove
-    /// the queue store has drained or that every accepted record reached the
-    /// store; the store owner is responsible for that check (see the
-    /// queue-store contract on [`Admission`]).
+    /// `Open -> Draining` rejects subsequent admissions; an admission that
+    /// already holds the state lock completes before the transition can acquire
+    /// it. The transition does not wait for records admitted earlier to be
+    /// inserted or drained. `Draining -> Closed` only closes the admission
+    /// gate; it does not prove the queue store is empty or drained.
     pub(crate) fn transition(&self, next: QueueState) -> Result<(), QueueStateError> {
+        #[cfg(test)]
+        if let Some(hook) = &self.inner.transition_hook {
+            hook(&self.inner.state);
+        }
         let mut state = self.inner.state.lock();
         let next = state.queue.transition(next)?;
         state.queue = next;
         Ok(())
     }
 
-    /// Atomically charges the budget, allocates the entry id and accepts the
-    /// record. Acceptance only reserves resources: the record is not inserted
-    /// into the queue store and is not replay-eligible until the queue owner
-    /// inserts it under the contract documented on [`Admission`].
+    /// Atomically validates the record, reserves its budget charges, allocates
+    /// the entry id and accepts it if the admission gate is `Open`.
+    ///
+    /// The state lock is held from the gate check through structural
+    /// validation, budget reservation, ownership transfer and entry-id
+    /// allocation. A concurrent transition to `Draining` therefore either
+    /// completes before this call and rejects it with
+    /// [`AdmissionError::Draining`], or waits until the accepted record has
+    /// been committed.
     ///
     /// This method performs structural validation and resource accounting; it
     /// does not check whether the write is eligible for the production retry
@@ -371,17 +388,8 @@ impl Admission {
     /// that stored instant rather than recomputing a relative budget. A
     /// checked-clock overflow rejects admission and rolls back the reservation.
     /// On success, the completion entry and its observer already exist when
-    /// this method returns.
-    ///
-    /// Admission reserves `exclusive_bytes + REQUEST_HANDLE_ALLOWANCE` for the
-    /// request and `record_bytes + RECORD_STATE_ALLOWANCE` for the record. It
-    /// clones the record's shared guard references into the retained-request
-    /// handle without reserving them again: those guards already cover shared
-    /// allocations charged on this budget. The record keeps its own shared
-    /// guard clones, so dropping the record does not release a shared allocation
-    /// that a retained handle can still reach. An owner outside the queue that
-    /// can still reach a shared allocation must hold its own clone of the same
-    /// shared charge; admission cannot account for it.
+    /// this method returns. The charges reserved by this call and their owners
+    /// are documented on [`AdmittedRecord`].
     ///
     /// Rejection is atomic with respect to this admission: a rejected call
     /// commits none of the charges it would have reserved. The reservation is
@@ -454,6 +462,11 @@ impl Admission {
             .map_err(|_| AdmissionError::InvalidRecord)?;
         let retained_request = Arc::new(retained_request);
 
+        #[cfg(test)]
+        if let Some(hook) = &self.inner.admit_hook {
+            hook();
+        }
+
         state.next_entry_id = entry_id.checked_add(1);
 
         Ok(AdmittedRecord {
@@ -501,10 +514,8 @@ impl AdmittedRecord {
     /// The returned handle shares the completion entry, which owns both the
     /// completion charge and the record-slot charge, so both stay accounted
     /// until this value and the handle are released. It does not take over
-    /// settlement: [`Self::settle`] publishes an explicit outcome, and
-    /// dropping this value publishes the
-    /// [`FinalSettlement::ReplayNotSent`] default unconditionally; the
-    /// type-level documentation states when that default is valid.
+    /// settlement; see [`Self::settle`] and the type documentation for the drop
+    /// fallback.
     pub(crate) fn take_completion(&mut self) -> Option<CompletionHandle> {
         self.completion.take()
     }
@@ -536,24 +547,16 @@ impl AdmittedRecord {
     /// released with its last reference; a retained completion handle keeps
     /// both accounted after settlement.
     ///
-    /// # Publication and panic safety
-    ///
     /// The completion entry is taken only after the record-owned resources
-    /// have been released. A value dropped without an explicit settlement
-    /// releases the same resources through its field drop order before the
-    /// owner field publishes the fallback, so both paths keep the
-    /// release-before-publication order. Normal cleanup does not leave a
-    /// waiter unresolved: dropping owned data and reference counts runs no
-    /// user callback, and a charge guard drop only takes the budget lock and
-    /// updates one counter.
-    ///
-    /// Publication itself has two phases: the entry writes the terminal state
-    /// under its state lock, then releases the lock and wakes waiters. A panic
-    /// in the wake-up phase therefore does not unpublish the terminal state; a
-    /// later observer can still read it. `wait` registers for notification
-    /// before observing the state, so a settlement published before that
-    /// registration is not lost. The publishing critical section allocates
-    /// nothing and runs no user callback.
+    /// have been released. Dropping without an explicit settlement follows the
+    /// same release-before-publication order through the field drop order, so
+    /// the explicit-settlement and drop-fallback paths cannot both publish, and
+    /// a panic while dropping an earlier field still unwinds the remaining
+    /// fields in declaration order before the owner publishes. Normal cleanup
+    /// runs no user callbacks: dropping owned data and reference counts does
+    /// not invoke them, and a charge guard drop only takes the budget lock and
+    /// updates one counter. Publication and waiter notification follow the
+    /// completion contract in [`crate::write_queue`].
     ///
     /// Bounded metadata is extracted with [`Self::record`] before settlement.
     pub(crate) fn settle(mut self, settlement: FinalSettlement) {
@@ -586,6 +589,7 @@ impl AdmittedRecord {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
     use std::sync::{Arc, Barrier};
     use std::thread;
     use std::time::Duration;
@@ -941,47 +945,71 @@ mod tests {
     #[test]
     fn test_admit_is_serialized_with_transition_to_draining() {
         let budget = MemoryBudget::new(u64::MAX, 10);
-        let admission = Admission::new(budget.clone());
-        let barrier = Arc::new(Barrier::new(2));
+        let (admit_entered_tx, admit_entered_rx) = mpsc::channel();
+        let (release_admit_tx, release_admit_rx) = mpsc::channel();
+        let (transition_probe_tx, transition_probe_rx) = mpsc::channel();
+        let release_admit_rx = Mutex::new(release_admit_rx);
+        let transition_probe_tx = Mutex::new(transition_probe_tx);
+
+        let admission = Admission::with_hooks(
+            budget.clone(),
+            move || {
+                admit_entered_tx.send(()).unwrap();
+                release_admit_rx.lock().recv().unwrap();
+            },
+            move |state: &Mutex<AdmissionState>| {
+                let lock_was_held = state.try_lock().is_none();
+                transition_probe_tx.lock().send(lock_was_held).unwrap();
+            },
+        );
 
         let admitter = {
             let admission = admission.clone();
-            let barrier = Arc::clone(&barrier);
-            thread::spawn(move || {
-                barrier.wait();
-                admission.admit(record(10))
-            })
+            thread::spawn(move || admission.admit(record(10)))
         };
+        admit_entered_rx.recv().unwrap();
+        // Admission is paused inside its state-lock critical section, after
+        // validation, reservation and ownership transfer, before committing
+        // the entry id.
+        let paused_bytes = budget.retained_bytes();
+        let paused_records = budget.retained_records();
+
         let transitioner = {
             let admission = admission.clone();
-            let barrier = Arc::clone(&barrier);
-            thread::spawn(move || {
-                barrier.wait();
-                admission.transition(QueueState::Draining)
-            })
+            thread::spawn(move || admission.transition(QueueState::Draining))
         };
+        // The probe runs before `transition` acquires the state lock. In the
+        // serialized implementation it observes the admission's lock held;
+        // only after that probe do we let admission finish.
+        let lock_was_held = transition_probe_rx.recv().unwrap();
+        release_admit_tx.send(()).unwrap();
 
         let admit_result = admitter.join().unwrap();
-        assert!(transitioner.join().unwrap().is_ok());
-        match admit_result {
-            Ok(admitted) => {
-                // The admission won the race and holds exactly one record.
-                assert_eq!(budget.retained_records(), 1);
-                drop(admitted);
-            }
-            Err(error) => {
-                // The transition won and the admission committed nothing.
-                assert_eq!(error, AdmissionError::Draining);
-                assert_unaccounted(&budget);
-            }
-        }
+        let transition_result = transitioner.join().unwrap();
+        assert!(
+            lock_was_held,
+            "transition could acquire the admission state lock while admit was paused"
+        );
+        assert_eq!(paused_bytes, admitted_bytes(10));
+        assert_eq!(paused_records, 1);
+        assert!(transition_result.is_ok());
 
-        // Draining was entered after a successful admit, or won the race;
-        // either way it rejects every later admission without charging.
+        let admitted = admit_result.unwrap();
+        assert_eq!(admitted.entry_id(), 0);
+        assert_eq!(admission.inner.state.lock().next_entry_id, Some(1));
+        assert_eq!(budget.retained_bytes(), admitted_bytes(10));
+        assert_eq!(budget.retained_records(), 1);
+
+        // The transition committed after admission, so another admission is
+        // rejected without consuming an id, budget or record slot.
         assert_eq!(
             admission.admit(record(10)).err().unwrap(),
             AdmissionError::Draining
         );
+        assert_eq!(budget.retained_bytes(), admitted_bytes(10));
+        assert_eq!(budget.retained_records(), 1);
+
+        drop(admitted);
         assert_unaccounted(&budget);
     }
 

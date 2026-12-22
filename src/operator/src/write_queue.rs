@@ -60,7 +60,8 @@
 //! publication's linearization point. A waiter creates its notification future
 //! before observing the state. Publication notifies waiters only after
 //! releasing the state lock, so a woken waiter can observe the state without
-//! waiting for the publisher.
+//! waiting for the publisher. A panic in the wake-up phase therefore cannot
+//! unpublish the terminal state.
 //!
 //! A wait wakes to re-check the entry's settlement state; the notification is
 //! not the settlement result. Timing out or cancelling a wait only ends that
@@ -68,41 +69,26 @@
 //! or later waiters.
 //!
 //! The completion entry owns the completion charge and the record-slot charge
-//! passed when it is created, and releases them when its last owner is
-//! dropped. A retained [`CompletionHandle`](completion::CompletionHandle) keeps
-//! both accounted after the record itself is settled. Waiting does not change
-//! this ownership or resource lifetime.
+//! passed when it is created and releases them when its last owner is dropped.
+//! A retained [`CompletionHandle`](completion::CompletionHandle) keeps both
+//! accounted after the record itself is settled. Waiting does not change this
+//! ownership or resource lifetime; charge lifetimes across admission are
+//! documented on [`AdmittedRecord`](admission::AdmittedRecord).
 //!
 //! # Admission
 //!
-//! Admission acceptance reserves the budget charges, assigns the entry id and
-//! creates the completion entry. It is the admission linearization point, not
-//! insertion into a queue store, not FIFO ordering and not replay
-//! authorization; a later store owner must insert the admitted record before it
-//! is replay-eligible.
+//! Admission accepts a record and reserves its charges under the admission
+//! state lock. Acceptance does not insert the record into a queue store,
+//! establish FIFO order, make it replay-eligible or mean the write is enqueued
+//! or completed; a later queue-store owner performs those steps. Charge
+//! ownership and the drop fallback are documented on
+//! [`AdmittedRecord`](admission::AdmittedRecord).
 //!
-//! The charges reserved by one acceptance have separate owners and separate
-//! lifetimes: the request charge (the request-payload estimate plus the fixed
-//! request-handle allowance) belongs to the retained-request handle, the
-//! admitted record's own charge (the record-metadata estimate plus the fixed
-//! record-state allowance) belongs to the admitted value, and the completion
-//! charge and record slot belong to the completion entry. The entry keeps its
-//! two charges accounted until its last owner is dropped, so a completion
-//! handle still holds completion accounting after the record is settled.
-//! Shared charges are reserved once by their original owner and are not
-//! reserved again by admission. The record and the retained-request handle each
-//! hold clones of the same shared guards; dropping the record releases only
-//! the record's clones, and the shared allocation stays charged until the last
-//! clone is dropped.
-//!
-//! Dropping an admitted record without an explicit settlement publishes
-//! [`FinalSettlement::ReplayNotSent`](settlement::FinalSettlement::ReplayNotSent).
-//! That fallback is valid only for this
-//! pre-replay core, which starts no replay and tracks no authorization or
-//! invocation state; a future replay integration must keep the settlement
-//! owner alive across the whole lifecycle and settle
-//! [`FinalSettlement::IssueUnknown`](settlement::FinalSettlement::IssueUnknown)
-//! from evidence once an invocation may have entered the transport boundary.
+//! Transitioning `Open -> Draining` closes the admission gate for later
+//! records. Records admitted before the transition may still be held by their
+//! callers awaiting handoff to later layers, and the admission layer does not
+//! insert records into a queue store, drain them in FIFO order or drain a
+//! background worker during shutdown.
 //!
 //! # Memory accounting
 //!
@@ -195,8 +181,8 @@
 //! not applied, and the record's first-round outcome never determines the
 //! settlement.
 //!
-//! The settlement owner's drop fallback and its limitations are documented on
-//! [`AdmittedRecord`](admission::AdmittedRecord).
+//! The settlement owner's drop fallback and its caller obligations are
+//! documented on [`AdmittedRecord`](admission::AdmittedRecord).
 
 mod admission;
 mod completion;
