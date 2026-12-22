@@ -2651,9 +2651,23 @@ async fn test_narthex_cleanup_failure_drains_tracking() {
     assert!(tracker.cleanup_for_test().await.is_err());
     assert_eq!(0, tracker.num_tracked_files());
     let paths = std::mem::take(&mut *attempts.lock().unwrap());
-    assert_eq!(paths.len(), 3);
-    let puffin = paths.iter().find(|path| path.ends_with(".puffin")).unwrap();
-    assert!(puffin.contains(&series.file_id.to_string()));
+    // Each artifact may have created its initial Puffin before the metadata returned.
+    assert_eq!(paths.len(), 4);
+    let puffins = paths
+        .iter()
+        .filter(|path| path.ends_with(".puffin"))
+        .collect::<Vec<_>>();
+    assert_eq!(puffins.len(), 2);
+    assert!(
+        puffins
+            .iter()
+            .any(|path| path.contains(&series.file_id.to_string()))
+    );
+    assert!(
+        puffins
+            .iter()
+            .any(|path| path.contains(&sample.file_id.to_string()))
+    );
     assert_eq!(
         paths
             .iter()

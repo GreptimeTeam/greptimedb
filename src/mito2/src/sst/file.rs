@@ -41,7 +41,7 @@ use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheManagerRef;
 use crate::cache::file_cache::{FileType, IndexKey};
 use crate::region::options::IndexOptions;
-use crate::series_index::samples::bulk::FlushedSeriesIndexHandle;
+use crate::series_index::samples::NarthexFlushOutputsHandle;
 use crate::sst::file_metadata::MetadataRef;
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::file_ref::{FileReferenceManager, FileReferenceManagerRef};
@@ -1378,11 +1378,11 @@ pub(crate) enum NarthexFileKind {
 pub(crate) struct UncommittedSsts {
     region_id: RegionId,
     files: Arc<Mutex<HashMap<FileId, UncommittedFile>>>,
-    /// Retry records of the series indexes this job wrote, keyed by file id.
+    /// Reuse records of the encoded parts this job wrote, keyed by every file they name.
     ///
-    /// They are dropped when the file is deleted and when the edit that references them is
-    /// published, so a record never outlives the object it names.
-    series_index_records: Arc<Mutex<HashMap<FileId, FlushedSeriesIndexHandle>>>,
+    /// A record is dropped when one of its files is deleted and when the edit that references
+    /// them is published, so it never outlives what it names.
+    series_index_records: Arc<Mutex<HashMap<FileId, NarthexFlushOutputsHandle>>>,
     access_layer: AccessLayerRef,
     cache_manager: Option<CacheManagerRef>,
 }
@@ -1468,7 +1468,7 @@ impl UncommittedSsts {
     pub(crate) fn track_series_index_record(
         &self,
         file_id: FileId,
-        record: FlushedSeriesIndexHandle,
+        record: NarthexFlushOutputsHandle,
     ) {
         self.series_index_records
             .lock()
@@ -1552,7 +1552,17 @@ impl UncommittedSsts {
                         }
                     }
                     match kind {
-                        NarthexFileKind::Samples => location::narthex_samples_dir(&region_dir, id),
+                        NarthexFileKind::Samples => {
+                            // The samples writer may have created its sidecar before the
+                            // index metadata reached the caller, so cleanup always covers
+                            // the initial Puffin of an uncommitted samples file.
+                            let index_id =
+                                RegionIndexId::new(RegionFileId::new(self.region_id, id), 0);
+                            if let Err(error) = self.access_layer.delete_index(index_id).await {
+                                failure = Some(error);
+                            }
+                            location::narthex_samples_dir(&region_dir, id)
+                        }
                         NarthexFileKind::SeriesIndex => {
                             // A record that outlived the file it names would let a retry publish
                             // a missing object.

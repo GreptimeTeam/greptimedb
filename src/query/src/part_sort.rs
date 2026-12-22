@@ -464,6 +464,7 @@ impl PartSortStream {
             end: max_end,
             num_rows: 0,   // Not used for validation
             identifier: 0, // Not used for validation
+            num_rows_unknown: false,
         })
     }
 
@@ -837,6 +838,7 @@ mod test {
                         end: Timestamp::new(range.1, unit.into()),
                         num_rows: data.iter().map(|b| b.len()).sum(),
                         identifier,
+                        num_rows_unknown: false,
                     };
 
                     let batches = data

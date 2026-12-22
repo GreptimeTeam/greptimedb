@@ -59,8 +59,9 @@ use crate::sst::parquet::{SstInfo, WriteOptions};
 use crate::sst::{DEFAULT_WRITE_CONCURRENCY, FormatType};
 
 pub use crate::sst::narthex::{
-    NarthexPairWriteOutput, NarthexSeriesCacheOptions, NarthexSeriesWriter, write_narthex_pair,
-    write_narthex_pair_with_cache, write_narthex_samples,
+    NarthexPairWriteOutput, NarthexSeriesCacheOptions, NarthexSeriesWriter, SamplesRowObserver,
+    write_narthex_pair, write_narthex_pair_with_cache, write_narthex_pair_with_observer,
+    write_narthex_samples,
 };
 
 pub type AccessLayerRef = Arc<AccessLayer>;

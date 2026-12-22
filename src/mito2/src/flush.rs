@@ -73,8 +73,10 @@ use crate::series_index::cache::{
     SeriesIndexCache, SeriesSelection, WrittenSeriesDelta, region_owner,
 };
 use crate::series_index::coverage::CoverageBucketConfig;
-use crate::series_index::samples::bulk::FlushedSeriesIndex;
-use crate::sst::file::{FileMeta, FileMetaRef, RowSequenceProvenance, UncommittedSsts};
+use crate::series_index::samples::NarthexFlushOutputs;
+use crate::sst::file::{
+    FileMeta, FileMetaRef, RegionFileId, RowSequenceProvenance, UncommittedSsts,
+};
 use crate::sst::index::build::IndexBuildInputs;
 use crate::sst::index::handler::IndexKindProviderRef;
 use crate::sst::index::registry::IndexRegistry;
@@ -737,7 +739,7 @@ impl MemtableSstWriter {
             return Ok(None);
         };
         let registry = IndexRegistry::from_config(&self.engine_config, Some(provider.clone()))?;
-        let plan = registry.plan_series_indexes(
+        let plan = registry.plan_narthex_sample_indexes(
             &version.metadata,
             &self.index_options,
             crate::sst::index::IndexBuildType::Flush,
@@ -1235,84 +1237,117 @@ impl MemtableSstWriter {
                             )
                             .await?;
                         metrics.write_batch = start.elapsed();
-                        if preserve_encoded_ssts && let Some(previous) = part.flush_series_index() {
-                            // The earlier attempt may already have published this index, so the
-                            // retry reuses it and keeps its cache rows. The record is registered
-                            // for this attempt too, so publishing the edit drops it.
-                            uncommitted.track_series_index_record(
-                                previous.file.file_id,
-                                part.series_index_handle(),
-                            );
-                            (Some(previous.file), previous.delta)
-                        } else {
-                            let unit = metadata.time_index_type().unit();
-                            let selection = cache
-                                .as_ref()
-                                .map(|cache| cache.selection(unit))
-                                .unwrap_or_else(SeriesSelection::disabled);
-                            if let Some(cache) = &cache
-                                && selection.role().is_none()
-                            {
-                                crate::metrics::NARTHEX_SERIES_CACHE_FILES_TOTAL
-                                    .with_label_values(&[cache.cache.role(), "bypass"])
-                                    .inc();
-                            }
-                            let output = match crate::sst::narthex::write_bulk_series(
-                                &access_layer,
-                                cache_manager.write_cache(),
-                                metadata,
-                                part,
-                                encoded.sst_info.time_range,
-                                &uncommitted,
-                                selection,
-                            )
-                            .await
-                            {
-                                Ok(output) => output,
-                                Err(error) => {
-                                    // The attempt discarded its own index, so no record of it
-                                    // may survive for a later retry to reuse.
-                                    part.clear_flush_series_index();
-                                    return Err(error);
-                                }
-                            };
-                            let mut index = output.series;
-                            if let (Some(inputs), Some(params), Some(series_index)) =
-                                (sample_indexes, index_build_params, index.as_mut())
-                            {
-                                let start = Instant::now();
-                                crate::sst::narthex::build_part_indexes(
-                                    &access_layer,
-                                    params,
-                                    inputs,
-                                    series_index.file_id(),
-                                    part,
-                                )
-                                .await?
-                                .apply_to(series_index)?;
-                                metrics.update_index = start.elapsed();
-                            }
-                            if let Some(series_index) = &index {
-                                uncommitted.track_series_index(series_index);
-                            }
-                            let delta = output.delta.map(Arc::new);
-                            match &index {
-                                Some(series_index) => {
+                        // Both artifacts come from the attempt that uploaded this part, so a
+                        // retry reuses that attempt's outputs instead of rebuilding them.
+                        let cached = preserve_encoded_ssts
+                            .then(|| part.flush_outputs())
+                            .flatten();
+                        let (index, samples_index, delta) = match cached {
+                            Some(outputs) => {
+                                // The reused index may already be published, so the record stays
+                                // registered for this attempt and drops with the files.
+                                uncommitted.track_series_index_record(
+                                    part.file_id(),
+                                    part.flush_outputs_handle(),
+                                );
+                                if let Some(series_index) = &outputs.series_index {
                                     uncommitted.track_series_index_record(
                                         series_index.file_id,
-                                        part.series_index_handle(),
+                                        part.flush_outputs_handle(),
                                     );
-                                    part.set_flush_series_index(FlushedSeriesIndex {
-                                        file: series_index.clone(),
-                                        delta: delta.clone(),
-                                    });
                                 }
-                                // Every row is covered by a published index, so this attempt has
-                                // no file to reuse and no reason to keep an older record.
-                                None => part.clear_flush_series_index(),
+                                (outputs.series_index, outputs.samples_index, outputs.delta)
                             }
-                            (index, delta)
+                            None => {
+                                let samples_index = match (sample_indexes, index_build_params) {
+                                    (Some(inputs), Some(params)) => {
+                                        let start = Instant::now();
+                                        let output = crate::sst::narthex::build_part_indexes(
+                                            &access_layer,
+                                            params,
+                                            inputs,
+                                            RegionFileId::new(region_id, part.file_id()),
+                                            part,
+                                        )
+                                        .await?;
+                                        metrics.update_index = start.elapsed();
+                                        Some(output)
+                                    }
+                                    _ => None,
+                                };
+                                let unit = metadata.time_index_type().unit();
+                                let selection = cache
+                                    .as_ref()
+                                    .map(|cache| cache.selection(unit))
+                                    .unwrap_or_else(SeriesSelection::disabled);
+                                if let Some(cache) = &cache
+                                    && selection.role().is_none()
+                                {
+                                    crate::metrics::NARTHEX_SERIES_CACHE_FILES_TOTAL
+                                        .with_label_values(&[cache.cache.role(), "bypass"])
+                                        .inc();
+                                }
+                                let output = match crate::sst::narthex::write_bulk_series(
+                                    &access_layer,
+                                    cache_manager.write_cache(),
+                                    metadata,
+                                    part,
+                                    encoded.sst_info.time_range,
+                                    &uncommitted,
+                                    selection,
+                                )
+                                .await
+                                {
+                                    Ok(output) => output,
+                                    Err(error) => {
+                                        // The attempt discarded its own artifacts, so no record
+                                        // of them may survive for a later retry to reuse.
+                                        part.clear_flush_outputs();
+                                        return Err(error);
+                                    }
+                                };
+                                let delta = output.delta.map(Arc::new);
+                                match &output.series {
+                                    Some(series_index) => {
+                                        uncommitted.track_series_index(series_index);
+                                        uncommitted.track_series_index_record(
+                                            series_index.file_id,
+                                            part.flush_outputs_handle(),
+                                        );
+                                        uncommitted.track_series_index_record(
+                                            part.file_id(),
+                                            part.flush_outputs_handle(),
+                                        );
+                                        part.set_flush_outputs(NarthexFlushOutputs {
+                                            series_index: Some(series_index.clone()),
+                                            samples_index: samples_index.clone(),
+                                            delta: delta.clone(),
+                                        });
+                                    }
+                                    // Every row is covered by a published index: the sidecar is
+                                    // still this attempt's artifact, so it stays reusable.
+                                    None => match samples_index.as_ref() {
+                                        Some(samples_index) => {
+                                            uncommitted.track_series_index_record(
+                                                part.file_id(),
+                                                part.flush_outputs_handle(),
+                                            );
+                                            part.set_flush_outputs(NarthexFlushOutputs {
+                                                series_index: None,
+                                                samples_index: Some(samples_index.clone()),
+                                                delta: None,
+                                            });
+                                        }
+                                        None => part.clear_flush_outputs(),
+                                    },
+                                }
+                                (output.series, samples_index, delta)
+                            }
+                        };
+                        if let Some(samples_index) = samples_index {
+                            encoded.sst_info.index_metadata = samples_index;
                         }
+                        (index, delta)
                     }
                     EncodedData::Parquet(data) => {
                         access_layer

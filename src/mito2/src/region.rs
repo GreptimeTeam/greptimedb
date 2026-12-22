@@ -1619,17 +1619,13 @@ impl MitoRegion {
             .manifest_ctx
             .staging_manifest()
             .await
-            .filter(|_| self.in_staging_session())
-            .map(|m| m.files.clone());
+            .filter(|_| self.in_staging_session());
 
         let files = match staging {
-            Some(staging_files) => {
-                let merged = manifest
-                    .files
-                    .clone()
-                    .into_iter()
-                    .chain(staging_files)
-                    .collect::<std::collections::HashMap<_, _>>();
+            Some(staging) => {
+                let mut merged =
+                    HashMap::with_capacity(manifest.files.len().max(staging.files.len()));
+                merged.extend(manifest.files.iter().chain(staging.files.iter()));
                 merged
                     .into_values()
                     .map(|meta| meta.as_ref().clone())
