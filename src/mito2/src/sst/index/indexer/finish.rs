@@ -16,9 +16,10 @@ use std::sync::Arc;
 
 use common_error::ext::BoxedError;
 use common_telemetry::warn;
+use index::target::IndexTarget;
 use puffin::puffin_manager::{PuffinManager, PuffinWriter};
 
-use crate::sst::file::{RegionFileId, RegionIndexId};
+use crate::sst::file::{JsonPathIndexSkip, RegionFileId, RegionIndexId};
 use crate::sst::index::puffin_manager::SstPuffinWriter;
 use crate::sst::index::statistics::ByteCount;
 use crate::sst::index::{IndexOutput, Indexer};
@@ -70,6 +71,20 @@ impl Indexer {
             return IndexOutput::default();
         }
         output.version = self.index_version;
+        // A JSON path skip is not recorded: path skips satisfy any backend, so a
+        // later switch to Bloom would leave the path unindexed.
+        output.json_path_index_skips = self
+            .skipped
+            .iter()
+            .filter_map(|(kind, target)| match target {
+                IndexTarget::ColumnId(column_id) => Some(JsonPathIndexSkip {
+                    column_id: *column_id,
+                    path: Vec::new(),
+                    index_type: kind.index_type(),
+                }),
+                IndexTarget::JsonPath(_) => None,
+            })
+            .collect();
         output
     }
 
