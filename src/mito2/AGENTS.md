@@ -29,7 +29,7 @@ snapshot isolation). It implements the `RegionEngine` trait from `store-api`.
 | `series_index` | `src/mito2/src/series_index/` | Native series and samples codecs, exact-key discovery and manifest-backed series index maintenance |
 | `read` | `src/mito2/src/read/` | `ScanRegion`, merge, dedup, projection, streaming |
 | `manifest` | `src/mito2/src/manifest/` | `RegionManifestManager`, manifest actions/edits |
-| `cache` | `src/mito2/src/cache.rs` | Write/file/page caches |
+| `cache` | `src/mito2/src/cache.rs` | Write/file/page caches, and the optional [`RemoteCache`](src/mito2/src/cache/remote_cache.rs) hook |
 | `gc` | `src/mito2/src/gc.rs`, `src/mito2/src/gc/` | Dropped-file cleanup worker |
 | `schedule` | `src/mito2/src/schedule/` | Local/remote background job scheduling |
 | `remap_manifest` | `src/mito2/src/remap_manifest.rs` | Manifest path remapping for region copy/migration |
@@ -92,6 +92,15 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
 
 ## When you change X, also touch Y
 
+- **Remote cache** (`cache/remote_cache.rs`): a plugin may install a
+  `RemoteCacheRef`. Scans then read Parquet data ranges from it after the local
+  write cache misses, one `get_batch` per file, and fall back to the object
+  store for the ranges it cannot answer. A merge output is shared only when the
+  picker authorized a window: `PickerOutput.cache_window_start` reaches
+  `CompactionUnit` and `CompactionJob`, and `CompactionContext` turns it into a
+  `RemoteWriteContext` that bypasses each `ParquetWriter` file to the cache.
+  `cache/window.rs` holds the alignment TWCS grouping and cache routing share.
+  Without an installed plugin nothing changes.
 - **Manifest format** (`manifest/action.rs`): affects crash recovery and
   follower replay. `FileMeta::indexes` identifies whole columns and JSON paths.
   A missing `json_path` denotes a whole-column index. Keep it backward compatible.

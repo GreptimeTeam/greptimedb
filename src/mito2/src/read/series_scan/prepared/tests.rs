@@ -2248,6 +2248,7 @@ async fn authoritative_compaction_and_raw_reads_use_last_non_null() {
         .flat_map(|level| level.files.values().cloned())
         .collect();
     let mut source = crate::compaction::CompactionSstReaderBuilder {
+        remote_read: None,
         metadata: region.metadata(),
         sst_layer: region.access_layer.clone(),
         cache: engine.cache_manager(),

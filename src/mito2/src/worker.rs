@@ -65,6 +65,7 @@ use store_api::storage::{FileId, RegionId};
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
 
+use crate::cache::remote_cache::RemoteCacheRef;
 use crate::cache::write_cache::{WriteCache, WriteCacheRef};
 use crate::cache::{CacheManager, CacheManagerRef, WriteCacheUploadStoreWrapperRef};
 use crate::compaction::memory_manager::{CompactionMemoryManager, new_compaction_memory_manager};
@@ -234,6 +235,9 @@ impl WorkerGroup {
         // We use another scheduler to avoid purge jobs blocking other jobs.
         let purge_scheduler = Arc::new(LocalScheduler::new(config.max_background_purges));
         let upload_store_wrapper = plugins.get::<WriteCacheUploadStoreWrapperRef>();
+        // An installed shared cache serves reads; a write bypass additionally
+        // needs the per-plan window that comes with a remote compaction job.
+        let remote_cache = plugins.get::<RemoteCacheRef>();
         let write_cache = write_cache_from_config(
             &config,
             puffin_manager_factory.clone(),
@@ -255,6 +259,7 @@ impl WorkerGroup {
                 .index_result_cache_size(config.index.result_cache_size.as_bytes())
                 .puffin_metadata_size(config.index.metadata_cache_size.as_bytes())
                 .write_cache(write_cache)
+                .remote_cache(remote_cache)
                 .build(),
         );
         let time_provider = Arc::new(StdTimeProvider);

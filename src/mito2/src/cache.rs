@@ -23,8 +23,12 @@ pub(crate) mod manifest_cache;
 pub(crate) mod parquet_page;
 pub(crate) mod preload;
 pub(crate) mod range_cache;
+/// Optional shared cache for immutable physical objects.
+pub mod remote_cache;
+pub(crate) mod remote_write;
 #[cfg(test)]
 pub(crate) mod test_util;
+pub mod window;
 pub(crate) mod write_cache;
 
 use std::num::NonZeroUsize;
@@ -67,6 +71,7 @@ use crate::cache::file_cache::{FileType, IndexKey};
 use crate::cache::index::inverted_index::{InvertedIndexCache, InvertedIndexCacheRef};
 use crate::cache::parquet_page::ParquetPageCache;
 use crate::cache::range_cache::RangeScanCacheValue;
+use crate::cache::remote_cache::RemoteCacheRef;
 use crate::cache::write_cache::WriteCacheRef;
 use crate::error::{
     CompressObjectSnafu, DecompressObjectSnafu, InvalidMetadataSnafu, InvalidParquetSnafu,
@@ -763,6 +768,20 @@ impl CacheStrategy {
         matches!(self, Self::EnableAll(_))
     }
 
+    /// Returns the shared cache of immutable objects, if reads may use it.
+    ///
+    /// Every enabled strategy keeps it: queries and compaction read the same
+    /// physical bytes, and a bypass write is authorized per output, not per
+    /// strategy.
+    pub(crate) fn remote_cache(&self) -> Option<&RemoteCacheRef> {
+        match self {
+            CacheStrategy::EnableAll(cache_manager)
+            | CacheStrategy::Compaction(cache_manager)
+            | CacheStrategy::BulkOnce(cache_manager) => cache_manager.remote_cache(),
+            CacheStrategy::Disabled => None,
+        }
+    }
+
     /// Returns the runtime for CPU-bound SST metadata work for this request.
     pub(crate) fn sst_meta_runtime(&self) -> Runtime {
         match self {
@@ -1284,6 +1303,8 @@ pub struct CacheManager {
     index_result_cache: Option<IndexResultCache>,
     /// Cache for prefilter result.
     prefilter_result_cache: Option<PrefilterResultCache>,
+    /// Optional shared cache of immutable physical objects.
+    remote_cache: Option<RemoteCacheRef>,
 }
 
 pub type CacheManagerRef = Arc<CacheManager>;
@@ -1739,6 +1760,12 @@ impl CacheManager {
         self.write_cache.as_ref()
     }
 
+    /// Gets the optional shared cache. `None` keeps every read and write on the
+    /// object store.
+    pub(crate) fn remote_cache(&self) -> Option<&RemoteCacheRef> {
+        self.remote_cache.as_ref()
+    }
+
     pub(crate) fn inverted_index_cache(&self) -> Option<&InvertedIndexCacheRef> {
         self.inverted_index_cache.as_ref()
     }
@@ -1802,6 +1829,7 @@ pub struct CacheManagerBuilder {
     prefilter_result_cache_size: u64,
     puffin_metadata_size: u64,
     write_cache: Option<WriteCacheRef>,
+    remote_cache: Option<RemoteCacheRef>,
     selector_result_cache_size: u64,
     range_result_cache_size: u64,
 }
@@ -1834,6 +1862,12 @@ impl CacheManagerBuilder {
     /// Sets write cache.
     pub fn write_cache(mut self, cache: Option<WriteCacheRef>) -> Self {
         self.write_cache = cache;
+        self
+    }
+
+    /// Sets the optional shared cache of immutable physical objects.
+    pub fn remote_cache(mut self, cache: Option<RemoteCacheRef>) -> Self {
+        self.remote_cache = cache;
         self
     }
 
@@ -1994,6 +2028,7 @@ impl CacheManagerBuilder {
             vector_cache,
             page_cache,
             write_cache: self.write_cache,
+            remote_cache: self.remote_cache,
             inverted_index_cache: Some(Arc::new(inverted_index_cache)),
             bloom_filter_index_cache: Some(Arc::new(bloom_filter_index_cache)),
             puffin_metadata_cache: Some(Arc::new(puffin_metadata_cache)),

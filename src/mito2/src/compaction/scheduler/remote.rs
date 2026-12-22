@@ -247,6 +247,7 @@ impl RemoteUnitScheduler {
                 ..self.region.clone()
             },
             picker_output: PickerOutput {
+                cache_window_start: unit.cache_window_start,
                 outputs: unit.outputs.clone(),
                 expired_ssts: if unit.outputs.is_empty() {
                     unit.inputs.clone()
@@ -256,6 +257,7 @@ impl RemoteUnitScheduler {
                 time_window_size: unit.time_window_size,
                 max_file_size: unit.max_file_size,
             },
+            cache_window_start: unit.cache_window_start,
             start_time: self.start_time,
             ttl: self.ttl,
             waiters: Vec::new(),
@@ -358,6 +360,7 @@ mod tests {
         request_sender: mpsc::Sender<WorkerRequestWithTime>,
     ) -> CompactionTask {
         let picked = PickerOutput {
+            cache_window_start: None,
             expired_ssts: vec![file],
             time_window_size: 3600,
             ..Default::default()
@@ -516,6 +519,7 @@ mod tests {
         request_sender: mpsc::Sender<WorkerRequestWithTime>,
     ) -> CompactionTask {
         let picked = PickerOutput {
+            cache_window_start: None,
             outputs: vec![CompactionOutput {
                 output_level: 1,
                 inputs: inputs.clone(),

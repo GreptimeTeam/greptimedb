@@ -49,6 +49,8 @@ use store_api::storage::{FileId, SequenceNumber};
 use tokio_util::sync::CancellationToken;
 
 use crate::access_layer::{FilePathProvider, Metrics, SstInfoArray, TempFileCleaner};
+use crate::cache::remote_cache::RemoteWriteContext;
+use crate::cache::remote_write::RemoteSstBypass;
 use crate::config::{IndexBuildMode, IndexConfig};
 use crate::error::{
     Error, InvalidMetadataSnafu, InvalidRecordBatchSnafu, OpenDalSnafu, Result, UnexpectedSnafu,
@@ -241,6 +243,10 @@ pub struct ParquetWriter<'a, F: WriterFactory, I: IndexerBuilder, P: FilePathPro
     large_value_columns: Vec<String>,
     /// Decoded value bytes per row group of the current file.
     row_group_value_bytes: Option<RowGroupValueBytes>,
+    /// Authorization of a bypass to the shared cache, when the caller has one.
+    remote_write: Option<Arc<RemoteWriteContext>>,
+    /// Bypass of the file being written.
+    bypass: Option<Arc<RemoteSstBypass>>,
 }
 
 /// Registers output ownership before either an SST or its index is created in storage.
@@ -266,6 +272,8 @@ pub(crate) struct SstWriteContext {
     pub(crate) guard: Option<Arc<dyn SstWriteGuard>>,
     /// Signals cancellation; the writer still drains encoders and aborts unfinished output.
     pub(crate) cancellation: Option<CancellationToken>,
+    /// Authorization of a remote-cache bypass for outputs of this write.
+    pub(crate) remote_write: Option<Arc<RemoteWriteContext>>,
 }
 
 pub trait WriterFactory {
@@ -447,6 +455,8 @@ where
             cancellation: None,
             large_value_columns: Vec::new(),
             row_group_value_bytes: None,
+            remote_write: None,
+            bypass: None,
         }
     }
 
@@ -468,6 +478,18 @@ where
 
     pub(crate) fn with_write_guard(mut self, guard: Option<Arc<dyn SstWriteGuard>>) -> Self {
         self.write_guard = guard;
+        self
+    }
+
+    /// Sends each output to the shared cache in parallel with the object store.
+    ///
+    /// The authorization covers one merge plan; the writer still decides per
+    /// file whether its actual window matches.
+    pub(crate) fn with_remote_write(
+        mut self,
+        remote_write: Option<Arc<RemoteWriteContext>>,
+    ) -> Self {
+        self.remote_write = remote_write;
         self
     }
 
@@ -527,6 +549,12 @@ where
 
             // Safety: num rows > 0 so we must have min/max.
             let time_range = stats.time_range.unwrap();
+            // Only a file the object store accepted, with the window the plan
+            // authorized, is shared. Every other case closes the stream without
+            // finishing it.
+            if let Some(bypass) = self.bypass.take() {
+                bypass.finish(file_size, time_range.1);
+            }
 
             let max_row_group_uncompressed_size =
                 max_row_group_uncompressed_size(&parquet_metadata);
@@ -760,6 +788,9 @@ where
 
     /// Joins encoders before dropping the writer and deleting its failed output.
     async fn abort_current_file(&mut self) {
+        if let Some(bypass) = self.bypass.take() {
+            bypass.abandon();
+        }
         if let Some(writer) = self.writer.take() {
             let output = writer.abort().await;
             if let Err(error) = F::abort(output.inner).await {
@@ -821,6 +852,9 @@ where
                     ))
                     .await?;
             }
+            self.bypass = self.remote_write.as_ref().map(|context| {
+                RemoteSstBypass::open(context, sst_file_path.clone(), self.metadata.region_id)
+            });
             let writer = SizeAwareWriter::new(
                 self.writer_factory
                     .create(
@@ -830,6 +864,7 @@ where
                     )
                     .await?,
                 self.bytes_written.clone(),
+                self.bypass.clone(),
             );
             let schema = maybe_wrap_schema(schema)?;
             let arrow_writer = if opts.encode_parallelism > 1
@@ -992,13 +1027,16 @@ fn timestamp_range_from_array(
 struct SizeAwareWriter<W> {
     inner: W,
     size: Arc<AtomicUsize>,
+    /// Shared cache bypass of this file, when the write is authorized.
+    bypass: Option<Arc<RemoteSstBypass>>,
 }
 
 impl<W> SizeAwareWriter<W> {
-    fn new(inner: W, size: Arc<AtomicUsize>) -> Self {
+    fn new(inner: W, size: Arc<AtomicUsize>, bypass: Option<Arc<RemoteSstBypass>>) -> Self {
         Self {
             inner,
             size: size.clone(),
+            bypass,
         }
     }
 }
@@ -1007,6 +1045,11 @@ impl<W: AsyncFileWriter> AsyncFileWriter for SizeAwareWriter<W> {
     fn write(&mut self, bytes: Bytes) -> BoxFuture<'_, parquet::errors::Result<()>> {
         Box::pin(async move {
             let len = bytes.len();
+            if let Some(bypass) = &self.bypass {
+                // Queuing never blocks the upload; a full or closed queue drops
+                // the bypass instead.
+                bypass.write(&bytes);
+            }
             self.inner.write(bytes).await?;
             self.size.fetch_add(len, Ordering::Relaxed);
             Ok(())
@@ -1038,7 +1081,11 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
-    use crate::access_layer::{RegionFilePathFactory, WriteType};
+    use crate::access_layer::{FilePathProvider, RegionFilePathFactory, WriteType};
+    use crate::cache::remote_cache::test_util::InMemoryRemoteCache;
+    use crate::cache::remote_cache::{
+        DEFAULT_BYPASS_PENDING_BYTES, DEFAULT_BYPASS_QUEUE_CAPACITY, WriteFrame,
+    };
     use crate::compaction::memory_manager::new_compaction_memory_manager;
     use crate::sst::FormatType;
     use crate::sst::parquet::tests::NoopIndexBuilder;
@@ -1074,6 +1121,104 @@ mod tests {
         async fn abort(&mut self) -> ObjectStoreResult<()> {
             self.inner.abort().await
         }
+    }
+
+    /// Writes one SST and returns the cache the writer bypassed.
+    async fn write_with_bypass(
+        authorized_window: i64,
+    ) -> (Arc<InMemoryRemoteCache>, SstInfo, Bytes) {
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let metadata = Arc::new(sst_region_metadata());
+        let region_id = metadata.region_id;
+        let cache = Arc::new(InMemoryRemoteCache::default());
+        let context = RemoteWriteContext {
+            cache: cache.clone(),
+            storage_name: None,
+            logical_region_id: region_id,
+            cache_window_start: authorized_window,
+            window_secs: 60,
+            max_pending_bytes: DEFAULT_BYPASS_PENDING_BYTES,
+            queue_capacity: DEFAULT_BYPASS_QUEUE_CAPACITY,
+        };
+        let path_provider = RegionFilePathFactory::new(String::new(), PathType::Bare);
+        let mut metrics = Metrics::new(WriteType::Compaction);
+        let mut writer = ParquetWriter::new_with_object_store(
+            store.clone(),
+            metadata,
+            IndexConfig::default(),
+            NoopIndexBuilder,
+            path_provider.clone(),
+            &mut metrics,
+        )
+        .await
+        .with_remote_write(Some(Arc::new(context)));
+
+        // Timestamps 0..8ms fall into the 60s window starting at 0.
+        let batch = new_record_batch_by_range(&["a", "b"], 0, 8);
+        let source = FlatSource::new_stream(
+            batch.schema(),
+            Box::pin(async_stream::try_stream! {
+                yield batch;
+            }),
+        );
+        let mut ssts = writer
+            .write_all_flat(source, None, &WriteOptions::default())
+            .await
+            .unwrap();
+        let sst = ssts.pop().unwrap();
+        let path = path_provider.build_sst_file_path(RegionFileId::new(region_id, sst.file_id));
+        let stored = store.read(&path).await.unwrap().to_bytes();
+        (cache, sst, stored)
+    }
+
+    /// Polls the background consumer until it recorded `streams` write streams.
+    async fn wait_streams(cache: &InMemoryRemoteCache, streams: usize) -> Vec<Vec<WriteFrame>> {
+        for _ in 0..100 {
+            let recorded = cache.streams();
+            if recorded.len() >= streams {
+                return recorded;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cache.streams()
+    }
+
+    #[tokio::test]
+    async fn test_sst_bypass_publishes_the_uploaded_file() {
+        let (cache, sst, stored) = write_with_bypass(0).await;
+        let recorded = wait_streams(&cache, 1).await;
+        assert_eq!(recorded.len(), 1);
+        assert!(
+            matches!(
+                recorded[0].last(),
+                Some(WriteFrame::Finish { file_size, layout_slices })
+                    if *file_size == sst.file_size && layout_slices.is_empty()
+            ),
+            "the bypass must finish with the uploaded size"
+        );
+        let published = cache.published();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].1.len() as u64, sst.file_size);
+        assert_eq!(
+            published[0].1, stored,
+            "shared bytes must equal the object store content"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_sst_bypass_skips_a_file_outside_the_authorized_window() {
+        // The batch covers window 0, so a plan that authorized window 60 must
+        // not publish it.
+        let (cache, _sst, _stored) = write_with_bypass(60).await;
+        let recorded = wait_streams(&cache, 1).await;
+        assert_eq!(recorded.len(), 1, "the bypass is still opened and closed");
+        assert!(
+            !recorded[0]
+                .iter()
+                .any(|frame| matches!(frame, WriteFrame::Finish { .. })),
+            "an output outside the authorized window must not finish"
+        );
+        assert!(cache.published().is_empty());
     }
 
     #[rstest::rstest]

@@ -72,6 +72,7 @@ use tokio::task::JoinHandle;
 
 use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheStrategy;
+use crate::cache::remote_cache::RemoteReadContext;
 use crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES;
 use crate::error::{
     EvalPartitionFilterSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu, JoinSnafu,
@@ -649,8 +650,21 @@ impl ScanRegion {
             self.build_fulltext_index_applier(&field_filters),
         ];
 
+        // Queries share the version's storage alias and window width; each file
+        // adds its own path, size, owner and time bounds.
+        let remote_read = self.cache_strategy.remote_cache().map(|_| {
+            Arc::new(RemoteReadContext {
+                storage_name: self.version.options.storage.clone(),
+                window_secs: self
+                    .version
+                    .compaction_time_window
+                    .map(|window| window.as_secs() as i64),
+                logical_region_id: Some(self.version.metadata.region_id),
+            })
+        });
         let input = ScanInput::builder(self.access_layer, mapper)
             .with_time_range(Some(time_range))
+            .with_remote_read(remote_read)
             .with_predicate(predicate)
             .with_memtables(mem_range_builders)
             .with_files(files)
@@ -1119,6 +1133,8 @@ pub struct ScanInput {
     json2_rewrite_targets: Json2RewriteTargets,
     /// Counters that should receive query-load metrics.
     pub(crate) query_stat_counters: Option<RegionQueryStatCounters>,
+    /// Remote-cache settings of the region, absent when no shared cache exists.
+    pub(crate) remote_read: Option<Arc<RemoteReadContext>>,
     #[cfg(feature = "enterprise")]
     extension_ranges: Vec<BoxedExtensionRange>,
 }
@@ -1193,6 +1209,7 @@ impl ScanInput {
             compaction_read_parallelism: self.compaction_read_parallelism,
             json2_rewrite_targets: self.json2_rewrite_targets.clone(),
             query_stat_counters: self.query_stat_counters.clone(),
+            remote_read: self.remote_read.clone(),
             #[cfg(feature = "enterprise")]
             extension_ranges: Vec::new(),
         })
@@ -1243,6 +1260,7 @@ impl ScanInput {
                 compaction_read_parallelism: 1,
                 json2_rewrite_targets: Arc::default(),
                 query_stat_counters: None,
+                remote_read: None,
                 #[cfg(feature = "enterprise")]
                 extension_ranges: Vec::new(),
             },
@@ -1455,6 +1473,13 @@ impl ScanInputBuilder {
     #[must_use]
     pub(crate) fn with_cache(mut self, cache: CacheStrategy) -> Self {
         self.input.cache_strategy = cache;
+        self
+    }
+
+    /// Sets the shared cache a read may consult before the object store.
+    #[must_use]
+    pub(crate) fn with_remote_read(mut self, remote_read: Option<Arc<RemoteReadContext>>) -> Self {
+        self.input.remote_read = remote_read;
         self
     }
 
@@ -1814,6 +1839,7 @@ impl ScanInput {
             .projection(Some(self.read_cols.clone()))
             .json2_rewrite_targets(self.json2_rewrite_targets.clone())
             .cache(self.cache_strategy.clone())
+            .remote_read(self.remote_read.clone())
             .inverted_index_appliers(self.inverted_index_appliers.clone())
             .bloom_filter_index_appliers(self.bloom_filter_index_appliers.clone())
             .fulltext_index_appliers(self.fulltext_index_appliers.clone());

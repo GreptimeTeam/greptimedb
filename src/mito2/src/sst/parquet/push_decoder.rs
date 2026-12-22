@@ -39,6 +39,7 @@ use snafu::{IntoError, OptionExt, ResultExt, ensure};
 
 use crate::cache::CacheStrategy;
 use crate::cache::file_cache::{FileType, IndexKey};
+use crate::cache::remote_cache::{RemoteReadTarget, read_data_ranges};
 use crate::error::{
     Error, LoadParquetPageSnafu, OpenDalSnafu, ReadParquetSnafu, Result, UnexpectedSnafu,
 };
@@ -70,6 +71,8 @@ pub struct SstParquetRangeFetcher {
     memory_tracker: Option<QueryMemoryTracker>,
     /// Bytes of the decoder's first fetch, read ahead of it.
     prefetched: Option<PrefetchedRanges>,
+    /// Object this file occupies in the shared cache, when reads may use it.
+    remote: Option<RemoteReadTarget>,
 }
 
 impl SstParquetRangeFetcher {
@@ -91,7 +94,14 @@ impl SstParquetRangeFetcher {
             fetch_metrics,
             memory_tracker: None,
             prefetched: None,
+            remote: None,
         }
+    }
+
+    /// Reads data ranges from the shared cache before the object store.
+    pub(crate) fn with_remote_read(mut self, remote: Option<RemoteReadTarget>) -> Self {
+        self.remote = remote;
+        self
     }
 
     /// Serves the decoder's first fetch from `prefetched` when it covers the same ranges.
@@ -428,17 +438,41 @@ impl ParquetRangeReader<'_> {
             }
             return Ok(data);
         }
-        let _timer = READ_STAGE_ELAPSED
-            .with_label_values(&["cache_miss_read"])
-            .start_timer();
-        let start = self.remote.as_ref().map(|_| Instant::now());
-        let data = fetch_byte_ranges(&fetcher.file_path, fetcher.object_store.clone(), ranges)
-            .await
-            .context(OpenDalSnafu)?;
-        if let (Some(metrics), Some(start)) = (&self.remote, start) {
-            metrics.lock().unwrap().record(ranges.len(), bytes, start);
+
+        // Only the ranges the shared cache cannot answer reach the object
+        // store. A cache that answers nothing leaves every slot empty.
+        let mut shared: Vec<Option<Bytes>> = if let Some(target) = &fetcher.remote {
+            read_data_ranges(&target.cache, &target.object, ranges).await
+        } else {
+            vec![None; ranges.len()]
+        };
+        let missing = ranges
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| shared[*index].is_none())
+            .map(|(_, range)| range.clone())
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            let _timer = READ_STAGE_ELAPSED
+                .with_label_values(&["cache_miss_read"])
+                .start_timer();
+            let start = self.remote.as_ref().map(|_| Instant::now());
+            let data =
+                fetch_byte_ranges(&fetcher.file_path, fetcher.object_store.clone(), &missing)
+                    .await
+                    .context(OpenDalSnafu)?;
+            if let (Some(metrics), Some(start)) = (&self.remote, start) {
+                let bytes: u64 = missing.iter().map(|range| range.end - range.start).sum();
+                metrics.lock().unwrap().record(missing.len(), bytes, start);
+            }
+            let mut fetched = data.into_iter();
+            for slot in shared.iter_mut() {
+                if slot.is_none() {
+                    *slot = fetched.next();
+                }
+            }
         }
-        Ok(data)
+        Ok(shared.into_iter().map(Option::unwrap_or_default).collect())
     }
 }
 

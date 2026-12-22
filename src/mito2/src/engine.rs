@@ -74,6 +74,8 @@ mod projection_test;
 mod prune_test;
 pub mod region_hook;
 #[cfg(test)]
+mod remote_cache_test;
+#[cfg(test)]
 mod row_selector_test;
 #[cfg(test)]
 mod scan_bounds_test;

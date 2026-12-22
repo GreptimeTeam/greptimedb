@@ -54,6 +54,7 @@ use store_api::storage::{ColumnId, FileId};
 use table::predicate::Predicate;
 
 use crate::cache::index::result_cache::PredicateKey;
+use crate::cache::remote_cache::{RemoteObjectInfo, RemoteReadContext, RemoteReadTarget};
 use crate::cache::{
     CacheStrategy, CachedSstMeta, SstMetaObservation, SstMetaPreparation, SstMetaResolution,
     prepare_sst_meta,
@@ -232,6 +233,8 @@ pub struct ParquetReaderBuilder {
     /// Mapper of the scan, set when its batches may leave out the time index and
     /// internal columns. See [Self::skip_fixed_columns].
     fixed_columns_mapper: Option<Arc<FlatProjectionMapper>>,
+    /// Remote-cache settings of the scan that opened this reader.
+    remote_read: Option<Arc<RemoteReadContext>>,
 }
 
 impl ParquetReaderBuilder {
@@ -270,7 +273,18 @@ impl ParquetReaderBuilder {
             defer_optional_page_index: false,
             batch_size: DEFAULT_READ_BATCH_SIZE,
             fixed_columns_mapper: None,
+            remote_read: None,
         }
+    }
+
+    /// Reads data ranges from the shared cache before the object store.
+    ///
+    /// Absent or `None` keeps every read on the object store and the local
+    /// caches.
+    #[must_use]
+    pub(crate) fn remote_read(mut self, context: Option<Arc<RemoteReadContext>>) -> Self {
+        self.remote_read = context;
+        self
     }
 
     /// Leaves the time index and internal columns out of the batches of a flat SST
@@ -659,7 +673,15 @@ impl ParquetReaderBuilder {
             })
             .collect::<Result<HashMap<_, _>>>()?;
 
+        // A compaction reads its L0 inputs once; sharing them would evict the
+        // outputs later merges and queries reuse.
+        let remote_read = if self.compaction && self.file_handle.meta_ref().level == 0 {
+            None
+        } else {
+            self.remote_read.clone()
+        };
         let reader_builder = RowGroupReaderBuilder {
+            remote_read,
             memory_tracker: self.memory_tracker.clone(),
             file_handle: self.file_handle.clone(),
             file_path,
@@ -1844,6 +1866,8 @@ pub(crate) struct RowGroupReaderBuilder {
     batch_size: usize,
     /// Optional shared quota for projected row-group decoding.
     memory_tracker: Option<QueryMemoryTracker>,
+    /// Remote-cache settings of the scan that opened this file.
+    remote_read: Option<Arc<RemoteReadContext>>,
 }
 
 /// Context passed to [RowGroupReaderBuilder::build()] carrying all information
@@ -1880,6 +1904,28 @@ impl RowGroupReaderBuilder {
 
     pub(crate) fn cache_strategy(&self) -> &CacheStrategy {
         &self.cache_strategy
+    }
+
+    /// Returns the object a shared cache would hold for this file.
+    ///
+    /// The manifest entry supplies the physical owner, the path and the time
+    /// bounds; the scan supplies the storage alias and window width.
+    fn remote_read_target(&self) -> Option<RemoteReadTarget> {
+        let cache = self.cache_strategy.remote_cache()?.clone();
+        let context = self.remote_read.as_deref()?;
+        let meta = self.file_handle.meta_ref();
+        Some(RemoteReadTarget {
+            cache,
+            object: RemoteObjectInfo::parquet(
+                context.storage_name.as_deref(),
+                self.file_path.clone(),
+                meta.file_size,
+                meta.region_id,
+                meta.time_range.1,
+                context.window_secs,
+                context.logical_region_id,
+            ),
+        })
     }
 
     pub(crate) fn has_predicate_prefilter(&self) -> bool {
@@ -2040,7 +2086,8 @@ impl RowGroupReaderBuilder {
             self.cache_strategy.clone(),
             None,
         )
-        .with_file_size(self.file_handle.meta_ref().file_size);
+        .with_file_size(self.file_handle.meta_ref().file_size)
+        .with_remote_read(self.remote_read_target());
         Some(PrefetchedRanges::new(fetcher, ranges, charge, reservation))
     }
 
@@ -2061,6 +2108,7 @@ impl RowGroupReaderBuilder {
             fetch_metrics.cloned(),
         )
         .with_file_size(self.file_handle.meta_ref().file_size)
+        .with_remote_read(self.remote_read_target())
         .with_memory_tracker(self.memory_tracker.clone())
         .with_prefetched(prefetched);
 
@@ -3406,6 +3454,7 @@ mod tests {
                 cache_strategy,
                 prefilter_builder: filter_plan.prefilter_builder,
                 batch_size: DEFAULT_READ_BATCH_SIZE,
+                remote_read: None,
             },
             metadata,
         )

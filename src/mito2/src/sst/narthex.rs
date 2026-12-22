@@ -444,6 +444,8 @@ async fn write_samples_inner(
     let SstWriteContext {
         guard,
         cancellation,
+        // Narthex objects are shared with Phase 2; their parts are written directly.
+        remote_write: _,
     } = options.context;
     if options.op_type == OperationType::Compact {
         source = crate::series_index::samples::writer::coalesce_compaction_batches(source);

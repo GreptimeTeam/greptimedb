@@ -35,6 +35,9 @@ pub(crate) struct CompactionUnit {
     pub(crate) time_window_size: i64,
     /// Maximum physical output SST size in bytes.
     pub(crate) max_file_size: Option<usize>,
+    /// Window a shared cache may accept this unit's outputs in, in seconds.
+    /// Splitting a plan does not change the window the picker chose.
+    pub(crate) cache_window_start: Option<i64>,
 }
 
 impl CompactionUnit {
@@ -49,6 +52,7 @@ impl CompactionUnit {
             expired_ssts,
             time_window_size,
             max_file_size,
+            cache_window_start,
         } = output;
         let mut parents: Vec<_> = (0..outputs.len()).collect();
         let mut owners = HashMap::new();
@@ -89,6 +93,8 @@ impl CompactionUnit {
                 outputs: Vec::new(),
                 time_window_size,
                 max_file_size,
+                // Nothing is written, so nothing is shared.
+                cache_window_start: None,
             });
         }
         for outputs in groups.into_values().rev() {
@@ -107,6 +113,7 @@ impl CompactionUnit {
                 outputs,
                 time_window_size,
                 max_file_size,
+                cache_window_start,
             });
         }
         Some(units)
@@ -296,6 +303,7 @@ mod tests {
         // A dictionary-encoded file decodes to more than its uncompressed size; a file written
         // before the decoded size was recorded reports 0 for it.
         let units = CompactionUnit::from_picker(PickerOutput {
+            cache_window_start: None,
             outputs: vec![output(vec![file(1 << 20, 128 << 20), file(4 << 20, 0)])],
             ..Default::default()
         })
@@ -304,6 +312,25 @@ mod tests {
             (128 << 20) + (4 << 20),
             units[0].estimated_memory_bytes(1, false)
         );
+    }
+
+    #[test]
+    fn test_compaction_unit_keeps_the_plan_write_authorization() {
+        let file = || new_file_handle(FileId::random(), 0, 100, 0);
+        let units = CompactionUnit::from_picker(PickerOutput {
+            cache_window_start: Some(3600),
+            outputs: vec![output(vec![file()]), output(vec![file()])],
+            expired_ssts: vec![file()],
+            time_window_size: 3600,
+            max_file_size: None,
+        })
+        .unwrap();
+
+        // Expiration writes nothing, so it never authorizes a bypass.
+        assert_eq!(units[0].cache_window_start, None);
+        // Every merge unit inherits the window the picker approved.
+        assert_eq!(units[1].cache_window_start, Some(3600));
+        assert_eq!(units[2].cache_window_start, Some(3600));
     }
 
     /// Builds an L1 output that preserves deletion markers for grouping tests.
@@ -324,6 +351,7 @@ mod tests {
             })
             .collect();
         let units = CompactionUnit::from_picker(PickerOutput {
+            cache_window_start: None,
             outputs: vec![
                 output(vec![files[0].clone()]),
                 output(vec![files[2].clone()]),
@@ -351,6 +379,7 @@ mod tests {
             .map(|_| new_file_handle(FileId::random(), 0, 100, 0))
             .collect();
         let units = CompactionUnit::from_picker(PickerOutput {
+            cache_window_start: None,
             outputs: [0, 1, 1, 2, 0]
                 .into_iter()
                 .map(|index| output(vec![files[index].clone()]))
@@ -380,6 +409,7 @@ mod tests {
             .map(|_| new_file_handle(FileId::random(), 0, 100, 0))
             .collect();
         let units = CompactionUnit::from_picker(PickerOutput {
+            cache_window_start: None,
             outputs: vec![
                 output(vec![files[0].clone()]),
                 output(vec![files[1].clone()]),
@@ -413,6 +443,7 @@ mod tests {
         };
         let unit = |outputs: Vec<CompactionOutput>| {
             let mut units = CompactionUnit::from_picker(PickerOutput {
+                cache_window_start: None,
                 outputs,
                 ..Default::default()
             })
@@ -484,6 +515,7 @@ mod tests {
         let file = new_file_handle(FileId::random(), 0, 100, 0);
         assert!(
             CompactionUnit::from_picker(PickerOutput {
+                cache_window_start: None,
                 outputs: vec![output(vec![file.clone()])],
                 expired_ssts: vec![file.clone()],
                 ..Default::default()
@@ -491,6 +523,7 @@ mod tests {
             .is_none()
         );
         let units = CompactionUnit::from_picker(PickerOutput {
+            cache_window_start: None,
             expired_ssts: vec![file.clone(), file],
             ..Default::default()
         })

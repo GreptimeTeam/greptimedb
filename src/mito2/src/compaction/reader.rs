@@ -29,6 +29,7 @@ use store_api::metadata::RegionMetadataRef;
 
 use crate::access_layer::AccessLayerRef;
 use crate::batch_size::{estimate_batch_size, row_group_statistics};
+use crate::cache::remote_cache::RemoteReadContext;
 use crate::cache::{CacheManagerRef, CacheStrategy};
 use crate::compaction::json2::{
     Json2RewritePlans, collect_json2_rewrite_plans_from_parquet, rewrite_json2_schema,
@@ -59,6 +60,8 @@ pub(crate) struct CompactionSstReaderBuilder<'a> {
     pub(crate) merge_mode: MergeMode,
     /// Max number of inputs decoded concurrently ahead of the merge.
     pub(crate) read_parallelism: usize,
+    /// Remote-cache settings of the merge, absent when the inputs stay local.
+    pub(crate) remote_read: Option<Arc<RemoteReadContext>>,
     /// Reads a missing input as an empty range instead of failing the merge.
     ///
     /// The edit a successful merge publishes removes every input from the manifest, so enabling
@@ -144,6 +147,7 @@ impl CompactionSstReaderBuilder<'_> {
             .with_append_mode(self.append_mode)
             // We use special cache strategy for compaction.
             .with_cache(CacheStrategy::Compaction(self.cache))
+            .with_remote_read(self.remote_read.clone())
             .with_filter_deleted(self.filter_deleted)
             // A missing input fails the merge by default: the published edit removes every
             // input, so reading it as an empty range would delete its rows. The emergency
@@ -419,6 +423,7 @@ mod tests {
 
         for (window, expected) in [((0, 3_600), vec![3_599]), ((3_600, 7_200), vec![3_600])] {
             let mut source = CompactionSstReaderBuilder {
+                remote_read: None,
                 metadata: version.metadata.clone(),
                 sst_layer: region.access_layer.clone(),
                 cache: engine.cache_manager(),
@@ -605,6 +610,7 @@ mod tests {
         assert_eq!(2, inputs.len());
 
         let mut source = CompactionSstReaderBuilder {
+            remote_read: None,
             metadata: version.metadata.clone(),
             sst_layer: region.access_layer.clone(),
             cache: engine.cache_manager(),
@@ -697,6 +703,7 @@ mod tests {
         assert!(encoded < 1024 * 1024, "{encoded}");
 
         let (_, row_group_size) = CompactionSstReaderBuilder {
+            remote_read: None,
             metadata: version.metadata.clone(),
             sst_layer: region.access_layer.clone(),
             cache: engine.cache_manager(),
@@ -788,6 +795,7 @@ mod tests {
         let inputs: Vec<_> = version.ssts.levels()[0].files().cloned().collect();
         assert_eq!(1, inputs.len());
         let built = CompactionSstReaderBuilder {
+            remote_read: None,
             metadata: version.metadata.clone(),
             sst_layer: region.access_layer.clone(),
             cache: engine.cache_manager(),
@@ -892,6 +900,7 @@ mod tests {
 
         // A fresh cache reads the footer from the store instead of the one flush cached.
         let mut source = CompactionSstReaderBuilder {
+            remote_read: None,
             metadata: version.metadata.clone(),
             sst_layer: region.access_layer.clone(),
             cache: Arc::new(

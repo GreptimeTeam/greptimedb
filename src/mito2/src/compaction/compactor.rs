@@ -41,6 +41,10 @@ use tokio_util::sync::CancellationToken;
 use crate::access_layer::{
     AccessLayer, AccessLayerRef, Metrics, OperationType, SstWriteRequest, WriteType,
 };
+use crate::cache::remote_cache::{
+    DEFAULT_BYPASS_PENDING_BYTES, DEFAULT_BYPASS_QUEUE_CAPACITY, RemoteCacheRef, RemoteReadContext,
+    RemoteWriteContext,
+};
 use crate::cache::{CacheManager, CacheManagerRef};
 use crate::compaction::picker::PickerOutput;
 use crate::compaction::reader::{CompactionSstReaderBuilder, spawn_merge};
@@ -203,6 +207,11 @@ pub struct CompactionContext {
     index_plan: Arc<IndexBuildPlan>,
     index_registry: Arc<IndexRegistry>,
     existing_index_inputs: Option<Arc<HashSet<RegionFileId>>>,
+    /// Window a shared cache may accept this merge's outputs in, in seconds.
+    /// `None` keeps the merge on the object store.
+    cache_window_start: Option<i64>,
+    /// Window width of the merge plan, in seconds.
+    time_window_size: i64,
 }
 
 impl TryFrom<&CompactionRegion> for CompactionContext {
@@ -232,6 +241,8 @@ impl TryFrom<&CompactionRegion> for CompactionContext {
             index_plan,
             index_registry: Arc::new(registry),
             existing_index_inputs: None,
+            cache_window_start: None,
+            time_window_size: 0,
         })
     }
 }
@@ -497,6 +508,9 @@ impl CompactionRegionOpener {
                     .sst_meta_cache_size(mito_config.sst_meta_cache_size.as_bytes())
                     // This per-job cache has no readers for the newly written outputs.
                     .disable_sst_meta_cache_on_write()
+                    // A shared cache installed by the executor serves both reads
+                    // and, with a plan window, write-through.
+                    .remote_cache(req.plugins.get::<RemoteCacheRef>())
                     .build(),
             ),
             current_version,
@@ -600,6 +614,38 @@ async fn invoke_sst_hook(
 }
 
 impl CompactionContext {
+    /// Remote-cache settings shared by every input read of this merge.
+    ///
+    /// `None` when no shared cache is configured or the plan carried no window
+    /// width, so readers keep the object-store path.
+    fn remote_read_context(&self) -> Option<Arc<RemoteReadContext>> {
+        self.cache_manager.remote_cache()?;
+        Some(Arc::new(RemoteReadContext {
+            storage_name: self.region_options.storage.clone(),
+            window_secs: (self.time_window_size > 0).then_some(self.time_window_size),
+            logical_region_id: Some(self.region_id),
+        }))
+    }
+
+    /// Authorization of one output bypass, or `None` when this merge may not
+    /// write through.
+    fn remote_write_context(&self) -> Option<Arc<RemoteWriteContext>> {
+        let cache = self.cache_manager.remote_cache()?.clone();
+        let cache_window_start = self.cache_window_start?;
+        if self.time_window_size <= 0 {
+            return None;
+        }
+        Some(Arc::new(RemoteWriteContext {
+            cache,
+            storage_name: self.region_options.storage.clone(),
+            logical_region_id: self.region_id,
+            cache_window_start,
+            window_secs: self.time_window_size,
+            max_pending_bytes: DEFAULT_BYPASS_PENDING_BYTES,
+            queue_capacity: DEFAULT_BYPASS_QUEUE_CAPACITY,
+        }))
+    }
+
     /// Missing sketch implementations must not block compaction after a downgrade.
     fn warn_missing_index_handlers<'a>(&self, inputs: impl Iterator<Item = &'a FileHandle>) {
         self.index_registry.warn_missing_compaction_handlers(
@@ -944,7 +990,9 @@ impl DefaultSstMerger {
             .map(|f| f.file_id().to_string())
             .join(",");
         let sequence_metadata = output_sequence_metadata(&context, &output.inputs);
+        let remote_read = context.remote_read_context();
         let builder = CompactionSstReaderBuilder {
+            remote_read: remote_read.clone(),
             narthex_format: context.region_options.sst_format == Some(FormatType::Narthex),
             metadata: context.region_metadata.clone(),
             sst_layer: context.access_layer.clone(),
@@ -1041,6 +1089,7 @@ impl DefaultSstMerger {
                 SstWriteContext {
                     guard: Some(Arc::new(uncommitted.clone())),
                     cancellation: Some(cancellation),
+                    remote_write: context.remote_write_context(),
                 },
             )
             .await?;
@@ -1160,6 +1209,8 @@ impl<M: SstMerger> DefaultCompactor<M> {
     ) -> Result<MergeOutput> {
         context.warn_missing_index_handlers(unit.inputs.iter());
         let mut context = context.clone();
+        context.cache_window_start = unit.cache_window_start;
+        context.time_window_size = unit.time_window_size;
         context
             .prepare_index_inputs(
                 reusable_index_inputs(&unit.outputs, unit.max_file_size.is_some()),
@@ -1226,6 +1277,8 @@ where
         let compaction_time_window = picker_output.time_window_size;
         let region_id = compaction_region.region_id;
         let mut context = CompactionContext::try_from(compaction_region)?;
+        context.cache_window_start = picker_output.cache_window_start;
+        context.time_window_size = picker_output.time_window_size;
         context.warn_missing_index_handlers(
             picker_output
                 .outputs
@@ -1483,6 +1536,7 @@ mod tests {
             .await
             .unwrap();
         let picker_output = PickerOutput {
+            cache_window_start: None,
             outputs: vec![CompactionOutput {
                 output_level: 1,
                 inputs: vec![input],
@@ -1613,6 +1667,7 @@ mod tests {
             access.intermediate_manager().clone(),
         ));
         let picker_output = PickerOutput {
+            cache_window_start: None,
             outputs: vec![CompactionOutput {
                 output_level: 1,
                 inputs: vec![new_file_handle(dummy_file_meta())],
@@ -2075,6 +2130,7 @@ mod tests {
         let puts = vec![files[0].clone(), files[2].clone()];
         let deletes = vec![files[1].clone()];
         let picker_output = PickerOutput {
+            cache_window_start: None,
             outputs: [puts.clone(), deletes.clone()]
                 .into_iter()
                 .map(|inputs| CompactionOutput {
@@ -2136,6 +2192,7 @@ mod tests {
                 deletes.clone()
             });
             let mut reader = CompactionSstReaderBuilder {
+                remote_read: None,
                 narthex_format: false,
                 metadata: compaction_region.region_metadata.clone(),
                 sst_layer: region.access_layer.clone(),
@@ -2235,6 +2292,8 @@ mod tests {
                 Default::default(),
             )),
             existing_index_inputs: None,
+            cache_window_start: None,
+            time_window_size: 0,
         };
         region
             .access_layer
@@ -2303,6 +2362,7 @@ mod tests {
         let context = CompactionContext::try_from(&new_test_compaction_region().await).unwrap();
         let input = new_file_handle(dummy_file_meta());
         let unit = CompactionUnit::from_picker(PickerOutput {
+            cache_window_start: None,
             outputs: (0..2)
                 .map(|_| CompactionOutput {
                     output_level: 1,
@@ -2425,6 +2485,7 @@ mod tests {
                 [IndexKind::Inverted, IndexKind::Fulltext, IndexKind::Bloom]
             );
             let output = PickerOutput {
+                cache_window_start: None,
                 outputs: vec![CompactionOutput {
                     output_level: 1,
                     inputs: vec![new_file_handle(input)],
@@ -2481,6 +2542,7 @@ mod tests {
         let compactor = DefaultCompactor::with_merger(merger);
 
         let picker_output = PickerOutput {
+            cache_window_start: None,
             outputs: vec![
                 CompactionOutput {
                     output_level: 1,
@@ -2525,6 +2587,7 @@ mod tests {
         let compactor = DefaultCompactor::with_merger(merger);
 
         let picker_output = PickerOutput {
+            cache_window_start: None,
             outputs: vec![CompactionOutput {
                 output_level: 1,
                 inputs: vec![new_file_handle(input_meta.clone())],
@@ -2566,6 +2629,7 @@ mod tests {
         let compactor = DefaultCompactor::with_merger(merger);
 
         let picker_output = PickerOutput {
+            cache_window_start: None,
             outputs: vec![CompactionOutput {
                 output_level: 1,
                 inputs: vec![new_file_handle(input_meta.clone())],
@@ -2648,6 +2712,7 @@ mod tests {
         region.region_options.compaction_output_parallelism = Some(2);
         let inputs: Vec<_> = (0..3).map(|_| dummy_file_meta()).collect();
         let picker_output = PickerOutput {
+            cache_window_start: None,
             outputs: inputs
                 .iter()
                 .map(|input| CompactionOutput {
@@ -2751,6 +2816,7 @@ mod tests {
         let compactor = DefaultCompactor::with_merger(merger);
         compactor.cancel_token.cancel();
         let picker_output = PickerOutput {
+            cache_window_start: None,
             outputs: vec![CompactionOutput {
                 output_level: 1,
                 inputs: vec![new_file_handle(dummy_file_meta())],
