@@ -1756,13 +1756,15 @@ impl RegionServerInner {
                     })?
                     .clone(),
             },
-            RegionChange::Deregisters { drop } => match current_region_status {
+            RegionChange::Close | RegionChange::Drop => match current_region_status {
                 Some(status) => match status.clone() {
                     RegionEngineWithStatus::Registering(_) => {
                         return error::RegionBusySnafu { region_id }.fail();
                     }
                     // An earlier drop may still fail, so a later drop must not report success.
-                    RegionEngineWithStatus::Deregistering(_) if *drop => {
+                    RegionEngineWithStatus::Deregistering(_)
+                        if matches!(region_change, RegionChange::Drop) =>
+                    {
                         return error::RegionBusySnafu { region_id }.fail();
                     }
                     RegionEngineWithStatus::Deregistering(_) => {
@@ -2058,7 +2060,7 @@ impl RegionServerInner {
                 .collect::<Result<Vec<_>>>()?,
             BatchRegionDdlRequest::Drop(requests) => requests
                 .iter()
-                .map(|(region_id, _)| (*region_id, RegionChange::Deregisters { drop: true }))
+                .map(|(region_id, _)| (*region_id, RegionChange::Drop))
                 .collect::<Vec<_>>(),
             BatchRegionDdlRequest::Alter(requests) => requests
                 .iter()
@@ -2149,8 +2151,8 @@ impl RegionServerInner {
                 let attribute = parse_region_attribute(&clean_up.engine, &clean_up.options)?;
                 RegionChange::OfflineCleanup(attribute)
             }
-            RegionRequest::Close(_) => RegionChange::Deregisters { drop: false },
-            RegionRequest::Drop(_) => RegionChange::Deregisters { drop: true },
+            RegionRequest::Close(_) => RegionChange::Close,
+            RegionRequest::Drop(_) => RegionChange::Drop,
             RegionRequest::Put(_) | RegionRequest::Delete(_) | RegionRequest::BulkInserts(_) => {
                 RegionChange::Ingest
             }
@@ -2171,7 +2173,7 @@ impl RegionServerInner {
             CurrentEngine::EarlyReturn(rows) => return Ok(RegionResponse::new(rows)),
         };
 
-        let logical_regions = if matches!(region_change, RegionChange::Deregisters { .. }) {
+        let logical_regions = if matches!(region_change, RegionChange::Close | RegionChange::Drop) {
             self.prepare_logical_regions_for_deregistration(&engine, region_id)
         } else {
             Vec::new()
@@ -2262,7 +2264,7 @@ impl RegionServerInner {
                     RegionEngineWithStatus::Registering(engine.clone()),
                 );
             }
-            RegionChange::Deregisters { .. } => {
+            RegionChange::Close | RegionChange::Drop => {
                 self.region_map.insert(
                     region_id,
                     RegionEngineWithStatus::Deregistering(engine.clone()),
@@ -2284,7 +2286,7 @@ impl RegionServerInner {
                 self.region_map.remove(&region_id);
                 self.initializing_regions.remove(&region_id);
             }
-            RegionChange::Deregisters { .. } => {
+            RegionChange::Close | RegionChange::Drop => {
                 self.region_map
                     .insert(region_id, RegionEngineWithStatus::Ready(engine.clone()));
             }
@@ -2328,7 +2330,7 @@ impl RegionServerInner {
                     }
                 }
             }
-            RegionChange::Deregisters { .. } => {
+            RegionChange::Close | RegionChange::Drop => {
                 info!("Region {region_id} is deregistered from engine {engine_type}");
                 self.region_map
                     .remove(&region_id)
@@ -2549,10 +2551,8 @@ enum RegionChange {
     None,
     Register(RegionAttribute),
     OfflineCleanup(RegionAttribute),
-    /// Closes or drops (`drop: true`) a region.
-    Deregisters {
-        drop: bool,
-    },
+    Close,
+    Drop,
     Catchup,
     Ingest,
 }
@@ -3834,7 +3834,7 @@ mod tests {
             CurrentEngineTest {
                 region_id,
                 current_region_status: None,
-                region_change: RegionChange::Deregisters { drop: false },
+                region_change: RegionChange::Close,
                 assert: Box::new(|result| {
                     let current_engine = result.unwrap();
                     assert_matches!(current_engine, CurrentEngine::EarlyReturn(_));
@@ -3843,7 +3843,7 @@ mod tests {
             CurrentEngineTest {
                 region_id,
                 current_region_status: Some(RegionEngineWithStatus::Registering(engine.clone())),
-                region_change: RegionChange::Deregisters { drop: false },
+                region_change: RegionChange::Close,
                 assert: Box::new(|result| {
                     let err = result.unwrap_err();
                     assert_eq!(err.status_code(), StatusCode::RegionBusy);
@@ -3852,7 +3852,7 @@ mod tests {
             CurrentEngineTest {
                 region_id,
                 current_region_status: Some(RegionEngineWithStatus::Deregistering(engine.clone())),
-                region_change: RegionChange::Deregisters { drop: false },
+                region_change: RegionChange::Close,
                 assert: Box::new(|result| {
                     let current_engine = result.unwrap();
                     assert_matches!(current_engine, CurrentEngine::EarlyReturn(_));
@@ -3861,7 +3861,7 @@ mod tests {
             CurrentEngineTest {
                 region_id,
                 current_region_status: None,
-                region_change: RegionChange::Deregisters { drop: true },
+                region_change: RegionChange::Drop,
                 assert: Box::new(|result| {
                     let current_engine = result.unwrap();
                     assert_matches!(current_engine, CurrentEngine::EarlyReturn(_));
@@ -3870,7 +3870,7 @@ mod tests {
             CurrentEngineTest {
                 region_id,
                 current_region_status: Some(RegionEngineWithStatus::Deregistering(engine.clone())),
-                region_change: RegionChange::Deregisters { drop: true },
+                region_change: RegionChange::Drop,
                 assert: Box::new(|result| {
                     let err = result.unwrap_err();
                     assert_eq!(err.status_code(), StatusCode::RegionBusy);
@@ -3879,7 +3879,7 @@ mod tests {
             CurrentEngineTest {
                 region_id,
                 current_region_status: Some(RegionEngineWithStatus::Ready(engine.clone())),
-                region_change: RegionChange::Deregisters { drop: false },
+                region_change: RegionChange::Close,
                 assert: Box::new(|result| {
                     let current_engine = result.unwrap();
                     assert_matches!(current_engine, CurrentEngine::Engine(_));
