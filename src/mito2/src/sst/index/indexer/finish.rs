@@ -73,7 +73,7 @@ impl Indexer {
         }
         // A JSON path skip is not recorded: path skips satisfy any backend, so a
         // later switch to Bloom would leave the path unindexed.
-        let skips = self
+        let mut skips: Vec<_> = self
             .skipped
             .iter()
             .filter_map(|(kind, target)| match target {
@@ -85,6 +85,8 @@ impl Indexer {
                 IndexTarget::JsonPath(_) => None,
             })
             .collect();
+        // Rebuilds compare skip lists in order, and creators report targets unordered.
+        skips.sort_unstable_by_key(|skip| (skip.column_id, skip.index_type));
         if output.entries.is_empty() {
             // Every target was skipped: publish the skips without a Puffin file.
             drop(writer);
