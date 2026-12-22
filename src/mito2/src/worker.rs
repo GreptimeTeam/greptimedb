@@ -1675,8 +1675,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         BackgroundNotify::RegionEdit(edit_result)
                             if edit_result.editing.is_some()
                     ) {
-                        // Classify this batch's writes before finishing the edit.
-                        // Its completion drains stalled writes before dispatching the next edit.
+                        // The worker classifies this batch's writes before finishing the edit.
+                        // Completion drains stalled writes before dispatching the next edit.
                         // TODO(hl): maybe we need to merge those queues for pending requests like pending_ddl,
                         // region edits and stalled request, so we can simplify the coordination between these queues.
                         self.handle_buffered_region_write_requests(

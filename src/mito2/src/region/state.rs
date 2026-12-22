@@ -17,14 +17,16 @@
 use crossbeam_utils::atomic::AtomicCell;
 use store_api::region_engine::RegionRole;
 
-/// A region is either a follower or a leader with its own [LeaderState].
+/// The observed or expected region state reported in [crate::error::Error].
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RegionState {
+    /// The region is a follower.
     Follower,
+    /// The region is a leader, which may be busy or stepping down.
     Leader(LeaderState),
 }
 
-// Keep the existing state labels in errors and diagnostics.
+// Errors and region information use the same state labels.
 impl std::fmt::Debug for RegionState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
@@ -50,11 +52,21 @@ pub(crate) enum RegionOperation {
     EndStaging,
 }
 
+/// The leader state carried by [RegionState::Leader].
+///
 /// A leader retains its mode while a worker operation is in progress.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Diagnostics show the active operation, or the mode when the leader is idle.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct LeaderState {
     mode: LeaderMode,
     operation: Option<RegionOperation>,
+}
+
+impl std::fmt::Debug for LeaderState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (label, _) = self.labels();
+        f.write_str(label)
+    }
 }
 
 impl LeaderState {
@@ -124,15 +136,33 @@ impl LeaderState {
             RegionOperation::EnterStaging | RegionOperation::EndStaging => None,
         }
     }
+
+    /// Returns the diagnostic labels for the leader alone and for [RegionState::Leader].
+    fn labels(self) -> (&'static str, &'static str) {
+        match self.operation() {
+            Some(RegionOperation::EnterStaging) => ("EnteringStaging", "Leader(EnteringStaging)"),
+            Some(RegionOperation::EndStaging) => ("EndingStaging", "Leader(EndingStaging)"),
+            Some(RegionOperation::Alter) => ("Altering", "Leader(Altering)"),
+            Some(RegionOperation::Drop) => ("Dropping", "Leader(Dropping)"),
+            Some(RegionOperation::Truncate) => ("Truncating", "Leader(Truncating)"),
+            Some(RegionOperation::Edit) => ("Editing", "Leader(Editing)"),
+            None => match self.mode() {
+                LeaderMode::Normal => ("Writable", "Leader(Writable)"),
+                LeaderMode::Staging => ("Staging", "Leader(Staging)"),
+                LeaderMode::Downgrading => ("Downgrading", "Leader(Downgrading)"),
+            },
+        }
+    }
 }
 
 /// How the worker handles a row or bulk write in a given [RegionState].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriteAdmission {
-    /// Continue to the lease, staging directive and partition checks.
+    /// Proceeds to the lease, staging directive and partition checks.
     Proceed,
     Stall,
-    /// Keep later writes behind this batch until the worker handles StagingEnded.
+    /// Keeps later writes behind this batch until the worker handles
+    /// [StagingEnded](crate::request::BackgroundNotify::StagingEnded).
     StallForStagingDrain,
     Reject,
 }
@@ -196,7 +226,7 @@ impl RegionState {
         }
     }
 
-    /// Dropping remembers the mode only for recovery on marker failure.
+    /// Returns true while staging, editing staged data, or ending staging.
     pub(crate) fn in_staging_session(self) -> bool {
         self.is_staging_or_ending() || self.is_staged_edit()
     }
@@ -246,7 +276,7 @@ impl RegionState {
     }
 
     /// Returns the leader state, or [None] for a follower.
-    pub fn into_leader_state(self) -> Option<LeaderState> {
+    pub(crate) fn into_leader_state(self) -> Option<LeaderState> {
         match self {
             Self::Leader(leader) => Some(leader),
             Self::Follower => None,
@@ -260,21 +290,12 @@ impl RegionState {
 
     /// Preserves the state labels used in diagnostics.
     pub(crate) fn as_str(&self) -> &'static str {
-        let Self::Leader(leader) = self else {
-            return "Follower";
-        };
-        match leader.operation() {
-            Some(RegionOperation::EnterStaging) => "Leader(EnteringStaging)",
-            Some(RegionOperation::EndStaging) => "Leader(EndingStaging)",
-            Some(RegionOperation::Alter) => "Leader(Altering)",
-            Some(RegionOperation::Drop) => "Leader(Dropping)",
-            Some(RegionOperation::Truncate) => "Leader(Truncating)",
-            Some(RegionOperation::Edit) => "Leader(Editing)",
-            None => match leader.mode() {
-                LeaderMode::Normal => "Leader(Writable)",
-                LeaderMode::Staging => "Leader(Staging)",
-                LeaderMode::Downgrading => "Leader(Downgrading)",
-            },
+        match self {
+            Self::Follower => "Follower",
+            Self::Leader(leader) => {
+                let (_, label) = leader.labels();
+                label
+            }
         }
     }
 }

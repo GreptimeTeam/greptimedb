@@ -3201,7 +3201,7 @@ impl ManifestContext {
             && self.current_state() != RegionState::Leader(LeaderState::DOWNGRADING)
     }
 
-    /// Sets the [`RegionRole`] following [next_state]. Leaving staging or becoming a follower
+    /// Sets the [`RegionRole`] following [state::next_state]. Leaving staging or becoming a follower
     /// clears the staging partition info.
     ///
     /// Returns the state this call replaced, None if it left the state unchanged. It comes from
@@ -3813,20 +3813,27 @@ mod tests {
     }
 
     #[test]
-    fn test_region_role_state_as_str() {
+    fn test_region_state_labels() {
         assert_eq!("Follower", RegionState::Follower.as_str());
-        assert_eq!(
-            "Leader(Writable)",
-            RegionState::Leader(LeaderState::NORMAL).as_str()
-        );
-        assert_eq!(
-            "Leader(Staging)",
-            RegionState::Leader(LeaderState::STAGING).as_str()
-        );
-        assert_eq!(
-            "Leader(Downgrading)",
-            RegionState::Leader(LeaderState::DOWNGRADING).as_str()
-        );
+        assert_eq!("Follower", format!("{:?}", RegionState::Follower));
+        for (leader, label) in [
+            (LeaderState::NORMAL, "Writable"),
+            (LeaderState::STAGING, "Staging"),
+            (LeaderState::DOWNGRADING, "Downgrading"),
+            (LeaderState::ENTERING_STAGING, "EnteringStaging"),
+            (LeaderState::ENDING_STAGING, "EndingStaging"),
+            (LeaderState::ALTERING, "Altering"),
+            (LeaderState::TRUNCATING, "Truncating"),
+            (LeaderState::NORMAL.editing(), "Editing"),
+            (LeaderState::STAGING.editing(), "Editing"),
+            (LeaderState::NORMAL.dropping(), "Dropping"),
+            (LeaderState::STAGING.dropping(), "Dropping"),
+        ] {
+            let state = RegionState::Leader(leader);
+            assert_eq!(label, format!("{leader:?}"));
+            assert_eq!(format!("Leader({label})"), state.as_str());
+            assert_eq!(state.as_str(), format!("{state:?}"));
+        }
     }
 
     async fn build_test_region(env: &SchedulerEnv) -> MitoRegion {

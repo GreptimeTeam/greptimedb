@@ -107,7 +107,6 @@ pub struct RemoveFileOptions {
 // trait MetaAction -> struct RegionMetaActionList
 // trait MetaActionIterator -> struct MetaActionIteratorImpl
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
 /// Destination of a manifest update. Staged actions stay in memory until end staging.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ManifestTarget {
@@ -175,6 +174,7 @@ pub(crate) enum ManifestTarget {
 /// }
 /// RegionCheckpoint o-- RegionManifest
 /// ```
+#[cfg_attr(doc, aquamarine::aquamarine)]
 #[derive(Debug)]
 pub struct RegionManifestManager {
     file_metadata_interner: FileMetadataInternerRef,
