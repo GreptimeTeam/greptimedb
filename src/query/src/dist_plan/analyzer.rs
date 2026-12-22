@@ -43,13 +43,12 @@ use promql::extension_plan::{FusedSeries, SeriesDivide};
 use table::metadata::TableType;
 use table::table::adapter::DfTableProviderAdapter;
 
-use crate::dist_plan::RemoteDynFilterProducerId;
 use crate::dist_plan::analyzer::utils::{
     PlanTreeExpressionSimplifier, aliased_columns_for, rewrite_merge_sort_exprs,
 };
 use crate::dist_plan::commutativity::{Categorizer, Commutativity, paired_isolated_candidate};
-use crate::dist_plan::merge_scan::MergeScanLogicalPlan;
 use crate::dist_plan::merge_sort::MergeSortLogicalPlan;
+use crate::dist_plan::{MergeScanLogicalPlan, RemoteDynFilterProducerId};
 use crate::metrics::PUSH_DOWN_FALLBACK_ERRORS_TOTAL;
 use crate::optimizer::expr_depth;
 use crate::optimizer::infer_aggregate_input_bounds::InferAggregateInputBoundsRule;
@@ -1214,8 +1213,7 @@ impl TreeNodeRewriter for PlanRewriter {
             return Ok(Transformed::no(node));
         }
 
-        // only expand when the leaf is table scan
-        if node.inputs().is_empty() && !matches!(node, LogicalPlan::TableScan(_)) {
+        if node.inputs().is_empty() && !is_distributable_scan(&node) {
             self.set_expanded();
             self.pop_stack();
             return Ok(Transformed::no(node));
@@ -1262,4 +1260,8 @@ impl TreeNodeRewriter for PlanRewriter {
         self.pop_stack();
         Ok(Transformed::no(node))
     }
+}
+
+fn is_distributable_scan(plan: &LogicalPlan) -> bool {
+    matches!(plan, LogicalPlan::TableScan(scan) if !crate::plan::is_bound_table_scan(scan))
 }

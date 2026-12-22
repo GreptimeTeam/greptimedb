@@ -501,7 +501,8 @@ impl Split {
             },
             output: NativeType::Samples(Arc::clone(&schema)),
         };
-        let root = enter_suffix(suffix, &merged)?;
+        // `split` built the suffix over one input leaf, the cut; its parameters read no series.
+        let root = suffix.map_inputs(&mut |_, _| merged.clone());
         Ok(SplitTrees {
             partial,
             final_tree: NativeTree::try_new(root)?,
@@ -509,74 +510,7 @@ impl Split {
     }
 }
 
-/// Puts `merged` at the cut and returns the suffix above it.
-fn enter_suffix(node: NativeNode, merged: &NativeNode) -> DfResult<NativeNode> {
-    let NativeNode { expr, output } = node;
-    let rejected = || {
-        DataFusionError::Internal("the split suffix holds an operation it does not build".into())
-    };
-    let expr = match expr {
-        NativeExpr::Input(_) => return Ok(merged.clone()),
-        NativeExpr::Scalar(_) | NativeExpr::EvalTime { .. } => {
-            return Ok(NativeNode { expr, output });
-        }
-        NativeExpr::Window { input, op } => NativeExpr::Window {
-            input: Box::new(enter_suffix(*input, merged)?),
-            op,
-        },
-        NativeExpr::Map { input, op } => NativeExpr::Map {
-            input: Box::new(enter_suffix(*input, merged)?),
-            op,
-        },
-        NativeExpr::Vector {
-            input,
-            op: op @ BoundVectorOp::Histogram(_),
-        } => NativeExpr::Vector {
-            input: Box::new(enter_suffix(*input, merged)?),
-            op,
-        },
-        NativeExpr::Vector {
-            input,
-            op: op @ BoundVectorOp::TopK { .. },
-        } => NativeExpr::Vector {
-            input: Box::new(enter_suffix(*input, merged)?),
-            op,
-        },
-        NativeExpr::ParameterizedTopK {
-            input,
-            op,
-            parameter,
-        } => NativeExpr::ParameterizedTopK {
-            input: Box::new(enter_suffix(*input, merged)?),
-            op,
-            parameter,
-        },
-        // `split` checked the parameters read no series, so they are kept as they are.
-        NativeExpr::ParameterizedHistogram {
-            input,
-            op,
-            parameters,
-        } => NativeExpr::ParameterizedHistogram {
-            input: Box::new(enter_suffix(*input, merged)?),
-            op,
-            parameters,
-        },
-        NativeExpr::Binary {
-            left,
-            right,
-            matching,
-        } => NativeExpr::Binary {
-            left: Box::new(enter_suffix(*left, merged)?),
-            right: Box::new(enter_suffix(*right, merged)?),
-            matching,
-        },
-        _ => return Err(rejected()),
-    };
-    Ok(NativeNode { expr, output })
-}
-
-/// Whether [`enter_suffix`] rebuilds this subtree from constants alone. It accepts a subset of the
-/// shapes `enter_suffix` builds; a shape outside them would become an `Internal` error there.
+/// Whether this subtree is built from constants alone, so it reads no series below the cut.
 fn suffix_carries(node: &NativeNode) -> bool {
     match &node.expr {
         NativeExpr::Scalar(_) | NativeExpr::EvalTime { .. } => true,
