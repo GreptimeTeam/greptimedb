@@ -135,7 +135,13 @@ impl<V: Clone> FileMap<V> {
     /// Removes a file and returns its previous value.
     pub(crate) fn remove(&mut self, id: &FileId) -> Option<V> {
         let index = self.shard_index(id);
-        Arc::make_mut(self.shards.get_mut(index)?).remove(id)
+        let shard = self.shards.get_mut(index)?;
+        if let Some(files) = Arc::get_mut(shard) {
+            return files.remove(id);
+        }
+        // A miss must not detach a shard shared with another snapshot.
+        shard.get(id)?;
+        Arc::make_mut(shard).remove(id)
     }
 
     /// Visits mutable values during checkpoint recovery, detaching shared shards on demand.
@@ -229,6 +235,9 @@ mod tests {
         assert_eq!(1, small.shards.len());
 
         let extra = file_id(SPLIT_THRESHOLD);
+        assert_eq!(None, files.remove(&extra));
+        assert!(Arc::ptr_eq(&small.shards[0], &files.shards[0]));
+
         files.insert(extra, SPLIT_THRESHOLD);
         assert_eq!(SHARD_COUNT, files.shards.len());
         assert!(!small.contains_key(&extra));

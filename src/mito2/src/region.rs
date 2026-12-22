@@ -1623,11 +1623,9 @@ impl MitoRegion {
 
         let files = match staging {
             Some(staging) => {
-                let merged = manifest
-                    .files
-                    .iter()
-                    .chain(staging.files.iter())
-                    .collect::<std::collections::HashMap<_, _>>();
+                let mut merged =
+                    HashMap::with_capacity(manifest.files.len().max(staging.files.len()));
+                merged.extend(manifest.files.iter().chain(staging.files.iter()));
                 merged
                     .into_values()
                     .map(|meta| meta.as_ref().clone())
