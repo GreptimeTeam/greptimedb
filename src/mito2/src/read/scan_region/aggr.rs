@@ -1022,7 +1022,7 @@ fn term_call(expr: &Expr) -> Option<(&str, &str)> {
     let [Expr::Column(column)] = lower.args.as_slice() else {
         return None;
     };
-    // `TermConjunction` reads an empty column name as no term leaf at all.
+    // `TermFormula` reads an empty column name as no term clause at all.
     (func.name() == "matches_term"
         && lower.name() == "lower"
         && !column.name.is_empty()
