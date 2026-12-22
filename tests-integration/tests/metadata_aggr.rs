@@ -548,26 +548,7 @@ async fn assert_count_and_scan(frontend: &Instance, expected: i64, expect_scan: 
 }
 
 async fn assert_count(frontend: &Instance, sql: &str, expected: i64) {
-    let output = execute_sql(frontend, sql).await;
-    let batches = match output.data {
-        OutputData::RecordBatches(batches) => batches,
-        OutputData::Stream(stream) => RecordBatches::try_collect(stream).await.unwrap(),
-        OutputData::AffectedRows(rows) => {
-            panic!("expected a COUNT result, got {rows} affected rows")
-        }
-    };
-    let counts = batches
-        .iter()
-        .flat_map(|batch| {
-            batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap()
-                .iter()
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(counts, vec![Some(expected)], "{sql}");
+    assert_eq!(count_rows(frontend, sql).await, expected, "{sql}");
 }
 
 async fn assert_count_and_scan_sql(
@@ -769,6 +750,7 @@ async fn check_fulltext_term_counts(frontend: &Instance) {
     assert!(!plan.contains("PartialStatAggrExec"), "{sql}: {plan}");
 }
 
+/// Returns the result of a COUNT without GROUP BY, which must be one non-NULL row.
 async fn count_rows(frontend: &Instance, sql: &str) -> i64 {
     let output = execute_sql(frontend, sql).await;
     let batches = match output.data {
@@ -776,7 +758,7 @@ async fn count_rows(frontend: &Instance, sql: &str) -> i64 {
         OutputData::Stream(stream) => RecordBatches::try_collect(stream).await.unwrap(),
         OutputData::AffectedRows(rows) => panic!("{sql}: got {rows} affected rows"),
     };
-    batches
+    let counts = batches
         .iter()
         .flat_map(|batch| {
             batch
@@ -786,8 +768,11 @@ async fn count_rows(frontend: &Instance, sql: &str) -> i64 {
                 .unwrap()
                 .iter()
         })
-        .map(Option::unwrap)
-        .sum()
+        .collect::<Vec<_>>();
+    let [Some(count)] = counts[..] else {
+        panic!("{sql}: expected one COUNT row, got {counts:?}");
+    };
+    count
 }
 
 #[tokio::test(flavor = "multi_thread")]
