@@ -40,15 +40,23 @@ const MAX_WALK_ROWS_PER_CANDIDATE: u64 = 64;
 
 /// Looks up terms in a native postings blob.
 pub struct NativeIndexReader<'a, R> {
+    /// The blob.
     source: &'a R,
     /// End of the frames that addresses may point into.
     frames_end: u64,
+    /// Row count of the SST; every row id in a posting is below it.
     rows: u32,
+    /// Terms were indexed as written, without lowercasing.
     case_sensitive: bool,
+    /// Terms were lowercased and no row has a character whose lowercase changes
+    /// token boundaries.
     regular: bool,
+    /// Term directory of each segment, in write order.
     pub(super) directories: Vec<Map<Bytes>>,
     /// `None` for blobs written without positions.
     pub(super) positions: Option<PositionIndex>,
+    /// Phrase checks give up beyond this many word rows walked per candidate
+    /// row; see [`MAX_WALK_ROWS_PER_CANDIDATE`]. A field so tests can change it.
     pub(super) max_walk_rows_per_candidate: u64,
 }
 
@@ -57,8 +65,11 @@ pub(super) struct PositionIndex {
     pub(super) directories: Vec<Map<Bytes>>,
     /// The separator dictionary, parsed by the first phrase that needs it.
     separators: Bytes,
+    /// Number of entries in `separators`.
     separator_count: u32,
+    /// Id of each separator, built on first use; `None` if one is listed twice.
     separator_ids: OnceLock<Option<HashMap<Bytes, u32>>>,
+    /// Some occurrence has a separator missing from the dictionary.
     has_unknown: bool,
     /// Which word pairs each segment has, aligned with `directories`.
     pairs: Vec<PairBounds>,

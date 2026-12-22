@@ -56,18 +56,31 @@ const PAIR_MIN_ROWS: u32 = 1024;
 /// encodes them as a new segment. Encoded frames can be taken out between rows
 /// with [`Self::take_encoded`] so they do not stay in memory.
 pub struct NativeIndexWriter {
+    /// Index terms as written instead of lowercased.
     case_sensitive: bool,
+    /// Some row has a character whose lowercase changes token boundaries.
     irregular: bool,
+    /// Rows pushed so far; the next row's id.
     pub(super) rows: u32,
+    /// Terms of the current segment with their rows and, with positions,
+    /// their occurrences.
     terms: Terms,
+    /// Bytes charged to `terms` against `budget`.
     charged: usize,
+    /// Term bytes after which the current segment is encoded.
     budget: usize,
     /// Encoded frames not taken yet. They start at blob offset `base`.
     encoded: Vec<u8>,
+    /// Blob offset of `encoded[0]`; frames taken out advance it.
     base: u64,
+    /// Length-prefixed FST of each encoded segment, written into the footer.
     directories: Vec<u8>,
+    /// Rank of the term whose row count a pair's word must reach; see
+    /// [`COMMON_TERMS`]. A field so tests can change it.
     pub(super) common_terms: usize,
+    /// Rows each word of a pair must have; see [`PAIR_MIN_ROWS`].
     pub(super) pair_min_rows: u32,
+    /// Tokens of the rows rebuilt at once to find pairs; see [`REBUILD_TOKENS`].
     pub(super) rebuild_tokens: usize,
     /// Bytes the pairs of a segment and the rows rebuilt to find them may
     /// take; a segment whose pairs need more has none.
@@ -129,9 +142,14 @@ impl TermPositions {
 /// The separator dictionary of a blob with positions.
 #[derive(Default)]
 struct Separators {
+    /// Id of each separator in `list`.
     ids: HashMap<Box<str>, u32>,
+    /// Separators in id order, written into the footer.
     list: Vec<Box<str>>,
+    /// Some separator was not listed because the dictionary was full or it was
+    /// too long; it is recorded as [`SEPARATOR_UNKNOWN`].
     has_unknown: bool,
+    /// Bytes charged for `ids` and `list`.
     memory: usize,
 }
 
@@ -357,6 +375,8 @@ impl NativeIndexWriter {
         Ok(self.encoded)
     }
 
+    /// Encodes the buffered terms as one segment: posting frames go to
+    /// `encoded`, and the segment's FST directory goes to `directories`.
     pub(super) fn encode_segment(&mut self) -> Result<()> {
         if self.terms.is_empty() {
             // Rows since the last segment have no tokens.
@@ -407,9 +427,12 @@ impl NativeIndexWriter {
                 terms
             }
         };
+        // The FST takes keys in sorted order.
         terms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         for (term, rows, positions) in terms {
             if rows.len() >= DIRECT_MIN_ROWS {
+                // A frequent term gets its own bitmap frame, keyed by the term.
+                // The open block is flushed first so keys stay sorted.
                 block.flush(&mut self.encoded, &mut directory, &mut codec, self.base)?;
                 let start = self.encoded.len();
                 rows.serialize_into(&mut self.encoded).context(IoSnafu)?;
@@ -427,6 +450,7 @@ impl NativeIndexWriter {
                         .context(BuildNativeDirectorySnafu)?;
                 }
             } else {
+                // Rare terms share a block, keyed by the block's last term.
                 block.push(term.as_bytes(), &rows, positions.as_deref())?;
                 let positions_len = block.positions.as_ref().map_or(0, Vec::len);
                 if block.keys.len() + block.postings.len() >= BLOCK_BYTES
@@ -462,10 +486,15 @@ impl NativeIndexWriter {
 /// Terms with few rows, packed until the block reaches [`BLOCK_BYTES`].
 #[derive(Default)]
 struct Block {
+    /// The last term pushed: the prefix base of the next term and the block's
+    /// directory key.
     last_key: Vec<u8>,
+    /// Prefix-compressed terms, each with the length of its postings.
     keys: Vec<u8>,
+    /// Row id deltas of each term, as varints, in term order.
     postings: Vec<u8>,
-    /// `None` unless the writer records positions.
+    /// Encoded occurrences of each term, in term order; `None` unless the
+    /// writer records positions.
     positions: Option<Vec<u8>>,
 }
 

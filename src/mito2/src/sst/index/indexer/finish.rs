@@ -65,15 +65,9 @@ impl Indexer {
                 }
             }
         }
-        self.do_prune_intm_sst_dir().await;
-        output.file_size = self.do_finish_puffin_writer(writer).await;
-        if output.file_size == 0 {
-            return IndexOutput::default();
-        }
-        output.version = self.index_version;
         // A JSON path skip is not recorded: path skips satisfy any backend, so a
         // later switch to Bloom would leave the path unindexed.
-        output.json_path_index_skips = self
+        let skips = self
             .skipped
             .iter()
             .filter_map(|(kind, target)| match target {
@@ -85,6 +79,20 @@ impl Indexer {
                 IndexTarget::JsonPath(_) => None,
             })
             .collect();
+        if output.entries.is_empty() {
+            // Every target was skipped: publish the skips without a Puffin file.
+            drop(writer);
+            self.do_abort().await;
+            output.json_path_index_skips = skips;
+            return output;
+        }
+        self.do_prune_intm_sst_dir().await;
+        output.file_size = self.do_finish_puffin_writer(writer).await;
+        if output.file_size == 0 {
+            return IndexOutput::default();
+        }
+        output.version = self.index_version;
+        output.json_path_index_skips = skips;
         output
     }
 
