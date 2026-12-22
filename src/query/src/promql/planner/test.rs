@@ -3012,16 +3012,18 @@ async fn native_named_selector_with_an_absent_label_that_rejects_empty_skips_the
 
     // The skipped selector stays its own input, so a set operator keeps its sibling's scan.
     let plan = build_native_fused_plan_with_provider(
-        r#"some_metric{absent=~".+"} or some_metric"#,
+        r#"some_metric{absent=~".+"} or other_metric"#,
         true,
-        native_two_tag_provider().await,
+        native_two_table_provider(vec![]).await,
     )
     .await;
     assert!(contains_typed_empty_input(&plan), "{plan:?}");
-    assert!(
-        plan.display_indent().to_string().contains("TableScan"),
-        "{plan:?}"
-    );
+    let scans = table_scans(&plan);
+    let scanned_tables = scans
+        .iter()
+        .map(|scan| scan.table_name.table())
+        .collect::<Vec<_>>();
+    assert_eq!(vec!["other_metric"], scanned_tables, "{plan:?}");
 
     // A label another logical metric shares the physical table with is still absent from its own
     // table, while the metric that carries it keeps its scan.
