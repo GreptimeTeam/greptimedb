@@ -1933,6 +1933,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         self.last_periodical_check_millis = self.time_provider.current_time_millis();
 
+        // One worker publishes the cache gauges: every worker shares the same cache, and the scan
+        // reads the whole table.
+        if self.id == 0
+            && let Some(cache) = &self.series_index_cache
+        {
+            cache.refresh_occupancy();
+        }
+
         self.wal
             .refresh_flush_candidates(self.last_periodical_check_millis, CHECK_REGION_INTERVAL);
         if let Err(e) = self.flush_periodically() {

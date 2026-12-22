@@ -585,6 +585,33 @@ lazy_static! {
         "greptime_mito_narthex_series_cache_pending_bytes",
         "Narthex series cache bytes waiting for a published file",
     ).unwrap();
+    /// Occupied slots of the series index cache table, by whether a published row still backs them.
+    ///
+    /// A slot stays counted after its window is revoked and turns reusable only when a later row
+    /// overwrites it, so `stale` is the part of the table that is not doing any work.
+    pub static ref NARTHEX_SERIES_CACHE_SLOTS: IntGaugeVec = register_int_gauge_vec!(
+        "greptime_mito_narthex_series_cache_slots",
+        "Narthex series cache slots by state",
+        &["role", "state"],
+    ).unwrap();
+    /// Slots the series index cache table was built with.
+    pub static ref NARTHEX_SERIES_CACHE_CAPACITY_SLOTS: IntGaugeVec = register_int_gauge_vec!(
+        "greptime_mito_narthex_series_cache_capacity_slots",
+        "Narthex series cache slots in the table",
+        &["role"],
+    ).unwrap();
+    /// Regions and windows the series index cache currently holds.
+    pub static ref NARTHEX_SERIES_CACHE_OWNERS: IntGaugeVec = register_int_gauge_vec!(
+        "greptime_mito_narthex_series_cache_owners",
+        "Narthex series cache region owners",
+        &["role"],
+    ).unwrap();
+    /// Windows of those owners, at most two per owner.
+    pub static ref NARTHEX_SERIES_CACHE_SCOPES: IntGaugeVec = register_int_gauge_vec!(
+        "greptime_mito_narthex_series_cache_scopes",
+        "Narthex series cache windows",
+        &["role"],
+    ).unwrap();
     /// Flushes the series index cache stayed out of, by the gate that rejected them.
     ///
     /// Counted once per flush task, not once per file: it answers "how much of the write traffic

@@ -216,6 +216,64 @@ impl SeriesIndexCache {
         self.sets * size_of::<Set>()
     }
 
+    /// Counts the occupied slots and publishes them, with the owner and window counts, as gauges.
+    ///
+    /// A slot is live while its window is active. It turns stale once the window is revoked and
+    /// stays counted until a later row reuses it, so `stale` is the part of the table that does
+    /// no work while its window is gone. The scan reads every set, so a caller runs it from a
+    /// periodic check rather than from a write.
+    pub(crate) fn refresh_occupancy(&self) -> CacheOccupancy {
+        // Copy the windows first: the scan must not hold the registry against `acquire_scope`.
+        let (owners, scopes, active) = {
+            let registry = self
+                .registry
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                registry.owners.len(),
+                registry.active.len(),
+                registry.active.clone(),
+            )
+        };
+        let mut occupancy = CacheOccupancy {
+            capacity: self.capacity(),
+            owners,
+            scopes,
+            ..Default::default()
+        };
+        for shard in self.shards.iter() {
+            let sets = shard
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for set in sets.iter() {
+                for entry in set.entries.iter().filter(|entry| entry.scope_id != 0) {
+                    if active.contains(&entry.scope_id) {
+                        occupancy.live += 1;
+                    } else {
+                        occupancy.stale += 1;
+                    }
+                }
+            }
+        }
+        let role = self.role;
+        crate::metrics::NARTHEX_SERIES_CACHE_SLOTS
+            .with_label_values(&[role, "live"])
+            .set(occupancy.live as i64);
+        crate::metrics::NARTHEX_SERIES_CACHE_SLOTS
+            .with_label_values(&[role, "stale"])
+            .set(occupancy.stale as i64);
+        crate::metrics::NARTHEX_SERIES_CACHE_CAPACITY_SLOTS
+            .with_label_values(&[role])
+            .set(occupancy.capacity as i64);
+        crate::metrics::NARTHEX_SERIES_CACHE_OWNERS
+            .with_label_values(&[role])
+            .set(occupancy.owners as i64);
+        crate::metrics::NARTHEX_SERIES_CACHE_SCOPES
+            .with_label_values(&[role])
+            .set(occupancy.scopes as i64);
+        occupancy
+    }
+
     /// Returns the window for `(owner, version, bucket)`, acquiring it when the owner keeps
     /// fewer than [MAX_ACTIVE_BUCKETS] windows.
     ///
@@ -593,6 +651,21 @@ impl SeriesIndexCache {
 
 /// Rows applied under one registry read guard.
 const COMMIT_CHUNK: usize = 1024;
+
+/// What the cache table holds at one instant, as published by [`SeriesIndexCache::refresh_occupancy`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CacheOccupancy {
+    /// Slots whose window is still active, so a published row backs them.
+    pub(crate) live: usize,
+    /// Slots whose window was revoked and that no later row has reused.
+    pub(crate) stale: usize,
+    /// Slots the table was built with.
+    pub(crate) capacity: usize,
+    /// Region owners with at least one window.
+    pub(crate) owners: usize,
+    /// Windows across all owners.
+    pub(crate) scopes: usize,
+}
 
 /// One `Active` entry per set costs `size_of::<Set>()`; a byte of slack keeps the array dense.
 const REGISTRY_OWNER_BYTES: usize = 128;
@@ -1209,6 +1282,38 @@ mod tests {
             assert!(cache.capacity() >= WAYS);
             assert_eq!(size_of::<Set>(), 136);
         }
+    }
+
+    /// The occupancy snapshot separates the slots that still have a published row underneath.
+    #[test]
+    fn occupancy_counts_live_and_stale_slots() {
+        let cache = cache();
+        let first = filter(&cache, 0);
+        commit(&cache, &first, &[(1, false), (2, true)]);
+        let occupied = cache.refresh_occupancy();
+        assert_eq!(2, occupied.live);
+        assert_eq!(0, occupied.stale);
+        assert_eq!(cache.capacity(), occupied.capacity);
+        assert_eq!(1, occupied.owners);
+        assert_eq!(1, occupied.scopes);
+
+        // A revoked window leaves its slots in place. They report stale, not empty, until a later
+        // row hashes into the same set and reuses them.
+        cache.invalidate_owner(1);
+        let revoked = cache.refresh_occupancy();
+        assert_eq!(0, revoked.live);
+        assert_eq!(2, revoked.stale);
+        assert_eq!(0, revoked.owners);
+        assert_eq!(0, revoked.scopes);
+
+        // Rows of a new window count as live, and they can only shrink the stale part.
+        let renewed = filter(&cache, 0);
+        let rows: Vec<(u64, bool)> = (10..510).map(|tsid| (tsid, true)).collect();
+        commit(&cache, &renewed, &rows);
+        let filled = cache.refresh_occupancy();
+        assert_eq!(rows.len(), filled.live);
+        assert!(filled.stale <= 2, "{}", filled.stale);
+        assert_eq!(1, filled.scopes);
     }
 
     /// A sparse or interrupted writer cannot keep an old window alive by asking for it again.
