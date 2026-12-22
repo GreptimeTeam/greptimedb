@@ -688,6 +688,32 @@ async fn check_fulltext_term_counts(frontend: &Instance) {
         );
     }
 
+    // Shapes whose filter or aggregate the postings cannot answer must still
+    // match the unindexed table.
+    for query in [
+        "SELECT count(*), min(ts) FROM {t} WHERE matches_term(lower(msg), 'error')",
+        "SELECT count(msg) FROM {t} WHERE matches_term(lower(msg), 'error')",
+        "SELECT count(*) FROM {t} WHERE matches_term(lower(msg), 'error') AND msg LIKE '%disk%'",
+        "SELECT count(*) FROM {t} WHERE matches_term(lower(msg), 'error') OR host = 'a'",
+        "SELECT count(*) FROM (SELECT * FROM {t} WHERE matches_term(lower(msg), 'error') LIMIT 2)",
+        "SELECT count(*) FROM (SELECT host, upper(msg) AS msg FROM {t}) WHERE matches_term(lower(msg), 'error')",
+        "SELECT count(*) FROM (SELECT host AS msg FROM {t}) WHERE matches_term(lower(msg), 'a')",
+    ] {
+        let run = async |table: &str| {
+            let sql = query.replace("{t}", table);
+            match execute_sql(frontend, &sql).await.data {
+                OutputData::RecordBatches(batches) => batches.pretty_print().unwrap(),
+                OutputData::Stream(stream) => RecordBatches::try_collect(stream)
+                    .await
+                    .unwrap()
+                    .pretty_print()
+                    .unwrap(),
+                OutputData::AffectedRows(rows) => panic!("{sql}: got {rows} affected rows"),
+            }
+        };
+        assert_eq!(run("ft_count").await, run("ft_truth").await, "{query}");
+    }
+
     // Postings count overwritten rows, so tables that deduplicate don't count.
     for (table, index) in [
         ("ft_dedup", "FULLTEXT INDEX WITH (backend = 'inverted')"),
