@@ -701,6 +701,7 @@ impl Decoder {
                 batch.num_rows() as u64 == group.rows,
                 "IPC batch row mismatch",
             )?;
+            metrics.decoded_rows += group.rows;
             Some(batch)
         };
         let time = if request.start.is_some() || request.end.is_some() {

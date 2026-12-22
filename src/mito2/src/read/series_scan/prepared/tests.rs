@@ -1603,6 +1603,9 @@ async fn preflight_runs_once_for_every_partition_of_one_execution() {
         preparations += counts["prepare_executions"].as_u64().unwrap_or_default();
         if rows > 0 {
             assert!(metrics["num_sst_rows"].as_u64().unwrap() >= rows as u64);
+            assert_eq!(counts["output_rows"], metrics["num_sst_rows"]);
+            assert_eq!(counts["batches"], metrics["num_sst_batches"]);
+            assert!(counts["decoded_rows"].as_u64().unwrap() >= rows as u64);
             assert!(metrics["top_file_metrics"].is_object());
         }
     }
@@ -1915,6 +1918,7 @@ async fn authoritative_narthex_preparation_without_sidecars(
         assert_eq!(partial["stream_eof"], false);
         assert_ne!(partial["total_cost"], "0ns");
         assert_eq!(partial["num_batches"], 1);
+        assert_ne!(partial["yield_cost"], "0ns");
         let chunks = prepared
             .read_series(0..prepared.num_series())
             .unwrap()

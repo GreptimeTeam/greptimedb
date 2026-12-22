@@ -1077,7 +1077,7 @@ impl PreparedData {
             let sources = sources.into_iter()
                 .map(|stream| Box::pin(stream.and_then(|page| async move { page.into_flat() })) as BoxedRecordBatchStream)
                 .collect();
-            let build_start = Instant::now();
+            // The merge eagerly polls multiple sources. Each source already times its reader.
             let mut merged = SeqScan::merge_flat_sources(
                 &context, sources, Some(&metrics), false, sample_schema, field_column_start,
             ).await?;
@@ -1091,7 +1091,6 @@ impl PreparedData {
                     Some(metrics.dedup_metrics_reporter()),
                 ).into_stream());
             }
-            metrics.inc_build_reader_cost(build_start.elapsed());
             while let Some(mut batch) = merged.try_next().await? {
                 for filter in &filters {
                     batch = common_recordbatch::filter::batch_filter(&batch, filter)
@@ -1785,16 +1784,16 @@ where
             }
         };
         loop {
-            let start = Instant::now();
-            let item = stream.next().await;
-            metrics.local.scan_cost += start.elapsed();
+            let item = {
+                let _timer = columnar_timer(&mut metrics.local.scan_cost);
+                stream.next().await
+            };
             match item {
                 Some(Ok(batch)) => {
                     metrics.local.num_batches += 1;
                     metrics.local.num_rows += rows(&batch);
-                    let start = Instant::now();
+                    let _timer = columnar_timer(&mut metrics.local.yield_cost);
                     yield Ok(batch);
-                    metrics.local.yield_cost += start.elapsed();
                 }
                 Some(Err(error)) => {
                     drop(metrics);

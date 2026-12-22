@@ -666,6 +666,8 @@ impl SamplesFormatReader for SamplesReader {
                             None => None,
                         };
                         for batch in decoder.read_group(&reader, group, prefetched, &request, ids, &projection, projected.clone(), disk_schema.clone(), page_schema.as_ref(), metrics, reservation.as_ref()).await? {
+                            metrics.batches += 1;
+                            metrics.output_rows += batch.num_rows() as u64;
                             yield MergeSamples::Batch(batch);
                         }
                     }
