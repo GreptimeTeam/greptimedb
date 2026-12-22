@@ -14787,6 +14787,61 @@ async fn empty_subquery_grid_window_reads_a_typed_empty_input() {
     );
 }
 
+#[tokio::test]
+async fn empty_subquery_grid_aggregate_plans_and_answers_no_rows() {
+    let query = "sum(sum_over_time(some_metric[5s:10s]))";
+    let plan = plan_native_at_instant(query, 35)
+        .await
+        .unwrap_or_else(|error| panic!("`{query}` was refused by the native route: {error}"));
+    assert!(
+        find_fused_series(&plan).is_some(),
+        "`{query}` left the native route: {plan:?}"
+    );
+    assert!(
+        contains_typed_empty_input(&plan),
+        "`{query}` did not read the empty subquery body: {plan:?}"
+    );
+    let state = build_query_engine_state();
+    let (_optimized, physical) = optimize_and_create_physical_plan(&state, plan).await;
+    let batches = datafusion::physical_plan::collect(physical, state.session_state().task_ctx())
+        .await
+        .unwrap_or_else(|error| panic!("`{query}` failed to execute: {error}"));
+    assert_eq!(
+        0,
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+        "`{query}` answered rows"
+    );
+
+    let dist_state = build_dist_query_engine_state();
+    let stmt = EvalStmt {
+        expr: parser::parse(query).unwrap(),
+        start: UNIX_EPOCH + Duration::from_secs(35),
+        end: UNIX_EPOCH + Duration::from_secs(35),
+        interval: Duration::from_secs(60),
+        lookback_delta: Duration::from_secs(300),
+    };
+    let plan = PromPlanner::stmt_to_plan_with_annotations(
+        build_native_fused_table_provider().await,
+        &stmt,
+        &dist_state,
+        None,
+        true,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("`{query}` was refused by the distributed planner: {error}"));
+    let analyzed = dist_state
+        .optimize_logical_plan(plan)
+        .unwrap_or_else(|error| panic!("`{query}` failed the distributed analysis: {error}"));
+    assert!(
+        find_fused_series(&analyzed).is_some(),
+        "`{query}` left the native route under the distributed planner: {analyzed:?}"
+    );
+    assert!(
+        fused_nodes_with_an_unreadable_input(&analyzed).is_empty(),
+        "`{query}` left a fused node with an unreadable input: {analyzed:?}"
+    );
+}
+
 /// An empty subquery body publishes the layout its compiled body answers with: the output kind and
 /// columns match a named point, including `count` and `label_replace` bodies.
 #[tokio::test]

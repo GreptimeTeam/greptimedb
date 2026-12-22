@@ -155,16 +155,20 @@ pub fn compile(
     ordering: SeriesOrdering,
 ) -> Result<NativeTree> {
     // The planner passes the table's field kind through `compile_selectors_with_grid`.
+    let bindings = Cell::new(0usize);
     let compiled = compile_selectors(
         stmt,
-        &|_| Ok(Arc::clone(&input)),
+        &|_| {
+            bindings.set(bindings.get() + 1);
+            Ok(Arc::clone(&input))
+        },
         ordering,
         Some(FieldKind::Float),
     )?;
-    if compiled.inputs.len() != 1 {
+    if bindings.get() != 1 {
         return Err(not_implemented(&format!(
             "`compile` with {} selector inputs; use `compile_selectors` to bind each input",
-            compiled.inputs.len()
+            bindings.get()
         )));
     }
     Ok(compiled.tree)
@@ -1914,13 +1918,9 @@ fn typed_empty_subquery_body(
         .into_inner()
         .into_iter()
         .map(|input| match input.origin {
-            CompiledInputOrigin::Selector { binding_index, .. } => Some(
-                context
-                    .selector_tags
-                    .get(binding_index)
-                    .cloned()
-                    .unwrap_or_default(),
-            ),
+            CompiledInputOrigin::Selector { binding_index, .. } => {
+                context.selector_tags.get(binding_index).cloned()
+            }
             CompiledInputOrigin::TypedEmpty { tags, .. } => tags,
         })
         .collect::<Option<Vec<_>>>();

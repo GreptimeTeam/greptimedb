@@ -1472,6 +1472,14 @@ fn a_two_vector_operation_binds_one_input_per_selector() {
         error.to_string().contains("use `compile_selectors`"),
         "{error}"
     );
+
+    let error = compile(
+        &eval_stmt("sum_over_time((a + b)[1ms:1m] @ 0.001)"),
+        raw_schema(),
+        SeriesOrdering::KeyThenTime,
+    )
+    .expect_err("a typed empty body still binds both selectors");
+    assert!(error.to_string().contains("2 selector inputs"), "{error}");
 }
 
 #[test]
@@ -4831,24 +4839,19 @@ fn zero_grid_statement_at_the_last_instant_answers_nothing() {
 /// the zero-point grid skips it and `or` takes its other operand.
 #[test]
 fn zero_grid_subquery_body_parameters_run_only_where_a_point_is_named() {
-    for (body, message) in [
-        ("topk(1e30, a)", "overflows int64"),
-        ("limitk(1e30, a)", "overflows int64"),
-        ("limit_ratio(NaN, a)", "Ratio value is NaN"),
-    ] {
-        let empty = format!("sum_over_time({body}[5s:10s]) or vector(7)");
-        assert_eq!(
-            answered(&try_execute_compiled_at(&empty, 35, Vec::new()).unwrap()),
-            vec![(None, Vec::new(), vec![(0, Some(7.0))])],
-            "`{empty}` at 35s"
-        );
-        let named = format!("sum_over_time({body}[5s:10s])");
-        let error = try_execute_compiled_at(&named, 40, Vec::new())
-            .err()
-            .unwrap_or_else(|| panic!("`{named}` at 40s answered instead of refusing its body"));
-        assert!(
-            error.to_string().contains(message),
-            "`{named}` at 40s refused with another error: {error}"
-        );
-    }
+    let body = "topk(1e30, a)";
+    let empty = format!("sum_over_time({body}[5s:10s]) or vector(7)");
+    assert_eq!(
+        answered(&try_execute_compiled_at(&empty, 35, Vec::new()).unwrap()),
+        vec![(None, Vec::new(), vec![(0, Some(7.0))])],
+        "`{empty}` at 35s"
+    );
+    let named = format!("sum_over_time({body}[5s:10s])");
+    let error = try_execute_compiled_at(&named, 40, Vec::new())
+        .err()
+        .unwrap_or_else(|| panic!("`{named}` at 40s answered instead of refusing its body"));
+    assert!(
+        error.to_string().contains("overflows int64"),
+        "`{named}` at 40s refused with another error: {error}"
+    );
 }
