@@ -426,9 +426,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let region = match self.regions.get_region(edit_result.region_id) {
             Some(region) => region,
             None => {
-                // Fail writes stalled behind this edit if the region was removed before the
-                // edit-completion notification reached the worker.
-                self.fail_region_stalled_requests_as_not_found(&edit_result.region_id);
                 self.reject_region_requests_as_not_found(edit_result.region_id);
 
                 edit_result.waiters.reply_with(|| {

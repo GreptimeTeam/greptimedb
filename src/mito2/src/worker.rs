@@ -1334,8 +1334,9 @@ pub(crate) struct DeferredLeaseWork {
 }
 
 impl<S: LogStore> RegionWorkerLoop<S> {
-    /// Fails DDLs and edits waiting on a removed or replaced region instance.
+    /// Fails writes, DDLs and edits waiting on a removed or replaced region instance.
     fn reject_region_requests_as_not_found(&mut self, region_id: RegionId) {
+        self.fail_region_stalled_requests_as_not_found(&region_id);
         self.pending_requests.reject_all_as_not_found(region_id);
     }
 
