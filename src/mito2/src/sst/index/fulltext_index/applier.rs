@@ -504,6 +504,10 @@ impl FulltextIndexApplier {
         if reader.case_sensitive() {
             return Ok(None);
         }
+        // An unindexed term may be in rows its lookup misses.
+        if !positives.iter().chain(negatives).all(is_indexed_term) {
+            return Ok(None);
+        }
         let mut rows: Option<RoaringBitmap> = None;
         for term in positives {
             let hits = reader.find(term).await?;
@@ -1097,6 +1101,9 @@ mod tests {
         assert_eq!(count(&["missing"], &["error"]).await, Some(0));
         // The complement of a posting would also hold rows without text.
         assert_eq!(count(&[], &["error"]).await, None);
+        let long = "x".repeat(MAX_TERM_BYTES + 1);
+        assert_eq!(count(&[&long], &[]).await, None);
+        assert_eq!(count(&["error"], &[&long]).await, None);
 
         let sensitive = blob(true);
         assert_eq!(
