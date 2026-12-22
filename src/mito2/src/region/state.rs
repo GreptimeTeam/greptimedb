@@ -160,10 +160,8 @@ impl LeaderState {
 pub(crate) enum WriteAdmission {
     /// Proceeds to the lease, staging directive and partition checks.
     Proceed,
-    Stall,
-    /// Keeps later writes behind this batch until the worker handles
-    /// [StagingEnded](crate::request::BackgroundNotify::StagingEnded).
-    StallForStagingDrain,
+    /// Identifies the operation blocking the write.
+    Stall(RegionOperation),
     Reject,
 }
 
@@ -196,9 +194,11 @@ impl RegionState {
         };
         match leader.operation() {
             Some(
-                RegionOperation::Edit | RegionOperation::Alter | RegionOperation::EnterStaging,
-            ) => WriteAdmission::Stall,
-            Some(RegionOperation::EndStaging) => WriteAdmission::StallForStagingDrain,
+                operation @ (RegionOperation::Edit
+                | RegionOperation::Alter
+                | RegionOperation::EnterStaging
+                | RegionOperation::EndStaging),
+            ) => WriteAdmission::Stall(operation),
             Some(RegionOperation::Drop | RegionOperation::Truncate) => WriteAdmission::Reject,
             None => match leader.mode() {
                 LeaderMode::Normal | LeaderMode::Staging => WriteAdmission::Proceed,
@@ -517,17 +517,17 @@ mod tests {
             ),
             (
                 LeaderState::ENTERING_STAGING,
-                WriteAdmission::Stall,
+                WriteAdmission::Stall(RegionOperation::EnterStaging),
                 RegionRole::Leader,
             ),
             (
                 LeaderState::ENDING_STAGING,
-                WriteAdmission::StallForStagingDrain,
+                WriteAdmission::Stall(RegionOperation::EndStaging),
                 RegionRole::StagingLeader,
             ),
             (
                 LeaderState::ALTERING,
-                WriteAdmission::Stall,
+                WriteAdmission::Stall(RegionOperation::Alter),
                 RegionRole::Leader,
             ),
             (
@@ -537,12 +537,12 @@ mod tests {
             ),
             (
                 LeaderState::NORMAL.editing(),
-                WriteAdmission::Stall,
+                WriteAdmission::Stall(RegionOperation::Edit),
                 RegionRole::Leader,
             ),
             (
                 LeaderState::STAGING.editing(),
-                WriteAdmission::Stall,
+                WriteAdmission::Stall(RegionOperation::Edit),
                 RegionRole::Leader,
             ),
             (

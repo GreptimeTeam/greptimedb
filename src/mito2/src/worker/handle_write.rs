@@ -38,7 +38,7 @@ use crate::metrics::{
     WRITE_APPLY_BATCHES, WRITE_DRAIN_ELAPSED, WRITE_REJECT_TOTAL, WRITE_ROWS_TOTAL,
     WRITE_STAGE_ELAPSED, WRITE_STALL_TOTAL,
 };
-use crate::region::{LeaderState, MitoRegionRef, RegionState, WriteAdmission};
+use crate::region::{LeaderState, MitoRegionRef, RegionOperation, RegionState, WriteAdmission};
 use crate::region_write_ctx::{RegionWriteCtx, WriteSource};
 use crate::request::{
     SenderBulkRequest, SenderWriteRequest, WriteRequest, check_bulk_insert_batch,
@@ -420,12 +420,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
     }
 
-    /// Handles a specific region's stalled requests.
+    /// Retries a region's stalled writes.
     ///
-    /// `allow_stall` should be false for backpressure retry paths to avoid stalling the same
-    /// requests again. It should remain true for non-backpressure retries, such as requests stalled
-    /// by alter, staging, and region editing. Global reject backpressure still applies before the
-    /// stall check.
+    /// Edit completion sets `allow_stall` to false so memory pressure cannot defer these writes
+    /// until after the next edit reserves its sequence. Alter and staging completions allow
+    /// another stall. Global and per-region rejection limits always apply.
     pub(crate) async fn handle_region_stalled_requests(
         &mut self,
         region_id: &RegionId,
@@ -542,20 +541,13 @@ impl<S> RegionWorkerLoop<S> {
                             continue;
                         }
                     },
-                    admission @ (WriteAdmission::Stall | WriteAdmission::StallForStagingDrain) => {
-                        // Editing is transient: queue the write so edit completion can drain it
-                        // before starting the next queued edit.
+                    WriteAdmission::Stall(operation) => {
                         debug!(
                             "Region {} is {:?}, add request to pending writes",
                             region.region_id, state
                         );
-                        self.stalling_count.add(1);
-                        WRITE_STALL_TOTAL.inc();
                         self.stalled_requests.push(sender_req);
-                        if admission == WriteAdmission::StallForStagingDrain {
-                            self.stalled_requests.add_staging_drain(region_id);
-                            self.listener.on_write_stall();
-                        }
+                        self.record_write_stall(region_id, operation);
                         continue;
                     }
                     WriteAdmission::Reject => {
@@ -704,20 +696,13 @@ impl<S> RegionWorkerLoop<S> {
                             continue;
                         }
                     },
-                    admission @ (WriteAdmission::Stall | WriteAdmission::StallForStagingDrain) => {
-                        // Editing is transient: queue the bulk write so edit completion can drain
-                        // it before starting the next queued edit.
+                    WriteAdmission::Stall(operation) => {
                         debug!(
                             "Region {} is {:?}, add request to pending writes",
                             region.region_id, state
                         );
-                        self.stalling_count.add(1);
-                        WRITE_STALL_TOTAL.inc();
                         self.stalled_requests.push_bulk(bulk_req);
-                        if admission == WriteAdmission::StallForStagingDrain {
-                            self.stalled_requests.add_staging_drain(region_id);
-                            self.listener.on_write_stall();
-                        }
+                        self.record_write_stall(region_id, operation);
                         continue;
                     }
                     WriteAdmission::Reject => {
@@ -790,6 +775,21 @@ impl<S> RegionWorkerLoop<S> {
             if region_ctx.push_bulk(bulk_req.sender, bulk_req.request, None, bulk_req.skip_wal) {
                 bytes.entry(region_id).or_insert((region, 0)).1 += size;
             }
+        }
+    }
+
+    /// Records a row or bulk write stalled by a region operation.
+    ///
+    /// Staging ends outside the worker. Later writes wait behind this one even if the
+    /// region becomes writable before the worker handles
+    /// [StagingEnded](crate::request::BackgroundNotify::StagingEnded).
+    fn record_write_stall(&mut self, region_id: RegionId, operation: RegionOperation) {
+        self.stalling_count.add(1);
+        WRITE_STALL_TOTAL.inc();
+
+        if operation == RegionOperation::EndStaging {
+            self.stalled_requests.add_staging_drain(region_id);
+            self.listener.on_write_stall();
         }
     }
 
