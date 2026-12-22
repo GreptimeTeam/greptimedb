@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::{iter, mem};
 
 use api::v1::{BulkWalEntry, Mutation, OpType, Rows, WalEntry, WriteHint};
+use common_telemetry::error;
 use common_time::Timestamp;
 use futures::stream::{FuturesUnordered, StreamExt};
 use itertools::Itertools;
@@ -378,6 +379,16 @@ impl RegionWriteCtx {
                 .decoded_bytes()
                 .saturating_sub(prev_decoded_bytes);
             written_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+        if self.source == WriteSource::WalReplay {
+            // A replay has no waiter to answer.
+            let notifiers = self.wal_notifiers.iter().chain(&self.bulk_notifiers);
+            for err in notifiers.filter_map(|notify| notify.err.as_ref()) {
+                error!(
+                    err; "Failed to replay a write to the memtable, region: {}, entry id: {}",
+                    self.region_id, self.next_entry_id - 1
+                );
+            }
         }
         self.publish_sequence_and_entry_id();
     }
