@@ -21,6 +21,8 @@ use common_function::aggrs::aggr_wrapper::{
 };
 use common_recordbatch::OrderOption;
 use common_recordbatch::filter::SimpleFilterEvaluator;
+use common_time::range::TimestampRange;
+use common_time::timestamp::TimeUnit as CommonTimeUnit;
 use datafusion::datasource::DefaultTableSource;
 use datafusion_common::tree_node::{Transformed, TreeNodeRewriter};
 use datafusion_common::{Column, Result};
@@ -31,10 +33,13 @@ use datatypes::arrow::datatypes::{DataType, TimeUnit as ArrowTimeUnit};
 use promql::extension_plan::{
     FusedSeries, InstantManipulate, RawSeriesSource, SeriesDivide, SeriesNormalize,
 };
+use promql::native::plan::{AggregateKind, AggregateStage, Grouping, InstantValue, NativeExpr};
+use promql::raw_time::RawTimeUnit;
 use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 use store_api::storage::{
     ColumnStatFlags, MetadataAggrHint, StatAggrKind, TimeSeriesDistribution, TimeSeriesRowSelector,
 };
+use table::predicate::{build_time_range_predicate, implied_time_range_from_exprs};
 
 use crate::dummy_catalog::DummyTableProvider;
 
@@ -164,7 +169,7 @@ impl ScanHintRule {
     fn set_hints(
         plan: LogicalPlan,
         rewriter: &mut ScanHintRewriter,
-        fused_series_input: bool,
+        fused_series_input: FusedSeriesInputHint,
     ) -> Result<Transformed<LogicalPlan>> {
         let LogicalPlan::TableScan(mut table_scan) = plan else {
             return Ok(Transformed::no(plan));
@@ -192,17 +197,17 @@ impl ScanHintRule {
 
         // Attached scan filters are checked below; residual Filter nodes are
         // rejected by the single-evaluation path allowlist.
-        let filters_preserve_last_row = if rewriter.inside_single_evaluation {
-            Self::filters_preserve_last_row(&table_scan, original)
-        } else {
-            true
-        };
-        let use_last_row = rewriter.inside_single_evaluation && filters_preserve_last_row;
+        let legacy_last_row = rewriter.inside_single_evaluation
+            && Self::filters_preserve_last_row(&table_scan, original);
+        let native_last_row = fused_series_input.instant.is_some_and(|instant| {
+            Self::native_instant_filters_preserve_last_row(&table_scan, original, instant)
+        });
+        let use_last_row = legacy_last_row || native_last_row;
 
         let has_hint = rewriter.order_expr.is_some()
             || rewriter.ts_row_selector.is_some()
             || use_last_row
-            || fused_series_input;
+            || fused_series_input.per_series;
         if !has_hint {
             return Ok(Transformed::no(LogicalPlan::TableScan(table_scan)));
         }
@@ -213,7 +218,7 @@ impl ScanHintRule {
         // local as well as the new LastRow hint.
         let adapter = original.clone_for_scan();
         Self::apply_hints(&adapter, rewriter);
-        if fused_series_input {
+        if fused_series_input.per_series {
             // The scan below a `FusedSeries` node reads packs of raw series, which a region only
             // produces for a per-series request; the existing PromQL pipeline asks for the same
             // distribution through a sort on `(series key, time)`, which the native node does not
@@ -264,6 +269,50 @@ impl ScanHintRule {
             }
         }
         true
+    }
+
+    /// Checks attached predicates for a native single-point instant selection.
+    ///
+    /// The raw-series reader replays residual predicates after its merge, so all
+    /// relevant timestamp predicates must already be implied by the scan window,
+    /// and the window must prove no row after the instant can be returned. Tag
+    /// predicates select whole series; without a time predicate there is no such
+    /// upper bound.
+    fn native_instant_filters_preserve_last_row(
+        table_scan: &datafusion_expr::logical_plan::TableScan,
+        provider: &DummyTableProvider,
+        instant: NativeInstantSelection,
+    ) -> bool {
+        if !Self::filters_preserve_last_row(table_scan, provider) {
+            return false;
+        }
+        let metadata = provider.region_metadata();
+        let time_index = metadata.time_index_column();
+        let time_name = &time_index.column_schema.name;
+        let time_unit = metadata.time_index_type().unit();
+        if instant.time_unit != RawTimeUnit::from(time_unit.as_arrow_time_unit()) {
+            return false;
+        }
+        let time_exprs: Vec<&Expr> = table_scan
+            .filters
+            .iter()
+            .flat_map(utils::split_conjunction)
+            .filter(|filter| {
+                let columns = filter.column_refs();
+                !columns.is_empty()
+                    && columns
+                        .iter()
+                        .all(|column| column.name.as_str() == time_name.as_str())
+            })
+            .collect();
+        let Some(implied) = implied_time_range_from_exprs(time_name, time_unit, &time_exprs) else {
+            return false;
+        };
+        let scan_range = build_time_range_predicate(time_name, time_unit, &table_scan.filters);
+        if scan_range.and(&implied) != scan_range {
+            return false;
+        }
+        instant_upper_bound_covers_range(instant.instant_ms, time_unit, &implied)
     }
 
     fn apply_hints(adapter: &DummyTableProvider, rewriter: &mut ScanHintRewriter) {
@@ -395,12 +444,28 @@ struct ScanHintRewriter {
     ts_stack: Vec<Option<(HashSet<Column>, Column)>>,
     inside_single_evaluation: bool,
     single_evaluation_stack: Vec<bool>,
-    /// Whether the node being visited is the input of a [`FusedSeries`] or [`RawSeriesSource`] node.
+    /// What the node being visited inherits from a [`FusedSeries`] or [`RawSeriesSource`] edge.
     ///
-    /// The flag only describes that one edge: it is set while a `FusedSeries` node is visited, so
+    /// The state only describes that one edge: it is set while a `FusedSeries` node is visited, so
     /// the node visited next — that node's own input — sees it, and a node further down does not.
-    fused_series_input: bool,
-    fused_series_input_stack: Vec<bool>,
+    fused_series_input: FusedSeriesInputHint,
+    fused_series_input_stack: Vec<FusedSeriesInputHint>,
+}
+
+/// State carried from a fused-series plan node to its direct input edge.
+#[derive(Clone, Copy, Default)]
+struct FusedSeriesInputHint {
+    /// The input is read by a fused-series node and asks for per-series scan distribution.
+    per_series: bool,
+    /// The direct single-point instant selection this edge starts, when eligible.
+    instant: Option<NativeInstantSelection>,
+}
+
+/// The instant timestamp and raw input time unit of an eligible direct instant selection.
+#[derive(Clone, Copy)]
+struct NativeInstantSelection {
+    instant_ms: i64,
+    time_unit: RawTimeUnit,
 }
 
 impl TreeNodeRewriter for ScanHintRewriter {
@@ -413,14 +478,35 @@ impl TreeNodeRewriter for ScanHintRewriter {
             .push(self.inside_single_evaluation);
         self.fused_series_input_stack.push(self.fused_series_input);
         // Read the edge this node sits on before recording what this node is, so a `FusedSeries`
-        // node hands the flag to its own input and to nothing below it.
+        // node hands the hint to its own input and to nothing below it.
+        let parent_fused_input = self.fused_series_input;
         let fused_series_input = std::mem::replace(
             &mut self.fused_series_input,
-            matches!(&node, LogicalPlan::Extension(extension)
-                if extension.node.as_any().is::<FusedSeries>()
-                    || extension.node.as_any().is::<RawSeriesSource>()),
+            match &node {
+                LogicalPlan::Extension(extension)
+                    if extension.node.as_any().is::<FusedSeries>() =>
+                {
+                    let instant = extension
+                        .node
+                        .as_any()
+                        .downcast_ref::<FusedSeries>()
+                        .and_then(native_instant_selection);
+                    FusedSeriesInputHint {
+                        per_series: true,
+                        instant,
+                    }
+                }
+                LogicalPlan::Extension(extension)
+                    if extension.node.as_any().is::<RawSeriesSource>() =>
+                {
+                    FusedSeriesInputHint {
+                        per_series: true,
+                        instant: parent_fused_input.instant,
+                    }
+                }
+                _ => FusedSeriesInputHint::default(),
+            },
         );
-
         if let LogicalPlan::Sort(sort) = &node {
             self.order_expr = Some(sort.expr.clone());
         }
@@ -480,6 +566,70 @@ impl TreeNodeRewriter for ScanHintRewriter {
         }
         Ok(Transformed::no(node))
     }
+}
+
+/// Returns the instant selection timestamp and raw time unit when `fused` is a direct
+/// single-point native instant selection over raw input, optionally under a regional ungrouped
+/// partial count aggregate.
+///
+/// A range evaluation, zero lookback, or an anchored/offset selector can read older or future rows
+/// for another selection window, so only a single-point, unshifted, positive-lookback selection
+/// with a provable upper scan bound is eligible.
+fn native_instant_selection(fused: &FusedSeries) -> Option<NativeInstantSelection> {
+    if fused.children().len() != 1 {
+        return None;
+    }
+    let root = fused.tree().root();
+    let (input, op) = match &root.expr {
+        NativeExpr::Instant { input, op } => (input, op),
+        NativeExpr::Aggregate { input, op }
+            if op.stage == AggregateStage::Partial
+                && op.kind == AggregateKind::Count
+                && matches!(&op.group, Grouping::By(labels) if labels.is_empty()) =>
+        {
+            let NativeExpr::Instant { input, op } = &input.expr else {
+                return None;
+            };
+            (input, op)
+        }
+        _ => return None,
+    };
+    if !matches!(
+        op.value,
+        InstantValue::Sample | InstantValue::Row | InstantValue::Timestamp
+    ) || op.offset_ms != 0
+        || op.at_ms.is_some()
+        || op.lookback_ms <= 0
+    {
+        return None;
+    }
+    let grid = op.output_grid.spec();
+    if grid.len != 1 {
+        return None;
+    }
+    let NativeExpr::Input(bound) = &input.expr else {
+        return None;
+    };
+    Some(NativeInstantSelection {
+        instant_ms: grid.start_ms,
+        time_unit: bound.time_unit,
+    })
+}
+
+/// Whether every stored tick in `range` has window time at or before `instant_ms`.
+fn instant_upper_bound_covers_range(
+    instant_ms: i64,
+    time_unit: CommonTimeUnit,
+    range: &TimestampRange,
+) -> bool {
+    let Some(end) = range.end().as_ref() else {
+        return false;
+    };
+    if end.unit() != time_unit {
+        return false;
+    }
+    let max_tick = (i128::from(instant_ms) * 1_000_000).div_euclid(i128::from(time_unit.factor()));
+    i128::from(end.value()) <= max_tick + 1
 }
 
 /// Returns whether a plan node can occur on the scan path of a controlled
@@ -592,7 +742,7 @@ impl ScanHintRewriter {
 mod test {
     use std::collections::HashMap;
     use std::sync::Arc;
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use datafusion::functions_aggregate::first_last::last_value_udaf;
     use datafusion::functions_aggregate::min_max::max_udaf;
@@ -614,6 +764,7 @@ mod test {
     use datatypes::series::SeriesOrdering;
     use datatypes::series::samples::{FieldSpec, SeriesSchema};
     use promql::extension_plan::{FusedSeries, FusedSeriesBinding, RangeManipulate};
+    use promql::native::plan::NativeTree;
     use promql_parser::parser;
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
     use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
@@ -2011,5 +2162,567 @@ mod test {
             .data;
 
         assert_eq!(scan_requests(&rewritten)[0].distribution, None);
+    }
+
+    fn timestamp_expr(unit: ArrowTimeUnit, value: i64) -> Expr {
+        let scalar = match unit {
+            ArrowTimeUnit::Second => {
+                datafusion_common::ScalarValue::TimestampSecond(Some(value), None)
+            }
+            ArrowTimeUnit::Millisecond => {
+                datafusion_common::ScalarValue::TimestampMillisecond(Some(value), None)
+            }
+            ArrowTimeUnit::Microsecond => {
+                datafusion_common::ScalarValue::TimestampMicrosecond(Some(value), None)
+            }
+            ArrowTimeUnit::Nanosecond => {
+                datafusion_common::ScalarValue::TimestampNanosecond(Some(value), None)
+            }
+        };
+        lit(scalar)
+    }
+
+    fn epoch_millis(millis: i64) -> SystemTime {
+        if millis >= 0 {
+            UNIX_EPOCH
+                .checked_add(Duration::from_millis(millis as u64))
+                .unwrap()
+        } else {
+            UNIX_EPOCH
+                .checked_sub(Duration::from_millis(millis.unsigned_abs()))
+                .unwrap()
+        }
+    }
+
+    fn planner_scan_bounds(unit: ArrowTimeUnit, instant_ms: i64, lookback_ms: i64) -> Expr {
+        let nanos_per_tick: i128 = match unit {
+            ArrowTimeUnit::Second => 1_000_000_000,
+            ArrowTimeUnit::Millisecond => 1_000_000,
+            ArrowTimeUnit::Microsecond => 1_000,
+            ArrowTimeUnit::Nanosecond => 1,
+        };
+        let tick = |millis: i64| -> i64 {
+            i64::try_from((i128::from(millis) * 1_000_000).div_euclid(nanos_per_tick)).unwrap()
+        };
+        col("ts")
+            .gt(timestamp_expr(unit, tick(instant_ms - lookback_ms)))
+            .and(col("ts").lt_eq(timestamp_expr(unit, tick(instant_ms))))
+    }
+
+    fn ms_bounds(lower_ms: i64, upper_ms: i64) -> Expr {
+        col("ts")
+            .gt(timestamp_expr(ArrowTimeUnit::Millisecond, lower_ms))
+            .and(col("ts").lt_eq(timestamp_expr(ArrowTimeUnit::Millisecond, upper_ms)))
+    }
+
+    fn native_plan_for_stmt(
+        provider: Arc<DummyTableProvider>,
+        query: &str,
+        stmt: promql_parser::parser::EvalStmt,
+        filters: Vec<Expr>,
+        input_time_unit: Option<RawTimeUnit>,
+    ) -> LogicalPlan {
+        let series_schema = Arc::new(SeriesSchema {
+            fields: Arc::from([FieldSpec { name: "v0".into() }]),
+            eval_grid: None,
+        });
+        let mut tree = compile(
+            &stmt,
+            Arc::clone(&series_schema),
+            SeriesOrdering::KeyThenTime,
+        )
+        .unwrap();
+        let input_time_unit = input_time_unit.unwrap_or_else(|| {
+            RawTimeUnit::from(
+                provider
+                    .region_metadata()
+                    .time_index_type()
+                    .unit()
+                    .as_arrow_time_unit(),
+            )
+        });
+        tree = NativeTree::try_new(tree.root().with_input_time_units(&[input_time_unit])).unwrap();
+        let mut scan = scan_plan(provider, "t");
+        if let LogicalPlan::TableScan(table_scan) = &mut scan {
+            table_scan.filters = filters;
+        }
+        let binding = FusedSeriesBinding {
+            grid: statement_grid(&stmt).unwrap(),
+            metric_name: Some("some_metric".into()),
+            time_index: "ts".to_string(),
+            tags: Vec::new(),
+        };
+        let output_schema: DFSchemaRef = Arc::new(
+            DFSchema::new_with_metadata(
+                vec![
+                    (None, Arc::new(Field::new("v0", DataType::Float64, true))),
+                    (
+                        None,
+                        Arc::new(Field::new(
+                            "ts",
+                            DataType::Timestamp(TimeUnit::Millisecond, None),
+                            false,
+                        )),
+                    ),
+                ],
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        LogicalPlan::Extension(Extension {
+            node: Arc::new(
+                FusedSeries::try_new(Arc::from(query), tree, binding, vec![scan], output_schema)
+                    .unwrap(),
+            ),
+        })
+    }
+
+    fn native_instant_plan(
+        provider: Arc<DummyTableProvider>,
+        query: &str,
+        instant_ms: i64,
+        lookback_ms: u64,
+        filters: Vec<Expr>,
+    ) -> LogicalPlan {
+        native_instant_plan_with_unit(provider, query, instant_ms, lookback_ms, filters, None)
+    }
+
+    fn native_instant_plan_with_unit(
+        provider: Arc<DummyTableProvider>,
+        query: &str,
+        instant_ms: i64,
+        lookback_ms: u64,
+        filters: Vec<Expr>,
+        input_time_unit: Option<RawTimeUnit>,
+    ) -> LogicalPlan {
+        let instant = epoch_millis(instant_ms);
+        let stmt = promql_parser::parser::EvalStmt {
+            expr: parser::parse(query).unwrap(),
+            start: instant,
+            end: instant,
+            interval: Duration::from_secs(5),
+            lookback_delta: Duration::from_millis(lookback_ms),
+        };
+        native_plan_for_stmt(provider, query, stmt, filters, input_time_unit)
+    }
+
+    fn native_partial_plan(
+        provider: Arc<DummyTableProvider>,
+        query: &str,
+        instant_ms: i64,
+        lookback_ms: u64,
+        filters: Vec<Expr>,
+    ) -> LogicalPlan {
+        let plan = native_instant_plan(provider, query, instant_ms, lookback_ms, filters);
+        let LogicalPlan::Extension(Extension { node }) = plan else {
+            unreachable!();
+        };
+        let fused = node.as_any().downcast_ref::<FusedSeries>().unwrap();
+        let (partial, _) = FusedSeries::split_aggregate(fused.tree(), "ts")
+            .unwrap()
+            .expect("aggregate splits");
+        let binding = fused.binding().clone();
+        let child = fused.children()[0].clone();
+        LogicalPlan::Extension(Extension {
+            node: Arc::new(
+                FusedSeries::try_new_state_export(
+                    Arc::from(fused.promql()),
+                    partial,
+                    binding,
+                    vec![child],
+                )
+                .unwrap(),
+            ),
+        })
+    }
+
+    fn native_final_plan(
+        provider: Arc<DummyTableProvider>,
+        query: &str,
+        instant_ms: i64,
+        lookback_ms: u64,
+        filters: Vec<Expr>,
+    ) -> LogicalPlan {
+        let plan = native_instant_plan(provider, query, instant_ms, lookback_ms, filters);
+        let LogicalPlan::Extension(Extension { node }) = plan else {
+            unreachable!();
+        };
+        let fused = node.as_any().downcast_ref::<FusedSeries>().unwrap();
+        let (_, final_tree) = FusedSeries::split_aggregate(fused.tree(), "ts")
+            .unwrap()
+            .expect("aggregate splits");
+        let frame = FusedSeries::series_frame_schema(&final_tree).unwrap();
+        let output_schema = Arc::new(DFSchema::try_from(frame.as_ref().clone()).unwrap());
+        let binding = fused.binding().clone();
+        let child = fused.children()[0].clone();
+        LogicalPlan::Extension(Extension {
+            node: Arc::new(
+                FusedSeries::try_new_with_format(
+                    Arc::from(fused.promql()),
+                    final_tree,
+                    binding,
+                    vec![child],
+                    output_schema,
+                    promql::extension_plan::FusedOutputFormat::SeriesFrame,
+                )
+                .unwrap(),
+            ),
+        })
+    }
+
+    fn native_range_plan(
+        provider: Arc<DummyTableProvider>,
+        query: &str,
+        end_secs: u64,
+        filters: Vec<Expr>,
+    ) -> LogicalPlan {
+        let stmt = promql_parser::parser::EvalStmt {
+            expr: parser::parse(query).unwrap(),
+            start: UNIX_EPOCH,
+            end: UNIX_EPOCH
+                .checked_add(Duration::from_secs(end_secs))
+                .unwrap(),
+            interval: Duration::from_secs(5),
+            lookback_delta: Duration::from_secs(1),
+        };
+        native_plan_for_stmt(provider, query, stmt, filters, None)
+    }
+
+    #[test]
+    fn native_instant_single_point_with_planner_bounds_sets_last_row() {
+        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+        let plan = native_instant_plan(
+            provider.clone(),
+            "some_metric",
+            0,
+            1000,
+            vec![planner_scan_bounds(ArrowTimeUnit::Millisecond, 0, 1000)],
+        );
+        let rewritten = ScanHintRule
+            .rewrite(plan, &OptimizerContext::default())
+            .unwrap()
+            .data;
+
+        assert_eq!(
+            scan_requests(&rewritten)[0].series_row_selector,
+            Some(TimeSeriesRowSelector::LastRow { after_merge: true })
+        );
+        assert_eq!(provider.scan_request().series_row_selector, None);
+    }
+
+    #[test]
+    fn native_instant_tag_and_repeated_bounds_set_last_row() {
+        let bounds = planner_scan_bounds(ArrowTimeUnit::Millisecond, 0, 1000);
+        let safe_upper = col("ts").lt_eq(timestamp_expr(ArrowTimeUnit::Millisecond, 0));
+        for filters in [
+            vec![bounds.clone(), col("k0").eq(lit("tag"))],
+            vec![bounds.clone(), bounds.clone()],
+            vec![bounds.clone(), safe_upper.clone()],
+            vec![safe_upper.clone(), ms_bounds(-1000, 0), ms_bounds(-1000, 5)],
+            vec![bounds, safe_upper],
+        ] {
+            let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+            let plan = native_instant_plan(provider, "some_metric", 0, 1000, filters);
+            let rewritten = ScanHintRule
+                .rewrite(plan, &OptimizerContext::default())
+                .unwrap()
+                .data;
+
+            assert_eq!(
+                scan_requests(&rewritten)[0].series_row_selector,
+                Some(TimeSeriesRowSelector::LastRow { after_merge: true })
+            );
+        }
+    }
+
+    #[test]
+    fn native_instant_negative_instant_and_exclusive_bound_set_last_row() {
+        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+        let plan = native_instant_plan(
+            provider.clone(),
+            "some_metric",
+            -1,
+            1000,
+            vec![planner_scan_bounds(ArrowTimeUnit::Millisecond, -1, 1000)],
+        );
+        let rewritten = ScanHintRule
+            .rewrite(plan, &OptimizerContext::default())
+            .unwrap()
+            .data;
+        assert_eq!(
+            scan_requests(&rewritten)[0].series_row_selector,
+            Some(TimeSeriesRowSelector::LastRow { after_merge: true })
+        );
+
+        for (upper_ms, expected) in [(1, true), (2, false)] {
+            let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+            let plan = native_instant_plan(
+                provider,
+                "some_metric",
+                0,
+                1000,
+                vec![col("ts").lt(timestamp_expr(ArrowTimeUnit::Millisecond, upper_ms))],
+            );
+            let rewritten = ScanHintRule
+                .rewrite(plan, &OptimizerContext::default())
+                .unwrap()
+                .data;
+            assert_eq!(
+                scan_requests(&rewritten)[0].series_row_selector,
+                expected.then_some(TimeSeriesRowSelector::LastRow { after_merge: true }),
+                "upper < {upper_ms}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_instant_units_require_stored_unit_upper_bound() {
+        for (unit, timestamp_type, future_tick) in [
+            (
+                ArrowTimeUnit::Second,
+                ConcreteDataType::timestamp_second_datatype(),
+                2,
+            ),
+            (
+                ArrowTimeUnit::Microsecond,
+                ConcreteDataType::timestamp_microsecond_datatype(),
+                1_000_001,
+            ),
+            (
+                ArrowTimeUnit::Nanosecond,
+                ConcreteDataType::timestamp_nanosecond_datatype(),
+                1_000_000_001,
+            ),
+        ] {
+            let provider =
+                mock_table_provider_with_timestamp(RegionId::new(1, 1), timestamp_type.clone());
+            let plan = native_instant_plan(
+                Arc::new(provider),
+                "some_metric",
+                1000,
+                1000,
+                vec![planner_scan_bounds(unit, 1000, 1000)],
+            );
+            let rewritten = ScanHintRule
+                .rewrite(plan, &OptimizerContext::default())
+                .unwrap()
+                .data;
+            assert_eq!(
+                scan_requests(&rewritten)[0].series_row_selector,
+                Some(TimeSeriesRowSelector::LastRow { after_merge: true }),
+                "{unit:?}"
+            );
+
+            let provider = mock_table_provider_with_timestamp(RegionId::new(1, 1), timestamp_type);
+            let future = col("ts")
+                .gt(timestamp_expr(unit, 0))
+                .and(col("ts").lt_eq(timestamp_expr(unit, future_tick)));
+            let plan =
+                native_instant_plan(Arc::new(provider), "some_metric", 1000, 1000, vec![future]);
+            let rewritten = ScanHintRule
+                .rewrite(plan, &OptimizerContext::default())
+                .unwrap()
+                .data;
+            assert_eq!(
+                scan_requests(&rewritten)[0].series_row_selector,
+                None,
+                "{unit:?}"
+            );
+        }
+
+        let provider = mock_table_provider_with_timestamp(
+            RegionId::new(1, 1),
+            ConcreteDataType::timestamp_microsecond_datatype(),
+        );
+        let plan = native_instant_plan_with_unit(
+            Arc::new(provider),
+            "some_metric",
+            1000,
+            1000,
+            vec![planner_scan_bounds(ArrowTimeUnit::Microsecond, 1000, 1000)],
+            Some(RawTimeUnit::Millisecond),
+        );
+        let rewritten = ScanHintRule
+            .rewrite(plan, &OptimizerContext::default())
+            .unwrap()
+            .data;
+        assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
+    }
+
+    #[test]
+    fn native_instant_unsafe_filters_do_not_set_last_row() {
+        let bounds = planner_scan_bounds(ArrowTimeUnit::Millisecond, 0, 1000);
+        let ts = |value| timestamp_expr(ArrowTimeUnit::Millisecond, value);
+        let cast = Expr::Cast(Cast::new(
+            Box::new(col("ts")),
+            DataType::Timestamp(ArrowTimeUnit::Millisecond, None),
+        ))
+        .gt_eq(ts(0));
+        for unsafe_filter in [
+            col("ts").not_eq(ts(0)),
+            col("ts").gt_eq(ts(0)).or(col("ts").lt_eq(ts(5))),
+            col("v0").gt(lit(1.0_f64)),
+            col("ts").gt(col("k0")),
+            cast,
+            col("unknown").eq(lit(1_i64)),
+        ] {
+            let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+            let plan = native_instant_plan(
+                provider.clone(),
+                "some_metric",
+                0,
+                1000,
+                vec![bounds.clone(), unsafe_filter],
+            );
+            let rewritten = ScanHintRule
+                .rewrite(plan, &OptimizerContext::default())
+                .unwrap()
+                .data;
+
+            assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
+            assert_eq!(provider.scan_request().series_row_selector, None);
+        }
+    }
+
+    #[test]
+    fn native_instant_unbounded_and_future_bounds_do_not_set_last_row() {
+        for filters in [
+            vec![],
+            vec![col("ts").gt(timestamp_expr(ArrowTimeUnit::Millisecond, -1000))],
+            vec![col("k0").eq(lit("tag"))],
+            vec![ms_bounds(-1000, 1)],
+            vec![ms_bounds(-1000, 5)],
+            vec![ms_bounds(-1000, 1), ms_bounds(-1000, 1)],
+        ] {
+            let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+            let plan = native_instant_plan(provider, "some_metric", 0, 1000, filters);
+            let rewritten = ScanHintRule
+                .rewrite(plan, &OptimizerContext::default())
+                .unwrap()
+                .data;
+
+            assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
+        }
+    }
+
+    #[test]
+    fn native_instant_overflow_and_zero_lookback_do_not_set_last_row() {
+        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+        let overflow = col("ts").lt_eq(timestamp_expr(ArrowTimeUnit::Millisecond, i64::MAX));
+        let plan = native_instant_plan(provider.clone(), "some_metric", 0, 1000, vec![overflow]);
+        let rewritten = ScanHintRule
+            .rewrite(plan, &OptimizerContext::default())
+            .unwrap()
+            .data;
+        assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
+
+        let zero_bound = col("ts")
+            .gt_eq(timestamp_expr(ArrowTimeUnit::Millisecond, 0))
+            .and(col("ts").lt_eq(timestamp_expr(ArrowTimeUnit::Millisecond, 0)));
+        let plan = native_instant_plan(provider, "some_metric", 0, 0, vec![zero_bound]);
+        let rewritten = ScanHintRule
+            .rewrite(plan, &OptimizerContext::default())
+            .unwrap()
+            .data;
+        assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
+    }
+
+    #[test]
+    fn native_instant_non_single_point_or_non_direct_shapes_do_not_set_last_row() {
+        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+        let plan = native_range_plan(
+            provider.clone(),
+            "some_metric",
+            100,
+            vec![ms_bounds(-1000, 100_000)],
+        );
+        let rewritten = ScanHintRule
+            .rewrite(plan, &OptimizerContext::default())
+            .unwrap()
+            .data;
+        assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
+
+        for (query, filters) in [
+            ("some_metric offset 1m", vec![ms_bounds(-61_000, -60_000)]),
+            ("some_metric @ 300", vec![ms_bounds(299_000, 300_000)]),
+            (
+                "timestamp(some_metric offset 1m)",
+                vec![ms_bounds(-61_000, -60_000)],
+            ),
+            ("rate(some_metric[5m])", vec![ms_bounds(-300_000, 0)]),
+        ] {
+            let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+            let plan = native_instant_plan(provider, query, 0, 1000, filters);
+            let rewritten = ScanHintRule
+                .rewrite(plan, &OptimizerContext::default())
+                .unwrap()
+                .data;
+            assert_eq!(
+                scan_requests(&rewritten)[0].series_row_selector,
+                None,
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_instant_under_partial_count_sets_last_row() {
+        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+        let plan = native_partial_plan(
+            provider.clone(),
+            "count(some_metric)",
+            0,
+            1000,
+            vec![planner_scan_bounds(ArrowTimeUnit::Millisecond, 0, 1000)],
+        );
+        let rewritten = ScanHintRule
+            .rewrite(plan, &OptimizerContext::default())
+            .unwrap()
+            .data;
+
+        assert_eq!(
+            scan_requests(&rewritten)[0].series_row_selector,
+            Some(TimeSeriesRowSelector::LastRow { after_merge: true })
+        );
+        assert_eq!(provider.scan_request().series_row_selector, None);
+    }
+
+    #[test]
+    fn native_instant_rejects_non_partial_count_ungrouped_shapes() {
+        let bounds = || vec![planner_scan_bounds(ArrowTimeUnit::Millisecond, 0, 1000)];
+        let provider = || Arc::new(mock_table_provider(RegionId::new(1, 1)));
+        for plan in [
+            native_instant_plan(provider(), "count(some_metric)", 0, 1000, bounds()),
+            native_final_plan(provider(), "count(some_metric)", 0, 1000, bounds()),
+            native_partial_plan(provider(), "count by (k0) (some_metric)", 0, 1000, bounds()),
+            native_partial_plan(provider(), "sum(some_metric)", 0, 1000, bounds()),
+        ] {
+            let rewritten = ScanHintRule
+                .rewrite(plan, &OptimizerContext::default())
+                .unwrap()
+                .data;
+            assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
+        }
+    }
+
+    #[test]
+    fn native_instant_timestamp_value_sets_last_row() {
+        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+        let plan = native_instant_plan(
+            provider,
+            "timestamp(some_metric)",
+            0,
+            1000,
+            vec![planner_scan_bounds(ArrowTimeUnit::Millisecond, 0, 1000)],
+        );
+        let rewritten = ScanHintRule
+            .rewrite(plan, &OptimizerContext::default())
+            .unwrap()
+            .data;
+
+        assert_eq!(
+            scan_requests(&rewritten)[0].series_row_selector,
+            Some(TimeSeriesRowSelector::LastRow { after_merge: true })
+        );
     }
 }

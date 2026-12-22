@@ -375,9 +375,7 @@ impl MetadataTagPlan {
             }
             time_only.push(*expr);
         }
-        if !time_only.is_empty()
-            && !super::scan_range_implies_time_conjuncts(context.as_ref(), &time_only)
-        {
+        if !time_only.is_empty() && !super::scan_range_implies_time_conjuncts(input, &time_only) {
             return Err(invalid(
                 "metadata tag scan time predicate is not implied by the scan range",
             ));

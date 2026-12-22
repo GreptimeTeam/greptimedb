@@ -31,7 +31,7 @@ use store_api::region_engine::{
     BoundTag, PrepareRequest, QueryScanContext, RegionEngine, RegionScanner,
 };
 use store_api::region_request::{RegionDeleteRequest, RegionPutRequest, RegionRequest};
-use store_api::storage::{ScanRequest, TimeSeriesDistribution};
+use store_api::storage::{ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector};
 
 use super::*;
 use crate::config::MitoConfig;
@@ -1090,6 +1090,89 @@ async fn raw_merge_requires_scan_range_to_satisfy_residuals() {
         let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
         assert!(!source.raw.predicates.is_empty());
         assert_eq!(source.scan_range_covers_residuals(), covered);
+    }
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn raw_series_scan_applies_safe_last_row_after_merge() {
+    use datafusion_common::ScalarValue;
+    use table::predicate::build_time_range_predicate;
+
+    let (_env, engine, region) = fixture().await;
+    write(&engine, &region, 0, 1500, Some(2.0)).await;
+    write(&engine, &region, 0, 2500, Some(3.0)).await;
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+
+    let metadata = region.version().metadata.clone();
+    let lower = col("ts").gt(lit(ScalarValue::TimestampMillisecond(Some(500), None)));
+    let upper = col("ts").lt_eq(lit(ScalarValue::TimestampMillisecond(Some(1500), None)));
+    let unit = metadata.time_index_type().unit();
+    let time_name = &metadata.time_index_column().column_schema.name;
+    let bounds = [lower.clone(), upper.clone()];
+    let time_range = build_time_range_predicate(time_name, unit, &bounds);
+    let make_scan = || {
+        let mut input = scan_input(&region, (0..metadata.column_metadatas.len()).collect());
+        input.predicate = PredicateGroup::new(
+            &metadata,
+            &[col("tag_0").eq(lit("a")), lower.clone(), upper.clone()],
+        )
+        .unwrap();
+        input.time_range = Some(time_range);
+        input.series_row_selector = Some(TimeSeriesRowSelector::LastRow { after_merge: true });
+        SeriesScan::new(input)
+    };
+
+    let scan = make_scan();
+    let binding = labels(scan.metadata());
+    assert!(scan.raw_series_schema(&binding).unwrap().is_some());
+    let stream = scan
+        .scan_series_partition(
+            &QueryScanContext::default(),
+            &ExecutionPlanMetricsSet::new(),
+            0,
+            &binding,
+        )
+        .unwrap()
+        .unwrap();
+    let chunks = stream.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(samples(&chunks), vec![(1500, 2.0)]);
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn raw_series_scan_rejects_unsafe_last_row_selectors() {
+    use datafusion_common::ScalarValue;
+
+    let (_env, engine, region) = fixture().await;
+    build(&engine, &region).await;
+    let metadata = region.version().metadata.clone();
+    let cases = [
+        (
+            TimeSeriesRowSelector::LastRow { after_merge: false },
+            vec![],
+            None,
+        ),
+        (
+            TimeSeriesRowSelector::LastRow { after_merge: true },
+            vec![col("field_0").gt(lit(0.0))],
+            None,
+        ),
+        (
+            TimeSeriesRowSelector::LastRow { after_merge: true },
+            vec![col("ts").not_eq(lit(ScalarValue::TimestampMillisecond(Some(1500), None)))],
+            Some(common_time::range::TimestampRange::min_to_max()),
+        ),
+    ];
+    for (selector, filters, time_range) in cases {
+        let mut input = scan_input(&region, (0..metadata.column_metadatas.len()).collect());
+        input.predicate = PredicateGroup::new(&metadata, &filters).unwrap();
+        input.time_range = time_range;
+        input.series_row_selector = Some(selector);
+        let scan = SeriesScan::new(input);
+        let binding = labels(scan.metadata());
+        assert!(!matches!(scan.raw_series_schema(&binding), Ok(Some(_))));
     }
     engine.stop().await.unwrap();
 }

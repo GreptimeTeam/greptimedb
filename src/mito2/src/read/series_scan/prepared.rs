@@ -62,7 +62,7 @@ use crate::error::{
 use crate::read::BoxedRecordBatchStream;
 use crate::read::flat_merge::raw_output::{RawInput, RawInputStream, merge_raw_float};
 use crate::read::range_cache::implied_time_range_from_exprs;
-use crate::read::scan_region::StreamContext;
+use crate::read::scan_region::{ScanInput, StreamContext};
 use crate::read::scan_util::PartitionMetrics;
 use crate::read::seq_scan::SeqScan;
 use crate::read::series_scan::{RawScanPreparation, raw};
@@ -243,7 +243,7 @@ fn series_read_request(schema: &Schema, conjuncts: &[&Expr]) -> (SeriesReadReque
 }
 
 /// Flattens the scanner predicate into the conjuncts shared by pushdown and residual filters.
-fn predicate_conjuncts(predicate: Option<&Predicate>) -> Vec<&Expr> {
+pub(super) fn predicate_conjuncts(predicate: Option<&Predicate>) -> Vec<&Expr> {
     predicate
         .into_iter()
         .flat_map(|predicate| predicate.exprs())
@@ -262,8 +262,7 @@ fn predicate_conjuncts(predicate: Option<&Predicate>) -> Vec<&Expr> {
 /// whole only when the block crosses neither bound, and a source that does not clip is filtered
 /// against the range itself. A conjunct the extractor cannot fold into a range answers `None`,
 /// which is "unknown" rather than "no rows", so it keeps its replay.
-fn scan_range_implies_time_conjuncts(context: &StreamContext, conjuncts: &[&Expr]) -> bool {
-    let input = &context.input;
+pub(super) fn scan_range_implies_time_conjuncts(input: &ScanInput, conjuncts: &[&Expr]) -> bool {
     let Some(range) = input.time_range.as_ref() else {
         return false;
     };
@@ -802,7 +801,7 @@ impl ColumnarPreparedSource {
                     .is_some_and(|column| column.semantic_type == SemanticType::Tag)
             })
         });
-        scan_range_implies_time_conjuncts(&self.context, &residuals)
+        scan_range_implies_time_conjuncts(&self.context.input, &residuals)
     }
 
     /// Compiles the scan predicate into the time-only conjuncts replayed on every sample
@@ -846,7 +845,7 @@ impl ColumnarPreparedSource {
                 filters.push(filter);
             }
         }
-        if scan_range_implies_time_conjuncts(context, &time_conjuncts) {
+        if scan_range_implies_time_conjuncts(&context.input, &time_conjuncts) {
             time_filters.clear();
         }
         Ok((time_filters, filters))

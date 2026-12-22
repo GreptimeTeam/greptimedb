@@ -52,6 +52,7 @@ use store_api::region_engine::{
     PartitionRange, PrepareRequest, QueryScanContext, RawLabelSource, RegionScanner,
     ScannerProperties, SendableRawSeriesStream,
 };
+use store_api::storage::TimeSeriesRowSelector;
 use store_api::storage::consts::{ReservedColumnId, is_internal_column};
 use table::predicate::Predicate;
 use tokio::sync::Semaphore;
@@ -366,7 +367,14 @@ impl SeriesScan {
                 name: Arc::from(output.name.as_str()),
             });
         }
-        if fields.is_empty() || input.series_row_selector.is_some() {
+        let last_row_selector = match input.series_row_selector {
+            None => true,
+            Some(TimeSeriesRowSelector::LastRow { after_merge: true }) if input.filter_deleted => {
+                Self::raw_scan_filters_preserve_last_row(input)
+            }
+            Some(_) => false,
+        };
+        if fields.is_empty() || !last_row_selector {
             debug!(
                 "Raw series scan preflight rejected scan options: region_id={}, selected_fields={}, append_mode={}, row_selector={}",
                 metadata.region_id,
@@ -438,6 +446,42 @@ impl SeriesScan {
             fields,
             predicates,
         }))
+    }
+
+    /// Whether every residual predicate is applied before or implied by the scan window.
+    ///
+    /// Raw series reads convert and replay residual predicates after the scan merge, so a
+    /// predicate a scan merge could reject must not discard the row its last-row selector kept.
+    fn raw_scan_filters_preserve_last_row(input: &ScanInput) -> bool {
+        let metadata = input.region_metadata();
+        let time_index = metadata.time_index_column();
+        let time_name = &time_index.column_schema.name;
+        let mut time_conjuncts = Vec::new();
+        for conjunct in
+            prepared::predicate_conjuncts(input.predicate_group().predicate_without_region())
+        {
+            let columns = conjunct.column_refs();
+            if columns.is_empty() {
+                return false;
+            }
+            if columns.iter().all(|column| {
+                metadata
+                    .column_by_name(&column.name)
+                    .is_some_and(|column| column.semantic_type == SemanticType::Tag)
+            }) {
+                continue;
+            }
+            if columns
+                .iter()
+                .all(|column| column.name.as_str() == time_name.as_str())
+            {
+                time_conjuncts.push(conjunct);
+                continue;
+            }
+            return false;
+        }
+        time_conjuncts.is_empty()
+            || prepared::scan_range_implies_time_conjuncts(input, &time_conjuncts)
     }
 
     /// Starts scanner-wide preparation from the preflight already performed by the caller.
