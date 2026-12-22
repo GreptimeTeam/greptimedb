@@ -37,7 +37,20 @@ const DEFAULT_CACHE_TTI: Duration = Duration::from_secs(5 * 60);
 
 fn default_cache<K: Send + Sync + Hash + Eq + 'static, V: Send + Sync + Clone + 'static>()
 -> Cache<K, V> {
-    CacheBuilder::new(DEFAULT_CACHE_MAX_CAPACITY)
+    cache_with_capacity(DEFAULT_CACHE_MAX_CAPACITY)
+}
+
+fn table_cache_capacity(value: Option<&str>) -> u64 {
+    value
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|capacity| *capacity > 0)
+        .unwrap_or(DEFAULT_CACHE_MAX_CAPACITY)
+}
+
+fn cache_with_capacity<K: Send + Sync + Hash + Eq + 'static, V: Send + Sync + Clone + 'static>(
+    capacity: u64,
+) -> Cache<K, V> {
+    CacheBuilder::new(capacity)
         .time_to_live(DEFAULT_CACHE_TTL)
         .time_to_idle(DEFAULT_CACHE_TTI)
         .build()
@@ -134,9 +147,16 @@ pub fn build_datanode_layered_cache_registry(kv_backend: KvBackendRef) -> Layere
 /// - Table flow node cache
 /// - View cache
 /// - Schema cache
+///
+/// Experimental overrides for the three base table caches are read once at
+/// registry construction. Each limit counts entries. Unset, invalid or zero
+/// values keep the default capacity. Expiry and invalidation are unchanged.
 pub fn build_fundamental_cache_registry(kv_backend: KvBackendRef) -> CacheRegistry {
+    let capacity = |key: &str| table_cache_capacity(std::env::var(key).ok().as_deref());
     // Builds table info cache
-    let cache = default_cache();
+    let cache = cache_with_capacity(capacity(
+        "GREPTIMEDB_EXPERIMENTAL_TABLE_INFO_CACHE_MAX_ENTRIES",
+    ));
     let table_info_cache = Arc::new(new_table_info_cache(
         TABLE_INFO_CACHE_NAME.to_string(),
         cache,
@@ -144,7 +164,9 @@ pub fn build_fundamental_cache_registry(kv_backend: KvBackendRef) -> CacheRegist
     ));
 
     // Builds table name cache
-    let cache = default_cache();
+    let cache = cache_with_capacity(capacity(
+        "GREPTIMEDB_EXPERIMENTAL_TABLE_NAME_CACHE_MAX_ENTRIES",
+    ));
     let table_name_cache = Arc::new(new_table_name_cache(
         TABLE_NAME_CACHE_NAME.to_string(),
         cache,
@@ -152,7 +174,9 @@ pub fn build_fundamental_cache_registry(kv_backend: KvBackendRef) -> CacheRegist
     ));
 
     // Builds table route cache
-    let cache = default_cache();
+    let cache = cache_with_capacity(capacity(
+        "GREPTIMEDB_EXPERIMENTAL_TABLE_ROUTE_CACHE_MAX_ENTRIES",
+    ));
     let table_route_cache = Arc::new(new_table_route_cache(
         TABLE_ROUTE_CACHE_NAME.to_string(),
         cache,
@@ -240,4 +264,31 @@ pub fn with_default_composite_cache_registry(
         .build();
 
     Ok(builder.add_cache_registry(registry))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_cache_overrides_keep_expiry_and_default_on_invalid_capacity() {
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("-1"),
+            Some("1MiB"),
+            Some("18446744073709551616"),
+        ] {
+            assert_eq!(table_cache_capacity(value), DEFAULT_CACHE_MAX_CAPACITY);
+        }
+        let cache = cache_with_capacity::<u64, u64>(table_cache_capacity(Some("262144")));
+        assert_eq!(cache.policy().max_capacity(), Some(262144));
+        assert_eq!(cache.policy().time_to_live(), Some(DEFAULT_CACHE_TTL));
+        assert_eq!(cache.policy().time_to_idle(), Some(DEFAULT_CACHE_TTI));
+        assert_eq!(
+            default_cache::<u64, u64>().policy().max_capacity(),
+            Some(DEFAULT_CACHE_MAX_CAPACITY)
+        );
+    }
 }
