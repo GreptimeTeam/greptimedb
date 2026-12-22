@@ -40,12 +40,18 @@ const MAX_WALK_ROWS_PER_CANDIDATE: u64 = 64;
 
 /// Looks up terms in a native postings blob.
 pub struct NativeIndexReader<'a, R> {
+    /// The blob.
     source: &'a R,
     /// End of the frames that addresses may point into.
     frames_end: u64,
+    /// Row count of the SST; every row id in a posting is below it.
     rows: u32,
+    /// Terms were indexed as written, without lowercasing.
     case_sensitive: bool,
+    /// Terms were lowercased and no row has a character whose lowercase changes
+    /// token boundaries.
     regular: bool,
+    /// Term directory of each segment, in write order.
     pub(super) directories: Vec<Map<Bytes>>,
     /// `None` for blobs written without positions.
     pub(super) positions: Option<PositionIndex>,
