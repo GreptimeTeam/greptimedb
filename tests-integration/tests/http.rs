@@ -3142,45 +3142,24 @@ impl NativeFusedObserver {
     /// partition figures.
     fn take_frame_producer(&self, context: &str) -> Arc<dyn ExecutionPlan> {
         let captured = self.take_all(context);
-        assert_eq!(
-            captured.len(),
-            2,
-            "`{context}`: expected the regional frame producer and its rows consumer, got {} fused \
-             nodes: {:?}",
-            captured.len(),
-            describe_nodes(&captured)
-        );
         let described = describe_nodes(&captured);
-        let mut producer = None;
-        let mut consumer = None;
-        for node in captured {
-            if fused_series_exec(&node).hands_over_series() {
-                assert!(
-                    !promql::extension_plan::is_canonical_producer_exec(node.as_ref()),
-                    "`{context}`: expected the regional frame producer, got a canonical producer: \
-                     {}",
-                    describe_node(&node)
-                );
-                assert!(
-                    producer.is_none(),
-                    "`{context}`: the request executed two frame producers: {described:?}"
-                );
-                producer = Some(node);
-            } else {
-                assert!(
-                    consumer.is_none(),
-                    "`{context}`: the request executed two rows consumers: {described:?}"
-                );
-                consumer = Some(node);
-            }
-        }
-        let producer = producer.unwrap_or_else(|| {
-            panic!("`{context}`: the request executed no frame producer: {described:?}")
-        });
-        let consumer = consumer.unwrap_or_else(|| {
-            panic!("`{context}`: the request executed no rows consumer: {described:?}")
-        });
-        let producer_line = describe_node(&producer);
+        let (producers, consumers): (Vec<_>, Vec<_>) = captured
+            .into_iter()
+            .partition(|node| fused_series_exec(node).hands_over_series());
+        let ([producer], [consumer]) = (producers.as_slice(), consumers.as_slice()) else {
+            panic!(
+                "`{context}`: expected the regional frame producer and its rows consumer, got {} \
+                 producers and {} consumers: {described:?}",
+                producers.len(),
+                consumers.len()
+            );
+        };
+        assert!(
+            !promql::extension_plan::is_canonical_producer_exec(producer.as_ref()),
+            "`{context}`: expected the regional frame producer, got a canonical producer: {}",
+            describe_node(producer)
+        );
+        let producer_line = describe_node(producer);
         assert!(
             producer_line.contains("Instant:")
                 && producer_line.contains("Input: raw samples source=0")
@@ -3188,14 +3167,14 @@ impl NativeFusedObserver {
             "`{context}`: the regional producer did not evaluate the selector over its raw scan: \
              {producer_line}"
         );
-        let consumer_line = describe_node(&consumer);
+        let consumer_line = describe_node(consumer);
         assert!(
             consumer_line.contains("Input: evaluated samples source=0")
                 && !consumer_line.contains("raw samples"),
             "`{context}`: the rows consumer did not read the producer's evaluated frame: \
              {consumer_line}"
         );
-        producer
+        Arc::clone(producer)
     }
 
     /// The fused node that ran the statement's own tree.

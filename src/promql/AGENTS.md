@@ -67,9 +67,9 @@ nodes also need a physical planner reachable from
 A `FusedSeries` over more than one table runs its per-series window in the region
 only when each selector's route proves its series stay complete in one region: the
 region evaluates the window and ships evaluated frames through its merge scan.
-This placement covers Float trees only; Histogram trees keep the existing
-segmentation path, and shapes that need a whole-vector view or drop a metadata
-label used as a logical tag stay on the frontend. An unproven route reads
+This placement covers Float and Histogram trees; histogram windows recording
+annotations and histogram binaries stay on the frontend, as do shapes needing a
+whole-vector view or dropping logical-tag metadata labels. An unproven route reads
 `RawSeriesSource` raw frames instead. The frame schema is compared exactly at the
 merge scan, so its declaration and the region's output change together.
 
