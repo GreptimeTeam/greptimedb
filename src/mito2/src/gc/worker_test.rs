@@ -545,7 +545,7 @@ async fn test_on_region_gc_failure_routes_region_to_retry() {
 
     // Fail the first (and only, in this test) extension cleanup.
     let hook = Arc::new(GcCountingHook {
-        fail_remaining: AtomicUsize::new(1),
+        fail_on_call: 1,
         ..Default::default()
     });
     let plugins = Plugins::new();
@@ -1037,6 +1037,80 @@ async fn test_fast_gc_reclaims_narthex_generations_by_id() {
         .unwrap();
     assert!(!layer.object_store().exists(&samples).await.unwrap());
     assert!(!layer.object_store().exists(&index_part).await.unwrap());
+}
+
+#[tokio::test]
+async fn test_narthex_gc_batch_progress_on_late_failure() {
+    let mut env = IndexGcTestEnv::new(false).await;
+    let region = &env.region;
+    let layer = &region.access_layer;
+    let dir = layer.build_region_dir(region.region_id());
+    let files: Vec<_> = (0..5)
+        .map(|_| RemovedFile::Narthex(FileId::random()))
+        .collect();
+    let mut paths = vec![];
+    for file in &files {
+        let path = location::narthex_part_path(
+            &location::narthex_series_index_dir(&dir, file.file_id()),
+            0,
+            "series",
+        );
+        layer
+            .object_store()
+            .write(&path, b"index".as_slice())
+            .await
+            .unwrap();
+        paths.push(path);
+    }
+
+    let protected = RemovedFile::Narthex(FileId::random());
+    let mut manager = region.manifest_ctx.manifest_manager.write().await;
+    let mut manifest = (*manager.manifest()).clone();
+    manifest.removed_files.add_removed_files(files.clone(), 0);
+    manifest
+        .removed_files
+        .add_removed_files(vec![protected.clone()], 0);
+    manager.set_manifest(Arc::new(manifest));
+    drop(manager);
+    let hook = Arc::new(GcCountingHook {
+        fail_on_call: 2,
+        ..Default::default()
+    });
+    env.worker.hook = Some(hook.clone());
+
+    let result = env
+        .worker
+        .delete_narthex_batches(region, files.clone(), 2)
+        .await
+        .unwrap();
+    assert!(result.extension_cleanup_failed);
+    assert!(!result.completed);
+    assert_eq!(result.removed_files, files[..2]);
+    let current = region.manifest_ctx.manifest_manager.read().await.manifest();
+    assert_eq!(
+        current.removed_files.removed_files[0].files,
+        files[2..].iter().cloned().collect::<HashSet<_>>()
+    );
+    for (i, path) in paths.iter().enumerate() {
+        assert_eq!(layer.object_store().exists(path).await.unwrap(), i == 4);
+    }
+
+    // Replaying the already deleted second batch is safe. The tail must also finish.
+    let result = env
+        .worker
+        .delete_narthex_batches(region, files[2..].to_vec(), 2)
+        .await
+        .unwrap();
+    assert!(result.completed);
+    assert_eq!(result.removed_files, files[2..]);
+    assert_eq!(hook.gc_calls.load(Ordering::Relaxed), 4);
+    assert!(!layer.object_store().exists(&paths[4]).await.unwrap());
+    let current = region.manifest_ctx.manifest_manager.read().await.manifest();
+    assert_eq!(current.removed_files.removed_files.len(), 1);
+    assert_eq!(
+        current.removed_files.removed_files[0].files,
+        HashSet::from([protected])
+    );
 }
 
 /// A full-listing pass reclaims a narthex artifact through the parts its own
@@ -1693,14 +1767,12 @@ async fn write_and_list_entry(store: &ObjectStore, path: &str) -> Entry {
 }
 
 /// A region hook that records `on_region_gc` calls, for testing the GC hook.
-/// `fail_remaining` simulates a transient extension-cleanup failure: while it
-/// is greater than zero, `on_region_gc` returns `Err` (after decrementing), so
-/// the GC retry path can be exercised.
+/// `fail_on_call` injects one transient failure on the given 1-based call.
 #[derive(Debug, Default)]
 struct GcCountingHook {
     gc_calls: AtomicUsize,
     last_is_region_dropped: AtomicBool,
-    fail_remaining: AtomicUsize,
+    fail_on_call: usize,
 }
 
 #[async_trait]
@@ -1712,12 +1784,10 @@ impl RegionHook for GcCountingHook {
         _access_layer: &AccessLayerRef,
         info: &RegionGcInfo<'_>,
     ) -> Result<(), crate::error::Error> {
-        self.gc_calls.fetch_add(1, Ordering::Relaxed);
+        let call = self.gc_calls.fetch_add(1, Ordering::Relaxed) + 1;
         self.last_is_region_dropped
             .store(info.is_region_dropped, Ordering::Relaxed);
-        // Atomically decrement-and-return the previous value; fail while > 0.
-        let prev = self.fail_remaining.fetch_sub(1, Ordering::Relaxed);
-        if prev > 0 {
+        if self.fail_on_call == call {
             return UnexpectedSnafu {
                 reason: "simulated extension cleanup failure".to_string(),
             }
