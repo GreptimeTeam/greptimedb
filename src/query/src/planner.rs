@@ -2132,6 +2132,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_statement_tables_unwraps_tql_statement_wrappers() {
+        let ctx = QueryContext::arc();
+        for (query, discovers, table) in [
+            ("count by (k) (test)", false, Some("test")),
+            ("some_metric", false, Some("some_metric")),
+            (r#"{__name__=~".+"}"#, true, None),
+        ] {
+            let mut prom_query = prom_query(query);
+            prom_query.alias = Some("c".to_string());
+            let stmt = QueryLanguageParser::parse_promql(&prom_query, &ctx)
+                .unwrap()
+                .post_process(HashMap::from([(
+                    "name".to_string(),
+                    crate::parser::EXPLAIN_NODE_NAME.to_string(),
+                )]))
+                .unwrap();
+            let QueryStatement::Promql(eval, _) = stmt else {
+                unreachable!()
+            };
+            let (actual_discovers, named) = crate::promql::planner::statement_tables(&eval);
+            let expected: Vec<(Option<String>, String)> = table
+                .map(|table| vec![(None, table.to_string())])
+                .unwrap_or_default();
+            assert_eq!(discovers, actual_discovers, "{query}");
+            assert_eq!(expected, named, "{query}");
+        }
+    }
+
     /// Plans `rate(some_metric[5m])` with the fallback option the caller states, while the native
     /// route is on and requested.
     async fn plan_native_promql_with_fallback(

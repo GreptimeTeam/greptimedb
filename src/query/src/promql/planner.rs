@@ -2619,16 +2619,7 @@ impl PromPlanner {
         // let promql_parser::parser::ast::Extension { expr } = ext_expr;
         let expr = &ext_expr.expr;
         let children = expr.children();
-        if self.native_fused
-            && !matches!(
-                expr.name(),
-                ANALYZE_NODE_NAME
-                    | ANALYZE_VERBOSE_NODE_NAME
-                    | EXPLAIN_NODE_NAME
-                    | EXPLAIN_VERBOSE_NODE_NAME
-                    | ALIAS_NODE_NAME
-            )
-        {
+        if self.native_fused && !is_statement_wrapper(expr.name()) {
             return Err(native::declined_statement(
                 "unsupported_statement_extension",
             ));
@@ -6982,9 +6973,37 @@ fn selector_table(name: ObjectName) -> Option<(Option<String>, String)> {
     }
 }
 
+/// Whether `name` is a TQL statement wrapper the planner builds around the expression it carries.
+fn is_statement_wrapper(name: &str) -> bool {
+    matches!(
+        name,
+        ANALYZE_NODE_NAME
+            | ANALYZE_VERBOSE_NODE_NAME
+            | EXPLAIN_NODE_NAME
+            | EXPLAIN_VERBOSE_NODE_NAME
+            | ALIAS_NODE_NAME
+    )
+}
+
+/// The expression a TQL statement carries under its wrappers, peeling nested ones. Any other
+/// extension stays in place, so table extraction keeps treating it as unresolved.
+fn unwrap_statement_wrappers(mut expr: &PromExpr) -> &PromExpr {
+    while let PromExpr::Extension(extension) = expr {
+        if !is_statement_wrapper(extension.expr.name()) {
+            break;
+        }
+        let [child] = extension.expr.children() else {
+            break;
+        };
+        expr = child;
+    }
+    expr
+}
+
 pub(crate) fn statement_tables(stmt: &EvalStmt) -> (bool, Vec<(Option<String>, String)>) {
-    let discovers = extract_tables_from_prom_expr_checked(&stmt.expr).is_none();
-    let named = extract_tables_from_prom_expr_partial(&stmt.expr)
+    let expr = unwrap_statement_wrappers(&stmt.expr);
+    let discovers = extract_tables_from_prom_expr_checked(expr).is_none();
+    let named = extract_tables_from_prom_expr_partial(expr)
         .into_iter()
         .filter_map(selector_table)
         .collect();
