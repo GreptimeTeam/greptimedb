@@ -427,9 +427,7 @@ impl MergeBlock {
                             return Arc::new(StringArray::new_null(rows));
                         };
                         Arc::new(StringArray::from_iter(
-                            dict.codes
-                                .iter()
-                                .map(|&code| dict.values[code as usize].as_deref()),
+                            dict.codes.iter().map(|&code| dict.value(code)),
                         ))
                     }
                 }
@@ -443,10 +441,17 @@ impl MergeBlock {
         .context(NewRecordBatchSnafu)
     }
 
+    /// Byte lengths of `labels(row)`.
+    pub(crate) fn label_lens(&self, row: usize) -> impl Iterator<Item = usize> {
+        self.tags
+            .iter()
+            .filter_map(move |(_, dict)| dict.value_len(dict.codes[row]))
+    }
+
     /// The sparse key omits nulls but includes empty strings.
     pub(crate) fn labels(&self, row: usize) -> impl Iterator<Item = (u32, &str)> {
         self.tags.iter().filter_map(move |(tag, dict)| {
-            let label = dict.values[dict.codes[row] as usize].as_deref()?;
+            let label = dict.label(row)?;
             Some((tag.column_id, label))
         })
     }
@@ -771,16 +776,7 @@ impl Decoded {
     pub(crate) fn retained_size(&self) -> usize {
         let data = match self {
             Self::Integers(values) => values.capacity() * size_of::<u64>(),
-            Self::Strings(dictionary) => {
-                dictionary.codes.capacity() * size_of::<u32>()
-                    + dictionary.values.capacity() * size_of::<Option<String>>()
-                    + dictionary
-                        .values
-                        .iter()
-                        .flatten()
-                        .map(String::capacity)
-                        .sum::<usize>()
-            }
+            Self::Strings(dictionary) => dictionary.retained_size(),
             Self::Table(..) | Self::Null(_) => 0,
         };
         size_of::<Self>() + data
@@ -791,12 +787,7 @@ impl Decoded {
             Self::Integers(_) => 8,
             Self::Table(_, _) => 4,
             Self::Null(_) => 5,
-            Self::Strings(dict) => {
-                dict.values[dict.codes[index] as usize]
-                    .as_ref()
-                    .map_or(0, String::len)
-                    + 5
-            }
+            Self::Strings(dict) => dict.value_len(dict.codes[index]).unwrap_or(0) + 5,
         }
     }
 
@@ -806,9 +797,7 @@ impl Decoded {
                 selected.iter().map(|&i| values[i]),
             )),
             Self::Strings(dict) => Arc::new(StringArray::from_iter(
-                selected
-                    .iter()
-                    .map(|&i| dict.values[dict.codes[i] as usize].as_deref()),
+                selected.iter().map(|&i| dict.label(i)),
             )),
             Self::Table(value, _) => Arc::new(UInt32Array::from(vec![*value; selected.len()])),
             Self::Null(_) => Arc::new(StringArray::from(vec![None::<&str>; selected.len()])),
@@ -816,9 +805,7 @@ impl Decoded {
     }
     fn filter(&self, filter: &SimpleFilterEvaluator, selected: &mut Vec<usize>) -> Result<()> {
         if let Self::Strings(dict) = self {
-            let values: ArrayRef = Arc::new(StringArray::from_iter(
-                dict.values.iter().map(|v| v.as_deref()),
-            ));
+            let values: ArrayRef = Arc::new(StringArray::from_iter(dict.values()));
             let mask = filter.evaluate_array(&values).context(RecordBatchSnafu)?;
             selected.retain(|&i| mask.value(dict.codes[i] as usize));
         } else {
@@ -1020,7 +1007,7 @@ async fn decode_column_chunk(
     decoded
 }
 
-fn decode_column_bytes(
+pub(super) fn decode_column_bytes(
     column: &Column,
     rows: usize,
     first: u64,
@@ -1057,24 +1044,34 @@ fn decode_column_bytes(
         Ok(Decoded::Integers(values))
     } else {
         let dictionary = codec::decode_dictionary(&bytes, rows)?;
+        // Blocks whose metadata would overflow a page omit bounds for every tag.
+        let mut referenced = column
+            .bounds
+            .as_ref()
+            .map(|_| vec![false; dictionary.len()]);
+        let mut nulls = 0;
+        for &code in &dictionary.codes {
+            nulls += usize::from(code == 0);
+            if let Some(referenced) = &mut referenced {
+                referenced[code as usize] = true;
+            }
+        }
         require(
-            dictionary.codes.iter().filter(|&&code| code == 0).count()
-                == column.null_count as usize,
+            nulls == column.null_count as usize,
             "series dictionary null count mismatch",
         )?;
-        if let Some((lower, upper)) = &column.bounds {
-            let min = dictionary
-                .codes
-                .iter()
-                .filter_map(|&code| dictionary.values[code as usize].as_ref())
-                .min();
-            let max = dictionary
-                .codes
-                .iter()
-                .filter_map(|&code| dictionary.values[code as usize].as_ref())
-                .max();
+        if let (Some((lower, upper)), Some(referenced)) = (&column.bounds, &referenced) {
+            // Bounds cover referenced values only, so compare each distinct value once.
+            let mut present = (1..dictionary.len() as u32)
+                .filter(|&code| referenced[code as usize])
+                .filter_map(|code| dictionary.value(code));
+            let bounds = present.next().map(|first| {
+                present.fold((first, first), |(min, max), value| {
+                    (min.min(value), max.max(value))
+                })
+            });
             require(
-                Some((lower, upper)) == min.zip(max),
+                Some((lower.as_str(), upper.as_str())) == bounds,
                 "series dictionary bounds mismatch",
             )?;
         }
@@ -1431,5 +1428,152 @@ impl ProjectedBlock {
             )
             .context(NewRecordBatchSnafu)?,
         ))
+    }
+}
+
+impl super::writer::EncodedSeries {
+    /// Decode the same compressed columns as an SST, without object-store I/O.
+    pub(crate) fn read_memory(
+        &self,
+        schema: &SchemaRef,
+        request: &SeriesReadRequest,
+    ) -> impl Iterator<Item = Result<RecordBatch>> {
+        self.blocks.iter().filter_map(move |(block, chunks)| {
+            let id = |tsid| MetricSeriesId {
+                table_id: block.table_id,
+                tsid,
+            };
+            if !matches_range(id(block.first), id(block.last), request) {
+                return None;
+            }
+            Some((|| {
+                let mut decoded = HashMap::new();
+                let mut load = |name: &str| -> Result<Arc<Decoded>> {
+                    if let Some(column) = decoded.get(name) {
+                        return Ok(Arc::clone(column));
+                    }
+                    let value = if name == TABLE_ID_COLUMN {
+                        Decoded::Table(block.table_id, block.rows as usize)
+                    } else if let Some((column, bytes)) = block
+                        .columns
+                        .iter()
+                        .zip(chunks)
+                        .find(|(c, _)| c.name.as_ref() == name)
+                    {
+                        decode_column_bytes(
+                            column,
+                            block.rows as usize,
+                            block.first,
+                            block.last,
+                            bytes,
+                        )?
+                    } else {
+                        Decoded::Null(block.rows as usize)
+                    };
+                    let value = Arc::new(value);
+                    decoded.insert(name.to_string(), value.clone());
+                    Ok(value)
+                };
+                let tsids = load(TSID_COLUMN)?;
+                let Decoded::Integers(tsids) = tsids.as_ref() else {
+                    return Err(invalid("missing bulk TSIDs"));
+                };
+                let mut selected = (0..tsids.len())
+                    .filter(|&i| {
+                        let key = id(tsids[i]);
+                        request.ids.as_ref().is_none_or(|ids| ids.contains(&key))
+                            && request
+                                .discovered_ids
+                                .as_ref()
+                                .is_none_or(|ids| ids.binary_search(&key).is_err())
+                    })
+                    .collect::<Vec<_>>();
+                for filter in &request.filters {
+                    load(filter.column_name())?.filter(filter, &mut selected)?;
+                }
+                let columns = request
+                    .projection
+                    .iter()
+                    .map(|name| Ok(load(name)?.array(&selected)))
+                    .collect::<Result<Vec<_>>>()?;
+                RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)
+            })())
+        })
+    }
+
+    /// Only the generic bulk iterator needs a label-bearing sparse dictionary.
+    /// Keep one decoded block across consecutive sample reads.
+    pub(crate) fn raw_key(
+        &self,
+        id: MetricSeriesId,
+        cache: &mut Option<MergeBlock>,
+    ) -> Result<Vec<u8>> {
+        if cache.as_ref().is_none_or(|b| {
+            b.table_id != id.table_id || b.tsids.last().is_none_or(|last| *last < id.tsid)
+        }) {
+            let pos = self
+                .blocks
+                .partition_point(|(b, _)| (b.table_id, b.last) < (id.table_id, id.tsid));
+            let (block, chunks) = self
+                .blocks
+                .get(pos)
+                .ok_or_else(|| invalid("missing bulk series block"))?;
+            require(block.table_id == id.table_id, "missing bulk table")?;
+            let mut decoded = MergeBlock {
+                table_id: block.table_id,
+                ..Default::default()
+            };
+            for (column, bytes) in block.columns.iter().zip(chunks) {
+                if column.ordinal.is_none() && column.name.as_ref() != TSID_COLUMN {
+                    continue;
+                }
+                match decode_column_bytes(
+                    column,
+                    block.rows as usize,
+                    block.first,
+                    block.last,
+                    bytes,
+                )? {
+                    Decoded::Integers(tsids) => decoded.tsids = tsids,
+                    Decoded::Strings(dict) => {
+                        let ordinal = column
+                            .ordinal
+                            .ok_or_else(|| invalid("missing bulk tag ordinal"))?;
+                        let (column_id, name) = &self.tags[ordinal as usize];
+                        decoded.tags.push((
+                            Tag {
+                                column_id: *column_id,
+                                name: name.clone(),
+                            },
+                            dict,
+                        ));
+                    }
+                    _ => return Err(invalid("invalid bulk series column")),
+                }
+            }
+            decoded
+                .tags
+                .sort_unstable_by(|a, b| a.0.name.cmp(&b.0.name));
+            *cache = Some(decoded);
+        }
+        let decoded = cache
+            .as_ref()
+            .ok_or_else(|| invalid("missing bulk series"))?;
+        let row = decoded
+            .tsids
+            .binary_search(&id.tsid)
+            .map_err(|_| invalid("missing bulk TSID"))?;
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        let mut key = Vec::new();
+        codec
+            .encode_internal(id.table_id, id.tsid, &mut key)
+            .map_err(|e| invalid(e.to_string()))?;
+        codec
+            .encode_to_vec(
+                decoded.labels(row).map(|(id, v)| (id, ValueRef::String(v))),
+                &mut key,
+            )
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(key)
     }
 }

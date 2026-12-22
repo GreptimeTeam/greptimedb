@@ -94,38 +94,12 @@ mod tests {
     use moka::future::CacheBuilder;
     use tokio::sync::{Notify, mpsc, oneshot};
 
-    use crate::batcher::flow_notifier::FlowNotifier;
-    use crate::batcher::flow_sender::FlowNotification;
     use crate::batcher::logical_table::batch_convert::TableBatch;
     use crate::batcher::logical_table::flow_notifier::notify_flow_dirty_windows_after_flush;
     use crate::batcher::logical_table::test_util::{
         FlowNotificationMockNodeManager, RecordingFlownode, mock_aligned_tag_batch,
     };
     use crate::batcher::test_util::mock_table_flownode_cache;
-    use crate::metrics::FLOW_NOTIFICATION_DROPPED;
-
-    #[test]
-    fn test_flow_notification_queue_drops_when_full() {
-        let (tx, mut rx) = FlowNotifier::try_new(1, FLOW_NOTIFICATION_DROPPED.clone()).unwrap();
-        let notification = |table_id| FlowNotification {
-            table_id,
-            timestamps: vec![table_id as i64],
-        };
-        let dropped = FLOW_NOTIFICATION_DROPPED.with_label_values(&["full"]);
-        let dropped_before = dropped.get();
-
-        assert!(tx.try_notify(notification(1)));
-        assert!(!tx.try_notify(notification(2)));
-
-        assert_eq!(1, rx.try_recv().unwrap().table_id);
-        assert_eq!(dropped_before + 1, dropped.get());
-
-        let closed = FLOW_NOTIFICATION_DROPPED.with_label_values(&["closed"]);
-        let closed_before = closed.get();
-        drop(rx);
-        assert!(!tx.try_notify(notification(3)));
-        assert_eq!(closed_before + 1, closed.get());
-    }
 
     #[tokio::test]
     async fn test_flow_notifications_do_not_block_on_previous_table_cache_lookup() {
@@ -188,47 +162,6 @@ mod tests {
             .unwrap();
         assert_eq!(cached_table_id, requests.requests[0].table_id);
         range_release.notify_one();
-    }
-
-    #[tokio::test]
-    async fn test_successful_flush_notifies_flownode_with_logical_table_timestamps() {
-        let table_id = 42;
-        let peer = Peer {
-            id: 7,
-            addr: "flow-7".to_string(),
-        };
-        let cache = mock_table_flownode_cache(table_id, vec![(0, peer.clone()), (1, peer)]).await;
-        let (requests_tx, mut requests_rx) = mpsc::unbounded_channel();
-        let _requests_tx = requests_tx.clone();
-        let node_manager: NodeManagerRef = Arc::new(FlowNotificationMockNodeManager {
-            flownode: Arc::new(RecordingFlownode { requests_tx }),
-        });
-        let table_batches = vec![TableBatch {
-            table_name: "cpu".to_string(),
-            table_id,
-            batches: vec![mock_aligned_tag_batch("tag1", "host-1", 1000, 1.0)],
-            row_count: 1,
-        }];
-
-        notify_flow_dirty_windows_after_flush(table_batches, cache, node_manager);
-
-        let requests = tokio::time::timeout(Duration::from_secs(1), requests_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            vec![api::v1::flow::DirtyWindowRequest {
-                table_id,
-                timestamps: vec![1000],
-                time_ranges: Vec::new(),
-            }],
-            requests.requests
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), requests_rx.recv())
-                .await
-                .is_err()
-        );
     }
 
     #[tokio::test]

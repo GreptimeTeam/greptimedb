@@ -46,7 +46,6 @@ mod workload_scheduler;
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::fmt::Display;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 #[cfg(test)]
@@ -129,7 +128,6 @@ use result::HttpOutputWriter;
 pub(crate) use timeout::DynamicTimeoutLayer;
 
 pub const HTTP_API_VERSION: &str = "v1";
-pub const HTTP_API_PREFIX: &str = "/v1/";
 pub const HTTP_API_PREFIX_WITHOUT_TRAILING_SLASH: &str = "/v1";
 
 /// Provides an extra router to merge into an HTTP server.
@@ -277,23 +275,9 @@ pub struct ColumnSchema {
     data_type: String,
 }
 
-impl ColumnSchema {
-    pub fn new(name: String, data_type: String) -> ColumnSchema {
-        ColumnSchema { name, data_type }
-    }
-}
-
 #[derive(Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub struct OutputSchema {
     column_schemas: Vec<ColumnSchema>,
-}
-
-impl OutputSchema {
-    pub fn new(columns: Vec<ColumnSchema>) -> OutputSchema {
-        OutputSchema {
-            column_schemas: columns,
-        }
-    }
 }
 
 impl From<SchemaRef> for OutputSchema {
@@ -458,17 +442,6 @@ impl Epoch {
     }
 }
 
-impl Display for Epoch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Epoch::Nanosecond => write!(f, "Epoch::Nanosecond"),
-            Epoch::Microsecond => write!(f, "Epoch::Microsecond"),
-            Epoch::Millisecond => write!(f, "Epoch::Millisecond"),
-            Epoch::Second => write!(f, "Epoch::Second"),
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize, Debug)]
 pub enum HttpResponse {
     Arrow(ArrowResponse),
@@ -494,35 +467,6 @@ impl HttpResponse {
             HttpResponse::Error(resp) => resp.with_execution_time(execution_time).into(),
         }
     }
-
-    pub fn with_limit(self, limit: usize) -> Self {
-        match self {
-            HttpResponse::Csv(resp) => resp.with_limit(limit).into(),
-            HttpResponse::Table(resp) => resp.with_limit(limit).into(),
-            HttpResponse::GreptimedbV1(resp) => resp.with_limit(limit).into(),
-            HttpResponse::Json(resp) => resp.with_limit(limit).into(),
-            _ => self,
-        }
-    }
-}
-
-pub fn process_with_limit(
-    mut outputs: Vec<GreptimeQueryOutput>,
-    limit: usize,
-) -> Vec<GreptimeQueryOutput> {
-    outputs
-        .drain(..)
-        .map(|data| match data {
-            GreptimeQueryOutput::Records(mut records) => {
-                if records.rows.len() > limit {
-                    records.rows.truncate(limit);
-                    records.total_rows = limit;
-                }
-                GreptimeQueryOutput::Records(records)
-            }
-            _ => data,
-        })
-        .collect()
 }
 
 impl IntoResponse for HttpResponse {

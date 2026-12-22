@@ -107,6 +107,16 @@ pub enum Error {
         source: common_memory_manager::Error,
     },
 
+    #[snafu(display(
+        "Cannot reserve {reserved_bytes} bytes to decode a compressed request, request memory limit is {limit_bytes} bytes"
+    ))]
+    DecodeReservationTooLarge {
+        reserved_bytes: u64,
+        limit_bytes: u64,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("{} server is already started", server))]
     AlreadyStarted {
         server: String,
@@ -260,14 +270,6 @@ pub enum Error {
     UnsupportedJsonContentType {
         #[snafu(implicit)]
         location: Location,
-    },
-
-    #[snafu(display("Common Meta error"))]
-    CommonMeta {
-        #[snafu(implicit)]
-        location: Location,
-        #[snafu(source)]
-        source: common_meta::error::Error,
     },
 
     #[snafu(display("Failed to decompress snappy prometheus remote request"))]
@@ -658,6 +660,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("DoPut client has {pending} unread responses"))]
+    UnreadPutResponses {
+        pending: usize,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(transparent)]
     Operator {
         source: operator::error::Error,
@@ -727,7 +736,6 @@ impl ErrorExt for Error {
             | CheckDatabaseValidity { source, .. } => source.status_code(),
 
             Pipeline { source, .. } => source.status_code(),
-            CommonMeta { source, .. } => source.status_code(),
 
             NotSupported { .. }
             | InvalidParameter { .. }
@@ -827,7 +835,9 @@ impl ErrorExt for Error {
                 common_memory_manager::Error::MemorySemaphoreClosed => StatusCode::Unexpected,
                 _ => StatusCode::RateLimited,
             },
-            WriteRejected { .. } => StatusCode::RateLimited,
+            WriteRejected { .. } | UnreadPutResponses { .. } | DecodeReservationTooLarge { .. } => {
+                StatusCode::RateLimited
+            }
 
             GreptimeProto { source, .. } => source.status_code(),
             Partition { source, .. } => source.status_code(),
@@ -847,7 +857,6 @@ impl ErrorExt for Error {
             | DescribeStatement { source } => source.retry_hint(),
 
             Pipeline { source, .. } => source.retry_hint(),
-            CommonMeta { source, .. } => source.retry_hint(),
             Catalog { source, .. } => source.retry_hint(),
             RowWriter { source, .. } => source.retry_hint(),
             Auth { source, .. } => source.retry_hint(),
