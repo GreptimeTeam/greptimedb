@@ -149,7 +149,7 @@ fn discovers_any_metric(expr: &promql_parser::parser::Expr) -> bool {
     }
 
     let mut visitor = Visitor::default();
-    let _ = promql_parser::util::walk_expr(&mut visitor, expr);
+    let _ = sql::util::walk_prom_expr(&mut visitor, expr);
     visitor.discovers
 }
 

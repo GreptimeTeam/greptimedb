@@ -81,7 +81,7 @@ use pipeline::pipeline_operator::PipelineOperator;
 use prometheus::HistogramTimer;
 // The absolute path names the `promql` crate, not this module's `promql` submodule.
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher};
-use promql_parser::util::{ExprVisitor, walk_expr};
+use promql_parser::util::ExprVisitor;
 use query::QueryEngineRef;
 use query::metrics::OnDone;
 use query::parser::{PromQuery, QueryStatement};
@@ -110,7 +110,7 @@ use sql::statements::statement::Statement;
 use sql::statements::tql::Tql;
 use sql::util::{
     StatementTables, extract_tables_from_prom_expr_checked, extract_tables_from_prom_expr_partial,
-    extract_tables_from_statement,
+    extract_tables_from_statement, walk_prom_expr,
 };
 use sqlparser::ast::{AnalyzeFormat, ObjectName};
 use tracing::Span;
@@ -1790,7 +1790,7 @@ impl MetricDiscoveryVisitor {
     fn walk(exprs: &[promql_parser::parser::Expr], current_schema: String) -> Self {
         let mut visitor = Self::new(current_schema);
         for expr in exprs {
-            let _ = walk_expr(&mut visitor, expr);
+            let _ = walk_prom_expr(&mut visitor, expr);
         }
         visitor
     }
@@ -2008,7 +2008,7 @@ impl Instance {
         scope: &MetricDiscoveryScope,
     ) -> server_error::Result<()> {
         let mut visitor = MetricDiscoveryVisitor::new(String::new());
-        let _ = walk_expr(&mut visitor, expr);
+        let _ = walk_prom_expr(&mut visitor, expr);
         if visitor.needs_discovery && matches!(scope, MetricDiscoveryScope::Unavailable) {
             return Err(server_error::Error::Internal {
                 err_msg: "Metric discovery reached without an authorization scope".to_string(),
@@ -7096,6 +7096,23 @@ mod tests {
         Ok(())
     }
 
+    /// An aggregate parameter is an input the query reads, so a denied table named only there
+    /// rejects the query.
+    #[tokio::test]
+    async fn test_aggregate_param_metric_requires_permission() -> TestResult<()> {
+        let instance = test_denied_metric_discovery_instance().await?;
+        let query = PromQuery {
+            query: "quantile(scalar(denied), target)".to_string(),
+            ..Default::default()
+        };
+        let err = PrometheusHandler::do_query(&instance, &query, test_query_ctx(1))
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::PermissionDenied, err.status_code());
+
+        Ok(())
+    }
+
     #[test]
     fn test_should_track_statement_process() {
         assert!(should_track_statement_process(&parse_one_sql(
@@ -8325,6 +8342,31 @@ mod tests {
         .await
     }
 
+    /// A session `SET` enables native PromQL without a request hint.
+    fn session_enabled_discovery_ctx() -> QueryContextRef {
+        let ctx = test_query_ctx(1);
+        ctx.configuration_parameter()
+            .set_query_option(NATIVE_PROMQL_OPTION, "true")
+            .unwrap();
+        assert!(
+            ctx.extension(NATIVE_PROMQL_OPTION).is_none(),
+            "a session SET is not a request hint"
+        );
+        ctx
+    }
+
+    /// A frontend whose `public` schema holds a denied metric table and `target`.
+    async fn test_denied_metric_discovery_instance() -> TestResult<Instance> {
+        let plugins = Plugins::new();
+        plugins.insert::<PermissionCheckerRef>(Arc::new(RejectUnresolvedPermissionChecker));
+        test_instance_with_plugins(
+            test_logical_table(1024, "denied")?,
+            test_logical_table(1025, "target")?,
+            plugins,
+        )
+        .await
+    }
+
     /// An expression that has to be answered by discovering the schema's metric tables: it names
     /// no exact metric, only a name matcher.
     fn discovery_metric_expr() -> promql_parser::parser::Expr {
@@ -8395,14 +8437,7 @@ mod tests {
     async fn test_discovery_scope_bounds_a_session_enabled_native_route() -> TestResult<()> {
         let instance =
             test_metric_discovery_instance(Arc::new(RejectUnresolvedPermissionChecker)).await?;
-        let mut ctx = test_query_ctx(1);
-        ctx.configuration_parameter()
-            .set_query_option(NATIVE_PROMQL_OPTION, "true")
-            .unwrap();
-        assert!(
-            ctx.extension(NATIVE_PROMQL_OPTION).is_none(),
-            "a session SET is not a request hint"
-        );
+        let mut ctx = session_enabled_discovery_ctx();
 
         instance
             .prepare_metric_discovery_scope(&discovery_metric_expr(), &mut ctx)
@@ -8411,6 +8446,27 @@ mod tests {
 
         assert_eq!(
             vec!["cpu_usage".to_string(), "target".to_string()],
+            allowed_tables(ctx.metric_discovery_scope())
+        );
+
+        Ok(())
+    }
+
+    /// Discovery inside an aggregate parameter is still bounded by the caller's grants.
+    #[tokio::test]
+    async fn test_aggregate_param_discovery_scope_excludes_denied_tables() -> TestResult<()> {
+        let instance = test_denied_metric_discovery_instance().await?;
+        let mut ctx = session_enabled_discovery_ctx();
+        let expr =
+            promql_parser::parser::parse(r#"quantile(scalar({__name__=~".+"}), target)"#).unwrap();
+
+        instance
+            .prepare_metric_discovery_scope(&expr, &mut ctx)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            vec!["target".to_string()],
             allowed_tables(ctx.metric_discovery_scope())
         );
 

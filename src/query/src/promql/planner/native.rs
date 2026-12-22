@@ -2485,7 +2485,7 @@ fn reads_presence(expr: &PromExpr) -> bool {
     }
 
     let mut presence = Presence::default();
-    let _ = promql_parser::util::walk_expr(&mut presence, expr);
+    let _ = sql::util::walk_prom_expr(&mut presence, expr);
     presence.0
 }
 

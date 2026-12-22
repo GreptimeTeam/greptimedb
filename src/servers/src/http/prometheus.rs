@@ -1850,8 +1850,13 @@ fn collect_static_promql_targets(
     unresolved_selectors: &mut usize,
 ) -> Result<()> {
     match expr {
-        PromqlExpr::Aggregate(AggregateExpr { expr, .. })
-        | PromqlExpr::Unary(UnaryExpr { expr })
+        PromqlExpr::Aggregate(AggregateExpr { expr, param, .. }) => {
+            collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors)?;
+            if let Some(param) = param {
+                collect_static_promql_targets(param, query_ctx, targets, unresolved_selectors)?;
+            }
+        }
+        PromqlExpr::Unary(UnaryExpr { expr })
         | PromqlExpr::Paren(ParenExpr { expr })
         | PromqlExpr::Subquery(SubqueryExpr { expr, .. }) => {
             collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors)?
@@ -6199,6 +6204,67 @@ mod tests {
     }
 
     #[test]
+    fn test_legacy_discovery_does_not_expand_aggregate_parameters()
+    -> std::result::Result<(), String> {
+        let ctx = QueryContext::arc();
+        for query in [
+            r#"quantile(scalar({__name__=~"cpu.*"}), allowed)"#,
+            r#"quantile(scalar({__name__=~"cpu.*"}), allowed) or fallback"#,
+        ] {
+            let expr = promql_parser::parser::parse(query)?;
+            assert!(
+                find_metric_name_not_equal_matchers(&expr)
+                    .map_err(|error| error.to_string())?
+                    .is_none(),
+                "{query}"
+            );
+        }
+
+        let query = ParsedPromQuery::parse(
+            PromQuery {
+                query: r#"quantile(scalar({__name__=~"cpu.*"}), allowed)"#.to_string(),
+                ..Default::default()
+            },
+            &ctx,
+        )
+        .map_err(|error| error.to_string())?;
+        let expanded = expand_metric_name_queries(&query, vec!["cpu_user".to_string()]);
+        let selected = expanded
+            .first()
+            .ok_or_else(|| "expected one expanded query".to_string())?;
+        let PromqlExpr::Aggregate(AggregateExpr { expr, param, .. }) = selected.expr() else {
+            return Err("expected aggregate expression".to_string());
+        };
+        let PromqlExpr::VectorSelector(allowed) = expr.as_ref() else {
+            return Err("expected named aggregate input".to_string());
+        };
+        assert_eq!(Some("allowed"), allowed.name.as_deref(), "{allowed:?}");
+        let PromqlExpr::Call(Call { args, .. }) = param
+            .as_deref()
+            .ok_or_else(|| "expected aggregate param".to_string())?
+        else {
+            return Err("expected scalar call".to_string());
+        };
+        let PromqlExpr::VectorSelector(inner) = args
+            .args
+            .first()
+            .ok_or_else(|| "expected scalar argument".to_string())?
+            .as_ref()
+        else {
+            return Err("expected vector selector".to_string());
+        };
+        assert!(
+            inner.matchers.matchers.iter().any(|matcher| {
+                matcher.name == METRIC_NAME
+                    && matcher.op != MatchOp::Equal
+                    && matcher.value == "cpu.*"
+            }),
+            "{inner:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_static_promql_targets_keep_exact_selector_during_discovery() {
         let expr = promql_parser::parser::parse(
             r#"denied + {__name__=~"no_match_.*",__schema__="private"}"#,
@@ -6227,6 +6293,69 @@ mod tests {
             static_promql_targets(&expr, &ctx).unwrap(),
             (PermissionTableTargets::resolved(Vec::new()), 2)
         );
+    }
+
+    #[test]
+    fn test_static_promql_targets_cover_aggregate_params() {
+        let ctx = Arc::new(QueryContext::with(
+            DEFAULT_CATALOG_NAME,
+            DEFAULT_SCHEMA_NAME,
+        ));
+        let target = |table: &str| {
+            PermissionTableTarget::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, table)
+        };
+
+        for (query, expected_targets, expected_unresolved) in [
+            (
+                r#"topk(scalar(denied), {__name__=~"cpu.*"})"#,
+                vec![target("denied")],
+                1,
+            ),
+            (
+                r#"quantile(scalar(denied), some_metric)"#,
+                vec![target("some_metric"), target("denied")],
+                0,
+            ),
+            (
+                r#"quantile(scalar(topk(scalar(inner_metric), inner_vectors)), outer_vectors)"#,
+                vec![
+                    target("outer_vectors"),
+                    target("inner_vectors"),
+                    target("inner_metric"),
+                ],
+                0,
+            ),
+        ] {
+            let expr = promql_parser::parser::parse(query).unwrap();
+            assert_eq!(
+                (
+                    PermissionTableTargets::resolved(expected_targets),
+                    expected_unresolved,
+                ),
+                static_promql_targets(&expr, &ctx).unwrap(),
+                "{query}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_rejects_denied_aggregate_param_target() {
+        let query = r#"topk(scalar(denied), {__name__=~"no_such"})"#;
+        for range in [false, true] {
+            let mut handler = recording_handler(&[], false);
+            Arc::get_mut(&mut handler).unwrap().denied_table = Some("denied");
+            let (response, queries) = if range {
+                evaluated_range_query(handler, query, None).await
+            } else {
+                evaluated_instant_query(handler, query, None).await
+            };
+            assert_eq!(
+                Some(StatusCode::PermissionDenied),
+                response.status_code,
+                "{query} range={range}"
+            );
+            assert!(queries.is_empty(), "{query} range={range}: {queries:?}");
+        }
     }
 
     #[test]
