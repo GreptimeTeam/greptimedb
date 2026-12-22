@@ -548,17 +548,23 @@ impl Instance {
 
                 let request_id = request.request_id;
                 let start = Instant::now();
-                let rows = inserter
-                    .handle_bulk_insert(
-                        table_ref.clone().unwrap(),
-                        request.flight_data,
-                        request.record_batch,
-                        request.schema_bytes,
-                        ctx.skip_wal(),
-                        ctx.channel(),
-                    )
-                    .await
-                    .context(TableOperationSnafu)?;
+                let rows = {
+                    // Owning the request in this block releases its memory guard once the
+                    // insert finishes. Otherwise the guard lives across the `yield` until the
+                    // consumer polls again, which a client that reads responses late delays.
+                    let request = request;
+                    inserter
+                        .handle_bulk_insert(
+                            table_ref.clone().unwrap(),
+                            request.flight_data,
+                            request.record_batch,
+                            request.schema_bytes,
+                            ctx.skip_wal(),
+                            ctx.channel(),
+                        )
+                        .await
+                        .context(TableOperationSnafu)?
+                };
                 let elapsed_secs = start.elapsed().as_secs_f64();
                 yield DoPutResponse::new(request_id, rows, elapsed_secs);
             }

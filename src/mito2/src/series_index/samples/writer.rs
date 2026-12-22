@@ -23,6 +23,7 @@ use datatypes::arrow::array::{
     Array, ArrayRef, AsArray, Float64Array, StructArray, UInt8Array, UInt64Array,
 };
 use datatypes::arrow::compute::concat;
+use datatypes::arrow::compute::kernels::coalesce::BatchCoalescer;
 use datatypes::arrow::datatypes::DataType;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::DataType as _;
@@ -35,7 +36,8 @@ use store_api::storage::{FileId, consts};
 
 use crate::cache::file_cache::FileType;
 use crate::error::{ComputeArrowSnafu, Result, SerdeJsonSnafu};
-use crate::series_index::artifact_writer::Outputs;
+use crate::read::FlatSource;
+use crate::series_index::artifact_writer::{Outputs, PairWriteMetrics, StageTimer};
 use crate::series_index::columnar::writer::{ColumnarWriter, timestamp_values};
 use crate::series_index::format::FormatWriter;
 use crate::series_index::identity::ExactSeriesKey;
@@ -54,6 +56,43 @@ use crate::sst::location::narthex_part_path;
 
 use crate::sst::DEFAULT_WRITE_BUFFER_SIZE;
 
+/// A partition-filtered merge can yield a batch per series. Repack those
+/// fragments before layout sampling so the IPC encoder sees page-sized batches.
+pub(crate) fn coalesce_compaction_batches(mut source: FlatSource) -> FlatSource {
+    let schema = source.schema().clone();
+    let mode = source.dedup_mode();
+    let stream = async_stream::try_stream! {
+        let mut pending = None;
+        while let Some(batch) = source.next_batch().await? {
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let pages = pending.get_or_insert_with(|| {
+                BatchCoalescer::new(batch.schema(), ipc_pages::PAGE_ROWS)
+                    .with_biggest_coalesce_batch_size(Some(ipc_pages::PAGE_ROWS - 1))
+            });
+            pages.push_batch(batch).context(ComputeArrowSnafu)?;
+            while let Some(page) = pages.next_completed_batch() {
+                yield page;
+            }
+            // Variable-width columns can retain large buffers even for short slices.
+            if pages.size() >= ipc_pages::TARGET_SAMPLE_BYTES {
+                pages.finish_buffered_batch().context(ComputeArrowSnafu)?;
+                if let Some(page) = pages.next_completed_batch() {
+                    yield page;
+                }
+            }
+        }
+        if let Some(mut pages) = pending {
+            pages.finish_buffered_batch().context(ComputeArrowSnafu)?;
+            if let Some(page) = pages.next_completed_batch() {
+                yield page;
+            }
+        }
+    };
+    FlatSource::new_stream(schema, Box::pin(stream)).with_dedup_mode(mode)
+}
+
 /// Both destinations receive exactly the same file framing and codec output.
 enum Destination {
     Store {
@@ -69,6 +108,13 @@ enum Destination {
 }
 
 impl Destination {
+    fn series_timer(&self) -> Option<StageTimer<'_>> {
+        match self {
+            Self::Store { outputs, .. } => outputs.metrics.as_ref().map(|m| m.series()),
+            Self::Memory { .. } => None,
+        }
+    }
+
     fn is_open(&self) -> bool {
         match self {
             Self::Store { outputs, .. } => outputs.active.is_some(),
@@ -278,6 +324,12 @@ impl SamplesWriter {
         Ok(writer)
     }
 
+    pub(crate) fn set_pair_metrics(&mut self, metrics: Arc<PairWriteMetrics>) {
+        if let Destination::Store { outputs, .. } = &mut self.outputs {
+            outputs.metrics = Some(metrics);
+        }
+    }
+
     pub(crate) fn set_upload(&mut self, upload: crate::cache::write_cache::NarthexUpload) {
         if let Destination::Store { outputs, .. } = &mut self.outputs {
             outputs.upload = Some(upload);
@@ -301,6 +353,7 @@ impl SamplesWriter {
                     paths: Vec::new(),
                     committed: false,
                     upload: None,
+                    metrics: None,
                 },
                 parts: Default::default(),
             },
@@ -433,7 +486,7 @@ impl SamplesWriter {
         };
         Ok(NarthexBulkPart::new(MemoryArtifact {
             file_id: self.manifest.file_id,
-            flush_series_index: Default::default(),
+            flush_outputs: Default::default(),
             parts,
             series: series.finish()?,
             blocks,
@@ -565,6 +618,7 @@ impl SamplesWriter {
                 rows /= 2;
             };
             if let Some(index) = index.as_deref_mut() {
+                let _timer = self.outputs.series_timer();
                 let ids = super::SampleIds::new(batch.column(key).as_ref())?;
                 let (times, unit) = timestamp_values(samples.column(0))?;
                 let mut first = offset;
@@ -672,6 +726,7 @@ impl SamplesWriter {
         while row < batch.num_rows() {
             let (id, end) = ids.run(row, batch.num_rows())?;
             if let Some(index) = index.as_deref_mut() {
+                let _timer = self.outputs.series_timer();
                 index
                     .append_samples(id, ids.bytes(row)?, &times.values()[row..end], unit.into())
                     .await?;
@@ -1196,6 +1251,7 @@ mod tests {
                     paths: Vec::new(),
                     committed: false,
                     upload: None,
+                    metrics: None,
                 },
                 parts: Default::default(),
             },

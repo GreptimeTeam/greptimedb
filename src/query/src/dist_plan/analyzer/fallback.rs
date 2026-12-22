@@ -37,7 +37,7 @@ impl TreeNodeRewriter for FallbackPlanRewriter {
         &mut self,
         plan: Self::Node,
     ) -> DfResult<datafusion_common::tree_node::Transformed<Self::Node>> {
-        if matches!(plan, LogicalPlan::TableScan(_)) {
+        if super::is_distributable_scan(&plan) {
             let node = MergeScanLogicalPlan::new(plan, false).into_logical_plan();
             Ok(Transformed::yes(node))
         } else {

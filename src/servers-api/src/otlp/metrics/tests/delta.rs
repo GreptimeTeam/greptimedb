@@ -590,8 +590,8 @@ fn test_shared_schemas_preserve_source_order_and_omissions() {
 }
 
 #[test]
-fn test_reused_sum_layouts_preserve_omitted_and_stale_values() {
-    let points = [false, true, false, true, false]
+fn test_reused_number_layouts_preserve_omitted_and_stale_values() {
+    let points: Vec<_> = [false, true, false, true, false]
         .into_iter()
         .enumerate()
         .map(|(index, stale)| NumberDataPoint {
@@ -605,15 +605,26 @@ fn test_reused_sum_layouts_preserve_omitted_and_stale_values() {
             ..Default::default()
         })
         .collect();
-    let metric = Metric {
-        name: "requests".into(),
-        data: Some(metric::Data::Sum(Sum {
+    for data in [
+        metric::Data::Gauge(Gauge {
+            data_points: points.clone(),
+        }),
+        metric::Data::Sum(Sum {
             data_points: points,
             aggregation_temporality: AggregationTemporality::Delta as i32,
             ..Default::default()
-        })),
-        ..Default::default()
-    };
+        }),
+    ] {
+        let metric = Metric {
+            name: "requests".into(),
+            data: Some(data),
+            ..Default::default()
+        };
+        assert_omitted_and_stale_values(metric);
+    }
+}
+
+fn assert_omitted_and_stale_values(metric: Metric) {
     let prepared =
         prepare_metrics(metrics_request(vec![metric]), &mut OtlpMetricCtx::default()).unwrap();
     assert_eq!(prepared.requests.len(), 2);
@@ -643,6 +654,39 @@ fn test_reused_sum_layouts_preserve_omitted_and_stale_values() {
             };
             assert_eq!(value.to_bits(), PROMETHEUS_STALE_NAN_BITS);
         }
+    }
+}
+
+#[test]
+fn test_summary_no_recorded_value_writes_stale_markers() {
+    let metric = Metric {
+        name: "latency".into(),
+        data: Some(metric::Data::Summary(Summary {
+            data_points: vec![SummaryDataPoint {
+                time_unix_nano: 1_000_000,
+                count: 3,
+                sum: 1.5,
+                quantile_values: vec![ValueAtQuantile {
+                    quantile: 0.5,
+                    value: 0.4,
+                }],
+                flags: DataPointFlags::NoRecordedValueMask as u32,
+                ..Default::default()
+            }],
+        })),
+        ..Default::default()
+    };
+    let conversion =
+        to_grpc_insert_requests(metrics_request(vec![metric]), &mut OtlpMetricCtx::default())
+            .unwrap();
+    for table in ["latency", "latency_count", "latency_sum"] {
+        let rows = table_rows(&conversion.requests, table);
+        let value = column_index(rows, greptime_value());
+        assert_eq!(rows.rows.len(), 1, "{table}");
+        let Some(ValueData::F64Value(value)) = rows.rows[0].values[value].value_data else {
+            panic!("missing value in {table}")
+        };
+        assert_eq!(value.to_bits(), PROMETHEUS_STALE_NAN_BITS, "{table}");
     }
 }
 

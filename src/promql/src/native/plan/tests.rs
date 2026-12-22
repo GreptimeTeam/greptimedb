@@ -24,8 +24,8 @@ use super::{
     AggregateKind, AggregateStage, BoundAggregate, BoundInput, BoundInstant, BoundMap, BoundScalar,
     BoundVectorOp, BoundWindow, Grouping, InstantValue, MapOp, NativeExpr, NativeNode, NativeTree,
     NativeType, ParameterizedOp, aggregate_state_binding, duplicates_canonical_labels,
-    fused_output_tags, isolated_candidate_ranking, leaves_a_drop_to_the_storage_keys,
-    native_node_supported, reads_across_series, unifies_its_own_contributions,
+    fused_output_tags, isolated_candidate_ranking, native_node_supported, reads_across_series,
+    unifies_its_own_contributions,
 };
 use crate::extension_plan::FieldKind;
 use crate::extension_plan::{FusedSeries, FusedSeriesBinding, InputLocality};
@@ -2588,8 +2588,7 @@ fn an_unknown_source_may_alias() {
     ));
 }
 
-/// A name drop is proved only over a single-metric source without `__type__`/`__unit__` tags. The
-/// `NULL`/`''` key pair is deliberately outside the proof.
+/// A name drop is proved only over a single-metric source without `__type__`/`__unit__` tags.
 #[test]
 fn dropping_the_metric_name_is_a_new_source() {
     let out = grid(0, 60_000, 4);
@@ -2654,67 +2653,6 @@ fn dropping_the_metric_name_is_a_new_source() {
         &instant_sample(input_on(Arc::clone(&out)), Arc::clone(&out)),
         &named_scan_tags(),
         &[]
-    ));
-}
-
-/// Counted when the labels prove the drop, no merge sits below it, and `keys_survive` is `false`.
-#[test]
-fn a_drop_the_labels_prove_is_counted_only_when_its_keys_do_not() {
-    let out = grid(0, 60_000, 4);
-    let single = [Some(Arc::<str>::from("some_metric"))];
-    let named = named_scan_tags();
-    // `rate(x[5m])` and `abs(abs(x))` over one metric.
-    for keys in [false, true] {
-        let counted = !keys;
-        assert_eq!(
-            counted,
-            leaves_a_drop_to_the_storage_keys(
-                &NativeTree::try_new(window_fields(input_with_fields(1), Arc::clone(&out), 1))
-                    .unwrap(),
-                &named,
-                &single,
-                keys,
-            ),
-            "`rate(x[5m])` with keys_survive = {keys}"
-        );
-        assert_eq!(
-            counted,
-            leaves_a_drop_to_the_storage_keys(
-                &NativeTree::try_new(map_over(map_over(input_on(Arc::clone(&out))))).unwrap(),
-                &named,
-                &single,
-                keys,
-            ),
-            "`abs(abs(x))` with keys_survive = {keys}"
-        );
-    }
-    assert!(!leaves_a_drop_to_the_storage_keys(
-        &NativeTree::try_new(window_fields(input_with_fields(1), Arc::clone(&out), 1)).unwrap(),
-        &named,
-        &[None],
-        false,
-    ));
-    assert!(!leaves_a_drop_to_the_storage_keys(
-        &NativeTree::try_new(keeping_window_fields(
-            input_with_fields(1),
-            Arc::clone(&out),
-            1
-        ))
-        .unwrap(),
-        &named,
-        &single,
-        false,
-    ));
-    assert!(!leaves_a_drop_to_the_storage_keys(
-        &NativeTree::try_new(window_on(
-            merge_over(input_on(Arc::clone(&out))),
-            Some(Arc::clone(&out)),
-            Arc::clone(&out),
-        ))
-        .unwrap(),
-        &named,
-        &single,
-        false,
     ));
 }
 
@@ -2889,6 +2827,60 @@ fn count_values_reports_its_grouping_and_the_label_it_writes() {
     assert_eq!(
         None,
         fused_output_tags(&counted("", Grouping::By(Arc::new([]))), &source_tags)
+    );
+}
+
+/// The planner reports what the kernel's Prometheus v0.317 `generateGroupingLabels` answers:
+/// `without` drops `__type__` and `__unit__` with the name, for an aggregate and `count_values`
+/// alike; `by` keeps the ones it names.
+#[test]
+fn a_without_grouping_reports_no_metadata_labels() {
+    let out = grid(0, 60_000, 4);
+    let source_tags = vec![
+        ["instance", "job", "__type__", "__unit__", "__name__"]
+            .map(String::from)
+            .to_vec(),
+    ];
+    let input = || Box::new(evaluated_field_input(0, Arc::clone(&out)));
+    let aggregate = |group| NativeNode {
+        expr: NativeExpr::Aggregate {
+            input: input(),
+            op: BoundAggregate {
+                kind: AggregateKind::Sum,
+                group,
+                stage: AggregateStage::Complete,
+                field_kind: FieldKind::Float,
+            },
+        },
+        output: evaluated(fields(1), Arc::clone(&out)),
+    };
+    let count_values = |group| NativeNode {
+        expr: NativeExpr::Vector {
+            input: input(),
+            op: BoundVectorOp::CountValues {
+                label: Arc::from("value"),
+                group,
+            },
+        },
+        output: evaluated(fields(1), Arc::clone(&out)),
+    };
+    let without_instance = || Grouping::Without(Arc::new([Arc::from("instance")]));
+    let tags = |names: &[&str]| Some(names.iter().map(|name| name.to_string()).collect());
+
+    assert_eq!(
+        tags(&["job"]),
+        fused_output_tags(&aggregate(without_instance()), &source_tags)
+    );
+    assert_eq!(
+        tags(&["__type__"]),
+        fused_output_tags(
+            &aggregate(Grouping::By(Arc::new([Arc::from("__type__")]))),
+            &source_tags
+        )
+    );
+    assert_eq!(
+        tags(&["job", "value"]),
+        fused_output_tags(&count_values(without_instance()), &source_tags)
     );
 }
 

@@ -203,6 +203,8 @@ pub struct CompactionContext {
     index_plan: Arc<IndexBuildPlan>,
     index_registry: Arc<IndexRegistry>,
     existing_index_inputs: Option<Arc<HashSet<RegionFileId>>>,
+    /// Narthex samples always rebuild their sidecars from the merged rows.
+    narthex: bool,
 }
 
 impl TryFrom<&CompactionRegion> for CompactionContext {
@@ -213,12 +215,23 @@ impl TryFrom<&CompactionRegion> for CompactionContext {
             &region.engine_config,
             region.plugins.get::<IndexKindProviderRef>(),
         )?;
-        let index_plan = Arc::new(registry.plan(&PlanContext {
-            metadata: &region.region_metadata,
-            index_options: &region.current_version.options.index_options,
-            build_type: IndexBuildType::Compact,
-            existing_indexes: &[],
-        }));
+        // A samples file carries only extension indexes, so the format-agnostic plan would
+        // both add built-in indexes it cannot store and miss the extension plan entirely.
+        let narthex = region.region_options.sst_format == Some(FormatType::Narthex);
+        let index_plan = Arc::new(if narthex {
+            registry.plan_narthex_sample_indexes(
+                &region.region_metadata,
+                &region.current_version.options.index_options,
+                IndexBuildType::Compact,
+            )
+        } else {
+            registry.plan(&PlanContext {
+                metadata: &region.region_metadata,
+                index_options: &region.current_version.options.index_options,
+                build_type: IndexBuildType::Compact,
+                existing_indexes: &[],
+            })
+        });
         Ok(Self {
             region_id: region.region_id,
             region_options: region.region_options.clone(),
@@ -232,6 +245,7 @@ impl TryFrom<&CompactionRegion> for CompactionContext {
             index_plan,
             index_registry: Arc::new(registry),
             existing_index_inputs: None,
+            narthex,
         })
     }
 }
@@ -616,7 +630,7 @@ impl CompactionContext {
         inputs: impl Iterator<Item = &'a FileHandle>,
         cancellation: &CancellationToken,
     ) -> Result<()> {
-        if !self.index_plan.needs_input_reuse() {
+        if !self.index_plan.needs_input_reuse() || self.narthex {
             return Ok(());
         }
         let ids: HashSet<_> = inputs.map(FileHandle::file_id).collect();
@@ -969,7 +983,8 @@ impl DefaultSstMerger {
                 })?
             }
         };
-        let can_merge_inputs = can_reuse_output_inputs(&output, write_opts.max_file_size.is_some())
+        let can_merge_inputs = !context.narthex
+            && can_reuse_output_inputs(&output, write_opts.max_file_size.is_some())
             && output_matches_partition(&output, partition_expr.as_ref())
             && context
                 .existing_index_inputs
@@ -984,7 +999,7 @@ impl DefaultSstMerger {
             output_rows: None,
             plan: context.index_plan.clone(),
             memory_limit: None,
-            inputs: if context.index_plan.needs_input_reuse() {
+            inputs: if !context.narthex && context.index_plan.needs_input_reuse() {
                 output.inputs.clone().into()
             } else {
                 Arc::from([])
@@ -2235,6 +2250,7 @@ mod tests {
                 Default::default(),
             )),
             existing_index_inputs: None,
+            narthex: false,
         };
         region
             .access_layer
