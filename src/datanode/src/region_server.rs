@@ -3830,7 +3830,7 @@ mod tests {
                     assert_matches!(current_engine, CurrentEngine::Engine(_));
                 }),
             },
-            // RegionChange::Deregister
+            // RegionChange::Close and RegionChange::Drop
             CurrentEngineTest {
                 region_id,
                 current_region_status: None,
@@ -3869,7 +3869,7 @@ mod tests {
             },
             CurrentEngineTest {
                 region_id,
-                current_region_status: Some(RegionEngineWithStatus::Deregistering(engine.clone())),
+                current_region_status: Some(RegionEngineWithStatus::Registering(engine.clone())),
                 region_change: RegionChange::Drop,
                 assert: Box::new(|result| {
                     let err = result.unwrap_err();
@@ -5126,7 +5126,7 @@ mod tests {
                 (wal, mito, metric, server)
             };
             // Holds the first drop at the upload of its metadata delete, checks that a retry is
-            // busy, then crashes the datanode or lets the upload run, and returns the first drop.
+            // busy, then crashes the WAL or lets the upload run, and returns the first drop.
             let first_drop = async |wal: &ObjectStoreLogStore, server: &RegionServer, crash| {
                 wal.hold_creates();
                 let first = tokio::spawn({
@@ -5169,7 +5169,7 @@ mod tests {
                 .handle_request(logical, RegionRequest::Create(create))
                 .await
                 .unwrap();
-            // The datanode crashes before the delete is written, so the first drop fails.
+            // The WAL crashes before the delete is written, so the first drop fails.
             let first = first_drop(&wal, &server, true).await;
             assert!(first.is_err(), "{ack_mode:?}: {first:?}");
             mito.stop().await.unwrap();
@@ -5179,6 +5179,8 @@ mod tests {
             assert_eq!(vec![logical], metric.loaded_logical_regions(physical));
             let first = first_drop(&wal, &server, false).await;
             assert_eq!(0, first.unwrap().affected_rows);
+            assert!(metric.loaded_logical_regions(physical).is_empty());
+            assert!(!server.inner.region_map.contains_key(&logical));
             let retry = server.handle_request(logical, drop_request()).await;
             assert_eq!(0, retry.unwrap().affected_rows);
             mito.stop().await.unwrap();
