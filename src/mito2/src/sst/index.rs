@@ -208,7 +208,7 @@ impl CompletedEntry {
 }
 
 /// Completed indexes and skipped targets published together for one SST.
-/// A rebuild that only records skips produces no Puffin file.
+/// Output that only records skips has no Puffin file.
 #[derive(Debug, Clone, Default)]
 pub struct IndexOutput {
     /// Size of the file.
@@ -1299,12 +1299,22 @@ impl IndexBuildTask {
                 region_id: self.region_id,
             });
         }
-        if output.file_size == 0 {
-            return Ok(ControlFlow::Break(self.aborted("No index was created")));
-        }
         // Publish this rebuild's skips alongside the built indexes so the manifest
         // replaces both parts of the previous generation together.
         output.json_path_index_skips.extend(json_path_index_skips);
+        if output.file_size == 0 {
+            if output.json_path_index_skips.is_empty() {
+                return Ok(ControlFlow::Break(self.aborted("No index was created")));
+            }
+            let source = &self.source.file_meta;
+            if !source.exists_index()
+                && source.json_path_index_skips == output.json_path_index_skips
+            {
+                return Ok(ControlFlow::Break(
+                    self.aborted("Index is already up to date"),
+                ));
+            }
+        }
         Ok(ControlFlow::Continue((indexer, output)))
     }
 
@@ -3404,6 +3414,16 @@ mod tests {
         let output = indexer.finish().await;
         assert!(indexer.check_success().is_ok());
         assert!(output.entries.is_empty());
+        // No Puffin file is written when every target is skipped.
+        assert_eq!(output.file_size, 0);
+        assert_eq!(
+            output.json_path_index_skips,
+            vec![JsonPathIndexSkip {
+                column_id: 4,
+                path: Vec::new(),
+                index_type: IndexType::FulltextIndex,
+            }]
+        );
         assert_eq!(
             indexer.skipped,
             vec![(kind::IndexKind::Fulltext, IndexTarget::ColumnId(4))]

@@ -4271,8 +4271,8 @@ async fn test_async_flush_without_sketch_provider_builds_builtin_indexes() {
 }
 
 /// A native full-text target skipped for exceeding the native index limits is
-/// recorded through flush, compaction, and async rebuilds, so a manual build
-/// treats the file as complete instead of rebuilding it.
+/// recorded through flush, compaction, and async rebuilds without a Puffin file,
+/// so a manual build treats the file as complete instead of rebuilding it.
 #[rstest::rstest]
 #[case::sync(IndexBuildMode::Sync)]
 #[case::async_build(IndexBuildMode::Async)]
@@ -4286,6 +4286,10 @@ async fn test_manual_build_accepts_skipped_native_fulltext_target(
     let engine = env.create_engine(config).await;
     let region_id = RegionId::new(1, 1);
     let mut request = CreateRequestBuilder::new().build_with_index();
+    // The full-text target is the only index, so files have no Puffin file.
+    request.column_metadatas[0]
+        .column_schema
+        .set_inverted_index(false);
     request.column_metadatas[1].column_schema =
         ColumnSchema::new("field_0", ConcreteDataType::string_datatype(), true);
     request.column_metadatas[1]
@@ -4333,9 +4337,9 @@ async fn test_manual_build_accepts_skipped_native_fulltext_target(
                 loop {
                     let files = region.all_manifest_files().await.0;
                     if files.len() == num_files
-                        && files.iter().all(|file| {
-                            file.index_file_size > 0 && file.json_path_index_skips == [skip.clone()]
-                        })
+                        && files
+                            .iter()
+                            .all(|file| file.json_path_index_skips == [skip.clone()])
                     {
                         return files;
                     }
@@ -4361,11 +4365,8 @@ async fn test_manual_build_accepts_skipped_native_fulltext_target(
         .await
         .unwrap();
     let files = wait_for_skips(1).await;
-    assert!(
-        !files[0]
-            .available_indexes
-            .contains(&IndexType::FulltextIndex)
-    );
+    assert!(files[0].available_indexes.is_empty());
+    assert_eq!(files[0].index_file_size, 0);
 
     engine
         .handle_request(
