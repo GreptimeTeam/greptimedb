@@ -34,7 +34,6 @@ use crate::error::{OpenDalSnafu, Result};
 use crate::region::{MitoRegionRef, RegionLeaderState, RegionMapRef};
 use crate::request::{DdlRequest, OptionOutputTx};
 use crate::sst::index::intermediate::IntermediateManager;
-use crate::sst::location::is_canonical_puffin_path;
 use crate::worker::{DROPPING_MARKER_FILE, RegionWorkerLoop};
 
 const GC_TASK_INTERVAL_SEC: u64 = 5 * 60; // 5 minutes
@@ -427,7 +426,7 @@ pub(crate) async fn remove_region_dir_once(
         if !force
             && (file.path().ends_with(".parquet")
                 || crate::sst::location::parse_narthex_file_id(file.path()).is_some()
-                || is_canonical_puffin_path(region_path, file.path()))
+                || crate::sst::location::is_canonical_puffin_path(region_path, file.path()))
         {
             // Readers may still pin parquet SSTs, narthex objects, or Puffin indexes.
             has_sst_file = true;

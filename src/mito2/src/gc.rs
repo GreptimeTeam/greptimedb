@@ -679,7 +679,12 @@ impl LocalGcWorker {
             false
         } else {
             let pending = self
-                .delete_files(region_id, &deletable_files, &narthex_parts)
+                .delete_files(
+                    region_id,
+                    &deletable_files,
+                    &narthex_parts,
+                    is_region_dropped,
+                )
                 .await?;
             if pending {
                 info!(
@@ -785,7 +790,8 @@ impl LocalGcWorker {
         })
     }
 
-    /// Whether `region_dir` holds a Parquet or narthex object that a full listing judges.
+    /// Whether `region_dir` holds a Parquet file, a narthex object, or a canonical
+    /// Puffin index object that a full listing judges.
     async fn has_listed_sst_object(&self, region_dir: &str) -> Result<bool> {
         let mut lister = self
             .access_layer
@@ -829,6 +835,7 @@ impl LocalGcWorker {
         region_id: RegionId,
         removed_files: &[RemovedFile],
         narthex_parts: &NarthexParts,
+        is_region_dropped: bool,
     ) -> Result<bool> {
         let mut index_ids = vec![];
         let file_pairs = removed_files
@@ -847,11 +854,7 @@ impl LocalGcWorker {
         if !file_pairs.is_empty() {
             // A dropped region's Parquet files are judged independently of their
             // indexes; only explicitly eligible index entries are deleted below.
-            if self
-                .regions
-                .get(&region_id)
-                .is_some_and(|region| region.is_none())
-            {
+            if is_region_dropped {
                 delete_parquet_files(
                     region_id,
                     &file_pairs,
@@ -1295,17 +1298,16 @@ impl LocalGcWorker {
             };
             // Deletion reconstructs the canonical path from these values, so only a
             // listed canonical object may authorize it.
-            let (canonical_parent, canonical_name) = match file_type {
-                SstObjectType::Parquet => (
-                    region_dir.trim_start_matches('/'),
-                    location::sst_file_name(file_id),
-                ),
-                SstObjectType::Puffin(version) => (
-                    index_dir.trim_start_matches('/'),
-                    location::index_file_name(file_id, version),
-                ),
+            let canonical = match file_type {
+                SstObjectType::Parquet => {
+                    parent == Some(region_dir.trim_start_matches('/'))
+                        && entry.name() == location::sst_file_name(file_id)
+                }
+                SstObjectType::Puffin(_) => {
+                    location::is_canonical_puffin_path(&region_dir, entry.path())
+                }
             };
-            if parent != Some(canonical_parent) || entry.name() != canonical_name {
+            if !canonical {
                 debug!(
                     "gc: {} is not the canonical path of SST object {}, leaving it alone",
                     entry.path(),
