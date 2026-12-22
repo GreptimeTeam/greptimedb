@@ -30,7 +30,6 @@ use crate::error::{self, Result};
 pub const MAX_METRICS_NUM: usize = 1024;
 
 /// Create a DataFrame from promql `__name__` matchers.
-/// `limit` bounds the returned metric names; `None` returns every match.
 /// # Panics
 ///  Panic when the machers contains `MatchOp::Equal`.
 #[tracing::instrument(skip_all)]

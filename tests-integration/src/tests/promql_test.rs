@@ -16369,7 +16369,7 @@ async fn native_promql_columnar_config_preserves_parquet_raw_scan() {
 }
 
 /// The positive counterpart of the test above: a sparse physical metric table whose series
-/// index is published in the columnar format fuses a `Float64` selector and matches a flat control.
+/// index is published in the columnar format fuses a `Float64` selector.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_columnar_fused_series_matches_legacy() {
     common_telemetry::init_default_ut_logging();
@@ -16466,7 +16466,6 @@ async fn native_promql_columnar_fused_series_matches_legacy() {
         })
         .sum::<usize>();
     assert_eq!(output_values, 2, "both series must report one value");
-    // The legacy route answers the same rows from a real flat table without fusing.
     execute_all(
         &instance,
         &format!(
@@ -16548,7 +16547,6 @@ async fn native_promql_columnar_memtable_float64_matches_legacy(#[case] flush_fi
         (120_000, "b".to_string(), 80.0),
     ];
     let sql = format!("TQL EVAL (120, 120, '1m') sum_over_time({TABLE}[2m])");
-    // The fused route answers the rows still in memory, with or without a preceding indexed SST.
     observer.clear();
     let native_rows = native_result_rows(native_tql_output(&instance, &sql, true).await).await;
     // Drained first, so the counter below describes execution, not planning; `take` requires the
@@ -22387,8 +22385,6 @@ async fn narthex_native_histograms_match_parquet() {
         let flat = tables[1].0;
         let metrics = tables.iter().map(|(metric, _)| *metric).collect::<Vec<_>>();
         // The aggregates over histograms run on the existing route only: the native planner
-        // fails to plan their split state, whatever the storage. The existing route answers
-        // the flat table; Narthex answers only on the native route.
         for (query, supports_native) in [
             ("histogram_quantile(0.9, rate({m}[5m]))", true),
             ("histogram_count(rate({m}[5m]))", true),
@@ -22407,24 +22403,6 @@ async fn narthex_native_histograms_match_parquet() {
             if !supports_native {
                 continue;
             }
-            let flat_analyze = native_tql_output(
-                instance,
-                &format!("TQL ANALYZE (0, 600, '60s') {flat_query}"),
-                true,
-            )
-            .await;
-            assert!(
-                native_output_text(flat_analyze)
-                    .await
-                    .contains("FusedSeriesExec"),
-                "{stage}: {flat_sql} did not run natively"
-            );
-            let native_flat =
-                float_answer_rows(native_tql_output(instance, &flat_sql, true).await).await;
-            assert!(
-                !native_flat.is_empty(),
-                "{stage}: {flat_sql} answered nothing natively"
-            );
             for metric in &metrics {
                 if *metric == flat {
                     continue;
@@ -22444,10 +22422,10 @@ async fn narthex_native_histograms_match_parquet() {
                     "{stage}: {sql} did not run natively"
                 );
                 let output = native_tql_output(instance, &sql, true).await;
-                let answer = float_answer_rows(output).await;
                 assert_eq!(
-                    answer, native_flat,
-                    "{stage}: {query} differs from Native Flat"
+                    float_answer_rows(output).await,
+                    legacy,
+                    "{stage}: {query} differs from flat"
                 );
             }
         }
@@ -23219,9 +23197,7 @@ fn merge_scan_region_counts(plan: &Arc<dyn ExecutionPlan>) -> Vec<usize> {
     counts
 }
 
-/// Holds SQL and native plans over one unpartitioned Narthex table and a legacy plan over the
-/// same rows in a flat table, splits the Narthex table by series identity and the flat table by
-/// value through the repartition DDL, and checks every held plan is refused as `RequestOutdated`
+/// Holds SQL, legacy and native plans over a Narthex table and flat rows across repartition,
 /// while fresh SQL and native plans answer both regions.
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_narthex_repartition_rejects_stale_plans() {

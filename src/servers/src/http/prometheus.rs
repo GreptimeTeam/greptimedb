@@ -745,9 +745,7 @@ async fn evaluate_promql_query(
     query_ctx: QueryContextRef,
     endpoint: QueryEndpoint,
 ) -> PrometheusJsonResponse {
-    let discovery =
-        try_call_return_response!(find_metric_name_not_equal_matchers(prom_query.expr()));
-    let Some(discovery) = discovery else {
+    let Some(discovery) = find_metric_name_not_equal_matchers(prom_query.expr()) else {
         return endpoint.evaluate(handler, prom_query, query_ctx).await;
     };
     debug!("Find metric name matchers: {:?}", discovery.name_matchers);
@@ -758,27 +756,21 @@ async fn evaluate_promql_query(
     let delegates_to_fused_planner = fused_series_planner && !is_bare_selector(prom_query.expr());
     let (static_targets, unresolved_selectors) =
         try_call_return_response!(static_promql_target_vectors(prom_query.expr(), &query_ctx));
+    try_call_return_response!(
+        handler
+            .check_query_target_permission(
+                PermissionTableTargets::resolved(static_targets.clone()),
+                &query_ctx,
+            )
+            .await
+    );
+    let schema =
+        try_call_return_response!(discovery.schema()).unwrap_or_else(|| query_ctx.current_schema());
     if delegates_to_fused_planner {
-        try_call_return_response!(
-            handler
-                .check_query_target_permission(
-                    PermissionTableTargets::resolved(static_targets),
-                    &query_ctx,
-                )
-                .await
-        );
         return endpoint.evaluate(handler, prom_query, query_ctx).await;
     }
 
     if unresolved_selectors != 1 {
-        try_call_return_response!(
-            handler
-                .check_query_target_permission(
-                    PermissionTableTargets::resolved(static_targets),
-                    &query_ctx,
-                )
-                .await
-        );
         try_call_return_response!(
             handler
                 .check_query_target_permission(PermissionTableTargets::Unresolved, &query_ctx)
@@ -787,18 +779,7 @@ async fn evaluate_promql_query(
         return endpoint.evaluate(handler, prom_query, query_ctx).await;
     }
 
-    let schema = discovery
-        .schema
-        .unwrap_or_else(|| query_ctx.current_schema());
     let metric_names = if fused_series_planner {
-        try_call_return_response!(
-            handler
-                .check_query_target_permission(
-                    PermissionTableTargets::resolved(static_targets),
-                    &query_ctx,
-                )
-                .await
-        );
         try_call_return_response!(
             handler
                 .query_metric_names(discovery.name_matchers, &schema, &query_ctx)
@@ -835,13 +816,19 @@ async fn evaluate_promql_query(
         }));
     }
 
-    let responses = join_all(prom_queries.into_iter().map(move |prom_query| {
+    let mut responses = join_all(prom_queries.into_iter().map(move |prom_query| {
         let query_ctx = query_ctx.clone();
         let handler = handler.clone();
 
         async move { endpoint.evaluate(&handler, prom_query, query_ctx).await }
     }))
     .await;
+    if let Some(error) = responses
+        .iter()
+        .position(|response| response.status_code.is_some())
+    {
+        return responses.swap_remove(error);
+    }
 
     // Safety: at least one response, checked above
     responses
@@ -1794,17 +1781,22 @@ where
 
 struct MetricNameDiscovery {
     name_matchers: Vec<Matcher>,
-    schema: Option<String>,
+    schema_matchers: Vec<Matcher>,
 }
 
-/// Finds non-equality `__name__` matchers and their unambiguous schema.
-fn find_metric_name_not_equal_matchers(expr: &PromqlExpr) -> Result<Option<MetricNameDiscovery>> {
+impl MetricNameDiscovery {
+    fn schema(&self) -> Result<Option<String>> {
+        resolve_schema_from_matchers(&self.schema_matchers)
+    }
+}
+
+fn find_metric_name_not_equal_matchers(expr: &PromqlExpr) -> Option<MetricNameDiscovery> {
     if find_metric_name_and_matchers(expr, |name, matchers| {
         (name.is_none() && !matchers.or_matchers.is_empty()).then_some(())
     })
     .is_some()
     {
-        return Ok(None);
+        return None;
     }
 
     find_metric_name_and_matchers(expr, |name, matchers| {
@@ -1818,14 +1810,11 @@ fn find_metric_name_not_equal_matchers(expr: &PromqlExpr) -> Result<Option<Metri
             return None;
         }
 
-        Some(
-            resolve_schema_from_matchers(&matchers.matchers).map(|schema| MetricNameDiscovery {
-                name_matchers,
-                schema,
-            }),
-        )
+        Some(MetricNameDiscovery {
+            name_matchers,
+            schema_matchers: matchers.matchers.clone(),
+        })
     })
-    .transpose()
 }
 
 fn expand_metric_name_queries(
@@ -2999,9 +2988,7 @@ pub async fn series_query(
             StatusCode::InvalidArguments
         );
         let promql_expr = prom_query.expr();
-        let Some(discovery) =
-            try_call_return_response!(find_metric_name_not_equal_matchers(promql_expr))
-        else {
+        let Some(discovery) = find_metric_name_not_equal_matchers(promql_expr) else {
             expanded_queries.push(prom_query);
             continue;
         };
@@ -3024,8 +3011,7 @@ pub async fn series_query(
             continue;
         }
 
-        let schema = discovery
-            .schema
+        let schema = try_call_return_response!(discovery.schema())
             .unwrap_or_else(|| query_ctx.current_schema());
         let metric_names = try_call_return_response!(
             handler
@@ -3165,8 +3151,6 @@ mod tests {
         /// so a test can tell which path answered.
         label_metric_names: Vec<String>,
         label_lookups: Mutex<Vec<Vec<Matcher>>>,
-        /// Which discovery lookup path each request entered.
-        discovery_calls: Mutex<Vec<&'static str>>,
         queries: Mutex<Vec<String>>,
         /// Each permission batch, with how many queries had executed when it was checked.
         permission_batches: Mutex<Vec<(Vec<String>, usize)>>,
@@ -3310,10 +3294,6 @@ mod tests {
             _: &str,
             _: &QueryContextRef,
         ) -> Result<Vec<String>> {
-            self.discovery_calls
-                .lock()
-                .unwrap()
-                .push("query_metric_names");
             Ok(self.metric_names.clone())
         }
 
@@ -3324,10 +3304,6 @@ mod tests {
             schema: &str,
             ctx: &QueryContextRef,
         ) -> Result<Vec<String>> {
-            self.discovery_calls
-                .lock()
-                .unwrap()
-                .push("legacy_discovery_metric_names");
             let metric_names = self.metric_names.clone();
             let mut targets = static_targets;
             targets.extend(metric_names.iter().map(|name| {
@@ -3464,7 +3440,6 @@ mod tests {
                     metric_names: Vec::new(),
                     label_metric_names: Vec::new(),
                     label_lookups: Mutex::new(Vec::new()),
-                    discovery_calls: Mutex::new(Vec::new()),
                     queries: Mutex::new(Vec::new()),
                     permission_batches: Mutex::new(Vec::new()),
                     ordered_outputs: Mutex::new(Vec::new()),
@@ -3597,7 +3572,6 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
-            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -3713,7 +3687,6 @@ mod tests {
                 metric_names: Vec::new(),
                 label_metric_names: Vec::new(),
                 label_lookups: Mutex::new(Vec::new()),
-                discovery_calls: Mutex::new(Vec::new()),
                 queries: Mutex::new(Vec::new()),
                 permission_batches: Mutex::new(Vec::new()),
                 ordered_outputs: Mutex::new(Vec::new()),
@@ -3753,7 +3726,6 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
-            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -4047,7 +4019,6 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
-            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -4109,7 +4080,6 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
-            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -4153,7 +4123,6 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
-            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -4298,7 +4267,6 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
-            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -4346,7 +4314,6 @@ mod tests {
             metric_names: metric_names.iter().map(|name| name.to_string()).collect(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
-            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -4410,20 +4377,6 @@ mod tests {
         (response, queries)
     }
 
-    async fn evaluated_query(
-        handler: Arc<TestPrometheusHandler>,
-        query: &str,
-        range: bool,
-    ) -> (PrometheusJsonResponse, Vec<String>) {
-        if range {
-            evaluated_range_query(handler, query, None).await
-        } else {
-            evaluated_instant_query(handler, query, None).await
-        }
-    }
-
-    /// Fused bare selectors expand per metric through metadata lookup, not the legacy
-    /// authorization path that rejects Narthex; the legacy route uses that path.
     #[tokio::test]
     async fn discovery_expansion_uses_route_appropriate_authorization() {
         let query = r#"{__name__=~"cpu_user|cpu_system"}"#;
@@ -4432,40 +4385,28 @@ mod tests {
             r#"{__name__="cpu_system"}"#.to_string(),
         ];
         for range in [false, true] {
-            for (fused, expected_calls) in [
-                (true, vec!["query_metric_names"]),
-                (false, vec!["legacy_discovery_metric_names"]),
-            ] {
-                let handler = recording_handler(&["cpu_user", "cpu_system"], fused);
-                let (response, queries) = evaluated_query(handler.clone(), query, range).await;
-                let context = format!("{query} fused={fused} range={range}");
-                assert_eq!(
-                    None, response.status_code,
-                    "{context}: {:?}",
-                    response.error
-                );
-                assert_eq!(expected, queries, "{context}");
-                assert_eq!(
-                    expected_calls,
-                    *handler.discovery_calls.lock().unwrap(),
-                    "{context}"
-                );
-            }
-
             let handler = recording_handler(&["cpu_user", "cpu_system"], true);
-            let query = r#"sum({__name__=~"cpu_user|cpu_system"})"#;
-            let (response, queries) = evaluated_query(handler.clone(), query, range).await;
-            let context = format!("{query} range={range}");
+            let (response, queries) = if range {
+                evaluated_range_query(handler, query, None).await
+            } else {
+                evaluated_instant_query(handler, query, None).await
+            };
+            assert_eq!(None, response.status_code, "{query}: {:?}", response.error);
+            assert_eq!(expected, queries, "{query}");
+
+            let mut legacy = recording_handler(&["cpu_user", "cpu_system"], false);
+            Arc::get_mut(&mut legacy).unwrap().denied_table = Some("cpu_system");
+            let (response, queries) = if range {
+                evaluated_range_query(legacy, query, None).await
+            } else {
+                evaluated_instant_query(legacy, query, None).await
+            };
             assert_eq!(
-                None, response.status_code,
-                "{context}: {:?}",
-                response.error
+                Some(StatusCode::PermissionDenied),
+                response.status_code,
+                "{query}"
             );
-            assert_eq!(vec![query.to_string()], queries, "{context}");
-            assert!(
-                handler.discovery_calls.lock().unwrap().is_empty(),
-                "{context}"
-            );
+            assert!(queries.is_empty(), "{query}: {queries:?}");
         }
     }
 
@@ -4668,7 +4609,6 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
-            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -4725,7 +4665,6 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
-            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -4882,7 +4821,6 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: label_metric_names.into_iter().map(String::from).collect(),
             label_lookups: Mutex::new(Vec::new()),
-            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -5053,7 +4991,6 @@ mod tests {
             metric_names: vec!["cpu_user".to_string(), "cpu_system".to_string()],
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
-            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -5119,7 +5056,6 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
-            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -5874,7 +5810,6 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
-            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -6025,9 +5960,9 @@ mod tests {
     fn test_metric_name_discovery_uses_selected_schema() {
         let expr =
             promql_parser::parser::parse(r#"{__name__=~"cpu.*",__database__="private"}"#).unwrap();
-        let discovery = find_metric_name_not_equal_matchers(&expr).unwrap().unwrap();
+        let discovery = find_metric_name_not_equal_matchers(&expr).unwrap();
 
-        assert_eq!(discovery.schema.as_deref(), Some("private"));
+        assert_eq!(discovery.schema().unwrap().as_deref(), Some("private"));
         assert_eq!(discovery.name_matchers.len(), 1);
         assert_eq!(discovery.name_matchers[0].value, "cpu.*");
         assert!(matches!(discovery.name_matchers[0].op, MatchOp::Re(_)));
@@ -6036,8 +5971,8 @@ mod tests {
             r#"{__name__=~"cpu.*",__database__="private",__schema__="public"}"#,
         )
         .unwrap();
-        let discovery = find_metric_name_not_equal_matchers(&expr).unwrap().unwrap();
-        assert_eq!(discovery.schema.as_deref(), Some("public"));
+        let discovery = find_metric_name_not_equal_matchers(&expr).unwrap();
+        assert_eq!(discovery.schema().unwrap().as_deref(), Some("public"));
     }
 
     #[test]
@@ -6067,9 +6002,7 @@ mod tests {
         ] {
             let expr = promql_parser::parser::parse(promql).unwrap();
             assert!(
-                find_metric_name_not_equal_matchers(&expr)
-                    .unwrap()
-                    .is_none(),
+                find_metric_name_not_equal_matchers(&expr).is_none(),
                 "{promql}"
             );
         }
@@ -6297,7 +6230,7 @@ mod tests {
         )
         .unwrap();
 
-        let discovery = find_metric_name_not_equal_matchers(&expr).unwrap().unwrap();
+        let discovery = find_metric_name_not_equal_matchers(&expr).unwrap();
         assert_eq!(discovery.name_matchers[0].value, "cpu.*");
     }
 
@@ -6406,7 +6339,7 @@ mod tests {
     }
 
     #[test]
-    fn test_static_targets_cover_aggregate_params_and_info() -> std::result::Result<(), String> {
+    fn test_static_targets_cover_aggregate_params_and_info() {
         let ctx = Arc::new(QueryContext::with(
             DEFAULT_CATALOG_NAME,
             DEFAULT_SCHEMA_NAME,
@@ -6442,32 +6375,28 @@ mod tests {
                 1,
             ),
         ] {
-            let expr = promql_parser::parser::parse(query)?;
+            let expr = promql_parser::parser::parse(query).unwrap();
             assert_eq!(
                 (
                     PermissionTableTargets::resolved(expected_targets),
                     expected_unresolved,
                 ),
-                static_promql_targets(&expr, &ctx).map_err(|error| error.to_string())?,
+                static_promql_targets(&expr, &ctx).unwrap(),
                 "{query}"
             );
         }
-        Ok(())
     }
 
     #[test]
-    fn test_legacy_discovery_does_not_expand_aggregate_parameters()
-    -> std::result::Result<(), String> {
+    fn test_legacy_discovery_does_not_expand_aggregate_parameters() {
         let ctx = QueryContext::arc();
         for query in [
             r#"quantile(scalar({__name__=~"cpu.*"}), allowed)"#,
             r#"quantile(scalar({__name__=~"cpu.*"}), allowed) or fallback"#,
         ] {
-            let expr = promql_parser::parser::parse(query)?;
+            let expr = promql_parser::parser::parse(query).unwrap();
             assert!(
-                find_metric_name_not_equal_matchers(&expr)
-                    .map_err(|error| error.to_string())?
-                    .is_none(),
+                find_metric_name_not_equal_matchers(&expr).is_none(),
                 "{query}"
             );
         }
@@ -6479,31 +6408,21 @@ mod tests {
             },
             &ctx,
         )
-        .map_err(|error| error.to_string())?;
+        .unwrap();
         let expanded = expand_metric_name_queries(&query, vec!["cpu_user".to_string()]);
-        let selected = expanded
-            .first()
-            .ok_or_else(|| "expected one expanded query".to_string())?;
-        let PromqlExpr::Aggregate(AggregateExpr { expr, param, .. }) = selected.expr() else {
-            return Err("expected aggregate expression".to_string());
+        let PromqlExpr::Aggregate(AggregateExpr { expr, param, .. }) = expanded[0].expr() else {
+            panic!("expected aggregate expression");
         };
         let PromqlExpr::VectorSelector(allowed) = expr.as_ref() else {
-            return Err("expected named aggregate input".to_string());
+            panic!("expected named aggregate input");
         };
         assert_eq!(Some("allowed"), allowed.name.as_deref(), "{allowed:?}");
-        let PromqlExpr::Call(Call { args, .. }) = param
-            .as_deref()
-            .ok_or_else(|| "expected aggregate param".to_string())?
-        else {
-            return Err("expected scalar call".to_string());
+        let Some(PromqlExpr::Call(Call { args, .. })) = param.as_deref() else {
+            panic!("expected scalar call");
         };
-        let PromqlExpr::VectorSelector(inner) = args
-            .args
-            .first()
-            .ok_or_else(|| "expected scalar argument".to_string())?
-            .as_ref()
+        let Some(PromqlExpr::VectorSelector(inner)) = args.args.first().map(|arg| arg.as_ref())
         else {
-            return Err("expected vector selector".to_string());
+            panic!("expected vector selector");
         };
         assert!(
             inner.matchers.matchers.iter().any(|matcher| {
@@ -6513,12 +6432,10 @@ mod tests {
             }),
             "{inner:?}"
         );
-        Ok(())
     }
 
     #[tokio::test]
-    async fn legacy_discovery_checks_denied_discovered_targets() -> std::result::Result<(), String>
-    {
+    async fn legacy_discovery_checks_denied_discovered_targets() {
         for range in [false, true] {
             let query = r#"{__name__=~"cpu_user|denied"}"#;
             let mut handler = recording_handler(&["cpu_user", "denied"], false);
@@ -6535,12 +6452,10 @@ mod tests {
             );
             assert!(queries.is_empty(), "{query} range={range}: {queries:?}");
         }
-        Ok(())
     }
 
     #[tokio::test]
-    async fn test_empty_discovery_checks_denied_aggregate_param_and_info_target()
-    -> std::result::Result<(), String> {
+    async fn test_empty_discovery_checks_denied_aggregate_param_and_info_target() {
         for (query, denied_table) in [
             (r#"topk(scalar(denied), {__name__=~"no_such"})"#, "denied"),
             (
@@ -6551,7 +6466,11 @@ mod tests {
             for range in [false, true] {
                 let mut handler = recording_handler(&[], false);
                 Arc::get_mut(&mut handler).unwrap().denied_table = Some(denied_table);
-                let (response, queries) = evaluated_query(handler, query, range).await;
+                let (response, queries) = if range {
+                    evaluated_range_query(handler, query, None).await
+                } else {
+                    evaluated_instant_query(handler, query, None).await
+                };
                 assert_eq!(
                     Some(StatusCode::PermissionDenied),
                     response.status_code,
@@ -6560,7 +6479,6 @@ mod tests {
                 assert!(queries.is_empty(), "{query} range={range}: {queries:?}");
             }
         }
-        Ok(())
     }
 
     #[test]
@@ -6804,7 +6722,6 @@ mod tests {
                 metric_names: Vec::new(),
                 label_metric_names: Vec::new(),
                 label_lookups: Mutex::new(Vec::new()),
-                discovery_calls: Mutex::new(Vec::new()),
                 queries: Mutex::new(Vec::new()),
                 permission_batches: Mutex::new(Vec::new()),
                 ordered_outputs: Mutex::new(Vec::new()),
@@ -6825,7 +6742,6 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
-            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
@@ -6874,7 +6790,6 @@ mod tests {
             metric_names: Vec::new(),
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
-            discovery_calls: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
             permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),

@@ -4205,9 +4205,6 @@ pub async fn test_prom_http_api(store_type: StorageType) {
     let expected = "{\"status\":\"error\",\"error\":\"invalid promql query\",\"errorType\":\"InvalidArguments\"}";
     assert_eq!(expected, data);
 
-    // A request that explicitly selects the Legacy route still expands a `__name__`
-    // matcher into one query per discovered metric. `demo.*` mixes physical tables
-    // whose time units disagree, which the whole-statement native route refuses.
     let res = client
         .post("/v1/prometheus/api/v1/query_range?query=count by(__name__)({__name__=~'demo.*'})&start=1&end=100&step=5")
         .header("x-greptime-hints", "query.experimental_native_promql=false")
@@ -9970,164 +9967,107 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
     }
     route.take_promql_executions();
 
-    // Without `experimental_narthex`, a Narthex statement plans natively on its
-    // own; an explicit `false` rejects the Narthex-backed table.
     let narthex_error = "Legacy PromQL cannot query Narthex-backed table `nx_metric`; use Native PromQL with experimental_narthex=true";
-    let (status, body) = get(&client, labels_path).await;
-    let plan = route.take_plan();
-    assert_eq!(StatusCode::OK, status, "{labels_path}: {body}");
-    assert_eq!(labels, body);
-    assert!(
-        executes_fused_series(&plan),
-        "labels GET did not run on the fused route"
-    );
-    let (status, body) = get(&client, series_path).await;
-    let plan = route.take_plan();
-    assert_eq!(StatusCode::OK, status, "{series_path}: {body}");
-    assert_eq!(all_series, series_of(&body), "{series_path}: {body}");
-    assert!(
-        executes_fused_series(&plan),
-        "series GET did not run on the fused route"
-    );
-    for path in [
-        format!("{labels_path}&experimental_narthex=false"),
-        format!("{series_path}&experimental_narthex=false"),
-    ] {
-        let (status, body) = get(&client, &path).await;
+    let assert_legacy_error = |body: &str, error_type: Option<&str>| {
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(Some("error"), body["status"].as_str(), "{body}");
+        if let Some(error_type) = error_type {
+            assert_eq!(Some(error_type), body["errorType"].as_str(), "{body}");
+        }
+        assert_eq!(Some(narthex_error), body["error"].as_str(), "{body}");
+    };
+    for path in [labels_path, series_path] {
+        let (status, body) = get(&client, path).await;
+        let plan = route.take_plan();
+        assert_eq!(StatusCode::OK, status, "{path}: {body}");
+        if path == labels_path {
+            assert_eq!(labels, body, "{path}: {body}");
+        } else {
+            assert_eq!(all_series, series_of(&body), "{path}: {body}");
+        }
+        assert!(executes_fused_series(&plan), "{path}: not fused");
+        let (status, body) = get(&client, &format!("{path}&experimental_narthex=false")).await;
         assert_eq!(StatusCode::BAD_REQUEST, status, "{path}: {body}");
-        let body: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(Some("error"), body["status"].as_str(), "{path}: {body}");
-        assert_eq!(
-            Some(narthex_error),
-            body["error"].as_str(),
-            "{path}: {body}"
-        );
+        assert_legacy_error(&body, None);
     }
 
-    // Ordinary PromQL uses the same routing.
     let path = r#"/v1/prometheus/api/v1/query?query=nx_metric{pod="pod_a"}&time=1"#;
     let (status, body) = get(&client, path).await;
     let plan = route.take_plan();
     assert_eq!(StatusCode::OK, status, "{path}: {body}");
-    assert!(
-        executes_fused_series(&plan),
-        "{path}: did not run on the fused route"
-    );
+    assert!(executes_fused_series(&plan), "{path}: not fused");
     let path = format!("{path}&experimental_narthex=false");
     let (status, body) = get(&client, &path).await;
     assert_eq!(StatusCode::BAD_REQUEST, status, "{path}: {body}");
-    let body: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(
-        Some(narthex_error),
-        body["error"].as_str(),
-        "{path}: {body}"
-    );
+    assert_legacy_error(&body, None);
 
-    // Discovery over Narthex tables is planned whole on the default route.
     let discovery_sum = encode(r#"sum({__name__=~"nx_.*"})"#);
     let path = format!("/v1/prometheus/api/v1/query?query={discovery_sum}&time=3");
-    let res = client.get(&path).send().await;
-    let status = res.status();
-    let body = res.json::<Value>().await;
+    let (status, body) = get(&client, &path).await;
     assert_eq!(StatusCode::OK, status, "{path}: {body}");
-    assert_eq!(Some("success"), body["status"].as_str(), "{path}: {body}");
+    let json_body: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
-        json!({
-            "resultType": "vector",
-            "result": [{
-                "metric": {},
-                "value": [3.0, "7.5"]
-            }]
-        }),
-        body["data"],
+        Some("success"),
+        json_body["status"].as_str(),
         "{path}: {body}"
     );
-    let plan = route.take_plan();
+    assert_eq!(
+        json!({"resultType": "vector", "result": [{"metric": {}, "value": [3.0, "7.5"]}]}),
+        json_body["data"],
+        "{path}: {body}"
+    );
     assert!(
-        executes_fused_series(&plan),
-        "{path}: did not run on the fused route"
+        executes_fused_series(&route.take_plan()),
+        "{path}: not fused"
     );
 
-    // A bare discovery that matches no metric answers empty after authorization,
-    // without running PromQL or producing a plan.
     route.take_promql_executions();
     let missing_metric = encode(r#"{__name__=~"nx_missing.*"}"#);
     let path = format!("/v1/prometheus/api/v1/query?query={missing_metric}&time=1");
-    let res = client.get(&path).send().await;
-    let status = res.status();
-    let body = res.json::<Value>().await;
+    let (status, body) = get(&client, &path).await;
     assert_eq!(StatusCode::OK, status, "{path}: {body}");
-    assert_eq!(Some("success"), body["status"].as_str(), "{path}: {body}");
+    let json_body: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
         json!({"resultType": "vector", "result": []}),
-        body["data"],
+        json_body["data"],
         "{path}: {body}"
     );
-    assert!(
-        route.last_plan.lock().unwrap().is_none(),
-        "{path}: an empty authorized bare expansion must not produce a plan"
-    );
-    assert_eq!(
-        0,
-        route.take_promql_executions(),
-        "{path}: an empty authorized bare expansion must not execute PromQL"
-    );
+    assert!(route.last_plan.lock().unwrap().is_none(), "{path}: planned");
+    assert_eq!(0, route.take_promql_executions(), "{path}");
 
-    // A Legacy discovery split preflights its statically named targets even when the
-    // discovery matches no metric.
     let mixed_query = encode(r#"nx_metric + {__name__=~"no_such_.*"}"#);
     let path = format!(
         "/v1/prometheus/api/v1/query?query={mixed_query}&time=1&experimental_narthex=false"
     );
-    let res = client.get(&path).send().await;
-    let status = res.status();
-    let body = res.json::<Value>().await;
+    let (status, body) = get(&client, &path).await;
     assert_eq!(StatusCode::BAD_REQUEST, status, "{path}: {body}");
-    assert_eq!(Some("error"), body["status"].as_str(), "{path}: {body}");
-    assert!(body.get("data").is_none(), "{path}: {body}");
-    assert_eq!(
-        Some(narthex_error),
-        body["error"].as_str(),
-        "{path}: {body}"
+    assert_legacy_error(&body, None);
+    assert!(
+        serde_json::from_str::<Value>(&body)
+            .unwrap()
+            .get("data")
+            .is_none()
     );
 
-    // An empty `__name__` equality leaves the static target set unresolved for
-    // authorization; the Legacy split still preflights the intact static targets
-    // and rejects the Narthex-backed `nx_metric` instead of answering empty.
     let unresolved_query =
         encode(r#"nx_metric or {__name__="",job="x"} or {__name__=~"no_such_metric_.+"}"#);
     let path = format!(
         "/v1/prometheus/api/v1/query?query={unresolved_query}&time=1&experimental_narthex=false"
     );
-    let res = client.get(&path).send().await;
-    let status = res.status();
-    let body = res.json::<Value>().await;
+    let (status, body) = get(&client, &path).await;
     assert_eq!(StatusCode::BAD_REQUEST, status, "{path}: {body}");
-    assert_eq!(
-        Some("Unsupported"),
-        body["errorType"].as_str(),
-        "{path}: {body}"
-    );
-    assert_eq!(
-        Some(narthex_error),
-        body["error"].as_str(),
-        "{path}: {body}"
-    );
+    assert_legacy_error(&body, Some("Unsupported"));
 
-    // A Legacy discovery that resolves an empty static target set and matches no
-    // metric is still a valid empty answer.
     let empty_discovery = encode(r#"{__name__=~"no_such_metric_.+"}"#);
     let path = format!(
         "/v1/prometheus/api/v1/query?query={empty_discovery}&time=1&experimental_narthex=false"
     );
-    let res = client.get(&path).send().await;
-    let status = res.status();
-    let body = res.json::<Value>().await;
+    let (status, body) = get(&client, &path).await;
     assert_eq!(StatusCode::OK, status, "{path}: {body}");
-    assert_eq!(Some("success"), body["status"].as_str(), "{path}: {body}");
+    let json_body: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(
         json!({"resultType": "vector", "result": []}),
-        body["data"],
+        json_body["data"],
         "{path}: {body}"
     );
 

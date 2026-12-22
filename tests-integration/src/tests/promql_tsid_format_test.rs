@@ -16,7 +16,6 @@
 //!
 //! A Narthex physical table hashes its series ids with XXH3-128 while every other format keeps
 //! FxHash, so two label sets whose ids collide under one hash stay two series under the other.
-//! A statement over a Narthex table takes the native route unless legacy is explicitly requested.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -73,7 +72,6 @@ async fn create_logical_table(instance: &Arc<Instance>, physical: &str, logical:
     .await;
 }
 
-/// The record batches a single SQL statement answers.
 async fn query_batches(
     instance: &Arc<Instance>,
     sql: &str,
@@ -88,7 +86,6 @@ async fn query_batches(
     }
 }
 
-/// The context of a `TQL EVAL` on the route `native` selects, or the default route when `None`.
 fn tql_context(native: Option<bool>) -> Arc<QueryContext> {
     let mut context = QueryContext::with_db_name(None);
     if let Some(native) = native {
@@ -97,8 +94,6 @@ fn tql_context(native: Option<bool>) -> Arc<QueryContext> {
     Arc::new(context)
 }
 
-/// The `(host, value)` samples a `TQL EVAL` of `expr` on the route `native` selects, or on the
-/// default route when `None`, sorted by `host`.
 async fn eval_series(
     instance: &Arc<Instance>,
     expr: &str,
@@ -133,7 +128,6 @@ async fn eval_series(
     rows
 }
 
-/// The error `expr` reports on the route `native` selects, or on the default route when `None`.
 async fn eval_error(instance: &Arc<Instance>, expr: &str, native: Option<bool>) -> String {
     let sql = format!("TQL EVAL (0, 0, '1s') {expr}");
     let mut outputs = instance.do_query(&sql, tql_context(native)).await;
@@ -151,71 +145,51 @@ async fn eval_error(instance: &Arc<Instance>, expr: &str, native: Option<bool>) 
     }
 }
 
-/// Asserts direct and mixed TQL refuses `narthex_guard` on the explicit legacy route.
-async fn assert_narthex_guard_refuses(instance: &Arc<Instance>, stage: &str) {
+async fn assert_guard_routes(instance: &Arc<Instance>, stage: &str) {
     for expr in [
         "narthex_guard",
         "narthex_guard + flat_guard",
         "flat_guard + narthex_guard",
     ] {
-        let error = eval_error(instance, expr, Some(false)).await;
-        let lower = error.to_lowercase();
+        let error = eval_error(instance, expr, Some(false)).await.to_lowercase();
         assert!(
-            lower.contains("narthex") && lower.contains("native promql"),
-            "{stage}: {expr} (explicit legacy): expected the error to name Narthex and Native \
-             PromQL, got: {error}"
+            error.contains("narthex") && error.contains("native promql"),
+            "{stage}: {expr} (explicit legacy): {error}"
         );
     }
-}
-
-/// Asserts the default route answers `narthex_guard` alone and beside `flat_guard` in either
-/// order, plans a pure Narthex metric natively, and leaves a pure flat metric unupgraded.
-async fn assert_default_route_answers_narthex(instance: &Arc<Instance>, stage: &str) {
     assert_eq!(
         vec![("host1".to_string(), 1.0)],
         eval_series(instance, "narthex_guard", None).await,
-        "{stage}: the default route must answer a pure Narthex metric"
+        "{stage}: default route Narthex"
     );
     for expr in ["narthex_guard + flat_guard", "flat_guard + narthex_guard"] {
         assert_eq!(
             vec![("host1".to_string(), 3.0)],
             eval_series(instance, expr, None).await,
-            "{stage}: {expr} on the default route must answer both values under the host label"
+            "{stage}: {expr} on the default route"
         );
     }
-}
-
-/// Asserts the routes, SQL, explicit native, and default alias over `narthex_guard` and
-/// `flat_guard`.
-async fn assert_guard_routes(instance: &Arc<Instance>, stage: &str) {
-    assert_narthex_guard_refuses(instance, stage).await;
-    assert_default_route_answers_narthex(instance, stage).await;
     for (native, route) in [(None, "default"), (Some(false), "legacy")] {
         assert_eq!(
             vec![("host1".to_string(), 2.0)],
             eval_series(instance, "flat_guard", native).await,
-            "{stage}: {route} TQL must read a plain metric"
+            "{stage}: {route} TQL"
         );
     }
     for (table, value) in [("narthex_guard", 1.0), ("flat_guard", 2.0)] {
         assert_eq!(
             vec![("host1".to_string(), value)],
             eval_series(instance, table, Some(true)).await,
-            "{stage}: native TQL must read {table}"
+            "{stage}: native TQL {table}"
         );
     }
     assert_eq!(
         vec![("host1".to_string(), 1.0)],
         eval_series(instance, "narthex_guard AS v", None).await,
-        "{stage}: the default route must answer an aliased Narthex metric"
+        "{stage}: default route alias"
     );
 }
 
-/// The default route answers a Narthex logical metric on the native route, alone or beside a plain
-/// metric in arithmetic in either order. Explicitly requesting the legacy route refuses the
-/// Narthex side with an error that names both Narthex and Native PromQL. Both hold after the
-/// physical backing table is renamed. Legacy reads a plain metric, native PromQL reads both
-/// formats, and ordinary SQL still reads Narthex.
 #[tokio::test(flavor = "multi_thread")]
 async fn legacy_tql_over_a_narthex_metric_requires_native_promql() {
     common_telemetry::init_default_ut_logging();
@@ -249,7 +223,7 @@ async fn legacy_tql_over_a_narthex_metric_requires_native_promql() {
 /// Two label sets whose FxHash ids collide stay two series in a Narthex table, because its ids
 /// come from XXH3. The ids the table stores are what separates the hashes: the labels share one
 /// `__tsid` in the flat table and hold one each in the Narthex table. The `TQL EVAL` at the end
-/// covers what a client reads back, not which hash stored the ids, and takes the default route.
+/// takes the default route.
 #[tokio::test(flavor = "multi_thread")]
 async fn colliding_fxhash_labels_stay_two_series_in_a_narthex_table() {
     common_telemetry::init_default_ut_logging();

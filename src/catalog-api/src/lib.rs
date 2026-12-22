@@ -146,14 +146,6 @@ pub trait CatalogManager: Send + Sync {
     /// Returns the table of provided id.
     async fn table_info_by_id(&self, table_id: TableId) -> Result<Option<TableInfoRef>>;
 
-    /// Resolves the physical table metadata backing a logical table.
-    ///
-    /// Returns `Ok(None)` by default. Catalog managers that track logical table routes override
-    /// this with a by-id route lookup.
-    async fn physical_table_info(&self, _table_id: TableId) -> Result<Option<TableInfoRef>> {
-        Ok(None)
-    }
-
     /// Returns the tables by table ids.
     async fn tables_by_ids(
         &self,

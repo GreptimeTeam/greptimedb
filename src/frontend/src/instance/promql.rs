@@ -72,24 +72,8 @@ pub(super) fn remove_output_sort(plan: LogicalPlan) -> LogicalPlan {
 }
 
 impl Instance {
-    /// Handles metric names query request, returns the names.
     #[tracing::instrument(skip_all)]
     pub(crate) async fn handle_query_metric_names(
-        &self,
-        matchers: Vec<Matcher>,
-        schema: &str,
-        ctx: &QueryContextRef,
-    ) -> Result<Vec<String>> {
-        self.handle_query_metric_names_with_limit(
-            matchers,
-            schema,
-            ctx,
-            Some(prometheus::MAX_METRICS_NUM),
-        )
-        .await
-    }
-
-    async fn handle_query_metric_names_with_limit(
         &self,
         matchers: Vec<Matcher>,
         schema: &str,
@@ -140,11 +124,6 @@ impl Instance {
         Ok(results)
     }
 
-    /// Resolves the metrics a Legacy discovery statement expands into.
-    ///
-    /// Enumerates every matching metric table once, authorizes the statically named and discovered
-    /// targets together, rejects the statement when a target in that group is backed by Narthex
-    /// storage, and bounds the returned names to the Flat expansion limit.
     pub(crate) async fn handle_legacy_discovery_metric_names(
         &self,
         static_targets: Vec<PermissionTableTarget>,
@@ -153,7 +132,7 @@ impl Instance {
         ctx: &QueryContextRef,
     ) -> server_error::Result<Vec<String>> {
         let mut metric_names = self
-            .handle_query_metric_names_with_limit(matchers, schema, ctx, None)
+            .handle_query_metric_names(matchers, schema, ctx, None)
             .await
             .map_err(BoxedError::new)
             .context(ExecuteQuerySnafu)?;
@@ -164,17 +143,16 @@ impl Instance {
                 PermissionTableTarget::new(ctx.current_catalog(), schema, name.as_str())
             }),
         );
+        let tables = targets
+            .iter()
+            .map(|target| (Some(target.schema.clone()), target.table.clone()))
+            .collect::<Vec<_>>();
         self.check_server_table_permission(
             ctx,
             PermissionReq::Action(PROMQL_QUERY),
-            PermissionTableTargets::resolved(targets.clone()),
+            PermissionTableTargets::resolved(targets),
         )
         .await?;
-
-        let tables = targets
-            .into_iter()
-            .map(|target| (Some(target.schema), target.table))
-            .collect::<Vec<_>>();
 
         let engine_context = self
             .query_engine

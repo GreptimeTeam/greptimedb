@@ -66,12 +66,6 @@ pub fn reads_default_info_metric(labels: &PromVectorSelector) -> bool {
         })
 }
 
-/// Walks `expr` depth-first like `promql_parser::util::walk_expr`, also visiting every
-/// aggregate's `param`.
-///
-/// `promql_parser::util::walk_expr` in promql-parser 0.10 omits `AggregateExpr::param`, so a
-/// visitor cannot see a selector a parameter contains. The parameter is visited after the
-/// aggregate's input expression, and nested aggregates are handled the same way.
 pub fn walk_prom_expr<V: ExprVisitor>(
     visitor: &mut V,
     expr: &PromExpr,
@@ -999,13 +993,11 @@ TQL EVAL (now() - '15s'::interval, now(), '5s') count_values("status_code", {__n
                 false,
                 vec!["cpu"],
             ),
-            // Aggregate parameters are part of the expression, including nested ones.
             (
                 r#"quantile(scalar(topk(scalar(inner_metric), inner_vectors)), outer_vectors)"#,
                 true,
                 vec!["inner_metric", "inner_vectors", "outer_vectors"],
             ),
-            // `info`'s default table applies inside parameters too.
             (
                 r#"quantile(scalar(info(secret_metric, {version="v1"})), some_metric)"#,
                 true,

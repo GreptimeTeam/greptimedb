@@ -265,12 +265,6 @@ pub trait PrometheusHandler {
         ctx: &QueryContextRef,
     ) -> Result<Vec<String>>;
 
-    /// Resolve the metric names a Legacy discovery statement expands into.
-    ///
-    /// `static_targets` are the statement's statically named targets, already authorized by the
-    /// caller. Discovered targets are authorized together with them before any target is checked
-    /// for Narthex backing; a target backed by Narthex storage is rejected by the Legacy route.
-    /// The returned names are bounded by the Flat expansion limit.
     async fn legacy_discovery_metric_names(
         &self,
         _static_targets: Vec<PermissionTableTarget>,

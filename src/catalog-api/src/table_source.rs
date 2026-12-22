@@ -28,7 +28,7 @@ use itertools::Itertools;
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt, ensure};
 use table::TableRef;
-use table::metadata::{TableId, TableInfoRef, TableType};
+use table::metadata::TableType;
 use table::table::adapter::DfTableProviderAdapter;
 
 use crate::CatalogManagerRef;
@@ -74,11 +74,6 @@ impl DfTableSourceProvider {
     /// Returns the query context.
     pub fn query_ctx(&self) -> &QueryContextRef {
         &self.query_ctx
-    }
-
-    /// Resolves the physical table metadata backing a logical table by its table route.
-    pub async fn physical_table_info(&self, table_id: TableId) -> Result<Option<TableInfoRef>> {
-        self.catalog_manager.physical_table_info(table_id).await
     }
 
     /// The logical metric tables of `schema`: the metric engine's own tables, not their physical
