@@ -1634,6 +1634,13 @@ impl PromPlanner {
         {
             compiled.tree = tree;
         }
+        // The output time column keeps the name the prepared sources publish; remapping a
+        // selector to a typed empty frame must not change it.
+        let statement_time = prepared
+            .iter()
+            .find(|(scan, ..)| !is_typed_empty_input(scan))
+            .or_else(|| prepared.first())
+            .map(|(_, _, _, time, ..)| time.clone());
         let inputs_aligned = compiled.inputs.len() == prepared.len()
             && compiled
                 .inputs
@@ -1703,14 +1710,17 @@ impl PromPlanner {
         let named_by_a_real_input = prepared
             .iter()
             .any(|(scan, ..)| !is_typed_empty_input(scan));
-        let Some((_, _, metric, time, tags, _, _)) = prepared
+        let Some((_, _, metric, _, tags, _, _)) = prepared
             .iter()
             .find(|(scan, ..)| !is_typed_empty_input(scan))
             .or_else(|| prepared.first())
         else {
             return Ok(declined("statement_prepared_no_readable_input"));
         };
-        let (metric, time, tags) = (metric.clone(), time.clone(), tags.clone());
+        let Some(time) = statement_time else {
+            return Ok(declined("statement_prepared_no_readable_input"));
+        };
+        let (metric, tags) = (metric.clone(), tags.clone());
         let multi_input = prepared.len() > 1;
         // The tags each input declares for the output layout. With several inputs, `__name__` is
         // declared so a grouping keeps two metrics apart; a single input only gets it appended by
@@ -1752,43 +1762,20 @@ impl PromPlanner {
             },
             Some(FieldKind::Float) | None => FieldKind::Float,
         };
-        let output_tags = match &compiled.tree.root().output {
-            NativeType::Scalar(_) => Vec::new(),
-            NativeType::Samples(_) => match fused_output_tags(compiled.tree.root(), &source_tags) {
-                Some(output_tags) => with_row_name_column(compiled.tree.root(), output_tags),
-                None => return Ok(declined("root_has_no_output_labels")),
-            },
-            NativeType::AggregateState(_) => {
-                return Ok(declined("aggregate_state_is_not_a_statement_answer"));
-            }
-        };
-        let Some(root_fields) = native_root_fields(compiled.tree.root()) else {
-            return Ok(declined("root_has_no_value_columns"));
-        };
-        // With only empty inputs, the time index is the synthetic `time` column
-        // (`setup_context_for_empty_metric`); a value of the same name moves it to the first free
-        // `native_time_N`. A value colliding with a tag cannot be declared by this layout.
-        let rows_time = if named_by_a_real_input {
-            time.clone()
-        } else {
-            let value_names = expression_field_names(&expression, &root_fields);
-            if value_names
-                .iter()
-                .any(|name| output_tags.iter().any(|tag| tag == name))
-            {
-                return Ok(declined("value_column_collides_with_a_tag"));
-            }
-            free_time_index(&time, &value_names, &output_tags)
-        };
         // Before any placement or scan work, the answer is the statement's own layout without rows.
         if reads_nothing {
-            let Some(schema) = fused_output_schema(
+            let Some((_, row_tags, root_fields, rows_time)) = rows_layout(
                 &expression,
-                &root_fields,
-                &output_tags,
-                &rows_time,
-                root_kind,
-            )?
+                compiled.tree.root(),
+                &source_tags,
+                None,
+                time,
+                named_by_a_real_input,
+            ) else {
+                return Ok(None);
+            };
+            let Some(schema) =
+                fused_output_schema(&expression, &root_fields, &row_tags, &rows_time, root_kind)?
             else {
                 return Ok(declined("output_column_names_collide"));
             };
@@ -2203,37 +2190,15 @@ impl PromPlanner {
                 )));
             }
         }
-        let output_tags = match &tree.root().output {
-            NativeType::Scalar(_) => Vec::new(),
-            NativeType::Samples(_) => match &frame_metadata {
-                Some((_, tags)) => tags.clone(),
-                None => match fused_output_tags(tree.root(), &source_tags) {
-                    Some(output_tags) => output_tags,
-                    None => return Ok(declined("root_has_no_output_labels")),
-                },
-            },
-            NativeType::AggregateState(_) => {
-                return Ok(declined("aggregate_state_is_not_a_statement_answer"));
-            }
-        };
-        let row_tags = with_row_name_column(tree.root(), output_tags.clone());
-        let Some(root_fields) = native_root_fields(tree.root()) else {
-            return Ok(declined("root_has_no_value_columns"));
-        };
-        // With only empty inputs, the time index is the synthetic `time` column
-        // (`setup_context_for_empty_metric`); a value of the same name moves it to the first free
-        // `native_time_N`. A value colliding with a tag cannot be declared by this layout.
-        let time = if named_by_a_real_input {
-            time
-        } else {
-            let value_names = expression_field_names(&expression, &root_fields);
-            if value_names
-                .iter()
-                .any(|name| row_tags.iter().any(|tag| tag == name))
-            {
-                return Ok(declined("value_column_collides_with_a_tag"));
-            }
-            free_time_index(&time, &value_names, &row_tags)
+        let Some((output_tags, row_tags, root_fields, time)) = rows_layout(
+            &expression,
+            tree.root(),
+            &source_tags,
+            frame_metadata.as_ref().map(|(_, tags)| tags.as_slice()),
+            time,
+            named_by_a_real_input,
+        ) else {
+            return Ok(None);
         };
 
         let mut children = children;
@@ -2927,6 +2892,50 @@ fn fused_output_schema(
     segment::fused_output_schema(&value_names, tags, time_index, field_kind)
         .map(Some)
         .context(DataFusionPlanningSnafu)
+}
+
+/// The output tags, row tags, value fields and time column a statement's rows layout publishes.
+///
+/// `frame_tags` replaces the tags derived from the root when a frame already carries them. A
+/// synthetic time column (when no input reads a table) moves off a value or tag collision.
+fn rows_layout(
+    expression: &str,
+    root: &NativeNode,
+    source_tags: &[Vec<String>],
+    frame_tags: Option<&[String]>,
+    time: String,
+    named_by_a_real_input: bool,
+) -> Option<(Vec<String>, Vec<String>, Vec<String>, String)> {
+    let output_tags = match &root.output {
+        NativeType::Scalar(_) => Vec::new(),
+        NativeType::Samples(_) => match frame_tags {
+            Some(tags) => tags.to_vec(),
+            None => match fused_output_tags(root, source_tags) {
+                Some(tags) => tags,
+                None => return declined("root_has_no_output_labels"),
+            },
+        },
+        NativeType::AggregateState(_) => {
+            return declined("aggregate_state_is_not_a_statement_answer");
+        }
+    };
+    let row_tags = with_row_name_column(root, output_tags.clone());
+    let Some(root_fields) = native_root_fields(root) else {
+        return declined("root_has_no_value_columns");
+    };
+    let time = if named_by_a_real_input {
+        time
+    } else {
+        let value_names = expression_field_names(expression, &root_fields);
+        if value_names
+            .iter()
+            .any(|name| row_tags.iter().any(|tag| tag == name))
+        {
+            return declined("value_column_collides_with_a_tag");
+        }
+        free_time_index(&time, &value_names, &row_tags)
+    };
+    Some((output_tags, row_tags, root_fields, time))
 }
 
 /// Builds the two nodes a split native aggregate runs in.

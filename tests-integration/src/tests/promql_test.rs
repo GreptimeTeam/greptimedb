@@ -21290,6 +21290,94 @@ async fn native_promql_empty_subquery_grid_answers_like_the_existing_route() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_empty_subquery_grid_nested_offset_comparisons() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_empty_subquery_grid_nested_offsets",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    let m_expr = "sum_over_time((sum by(host)(sum_over_time(m[59s] offset 2m)))[1m:901s])<2";
+    let n_expr = "sum_over_time((sum by(host)(sum_over_time(n[59s] offset 2m)))[15m:901s])>3";
+    let both = format!("{m_expr} and {n_expr}");
+
+    async fn assert_empty(instance: &Arc<Instance>, sql: &str) {
+        let output = native_tql_output(instance, sql, true).await;
+        let batches = rows_batches(output).await;
+        assert_eq!(
+            0,
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            "{sql}: answers the empty vector"
+        );
+    }
+
+    assert_empty(&instance, &format!("TQL EVAL (979, 979, '1m') {both}")).await;
+
+    execute_all(
+        &instance,
+        "CREATE TABLE m (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)); \
+         CREATE TABLE n (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)); \
+         INSERT INTO m (host, ts, val) VALUES ('a', 781000, 1); \
+         INSERT INTO n (host, ts, val) VALUES ('a', 781000, 4)",
+        QueryContext::arc(),
+    )
+    .await;
+
+    assert_empty(&instance, &format!("TQL EVAL (979, 979, '1m') {both}")).await;
+
+    for (expr, at, expected) in [
+        (both.as_str(), 960, vec![(960_000, "a".to_string(), 1.0)]),
+        (n_expr, 979, vec![(979_000, "a".to_string(), 4.0)]),
+    ] {
+        observer.clear();
+        let sql = format!("TQL EVAL ({at}, {at}, '1m') {expr}");
+        let output = native_tql_output(&instance, &sql, true).await;
+        let rows = native_result_rows(output).await;
+        assert_native_rows_plan(&observer);
+        assert_eq!(rows, expected, "{sql}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_empty_subquery_grid_keeps_statement_time_column() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_empty_subquery_grid_time_column",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE a (ts TIMESTAMP TIME INDEX, `region` STRING, val DOUBLE, PRIMARY KEY(`region`)); \
+         CREATE TABLE b (`region` TIMESTAMP TIME INDEX, val DOUBLE); \
+         INSERT INTO b (`region`, val) VALUES (35000, 7), (40000, 11)",
+        QueryContext::arc(),
+    )
+    .await;
+
+    for (at, expected) in [(35_u64, 7.0), (40, 11.0)] {
+        let sql =
+            format!("TQL EVAL ({at}, {at}, '1s') sum by (region) (sum_over_time(a[5s:10s]) or b)");
+        observer.clear();
+        let output = native_tql_output(&instance, &sql, true).await;
+        let batches = rows_batches(output).await;
+        let declared = batches.schema();
+        let schema = declared.arrow_schema();
+        assert!(
+            schema.fields().iter().any(|field| field.name() == "region"),
+            "{sql}: the grouping keeps the region tag: {schema:?}"
+        );
+        let rows = native_rows(Output::new_with_record_batches(batches), None).await;
+        assert_eq!(
+            rows,
+            vec![(at as i64 * 1000, String::new(), expected)],
+            "{sql}: the live b sample keeps its time and value"
+        );
+        assert_native_rows_plan(&observer);
+    }
+}
+
 /// Creates `split_a` and `split_b` in `db` on one physical metric table. With `narthex`, the
 /// physical table uses narthex storage and is partitioned on the time index at 300s, so every
 /// series is split across two regions; otherwise it is a default-storage, unpartitioned
