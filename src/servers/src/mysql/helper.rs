@@ -25,7 +25,7 @@ use datatypes::value::{self, Value};
 use opensrv_mysql::{ColumnType, ParamValue, ValueInner, to_naive_datetime};
 use rust_decimal::prelude::ToPrimitive;
 use servers_api::error::{self, Result};
-use snafu::{OptionExt, ResultExt};
+use snafu::ResultExt;
 use sql::ast::{Expr, Value as ValueExpr, ValueWithSpan, VisitMut, visit_expressions_mut};
 use sql::statements::statement::Statement;
 
@@ -330,12 +330,18 @@ fn double_to_scalar_value(
     }
 }
 
-/// Converts a double to an integer rounded half to even, as MySQL stores a double in an integer
-/// column, rejecting a non-finite or out-of-range value.
+/// Converts a double to an integer, rejecting a fractional or non-finite value like an SQL
+/// number literal does.
 fn double_to_int<T>(f: f64, t: &ConcreteDataType, convert: fn(&f64) -> Option<T>) -> Result<T> {
-    convert(&f.round_ties_even()).with_context(|| error::InvalidParameterSnafu {
+    if f.fract() == 0.0
+        && let Some(n) = convert(&f)
+    {
+        return Ok(n);
+    }
+    error::InvalidParameterSnafu {
         reason: format!("parameter value {f} cannot be represented as {}", t.name()),
-    })
+    }
+    .fail()
 }
 
 /// Convert an MySQL expression to a scalar value.
@@ -464,17 +470,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_double_param_rounds_and_rejects_out_of_range() {
+    fn test_double_param_rejects_lossy_values() {
         let coltype = ColumnType::MYSQL_TYPE_DOUBLE;
-        for (f, expected) in [(-42.0, -42), (3.7, 4), (2.5, 2), (3.5, 4), (-2.5, -2)] {
-            assert_eq!(
-                ScalarValue::Int32(Some(expected)),
-                double_to_scalar_value(f, &ConcreteDataType::int32_datatype(), coltype).unwrap(),
-                "{f}"
-            );
-        }
+        assert_eq!(
+            ScalarValue::Int32(Some(-42)),
+            double_to_scalar_value(-42.0, &ConcreteDataType::int32_datatype(), coltype).unwrap()
+        );
         let cases = [
-            (-0.6, ConcreteDataType::uint64_datatype()),
+            (3.7, ConcreteDataType::int32_datatype()),
+            (-0.5, ConcreteDataType::int64_datatype()),
             (1e20, ConcreteDataType::int64_datatype()),
             (256.0, ConcreteDataType::uint8_datatype()),
             (-1.0, ConcreteDataType::uint64_datatype()),
