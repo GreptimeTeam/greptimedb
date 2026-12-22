@@ -1113,8 +1113,10 @@ fn term_call(expr: &Expr) -> Option<(&str, &str)> {
         return None;
     };
     let bytes = term.as_bytes();
+    // `TermFormula` reads an empty column name as no term clause at all.
     (func.name() == "matches_term"
         && lower.name() == "lower"
+        && !column.name.is_empty()
         && term.is_ascii()
         && !bytes.iter().any(u8::is_ascii_uppercase)
         && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
@@ -2083,6 +2085,7 @@ mod tests {
             // The complement of a posting also holds NULL text.
             vec![not(term("k0", "a"))],
             vec![term("k0", "a"), term("v0", "b")],
+            vec![term("", "a")],
             // Not a string column.
             vec![term("v0", "a")],
             // Never in lowercased text, or not decided by native positions.

@@ -153,13 +153,6 @@ impl<R: RangeReader> RangeReader for NativeSource<R> {
             Self::Cached(reader) => reader.read(range).await,
         }
     }
-
-    async fn read_vec(&self, ranges: &[Range<u64>]) -> std::io::Result<Vec<Bytes>> {
-        match self {
-            Self::Direct(reader) => reader.read_vec(ranges).await,
-            Self::Cached(reader) => reader.read_vec(ranges).await,
-        }
-    }
 }
 
 impl FulltextIndexApplier {
