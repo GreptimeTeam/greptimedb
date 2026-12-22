@@ -2764,6 +2764,46 @@ mod tests {
     }
 
     #[test]
+    fn test_merge_promotes_repeated_remainder_strings_as_views() -> Result<(), Box<dyn Error>> {
+        let source = mock_metadata_with_json2(JsonSettings::try_new(vec![], Some(0))?);
+        let target = mock_metadata_with_json2(JsonSettings::try_new(
+            vec![JsonTypeHint {
+                path: vec!["payload".to_string(), "message".to_string()],
+                data_type: ConcreteDataType::string_datatype(),
+                inverted_index: false,
+                skipping_index: None,
+                fulltext_index: None,
+            }],
+            Some(0),
+        )?);
+        let text = "x".repeat(64 * 1024);
+        let value = json!({"payload": {"message": text}});
+        let part = mock_bulk_part_with_json2_values(&source, vec![1000], vec![value.clone()], 100)?;
+        let repeated = take_record_batch(&part.batch, &UInt32Array::from(vec![0; 4]))?;
+        let explicit = mock_bulk_part_with_json2_values(&target, vec![2000], vec![value], 101)?;
+        let plans = collect_json2_rewrite_plans(&target, &[(explicit.batch.schema(), 1)])?;
+        let unchanged = rewrite_json2_batch(explicit.batch.clone(), &plans)?;
+        assert!(Arc::ptr_eq(unchanged.column(0), explicit.batch.column(0)));
+
+        let plans = collect_json2_rewrite_plans(
+            &target,
+            &[(explicit.batch.schema(), 1), (repeated.schema(), 4)],
+        )?;
+        let rewritten = rewrite_json2_batch(repeated, &plans)?;
+        let messages = &rewritten.column(0).as_struct()["payload"].as_struct()["message"];
+        assert_eq!(messages.data_type(), &ArrowDataType::Utf8View);
+        assert_eq!(
+            messages.as_string_view().iter().collect::<Vec<_>>(),
+            [Some(text.as_str()); 4]
+        );
+        assert_eq!(
+            rewrite_json2_batch(explicit.batch, &plans)?.schema(),
+            rewritten.schema()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_merge_preserves_json2_values_when_layout_narrows() -> Result<(), Box<dyn Error>> {
         let settings = JsonSettings::try_new(
             vec![JsonTypeHint {

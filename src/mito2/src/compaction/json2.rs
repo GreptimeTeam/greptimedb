@@ -118,6 +118,35 @@ fn needs_string_views(ty: &ArrowDataType) -> bool {
     }
 }
 
+// A hinted string missing from the explicit layout can come from repeated BinaryView
+// references in the remainder. Their expanded bytes can exceed Utf8's offset limit.
+fn promotes_string_hint(ty: &ArrowDataType, settings: &JsonSettings) -> bool {
+    let ArrowDataType::Struct(fields) = ty else {
+        return false;
+    };
+    if fields.find(JSON2_REMAINDER_FIELD_NAME).is_none() {
+        return false;
+    }
+
+    for hint in settings
+        .type_hints()
+        .iter()
+        .filter(|h| h.data_type.is_string())
+    {
+        let mut current = ty;
+        for name in &hint.path {
+            let ArrowDataType::Struct(fields) = current else {
+                return true;
+            };
+            let Some((_, child)) = fields.find(name) else {
+                return true;
+            };
+            current = child.data_type();
+        }
+    }
+    false
+}
+
 fn collect_plans(
     metadata: &RegionMetadataRef,
     schemas: &[(SchemaRef, u64)],
@@ -165,7 +194,10 @@ fn collect_plans(
                 continue;
             };
             // Keep all-Utf8 columns contiguous. Never expand shared views or narrow large offsets.
-            if strings == JsonStringEncoding::Utf8 && needs_string_views(field.data_type()) {
+            if strings == JsonStringEncoding::Utf8
+                && (needs_string_views(field.data_type())
+                    || promotes_string_hint(field.data_type(), settings))
+            {
                 strings = JsonStringEncoding::Utf8View;
             }
             collect_json2_path_stats(field, *rows, &hint_paths, &mut stats)?;
