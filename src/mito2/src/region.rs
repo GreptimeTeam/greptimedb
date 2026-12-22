@@ -621,11 +621,11 @@ impl MitoRegion {
         };
 
         let region_id = self.region_id;
-        Ok(common_runtime::spawn_blocking_compact(move || {
+        common_runtime::spawn_blocking_compact(move || {
             progress::window_entries(region_id, &ssts, node_id, window_seconds, &region_role)
         })
         .await
-        .context(JoinSnafu)?)
+        .context(JoinSnafu)
     }
 
     /// Returns the window width of the effective compaction options.
@@ -650,11 +650,10 @@ impl MitoRegion {
         .await
         {
             Ok((compaction, _)) => Ok(progress::window_seconds(compaction.time_window())),
-            Err(Error::GetSchemaMetadata { source, .. })
-                if matches!(source, common_meta::error::Error::TableInfoNotFound { .. }) =>
-            {
-                Ok(local)
-            }
+            Err(Error::GetSchemaMetadata {
+                source: common_meta::error::Error::TableInfoNotFound { .. },
+                ..
+            }) => Ok(local),
             Err(error) => Err(error),
         }
     }
@@ -1496,7 +1495,7 @@ impl MitoRegion {
             min_timestamp: stats.time_range.map(|(min, _)| min),
             max_timestamp: stats.time_range.map(|(_, max)| max),
             has_pending_tails: version.has_pending_tails(),
-            compaction_progress: self.compaction_progress_value(&version),
+            compaction_progress: self.compaction_progress_value(version),
         }
     }
 

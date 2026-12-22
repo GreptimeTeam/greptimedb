@@ -342,7 +342,7 @@ mod tests {
     #[test]
     fn test_schema_projection_and_pruning() {
         let entry = entry();
-        let batch = CompactionProgressEntry::to_record_batch(&[entry.clone()]).unwrap();
+        let batch = CompactionProgressEntry::to_record_batch(std::slice::from_ref(&entry)).unwrap();
         assert_eq!(14, batch.num_columns());
 
         let plan = CompactionProgressEntry::build_plan(ScanRequest {
@@ -370,7 +370,7 @@ mod tests {
             .unwrap();
         let projected = Arc::new(schema.arrow_schema().project(&[0, 0, l1_index]).unwrap());
         let batch = CompactionProgressBatchBuilder::new(projected)
-            .build(&[entry.clone()])
+            .build(std::slice::from_ref(&entry))
             .unwrap();
         assert_eq!(3, batch.num_columns());
         assert_eq!(batch.column(0), batch.column(1));

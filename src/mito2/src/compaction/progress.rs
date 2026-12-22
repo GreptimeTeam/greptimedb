@@ -31,8 +31,8 @@ use std::time::Duration;
 use store_api::compaction_progress::{CompactionProgressEntry, l1_file_ratio};
 use store_api::storage::RegionId;
 
-use super::buckets::infer_time_bucket;
-use super::twcs::time_window_start;
+use crate::compaction::buckets::infer_time_bucket;
+use crate::compaction::twcs::time_window_start;
 use crate::sst::file::FileHandle;
 use crate::sst::version::SstVersion;
 
