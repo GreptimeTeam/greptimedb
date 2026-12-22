@@ -116,12 +116,20 @@ fn identity_preserving_placement(placement: Placement, routes: &[SelectorRoute])
     }
 }
 
+/// Whether a region may publish `node` as an evaluated frame. A frame holds a value for every grid
+/// point `node` answers, so a float-valued node publishes one value per point while a
+/// histogram-valued node would publish a full histogram per point.
+fn publishes_float(node: &NativeNode, kind: FieldKind) -> bool {
+    node.output_field_kind(Some(kind)) == Some(FieldKind::Float)
+}
+
 /// Places a float or native histogram tree, cutting each safe per-series prefix into a regional
-/// producer. A canonical merge keeps to the frontend over the prefix it reads. `routes` is indexed
-/// by selector occurrence, `kind` is what the statement's value fields carry, and `source_tags`
-/// gives each occurrence's runtime labels, including `__name__` for a named scan. `allow_candidates`
-/// admits a fixed-`k` `topk` or `bottomk` over a placed per-series prefix as a candidate: the
-/// region ranks its own whole series and the frontend keeps the same ranking over the frames it
+/// producer. A cut publishes its output as an evaluated frame, so only a float-valued prefix is
+/// placed. A canonical merge keeps to the frontend over the prefix it reads. `routes` is indexed by
+/// selector occurrence, `kind` is what the statement's value fields carry, and `source_tags` gives
+/// each occurrence's runtime labels, including `__name__` for a named scan. `allow_candidates`
+/// admits a fixed-`k` `topk` or `bottomk` over a placed per-series prefix of floats as a candidate:
+/// the region ranks its own whole series and the frontend keeps the same ranking over the frames it
 /// publishes. Returns `None` if there is no safe export; construction failures are errors.
 pub fn regional_placement(
     tree: &NativeTree,
@@ -169,6 +177,7 @@ pub fn regional_placement(
                 .first()
                 .is_some_and(|(_, placement)| *placement == Placement::Evaluated(0))
             && isolated_candidate_ranking(node)
+            && publishes_float(node, kind)
         {
             let NativeExpr::Vector { op, .. } = &node.expr else {
                 unreachable!("a candidate ranking is a vector operation");
@@ -269,9 +278,14 @@ pub fn regional_placement(
             {
                 identity_preserving_placement(child_placement(0), routes)
             }
-            // A histogram binary records dropped-sample annotations in the process that runs it;
-            // keep it on the frontend and cut its operands only.
-            NativeExpr::Binary { .. } if kind == FieldKind::Histogram => Placement::NotRegionLocal,
+            // An operator with no histogram form drops a histogram operand, and the binary records
+            // that in the process that runs it; keep it on the frontend and cut its float operands.
+            NativeExpr::Binary { left, right, .. }
+                if left.output_field_kind(Some(kind)) == Some(FieldKind::Histogram)
+                    || right.output_field_kind(Some(kind)) == Some(FieldKind::Histogram) =>
+            {
+                Placement::NotRegionLocal
+            }
             NativeExpr::Binary { matching, .. }
                 if !matching.op.is_comparison() || matching.return_bool =>
             {
@@ -299,6 +313,7 @@ pub fn regional_placement(
                 // incompatible parent commits a pending region, independently for each input.
                 if placement == Placement::NotRegionLocal
                     && let Placement::Evaluated(source) = location
+                    && publishes_float(&child, kind)
                 {
                     let input = frame_input(source, &child.output);
                     cuts.push((source, child));
@@ -326,7 +341,7 @@ pub fn regional_placement(
         &mut cuts,
         allow_candidates,
     );
-    if matches!(placement, Placement::Evaluated(_)) {
+    if matches!(placement, Placement::Evaluated(_)) && publishes_float(&root, kind) {
         return Ok(Some(RegionalPlacement {
             frontend: None,
             cuts,
@@ -1543,9 +1558,10 @@ mod tests {
     use crate::map::MathOp;
     use crate::native::plan::{
         AggregateKind, AggregateStage, BoundAggregate, BoundInput, BoundInstant, BoundMap,
-        BoundVectorOp, BoundWindow, Grouping, InstantValue, MapOp,
+        BoundScalar, BoundVectorOp, BoundWindow, Grouping, InstantValue, MapOp,
     };
     use crate::range_eval::{RangeFunction, RangeWindow};
+    use crate::vector_match::{BinaryMatching, BinaryOp, Cardinality, FillValues, MatchingLabels};
 
     fn grid() -> Arc<EvalGrid> {
         Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1, 4).unwrap()).unwrap())
@@ -1880,42 +1896,113 @@ mod tests {
         );
     }
 
+    fn scalar_on(grid: &Arc<EvalGrid>, value: f64) -> NativeNode {
+        NativeNode {
+            expr: NativeExpr::Scalar(BoundScalar { value }),
+            output: NativeType::Scalar(Arc::clone(grid)),
+        }
+    }
+
+    fn multiplied_by_scalar(left: NativeNode, grid: &Arc<EvalGrid>) -> NativeNode {
+        NativeNode {
+            expr: NativeExpr::Binary {
+                left: Box::new(left),
+                right: Box::new(scalar_on(grid, 2.0)),
+                matching: BinaryMatching {
+                    op: BinaryOp::Mul,
+                    return_bool: false,
+                    labels: MatchingLabels::Ignoring(Vec::new()),
+                    cardinality: Cardinality::OneToOne,
+                    fill: FillValues::default(),
+                },
+            },
+            output: evaluated(grid),
+        }
+    }
+
+    fn histogram_count_of(input: NativeNode, grid: &Arc<EvalGrid>) -> NativeNode {
+        NativeNode {
+            expr: NativeExpr::Map {
+                input: Box::new(input),
+                op: BoundMap {
+                    ops: vec![MapOp::Histogram(NativeHistogramFunction::Count)].into(),
+                },
+            },
+            output: evaluated(grid),
+        }
+    }
+
+    fn topk_over(input: NativeNode, grid: &Arc<EvalGrid>) -> NativeNode {
+        NativeNode {
+            expr: NativeExpr::Vector {
+                input: Box::new(input),
+                op: BoundVectorOp::TopK {
+                    k: 1.0,
+                    top: true,
+                    group: Grouping::By(Arc::from([])),
+                },
+            },
+            output: evaluated(grid),
+        }
+    }
+
+    /// A histogram-valued prefix stays on the frontend: a region publishing one would ship a full
+    /// histogram for every grid point its frame holds.
     #[test]
-    fn regional_placement_keeps_histogram_prefixes_under_its_safe_boundaries() {
+    fn regional_placement_keeps_histogram_valued_prefixes_on_the_frontend() {
         let grid = grid();
         let raw_selection = selection(raw_input_node(0), evaluated(&grid));
-
-        // A histogram range window that records annotations stays on the frontend even when its
-        // key and route proofs would allow a regional prefix.
-        for function in [
-            RangeFunction::Rate,
-            RangeFunction::Increase,
-            RangeFunction::Delta,
-            RangeFunction::Irate,
-            RangeFunction::Idelta,
-            RangeFunction::AvgOverTime,
-            RangeFunction::MinOverTime,
-            RangeFunction::MaxOverTime,
-            RangeFunction::SumOverTime,
-            RangeFunction::StddevOverTime,
-            RangeFunction::StdvarOverTime,
-            RangeFunction::QuantileOverTime(0.5),
-            RangeFunction::Deriv,
-            RangeFunction::PredictLinear(1.0),
-            RangeFunction::DoubleExponentialSmoothing {
-                smoothing: 0.5,
-                trend: 0.5,
-            },
+        for (what, node) in [
+            ("an instant selection", raw_selection),
+            (
+                "last_over_time",
+                window_over_raw(&grid, RangeFunction::LastOverTime),
+            ),
+            (
+                "first_over_time",
+                window_over_raw(&grid, RangeFunction::FirstOverTime),
+            ),
         ] {
-            let tree = NativeTree::try_new(window_over_raw(&grid, function)).unwrap();
+            let tree = NativeTree::try_new(node).unwrap();
             let placement =
                 regional_placement(&tree, &[proven(true)], FieldKind::Histogram, &[], false)
                     .unwrap();
             assert!(
                 placement.is_none(),
-                "{function:?} records histogram annotations and stays on the frontend"
+                "{what} would hand one histogram per grid point to the frontend"
             );
         }
+    }
+
+    /// A float-valued prefix of a histogram statement is published: one value per grid point is
+    /// what a region answers.
+    #[test]
+    fn regional_placement_publishes_float_valued_prefixes_of_a_histogram_statement() {
+        let grid = grid();
+        let raw_selection = selection(raw_input_node(0), evaluated(&grid));
+        let count = histogram_count_of(raw_selection, &grid);
+        let tree = NativeTree::try_new(count.clone()).unwrap();
+        let placement =
+            regional_placement(&tree, &[proven(true)], FieldKind::Histogram, &[], false)
+                .unwrap()
+                .expect("a proved histogram map places regionally");
+        assert!(placement.at_root(), "the map runs as the regional producer");
+        // Without the metadata-drop proof the map stays on the frontend, and the histogram-valued
+        // instant prefix below it is no cut either.
+        let placement =
+            regional_placement(&tree, &[proven(false)], FieldKind::Histogram, &[], false).unwrap();
+        assert!(
+            placement.is_none(),
+            "the prefix below the unproved map would ship histograms"
+        );
+
+        // `histogram_count(h) * 2`: both operands answer floats, so no operand can be dropped.
+        let tree = NativeTree::try_new(multiplied_by_scalar(count, &grid)).unwrap();
+        let placement =
+            regional_placement(&tree, &[proven(true)], FieldKind::Histogram, &[], false)
+                .unwrap()
+                .expect("a binary over floats places regionally");
+        assert!(placement.at_root(), "both operands answer floats");
 
         // A histogram window that drops the metric name needs the key proof.
         for function in [
@@ -1926,6 +2013,11 @@ mod tests {
         ] {
             let tree = NativeTree::try_new(window_over_raw(&grid, function)).unwrap();
             let placement =
+                regional_placement(&tree, &[proven(true)], FieldKind::Histogram, &[], false)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{function:?} answers floats"));
+            assert!(placement.at_root(), "{function:?} answers floats");
+            let placement =
                 regional_placement(&tree, &[proven(false)], FieldKind::Histogram, &[], false)
                     .unwrap();
             assert!(
@@ -1933,28 +2025,60 @@ mod tests {
                 "{function:?} drops the metric name and needs a key proof"
             );
         }
+    }
 
-        // Without the metadata-drop proof, only the instant prefix below the map is safe.
-        let histogram_map = NativeNode {
-            expr: NativeExpr::Map {
-                input: Box::new(raw_selection),
-                op: BoundMap {
-                    ops: vec![MapOp::Histogram(NativeHistogramFunction::Count)].into(),
-                },
-            },
-            output: evaluated(&grid),
-        };
-        let map = NativeTree::try_new(histogram_map).unwrap();
-        let placement = regional_placement(&map, &[proven(true)], FieldKind::Histogram, &[], false)
-            .unwrap()
-            .expect("a proved histogram map places regionally");
-        assert!(placement.at_root(), "the map runs as the regional producer");
+    /// A window that records histogram annotations stays on the frontend even though its answer is
+    /// a float.
+    #[test]
+    fn regional_placement_keeps_a_histogram_annotation_window_on_the_frontend() {
+        let grid = grid();
+        let tree = NativeTree::try_new(window_over_raw(&grid, RangeFunction::Deriv)).unwrap();
         let placement =
-            regional_placement(&map, &[proven(false)], FieldKind::Histogram, &[], false)
-                .unwrap()
-                .expect("the instant prefix under an unproved map is still placed");
-        assert!(!placement.at_root());
+            regional_placement(&tree, &[proven(true)], FieldKind::Histogram, &[], false).unwrap();
+        assert!(
+            placement.is_none(),
+            "deriv records histogram annotations in the process that runs it"
+        );
+    }
+
+    /// A binary with a histogram operand stays on the frontend: an operator with no histogram form
+    /// records the dropped samples in the process that runs it.
+    #[test]
+    fn regional_placement_keeps_a_histogram_binary_operand_on_the_frontend() {
+        let grid = grid();
+        let raw_selection = selection(raw_input_node(0), evaluated(&grid));
+        let tree = NativeTree::try_new(multiplied_by_scalar(raw_selection, &grid)).unwrap();
+        let placement =
+            regional_placement(&tree, &[proven(true)], FieldKind::Histogram, &[], false).unwrap();
+        assert!(
+            placement.is_none(),
+            "h * 2 keeps a histogram operand, which an unsupported operator records dropping"
+        );
+    }
+
+    /// A candidate ranking reads the kind of the column it ranks, not the statement's.
+    #[test]
+    fn regional_placement_ranks_only_float_candidates() {
+        let grid = grid();
+        let count = window_over_raw(&grid, RangeFunction::CountOverTime);
+        let tree = NativeTree::try_new(topk_over(count, &grid)).unwrap();
+        let placement = regional_placement(&tree, &[proven(true)], FieldKind::Histogram, &[], true)
+            .unwrap()
+            .expect("a ranking of floats places regionally");
+        assert!(
+            !placement.at_root(),
+            "the frontend keeps the ranking above the region's candidates"
+        );
         assert_eq!(1, placement.cuts.len());
+
+        let raw_selection = selection(raw_input_node(0), evaluated(&grid));
+        let tree = NativeTree::try_new(topk_over(raw_selection, &grid)).unwrap();
+        let placement =
+            regional_placement(&tree, &[proven(true)], FieldKind::Histogram, &[], true).unwrap();
+        assert!(
+            placement.is_none(),
+            "a ranking hands on the histograms it ranked, and ranks no float sample"
+        );
     }
 
     #[test]

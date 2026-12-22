@@ -1857,7 +1857,6 @@ impl PromPlanner {
         let placement = if spans_regions
             && !partial_candidate
             && let Some(kind) = statement_kind
-            && (kind == FieldKind::Float || subquery_root.is_none())
         {
             let mut routes = vec![SelectorRoute::default(); prepared.len()];
             let mut tables = HashMap::new();
@@ -1886,8 +1885,7 @@ impl PromPlanner {
                     ),
                 };
             }
-            let candidates =
-                single_bare_scan && subquery_root.is_none() && kind == FieldKind::Float;
+            let candidates = single_bare_scan && subquery_root.is_none();
             if routes.iter().any(|route| route.whole_series) {
                 regional_placement(&tree, &routes, kind, &runtime_source_tags, candidates)
                     .context(DataFusionPlanningSnafu)?
@@ -3503,6 +3501,14 @@ mod tests {
     }
 
     fn compiled_test_tree_with_fields(query: &str, fields: &[&str]) -> NativeTree {
+        compiled_test_tree_of_kind(query, fields, FieldKind::Float)
+    }
+
+    fn compiled_histogram_tree(query: &str) -> NativeTree {
+        compiled_test_tree_of_kind(query, &["v0"], FieldKind::Histogram)
+    }
+
+    fn compiled_test_tree_of_kind(query: &str, fields: &[&str], kind: FieldKind) -> NativeTree {
         let statement = promql_parser::parser::EvalStmt {
             expr: promql_parser::parser::parse(query).unwrap(),
             start: UNIX_EPOCH,
@@ -3524,7 +3530,7 @@ mod tests {
             &statement,
             &|_| Ok(Arc::clone(&schema)),
             SeriesOrdering::KeyThenTime,
-            Some(FieldKind::Float),
+            Some(kind),
         )
         .unwrap()
         .tree
@@ -3974,6 +3980,34 @@ mod tests {
                 !placement.at_root(),
                 "`{query}` cuts its instant prefix as a regional producer and gathers above it"
             );
+        }
+    }
+
+    /// A histogram tree publishes its float prefixes only: a histogram-valued prefix would ship a
+    /// histogram for every grid point it answers.
+    #[test]
+    fn regional_placement_publishes_only_the_float_prefixes_of_a_histogram_tree() {
+        use promql::native::segment::{SelectorRoute, regional_placement};
+
+        let routes = [SelectorRoute {
+            whole_series: true,
+            keys_survive_metadata_drop: true,
+        }];
+        for (query, placed) in [
+            ("histogram_count(x)", true),
+            ("histogram_count(x) * 2", true),
+            ("count_over_time(x[5m])", true),
+            ("topk(1, count_over_time(x[5m]))", true),
+            ("x", false),
+            ("last_over_time(x[5m])", false),
+            ("timestamp(x)", true),
+            ("x * 2", false),
+            ("topk(1, x)", false),
+        ] {
+            let tree = compiled_histogram_tree(query);
+            let placement =
+                regional_placement(&tree, &routes, FieldKind::Histogram, &[], true).unwrap();
+            assert_eq!(placed, placement.is_some(), "`{query}`: {tree}");
         }
     }
 
