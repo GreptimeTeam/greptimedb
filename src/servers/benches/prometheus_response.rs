@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,19 +20,22 @@ use std::time::Duration;
 use axum::response::IntoResponse;
 use common_query::Output;
 use common_recordbatch::{RecordBatch, RecordBatches};
-use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use datatypes::data_type::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, Schema, SchemaRef};
 use datatypes::vectors::{Float64Vector, StringVector, TimestampMillisecondVector, VectorRef};
 use promql_parser::parser::value::ValueType;
 use servers::http::prometheus::{
-    PromQueryResult, PromSampleValue, PrometheusJsonResponse, PrometheusResponse,
+    PromData, PromQueryResult, PromSampleValue, PromSeriesMatrix, PrometheusJsonResponse,
+    PrometheusResponse,
 };
 
 const SERIES: usize = 64;
 const POINTS: usize = 2048;
 /// Label count of the one-sample-per-series shape an instant query returns.
 const LABELS: usize = 4;
+const EPOCH_MILLIS: i64 = 1_700_000_000_123;
+const STEP_MILLIS: i64 = 15_000;
 
 // Response building is dominated by allocation, so match the allocator the
 // server binary uses instead of the platform default.
@@ -104,6 +108,43 @@ fn input(
     (schema, batches)
 }
 
+/// Builds a fresh response directly on a real epoch-millisecond grid so only
+/// `into_response` is timed.
+fn matrix_response(shape: &str) -> PrometheusJsonResponse {
+    let series = (0..SERIES)
+        .map(|index| {
+            let mut metric = BTreeMap::from([("__name__".to_string(), "metric".to_string())]);
+            for label in 0..LABELS {
+                metric.insert(
+                    format!("label_{label}"),
+                    format!("label-{label}-series-{index:04}"),
+                );
+            }
+            let offset = i64::from(shape == "first_series_offset" && index == 0);
+            let sparse = shape == "sparse" && index > 0;
+            let values = (0..POINTS)
+                .filter(|position| !sparse || !(POINTS / 4..3 * POINTS / 4).contains(position))
+                .map(|position| {
+                    let millis = EPOCH_MILLIS + (position as i64 + offset) * STEP_MILLIS;
+                    (
+                        millis as f64 / 1000.0,
+                        PromSampleValue::Number((position % 1000) as f64 * 0.25),
+                    )
+                })
+                .collect();
+            PromSeriesMatrix {
+                metric,
+                values,
+                histograms: Vec::new(),
+            }
+        })
+        .collect();
+    PrometheusJsonResponse::success(PrometheusResponse::PromData(PromData {
+        result_type: "matrix".to_string(),
+        result: PromQueryResult::Matrix(series),
+    }))
+}
+
 fn bench_prometheus_response(c: &mut Criterion) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -160,6 +201,28 @@ fn bench_prometheus_response(c: &mut Criterion) {
                 });
             }
         }
+    }
+    group.finish();
+}
+
+fn bench_prometheus_into_response(c: &mut Criterion) {
+    let mut group = c.benchmark_group("prometheus_into_response");
+    group.sample_size(20);
+    group.warm_up_time(Duration::from_millis(500));
+    group.measurement_time(Duration::from_secs(2));
+    for shape in ["aligned", "first_series_offset", "sparse"] {
+        let row_count = match shape {
+            "sparse" => POINTS + (SERIES - 1) * (POINTS / 2),
+            _ => SERIES * POINTS,
+        };
+        group.throughput(Throughput::Elements(row_count as u64));
+        group.bench_function(shape, |b| {
+            b.iter_batched(
+                || matrix_response(shape),
+                |response| black_box(response.into_response()),
+                BatchSize::PerIteration,
+            );
+        });
     }
     group.finish();
 }
@@ -226,6 +289,7 @@ fn bench_prometheus_single_point(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_prometheus_response,
+    bench_prometheus_into_response,
     bench_prometheus_single_point
 );
 criterion_main!(benches);

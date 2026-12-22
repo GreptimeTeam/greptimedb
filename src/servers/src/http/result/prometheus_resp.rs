@@ -2777,12 +2777,31 @@ mod tests {
         assert_http_json_matches_serde_json(matrix_response(Vec::new())).await;
     }
 
+    struct FailingSerialize;
+
+    impl Serialize for FailingSerialize {
+        fn serialize<S: Serializer>(&self, _serializer: S) -> std::result::Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("serialize failed"))
+        }
+    }
+
     #[tokio::test]
-    async fn non_matrix_http_json_uses_axum_json_path() {
-        assert_http_json_matches_serde_json(PrometheusJsonResponse::error(
-            StatusCode::InvalidArguments,
-            "bad \"query\"\n",
-        ))
-        .await;
+    async fn matrix_json_response_serialization_error_matches_axum_json() {
+        let expected = axum::Json(FailingSerialize).into_response();
+        let actual = matrix_json_response(serde_json::to_vec(&FailingSerialize));
+
+        let (actual_parts, actual_body) = actual.into_parts();
+        let (expected_parts, expected_body) = expected.into_parts();
+        let actual_body = to_bytes(actual_body, usize::MAX).await.unwrap();
+        let expected_body = to_bytes(expected_body, usize::MAX).await.unwrap();
+
+        assert_eq!(actual_parts.status, http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(actual_parts.status, expected_parts.status);
+        assert_eq!(
+            actual_parts.headers[http::header::CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(actual_parts.headers, expected_parts.headers);
+        assert_eq!(actual_body, expected_body);
     }
 }
