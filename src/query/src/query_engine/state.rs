@@ -87,6 +87,7 @@ use crate::optimizer::sst_manifest_aggregate::{
     SstManifestAggregatePlanner, SstManifestAggregateRule,
 };
 use crate::optimizer::string_normalization::StringNormalizationRule;
+use crate::optimizer::time_range_chunk;
 use crate::optimizer::topk_filter_batch::TopKFilterBatchSize;
 use crate::optimizer::transcribe_atat::TranscribeAtatRule;
 use crate::optimizer::type_conversion::TypeConversionRule;
@@ -735,9 +736,17 @@ impl QueryPlanner for DfQueryPlanner {
         logical_plan: &DfLogicalPlan,
         session: &dyn Session,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        self.physical_planner
+        let physical_plan = self
+            .physical_planner
             .create_physical_plan(logical_plan, session)
-            .await
+            .await?;
+        time_range_chunk::maybe_wrap_physical_plan(
+            logical_plan,
+            physical_plan,
+            session,
+            &self.physical_planner,
+        )
+        .await
     }
 }
 

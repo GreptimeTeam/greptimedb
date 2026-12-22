@@ -831,6 +831,53 @@ impl MergeScanExec {
         self.table_progress.clone()
     }
 
+    /// Returns the logical plan each region runs for this stage.
+    pub(crate) fn remote_input(&self) -> &LogicalPlan {
+        &self.plan
+    }
+
+    /// Returns the query context shared by every region request of this stage.
+    pub(crate) fn query_context(&self) -> &QueryContextRef {
+        &self.query_ctx
+    }
+
+    /// Returns a fresh stage for one time segment: the new plan replaces the
+    /// remote input, mutable execution state is reset, and the optional remote
+    /// dynamic filter producer is not inherited from the template.
+    pub(crate) fn with_remote_input(&self, plan: LogicalPlan) -> Result<Self> {
+        if self.broadcast.is_some() {
+            return Err(DataFusionError::Internal(
+                "MergeScanExec with a materialized build side cannot replace its remote input"
+                    .to_string(),
+            ));
+        }
+        if plan.schema().as_arrow() != self.remote_schema.as_ref() {
+            return Err(DataFusionError::Internal(
+                "MergeScanExec remote input schema changed".to_string(),
+            ));
+        }
+        let metric = ExecutionPlanMetricsSet::new();
+        let scan_metric = MergeScanMetric::new(&metric);
+        let mut rebuilt = self.clone();
+        rebuilt.plan = plan;
+        rebuilt.metric = metric;
+        rebuilt.scan_metric = scan_metric;
+        rebuilt.sub_stage_metrics = Arc::default();
+        rebuilt.partition_metrics = Arc::default();
+        rebuilt.captured_remote_dyn_filters = Arc::default();
+        rebuilt.remote_dyn_filter_producer_id = None;
+        Ok(rebuilt)
+    }
+
+    /// Folds one executed segment's per-region sub-stage metrics into this template stage.
+    pub(crate) fn absorb_sub_stage_metrics(&self, segment: &Self) {
+        let segment_metrics = segment.sub_stage_metrics.lock().unwrap().clone();
+        self.sub_stage_metrics
+            .lock()
+            .unwrap()
+            .extend(segment_metrics);
+    }
+
     /// Conservative row-count upper bound for all selected regions.
     ///
     /// This is not an expected cardinality: DataFusion receives it as an
