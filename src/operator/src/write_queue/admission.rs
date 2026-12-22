@@ -254,10 +254,9 @@ impl Reservation {
 /// preserved there too. In production builds the critical section in
 /// [`Admission::admit`] runs no user callbacks; test-only hooks compile only
 /// under `#[cfg(test)]`. No fallible step mutates shared admission state, and
-/// the entry-id counter is committed last. A lock guard is released on unwind
-/// in either mutex implementation; `parking_lot::Mutex` additionally does not
-/// poison, so a panic in one caller cannot leave later `admit` or `transition`
-/// calls observing a poisoned lock.
+/// the entry-id counter is committed last. Lock guards are released on unwind,
+/// and `parking_lot::Mutex` does not poison, so a panic in one caller cannot
+/// leave later `admit` or `transition` calls observing a poisoned lock.
 struct AdmissionInner {
     state: Mutex<AdmissionState>,
     budget: MemoryBudget,
@@ -364,9 +363,9 @@ impl Admission {
     ///
     /// `Open -> Draining` rejects subsequent admissions; an admission that
     /// already holds the state lock completes before the transition can acquire
-    /// it. The transition does not wait for records admitted earlier to be
-    /// inserted or drained. `Draining -> Closed` only closes the admission
-    /// gate; it does not prove the queue store is empty or drained.
+    /// it. The transition does not wait for previously admitted records to be
+    /// settled or dropped. `Draining -> Closed` only closes the admission gate;
+    /// it does not prove previously admitted records were settled or dropped.
     pub(crate) fn transition(&self, next: QueueState) -> Result<(), QueueStateError> {
         #[cfg(test)]
         if let Some(hook) = &self.inner.transition_hook {
@@ -396,8 +395,7 @@ impl Admission {
     /// request ownership are prepared, immediately before the entry id is
     /// committed. Time spent waiting for the budget lock or preparing those
     /// owners therefore does not consume the retry budget. The deadline is
-    /// stored on the returned [`AdmittedRecord`]; retries must compare against
-    /// that stored instant rather than recomputing a relative budget. A
+    /// stored on the returned [`AdmittedRecord`] as an absolute instant. A
     /// checked-clock overflow rejects admission, rolls back the reservation and
     /// consumes no entry id. On success, the completion entry and its observer
     /// already exist when this method returns. The charges reserved by this
