@@ -22,14 +22,52 @@
 //!   to derive it.
 //! - `record` holds the retry record, its retained request handle and the
 //!   planning metadata replay needs.
+//! - `completion` publishes a record's terminal settlement once and lets
+//!   observers wait for it.
 //!
 //! The dependency direction is one-way: `record` depends on `ledger` and on
 //! the shared `write_request` row attribution and region lookup, while
-//! record-specific single-region insert validation stays in `record`.
-//! `write_queue` does not depend on `write_dispatcher`; request facts shared
-//! by the queue and the dispatcher live in `write_request`. This foundation
-//! provides no queue store, replay runtime, worker, transport submission or
-//! frontend integration, and the queue is not operational yet.
+//! record-specific single-region insert validation stays in `record`;
+//! `completion` depends on `ledger` and `settlement`. `write_queue` does not
+//! depend on `write_dispatcher`; request facts shared by the queue and the
+//! dispatcher live in `write_request`. The lower layers never depend on the
+//! layers above them. This foundation provides no queue store, replay runtime,
+//! worker, transport submission or frontend integration, and the queue is not
+//! operational yet.
+//!
+//! # Completion
+//!
+//! The completion entry publishes a record's terminal settlement exactly once
+//! and makes it observable to every waiter. A completion handle only observes
+//! settlement: waiting never settles, cancels or changes the record.
+//!
+//! A settlement is classified by the `settled_at` instant recorded when it was
+//! published, not by the time a waiter resumes execution. It is observed as
+//! [`CompletionWait::Settled`](completion::CompletionWait::Settled) only when
+//! `settled_at < completion_deadline`; an instant at or after that deadline, or
+//! a deadline that expires with no settlement, yields
+//! [`CompletionWait::Timeout`](completion::CompletionWait::Timeout). Each
+//! waiter, and each wait call on the same handle, classifies the same
+//! settlement independently against its own completion deadline. The
+//! completion deadline is independent of the record's retry deadline.
+//!
+//! The settlement state is mutex-protected, and recording the settlement and
+//! its publication instant in one state-lock critical section is the
+//! publication's linearization point. A waiter creates its notification future
+//! before observing the state. Publication notifies waiters only after
+//! releasing the state lock, so a woken waiter can observe the state without
+//! waiting for the publisher.
+//!
+//! A wait wakes to re-check the entry's settlement state; the notification is
+//! not the settlement result. Timing out or cancelling a wait only ends that
+//! wait operation and leaves the entry's settlement state unchanged for other
+//! or later waiters.
+//!
+//! The completion entry owns the completion charge and the record-slot charge
+//! passed when it is created, and releases them when its last owner is
+//! dropped. A retained [`CompletionHandle`](completion::CompletionHandle) keeps
+//! both accounted after the record itself is settled. Waiting does not change
+//! this ownership or resource lifetime.
 //!
 //! # Memory accounting
 //!
@@ -93,6 +131,9 @@
 //! - `ReplayNotSent`: no replay was submitted and no submission uncertainty
 //!   remains unresolved.
 //!
+//! When several facts hold at once, the earliest variant in this order is the
+//! settlement.
+//!
 //! [`SettlementEvidence`](settlement::SettlementEvidence) stores the
 //! terminal-result evidence used by this precedence in four typed fields;
 //! [`FinalSettlement::from_evidence`](settlement::FinalSettlement::from_evidence)
@@ -118,7 +159,11 @@
 //! stage: it does not mean the original first-round attempt was unsubmitted or
 //! not applied, and the record's first-round outcome never determines the
 //! settlement.
+//!
+//! The settlement owner's drop fallback and its limitations belong to the
+//! admission layer, which is not part of this foundation.
 
+mod completion;
 mod ledger;
 mod record;
 mod settlement;

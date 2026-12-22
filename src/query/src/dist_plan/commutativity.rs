@@ -453,6 +453,32 @@ pub(crate) fn paired_isolated_candidate(candidate: &LogicalPlan, parent: &Logica
         && paired_candidate_ranking(candidate_fused.tree().root(), parent_fused.tree().root())
 }
 
+/// Whether `plan` holds a bare multi-scan `FusedSeries` over one table that the analyzer places
+/// in a region.
+///
+/// Such a node matches its scans independently, so it is correct only when one region owns every
+/// row.
+pub(crate) fn requires_single_region_route(plan: &LogicalPlan) -> DfResult<bool> {
+    plan.exists(|node| {
+        Ok(matches!(
+            node,
+            LogicalPlan::Extension(extension)
+                if extension
+                    .node
+                    .as_any()
+                    .downcast_ref::<FusedSeries>()
+                    .is_some_and(|fused| fused.children().len() > 1)
+                    && matches!(
+                        Categorizer::check_extension_plan(
+                            extension.node.as_ref(),
+                            &AliasMapping::default(),
+                        ),
+                        Commutativity::Commutative
+                    )
+        ))
+    })
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::{BTreeMap, BTreeSet};

@@ -27,7 +27,7 @@ use crate::fulltext_index::native::{
     BLOCK_BYTES, DIRECT, DIRECT_MIN_ROWS, FORMAT_VERSION, FORMAT_VERSION_POSITIONS,
     MAX_FRAME_BYTES, MAX_SEPARATOR_BYTES, MAX_SEPARATORS, MODE_LOWERED, MODE_LOWERED_REGULAR,
     MODE_SENSITIVE, NO_PAIRS, SEPARATOR_FIRST_ID, SEPARATOR_OVERLAP, SEPARATOR_UNKNOWN, invalid,
-    pair_key, read_varint, seal_frame, too_large, u32_len, write_varint,
+    is_indexed_term, pair_key, read_varint, seal_frame, too_large, u32_len, write_varint,
 };
 
 /// Estimated bytes a new term reserves in the term map before it is inserted,
@@ -241,6 +241,9 @@ impl NativeIndexWriter {
         };
         let mut tokens = tokenize(text);
         let positioned = matches!(self.terms, Terms::Positioned(..));
+        if !positioned {
+            tokens.retain(|token| is_indexed_term(token));
+        }
         let per_token = TERM_RESERVE_BYTES
             + if positioned {
                 POSITION_ENTRY_BYTES + POSITION_RESERVE_BYTES

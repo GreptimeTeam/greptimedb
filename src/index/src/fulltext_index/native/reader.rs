@@ -230,12 +230,14 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
 
     /// Whether the terms were lowercased and no row has a character whose
     /// lowercase changes token boundaries (see `has_irregular_lowercase`). Then
-    /// every token of a row, lowercased, is an indexed term of that row.
+    /// every token of a row, lowercased, is a term of that row, indexed unless
+    /// it fails [`is_indexed_term`](super::is_indexed_term).
     pub fn lowercase_keeps_tokens(&self) -> bool {
         self.regular
     }
 
-    /// Returns the rows that contain `term` as a token.
+    /// Returns the rows that contain `term` as a token. A term that fails
+    /// [`is_indexed_term`](super::is_indexed_term) is never found.
     pub async fn find(&self, term: impl AsRef<[u8]>) -> Result<RoaringBitmap> {
         let mut rows = RoaringBitmap::new();
         for posting in self.lookup(term.as_ref(), false).await? {
