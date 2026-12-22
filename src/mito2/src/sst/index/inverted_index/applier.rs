@@ -129,6 +129,9 @@ pub(crate) struct InvertedIndexApplier {
     /// The cache of index files.
     file_cache: Option<FileCacheRef>,
 
+    /// Whether a read that misses the file cache queues a download into it.
+    download_on_miss: bool,
+
     /// The puffin manager factory.
     puffin_manager_factory: PuffinManagerFactory,
 
@@ -212,6 +215,7 @@ impl InvertedIndexApplier {
             path_type,
             store,
             file_cache: None,
+            download_on_miss: false,
             puffin_manager_factory,
             remote_puffin_manager,
             cached_puffin_manager: None,
@@ -226,7 +230,11 @@ impl InvertedIndexApplier {
     }
 
     /// Sets the file cache.
-    pub fn with_file_cache(mut self, file_cache: Option<FileCacheRef>) -> Self {
+    pub fn with_file_cache(
+        mut self,
+        file_cache: Option<FileCacheRef>,
+        download_on_miss: bool,
+    ) -> Self {
         self.cached_puffin_manager = file_cache.as_ref().map(|cache| {
             self.puffin_manager_factory.build_cached(
                 &self.remote_puffin_manager,
@@ -235,6 +243,7 @@ impl InvertedIndexApplier {
             )
         });
         self.file_cache = file_cache;
+        self.download_on_miss = download_on_miss;
         self
     }
 
@@ -421,7 +430,7 @@ impl InvertedIndexApplier {
 
         // Trigger background download if file cache and file size are available
         trigger_index_background_download(
-            self.file_cache.as_ref(),
+            self.file_cache.as_ref().filter(|_| self.download_on_miss),
             &file_id,
             file_size_hint,
             &path_factory,

@@ -69,7 +69,12 @@ impl ConstraintPruner {
         // Collect all partition expressions for unified normalization
         let Some(mut all_partition_expressions) = partitions
             .iter()
-            .map(|partition| partition.partition_expr.clone())
+            .map(|partition| {
+                partition
+                    .partition_expr
+                    .as_ref()
+                    .map(|expr| (**expr).clone())
+            })
             .collect::<Option<Vec<_>>>()
         else {
             debug!(
@@ -391,6 +396,8 @@ pub(crate) fn partition_comparison_matches(op: &RestrictedOp, ordering: Ordering
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use common_time::Timestamp;
     use datatypes::value::Value;
     use partition::PartitionRule;
@@ -403,7 +410,7 @@ mod tests {
     fn create_test_partition_info(region_id: u64, expr: Option<PartitionExpr>) -> PartitionInfo {
         PartitionInfo {
             id: RegionId::new(1, region_id as u32),
-            partition_expr: expr,
+            partition_expr: expr.map(Arc::new),
         }
     }
 

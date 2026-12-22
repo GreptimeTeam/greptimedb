@@ -1955,6 +1955,87 @@ async fn test_grpc_json2_row_inserts(distributed: bool) {
     env.shutdown().await;
 }
 
+#[cfg(not(feature = "enterprise"))]
+#[tokio::test]
+async fn test_grpc_sketch_options_in_default_build() {
+    use api::v1::{ColumnOptions, SetTableOptions, UnsetTableOptions};
+    use datatypes::schema::{HLL_KEY, KLL_KEY, MG_KEY};
+
+    let (instance, server) = setup_grpc_server(StorageType::File, "grpc_sketch_options").await;
+    let client = Client::with_urls(vec![server.bind_addr().unwrap().to_string()]);
+    let db = Database::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, client);
+    let mut create = testing_create_expr();
+    let host = create
+        .column_defs
+        .iter_mut()
+        .find(|col| col.name == "host")
+        .unwrap();
+    let options = ColumnOptions {
+        options: [
+            ("hll".into(), r#"{"precision":12}"#.into()),
+            ("kll".into(), r#"{"capacity":128}"#.into()),
+            ("mg".into(), r#"{"capacity":32}"#.into()),
+        ]
+        .into(),
+    };
+    host.options = Some(options.clone());
+    db.create(create).await.unwrap();
+
+    let alter = |kind| AlterTableExpr {
+        catalog_name: DEFAULT_CATALOG_NAME.into(),
+        schema_name: DEFAULT_SCHEMA_NAME.into(),
+        table_name: "demo".into(),
+        kind: Some(kind),
+    };
+    db.alter(alter(Kind::AddColumns(AddColumns {
+        add_columns: vec![AddColumn {
+            column_def: Some(ColumnDef {
+                name: "other_tag".into(),
+                data_type: ColumnDataType::String as i32,
+                is_nullable: true,
+                semantic_type: SemanticType::Tag as i32,
+                options: Some(options),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+    })))
+    .await
+    .unwrap();
+
+    let table = instance
+        .fe_instance()
+        .catalog_manager()
+        .table(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "demo", None)
+        .await
+        .unwrap()
+        .unwrap();
+    let schema = table.schema();
+    for name in ["host", "other_tag"] {
+        let column = schema.column_schema_by_name(name).unwrap();
+        for key in [HLL_KEY, KLL_KEY, MG_KEY] {
+            assert!(!column.metadata().contains_key(key), "{name}: {key}");
+        }
+    }
+
+    let window = "index.sketch.time_window";
+    for kind in [
+        Kind::SetTableOptions(SetTableOptions {
+            table_options: vec![api::v1::Option {
+                key: window.into(),
+                value: "10m".into(),
+            }],
+        }),
+        Kind::UnsetTableOptions(UnsetTableOptions {
+            keys: vec![window.into()],
+        }),
+    ] {
+        let err = db.alter(alter(kind)).await.unwrap_err().to_string();
+        assert!(err.contains(window), "{err}");
+    }
+    server.shutdown().await.unwrap();
+}
+
 pub async fn test_insert_and_select(store_type: StorageType) {
     common_telemetry::init_default_ut_logging();
     let (_db, fe_grpc_server) = setup_grpc_server(store_type, "test_insert_and_select").await;
@@ -2775,7 +2856,8 @@ async fn test_exemplar_otel_arrow_skips_non_metric_source(distributed: bool) {
     use servers::query_handler::sql::SqlQueryHandler;
     use session::context::QueryContext;
 
-    let env = MockInstanceImpl::new("exemplar_otel_arrow", distributed).await;
+    let env =
+        MockInstanceImpl::new_with_otlp_exemplars("exemplar_otel_arrow", distributed, true).await;
     let frontend = env.frontend();
     let server = setup_grpc_server_for_frontend_instance(frontend.clone(), None).await;
     let mut client =

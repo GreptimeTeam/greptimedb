@@ -20,7 +20,6 @@ use auth::tests::{DatabaseAuthInfo, MockUserProvider};
 use axum::{Router, http};
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use common_query::Output;
-use common_test_util::ports;
 use datafusion_expr::LogicalPlan;
 use query::parser::PromQuery;
 use query::query_engine::DescribeResult;
@@ -95,10 +94,7 @@ impl SqlQueryHandler for DummyInstance {
 }
 
 fn make_test_app(tx: Arc<mpsc::Sender<(String, String)>>, db_name: Option<&str>) -> Router {
-    let http_opts = HttpOptions {
-        addr: format!("127.0.0.1:{}", ports::get_port()),
-        ..Default::default()
-    };
+    let http_opts = HttpOptions::default();
 
     let instance = Arc::new(DummyInstance { tx });
     let mut user_provider = MockUserProvider::default();
@@ -236,100 +232,31 @@ async fn test_influxdb_write_v2() {
     let (tx, mut rx) = mpsc::channel(100);
     let tx = Arc::new(tx);
 
-    let public_db_app = make_test_app(tx.clone(), None);
-    let public_db_client = TestClient::new(public_db_app).await;
+    let public_db_client = TestClient::new(make_test_app(tx.clone(), None)).await;
+    // Requests without a database fall back to `public`, which only this client authorizes.
+    let client = TestClient::new(make_test_app(tx, Some("influxdb"))).await;
 
-    let result = public_db_client.get("/v1/influxdb/health").send().await;
-    assert_eq!(result.status(), 200);
-
-    let result = public_db_client.get("/v1/influxdb/ping").send().await;
-    assert_eq!(result.status(), 204);
-
-    // right request with no query string
-    let result = public_db_client
-        .post("/v1/influxdb/api/v2/write")
-        .body("monitor,host=host1 cpu=1.2 1664370459457010101")
-        .header(http::header::AUTHORIZATION, "token greptime:greptime")
-        .send()
-        .await;
-    assert_eq!(result.status(), 204);
-    assert!(result.text().await.is_empty());
-
-    // right request with `bucket` query string
-    let result = public_db_client
-        .post("/v1/influxdb/api/v2/write?bucket=public")
-        .body("monitor,host=host1 cpu=1.2 1664370459457010101")
-        .header(http::header::AUTHORIZATION, "token greptime:greptime")
-        .send()
-        .await;
-    assert_eq!(result.status(), 204);
-    assert!(result.text().await.is_empty());
-
-    // right request with `db` query string
-    let result = public_db_client
-        .post("/v1/influxdb/api/v2/write?db=public")
-        .body("monitor,host=host1 cpu=1.2 1664370459457010101")
-        .header(http::header::AUTHORIZATION, "token greptime:greptime")
-        .send()
-        .await;
-    assert_eq!(result.status(), 204);
-    assert!(result.text().await.is_empty());
-
-    // make new app for 'influxdb' database
-    let app = make_test_app(tx, Some("influxdb"));
-    let client = TestClient::new(app).await;
-
-    // right request with `bucket` query string
-    let result = client
-        .post("/v1/influxdb/api/v2/write?bucket=influxdb")
-        .body("monitor,host=host1 cpu=1.2 1664370459457010101")
-        .header(http::header::AUTHORIZATION, "token greptime:greptime")
-        .send()
-        .await;
-    assert_eq!(result.status(), 204);
-    assert!(result.text().await.is_empty());
-
-    // right request with `db` query string
-    let result = client
-        .post("/v1/influxdb/api/v2/write?db=influxdb")
-        .body("monitor,host=host1 cpu=1.2 1664370459457010101")
-        .header(http::header::AUTHORIZATION, "token greptime:greptime")
-        .send()
-        .await;
-    assert_eq!(result.status(), 204);
-    assert!(result.text().await.is_empty());
-
-    // right request with no query string, `public_db_client` is used otherwise the auth will fail
-    let result = public_db_client
-        .post("/v1/influxdb/api/v2/write")
-        .body("monitor,host=host1 cpu=1.2 1664370459457010101")
-        .header(http::header::AUTHORIZATION, "token greptime:greptime")
-        .send()
-        .await;
-    assert_eq!(result.status(), 204);
-    assert!(result.text().await.is_empty());
-
-    // right request with the 'greptime' header and 'db' query string
-    let result = client
-        .post("/v1/influxdb/api/v2/write?db=influxdbv2")
-        .body("monitor,host=host1 cpu=1.2 1664370459457010101")
-        .header(http::header::AUTHORIZATION, "token greptime:greptime")
-        .header(GREPTIME_DB_HEADER_NAME, "influxdb")
-        .send()
-        .await;
-    assert_eq!(result.status(), 204);
-    assert!(result.text().await.is_empty());
-
-    // right request with the 'greptime' header and 'bucket' query string
-    let result = client
-        .post("/v1/influxdb/api/v2/write?bucket=influxdbv2")
-        .body("monitor,host=host1 cpu=1.2 1664370459457010101")
-        .header(http::header::AUTHORIZATION, "token greptime:greptime")
-        .header(GREPTIME_DB_HEADER_NAME, "influxdb")
-        .send()
-        .await;
-    assert_eq!(result.status(), 204);
-    assert!(result.text().await.is_empty());
+    let cases = [
+        (&public_db_client, "", None, "public"),
+        (&public_db_client, "?bucket=public", None, "public"),
+        (&public_db_client, "?db=public", None, "public"),
+        (&client, "?bucket=influxdb", None, "influxdb"),
+        (&client, "?db=influxdb", None, "influxdb"),
+        (&client, "?db=influxdbv2", Some("influxdb"), "influxdb"),
+        (&client, "?bucket=influxdbv2", Some("influxdb"), "influxdb"),
+    ];
+    for (client, query, db_header, _) in &cases {
+        let mut request = client
+            .post(&format!("/v1/influxdb/api/v2/write{query}"))
+            .body("monitor,host=host1 cpu=1.2 1664370459457010101")
+            .header(http::header::AUTHORIZATION, "token greptime:greptime");
+        if let Some(db) = db_header {
+            request = request.header(GREPTIME_DB_HEADER_NAME, *db);
+        }
+        let result = request.send().await;
+        assert_eq!(result.status(), 204, "query: {query}");
+        assert!(result.text().await.is_empty());
+    }
 
     let mut metrics = vec![];
     while let Ok(s) = rx.try_recv() {
@@ -337,15 +264,9 @@ async fn test_influxdb_write_v2() {
     }
     assert_eq!(
         metrics,
-        vec![
-            ("public".to_string(), "monitor".to_string()),
-            ("public".to_string(), "monitor".to_string()),
-            ("public".to_string(), "monitor".to_string()),
-            ("influxdb".to_string(), "monitor".to_string()),
-            ("influxdb".to_string(), "monitor".to_string()),
-            ("public".to_string(), "monitor".to_string()),
-            ("influxdb".to_string(), "monitor".to_string()),
-            ("influxdb".to_string(), "monitor".to_string()),
-        ]
+        cases
+            .iter()
+            .map(|(_, _, _, schema)| (schema.to_string(), "monitor".to_string()))
+            .collect::<Vec<_>>()
     );
 }

@@ -53,6 +53,9 @@ pub struct OtlpMetricCtx {
     /// Set from the server's `otlp.experimental_enable_resource_info`; off
     /// means the resource descriptor is not synthesized at all.
     pub resource_info: bool,
+    /// Set from the server's `otlp.store_exemplars`; off means exemplars are
+    /// dropped and counted during metric preparation.
+    pub store_exemplars: bool,
     pub metric_type: MetricType,
     pub metric_translation_strategy: OtlpMetricTranslationStrategy,
 }

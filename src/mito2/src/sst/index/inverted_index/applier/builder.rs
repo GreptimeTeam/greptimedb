@@ -59,6 +59,7 @@ pub(crate) struct InvertedIndexApplierBuilder<'a> {
 
     /// File cache, required argument for constructing [`InvertedIndexApplier`].
     file_cache: Option<FileCacheRef>,
+    download_on_miss: bool,
 
     /// Metadata of the region, used to get metadata like column type.
     metadata: &'a RegionMetadata,
@@ -101,6 +102,7 @@ impl<'a> InvertedIndexApplierBuilder<'a> {
             output: BTreeMap::default(),
             puffin_manager_factory,
             file_cache: None,
+            download_on_miss: false,
             inverted_index_cache: None,
             puffin_metadata_cache: None,
             dynamic_metrics: false,
@@ -108,8 +110,13 @@ impl<'a> InvertedIndexApplierBuilder<'a> {
     }
 
     /// Sets the file cache.
-    pub fn with_file_cache(mut self, file_cache: Option<FileCacheRef>) -> Self {
+    pub fn with_file_cache(
+        mut self,
+        file_cache: Option<FileCacheRef>,
+        download_on_miss: bool,
+    ) -> Self {
         self.file_cache = file_cache;
+        self.download_on_miss = download_on_miss;
         self
     }
 
@@ -160,7 +167,7 @@ impl<'a> InvertedIndexApplierBuilder<'a> {
                 expected_predicate_target_types,
                 self.dynamic_metrics,
             )?
-            .with_file_cache(self.file_cache)
+            .with_file_cache(self.file_cache, self.download_on_miss)
             .with_puffin_metadata_cache(self.puffin_metadata_cache)
             .with_index_cache(self.inverted_index_cache),
         ))

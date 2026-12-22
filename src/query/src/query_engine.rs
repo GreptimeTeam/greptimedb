@@ -17,11 +17,13 @@ mod default_serializer;
 pub mod options;
 pub mod runtime;
 mod state;
+mod table_function;
+
 use std::any::Any;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use catalog::CatalogManagerRef;
+use catalog_api::CatalogManagerRef;
 use common_base::Plugins;
 use common_function::function_factory::ScalarFunctionFactory;
 use common_function::function_registry::FUNCTION_REGISTRY;
@@ -46,6 +48,11 @@ pub use crate::query_engine::runtime::{
     DefaultQueryRuntimeProvider, QueryRuntimeContext, QueryRuntimeProvider, QueryRuntimeProviderRef,
 };
 pub use crate::query_engine::state::QueryEngineState;
+pub(crate) use crate::query_engine::state::bounded_memory_pool;
+pub(crate) use crate::query_engine::table_function::{BoundTableProvider, bound_relation_planners};
+pub use crate::query_engine::table_function::{
+    TableFunctionArg, TableFunctionBinder, TableFunctionBinderRef,
+};
 use crate::region_query::RegionQueryHandlerRef;
 
 /// Describe statement result
@@ -98,6 +105,28 @@ pub trait QueryEngine: Send + Sync {
 
     /// Create a [`QueryEngineContext`].
     fn engine_context(&self, query_ctx: QueryContextRef) -> Result<QueryEngineContext>;
+
+    /// Returns `query_ctx` with the process-local memory scope it resolves to
+    /// recorded on it.
+    ///
+    /// Call this at every entry that dispatches work under a query context, so a
+    /// request that declares a memory budget either runs entirely under that
+    /// budget or is refused, instead of each nested execution deriving a fresh
+    /// one of its own.
+    ///
+    /// Fallible: a budget the engine cannot enforce - or cannot parse - is
+    /// returned as an error rather than dropped. That matters because not every
+    /// statement reaches the engine to be refused later; a literal
+    /// `INSERT ... VALUES`, for instance, is written through the statement
+    /// executor's fast path.
+    ///
+    /// The default engine resolves no scope and therefore cannot fail.
+    fn with_flow_memory_scope_fallible(
+        &self,
+        query_ctx: QueryContextRef,
+    ) -> Result<QueryContextRef> {
+        Ok(query_ctx)
+    }
 
     /// Retrieve the query engine state [`QueryEngineState`]
     fn engine_state(&self) -> &QueryEngineState;

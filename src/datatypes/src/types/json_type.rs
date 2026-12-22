@@ -23,7 +23,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::Error;
 use crate::data_type::DataType;
-use crate::error::{InvalidJsonSnafu, InvalidJsonbSnafu, Result, UnsupportedArrowTypeSnafu};
+use crate::error::{
+    InvalidJsonSnafu, InvalidJsonbSnafu, Result, UnsupportedArrowTypeSnafu,
+    UnsupportedJsonNativeTypeSnafu,
+};
 use crate::prelude::ConcreteDataType;
 use crate::scalars::ScalarVectorBuilder;
 use crate::type_id::LogicalTypeId;
@@ -153,9 +156,11 @@ impl JsonNativeType {
     }
 }
 
-impl From<&ConcreteDataType> for JsonNativeType {
-    fn from(value: &ConcreteDataType) -> Self {
-        match value {
+impl TryFrom<&ConcreteDataType> for JsonNativeType {
+    type Error = Error;
+
+    fn try_from(value: &ConcreteDataType) -> Result<Self> {
+        let native_type = match value {
             ConcreteDataType::Null(_) => JsonNativeType::Null,
             ConcreteDataType::Boolean(_) => JsonNativeType::Bool,
             ConcreteDataType::UInt64(_)
@@ -169,19 +174,25 @@ impl From<&ConcreteDataType> for JsonNativeType {
             ConcreteDataType::Float64(_) | ConcreteDataType::Float32(_) => JsonNativeType::f64(),
             ConcreteDataType::String(_) => JsonNativeType::String,
             ConcreteDataType::List(list_type) => {
-                JsonNativeType::Array(Box::new(JsonNativeType::from(list_type.item_type())))
+                JsonNativeType::Array(Box::new(Self::try_from(list_type.item_type())?))
             }
             ConcreteDataType::Struct(struct_type) => JsonNativeType::Object(
                 struct_type
                     .fields()
                     .iter()
-                    .map(|field| (field.name().to_string(), field.data_type().into()))
-                    .collect(),
+                    .map(|field| Ok((field.name().to_string(), Self::try_from(field.data_type())?)))
+                    .collect::<Result<_>>()?,
             ),
             ConcreteDataType::Json(json_type) => json_type.native_type().clone(),
             ConcreteDataType::Binary(_) => JsonNativeType::Variant,
-            _ => unreachable!(),
-        }
+            data_type => {
+                return UnsupportedJsonNativeTypeSnafu {
+                    data_type: data_type.clone(),
+                }
+                .fail();
+            }
+        };
+        Ok(native_type)
     }
 }
 

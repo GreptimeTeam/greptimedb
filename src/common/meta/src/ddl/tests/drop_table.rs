@@ -45,6 +45,8 @@ use crate::ddl::create_table::CreateTableProcedure;
 use crate::ddl::drop_table::{DropTableProcedure, DropTableState};
 #[cfg(feature = "enterprise")]
 use crate::ddl::purge_dropped_table::PurgeDroppedTableProcedure;
+#[cfg(feature = "enterprise")]
+use crate::ddl::test_util::create_default_schema;
 use crate::ddl::test_util::create_table::test_create_table_task;
 use crate::ddl::test_util::datanode_handler::{DatanodeWatcher, NaiveDatanodeHandler};
 use crate::ddl::test_util::{
@@ -58,6 +60,8 @@ use crate::ddl::{DetectingRegion, RegionFailureDetectorController, TableMetadata
 use crate::error::{self, Error};
 #[cfg(feature = "enterprise")]
 use crate::key::MetadataKey;
+#[cfg(feature = "enterprise")]
+use crate::key::schema_name::SchemaNameKey;
 #[cfg(feature = "enterprise")]
 use crate::key::table_name::TableNameKey;
 use crate::key::table_route::TableRouteValue;
@@ -100,6 +104,7 @@ async fn create_dropped_table(
     dropped_at: Option<i64>,
     retention_expires_at: Option<i64>,
 ) {
+    create_default_schema(context).await;
     let task = test_create_table_task("foo", table_id);
     let table_name = task.table_name();
     let table_route = TableRouteValue::physical(vec![]);
@@ -186,7 +191,7 @@ fn test_drop_table_lock_key_includes_table_name() {
     assert!(
         keys.iter().any(|key| matches!(
             key,
-            StringKey::Exclusive(key) if key == "__table_name_lock/greptime.public.foo"
+            StringKey::Exclusive(key) if key == "__table_name_lock/greptime/public/foo"
         )),
         "drop lock keys should include the table name: {keys:?}"
     );
@@ -986,6 +991,7 @@ async fn test_hard_drop_keeps_delete_tombstone_flow() {
 async fn test_create_table_succeeds_while_tombstone_exists() {
     let node_manager = Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler));
     let mut ddl_context = new_ddl_context(node_manager);
+    create_default_schema(&ddl_context).await;
     ddl_context.soft_drop_enabled = true;
     let dropped_table_id = 1024;
     let table_name = "foo";
@@ -1124,6 +1130,33 @@ async fn test_hard_drop_recreated_table_ignores_previous_orphan_tombstone() {
 
 #[cfg(feature = "enterprise")]
 #[tokio::test]
+async fn test_undrop_rejects_missing_schema() {
+    let context = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
+    let table_id = 1024;
+    create_dropped_table(&context, table_id, Some(1), Some(i64::MAX)).await;
+    context
+        .table_metadata_manager
+        .schema_manager()
+        .delete(SchemaNameKey::default())
+        .await
+        .unwrap();
+
+    let name = test_create_table_task("foo", table_id).table_name();
+    for original_name in [None, Some(name)] {
+        let mut procedure = UndropTableProcedure::new_with_original_table_name(
+            new_undrop_table_task(table_id),
+            context.clone(),
+            original_name,
+        );
+        assert_matches!(
+            procedure.on_prepare().await,
+            Err(Error::SchemaNotFound { .. })
+        );
+    }
+}
+
+#[cfg(feature = "enterprise")]
+#[tokio::test]
 async fn test_undrop_table_restores_metadata_and_reopens_regions() {
     let (tx, mut rx) = mpsc::channel(8);
     let datanode_handler = DatanodeWatcher::new(tx);
@@ -1131,6 +1164,7 @@ async fn test_undrop_table_restores_metadata_and_reopens_regions() {
     let detector_controller = Arc::new(RecordingRegionFailureDetectorController::default());
     let kv_backend = Arc::new(MemoryKvBackend::new());
     let mut ddl_context = new_ddl_context_with_kv_backend(node_manager, kv_backend.clone());
+    create_default_schema(&ddl_context).await;
     ddl_context.soft_drop_enabled = true;
     ddl_context.region_failure_detector_controller = detector_controller.clone();
     let table_id = 1024;
@@ -1241,6 +1275,7 @@ async fn test_undrop_table_opens_regions_before_restoring_live_metadata() {
     let datanode_handler = DatanodeWatcher::new(tx);
     let node_manager = Arc::new(MockDatanodeManager::new(datanode_handler));
     let mut ddl_context = new_ddl_context(node_manager);
+    create_default_schema(&ddl_context).await;
     ddl_context.soft_drop_enabled = true;
     let table_id = 1024;
     let table_name = "foo";
@@ -1299,6 +1334,7 @@ async fn test_undrop_logical_table_skips_datanode_open() {
     let datanode_handler = DatanodeWatcher::new(tx);
     let node_manager = Arc::new(MockDatanodeManager::new(datanode_handler));
     let mut ddl_context = new_ddl_context(node_manager);
+    create_default_schema(&ddl_context).await;
     ddl_context.soft_drop_enabled = true;
     let physical_table_id = 1024;
     let logical_table_id = 1025;
@@ -1541,6 +1577,7 @@ async fn test_purge_metric_logical_table_fails() {
 async fn test_undrop_table_fails_when_live_name_exists() {
     let node_manager = Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler));
     let mut ddl_context = new_ddl_context(node_manager);
+    create_default_schema(&ddl_context).await;
     ddl_context.soft_drop_enabled = true;
     let dropped_table_id = 1024;
     let live_table_id = 1025;
@@ -1582,6 +1619,7 @@ async fn test_undrop_table_fails_when_live_name_exists() {
 async fn test_undrop_table_fails_when_live_name_is_created_after_prepare() {
     let node_manager = Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler));
     let mut ddl_context = new_ddl_context(node_manager);
+    create_default_schema(&ddl_context).await;
     ddl_context.soft_drop_enabled = true;
     let dropped_table_id = 1024;
     let live_table_id = 1025;
@@ -1642,6 +1680,7 @@ async fn test_undrop_table_closes_opened_regions_when_restore_metadata_races_wit
     let node_manager = Arc::new(MockDatanodeManager::new(datanode_handler));
     let detector_controller = Arc::new(RecordingRegionFailureDetectorController::default());
     let mut ddl_context = new_ddl_context(node_manager);
+    create_default_schema(&ddl_context).await;
     ddl_context.soft_drop_enabled = true;
     ddl_context.region_failure_detector_controller = detector_controller.clone();
     let dropped_table_id = 1024;
@@ -1791,7 +1830,7 @@ async fn test_undrop_table_lock_key_includes_original_table_name_before_prepare(
     assert!(
         keys.iter().any(|key| matches!(
             key,
-            StringKey::Exclusive(key) if key == "__table_name_lock/greptime.public.foo"
+            StringKey::Exclusive(key) if key == "__table_name_lock/greptime/public/foo"
         )),
         "undrop lock keys should include the original table name: {keys:?}"
     );
@@ -1890,6 +1929,7 @@ async fn test_undrop_rejects_stale_id_after_name_tombstone_is_consumed() {
 async fn test_undrop_table_replayed_restore_metadata_is_idempotent() {
     let node_manager = Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler));
     let mut ddl_context = new_ddl_context(node_manager);
+    create_default_schema(&ddl_context).await;
     ddl_context.soft_drop_enabled = true;
     let table_id = 1024;
     let table_name = "foo";
@@ -2459,6 +2499,7 @@ async fn test_recovered_undrop_rejects_replacement_generation() {
 async fn test_legacy_unmarked_tombstone_can_be_undropped_and_purged() {
     let node_manager = Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler));
     let ddl_context = new_ddl_context(node_manager);
+    create_default_schema(&ddl_context).await;
     let table_id = 1024;
     let table_name = test_create_table_task("foo", table_id).table_name();
     let table_route_value = TableRouteValue::physical(vec![]);

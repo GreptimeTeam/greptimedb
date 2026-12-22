@@ -23,13 +23,13 @@ use common_error::ext::BoxedError;
 use common_telemetry::warn;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::extension::json::Json2ExtensionType;
-use index::target::IndexTarget;
+use index::target::{IndexTarget, JsonPathTarget};
 
 use crate::config::InvertedIndexConfig;
 use crate::read::Batch;
 use crate::sst::file::FileMeta;
 use crate::sst::index::handler::builtin::{
-    builtin_is_current, column_target_id, normalize_entries, target_column_id,
+    builtin_is_current, normalize_entries, target_column_id,
 };
 use crate::sst::index::handler::{
     BuildContext, IndexCreator, PlanContext, PlanEntry, PlannedIndex,
@@ -115,10 +115,23 @@ impl PlannedIndex for InvertedPlan {
         &self.entries
     }
 
+    fn json_path_indexes(&self) -> Box<dyn Iterator<Item = (IndexKind, &JsonPathTarget)> + '_> {
+        super::json_path_indexes(IndexKind::Inverted, self.targets.iter())
+    }
+
     async fn build(
         &self,
         context: &BuildContext<'_>,
     ) -> Result<Option<Box<dyn IndexCreator>>, BoxedError> {
+        let targets: Vec<_> = self
+            .targets
+            .iter()
+            .filter(|target| !context.should_skip(IndexKind::Inverted, target))
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            return Ok(None);
+        }
         // Segments may span row groups; readers split them at row group boundaries.
         Ok(Some(Box::new(InvertedIndexer::new(
             context.output.file_id(),
@@ -126,7 +139,7 @@ impl PlannedIndex for InvertedPlan {
             context.intermediate_manager.clone(),
             self.config.mem_threshold_on_create(),
             self.segment_row_count,
-            self.targets.clone(),
+            targets,
         ))))
     }
 
@@ -136,14 +149,6 @@ impl PlannedIndex for InvertedPlan {
 }
 
 fn json_inverted_targets(context: &PlanContext<'_>) -> Vec<IndexTarget> {
-    // FIXME: Rebuilds replace the whole Puffin file and can drop existing JSON path indexes.
-    if !matches!(
-        context.build_type,
-        IndexBuildType::Flush | IndexBuildType::Compact
-    ) {
-        return Vec::new();
-    }
-
     let mut targets = Vec::new();
     for column in &context.metadata.column_metadatas {
         if !column.column_schema.data_type.is_json2() {
@@ -186,23 +191,13 @@ impl IndexCreator for InvertedIndexer {
         &mut self,
         writer: &mut SstPuffinWriter,
     ) -> Result<Vec<CompletedEntry>, BoxedError> {
-        let mut columns: Vec<_> = Self::indexed_targets(self)
-            .filter_map(column_target_id)
-            .map(Some)
-            .collect();
         let (_, bytes) = Self::finish(self, writer).await.map_err(BoxedError::new)?;
         if bytes == 0 {
             return Ok(Vec::new());
         }
-        if columns.is_empty() {
-            columns.push(None);
-        }
-        columns.sort_unstable();
-        columns.dedup();
-        Ok(columns
-            .into_iter()
-            .map(|column_id| CompletedEntry {
-                column_id,
+        Ok(Self::indexed_targets(self)
+            .map(|target| CompletedEntry {
+                target: target.clone(),
                 kind: IndexKind::Inverted,
                 format_version: 0,
             })
@@ -238,7 +233,7 @@ mod tests {
     use crate::test_util::sst_util;
 
     #[test]
-    fn test_json_inverted_plan_preserves_build_scope() {
+    fn test_json_inverted_plan_includes_path_for_all_build_types() {
         let mut metadata = sst_util::sst_region_metadata();
         let column = &mut metadata.column_metadatas[2].column_schema;
         column.data_type = ConcreteDataType::json2(JsonNativeType::Object(JsonObjectType::new()));
@@ -259,11 +254,15 @@ mod tests {
         let options = IndexOptions::default();
         let config = InvertedIndexConfig::default();
 
-        for (build_type, expected_columns) in [
-            (IndexBuildType::Flush, vec![0, 2]),
-            (IndexBuildType::Compact, vec![0, 2]),
-            (IndexBuildType::Manual, vec![0]),
-            (IndexBuildType::SchemaChange, vec![0]),
+        let expected = [
+            IndexTarget::ColumnId(0),
+            IndexTarget::new_json_path(2, vec!["value".into()]).unwrap(),
+        ];
+        for build_type in [
+            IndexBuildType::Flush,
+            IndexBuildType::Compact,
+            IndexBuildType::Manual,
+            IndexBuildType::SchemaChange,
         ] {
             let context = PlanContext {
                 metadata: &metadata,
@@ -272,15 +271,7 @@ mod tests {
                 existing_indexes: &[],
             };
             let plan = InvertedPlan::plan(&config, &context).unwrap().unwrap();
-            let columns: Vec<_> = plan
-                .targets
-                .iter()
-                .map(|target| match target {
-                    IndexTarget::ColumnId(id) => *id,
-                    IndexTarget::JsonPath(path) => path.column_id(),
-                })
-                .collect();
-            assert_eq!(columns, expected_columns, "{build_type:?}");
+            assert_eq!(plan.targets, expected, "{build_type:?}");
         }
     }
 }

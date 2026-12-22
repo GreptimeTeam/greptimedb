@@ -14,16 +14,17 @@
 
 //! Streaming sample writing with bounded blocks and owned outputs.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use datatypes::arrow::array::{
-    Array, ArrayRef, AsArray, BinaryArray, DictionaryArray, Float64Array, StructArray, UInt8Array,
-    UInt64Array,
+    Array, ArrayRef, AsArray, Float64Array, StructArray, UInt8Array, UInt64Array,
 };
 use datatypes::arrow::compute::concat;
-use datatypes::arrow::datatypes::{DataType, UInt32Type};
+use datatypes::arrow::compute::kernels::coalesce::BatchCoalescer;
+use datatypes::arrow::datatypes::DataType;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::prelude::DataType as _;
 use datatypes::timestamp::timestamp_array_to_primitive;
@@ -33,25 +34,64 @@ use snafu::ResultExt;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{FileId, consts};
 
+use crate::cache::file_cache::FileType;
 use crate::error::{ComputeArrowSnafu, Result, SerdeJsonSnafu};
-use crate::series_index::artifact::{ArtifactFormat, ArtifactMetadata, ArtifactObject};
+use crate::read::FlatSource;
 use crate::series_index::artifact_writer::Outputs;
+use crate::series_index::columnar::writer::{ColumnarWriter, timestamp_values};
 use crate::series_index::format::FormatWriter;
-use crate::series_index::identity::{ExactSeriesKey, IdentityEncoding};
+use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::series_index::samples::histogram::ChunkBound;
 use crate::series_index::samples::ipc_pages;
 use crate::series_index::samples::metadata::{self, Block, Column, KeyRef, Page, PageReference};
 use crate::series_index::samples::{
     ColumnarSamplesFormat, FLOAT64_ENCODING, MANIFEST_LIMIT, MAX_ROWS, Manifest, MemoryArtifact,
-    MemorySamplePart, MetricSeriesId, Part, SHUFFLED_FLOAT64_ENCODING, SamplesLayout,
-    TimestampColumn, TimestampUnit, ValueColumn, codec, histogram, invalid, require, valid_rows,
-    validate_narthex_metadata,
+    MemorySamplePart, MetricSeriesId, Part, PartDescriptor, SHUFFLED_FLOAT64_ENCODING,
+    SamplesLayout, SamplesSchema, TimestampColumn, TimestampUnit, ValueColumn, codec, histogram,
+    invalid, require, valid_rows, validate_narthex_metadata,
 };
-use crate::sst::file::NarthexSamplePartMeta;
+use crate::sst::file::{NarthexSamplePartMeta, NarthexSamplesMeta};
 use crate::sst::location::narthex_part_path;
 
 use crate::sst::DEFAULT_WRITE_BUFFER_SIZE;
+
+/// A partition-filtered merge can yield a batch per series. Repack those
+/// fragments before layout sampling so the IPC encoder sees page-sized batches.
+pub(crate) fn coalesce_compaction_batches(mut source: FlatSource) -> FlatSource {
+    let schema = source.schema().clone();
+    let mode = source.dedup_mode();
+    let stream = async_stream::try_stream! {
+        let mut pending = None;
+        while let Some(batch) = source.next_batch().await? {
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let pages = pending.get_or_insert_with(|| {
+                BatchCoalescer::new(batch.schema(), ipc_pages::PAGE_ROWS)
+                    .with_biggest_coalesce_batch_size(Some(ipc_pages::PAGE_ROWS - 1))
+            });
+            pages.push_batch(batch).context(ComputeArrowSnafu)?;
+            while let Some(page) = pages.next_completed_batch() {
+                yield page;
+            }
+            // Variable-width columns can retain large buffers even for short slices.
+            if pages.size() >= ipc_pages::TARGET_SAMPLE_BYTES {
+                pages.finish_buffered_batch().context(ComputeArrowSnafu)?;
+                if let Some(page) = pages.next_completed_batch() {
+                    yield page;
+                }
+            }
+        }
+        if let Some(mut pages) = pending {
+            pages.finish_buffered_batch().context(ComputeArrowSnafu)?;
+            if let Some(page) = pages.next_completed_batch() {
+                yield page;
+            }
+        }
+    };
+    FlatSource::new_stream(schema, Box::pin(stream)).with_dedup_mode(mode)
+}
 
 /// Both destinations receive exactly the same file framing and codec output.
 enum Destination {
@@ -63,7 +103,7 @@ enum Destination {
         current: Option<Vec<u8>>,
         parts: Vec<MemorySamplePart>,
         blocks: Vec<(usize, Block)>,
-        keys: Vec<u8>,
+        series: Box<crate::series_index::columnar::writer::BulkSeriesEncoder>,
     },
 }
 
@@ -94,7 +134,7 @@ impl Destination {
 
     async fn write(&mut self, bytes: Vec<u8>) -> Result<()> {
         match self {
-            Self::Store { outputs, .. } => outputs.write(bytes).await,
+            Self::Store { outputs, .. } => outputs.write(bytes.into()).await,
             Self::Memory { current, .. } => {
                 current.as_mut().expect("open memory object").extend(bytes);
                 Ok(())
@@ -102,10 +142,10 @@ impl Destination {
         }
     }
 
-    async fn close(&mut self, file_size: u64, tail_size: u64) -> Result<()> {
+    async fn close(&mut self, part_id: u32, file_size: u64, tail_size: u64) -> Result<()> {
         match self {
             Self::Store { outputs, parts } => {
-                outputs.close().await?;
+                outputs.close(FileType::Samples(part_id)).await?;
                 parts.push(NarthexSamplePartMeta {
                     file_size,
                     tail_size,
@@ -243,6 +283,7 @@ pub(crate) struct SamplesWriter {
     /// Field values of `rows`, one entry per manifest field.
     fields: Vec<PendingField>,
     last: Option<(MetricSeriesId, i64, u64)>,
+    num_series: u64,
     ordinal: u64,
     leaves: Vec<Vec<Block>>,
     leaf_bytes: usize,
@@ -257,6 +298,25 @@ pub(crate) struct SamplesWriter {
     failed: bool,
 }
 impl SamplesWriter {
+    /// Generates historical fixtures for compatibility and corruption tests.
+    #[cfg(test)]
+    pub(super) fn legacy(
+        options: ColumnarSamplesFormat,
+        metadata: RegionMetadataRef,
+        store: ObjectStore,
+        prefix: &str,
+        file_id: FileId,
+    ) -> Result<Self> {
+        let mut writer = Self::new(options, metadata, store, prefix, file_id)?;
+        writer.manifest.schema.layout = if let Some(encoder) = &mut writer.ipc_encoder {
+            encoder.by_id = false;
+            SamplesLayout::ArrowIpc
+        } else {
+            SamplesLayout::SeriesBlocks
+        };
+        Ok(writer)
+    }
+
     pub(crate) fn set_upload(&mut self, upload: crate::cache::write_cache::NarthexUpload) {
         if let Destination::Store { outputs, .. } = &mut self.outputs {
             outputs.upload = Some(upload);
@@ -268,8 +328,7 @@ impl SamplesWriter {
         metadata: RegionMetadataRef,
         store: ObjectStore,
         prefix: &str,
-        source_file_id: FileId,
-        generation: FileId,
+        file_id: FileId,
     ) -> Result<Self> {
         Self::with_destination(
             options,
@@ -285,8 +344,7 @@ impl SamplesWriter {
                 parts: Default::default(),
             },
             prefix,
-            source_file_id,
-            generation,
+            file_id,
         )
     }
 
@@ -295,8 +353,7 @@ impl SamplesWriter {
         metadata: RegionMetadataRef,
         outputs: Destination,
         prefix: &str,
-        source_file_id: FileId,
-        generation: FileId,
+        file_id: FileId,
     ) -> Result<Self> {
         validate_narthex_metadata(&metadata)?;
         require(
@@ -322,21 +379,20 @@ impl SamplesWriter {
             .transpose()?;
         let pending_fields = fields.iter().map(PendingField::new).collect();
         let manifest = Manifest {
-            format: ArtifactFormat::ColumnarSamples,
-            layout: if options.ipc_pages {
-                SamplesLayout::ArrowIpc
-            } else {
-                SamplesLayout::SeriesBlocks
+            file_id,
+            schema: SamplesSchema {
+                layout: if options.ipc_pages {
+                    SamplesLayout::ArrowIpcId
+                } else {
+                    SamplesLayout::SeriesBlocksId
+                },
+                timestamp: TimestampColumn {
+                    column_id: timestamp.column_id,
+                    name: timestamp.column_schema.name.clone(),
+                    unit: TimestampUnit::from_arrow(&unit),
+                },
+                fields,
             },
-            identity_encoding: IdentityEncoding::CURRENT_SAMPLES,
-            source_file_id,
-            generation,
-            timestamp: TimestampColumn {
-                column_id: timestamp.column_id,
-                name: timestamp.column_schema.name.clone(),
-                unit: TimestampUnit::from_arrow(&unit),
-            },
-            fields,
             files: Vec::new(),
         };
         manifest.validate_schema()?;
@@ -359,6 +415,7 @@ impl SamplesWriter {
             rows: Vec::new(),
             fields: pending_fields,
             last: None,
+            num_series: 0,
             ordinal: 0,
             leaves: Vec::new(),
             leaf_bytes: 12,
@@ -378,24 +435,26 @@ impl SamplesWriter {
         let id = FileId::random();
         Self::with_destination(
             options,
-            metadata,
+            metadata.clone(),
             Destination::Memory {
                 current: None,
                 parts: Vec::new(),
                 blocks: Vec::new(),
-                keys: Vec::new(),
+                series: Box::new(
+                    crate::series_index::columnar::writer::BulkSeriesEncoder::new(&metadata),
+                ),
             },
             "memory/",
-            id,
             id,
         )
     }
 
-    pub(crate) fn push_memory(&mut self, batch: &RecordBatch) -> Result<()> {
+    pub(crate) fn push_memory(&mut self, batch: &RecordBatch) -> Result<usize> {
         // The memory destination has no asynchronous I/O or task dependencies.
-        self.write_batch(batch)
+        self.write_with_index(batch, None)
             .now_or_never()
             .expect("memory writer is synchronous")
+            .map(|batch| batch.num_rows())
     }
 
     pub(crate) fn finish_memory(mut self) -> Result<NarthexBulkPart> {
@@ -404,7 +463,7 @@ impl SamplesWriter {
             .expect("memory writer is synchronous")?;
         let Destination::Memory {
             parts,
-            keys,
+            series,
             blocks,
             ..
         } = self.outputs
@@ -412,11 +471,12 @@ impl SamplesWriter {
             unreachable!()
         };
         Ok(NarthexBulkPart::new(MemoryArtifact {
-            file_id: self.manifest.source_file_id,
+            file_id: self.manifest.file_id,
+            flush_series_index: Default::default(),
             parts,
-            keys: Bytes::from(keys.into_boxed_slice()),
+            series: series.finish()?,
             blocks,
-            fields: self.manifest.fields,
+            fields: self.manifest.schema.fields,
         }))
     }
 
@@ -425,7 +485,94 @@ impl SamplesWriter {
         self.ipc_encoder.as_mut().unwrap().sample_bytes_limit = limit;
     }
 
-    async fn write_ipc_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+    /// Distinct series emitted so far, including the current open block.
+    pub(crate) fn num_series(&self) -> u64 {
+        self.num_series
+    }
+
+    /// Different sparse keys can share an ID. Their timestamps can restart when
+    /// the input switches keys. Keep the first labels and skip only rows that
+    /// would break the encoded order. Compare IDs only on an order violation.
+    fn ordered_batch<'a>(&mut self, batch: &'a RecordBatch) -> Result<Cow<'a, RecordBatch>> {
+        if !self.manifest.schema.layout.by_id() || batch.num_rows() == 0 {
+            return Ok(Cow::Borrowed(batch));
+        }
+        let column = |name: &str| {
+            batch
+                .column_by_name(name)
+                .ok_or_else(|| invalid(format!("missing sample input column {name}")))
+        };
+        let (times, _) = timestamp_values(column(&self.manifest.schema.timestamp.name)?)?;
+        let seq = column(consts::SEQUENCE_COLUMN_NAME)?
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .ok_or_else(|| invalid("invalid sample sequence type"))?;
+        require(
+            times.null_count() == 0 && seq.null_count() == 0,
+            "null sample timestamp/sequence",
+        )?;
+        let ids = super::SampleIds::new(column(consts::PRIMARY_KEY_COLUMN_NAME)?.as_ref())?;
+        let mut keep = None;
+        let mut previous = None;
+        for row in 0..batch.num_rows() {
+            let time = times.value(row);
+            let sequence = seq.value(row);
+            let breaks_order = |t, s| time < t || (time == t && sequence > s);
+            let skip = if let Some(i) = previous {
+                breaks_order(times.value(i), seq.value(i)) && ids.id(i)? == ids.id(row)?
+            } else if let Some((id, t, s)) = self.last {
+                breaks_order(t, s) && id == ids.id(row)?
+            } else {
+                false
+            };
+            if skip {
+                keep.get_or_insert_with(|| vec![true; batch.num_rows()])[row] = false;
+            } else {
+                previous = Some(row);
+            }
+        }
+        // Block encoding tracks its own cursor as it fills blocks.
+        if self.ipc_encoder.is_some()
+            && let Some(i) = previous
+        {
+            self.last = Some((ids.id(i)?, times.value(i), seq.value(i)));
+        }
+        let Some(keep) = keep else {
+            return Ok(Cow::Borrowed(batch));
+        };
+        let filtered = datatypes::arrow::compute::filter_record_batch(
+            batch,
+            &datatypes::arrow::array::BooleanArray::from(keep),
+        )
+        .context(ComputeArrowSnafu)?;
+        crate::metrics::NARTHEX_OUT_OF_ORDER_SAMPLES_SKIPPED
+            .inc_by((batch.num_rows() - filtered.num_rows()) as u64);
+        Ok(Cow::Owned(filtered))
+    }
+
+    /// Feed the same ID runs to the optional series index without scanning the keys again.
+    pub(crate) async fn write_with_index<'a>(
+        &mut self,
+        batch: &'a RecordBatch,
+        index: Option<&mut ColumnarWriter>,
+    ) -> Result<Cow<'a, RecordBatch>> {
+        require(!self.failed, "sample writer failed previously")?;
+        self.failed = true;
+        let batch = self.ordered_batch(batch)?;
+        if self.ipc_encoder.is_some() {
+            self.write_ipc_batch(&batch, index).await?;
+        } else {
+            self.write_batch(&batch, index).await?;
+        }
+        self.failed = false;
+        Ok(batch)
+    }
+
+    async fn write_ipc_batch(
+        &mut self,
+        batch: &RecordBatch,
+        mut index: Option<&mut ColumnarWriter>,
+    ) -> Result<()> {
         if batch.num_rows() == 0 {
             return Ok(());
         }
@@ -456,6 +603,23 @@ impl SamplesWriter {
                 require(rows > 1, "single IPC sample exceeds page byte limit")?;
                 rows /= 2;
             };
+            if let Some(index) = index.as_deref_mut() {
+                let ids = super::SampleIds::new(batch.column(key).as_ref())?;
+                let (times, unit) = timestamp_values(samples.column(0))?;
+                let mut first = offset;
+                for run in &page.runs {
+                    let end = offset + usize::from(run.end);
+                    index
+                        .append_samples(
+                            run.id,
+                            ids.bytes(first)?,
+                            &times.values()[first..end],
+                            unit,
+                        )
+                        .await?;
+                    first = end;
+                }
+            }
             let end = page.group.root.payload.end()?;
             let length = page.sample.ipc_message.len();
             self.output_buffer
@@ -479,6 +643,7 @@ impl SamplesWriter {
             self.output_buffer
                 .write(&mut self.outputs, &page.directory)
                 .await?;
+            self.num_series += page.new_series;
             encoder.recycle_key_area(page.key_area);
             offset += rows;
             self.groups.push(page.group);
@@ -491,20 +656,25 @@ impl SamplesWriter {
         Ok(())
     }
 
-    async fn write_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+    async fn write_batch(
+        &mut self,
+        batch: &RecordBatch,
+        mut index: Option<&mut ColumnarWriter>,
+    ) -> Result<()> {
         require(batch.num_columns() >= 4, "samples require flat batches")?;
         let column = |name: &str| {
             batch
                 .column_by_name(name)
                 .ok_or_else(|| invalid(format!("missing sample input column {name}")))
         };
-        let time = column(&self.manifest.timestamp.name)?;
+        let time = column(&self.manifest.schema.timestamp.name)?;
         require(
-            time.data_type() == &DataType::Timestamp(self.manifest.timestamp.unit.arrow(), None)
+            time.data_type()
+                == &DataType::Timestamp(self.manifest.schema.timestamp.unit.arrow(), None)
                 && time.null_count() == 0,
             "samples timestamp type/null mismatch",
         )?;
-        let (times, _) = timestamp_array_to_primitive(time)
+        let (times, unit) = timestamp_array_to_primitive(time)
             .ok_or_else(|| invalid("invalid sample timestamp array"))?;
         let sequence = column(consts::SEQUENCE_COLUMN_NAME)?
             .as_any()
@@ -520,6 +690,7 @@ impl SamplesWriter {
         )?;
         let fields = self
             .manifest
+            .schema
             .fields
             .iter()
             .map(|field| {
@@ -535,112 +706,99 @@ impl SamplesWriter {
             })
             .collect::<Result<Vec<_>>>()?;
         let keys = column(consts::PRIMARY_KEY_COLUMN_NAME)?;
-        require(keys.null_count() == 0, "null sample primary key")?;
-        let binary = keys.as_any().downcast_ref::<BinaryArray>();
-        let dictionary = keys.as_any().downcast_ref::<DictionaryArray<UInt32Type>>();
-        let values = dictionary.and_then(|d| d.values().as_any().downcast_ref::<BinaryArray>());
-        require(
-            binary.is_some() || values.is_some(),
-            "samples require binary or UInt32 dictionary primary keys",
-        )?;
-        for i in 0..batch.num_rows() {
-            let key = if let Some(binary) = binary {
-                binary.value(i)
-            } else {
-                let dictionary = dictionary.ok_or_else(|| invalid("missing sample dictionary"))?;
-                let values = values.ok_or_else(|| invalid("invalid sample dictionary values"))?;
-                let index = dictionary.keys().value(i) as usize;
-                require(
-                    index < values.len() && !values.is_null(index),
-                    "invalid sample dictionary key",
-                )?;
-                values.value(index)
-            };
-            let time = times.value(i);
-            let seq = sequence.value(i);
-            let op = operations.value(i);
-            require(op <= 1, "unknown sample operation")?;
-            // Identity is the exact sparse key, not `(table_id, tsid)`: two distinct
-            // series may share a `tsid`, and every block records which exact key owns it.
-            let new_series = self
-                .series_key
-                .as_ref()
-                .is_none_or(|current| current.bytes() != key);
-            if new_series {
-                let exact = ExactSeriesKey::from_prevalidated_sparse_key(key)
-                    .ok_or_else(|| invalid("truncated sample key prefix"))?;
-                if self.last.is_some() {
-                    // Rows arrive in canonical sparse-key order.
-                    let previous = self
-                        .series_key
+        let ids = super::SampleIds::new(keys.as_ref())?;
+        let mut row = 0;
+        while row < batch.num_rows() {
+            let (id, end) = ids.run(row, batch.num_rows())?;
+            if let Some(index) = index.as_deref_mut() {
+                index
+                    .append_samples(id, ids.bytes(row)?, &times.values()[row..end], unit.into())
+                    .await?;
+            }
+            for i in row..end {
+                let time = times.value(i);
+                let seq = sequence.value(i);
+                let op = operations.value(i);
+                require(op <= 1, "unknown sample operation")?;
+                let by_id = self.manifest.schema.layout.by_id();
+                let key = if by_id { &[][..] } else { ids.bytes(i)? };
+                let new_series = if by_id {
+                    self.last.is_none_or(|(previous, _, _)| id != previous)
+                } else {
+                    self.series_key
                         .as_ref()
-                        .ok_or_else(|| invalid("missing sample series key"))?;
-                    require(
-                        exact > *previous,
-                        "sample input is not sorted by primary key",
-                    )?;
-                    // A different key that shares `(table_id, tsid)` is a different
-                    // series: it opens its own block, which records its exact key, so
-                    // timestamps and ordinals may restart.
+                        .is_none_or(|current| current.bytes() != key)
+                };
+                self.num_series += u64::from(new_series);
+                if let Some((previous, last_time, last_seq)) = self.last {
+                    if new_series {
+                        let ordered = if by_id {
+                            previous < id
+                        } else {
+                            self.series_key
+                                .as_ref()
+                                .is_some_and(|prior| prior.bytes() < key)
+                        };
+                        require(ordered, "sample input is not sorted by primary key")?;
+                        self.flush_block().await?;
+                        self.ordinal = 0;
+                    } else {
+                        require(
+                            time > last_time || (time == last_time && seq <= last_seq),
+                            "sample input is not sorted",
+                        )?;
+                    }
+                }
+                if let Destination::Memory { series, .. } = &mut self.outputs {
+                    series.push(id, if new_series { ids.bytes(i)? } else { &[] }, time)?;
+                }
+                if !by_id && new_series {
+                    self.series_key = ExactSeriesKey::from_prevalidated_sparse_key(key);
+                }
+                let mut bounds = self.histogram_bounds(&fields, i);
+                if self.rows.len() == self.options.block_rows
+                    || !valid_rows(self.rows.len() + 1, fields.len())
+                    || bounds.is_none()
+                {
                     self.flush_block().await?;
-                    self.ordinal = 0;
+                    bounds = self.histogram_bounds(&fields, i);
                 }
-                self.series_key = Some(exact);
-            }
-            let id = match self.last {
-                Some((id, last_time, last_seq)) if !new_series => {
-                    // The same exact series continues: the existing monotonic rules hold.
-                    require(
-                        time > last_time || (time == last_time && seq <= last_seq),
-                        "sample input is not sorted",
-                    )?;
-                    id
-                }
-                _ => self
-                    .series_key
-                    .as_ref()
-                    .ok_or_else(|| invalid("missing series key"))?
-                    .id(),
-            };
-            let mut bounds = self.histogram_bounds(&fields, i);
-            if self.rows.len() == self.options.block_rows
-                || !valid_rows(self.rows.len() + 1, fields.len())
-                || bounds.is_none()
-            {
-                self.flush_block().await?;
-                bounds = self.histogram_bounds(&fields, i);
-            }
-            let mut bounds = bounds
-                .ok_or_else(|| invalid("native histogram sample exceeds the chunk limit"))?
-                .into_iter();
-            self.rows.push(Row {
-                id,
-                time,
-                sequence: seq,
-                operation: op,
-            });
-            for (pending, input) in self.fields.iter_mut().zip(&fields) {
-                match (pending, input) {
-                    (PendingField::Float(values), FieldInput::Float(array)) => {
-                        values.push(array.is_valid(i).then(|| array.value(i).to_bits()));
-                    }
-                    (PendingField::Histogram { runs, bound }, FieldInput::Histogram(array, _)) => {
-                        *bound = bounds
-                            .next()
-                            .ok_or_else(|| invalid("missing native histogram bound"))?;
-                        match runs.last_mut() {
-                            Some((run, start, len))
-                                if Arc::ptr_eq(run, array) && *start + *len == i =>
-                            {
-                                *len += 1
-                            }
-                            _ => runs.push(((*array).clone(), i, 1)),
+                let mut bounds = bounds
+                    .ok_or_else(|| invalid("native histogram sample exceeds the chunk limit"))?
+                    .into_iter();
+                self.rows.push(Row {
+                    id,
+                    time,
+                    sequence: seq,
+                    operation: op,
+                });
+                for (pending, input) in self.fields.iter_mut().zip(&fields) {
+                    match (pending, input) {
+                        (PendingField::Float(values), FieldInput::Float(array)) => {
+                            values.push(array.is_valid(i).then(|| array.value(i).to_bits()));
                         }
+                        (
+                            PendingField::Histogram { runs, bound },
+                            FieldInput::Histogram(array, _),
+                        ) => {
+                            *bound = bounds
+                                .next()
+                                .ok_or_else(|| invalid("missing native histogram bound"))?;
+                            match runs.last_mut() {
+                                Some((run, start, len))
+                                    if Arc::ptr_eq(run, array) && *start + *len == i =>
+                                {
+                                    *len += 1
+                                }
+                                _ => runs.push(((*array).clone(), i, 1)),
+                            }
+                        }
+                        _ => return Err(invalid("sample field kind changed between rows")),
                     }
-                    _ => return Err(invalid("sample field kind changed between rows")),
                 }
+                self.last = Some((id, time, seq));
             }
-            self.last = Some((id, time, seq));
+            row = end;
         }
         Ok(())
     }
@@ -662,14 +820,11 @@ impl SamplesWriter {
         if self.rows.is_empty() {
             return Ok(());
         }
-        let key = self
-            .series_key
-            .as_ref()
-            .ok_or_else(|| invalid("sample block has no series key"))?;
+        let key_len = self.series_key.as_ref().map_or(0, |key| key.bytes().len());
         let mut block = encode_block(
             &self.rows,
             &self.fields,
-            key,
+            key_len,
             &self.manifest,
             self.ordinal,
             &mut self.compressor,
@@ -677,7 +832,7 @@ impl SamplesWriter {
         )?;
         self.rows.clear();
         self.fields.iter_mut().for_each(PendingField::clear);
-        let key_len = key.bytes().len() as u64;
+        let key_len = key_len as u64;
         self.ordinal = self
             .ordinal
             .checked_add(1)
@@ -725,16 +880,18 @@ impl SamplesWriter {
         self.output_buffer
             .write(&mut self.outputs, &self.scratch.encoded)
             .await?;
-        if !new_series && let Some(previous) = self.leaves.last().and_then(|leaf| leaf.last()) {
-            block.key = previous.key;
-        } else {
-            let key = self
-                .series_key
-                .as_ref()
-                .ok_or_else(|| invalid("sample block has no series key"))?
-                .bytes();
-            block.key.offset = self.keys.len() as u64;
-            self.keys.extend_from_slice(key);
+        if !self.manifest.schema.layout.by_id() {
+            if !new_series && let Some(previous) = self.leaves.last().and_then(|leaf| leaf.last()) {
+                block.key = previous.key;
+            } else {
+                let key = self
+                    .series_key
+                    .as_ref()
+                    .ok_or_else(|| invalid("sample block has no series key"))?
+                    .bytes();
+                block.key.offset = self.keys.len() as u64;
+                self.keys.extend_from_slice(key);
+            }
         }
         if self.leaves.is_empty() || self.leaf_bytes + size > self.options.page_bytes {
             self.leaves.push(Vec::new());
@@ -758,7 +915,10 @@ impl SamplesWriter {
     }
     async fn write_page(&mut self, page: Page) -> Result<PageReference> {
         let bounds = page.bounds()?;
-        page.encode_into(&mut self.descriptor.raw);
+        page.encode_into(
+            &mut self.descriptor.raw,
+            self.manifest.schema.layout.by_id(),
+        );
         let (payload, bytes) = metadata::pack_page_into(
             &mut self.compressor,
             &self.descriptor.raw,
@@ -777,21 +937,19 @@ impl SamplesWriter {
         let logical_key_end = payload_end
             .checked_add(self.keys.len() as u64)
             .ok_or_else(|| invalid("sample key offset overflow"))?;
-        let frames = super::key_pages::encode(&self.keys, &mut self.compressor)?;
-        if let Destination::Memory {
-            blocks,
-            parts,
-            keys,
-            ..
-        } = &mut self.outputs
-        {
-            // Resident descriptors index the concatenated decoded keys across all groups.
-            let base = keys.len() as u64;
-            keys.extend_from_slice(&self.keys);
-            blocks.extend(self.leaves.iter().flatten().cloned().map(|mut block| {
-                block.key.offset += base;
-                (parts.len(), block)
-            }));
+        let frames = if self.manifest.schema.layout.by_id() {
+            Vec::new()
+        } else {
+            super::key_pages::encode(&self.keys, &mut self.compressor)?
+        };
+        if let Destination::Memory { blocks, parts, .. } = &mut self.outputs {
+            blocks.extend(
+                self.leaves
+                    .iter()
+                    .flatten()
+                    .cloned()
+                    .map(|block| (parts.len(), block)),
+            );
         }
         self.keys.clear();
         let key_end = payload_end
@@ -841,11 +999,13 @@ impl SamplesWriter {
         }
         let part_id = u32::try_from(self.outputs.part_count())
             .map_err(|_| invalid("too many sample parts"))?;
-        self.manifest
-            .files
-            .push(Part::from_groups(part_id, &groups)?);
-        let descriptor = serde_json::to_vec(&self.manifest).context(SerdeJsonSnafu)?;
-        self.manifest.files.clear();
+        let descriptor = PartDescriptor {
+            file_id: self.manifest.file_id,
+            schema: &self.manifest.schema,
+            part: Part::from_groups(part_id, &groups)?,
+            use_file_sequence: self.options.use_file_sequence,
+        };
+        let descriptor = serde_json::to_vec(&descriptor).context(SerdeJsonSnafu)?;
         require(
             descriptor.len() <= MANIFEST_LIMIT,
             "sample part descriptor exceeds limit",
@@ -858,7 +1018,7 @@ impl SamplesWriter {
             .ok_or_else(|| invalid("sample part length overflow"))?;
         self.output_buffer.write(&mut self.outputs, &bytes).await?;
         self.output_buffer.flush(&mut self.outputs).await?;
-        self.outputs.close(file_size, tail_size).await?;
+        self.outputs.close(part_id, file_size, tail_size).await?;
         self.position = 0;
         Ok(())
     }
@@ -868,30 +1028,24 @@ impl SamplesWriter {
         self.finish_part().await
     }
 
-    async fn complete(&mut self) -> Result<ArtifactMetadata> {
+    async fn complete(&mut self) -> Result<(u64, NarthexSamplesMeta)> {
         self.finish_parts().await?;
         let Destination::Store { outputs, parts } = &mut self.outputs else {
             return Err(invalid("expected samples object store writer"));
         };
         let mut file_size = 0u64;
-        let mut objects = Vec::with_capacity(parts.len());
-        for (index, part) in parts.iter().enumerate() {
+        for part in parts.iter() {
             file_size = file_size
                 .checked_add(part.file_size)
                 .ok_or_else(|| invalid("sample artifact size overflow"))?;
-            objects.push(ArtifactObject {
-                path: narthex_part_path(&self.prefix, index, "samples"),
-                file_size: part.file_size,
-                tail_size: Some(part.tail_size),
-            });
         }
         outputs.commit().await;
-        Ok(ArtifactMetadata {
-            format: ArtifactFormat::ColumnarSamples,
-            generation: self.manifest.generation,
-            objects,
+        Ok((
             file_size,
-        })
+            NarthexSamplesMeta {
+                parts: std::mem::take(parts),
+            },
+        ))
     }
 }
 
@@ -913,20 +1067,13 @@ impl SamplesWriter {
 }
 #[async_trait]
 impl FormatWriter for SamplesWriter {
+    type Output = (u64, NarthexSamplesMeta);
+
+    #[cfg(test)]
     async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
-        require(!self.failed, "sample writer failed previously")?;
-        self.failed = true;
-        let result = if self.ipc_encoder.is_some() {
-            self.write_ipc_batch(batch).await
-        } else {
-            self.write_batch(batch).await
-        };
-        if result.is_ok() {
-            self.failed = false;
-        }
-        result
+        self.write_with_index(batch, None).await.map(|_| ())
     }
-    async fn finish(mut self: Box<Self>) -> Result<ArtifactMetadata> {
+    async fn finish(mut self: Box<Self>) -> Result<Self::Output> {
         let result = self.complete().await;
         if result.is_err()
             && let Err(error) = self.outputs.cleanup().await
@@ -944,7 +1091,7 @@ const MIN_SHUFFLED_FLOAT_ROWS: usize = 32;
 fn encode_block(
     rows: &[Row],
     fields: &[PendingField],
-    key: &ExactSeriesKey,
+    key_len: usize,
     manifest: &Manifest,
     ordinal: u64,
     compressor: &mut zstd::bulk::Compressor<'_>,
@@ -953,14 +1100,14 @@ fn encode_block(
     let first = rows.first().ok_or_else(|| invalid("empty sample block"))?;
     let last = rows.last().ok_or_else(|| invalid("empty sample block"))?;
     require(
-        rows.iter().all(|row| row.id == key.id()),
+        rows.iter().all(|row| row.id == first.id),
         "sample block mixes series",
     )?;
     let mut block = Block {
-        id: key.id(),
+        id: first.id,
         key: KeyRef {
             offset: 0,
-            length: u32::try_from(key.bytes().len())
+            length: u32::try_from(key_len)
                 .map_err(|_| invalid("sample series key exceeds 4 GiB"))?,
         },
         min: first.time,
@@ -1000,7 +1147,7 @@ fn encode_block(
     let encoding = codec::append_time(&scratch.timestamps, out);
     push(
         1,
-        manifest.timestamp.column_id,
+        manifest.schema.timestamp.column_id,
         encoding,
         out,
         0,
@@ -1013,7 +1160,7 @@ fn encode_block(
     let start = out.len();
     let encoding = codec::append_operations(&scratch.operations, out);
     push(3, 0, encoding, out, 0, start, &mut scratch.compressed)?;
-    for (field, pending) in manifest.fields.iter().zip(fields) {
+    for (field, pending) in manifest.schema.fields.iter().zip(fields) {
         match pending {
             PendingField::Float(values) => {
                 require(
@@ -1112,7 +1259,7 @@ mod tests {
             buffer.write(&mut outputs, &bytes[split..]).await.unwrap();
             assert_eq!(buffer.bytes.len(), size % capacity);
             buffer.flush(&mut outputs).await.unwrap();
-            outputs.close(0, 0).await.unwrap();
+            outputs.close(0, 0, 0).await.unwrap();
             assert!(buffer.bytes.is_empty());
             assert_eq!(store.read(&path).await.unwrap().to_vec(), bytes);
         }
@@ -1151,7 +1298,7 @@ mod tests {
                 }
             }
             buffer.flush(&mut outputs).await.unwrap();
-            outputs.close(0, 0).await.unwrap();
+            outputs.close(0, 0, 0).await.unwrap();
             common_telemetry::info!(
                 "buffered={buffered}, elapsed={:?}, submitted_fragments={}",
                 started.elapsed(),

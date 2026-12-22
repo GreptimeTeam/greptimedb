@@ -38,20 +38,21 @@ use rstest_reuse::{self, apply};
 use store_api::ManifestVersion;
 use store_api::metadata::RegionMetadataRef;
 use store_api::mito_engine_options::WRITE_BUFFER_SIZE_KEY;
-use store_api::region_engine::{RegionEngine, RegionRole};
+use store_api::region_engine::{RegionEngine, RegionManifestInfo, RegionRole};
 use store_api::region_request::{
-    AlterKind, PathType, RegionAlterRequest, RegionCloseRequest, RegionCompactRequest,
-    RegionFlushRequest, RegionOpenRequest, RegionPutRequest, RegionRequest, ReplayCheckpoint,
-    SetRegionOption, UnsetRegionOption,
+    AlterKind, PathType, RegionAlterRequest, RegionCatchupRequest, RegionCloseRequest,
+    RegionCompactRequest, RegionFlushRequest, RegionOpenRequest, RegionPutRequest, RegionRequest,
+    ReplayCheckpoint, SetRegionOption, UnsetRegionOption,
 };
 use store_api::storage::{RegionId, ScanRequest, consts};
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 
 use crate::access_layer::AccessLayerRef;
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::compaction_test::ManifestWriteFailure;
-use crate::engine::listener::{EventListener, FlushListener, StallListener};
+use crate::engine::listener::{AlterFlushListener, EventListener, FlushListener, StallListener};
 use crate::engine::region_hook::{RegionGcInfo, RegionHook, RegionHookRef, SstFileInfo};
 use crate::error::Error;
 use crate::manifest::action::RegionMetaActionList;
@@ -64,7 +65,8 @@ use crate::test_util::{
     build_delete_rows_for_key, build_rows, build_rows_for_key, build_rows_with_fields, delete_rows,
     delete_rows_schema, flush_region, kafka_log_store_factory, multiple_log_store_factories,
     prepare_test_for_kafka_log_store, put_rows, raft_engine_log_store_factory, reopen_region,
-    rows_schema, single_kafka_log_store_factory, sparse_metric_create_request, sparse_metric_put,
+    reopen_region_with, rows_schema, single_kafka_log_store_factory, sparse_metric_create_request,
+    sparse_metric_put,
 };
 use crate::time_provider::TimeProvider;
 use crate::time_provider::mock::MockTimeProvider;
@@ -137,19 +139,34 @@ async fn narthex_flush_sequence_override(
 }
 
 #[rstest]
-#[case::rejected(ManifestWriteFailure::BeforeWrite)]
-#[case::lost_reply(ManifestWriteFailure::AfterWrite)]
+#[case::rejected(ManifestWriteFailure::BeforeWrite, false)]
+#[case::lost_reply(ManifestWriteFailure::AfterWrite, false)]
+#[case::series_upload(ManifestWriteFailure::BeforeWrite, true)]
 #[tokio::test]
-async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFailure) {
+async fn direct_narthex_flush_manifest_failure(
+    #[case] failure: ManifestWriteFailure,
+    #[case] fail_index: bool,
+) {
     let armed = Arc::new(AtomicBool::new(false));
     let inject = armed.clone();
+    let series_paths = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let uploaded_series = series_paths.clone();
     let layer = object_store::layers::mock::MockLayerBuilder::default()
         .writer_factory(Arc::new(move |path, _, inner| {
-            if path.contains("/manifest/")
-                && path.contains(".json")
-                && inject.swap(false, Ordering::SeqCst)
-            {
-                failure.writer(inner)
+            if path.ends_with(".series") {
+                uploaded_series.lock().unwrap().push(path.to_owned());
+            }
+            let matching_object = if fail_index {
+                path.ends_with(".series")
+            } else {
+                path.contains("/manifest/") && path.contains(".json")
+            };
+            if matching_object && inject.swap(false, Ordering::SeqCst) {
+                if fail_index {
+                    ManifestWriteFailure::BeforeWrite.writer(inner)
+                } else {
+                    failure.writer(inner)
+                }
             } else {
                 inner
             }
@@ -197,15 +214,23 @@ async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFai
     let ranges = mem.ranges(None, RangesOptions::default()).unwrap();
     let encoded = ranges.ranges.values().next().unwrap().encoded().unwrap();
     let file_id = encoded.sst_info.file_id;
-    let prefix =
-        crate::sst::location::narthex_file_dir(&region.access_layer.build_region_dir(id), file_id);
+    let prefix = crate::sst::location::narthex_samples_dir(
+        &region.access_layer.build_region_dir(id),
+        file_id,
+    );
+    let before = region.manifest_ctx.manifest().await;
     armed.store(true, Ordering::SeqCst);
-    engine
+    let result = engine
         .handle_request(id, RegionRequest::Flush(RegionFlushRequest::default()))
-        .await
-        .unwrap_err();
+        .await;
     assert!(!armed.load(Ordering::SeqCst));
     let landed = matches!(failure, ManifestWriteFailure::AfterWrite);
+    assert!(result.is_err());
+    let after = region.manifest_ctx.manifest().await;
+    assert_eq!(after.manifest_version, before.manifest_version);
+    assert!(after.series_indexes.is_empty());
+    assert_eq!(before.flushed_entry_id, after.flushed_entry_id);
+    assert!(!region.version().memtables.is_empty());
     let store = region.access_layer.object_store();
     assert_eq!(
         landed,
@@ -218,7 +243,7 @@ async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFai
     let key = crate::cache::file_cache::IndexKey::new(
         id,
         file_id,
-        crate::cache::file_cache::FileType::Samples(Some(0)),
+        crate::cache::file_cache::FileType::Samples(0),
     );
     assert_eq!(disk.get(key).await.is_some(), landed);
     assert_eq!(
@@ -228,22 +253,40 @@ async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFai
             .unwrap(),
         landed
     );
+    let series_paths = std::mem::take(&mut *series_paths.lock().unwrap());
+    assert!(!series_paths.is_empty());
+    for path in series_paths {
+        let id_of_index = crate::sst::location::parse_narthex_file_id(&path).unwrap();
+        let index_dir = crate::sst::location::narthex_series_index_dir(
+            &region.access_layer.build_region_dir(id),
+            id_of_index,
+        );
+        assert!(path.trim_start_matches('/').starts_with(&index_dir));
+        assert_eq!(store.exists(&path).await.unwrap(), landed);
+        assert_eq!(store.exists(&index_dir).await.unwrap(), landed);
+        let key = crate::cache::file_cache::IndexKey::new(
+            id,
+            id_of_index,
+            crate::cache::file_cache::FileType::Series(0),
+        );
+        assert_eq!(disk.get(key).await.is_some(), landed);
+        assert_eq!(
+            disk.local_store()
+                .exists(&disk.cache_file_path(key))
+                .await
+                .unwrap(),
+            landed
+        );
+    }
     if !landed {
         flush_region(&engine, id, None).await;
-        assert!(
-            region.version().ssts.levels()[0]
-                .files
-                .contains_key(&file_id)
-        );
-        assert!(disk.get(key).await.is_some());
     }
     reopen_region(&engine, id, dir, true, HashMap::new()).await;
     let region = engine.get_region(id).unwrap();
-    assert!(
-        !region.version().ssts.levels()[0].files[&file_id]
-            .meta_ref()
-            .preserve_row_sequence
-    );
+    let snapshot = region.version();
+    let samples = snapshot.ssts.levels()[0].files[&file_id].meta_ref();
+    assert!(!samples.preserve_row_sequence);
+    assert_eq!(snapshot.ssts.series_indexes().len(), 1);
     let stream = engine
         .scan_to_stream(id, ScanRequest::default())
         .await
@@ -253,7 +296,291 @@ async fn direct_narthex_flush_manifest_failure(#[case] failure: ManifestWriteFai
     engine.stop().await.unwrap();
 }
 
-async fn set_write_buffer_size_to_current_usage(engine: &MitoEngine, region_id: RegionId) {
+#[rstest]
+#[case::parquet("flat", ".parquet")]
+#[case::write_cache("flat", ".puffin")]
+#[case::narthex("narthex", ".samples")]
+#[tokio::test]
+async fn encoded_flush_retry_preserves_committed_sst(
+    #[case] format: &str,
+    #[case] failure_suffix: &'static str,
+) {
+    use object_store::config::FileConfig;
+    use object_store::factory::new_fs_object_store;
+    use object_store::layers::mock::MockLayerBuilder;
+    use object_store::manager::ObjectStoreManager;
+
+    use crate::sst::file::{RegionFileId, RegionIndexId};
+    use crate::sst::location;
+
+    let fail_manifest = Arc::new(AtomicBool::new(false));
+    let fail_retry = Arc::new(AtomicBool::new(false));
+    let (manifest, retry) = (fail_manifest.clone(), fail_retry.clone());
+    let layer = MockLayerBuilder::default()
+        .writer_factory(Arc::new(move |path, _, inner| {
+            if path.contains("/manifest/")
+                && path.contains(".json")
+                && manifest.swap(false, Ordering::SeqCst)
+            {
+                ManifestWriteFailure::AfterWrite.writer(inner)
+            } else if path.ends_with(failure_suffix) && retry.swap(false, Ordering::SeqCst) {
+                ManifestWriteFailure::BeforeWrite.writer(inner)
+            } else {
+                inner
+            }
+        }))
+        .build()
+        .unwrap();
+
+    let mut env = TestEnv::new().await;
+    // Use production filesystem semantics so a failed upload leaves the existing
+    // destination intact unless the flush or uploader deletes it.
+    let data_home = env.data_home().join("data");
+    let store = new_fs_object_store(data_home.to_str().unwrap(), &FileConfig::default())
+        .unwrap()
+        .layer(layer);
+    env.object_store_manager = Some(Arc::new(ObjectStoreManager::new("default", store)));
+    env.log_store = Some(env.create_log_store().await);
+    let mut config = MitoConfig {
+        enable_refill_cache_on_read: false,
+        ..Default::default()
+    };
+    let write_cache = failure_suffix == ".puffin";
+    if write_cache {
+        config = config.enable_write_cache(
+            env.data_home().join("write-cache").display().to_string(),
+            ReadableSize::mb(64),
+            None,
+        );
+    }
+    let engine = env.new_mito_engine(config).await;
+    let region_id = RegionId::new(1024, 0);
+    let narthex = format == "narthex";
+    let request = if narthex {
+        sparse_metric_create_request(format)
+    } else {
+        CreateRequestBuilder::new()
+            .insert_option("sst_format", format)
+            .insert_option("memtable.type", "bulk")
+            .insert_option("memtable.bulk.merge_threshold", "2")
+            .insert_option("memtable.bulk.encode_row_threshold", "1")
+            .build_with_index()
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+    let region = engine.get_region(region_id).unwrap();
+    if narthex {
+        let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+        for ts in [1000, 2000] {
+            engine
+                .handle_request(region_id, sparse_metric_put(key.clone(), ts, Some(1.0)))
+                .await
+                .unwrap();
+        }
+    } else {
+        for start in [0, 1024] {
+            put_rows(
+                &engine,
+                region_id,
+                Rows {
+                    schema: rows_schema(&request),
+                    rows: build_rows_for_key("api", start, start + 1024, 0),
+                },
+            )
+            .await;
+        }
+    }
+    compact_bulk_memtables(&engine, region_id);
+    let version = region.version();
+    let memtables = version.memtables.list_memtables();
+    let ranges = memtables[0]
+        .ranges(None, RangesOptions::for_flush())
+        .unwrap();
+    assert_eq!(1, ranges.ranges.len());
+    let encoded = ranges.ranges.values().next().unwrap().encoded().unwrap();
+    let file_id = encoded.sst_info.file_id;
+    let region_file_id = RegionFileId::new(region_id, file_id);
+    let mut paths = if narthex {
+        let prefix = location::narthex_samples_dir(
+            &region.access_layer.build_region_dir(region_id),
+            file_id,
+        );
+        vec![location::narthex_part_path(&prefix, 0, "samples")]
+    } else {
+        vec![location::sst_file_path(
+            region.table_dir(),
+            region_file_id,
+            region.path_type(),
+        )]
+    };
+    if write_cache {
+        paths.push(location::index_file_path(
+            region.table_dir(),
+            RegionIndexId::new(region_file_id, 0),
+            region.path_type(),
+        ));
+    }
+
+    let flush = || {
+        engine.handle_request(
+            region_id,
+            RegionRequest::Flush(RegionFlushRequest::default()),
+        )
+    };
+    fail_manifest.store(true, Ordering::SeqCst);
+    flush().await.unwrap_err();
+    assert!(!fail_manifest.load(Ordering::SeqCst));
+
+    let store = region.access_layer.object_store();
+    let mut original_objects = Vec::new();
+    for path in &paths {
+        original_objects.push(store.read(path).await.unwrap().to_bytes());
+    }
+    fail_retry.store(true, Ordering::SeqCst);
+    flush().await.unwrap_err();
+    assert!(!fail_retry.load(Ordering::SeqCst));
+    for (path, original) in paths.iter().zip(original_objects) {
+        assert_eq!(
+            original,
+            store.read(path).await.unwrap().to_bytes(),
+            "{path}"
+        );
+    }
+
+    reopen_region_with(
+        &engine,
+        region_id,
+        request.table_dir,
+        request.path_type,
+        false,
+        request.options,
+        true,
+    )
+    .await;
+    let reopened = engine.get_region(region_id).unwrap().version();
+    assert!(reopened.memtables.is_empty());
+    assert!(reopened.ssts.levels()[0].files.contains_key(&file_id));
+    let stream = engine
+        .scan_to_stream(region_id, ScanRequest::default())
+        .await
+        .unwrap();
+    let batches = RecordBatches::try_collect(stream).await.unwrap();
+    let expected_rows = if narthex { 2 } else { 2048 };
+    assert_eq!(
+        expected_rows,
+        batches.iter().map(|b| b.num_rows()).sum::<usize>()
+    );
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_narthex_flush_and_reopen_with_large_label() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let id = RegionId::new(1024, 0);
+    let request = sparse_metric_create_request("narthex");
+    let dir = request.table_dir.clone();
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let label = "x".repeat(5 * 1024 * 1024);
+    let region = engine.get_region(id).unwrap();
+    let key = new_sparse_primary_key(&[&label], &region.metadata(), 42, 7);
+    engine
+        .handle_request(id, sparse_metric_put(key.clone(), 1000, Some(1.0)))
+        .await
+        .unwrap();
+    flush_region(&engine, id, None).await;
+    reopen_region(&engine, id, dir, true, HashMap::new()).await;
+
+    let region = engine.get_region(id).unwrap();
+    let version = region.version();
+    let index = version.ssts.series_indexes().values().next().unwrap();
+    let reader =
+        crate::sst::narthex::open_series(&region.access_layer, None, index, &version.metadata)
+            .await
+            .unwrap();
+    let keys = reader
+        .read_full_keys(index.time_range())
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(keys.len(), 1);
+    assert!(
+        keys[0].0.bytes() == key.as_slice(),
+        "large key changed on reopen"
+    );
+    assert_eq!(keys[0].1, 1);
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_narthex_flush_and_merge_record_series_time_bounds() {
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let id = RegionId::new(1024, 0);
+    engine
+        .handle_request(
+            id,
+            RegionRequest::Create(sparse_metric_create_request("narthex")),
+        )
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    let key = new_sparse_primary_key(&["a"], &region.metadata(), 42, 7);
+    for ts in [61_000, 200_000] {
+        engine
+            .handle_request(id, sparse_metric_put(key.clone(), ts, Some(1.0)))
+            .await
+            .unwrap();
+    }
+    flush_region(&engine, id, None).await;
+
+    let version = region.version();
+    let flushed = version
+        .ssts
+        .series_indexes()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    let rebuilt = crate::sst::narthex::write_series(
+        &region.access_layer,
+        None,
+        version.metadata.clone(),
+        std::slice::from_ref(&flushed),
+    )
+    .await
+    .unwrap();
+    let rebuilt =
+        crate::sst::file::FileHandle::new(rebuilt, crate::test_util::new_noop_file_purger());
+    let ms = common_time::Timestamp::new_millisecond;
+    // Both writers bound the two rows, rounded outward to whole minutes.
+    for index in [flushed, rebuilt] {
+        let keys =
+            crate::sst::narthex::open_series(&region.access_layer, None, &index, &version.metadata)
+                .await
+                .unwrap()
+                .read_full_keys(index.time_range())
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(
+            (keys[0].1, keys[0].2, keys[0].3),
+            (2, ms(60_000), ms(240_000))
+        );
+    }
+    engine.stop().await.unwrap();
+}
+
+pub(crate) async fn set_write_buffer_size_to_current_usage(
+    engine: &MitoEngine,
+    region_id: RegionId,
+) {
     let version = engine.get_region(region_id).unwrap().version();
     let memory_usage = version.memtables.mutable_usage() + version.memtables.immutables_usage();
     assert!(memory_usage > 0);
@@ -610,7 +937,7 @@ async fn test_ingested_parquet_bytes() {
             .edit_region(
                 region_id,
                 crate::manifest::action::RegionEdit {
-                    files_to_add: vec![file.as_ref().clone()],
+                    files_to_add: vec![file],
                     files_to_remove: vec![],
                     timestamp_ms: None,
                     compaction_time_window: None,
@@ -1899,6 +2226,212 @@ async fn test_update_topic_latest_entry_id(factory: Option<LogStoreFactory>) {
         .await
         .unwrap();
     assert_eq!(region.topic_latest_entry_id.load(Ordering::Relaxed), 1);
+}
+
+/// Rows written without the WAL don't hold back the topic's prunable entry id, while an unflushed
+/// WAL entry does, also when a flush runs or the memtable mixes both kinds of rows.
+#[apply(single_kafka_log_store_factory)]
+async fn test_topic_latest_entry_id_with_skip_wal_rows(factory: Option<LogStoreFactory>) {
+    common_telemetry::init_default_ut_logging();
+    let Some(factory) = factory else {
+        return;
+    };
+    let listener = Arc::new(AlterFlushListener::default());
+    let mut env = TestEnv::new().await.with_log_store_factory(factory.clone());
+    let engine = env
+        .create_engine_with(MitoConfig::default(), None, Some(listener.clone()), None)
+        .await;
+    // Two regions share the topic.
+    let topic = prepare_test_for_kafka_log_store(&factory).await;
+    let request = CreateRequestBuilder::new().kafka_topic(topic).build();
+    let schema = rows_schema(&request);
+    let (region_id, other_region_id) = (RegionId::new(1, 1), RegionId::new(1, 2));
+    for region_id in [region_id, other_region_id] {
+        engine
+            .handle_request(region_id, RegionRequest::Create(request.clone()))
+            .await
+            .unwrap();
+    }
+    let region = engine.get_region(region_id).unwrap();
+    let last_entry_id = |region_id| {
+        let region = engine.get_region(region_id).unwrap();
+        region.version_control.current().last_entry_id
+    };
+    let put = async |region_id, start: usize, skip_wal| {
+        let rows = Rows {
+            schema: schema.clone(),
+            rows: build_rows(start, start + 1),
+        };
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Put(RegionPutRequest {
+                    skip_wal,
+                    rows,
+                    hint: None,
+                    partition_expr_version: None,
+                }),
+            )
+            .await
+            .unwrap();
+    };
+    // Starts a flush, which updates the id before and after it runs, and writes to the region while
+    // the flush runs, so the memtable is empty at neither update.
+    let flush_during_write = async |start: usize, skip_wal| {
+        let mut flush = tokio::spawn({
+            let engine = engine.clone();
+            async move { flush_region(&engine, region_id, None).await }
+        });
+        wait_flush_begin(&listener, &mut flush).await;
+        let id_at_begin = region.topic_latest_entry_id.load(Ordering::Relaxed);
+        put(region_id, start, skip_wal).await;
+        put(other_region_id, start, false).await;
+        listener.wake_flush();
+        flush.await.unwrap();
+        assert!(!region.version().memtables.is_empty());
+        (
+            id_at_begin,
+            region.topic_latest_entry_id.load(Ordering::Relaxed),
+        )
+    };
+
+    put(region_id, 0, true).await;
+    put(other_region_id, 0, false).await;
+    let latest = last_entry_id(other_region_id);
+    let (at_begin, before_entry) = flush_during_write(1, true).await;
+    assert_eq!(latest, at_begin);
+    assert_eq!(last_entry_id(other_region_id), before_entry);
+    assert!(before_entry > latest);
+
+    // The memtable holds a WAL entry between rows written without the WAL.
+    put(region_id, 2, false).await;
+    let unflushed = last_entry_id(region_id);
+    put(region_id, 3, true).await;
+    put(other_region_id, 2, false).await;
+    let (at_begin, at_end) = flush_during_write(4, false).await;
+    assert_eq!(before_entry, at_begin);
+    assert!(at_begin < unflushed);
+    // The entry that the flush persisted no longer counts, the one written meanwhile does.
+    assert_eq!(unflushed, region.version().flushed_entry_id);
+    assert!(at_end < last_entry_id(region_id));
+
+    let (_, at_end) = flush_during_write(5, true).await;
+    assert_eq!(last_entry_id(other_region_id), at_end);
+
+    // An entry whose write failed to install is in no memtable and holds back nothing either.
+    let other_region = engine.get_region(other_region_id).unwrap();
+    listener.wake_flush();
+    flush_region(&engine, other_region_id, None).await;
+    assert!(other_region.version().memtables.is_empty());
+    let failed = last_entry_id(other_region_id) + 1;
+    other_region.version_control.set_entry_id(failed);
+    put(region_id, 6, false).await;
+    put(region_id, 7, false).await;
+    flush_region(&engine, other_region_id, None).await;
+    assert!(other_region.version().flushed_entry_id < failed);
+    assert_eq!(
+        last_entry_id(region_id),
+        other_region.topic_latest_entry_id.load(Ordering::Relaxed)
+    );
+}
+
+/// A follower that installed a newer manifest keeps its old last entry id. Once promoted, its rows
+/// written without the WAL don't hold back the topic's prunable entry id either.
+#[apply(single_kafka_log_store_factory)]
+async fn test_topic_latest_entry_id_of_promoted_follower(factory: Option<LogStoreFactory>) {
+    common_telemetry::init_default_ut_logging();
+    let Some(factory) = factory else {
+        return;
+    };
+    let mut env = TestEnv::new().await.with_log_store_factory(factory.clone());
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let listener = Arc::new(AlterFlushListener::default());
+    let follower_engine = env
+        .create_engine_with(MitoConfig::default(), None, Some(listener.clone()), None)
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let topic = prepare_test_for_kafka_log_store(&factory).await;
+    let request = CreateRequestBuilder::new().kafka_topic(topic).build();
+    let rows = Rows {
+        schema: rows_schema(&request),
+        rows: build_rows(0, 1),
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+    reopen_region(
+        &follower_engine,
+        region_id,
+        request.table_dir,
+        false,
+        request.options,
+    )
+    .await;
+
+    put_rows(&engine, region_id, rows.clone()).await;
+    flush_region(&engine, region_id, None).await;
+    let leader = engine.get_region(region_id).unwrap();
+    let flushed_entry_id = leader.version().flushed_entry_id;
+    let manifest_version = leader.manifest_ctx.manifest_version().await;
+    follower_engine
+        .sync_region(
+            region_id,
+            RegionManifestInfo::mito(manifest_version, flushed_entry_id, 0).into(),
+        )
+        .await
+        .unwrap();
+    engine
+        .set_region_role(region_id, RegionRole::Follower)
+        .unwrap();
+    follower_engine
+        .handle_request(
+            region_id,
+            RegionRequest::Catchup(RegionCatchupRequest {
+                set_writable: true,
+                entry_id: Some(flushed_entry_id),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let region = follower_engine.get_region(region_id).unwrap();
+    assert!(region.version_control.current().last_entry_id < flushed_entry_id);
+
+    follower_engine
+        .handle_request(
+            region_id,
+            RegionRequest::Put(RegionPutRequest {
+                skip_wal: true,
+                rows,
+                hint: None,
+                partition_expr_version: None,
+            }),
+        )
+        .await
+        .unwrap();
+    // Reset after the put, so only an update with the row in the memtable can restore the id.
+    region.topic_latest_entry_id.store(0, Ordering::Relaxed);
+    let mut flush = tokio::spawn({
+        let engine = follower_engine.clone();
+        async move { flush_region(&engine, region_id, None).await }
+    });
+    // The flush request updates the id while the memtable still holds the row.
+    wait_flush_begin(&listener, &mut flush).await;
+    assert_eq!(
+        flushed_entry_id,
+        region.topic_latest_entry_id.load(Ordering::Relaxed)
+    );
+    listener.wake_flush();
+    flush.await.unwrap();
+}
+
+/// Waits for the flush to begin, failing if `flush` ends first.
+async fn wait_flush_begin(listener: &AlterFlushListener, flush: &mut JoinHandle<()>) {
+    tokio::select! {
+        () = listener.wait_flush_begin() => {}
+        result = flush => panic!("The flush ended before it began: {result:?}"),
+    }
 }
 
 #[derive(Debug)]

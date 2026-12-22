@@ -23,10 +23,10 @@ use client::Output;
 use common_error::ext::BoxedError;
 use common_time::Timestamp;
 use common_time::timestamp::TimeUnit;
-use servers::error::{AuthSnafu, Error, TimestampOverflowSnafu, UnexpectedResultSnafu};
-use servers::influxdb::InfluxdbRequest;
-use servers::interceptor::{LineProtocolInterceptor, LineProtocolInterceptorRef};
-use servers::query_handler::InfluxdbLineProtocolHandler;
+use servers_api::error::{AuthSnafu, Error, TimestampOverflowSnafu, UnexpectedResultSnafu};
+use servers_api::influxdb::InfluxdbRequest;
+use servers_api::interceptor::{LineProtocolInterceptor, LineProtocolInterceptorRef};
+use servers_api::query_handler::InfluxdbLineProtocolHandler;
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt};
 use store_api::mito_engine_options::MERGE_MODE_KEY;
@@ -56,7 +56,7 @@ impl InfluxdbLineProtocolHandler for Instance {
         &self,
         request: InfluxdbRequest,
         ctx: QueryContextRef,
-    ) -> servers::error::Result<Output> {
+    ) -> servers_api::error::Result<Output> {
         self.plugins
             .get::<PermissionCheckerRef>()
             .as_ref()
@@ -94,7 +94,7 @@ impl InfluxdbLineProtocolHandler for Instance {
         self.handle_influx_row_inserts(requests, ctx)
             .await
             .map_err(BoxedError::new)
-            .context(servers::error::ExecuteGrpcQuerySnafu)
+            .context(servers_api::error::ExecuteGrpcQuerySnafu)
     }
 }
 
@@ -109,7 +109,7 @@ impl InfluxdbLineTimestampAligner<'_> {
         &self,
         requests: RowInsertRequests,
         query_context: &QueryContextRef,
-    ) -> servers::error::Result<RowInsertRequests> {
+    ) -> servers_api::error::Result<RowInsertRequests> {
         let mut inserts = requests.inserts;
         for insert in inserts.iter_mut() {
             let Some(rows) = &mut insert.rows else {
@@ -175,7 +175,7 @@ impl InfluxdbLineTimestampAligner<'_> {
     }
 }
 
-fn align_time_unit(value: &ValueData, target: TimeUnit) -> servers::error::Result<ValueData> {
+fn align_time_unit(value: &ValueData, target: TimeUnit) -> servers_api::error::Result<ValueData> {
     let timestamp = match value {
         ValueData::TimestampSecondValue(x) => Timestamp::new_second(*x),
         ValueData::TimestampMillisecondValue(x) => Timestamp::new_millisecond(*x),

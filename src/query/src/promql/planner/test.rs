@@ -12,9 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::promql::planner::native::{
-    take_native_attempts, take_reported_decline, take_reported_unproved_labelset_check,
-};
+use crate::promql::planner::native::{take_native_attempts, take_reported_decline};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -34,7 +32,8 @@ use common_query::prometheus::PROMETHEUS_STALE_NAN_BITS;
 use common_query::test_util::DummyDecoder;
 use common_recordbatch::RecordBatch as GreptimeRecordBatch;
 use datafusion::arrow::array::{
-    Array, ArrayRef, Float64Array, Int64Array, StringArray, TimestampMillisecondArray,
+    Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, StringArray,
+    TimestampMillisecondArray,
 };
 use datafusion::arrow::datatypes::{Field, Schema as ArrowSchema};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -43,7 +42,7 @@ use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::{MemTable, provider_as_source};
 use datafusion::execution::context::SessionContext;
-use datafusion::logical_expr::{Extension, UserDefinedLogicalNodeCore, col};
+use datafusion::logical_expr::{Distinct, Extension, UserDefinedLogicalNodeCore, col};
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, Schema, is_metric_name_field};
 use datatypes::series::SeriesOrdering;
@@ -81,6 +80,20 @@ fn find_instant_manipulate(plan: &LogicalPlan) -> Option<&InstantManipulate> {
     }
 
     plan.inputs().into_iter().find_map(find_instant_manipulate)
+}
+
+async fn build_set_operator_test_planner() -> PromPlanner {
+    PromPlanner {
+        table_provider: build_test_table_provider_with_fields(
+            &[(DEFAULT_SCHEMA_NAME.to_string(), "dummy".to_string())],
+            &[],
+        )
+        .await,
+        ctx: PromPlannerContext::default(),
+        promql_annotations: None,
+        native_fused: false,
+        native_binary_offer: true,
+    }
 }
 
 fn build_query_engine_state() -> QueryEngineState {
@@ -1378,66 +1391,6 @@ async fn native_engine_temporality_marker_provider() -> DfTableSourceProvider {
     )
 }
 
-/// One Mito table of one float field whose only tag is a nullable primary-key column.
-///
-/// A metric-engine table is built with nullable tags, so one series of such a table can hold `NULL`
-/// in the tag where another holds `''` - the pair a metadata drop normalizes into one label set and
-/// that the drop's proof does not cover. Nothing is collected for it - see
-/// [`a_nullable_key_statement_records_the_pair_it_leaves_unproved`] - so this fixture states the
-/// case the labels alone decide.
-async fn build_test_table_provider_with_nullable_tag(table_name: &str) -> DfTableSourceProvider {
-    let catalog_list = MemoryCatalogManager::with_default_setup();
-    let schema = Arc::new(Schema::new(vec![
-        ColumnSchema::new(
-            "tag_0".to_string(),
-            ConcreteDataType::string_datatype(),
-            true,
-        ),
-        ColumnSchema::new(
-            "timestamp".to_string(),
-            ConcreteDataType::timestamp_millisecond_datatype(),
-            false,
-        )
-        .with_time_index(true),
-        ColumnSchema::new(
-            "field_0".to_string(),
-            ConcreteDataType::float64_datatype(),
-            true,
-        ),
-    ]));
-    let table_meta = TableMetaBuilder::empty()
-        .schema(schema)
-        .engine(NATIVE_ENGINE.to_string())
-        .primary_key_indices(vec![0])
-        .value_indices(vec![2])
-        .next_column_id(1024)
-        .build()
-        .unwrap();
-    let table_info = TableInfoBuilder::default()
-        .name(table_name.to_string())
-        .meta(table_meta)
-        .build()
-        .unwrap();
-    assert!(
-        catalog_list
-            .register_table_sync(RegisterTableRequest {
-                catalog: DEFAULT_CATALOG_NAME.to_string(),
-                schema: DEFAULT_SCHEMA_NAME.to_string(),
-                table_name: table_name.to_string(),
-                table_id: 1024,
-                table: EmptyTable::from_table_info(&table_info),
-            })
-            .is_ok()
-    );
-    DfTableSourceProvider::new(
-        catalog_list,
-        false,
-        QueryContext::arc(),
-        DummyDecoder::arc(),
-        false,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn build_test_table_provider_with_options(
     table_name_tuples: &[(String, String)],
@@ -1713,10 +1666,6 @@ async fn build_test_native_histogram_table_provider(table_name: &str) -> DfTable
 }
 
 /// The same table with tag columns that always decode a value.
-///
-/// A nullable key column is not what a metadata drop is proved by - see
-/// `build_test_native_histogram_table_provider_with_metadata_tag` for the tag that is - so this
-/// fixture states the table the labels alone prove the drop over: nothing has to be collected.
 async fn build_test_native_histogram_table_provider_with_stable_keys(
     table_name: &str,
 ) -> DfTableSourceProvider {
@@ -1728,8 +1677,7 @@ async fn build_test_native_histogram_table_provider_with_stable_keys(
 /// `__unit__` leaves with the metric name when a kernel drops it, and it is a label a scan can hold
 /// two series apart by, so a fixed metric name proves nothing about the drop: the canonical pass
 /// collects it (`native_fused_metadata_tag_in_the_binding_keeps_the_collection` states the same fact
-/// for a float table). That is the collision the histogram boundary below is carried by, since a
-/// nullable key column is not one.
+/// for a float table).
 async fn build_test_native_histogram_table_provider_with_metadata_tag(
     table_name: &str,
 ) -> DfTableSourceProvider {
@@ -3586,19 +3534,10 @@ fn fused_merges_answer_histograms(plan: &LogicalPlan) -> bool {
 
 /// Every native tree the plan carries, outermost first: one per stage the plan splits into.
 fn fused_trees(plan: &LogicalPlan) -> Vec<String> {
-    fn visit(plan: &LogicalPlan, trees: &mut Vec<String>) {
-        if let LogicalPlan::Extension(Extension { node }) = plan
-            && let Some(fused) = node.as_any().downcast_ref::<FusedSeries>()
-        {
-            trees.push(fused.tree().to_string());
-        }
-        for input in plan.inputs() {
-            visit(input, trees);
-        }
-    }
-    let mut trees = Vec::new();
-    visit(plan, &mut trees);
-    trees
+    fused_stages(plan)
+        .into_iter()
+        .map(|fused| fused.tree().to_string())
+        .collect()
 }
 
 /// The fixture `build_native_fused_plan` plans against, for tests that state the outcome themselves.
@@ -4199,67 +4138,7 @@ async fn native_fused_multi_metric_rate_keeps_its_canonical_merge() {
     );
 }
 
-/// A statement whose scan keys its series by a nullable column is not collected for it, and the
-/// counter says the pair was left unproved once per statement.
-///
-/// The labels are the whole of the drop's proof, and they hold here: `rate(some_metric[5m])` over
-/// one metric proves the name it drops is the one every series of the scan shares. The scan's key
-/// columns are the one thing they cannot state - this fixture's tag is a nullable primary key, so
-/// one series can hold `NULL` there and another `''`, which decode to no label once the drop removes
-/// the empty value with the name - and that pair is deliberately outside the proof, because
-/// collecting for it costs every statement whose kernel drops the metadata labels a canonical merge.
-/// Nothing is collected, and the count is what keeps the statements it would have covered
-/// observable.
-///
-/// A window that keeps the name drops nothing, so it relies on nothing and counts nothing.
-#[tokio::test]
-async fn a_nullable_key_statement_records_the_pair_it_leaves_unproved() {
-    let table_provider = build_test_table_provider_with_nullable_tag("some_metric").await;
-    let plan =
-        build_native_fused_plan_with_provider("rate(some_metric[5m])", true, table_provider).await;
-    let trees = fused_trees(&plan);
-    assert!(
-        !trees.is_empty(),
-        "`rate(some_metric[5m])` left the native route"
-    );
-    assert!(
-        !trees.iter().any(|tree| tree.contains("Merge")),
-        "the nullable key is not what the drop is proved by, so nothing is collected: {trees:?}"
-    );
-    assert_eq!(
-        Some("nullable_key"),
-        take_reported_unproved_labelset_check(),
-        "the pair the labels cannot state went uncounted: {}",
-        plan.display_indent_schema()
-    );
-
-    let table_provider = build_test_table_provider_with_nullable_tag("some_metric").await;
-    let plan = build_native_fused_plan_with_provider(
-        "last_over_time(some_metric[5m])",
-        true,
-        table_provider,
-    )
-    .await;
-    assert!(
-        find_fused_series(&plan).is_some(),
-        "`last_over_time(some_metric[5m])` left the native route: {}",
-        plan.display_indent_schema()
-    );
-    assert_eq!(
-        None,
-        take_reported_unproved_labelset_check(),
-        "a window that keeps the name collects nothing for the keys: {}",
-        plan.display_indent_schema()
-    );
-}
-
 /// A fold already answers one series per group, so a drop above it has nothing left to collect.
-///
-/// `sum(x) * 2`, `-sum(x)` and `abs(sum by (tag_0) (x))` each drop the metadata labels above a fold,
-/// and what the fold hands over is one series per group under its grouping labels - no name among
-/// them. The proof therefore holds on the labels the fold reports, and the scan's key columns are not
-/// what decides it: a metric-engine table, whose tag columns are all nullable, plans these
-/// statements without a `Merge`, at the root or anywhere below it.
 #[tokio::test]
 async fn a_drop_above_a_fold_needs_no_collection() {
     for query in [
@@ -4267,8 +4146,7 @@ async fn a_drop_above_a_fold_needs_no_collection() {
         "-sum(some_metric)",
         "abs(sum by (tag_0) (some_metric))",
     ] {
-        let table_provider = build_test_table_provider_with_nullable_tag("some_metric").await;
-        let plan = build_native_fused_plan_with_provider(query, true, table_provider).await;
+        let plan = build_native_fused_plan(query, true).await;
         let trees = fused_trees(&plan);
         assert!(
             !trees.is_empty(),
@@ -4432,6 +4310,33 @@ async fn native_fused_histogram_window_over_a_microsecond_time_index_is_declined
         "histogram_over_a_sub_millisecond_time_index",
         native_decline_reason("count_over_time(some_metric[5m])", table_provider).await,
         "a raw histogram window needs a millisecond timeline"
+    );
+}
+
+/// A per-point quantile window keeps one time per sample as a plain window does, so a raw histogram
+/// window over a sub-millisecond time index is declined at planning rather than failing while it
+/// ingests a timestamp it cannot carry.
+#[tokio::test]
+async fn native_fused_parameterized_histogram_window_over_a_microsecond_time_index_is_declined() {
+    let table_provider = build_test_table_provider_with_options(
+        &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
+        1,
+        1,
+        vec![],
+        ConcreteDataType::timestamp_microsecond_datatype(),
+        false,
+        native_histogram_value_type().clone(),
+        MITO_ENGINE,
+    )
+    .await;
+    assert_eq!(
+        "histogram_over_a_sub_millisecond_time_index",
+        native_decline_reason(
+            "quantile_over_time(time() / 120, some_metric[5m])",
+            table_provider
+        )
+        .await,
+        "a per-point histogram window needs a millisecond timeline"
     );
 }
 
@@ -6584,52 +6489,13 @@ async fn native_fused_binary_keeps_independent_scan_occurrences() {
             })
             .collect::<Vec<_>>();
         assert_eq!(scans[0].table_name, scans[1].table_name, "{query}");
-        fn sources(node: &promql::native::plan::NativeNode, out: &mut Vec<usize>) {
-            match &node.expr {
-                NativeExpr::Input(input) => out.push(input.source_index),
-                NativeExpr::Instant { input, .. }
-                | NativeExpr::Window { input, .. }
-                | NativeExpr::Merge { input }
-                | NativeExpr::Map { input, .. }
-                | NativeExpr::Timestamp { input } => sources(input, out),
-                NativeExpr::Binary { left, right, .. }
-                | NativeExpr::Set { left, right, .. }
-                | NativeExpr::Info {
-                    base: left,
-                    info: right,
-                    ..
-                } => {
-                    sources(left, out);
-                    sources(right, out);
-                }
-                NativeExpr::ParameterizedTopK {
-                    input, parameter, ..
-                }
-                | NativeExpr::ParameterizedAggregate {
-                    input, parameter, ..
-                } => {
-                    sources(input, out);
-                    sources(parameter, out);
-                }
-                NativeExpr::ParameterizedHistogram {
-                    input, parameters, ..
-                } => {
-                    sources(input, out);
-                    for parameter in parameters {
-                        sources(parameter, out);
-                    }
-                }
-                NativeExpr::ScalarOf { input } => sources(input, out),
-                NativeExpr::Scalar(_)
-                | NativeExpr::EvalTime { .. }
-                | NativeExpr::VectorOf { .. }
-                | NativeExpr::ParameterizedMap { .. }
-                | NativeExpr::Aggregate { .. }
-                | NativeExpr::Vector { .. } => {}
-            }
-        }
-        let mut source_indices = Vec::new();
-        sources(fused.tree().root(), &mut source_indices);
+        let source_indices = fused
+            .tree()
+            .root()
+            .inputs()
+            .iter()
+            .map(|input| input.source_index)
+            .collect::<Vec<_>>();
         assert_eq!(vec![0, 1], source_indices, "{query}");
         assert!(matches!(
             fused.tree().root().expr,
@@ -7384,6 +7250,9 @@ async fn native_fused_three_selector_trees_bind_every_occurrence() {
                 }
                 | NativeExpr::ParameterizedAggregate {
                     input, parameter, ..
+                }
+                | NativeExpr::ParameterizedWindow {
+                    input, parameter, ..
                 } => {
                     child(input);
                     child(parameter);
@@ -7695,8 +7564,139 @@ async fn native_fused_whole_vector_nodes_over_a_bare_scan_stay_native() {
     }
 }
 
+/// Without a dist planner to place an isolated candidate on a region boundary, a `topk` or
+/// `bottomk` over a bare float metric keeps a single frontend ranking instead of a standalone
+/// candidate followed by its final ranking in the same execution.
+#[tokio::test]
+async fn native_fused_ranking_over_a_bare_float_metric_keeps_one_ranking_without_the_dist_planner()
+{
+    for query in [
+        "topk(3, some_metric)",
+        "bottomk(2, some_metric)",
+        "topk by (tag_0) (3, some_metric)",
+        "topk without (tag_0) (3, some_metric)",
+        "topk(1.5, some_metric)",
+        "topk(0.5, some_metric)",
+    ] {
+        let plan = build_native_fused_plan(query, true).await;
+        let display = plan.display_indent().to_string();
+        let frontend = find_fused_series(&plan)
+            .unwrap_or_else(|| panic!("`{query}` must keep its frontend ranking: {display}"));
+        let NativeExpr::Vector {
+            input,
+            op: BoundVectorOp::TopK { .. },
+        } = &frontend.tree().root().expr
+        else {
+            panic!("`{query}` must rank on the frontend: {display}");
+        };
+        assert!(
+            matches!(&input.expr, NativeExpr::Input(bound) if bound.source_index == 0),
+            "`{query}` must rank one frame: {display}"
+        );
+        let [LogicalPlan::Extension(Extension { node })] = frontend.children() else {
+            panic!("`{query}` must have one prefix segment: {display}");
+        };
+        let prefix = node
+            .as_any()
+            .downcast_ref::<FusedSeries>()
+            .unwrap_or_else(|| panic!("`{query}` must fuse its selector prefix: {display}"));
+        assert!(
+            matches!(&prefix.tree().root().expr, NativeExpr::Instant { .. }),
+            "`{query}` must only evaluate its selector in the prefix: {display}"
+        );
+        assert!(
+            !promql::native::plan::isolated_candidate_ranking(prefix.tree().root()),
+            "`{query}` must not run a standalone candidate: {}",
+            prefix.tree()
+        );
+    }
+}
+
+/// Whether a per-point fold sits anywhere in `plan`, including inside a native tree.
+fn holds_parameterized_window(plan: &LogicalPlan) -> bool {
+    let own = match plan {
+        LogicalPlan::Extension(Extension { node }) => node
+            .as_any()
+            .downcast_ref::<FusedSeries>()
+            .is_some_and(|fused| {
+                fused
+                    .tree()
+                    .root()
+                    .any(&|node| matches!(node.expr, NativeExpr::ParameterizedWindow { .. }))
+            }),
+        _ => false,
+    };
+    own || plan.inputs().into_iter().any(holds_parameterized_window)
+}
+
+/// The plans a `MergeScan` sends to a region, in the order the plan holds them.
+fn merge_scan_remote_inputs<'a>(plan: &'a LogicalPlan, inputs: &mut Vec<&'a LogicalPlan>) {
+    if let LogicalPlan::Extension(Extension { node }) = plan
+        && let Some(merge_scan) = node
+            .as_any()
+            .downcast_ref::<crate::dist_plan::MergeScanLogicalPlan>()
+    {
+        inputs.push(merge_scan.input());
+    }
+    for input in plan.inputs() {
+        merge_scan_remote_inputs(input, inputs);
+    }
+}
+
+/// A per-point fold stays on the frontend above the merge scans: keeping a dynamic φ out of the
+/// regions is placement policy, not a whole-vector dependency, since a `time()` φ reads no series.
+#[tokio::test]
+async fn native_fused_parameterized_window_stays_above_the_merge_scan() {
+    let state = build_dist_query_engine_state();
+    let analyze = |plan: LogicalPlan| {
+        datafusion_optimizer::analyzer::AnalyzerRule::analyze(
+            &crate::dist_plan::DistPlannerAnalyzer::default(),
+            plan,
+            &datafusion_common::config::ConfigOptions::default(),
+        )
+        .unwrap()
+    };
+    for query in [
+        "quantile_over_time(time() / 120, some_metric[2m1s] @ 120)",
+        "abs(quantile_over_time(time() / 120, some_metric[2m1s] @ 120))",
+        "topk(1, quantile_over_time(time() / 120, some_metric[2m1s] @ 120))",
+        "quantile_over_time(scalar(some_metric), some_metric[2m1s] @ 120)",
+    ] {
+        let plan = PromPlanner::stmt_to_plan_with_annotations(
+            build_native_fused_table_provider().await,
+            &build_eval_stmt(query),
+            &state,
+            None,
+            true,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("`{query}` plans natively: {error}"));
+        let analyzed = analyze(plan);
+        assert!(
+            holds_parameterized_window(&analyzed),
+            "`{query}` keeps the per-point fold above the merge scan: {}",
+            analyzed.display_indent()
+        );
+        let mut inputs = Vec::new();
+        merge_scan_remote_inputs(&analyzed, &mut inputs);
+        assert!(
+            !inputs.is_empty(),
+            "`{query}` reads a region: {}",
+            analyzed.display_indent()
+        );
+        for input in inputs {
+            assert!(
+                !holds_parameterized_window(input),
+                "`{query}` must not hand the fold to a region: {}",
+                input.display_indent()
+            );
+        }
+    }
+}
+
 /// A ranking above the split reads the merged vector as a whole - `topk(k, A ∪ B)` is
-/// `topk(k, topk(k, A) ∪ topk(k, B))` - so it is carried above the `Final` in every form of `k`.
+/// `topk(k, topk(k, A) ∪ topk(k, B))`, and `bottomk`, any grouping and a fractional or sub-unit `k`
+/// compose the same way - so it is carried above the `Final` in every form of `k`.
 #[tokio::test]
 async fn native_fused_topk_above_aggregate_splits_in_every_form() {
     for (query, per_point) in [
@@ -13177,10 +13177,6 @@ async fn a_histogram_sum_or_avg_folds_natively() {
         "avg(some_metric) + 1",
         "-sum(some_metric)",
     ] {
-        // The metric-engine table every drop over it collects for: its `le` tag is nullable, so
-        // the canonical pass inserts a `Merge` above the window and the split has to carry one.
-        // This is the fixture the regression this test guards appeared on: a split that declined
-        // across that merge sent `sum(rate(h[5m]))` back to the existing plan.
         let table_provider = build_test_native_histogram_table_provider("some_metric").await;
         let plan = build_native_fused_plan_with_provider(query, true, table_provider).await;
         let display = plan.display_indent_schema().to_string();
@@ -13270,10 +13266,6 @@ async fn presence_and_order_aggregates_fold_histograms_natively() {
 }
 
 /// The split a histogram fold needs is planned over a table whose keys always decode a value too.
-///
-/// The other fixture (`a_histogram_sum_or_avg_folds_natively`) states the nullable key, where the
-/// canonical pass inserts the merge the split now carries; this one states the table where nothing
-/// is collected, so a regression on either side is told apart from the other.
 #[tokio::test]
 async fn a_histogram_sum_over_stable_keys_keeps_its_split() {
     for query in ["sum(some_metric)", "sum(rate(some_metric[5m]))"] {
@@ -13849,11 +13841,64 @@ async fn native_histogram_value_sort_is_empty_but_label_sort_preserves_samples()
 }
 
 #[tokio::test]
+async fn date_functions_silently_ignore_histograms() {
+    let state = build_query_engine_state();
+    for function in [
+        "minute",
+        "hour",
+        "month",
+        "year",
+        "day_of_month",
+        "day_of_week",
+        "day_of_year",
+        "days_in_month",
+    ] {
+        let collector = PromqlAnnotationCollector::default();
+        let plan = PromPlanner::stmt_to_plan_with_annotations(
+            operator_table_provider(),
+            &operator_eval_stmt(&format!("{function}(lh)")),
+            &state,
+            Some(collector.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+        let (_, batches) = execute(plan, &state).await;
+        assert_eq!(batch_rows(&batches), 0, "{function}");
+        let mut warnings = vec![];
+        let mut infos = vec![];
+        collector.append_to(&mut warnings, &mut infos);
+        assert!(
+            warnings.is_empty() && infos.is_empty(),
+            "{function}: {warnings:?} {infos:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn date_functions_skip_native_histogram_columns_with_float_alternative() {
+    // A table storing float and native histogram samples in alternative columns gives
+    // every date function a float column to read. The native histogram column must be
+    // skipped: converting it to a timestamp would read histogram bytes as a value.
+    let (mut planner, input) = mixed_direct_or(false).await;
+    let PromExpr::Call(call) = parser::parse("minute(lhs)").unwrap() else {
+        unreachable!()
+    };
+    let state = build_query_engine_state();
+    let (exprs, _) = planner
+        .create_function_expr(&call.func, vec![], input.schema(), &state, None, true)
+        .unwrap();
+
+    assert_eq!(exprs.len(), 1, "{exprs:?}");
+    let expr = exprs[0].to_string();
+    assert!(expr.contains("minute("), "{expr}");
+    assert!(expr.contains(OR_FLOAT_FIELD_PREFIX), "{expr}");
+}
+
+#[tokio::test]
 async fn native_histogram_all_function_arms_route_correctly() {
     // Every native-histogram match arm in `create_function_expr` must route to the
-    // expected UDF when all field columns are native histograms. `holt_winters` shares
-    // the `double_exponential_smoothing` arm but is not registered in the promql
-    // parser (0.10), so it cannot be exercised through a query string.
+    // expected UDF when all field columns are native histograms.
     let cases = [
         // Range functions routed to native histogram UDFs.
         (
@@ -14123,7 +14168,7 @@ async fn mixed_native_histogram_rate_executes_real_ranges() {
     );
     let state = build_query_engine_state();
     let (mut exprs, _) = planner
-        .create_function_expr(&call.func, vec![], input.schema(), &state, None)
+        .create_function_expr(&call.func, vec![], input.schema(), &state, None, true)
         .unwrap();
     exprs.insert(0, planner.create_time_index_column_expr().unwrap());
     let plan = LogicalPlanBuilder::from(input)
@@ -15664,6 +15709,91 @@ async fn test_matchers_to_expr() {
 }
 
 #[tokio::test]
+async fn test_matchers_to_expr_redundant_non_capturing_groups() {
+    // Regression test for #10573: `.*` and `(?:.*)` match exactly the same
+    // label values, so they must produce the same label predicate. The same
+    // holds for `.+` / `(?:.+)` and the negated matchers.
+    let state = build_query_engine_state();
+    let table = [(DEFAULT_SCHEMA_NAME.to_string(), "regex_metric".to_string())];
+
+    async fn plan(case: &str, table: &[(String, String)], state: &QueryEngineState) -> String {
+        let provider = build_test_table_provider_with_fields(table, &["region"]).await;
+        let stmt = build_eval_stmt(case);
+        PromPlanner::stmt_to_plan(provider, &stmt, state)
+            .await
+            .unwrap()
+            .display_indent_schema()
+            .to_string()
+    }
+
+    // Match-all: the regex predicate is dropped entirely. The `.`/newline
+    // caveat applies equally to every spelling.
+    let plain = plan(r#"regex_metric{region=~".*"}"#, &table, &state).await;
+    assert!(
+        !plain.contains("region ~"),
+        "match-all must drop the regex predicate: {plain}"
+    );
+    for grouped in [
+        r#"regex_metric{region=~"(?:.*)"}"#,
+        r#"regex_metric{region=~"(?:(?:.*))"}"#,
+    ] {
+        assert_eq!(
+            plan(grouped, &table, &state).await,
+            plain,
+            "grouped match-all must plan like `.*`"
+        );
+    }
+
+    // Match-nonempty: simplified to `region != ''`.
+    let plus = plan(r#"regex_metric{region=~".+"}"#, &table, &state).await;
+    assert!(
+        plus.contains(r#"region != Utf8("")"#),
+        "match-nonempty must become != '': {plus}"
+    );
+    assert_eq!(
+        plan(r#"regex_metric{region=~"(?:.+)"}"#, &table, &state).await,
+        plus
+    );
+
+    // Negated match-all: constant false.
+    let not_all = plan(r#"regex_metric{region!~".*"}"#, &table, &state).await;
+    assert!(
+        not_all.contains("Boolean(false)"),
+        "negated match-all must be false: {not_all}"
+    );
+    assert_eq!(
+        plan(r#"regex_metric{region!~"(?:.*)"}"#, &table, &state).await,
+        not_all
+    );
+
+    // Negated match-nonempty: `region = ''`.
+    let not_plus = plan(r#"regex_metric{region!~".+"}"#, &table, &state).await;
+    assert!(
+        not_plus.contains(r#"region = Utf8("")"#),
+        "negated match-nonempty must become = '': {not_plus}"
+    );
+    assert_eq!(
+        plan(r#"regex_metric{region!~"(?:.+)"}"#, &table, &state).await,
+        not_plus
+    );
+
+    // A group around a real pattern is not a match-all spelling: the regex
+    // predicate must survive untouched.
+    let real = plan(r#"regex_metric{region=~"(?:foo|bar)"}"#, &table, &state).await;
+    assert!(
+        real.contains(r#"region ~ Utf8("^(?:(?:foo|bar))$")"#),
+        "real pattern must keep its regex: {real}"
+    );
+
+    // A flagged group can change what `.` matches, so it must not be peeled.
+    let dotall = plan(r#"regex_metric{region=~"(?s:.*)"}"#, &table, &state).await;
+    assert!(
+        dotall.contains(r#"region ~ Utf8("^(?:(?s:.*))$")"#),
+        "flagged group must keep its regex: {dotall}"
+    );
+}
+
+#[tokio::test]
 async fn test_topk_expr() {
     let mut eval_stmt = EvalStmt {
         expr: PromExpr::NumberLiteral(NumberLiteral { val: 1.0 }),
@@ -16992,6 +17122,882 @@ async fn test_non_bool_comparison_filters_mixed_sample_lanes() {
 }
 
 #[tokio::test]
+async fn test_and_unless_match_full_label_sets_and_preserve_left_samples() {
+    async fn evaluate(
+        expression: &str,
+        left: DirectOrSource,
+        right: DirectOrSource,
+    ) -> Vec<(Option<String>, Option<String>, f64)> {
+        let PromExpr::Binary(binary) = parser::parse(expression).unwrap() else {
+            unreachable!()
+        };
+        let mut planner = build_set_operator_test_planner().await;
+        let left_context = direct_or_context(
+            "lhs",
+            &left.tags.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            "v",
+        );
+        let right_context = direct_or_context(
+            "rhs",
+            &right.tags.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            "v",
+        );
+        let plan = planner
+            .set_op_on_non_field_columns(
+                scan(&left),
+                scan(&right),
+                left_context,
+                right_context,
+                binary.op,
+                &binary.modifier,
+            )
+            .unwrap();
+        let (_, batches) = execute(plan, &build_query_engine_state()).await;
+        batches
+            .iter()
+            .flat_map(|batch| {
+                let jobs = batch
+                    .column_by_name("job")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                let keys = batch
+                    .column_by_name("k")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                let samples = batch
+                    .column_by_name("v")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                (0..batch.num_rows()).map(|row| {
+                    (
+                        (!jobs.is_null(row)).then(|| jobs.value(row).to_string()),
+                        (!keys.is_null(row)).then(|| keys.value(row).to_string()),
+                        samples.value(row),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    let left = tagged_source(
+        "lhs",
+        false,
+        ("k", Some("left")),
+        DirectOrValue::Float64(10.0),
+    );
+    let absent = tagged_source(
+        "rhs",
+        true,
+        ("k", Some("right")),
+        DirectOrValue::Float64(1.0),
+    );
+    assert_eq!(
+        evaluate("lhs and rhs", left, absent).await,
+        Vec::<(Option<String>, Option<String>, f64)>::new()
+    );
+
+    // An empty LHS remains empty regardless of a populated RHS.
+    let absent = tagged_source(
+        "lhs",
+        true,
+        ("k", Some("left")),
+        DirectOrValue::Float64(10.0),
+    );
+    let right = tagged_source(
+        "rhs",
+        false,
+        ("k", Some("left")),
+        DirectOrValue::Float64(1.0),
+    );
+    assert_eq!(
+        evaluate("lhs unless rhs", absent, right).await,
+        Vec::<(Option<String>, Option<String>, f64)>::new()
+    );
+
+    let left = tagged_source(
+        "lhs",
+        false,
+        ("k", Some("left")),
+        DirectOrValue::Float64(10.0),
+    );
+    let absent = tagged_source(
+        "rhs",
+        true,
+        ("k", Some("right")),
+        DirectOrValue::Float64(1.0),
+    );
+    assert_eq!(
+        evaluate("lhs unless rhs", left, absent).await,
+        vec![(Some("job".to_string()), Some("left".to_string()), 10.0)]
+    );
+
+    let left = tagged_source(
+        "lhs",
+        false,
+        ("k", Some("left")),
+        DirectOrValue::Float64(10.0),
+    );
+    let empty_window = tagged_source(
+        "rhs",
+        true,
+        ("k", Some("left")),
+        DirectOrValue::Float64(1.0),
+    );
+    assert_eq!(
+        evaluate("lhs and rhs", left, empty_window).await,
+        Vec::<(Option<String>, Option<String>, f64)>::new()
+    );
+
+    // With unequal source schemas, default matching treats the absent RHS k label as empty.
+    let left = tagged_source(
+        "lhs",
+        false,
+        ("k", Some("left")),
+        DirectOrValue::Float64(10.0),
+    );
+    let right = source(
+        "rhs",
+        false,
+        1,
+        vec![("job", Some("job"))],
+        DirectOrValue::Float64(1.0),
+    );
+    assert_eq!(
+        evaluate("lhs and rhs", left, right).await,
+        Vec::<(Option<String>, Option<String>, f64)>::new()
+    );
+
+    let left = tagged_source(
+        "lhs",
+        false,
+        ("k", Some("left")),
+        DirectOrValue::Float64(10.0),
+    );
+    let right = source(
+        "rhs",
+        false,
+        1,
+        vec![("job", Some("job"))],
+        DirectOrValue::Float64(1.0),
+    );
+    assert_eq!(
+        evaluate("lhs unless rhs", left, right).await,
+        vec![(Some("job".to_string()), Some("left".to_string()), 10.0)]
+    );
+
+    // on(job) ignores k and accepts a key absent from one operand; ignoring(k) retains job.
+    let left = tagged_source(
+        "lhs",
+        false,
+        ("k", Some("left")),
+        DirectOrValue::Float64(10.0),
+    );
+    let right = tagged_source(
+        "rhs",
+        false,
+        ("k", Some("right")),
+        DirectOrValue::Float64(1.0),
+    );
+    assert_eq!(
+        evaluate("lhs and on(job) rhs", left, right).await,
+        vec![(Some("job".to_string()), Some("left".to_string()), 10.0)]
+    );
+
+    let left = tagged_source(
+        "lhs",
+        false,
+        ("k", Some("left")),
+        DirectOrValue::Float64(10.0),
+    );
+    let right = source(
+        "rhs",
+        false,
+        1,
+        vec![("job", Some("job"))],
+        DirectOrValue::Float64(1.0),
+    );
+    assert_eq!(
+        evaluate("lhs unless on(k) rhs", left, right).await,
+        vec![(Some("job".to_string()), Some("left".to_string()), 10.0)]
+    );
+
+    let left = tagged_source(
+        "lhs",
+        false,
+        ("k", Some("left")),
+        DirectOrValue::Float64(10.0),
+    );
+    let right = tagged_source(
+        "rhs",
+        false,
+        ("k", Some("right")),
+        DirectOrValue::Float64(1.0),
+    );
+    assert_eq!(
+        evaluate("lhs unless ignoring(k) rhs", left, right).await,
+        Vec::<(Option<String>, Option<String>, f64)>::new()
+    );
+
+    // Internal match-key names skip user labels without retrying a colliding name forever.
+    let left = source(
+        "lhs",
+        false,
+        1,
+        vec![
+            ("job", Some("job")),
+            ("k", Some("left")),
+            ("__promql_set_match_0", Some("x")),
+        ],
+        DirectOrValue::Float64(10.0),
+    );
+    let right = source(
+        "rhs",
+        false,
+        1,
+        vec![
+            ("job", Some("job")),
+            ("k", Some("left")),
+            ("__promql_set_match_0", Some("x")),
+        ],
+        DirectOrValue::Float64(1.0),
+    );
+    assert_eq!(
+        evaluate("lhs and rhs", left, right).await,
+        vec![(Some("job".to_string()), Some("left".to_string()), 10.0)]
+    );
+
+    // Null and empty-string label values normalize to the same PromQL match key.
+    let left = tagged_source("lhs", false, ("k", None), DirectOrValue::Float64(10.0));
+    let right = tagged_source("rhs", false, ("k", Some("")), DirectOrValue::Float64(1.0));
+    assert_eq!(
+        evaluate("lhs and on(k) rhs", left, right).await,
+        vec![(Some("job".to_string()), None, 10.0)]
+    );
+}
+
+#[tokio::test]
+async fn test_set_operator_numeric_and_incompatible_label_types() {
+    async fn plan(
+        expression: &str,
+        left_key_type: ArrowDataType,
+        right_key_type: ArrowDataType,
+        left_key: Option<i64>,
+        right_key: Option<i64>,
+    ) -> std::result::Result<LogicalPlan, String> {
+        let make_source = |name: &str, key_type: ArrowDataType, key_value: Option<i64>| {
+            let schema = Arc::new(ArrowSchema::new(vec![
+                Field::new(
+                    "ts",
+                    ArrowDataType::Timestamp(ArrowTimeUnit::Millisecond, None),
+                    false,
+                ),
+                Field::new("n", key_type.clone(), true),
+                Field::new("v", ArrowDataType::Float64, true),
+            ]));
+            let key: ArrayRef = match key_type {
+                ArrowDataType::Int32 => {
+                    Arc::new(Int32Array::from(vec![key_value.map(|value| value as i32)]))
+                }
+                ArrowDataType::Int64 => Arc::new(Int64Array::from(vec![key_value])),
+                ArrowDataType::Utf8 => Arc::new(StringArray::from(vec![
+                    key_value.map(|value| value.to_string()),
+                ])),
+                ArrowDataType::Boolean => {
+                    Arc::new(BooleanArray::from(vec![key_value.map(|value| value != 0)]))
+                }
+                _ => unreachable!(),
+            };
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(TimestampMillisecondArray::from(vec![1])) as ArrayRef,
+                    key,
+                    Arc::new(Float64Array::from(vec![10.0])) as ArrayRef,
+                ],
+            )
+            .unwrap();
+            let provider = Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap());
+            LogicalPlanBuilder::scan(name, provider_as_source(provider), None)
+                .unwrap()
+                .build()
+                .unwrap()
+        };
+        let left = make_source("lhs", left_key_type, left_key);
+        let right = make_source("rhs", right_key_type, right_key);
+        let PromExpr::Binary(binary) = parser::parse(expression).unwrap() else {
+            unreachable!()
+        };
+        let mut planner = build_set_operator_test_planner().await;
+        planner
+            .set_op_on_non_field_columns(
+                left,
+                right,
+                direct_or_context("lhs", &["n"], "v"),
+                direct_or_context("rhs", &["n"], "v"),
+                binary.op,
+                &binary.modifier,
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    for (left_key_type, right_key_type) in [
+        (ArrowDataType::Int64, ArrowDataType::Int64),
+        (ArrowDataType::Int32, ArrowDataType::Int64),
+    ] {
+        for expression in ["lhs and on(n) rhs", "lhs unless on(n) rhs"] {
+            for (left_key, right_key, expected_values) in [
+                (
+                    Some(7),
+                    Some(7),
+                    if expression.contains("unless") {
+                        vec![]
+                    } else {
+                        vec![10.0]
+                    },
+                ),
+                (
+                    Some(7),
+                    Some(8),
+                    if expression.contains("unless") {
+                        vec![10.0]
+                    } else {
+                        vec![]
+                    },
+                ),
+                (
+                    Some(7),
+                    None,
+                    if expression.contains("unless") {
+                        vec![10.0]
+                    } else {
+                        vec![]
+                    },
+                ),
+                (
+                    None,
+                    None,
+                    if expression.contains("unless") {
+                        vec![]
+                    } else {
+                        vec![10.0]
+                    },
+                ),
+                (
+                    None,
+                    Some(7),
+                    if expression.contains("unless") {
+                        vec![10.0]
+                    } else {
+                        vec![]
+                    },
+                ),
+            ] {
+                let plan = plan(
+                    expression,
+                    left_key_type.clone(),
+                    right_key_type.clone(),
+                    left_key,
+                    right_key,
+                )
+                .await
+                .unwrap();
+                let (_, batches) = execute(plan, &build_query_engine_state()).await;
+                assert_eq!(
+                    values(&batches, "v"),
+                    expected_values,
+                    "{expression}, {left_key_type:?}, {right_key_type:?}, {left_key:?}, {right_key:?}"
+                );
+            }
+        }
+    }
+
+    // The LHS keeps its own label column type and values; DataFusion's join
+    // analyzer coerces the two sides' join keys (Int32/Int64) instead of the
+    // planner reconciling them or widening the visible LHS column.
+    let coerced = plan(
+        "lhs unless on(n) rhs",
+        ArrowDataType::Int32,
+        ArrowDataType::Int64,
+        Some(7),
+        Some(8),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        coerced
+            .schema()
+            .field_with_unqualified_name("n")
+            .unwrap()
+            .data_type(),
+        &ArrowDataType::Int32
+    );
+    let (optimized, batches) = execute(coerced, &build_query_engine_state()).await;
+    assert_eq!(
+        optimized
+            .schema()
+            .field_with_unqualified_name("n")
+            .unwrap()
+            .data_type(),
+        &ArrowDataType::Int32
+    );
+    assert_eq!(
+        batches[0].column_by_name("n").unwrap().data_type(),
+        &ArrowDataType::Int32
+    );
+    assert_eq!(values(&batches, "v"), vec![10.0]);
+
+    // DataFusion's join analyzer coerces a string match key to the numeric side,
+    // so numeric label strings match as they did before the match keys were aligned.
+    let coerced = plan(
+        "lhs and on(n) rhs",
+        ArrowDataType::Int64,
+        ArrowDataType::Utf8,
+        Some(7),
+        Some(7),
+    )
+    .await
+    .unwrap();
+    let (_, batches) = execute(coerced, &build_query_engine_state()).await;
+    assert_eq!(values(&batches, "v"), vec![10.0]);
+
+    let coerced = plan(
+        "lhs unless on(n) rhs",
+        ArrowDataType::Int64,
+        ArrowDataType::Utf8,
+        Some(7),
+        Some(8),
+    )
+    .await
+    .unwrap();
+    let (_, batches) = execute(coerced, &build_query_engine_state()).await;
+    assert_eq!(values(&batches, "v"), vec![10.0]);
+
+    // Types DataFusion's join coercion cannot compare still fail the plan
+    // instead of panicking.
+    let uncoercible = plan(
+        "lhs and on(n) rhs",
+        ArrowDataType::Int64,
+        ArrowDataType::Boolean,
+        Some(7),
+        Some(1),
+    )
+    .await
+    .unwrap();
+    let state = build_query_engine_state();
+    let context = QueryEngineContext::new(state.session_state(), QueryContext::arc());
+    let optimized = state
+        .optimize_by_extension_rules(uncoercible, &context)
+        .unwrap();
+    let error = state
+        .session_state()
+        .create_physical_plan(&optimized)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("Cannot infer common argument type"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn test_set_operator_distinct_follows_output_projection() {
+    fn build_table_plan(name: &'static str, keys: Vec<Option<&'static str>>) -> LogicalPlan {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new(
+                "ts",
+                ArrowDataType::Timestamp(ArrowTimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("job", ArrowDataType::Utf8, true),
+            Field::new("k", ArrowDataType::Utf8, true),
+            Field::new("v", ArrowDataType::Float64, true),
+        ]));
+        let count = keys.len();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(TimestampMillisecondArray::from(vec![1; count])) as ArrayRef,
+                Arc::new(StringArray::from(vec![Some("api"); count])) as ArrayRef,
+                Arc::new(StringArray::from(keys)) as ArrayRef,
+                Arc::new(Float64Array::from(vec![10.0; count])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let provider = Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap());
+        LogicalPlanBuilder::scan(name, provider_as_source(provider), None)
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    for (expression, right_keys) in [
+        ("lhs and on(k) rhs", vec![Some("")]),
+        ("lhs unless on(k) rhs", vec![]),
+    ] {
+        let left = build_table_plan("lhs", vec![None, None, Some(""), Some("")]);
+        let left_schema = left.schema().clone();
+        let right = build_table_plan("rhs", right_keys);
+        let PromExpr::Binary(binary) = parser::parse(expression).unwrap() else {
+            unreachable!()
+        };
+        let mut planner = build_set_operator_test_planner().await;
+        let left_context = direct_or_context("lhs", &["job", "k"], "v");
+        let plan = planner
+            .set_op_on_non_field_columns(
+                left,
+                right,
+                left_context.clone(),
+                direct_or_context("rhs", &["job", "k"], "v"),
+                binary.op,
+                &binary.modifier,
+            )
+            .unwrap();
+        assert_eq!(plan.schema(), &left_schema);
+        assert_eq!(
+            planner.ctx.time_index_column,
+            left_context.time_index_column
+        );
+        assert_eq!(planner.ctx.tag_columns, left_context.tag_columns);
+        assert_eq!(planner.ctx.field_columns, left_context.field_columns);
+
+        let LogicalPlan::Distinct(Distinct::All(distinct)) = &plan else {
+            panic!("expected distinct over the output projection, got {plan:?}");
+        };
+        assert_eq!(distinct.schema(), &left_schema);
+        let LogicalPlan::Projection(output) = distinct.as_ref() else {
+            panic!("expected output projection, got {distinct:?}");
+        };
+        let LogicalPlan::Join(join) = output.input.as_ref() else {
+            panic!("expected set-operation join, got {:?}", output.input);
+        };
+        assert_eq!(
+            join.join_type,
+            if expression.contains("unless") {
+                JoinType::LeftAnti
+            } else {
+                JoinType::LeftSemi
+            }
+        );
+        let LogicalPlan::Projection(left_projection) = join.left.as_ref() else {
+            panic!("expected LHS match-key projection, got {:?}", join.left);
+        };
+        assert!(matches!(
+            left_projection.input.as_ref(),
+            LogicalPlan::TableScan(_)
+        ));
+        let LogicalPlan::Projection(right_projection) = join.right.as_ref() else {
+            panic!("expected RHS match-key projection, got {:?}", join.right);
+        };
+        assert!(matches!(
+            right_projection.input.as_ref(),
+            LogicalPlan::TableScan(_)
+        ));
+
+        let (_, batches) = execute(plan, &build_query_engine_state()).await;
+        let keys = batches
+            .iter()
+            .flat_map(|batch| {
+                let keys = batch
+                    .column_by_name("k")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                (0..batch.num_rows())
+                    .map(|row| (!keys.is_null(row)).then(|| keys.value(row).to_string()))
+            })
+            .collect::<Vec<_>>();
+        let mut keys = keys;
+        keys.sort();
+        assert_eq!(keys, vec![None, Some(String::new())], "{expression}");
+        assert_eq!(values(&batches, "v"), vec![10.0, 10.0]);
+        assert!(batches.iter().all(|batch| {
+            batch
+                .column_by_name("job")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .iter()
+                .all(|job| job == Some("api"))
+        }));
+        let timestamps = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("ts")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<TimestampMillisecondArray>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(timestamps, vec![1, 1]);
+    }
+}
+
+#[tokio::test]
+async fn test_set_operator_distinct_time_index_names() {
+    let right_plan = |empty: bool| {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new(
+                "event_ts",
+                ArrowDataType::Timestamp(ArrowTimeUnit::Millisecond, None),
+                false,
+            ),
+            Field::new("job", ArrowDataType::Utf8, true),
+            Field::new("ts", ArrowDataType::Utf8, true),
+            Field::new("v", ArrowDataType::Float64, true),
+        ]));
+        let partitions = if empty {
+            vec![vec![]]
+        } else {
+            vec![vec![
+                RecordBatch::try_new(
+                    schema.clone(),
+                    vec![
+                        Arc::new(TimestampMillisecondArray::from(vec![1])) as ArrayRef,
+                        Arc::new(StringArray::from(vec![Some("api")])) as ArrayRef,
+                        Arc::new(StringArray::from(vec![Some("worker")])) as ArrayRef,
+                        Arc::new(Float64Array::from(vec![1.0])) as ArrayRef,
+                    ],
+                )
+                .unwrap(),
+            ]]
+        };
+        let provider = Arc::new(MemTable::try_new(schema, partitions).unwrap());
+        LogicalPlanBuilder::scan("rhs", provider_as_source(provider), None)
+            .unwrap()
+            .build()
+            .unwrap()
+    };
+
+    async fn evaluate(expression: &str, right: LogicalPlan) -> (LogicalPlan, Vec<RecordBatch>) {
+        let left = source(
+            "lhs",
+            false,
+            1,
+            vec![("job", Some("api"))],
+            DirectOrValue::Float64(10.0),
+        );
+        let PromExpr::Binary(binary) = parser::parse(expression).unwrap() else {
+            unreachable!()
+        };
+        let mut right_context = direct_or_context("rhs", &["job", "ts"], "v");
+        right_context.time_index_column = Some("event_ts".to_string());
+        let mut planner = build_set_operator_test_planner().await;
+        let plan = planner
+            .set_op_on_non_field_columns(
+                scan(&left),
+                right,
+                direct_or_context("lhs", &["job"], "v"),
+                right_context,
+                binary.op,
+                &binary.modifier,
+            )
+            .unwrap();
+        let (_, batches) = execute(plan.clone(), &build_query_engine_state()).await;
+        (plan, batches)
+    }
+
+    // The RHS time index keeps its own name while the RHS also carries a `ts`
+    // label. Default matching must treat the LHS `ts` as its time index, not as a
+    // label, so the missing LHS `ts` label does not match the RHS `ts` label.
+    let (plan, batches) = evaluate("lhs unless rhs", right_plan(false)).await;
+    assert_eq!(
+        plan.schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>(),
+        vec!["ts".to_string(), "job".to_string(), "v".to_string()]
+    );
+    assert_eq!(values(&batches, "v"), vec![10.0]);
+    let time = batches[0]
+        .column_by_name("ts")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<TimestampMillisecondArray>()
+        .unwrap();
+    assert_eq!(time.value(0), 1);
+
+    // An empty RHS leaves the LHS untouched.
+    let (_, batches) = evaluate("lhs unless rhs", right_plan(true)).await;
+    assert_eq!(values(&batches, "v"), vec![10.0]);
+
+    // `on(job)` matches across the differently named time columns, so the sample is dropped.
+    let (_, batches) = evaluate("lhs unless on(job) rhs", right_plan(false)).await;
+    assert_eq!(values(&batches, "v"), Vec::<f64>::new());
+}
+
+#[tokio::test]
+async fn test_set_operator_preserves_literal_time_index_names() {
+    fn build_table_plan(table_name: &'static str, time_index: &str, left: bool) -> LogicalPlan {
+        let mut fields = vec![Field::new(
+            time_index,
+            ArrowDataType::Timestamp(ArrowTimeUnit::Millisecond, None),
+            false,
+        )];
+        fields.extend([
+            Field::new("service.name", ArrowDataType::Utf8, true),
+            Field::new("Host", ArrowDataType::Utf8, true),
+            Field::new("host", ArrowDataType::Utf8, true),
+            Field::new("v.val", ArrowDataType::Float64, true),
+        ]);
+        let schema = Arc::new(ArrowSchema::new(fields));
+        let (times, services, hosts, lowercase_hosts, values) = if left {
+            (
+                vec![1, 2],
+                vec!["api", "api"],
+                vec!["H1", "H2"],
+                vec!["x", "y"],
+                vec![10.0, 20.0],
+            )
+        } else {
+            (vec![1], vec!["api"], vec!["H1"], vec!["x"], vec![100.0])
+        };
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(TimestampMillisecondArray::from(times)) as ArrayRef,
+                Arc::new(StringArray::from(services)) as ArrayRef,
+                Arc::new(StringArray::from(hosts)) as ArrayRef,
+                Arc::new(StringArray::from(lowercase_hosts)) as ArrayRef,
+                Arc::new(Float64Array::from(values)) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let provider = Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap());
+        LogicalPlanBuilder::scan(
+            TableReference::bare(table_name),
+            provider_as_source(provider),
+            None,
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+    }
+
+    for right_time_index in ["ts.time", "event.ts", "EventTs"] {
+        for (expression, expected_values) in
+            [("lhs and rhs", vec![10.0]), ("lhs unless rhs", vec![20.0])]
+        {
+            let left = build_table_plan("otel.m", "ts.time", true);
+            let left_schema = left.schema().clone();
+            let right = build_table_plan("otel.r", right_time_index, false);
+            let PromExpr::Binary(binary) = parser::parse(expression).unwrap() else {
+                unreachable!()
+            };
+            let mut planner = build_set_operator_test_planner().await;
+            let mut left_context =
+                direct_or_context("otel.m", &["service.name", "Host", "host"], "v.val");
+            left_context.time_index_column = Some("ts.time".to_string());
+            let mut right_context =
+                direct_or_context("otel.r", &["service.name", "Host", "host"], "v.val");
+            right_context.time_index_column = Some(right_time_index.to_string());
+            let plan = planner
+                .set_op_on_non_field_columns(
+                    left,
+                    right,
+                    left_context.clone(),
+                    right_context,
+                    binary.op,
+                    &binary.modifier,
+                )
+                .unwrap();
+
+            assert_eq!(plan.schema(), &left_schema);
+            assert_eq!(
+                planner.ctx.time_index_column,
+                left_context.time_index_column
+            );
+            assert_eq!(planner.ctx.tag_columns, left_context.tag_columns);
+            assert_eq!(planner.ctx.table_name, left_context.table_name);
+            assert_eq!(planner.ctx.field_columns, left_context.field_columns);
+            let (_, batches) = execute(plan, &build_query_engine_state()).await;
+            let times = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column_by_name("ts.time")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<TimestampMillisecondArray>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .copied()
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                times,
+                if expression.contains("unless") {
+                    vec![2]
+                } else {
+                    vec![1]
+                }
+            );
+            assert!(batches.iter().all(|batch| {
+                batch
+                    .column_by_name("service.name")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .iter()
+                    .all(|service| service == Some("api"))
+            }));
+            assert_eq!(
+                values(&batches, "v.val"),
+                expected_values,
+                "{expression}, {right_time_index}"
+            );
+            let tags = batches
+                .iter()
+                .flat_map(|batch| {
+                    let hosts = batch
+                        .column_by_name("Host")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap();
+                    let lowercase_hosts = batch
+                        .column_by_name("host")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .unwrap();
+                    (0..batch.num_rows()).map(|row| {
+                        (
+                            hosts.value(row).to_string(),
+                            lowercase_hosts.value(row).to_string(),
+                        )
+                    })
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                tags,
+                if expression.contains("unless") {
+                    vec![("H2".to_string(), "y".to_string())]
+                } else {
+                    vec![("H1".to_string(), "x".to_string())]
+                }
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_mixed_left_and_unless_preserve_sample_lanes() {
     for (expression, expected_sample_kind) in [
         ("lhs and on(k) mask", (false, true)),
@@ -17540,7 +18546,7 @@ async fn test_mixed_or_routes_float_histogram_and_label_functions() {
         };
         let state = build_query_engine_state();
         let (mut exprs, _) = planner
-            .create_function_expr(&call.func, vec![], input.schema(), &state, None)
+            .create_function_expr(&call.func, vec![], input.schema(), &state, None, true)
             .unwrap();
         exprs.insert(0, planner.create_time_index_column_expr().unwrap());
         exprs.extend(planner.create_tag_column_exprs().unwrap());
@@ -17593,7 +18599,14 @@ async fn test_mixed_or_routes_float_histogram_and_label_functions() {
     let args = planner.create_function_args(&call.args.args).unwrap();
     let state = build_query_engine_state();
     let (mut exprs, _) = planner
-        .create_function_expr(&call.func, args.literals, input.schema(), &state, None)
+        .create_function_expr(
+            &call.func,
+            args.literals,
+            input.schema(),
+            &state,
+            None,
+            true,
+        )
         .unwrap();
     exprs.insert(0, planner.create_time_index_column_expr().unwrap());
     exprs.extend(planner.create_tag_column_exprs().unwrap());
@@ -18761,4 +19774,320 @@ async fn count_values_with_an_empty_destination_is_rejected_on_both_routes() {
             .expect_err("an empty destination leaves the route no output label");
         assert_eq!(reason, decline_reason(&native), "`{query}`: {native}");
     }
+}
+
+/// The engine state a frontend plans with when it owns the regions: the dist planner is what makes
+/// a selector read through one source per region and puts a merge scan between them.
+fn build_dist_query_engine_state() -> QueryEngineState {
+    QueryEngineState::new(
+        new_memory_catalog_manager().unwrap(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        true,
+        Plugins::default(),
+        QueryOptions::default(),
+    )
+}
+
+/// The plan of `query` over `provider` after the real analyzer ran, which is where the merge scan
+/// boundaries are decided.
+async fn analyzed_dist_plan(query: &str, provider: DfTableSourceProvider) -> LogicalPlan {
+    let state = build_dist_query_engine_state();
+    let plan = PromPlanner::stmt_to_plan_with_annotations(
+        provider,
+        &build_eval_stmt(query),
+        &state,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    state.optimize_logical_plan(plan).unwrap()
+}
+
+/// Whether `plan` publishes frames that carry each series' own labels, the one form of evaluated
+/// input a fused node reads above the merges.
+fn publishes_explicit_frames(plan: &LogicalPlan) -> bool {
+    SeriesFrameDeclaration::parse(plan.schema().as_arrow()).is_ok_and(|declaration| {
+        declaration.labels() == datatypes::series::frame::FrameLabelMode::Explicit
+    })
+}
+
+/// The compiled trees of the fused nodes whose inputs it cannot read, in plan order.
+///
+/// A node reads the scan it is bound to - which only exists where that scan is read - or the frames
+/// its inputs publish. Anything else is a node no physical plan can build.
+fn fused_nodes_with_an_unreadable_input(plan: &LogicalPlan) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending = vec![plan];
+    while let Some(plan) = pending.pop() {
+        if let LogicalPlan::Extension(Extension { node }) = plan {
+            if let Some(merge) = node
+                .as_any()
+                .downcast_ref::<crate::dist_plan::MergeScanLogicalPlan>()
+            {
+                // A merge scan hides the plan its regions run.
+                pending.push(merge.input());
+            }
+            if let Some(fused) = node.as_any().downcast_ref::<FusedSeries>()
+                && fused.children().iter().any(|child| {
+                    !matches!(child, LogicalPlan::TableScan(_)) && !publishes_explicit_frames(child)
+                })
+            {
+                found.push(fused.tree().to_string());
+            }
+        }
+        pending.extend(plan.inputs());
+    }
+    found
+}
+
+/// A fused node the analyzer keeps above the merge reads the frames its inputs publish, so the
+/// merge below it has to carry a raw series source; a node bound to its own region scan reads that
+/// scan, and there is none above the merge.
+///
+/// A scalar broadcast drops the metadata labels, so the canonical pass collects the vector it
+/// broadcasts over, and the subtree that reads across series is cut under that collection. Bound to
+/// its own scan, that cut is one the analyzer refuses to place in the region - it reads across
+/// series, while a region holds only its own - so the merge scan becomes its input, and its rows are
+/// the table's columns rather than series frames: no physical plan can read them, and the statement
+/// fails instead of answering every region's share as the whole answer.
+#[tokio::test]
+async fn distributed_cross_series_segments_read_the_frames_above_the_merge() {
+    for (query, metadata_labels) in [
+        ("scalar(some_metric) * vector(2)", false),
+        ("vector(2) * scalar(some_metric)", false),
+        ("scalar(some_metric) + vector(2)", false),
+        // A name-dropping window over a table whose tag is a metadata label collects, which is what
+        // makes the multiplication above it read across series.
+        ("rate(some_metric[25m]) * 25 * 60", true),
+        ("rate(some_metric[25m]) * 25 + 0", true),
+    ] {
+        let provider = if metadata_labels {
+            let specs = vec![(
+                (DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string()),
+                2,
+                1,
+            )];
+            let tags = vec![vec!["job".to_string(), "__type__".to_string()]];
+            build_test_table_provider_with_tsid_tag_names(&specs, &tags, None).await
+        } else {
+            build_native_fused_table_provider().await
+        };
+        let plan = analyzed_dist_plan(query, provider).await;
+        assert!(
+            find_fused_series(&plan).is_some(),
+            "`{query}` is still planned natively: {plan}"
+        );
+        let unreadable = fused_nodes_with_an_unreadable_input(&plan);
+        assert!(
+            unreadable.is_empty(),
+            "`{query}`: a fused node was left with an input it cannot read: {unreadable:#?}\n{plan}"
+        );
+    }
+}
+
+/// Every `FusedSeries` stage the plan carries, outermost first.
+fn fused_stages(plan: &LogicalPlan) -> Vec<&FusedSeries> {
+    fn visit<'a>(plan: &'a LogicalPlan, stages: &mut Vec<&'a FusedSeries>) {
+        if let LogicalPlan::Extension(Extension { node }) = plan
+            && let Some(fused) = node.as_any().downcast_ref::<FusedSeries>()
+        {
+            stages.push(fused);
+        }
+        for input in plan.inputs() {
+            visit(input, stages);
+        }
+    }
+    let mut stages = Vec::new();
+    visit(plan, &mut stages);
+    stages
+}
+
+/// Every stage publishes the grid its parent binds for the input it feeds.
+///
+/// A frame declares the grid it is addressed on, and a parent that binds a different one refuses
+/// the frame instead of reading it, so the two have to agree before either runs.
+fn assert_stage_grids_agree(plan: &LogicalPlan, query: &str) {
+    if let LogicalPlan::Extension(Extension { node }) = plan
+        && let Some(fused) = node.as_any().downcast_ref::<FusedSeries>()
+    {
+        for (source_index, child) in fused.children().iter().enumerate() {
+            let Some(stage) = find_fused_series(child) else {
+                continue;
+            };
+            let bound = fused
+                .tree()
+                .root()
+                .inputs()
+                .into_iter()
+                .find(|input| input.source_index == source_index)
+                .unwrap_or_else(|| panic!("`{query}`: no input names source {source_index}"));
+            let Some(declared) = bound
+                .output
+                .samples()
+                .and_then(|schema| schema.eval_grid.as_ref())
+            else {
+                panic!(
+                    "`{query}`: source {source_index} feeds a FusedSeries stage without a grid: {}",
+                    plan.display_indent()
+                );
+            };
+            assert_eq!(
+                declared.spec(),
+                stage.binding().grid.spec(),
+                "`{query}`: the stage feeding source {source_index} has to publish the grid its \
+                 parent binds"
+            );
+        }
+    }
+    for input in plan.inputs() {
+        assert_stage_grids_agree(input, query);
+    }
+}
+
+/// A nested subquery places its per-series prefix where its scan is, and the frame it hands up is
+/// addressed on the subquery's grid.
+///
+/// Each statement root is placed: `absent_over_time` reads a vector as a whole, while
+/// `days_in_month` and `clamp_max` answer per series but sit above a subquery window whose input
+/// is not an `Input`, and such a window may receive fragments of one label set. Cutting the prefix
+/// inside the window keeps the scan width, and the statement's grid cannot address that prefix,
+/// because the prefix answers on the subquery's grid.
+///
+/// A scan whose tags carry `__type__` and `__unit__` keeps two series apart, so a window that
+/// drops the name cannot prove its series distinct and the statement gathers. Each per-series
+/// prefix becomes a stage of its own, and the canonical boundary a rewrite needs becomes one too:
+/// the pieces of one label set have to be collected before the window above them folds.
+#[tokio::test]
+async fn native_subquery_frame_placement_publishes_on_the_subquery_grid() {
+    let metadata_specs = vec![(
+        (DEFAULT_SCHEMA_NAME.to_string(), "m_meta".to_string()),
+        3,
+        1,
+    )];
+    let metadata_tags = vec![vec![
+        "tag_0".to_string(),
+        "__type__".to_string(),
+        "__unit__".to_string(),
+    ]];
+    for (query_metric, metadata_tagged) in [("m", false), ("m_meta", true)] {
+        let mut queries = vec![
+            (
+                format!("days_in_month(min_over_time((idelta({query_metric}[1m]))[1m:1m]))"),
+                60_000,
+            ),
+            (
+                format!("clamp_max(sum_over_time(acos({query_metric})[90s:30s]),10)"),
+                30_000,
+            ),
+        ];
+        if metadata_tagged {
+            queries.extend([
+                (
+                    format!("absent_over_time(rate({query_metric}[5m])[5m:1m])"),
+                    60_000,
+                ),
+                (
+                    format!("max_over_time(avg_over_time({query_metric}[1m:1m])[5m:10s])"),
+                    10_000,
+                ),
+                (
+                    format!("max_over_time(rate({query_metric}[5m])[5m:])"),
+                    60_000,
+                ),
+            ]);
+        } else {
+            // A metric neither fixture holds answers the same typed empty input, so the shape is
+            // checked once rather than under both fixtures.
+            queries.push((
+                "absent_over_time(rate(nonexistent[5m])[5m:])".to_string(),
+                60_000,
+            ));
+        }
+        for (query, subquery_step_ms) in queries {
+            let provider = if metadata_tagged {
+                build_test_table_provider_with_tsid_tag_names(&metadata_specs, &metadata_tags, None)
+                    .await
+            } else {
+                build_test_table_provider_with_options(
+                    &[(DEFAULT_SCHEMA_NAME.to_string(), query_metric.to_string())],
+                    1,
+                    1,
+                    vec![],
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                    ConcreteDataType::float64_datatype(),
+                    NATIVE_ENGINE,
+                )
+                .await
+            };
+            let plan = PromPlanner::stmt_to_plan_with_annotations(
+                provider,
+                &build_eval_stmt(&query),
+                &build_query_engine_state(),
+                None,
+                true,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("`{query}` has to answer natively: {error}"));
+            let stages = fused_stages(&plan);
+            if metadata_tagged {
+                assert!(
+                    stages.iter().any(|stage| stage.is_canonical_producer()),
+                    "`{query}` collects the pieces of a label set at a canonical boundary: {}",
+                    plan.display_indent()
+                );
+            }
+            // The statement evaluates every 5 s, so a stage on another step is one the cut placed.
+            assert_eq!(
+                5_000,
+                stages[0].binding().grid.spec().step_ms,
+                "`{query}` answers on the statement grid: {}",
+                plan.display_indent()
+            );
+            assert!(
+                stages
+                    .iter()
+                    .any(|stage| stage.binding().grid.spec().step_ms == subquery_step_ms),
+                "`{query}` publishes a stage on the subquery's {subquery_step_ms}ms grid: {}",
+                plan.display_indent()
+            );
+            assert_stage_grids_agree(&plan, &query);
+        }
+    }
+}
+
+/// A pointwise parent of a two-input match stays in the fused segment that matches.
+///
+/// The match runs over the scans of two inputs and publishes frames; a scalar broadcast over its
+/// answer reads the same rows pointwise. Cutting it into a stage of its own adds a boundary that
+/// gathers nothing.
+#[tokio::test]
+async fn native_scalar_broadcast_of_a_match_stays_in_its_segment() {
+    let tables = [
+        (DEFAULT_SCHEMA_NAME.to_string(), "a".to_string()),
+        (DEFAULT_SCHEMA_NAME.to_string(), "b".to_string()),
+    ];
+    let query = "(a / b) * 100";
+    let provider = build_test_table_provider_with_tsid(&tables, 2, 1).await;
+    let plan = build_native_fused_plan_with_provider(query, true, provider).await;
+    let stages = fused_stages(&plan);
+    let root = stages
+        .first()
+        .unwrap_or_else(|| panic!("`{query}` answers natively: {}", plan.display_indent()));
+    let NativeExpr::Binary { left, .. } = &root.tree().root().expr else {
+        panic!(
+            "`{query}` broadcasts a scalar over the match: {}",
+            root.tree()
+        );
+    };
+    assert!(
+        matches!(left.expr, NativeExpr::Binary { .. }),
+        "`{query}` broadcasts a scalar over the match in the segment that matches: {}",
+        plan.display_indent()
+    );
 }

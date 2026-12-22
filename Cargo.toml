@@ -4,6 +4,7 @@ members = [
     "src/auth",
     "src/cache",
     "src/catalog",
+    "src/catalog-api",
     "src/cli",
     "src/client",
     "src/cmd",
@@ -46,10 +47,12 @@ members = [
     "src/common/wal",
     "src/common/workload",
     "src/datanode",
+    "src/datanode-server",
     "src/datatypes",
     "src/file-engine",
     "src/flow",
     "src/frontend",
+    "src/frontend-server",
     "src/index",
     "src/log-query",
     "src/log-store",
@@ -68,7 +71,9 @@ members = [
     "src/query",
     "src/relational-engine",
     "src/standalone",
+    "src/standalone/adapter",
     "src/servers",
+    "src/servers-api",
     "src/session",
     "src/sql",
     "src/store-api",
@@ -80,7 +85,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "1.4.0-alpha.0"
+version = "1.4.0-beta.1"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -136,18 +141,21 @@ criterion = "0.7"
 crossbeam-utils = "0.8"
 dashmap = "6.1"
 datafusion = "=55.1.0"
+datafusion-catalog = "=55.1.0"
 datafusion-common = "=55.1.0"
 datafusion-datasource = "=55.1.0"
 datafusion-execution = "=55.1.0"
 datafusion-expr = "=55.1.0"
 datafusion-expr-common = "=55.1.0"
 datafusion-functions = "=55.1.0"
+datafusion-functions-aggregate = "=55.1.0"
 datafusion-functions-aggregate-common = "=55.1.0"
 datafusion-functions-window-common = "=55.1.0"
 datafusion-optimizer = "=55.1.0"
 datafusion-orc = "0.10.0"
 datafusion-pg-catalog = "0.19.0"
 datafusion-physical-expr = "=55.1.0"
+datafusion-physical-optimizer = "=55.1.0"
 datafusion-physical-plan = "=55.1.0"
 datafusion-proto = "=55.1.0"
 datafusion-sql = "=55.1.0"
@@ -172,8 +180,10 @@ fst = "0.4.7"
 futures = "0.3"
 futures-util = "0.3"
 fxhash = "0.2"
-greptime-proto = { git = "https://github.com/GreptimeTeam/greptime-proto.git", rev = "67dcc5efc2a87756401b7ad852cc59e340e5bf9f" }
-hdfs-native = "0.14.6"
+greptime-proto = { git = "https://github.com/GreptimeTeam/greptime-proto.git", rev = "7d53b92f646416695132dcbad384746da8013da5" }
+h2 = "0.4"
+hashbrown = "0.16"
+headers = "0.4"
 hex = "0.4"
 hostname = "0.4.0"
 http = "1"
@@ -184,6 +194,7 @@ hyper-util = "0.1"
 hyperloglogplus = "0.4"
 icu_properties = "2.0.1"
 indicatif = "0.17"
+influxdb_line_protocol = { git = "https://github.com/evenyag/influxdb_iox", branch = "feat/line-protocol" }
 intern-arc = "0.6.2"
 itertools = "0.14"
 jsonb = { git = "https://github.com/GreptimeTeam/jsonb", rev = "ae1ca9a26c65902dac9b53864bf502843c312ea5", default-features = false, features = [
@@ -202,14 +213,17 @@ nalgebra = "0.33"
 nix = { version = "0.30.1", default-features = false, features = ["event", "fs", "process"] }
 notify = "8.0"
 num_cpus = "1.16"
-# Keep object_store 0.13 compatibility while using OpenDAL 0.59.
+# Keep object_store 0.13 compatibility while using OpenDAL 0.60.
 # TODO(#9240): Switch back to the official bridge after the DataFusion/Arrow/Parquet
 # upgrade aligns object_store versions. Keep the bridge and OpenDAL releases compatible.
 # https://github.com/GreptimeTeam/greptimedb/issues/9240
-object_store_opendal = { git = "https://github.com/GreptimeTeam/opendal.git", rev = "c03e56802b47de3ccfc8fe028e59a459b278a0d2" }
+object-pool = "0.5"
+object_store_opendal = { git = "https://github.com/GreptimeTeam/opendal.git", rev = "052842496c2a907367e1017f07464a8291a488a7" }
 once_cell = "1.18"
 # Same version as `opendal` in src/object-store/Cargo.toml.
-opendal-service-azure-common = "0.59.4"
+opendal-service-azure-common = "0.60.0"
+# Wait for https://github.com/databendlabs/opensrv/pull/81
+opensrv-mysql = { git = "https://github.com/GreptimeTeam/opensrv", rev = "1f3d88ccaafb5721be6cfcc3ccbca48642426119" }
 opentelemetry-proto = { version = "0.32", features = [
     "gen-tonic",
     "metrics",
@@ -228,11 +242,12 @@ parquet-variant-compute = "=59.2.0"
 parquet-variant-json = "=59.2.0"
 paste = "1.0"
 percent-encoding = "2.3"
+permutation = "0.4"
 pin-project = "1.0"
 postcard = { version = "1.1.3", default-features = false, features = ["alloc", "use-std"] }
 pretty_assertions = "1.4.0"
 prometheus = { version = "0.14", features = ["process"] }
-promql-parser = { version = "0.10.0", features = ["ser"] }
+promql-parser = { version = "0.11.2", features = ["ser"] }
 prost = { version = "0.14", features = ["no-recursion-limit"] }
 prost-build = "0.14"
 prost-types = "0.14"
@@ -244,6 +259,7 @@ rcgen = "0.13.2"
 ref-cast = "1"
 regex = "1.12"
 regex-automata = "0.4"
+regex-syntax = "0.8"
 reqwest = { version = "0.13", default-features = false, features = [
     "form",
     "json",
@@ -259,6 +275,8 @@ rstest = "0.25"
 rstest_reuse = "0.7"
 rust_decimal = "1.33"
 rustls = { version = "0.23.46", default-features = false }
+rustls-pemfile = "2.1"
+rustls-pki-types = "1.0"
 ryu = "1.0"
 sea-query = "0.32"
 serde = { version = "1.0", features = ["derive"] }
@@ -270,10 +288,11 @@ simd-json = "0.19"
 similar-asserts = "1.6.0"
 smallvec = { version = "1", features = ["serde"] }
 snafu = "0.8"
+snap = "1"
+socket2 = "0.5"
 sqlparser = { version = "0.62.0", default-features = false, features = ["std", "visitor", "serde"] }
 sqlx = { version = "0.9", default-features = false, features = [
     "any",
-    "macros",
     "json",
     "runtime-tokio",
     "tls-rustls-aws-lc-rs",
@@ -285,6 +304,7 @@ strum = { version = "0.27", features = ["derive"] }
 sysinfo = "0.33"
 temp-env = "0.3"
 tempfile = "3"
+tikv-jemalloc-ctl = { version = "0.7", features = ["use_std", "stats"] }
 tokio = { version = "1.47", features = ["full"] }
 tokio-postgres = "0.7.18"
 tokio-rustls = { version = "0.26.2", default-features = false }
@@ -301,7 +321,7 @@ tracing = "0.1"
 tracing-appender = "0.2"
 tracing-opentelemetry = "0.33.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
-twox-hash = { version = "2.1", default-features = false, features = ["xxhash64"] }
+twox-hash = { version = "2.1", default-features = false, features = ["xxhash64", "xxhash3_128"] }
 typetag = "0.2"
 uddsketch-rs = "0.1.0"
 uuid = { version = "1.17", features = ["serde", "v4", "v7", "fast-rng"] }
@@ -316,6 +336,7 @@ api = { path = "src/api" }
 auth = { path = "src/auth" }
 cache = { path = "src/cache" }
 catalog = { path = "src/catalog" }
+catalog-api = { path = "src/catalog-api" }
 catio = { git = "https://github.com/GreptimeTeam/catio.git", rev = "c75be64e7a58f620f6340c24b5b8d76f131af6aa" }
 cli = { path = "src/cli" }
 client = { path = "src/client" }
@@ -358,10 +379,12 @@ common-version = { path = "src/common/version" }
 common-wal = { path = "src/common/wal" }
 common-workload = { path = "src/common/workload" }
 datanode = { path = "src/datanode" }
+datanode-server = { path = "src/datanode-server" }
 datatypes = { path = "src/datatypes" }
 file-engine = { path = "src/file-engine" }
 flow = { path = "src/flow" }
 frontend = { path = "src/frontend", default-features = false }
+frontend-server = { path = "src/frontend-server" }
 index = { path = "src/index" }
 log-query = { path = "src/log-query" }
 log-store = { path = "src/log-store" }
@@ -380,9 +403,11 @@ puffin = { path = "src/puffin" }
 query = { path = "src/query" }
 relational-engine = { path = "src/relational-engine" }
 servers = { path = "src/servers" }
+servers-api = { path = "src/servers-api" }
 session = { path = "src/session" }
 sql = { path = "src/sql" }
 standalone = { path = "src/standalone" }
+standalone-adapter = { path = "src/standalone/adapter" }
 store-api = { path = "src/store-api" }
 substrait = { path = "src/common/substrait" }
 table = { path = "src/table" }
@@ -398,22 +423,25 @@ rev = "f743c3a5fe8c1f57363eac5866c356b7d91f9b39"
 # tikv/raft-engine ships a release without protobuf 2.
 raft-engine = { git = "https://github.com/GreptimeTeam/raft-engine.git", rev = "a049cf52bd6597417b60f4f6d9447e3f3839a5b7" }
 substrait = { git = "https://github.com/GreptimeTeam/substrait-rs.git", rev = "91ec978b0649417ad3da8390e7a515baec723b1b" }
-datafusion = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "638a77fb504e86f85ef6053c552bbee1ed814fb9" }
-datafusion-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "638a77fb504e86f85ef6053c552bbee1ed814fb9" }
-datafusion-datasource = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "638a77fb504e86f85ef6053c552bbee1ed814fb9" }
-datafusion-execution = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "638a77fb504e86f85ef6053c552bbee1ed814fb9" }
-datafusion-expr = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "638a77fb504e86f85ef6053c552bbee1ed814fb9" }
-datafusion-expr-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "638a77fb504e86f85ef6053c552bbee1ed814fb9" }
-datafusion-functions = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "638a77fb504e86f85ef6053c552bbee1ed814fb9" }
-datafusion-functions-aggregate-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "638a77fb504e86f85ef6053c552bbee1ed814fb9" }
-datafusion-functions-window-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "638a77fb504e86f85ef6053c552bbee1ed814fb9" }
-datafusion-optimizer = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "638a77fb504e86f85ef6053c552bbee1ed814fb9" }
-datafusion-physical-expr = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "638a77fb504e86f85ef6053c552bbee1ed814fb9" }
-datafusion-physical-expr-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "638a77fb504e86f85ef6053c552bbee1ed814fb9" }
-datafusion-physical-plan = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "638a77fb504e86f85ef6053c552bbee1ed814fb9" }
-datafusion-proto = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "638a77fb504e86f85ef6053c552bbee1ed814fb9" }
-datafusion-sql = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "638a77fb504e86f85ef6053c552bbee1ed814fb9" }
-datafusion-substrait = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "638a77fb504e86f85ef6053c552bbee1ed814fb9" }
+datafusion = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
+datafusion-catalog = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
+datafusion-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
+datafusion-datasource = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
+datafusion-execution = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
+datafusion-expr = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
+datafusion-expr-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
+datafusion-functions = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
+datafusion-functions-aggregate = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
+datafusion-functions-aggregate-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
+datafusion-functions-window-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
+datafusion-optimizer = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
+datafusion-physical-expr = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
+datafusion-physical-expr-common = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
+datafusion-physical-optimizer = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
+datafusion-physical-plan = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
+datafusion-proto = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
+datafusion-sql = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
+datafusion-substrait = { git = "https://github.com/GreptimeTeam/datafusion.git", rev = "3b867ce549509e2a22c182e0ac7777196010d4a5" }
 datafusion-pg-catalog = { git = "https://github.com/datafusion-contrib/datafusion-postgres.git", rev = "3ae0a6cb30b1c5131687f4637247ff4f84ac11e4" }
 arrow-pg = { git = "https://github.com/datafusion-contrib/datafusion-postgres.git", rev = "3ae0a6cb30b1c5131687f4637247ff4f84ac11e4" }
 sqlparser = { git = "https://github.com/GreptimeTeam/sqlparser-rs.git", rev = "9e9019bb1c7040ed956f654e39378dd42ab17884" }
