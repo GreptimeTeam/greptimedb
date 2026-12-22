@@ -94,6 +94,18 @@ WHERE table_id = (SELECT table_id FROM information_schema.tables
 | 3600           | 2        | 0        | 2           | 0.0                 | false         |
 +----------------+----------+----------+-------------+---------------------+---------------+
 
+-- A predicate the datanode cannot encode in a Substrait request stays on the
+-- frontend and does not fail the query.
+SELECT DISTINCT region_role
+FROM information_schema.compaction_progress
+WHERE region_role SIMILAR TO 'Lead.r';
+
++-------------+
+| region_role |
++-------------+
+| Leader      |
++-------------+
+
 -- The region value is the same share over both levels.
 -- SQLNESS SLEEP 2s
 SELECT compaction_progress

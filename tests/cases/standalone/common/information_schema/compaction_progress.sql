@@ -37,6 +37,12 @@ FROM information_schema.compaction_progress
 WHERE table_id = (SELECT table_id FROM information_schema.tables
                   WHERE table_schema = 'public' AND table_name = 'progress_demo');
 
+-- A predicate the datanode cannot encode in a Substrait request stays on the
+-- frontend and does not fail the query.
+SELECT DISTINCT region_role
+FROM information_schema.compaction_progress
+WHERE region_role SIMILAR TO 'Lead.r';
+
 -- The region value is the same share over both levels.
 -- SQLNESS SLEEP 2s
 SELECT compaction_progress
