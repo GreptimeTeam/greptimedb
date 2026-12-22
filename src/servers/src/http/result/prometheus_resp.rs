@@ -187,9 +187,6 @@ impl IntoResponse for PrometheusJsonResponse {
 
 const MATRIX_JSON_MIN_CAPACITY: usize = 256;
 const MATRIX_JSON_MAX_PREALLOC: usize = 8 * 1024 * 1024;
-const TIMESTAMP_CACHE_MIN_SEQUENCE: usize = 16;
-const TIMESTAMP_CACHE_MAX_ENTRIES: usize = 4096;
-const TIMESTAMP_JSON_MAX_LEN: usize = 24;
 
 fn matrix_json_capacity(series: &[PromSeriesMatrix]) -> usize {
     let mut capacity = MATRIX_JSON_MIN_CAPACITY;
@@ -207,14 +204,12 @@ fn matrix_json_capacity(series: &[PromSeriesMatrix]) -> usize {
 
 struct MatrixJsonWriter {
     out: Vec<u8>,
-    timestamps: TimestampCache,
 }
 
 impl MatrixJsonWriter {
     fn new(series: &[PromSeriesMatrix]) -> Self {
         Self {
             out: Vec::with_capacity(matrix_json_capacity(series)),
-            timestamps: TimestampCache::new(series),
         }
     }
 
@@ -275,17 +270,13 @@ impl MatrixJsonWriter {
     }
 
     fn write_values(&mut self, values: &[(f64, PromSampleValue)]) -> serde_json::Result<()> {
-        let build_timestamps = self.timestamps.enabled
-            && self.timestamps.entries.is_empty()
-            && values.len() >= TIMESTAMP_CACHE_MIN_SEQUENCE;
         let mut ryu = Buffer::new();
         for (position, (timestamp, value)) in values.iter().enumerate() {
             if position > 0 {
                 self.out.push(b',');
             }
             self.out.push(b'[');
-            self.timestamps
-                .write(&mut self.out, position, *timestamp, build_timestamps)?;
+            write_timestamp(&mut self.out, *timestamp)?;
             self.out.push(b',');
             write_sample_value(&mut self.out, value, &mut ryu)?;
             self.out.push(b']');
@@ -294,62 +285,37 @@ impl MatrixJsonWriter {
     }
 }
 
-struct TimestampCache {
-    enabled: bool,
-    entries: Vec<CachedTimestamp>,
+// Below 2^32 seconds, exact millisecond values have at most 13 significant
+// digits and serde_json prints them in fixed decimal, matching seconds.fraction.
+const TIMESTAMP_FAST_PATH_RANGE: Range<f64> = 0.0..4_294_967_296.0;
+
+fn write_timestamp(out: &mut Vec<u8>, timestamp: f64) -> serde_json::Result<()> {
+    let Some(millis) = timestamp_fast_path_millis(timestamp) else {
+        return serde_json::to_writer(&mut *out, &timestamp);
+    };
+    let fraction = millis % 1000;
+    let digits = [
+        b'0' + (fraction / 100) as u8,
+        b'0' + (fraction / 10 % 10) as u8,
+        b'0' + (fraction % 10) as u8,
+    ];
+    let mut len = digits.len();
+    while len > 1 && digits[len - 1] == b'0' {
+        len -= 1;
+    }
+    serde_json::to_writer(&mut *out, &(millis / 1000))?;
+    out.push(b'.');
+    out.extend_from_slice(&digits[..len]);
+    Ok(())
 }
 
-struct CachedTimestamp {
-    bits: u64,
-    bytes: [u8; TIMESTAMP_JSON_MAX_LEN],
-    len: usize,
-}
-
-impl CachedTimestamp {
-    fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
+#[inline]
+fn timestamp_fast_path_millis(timestamp: f64) -> Option<u64> {
+    if !TIMESTAMP_FAST_PATH_RANGE.contains(&timestamp) {
+        return None;
     }
-}
-
-impl TimestampCache {
-    fn new(series: &[PromSeriesMatrix]) -> Self {
-        Self {
-            enabled: series
-                .iter()
-                .filter(|series| series.values.len() >= TIMESTAMP_CACHE_MIN_SEQUENCE)
-                .take(2)
-                .count()
-                == 2,
-            entries: Vec::new(),
-        }
-    }
-
-    fn write(
-        &mut self,
-        out: &mut Vec<u8>,
-        position: usize,
-        timestamp: f64,
-        build: bool,
-    ) -> serde_json::Result<()> {
-        let bits = timestamp.to_bits();
-        if let Some(cached) = self.entries.get(position)
-            && cached.bits == bits
-        {
-            out.extend_from_slice(cached.as_bytes());
-            return Ok(());
-        }
-        let start = out.len();
-        serde_json::to_writer(&mut *out, &timestamp)?;
-        if build && position == self.entries.len() && position < TIMESTAMP_CACHE_MAX_ENTRIES {
-            let len = out.len() - start;
-            if len <= TIMESTAMP_JSON_MAX_LEN {
-                let mut bytes = [0u8; TIMESTAMP_JSON_MAX_LEN];
-                bytes[..len].copy_from_slice(&out[start..]);
-                self.entries.push(CachedTimestamp { bits, bytes, len });
-            }
-        }
-        Ok(())
-    }
+    let millis = (timestamp * 1000.0).round() as u64;
+    ((millis as f64 / 1000.0).to_bits() == timestamp.to_bits()).then_some(millis)
 }
 
 fn write_sample_value(
@@ -2596,6 +2562,32 @@ mod tests {
         }
     }
 
+    fn timestamp_differential_cases() -> Vec<f64> {
+        let mut timestamps = vec![
+            0.0,
+            -0.0,
+            1.001,
+            0.0005,
+            0.000999,
+            f64::from_bits(1),
+            1e21,
+            -1e21,
+            f64::MAX,
+            f64::MIN,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            4_294_967_295.0,
+            4_294_967_295.999,
+            f64::from_bits(0x41ef_ffff_ffff_ffff),
+            4_294_967_296.0,
+            f64::from_bits(0x41f0_0000_0000_0001),
+        ];
+        timestamps.extend((0..1000_i64).map(|millis| millis as f64 / 1000.0));
+        timestamps.extend((0..1000_i64).map(|millis| (1_700_000_000_000 + millis) as f64 / 1000.0));
+        timestamps
+    }
+
     async fn assert_http_json_matches_serde_json(response: PrometheusJsonResponse) {
         let expected_body = serde_json::to_vec(&response).unwrap();
         let expected_status = response
@@ -2623,15 +2615,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn matrix_http_json_matches_serde_json_on_aligned_grid_past_cache_cap() {
-        let timestamps = (0..TIMESTAMP_CACHE_MAX_ENTRIES + 37)
+    async fn matrix_http_json_matches_serde_json_on_large_aligned_grid() {
+        const LARGE_GRID_ROWS: usize = 4096;
+        let timestamps = (0..LARGE_GRID_ROWS + 37)
             .map(|position| -1.5 + position as f64 * 0.125)
             .collect::<Vec<_>>();
         let mut shifted_timestamps = timestamps.clone();
         for (position, timestamp) in shifted_timestamps
             .iter_mut()
             .enumerate()
-            .skip(TIMESTAMP_CACHE_MAX_ENTRIES)
+            .skip(LARGE_GRID_ROWS)
         {
             *timestamp = -(position as f64) - 1e-7;
         }
@@ -2639,6 +2632,41 @@ mod tests {
             numeric_series("a", timestamps.iter().copied(), |position| position as f64),
             numeric_series("b", shifted_timestamps, |position| position as f64 + 0.5),
         ];
+        assert_http_json_matches_serde_json(matrix_response(series)).await;
+    }
+
+    #[test]
+    fn timestamp_fast_path_is_conservative() {
+        assert_eq!(timestamp_fast_path_millis(0.0), Some(0));
+        assert_eq!(
+            timestamp_fast_path_millis(1_700_000_000.123),
+            Some(1_700_000_000_123)
+        );
+        assert_eq!(
+            timestamp_fast_path_millis(4_294_967_295.999),
+            Some(4_294_967_295_999)
+        );
+        for timestamp in [
+            -0.0,
+            f64::from_bits(1),
+            0.0005,
+            f64::NAN,
+            f64::INFINITY,
+            f64::MAX,
+            f64::from_bits(0x41ef_ffff_ffff_ffff),
+            4_294_967_296.0,
+        ] {
+            assert_eq!(timestamp_fast_path_millis(timestamp), None, "{timestamp:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn matrix_http_json_matches_serde_json_for_timestamp_boundaries_and_fractional_endings() {
+        let series = vec![numeric_series(
+            "timestamps",
+            timestamp_differential_cases(),
+            |_| 1.5,
+        )];
         assert_http_json_matches_serde_json(matrix_response(series)).await;
     }
 
