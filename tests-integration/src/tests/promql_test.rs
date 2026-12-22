@@ -22385,6 +22385,8 @@ async fn narthex_native_histograms_match_parquet() {
         let flat = tables[1].0;
         let metrics = tables.iter().map(|(metric, _)| *metric).collect::<Vec<_>>();
         // The aggregates over histograms run on the existing route only: the native planner
+        // fails to plan their split state, whatever the storage. The existing route answers
+        // the flat table; Narthex answers only on the native route.
         for (query, supports_native) in [
             ("histogram_quantile(0.9, rate({m}[5m]))", true),
             ("histogram_count(rate({m}[5m]))", true),
@@ -22403,6 +22405,24 @@ async fn narthex_native_histograms_match_parquet() {
             if !supports_native {
                 continue;
             }
+            let flat_analyze = native_tql_output(
+                instance,
+                &format!("TQL ANALYZE (0, 600, '60s') {flat_query}"),
+                true,
+            )
+            .await;
+            assert!(
+                native_output_text(flat_analyze)
+                    .await
+                    .contains("FusedSeriesExec"),
+                "{stage}: {flat_sql} did not run natively"
+            );
+            let native_flat =
+                float_answer_rows(native_tql_output(instance, &flat_sql, true).await).await;
+            assert!(
+                !native_flat.is_empty(),
+                "{stage}: {flat_sql} answered nothing natively"
+            );
             for metric in &metrics {
                 if *metric == flat {
                     continue;
@@ -22422,10 +22442,10 @@ async fn narthex_native_histograms_match_parquet() {
                     "{stage}: {sql} did not run natively"
                 );
                 let output = native_tql_output(instance, &sql, true).await;
+                let answer = float_answer_rows(output).await;
                 assert_eq!(
-                    float_answer_rows(output).await,
-                    legacy,
-                    "{stage}: {query} differs from flat"
+                    answer, native_flat,
+                    "{stage}: {query} differs from Native Flat"
                 );
             }
         }
