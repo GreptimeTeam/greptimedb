@@ -61,6 +61,7 @@ use crate::schedule::remote_job_scheduler::{
     RemoteJobSchedulerRef, SeriesIndexMergeError, SubmissionFailure,
 };
 use crate::schedule::{CancellableTaskState, RequestCancelResult};
+use crate::series_index::coverage::MERGE_BUCKET_SECONDS;
 use crate::series_index::{
     MERGE_FAN_IN, SeriesIndexMergeInput, SeriesIndexMergeOutput, is_sparse_metric_metadata,
     validate_remote_removed,
@@ -339,15 +340,14 @@ struct SeriesIndexTask {
     time_provider: TimeProviderRef,
 }
 
-const INDEX_BUCKET_SECONDS: i64 = 5 * 24 * 60 * 60;
 const REMOTE_MERGE_BUDGET_MARGIN: Duration = Duration::from_secs(60);
 const REMOTE_MERGE_BUDGET_MAX: Duration = Duration::from_secs(60 * 60);
 
 /// Returns the bucket containing the whole inclusive file range.
 fn index_bucket(file: &FileHandle) -> Option<i64> {
     let (first, last) = file.time_range();
-    let first = first.split().0.div_euclid(INDEX_BUCKET_SECONDS);
-    let last = last.split().0.div_euclid(INDEX_BUCKET_SECONDS);
+    let first = first.split().0.div_euclid(MERGE_BUCKET_SECONDS);
+    let last = last.split().0.div_euclid(MERGE_BUCKET_SECONDS);
     (first == last).then_some(first)
 }
 
@@ -2036,7 +2036,7 @@ mod tests {
     #[test]
     fn test_pick_index_merge_rotates_between_buckets() {
         let file = timed_file;
-        let bucket = INDEX_BUCKET_SECONDS;
+        let bucket = MERGE_BUCKET_SECONDS;
         let mixed = [
             file(1, -1, -1),
             file(2, -2, -2),

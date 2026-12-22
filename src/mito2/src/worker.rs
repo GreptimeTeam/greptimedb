@@ -285,15 +285,7 @@ impl WorkerGroup {
         let inflight_write_bytes = Arc::new(AtomicUsize::new(0));
         let wal = Wal::new(log_store);
 
-        let series_index_cache = if config.experimental_series_index_cache_size.as_bytes() == 0 {
-            None
-        } else {
-            Some(SeriesIndexCache::new(
-                config.experimental_series_index_cache_size.as_bytes() as usize,
-                config.experimental_series_index_coverage_bucket.as_secs() as i64,
-                "datanode",
-            )?)
-        };
+        let series_index_cache = build_series_index_cache(&config);
         let workers = (0..config.num_workers)
             .map(|id| {
                 let id_string = id.to_string();
@@ -626,15 +618,7 @@ impl WorkerGroup {
         let staging_regions = StagingRegionsRef::default();
         let inflight_write_bytes = Arc::new(AtomicUsize::new(0));
         let wal = Wal::new(log_store);
-        let series_index_cache = if config.experimental_series_index_cache_size.as_bytes() == 0 {
-            None
-        } else {
-            Some(SeriesIndexCache::new(
-                config.experimental_series_index_cache_size.as_bytes() as usize,
-                config.experimental_series_index_coverage_bucket.as_secs() as i64,
-                "datanode",
-            )?)
-        };
+        let series_index_cache = build_series_index_cache(&config);
         let workers = (0..config.num_workers)
             .map(|id| {
                 #[cfg(test)]
@@ -790,6 +774,30 @@ pub async fn write_cache_from_config(
 pub(crate) fn worker_init_check_delay() -> Duration {
     let init_check_delay = rng().random_range(0..MAX_INITIAL_CHECK_DELAY_SECS);
     Duration::from_secs(init_check_delay)
+}
+
+/// Builds the process-wide series index cache.
+///
+/// A cache the configuration cannot honour is disabled with a warning: a write must never fail
+/// because an optimization could not be set up.
+fn build_series_index_cache(config: &MitoConfig) -> Option<Arc<SeriesIndexCache>> {
+    let size = config.experimental_series_index_cache_size.as_bytes() as usize;
+    if size == 0 {
+        return None;
+    }
+    let bucket = config.experimental_series_index_coverage_bucket;
+    let seconds = i64::try_from(bucket.as_secs()).ok();
+    let Some(seconds) = seconds else {
+        warn!("Disable the series index cache: coverage bucket {bucket:?} does not fit in seconds");
+        return None;
+    };
+    match SeriesIndexCache::new(size, seconds, "datanode") {
+        Ok(cache) => Some(cache),
+        Err(error) => {
+            warn!(error; "Disable the series index cache");
+            None
+        }
+    }
 }
 
 /// Constructs the shared registry for region creation and index maintenance.
@@ -1451,6 +1459,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             if !Arc::ptr_eq(&old, &region) {
                 self.series_index_task_state.cancel_instance(&old);
                 self.series_index_task_state.forget_wake(region.region_id);
+                // A reload, catchup or create opens a region from a manifest this node did not
+                // write, so a window cached against the replaced instance no longer names a row
+                // this region publishes.
+                if let Some(cache) = &self.series_index_cache {
+                    cache.invalidate_owner(crate::series_index::cache::region_owner(
+                        region.region_id,
+                    ));
+                }
             }
             old.deactivate_region_manifest_size_metric();
             self.cancel_tail_replay(region.region_id);

@@ -626,15 +626,7 @@ async fn write_samples_inner(
             });
             range
                 .and_then(|range| wiring.filter(range, unit))
-                .map_or_else(
-                    || {
-                        crate::metrics::NARTHEX_SERIES_CACHE_FILES_TOTAL
-                            .with_label_values(&[wiring.cache.role(), "bypass"])
-                            .inc();
-                        SeriesSelection::disabled()
-                    },
-                    SeriesSelection::new,
-                )
+                .map_or_else(SeriesSelection::disabled, SeriesSelection::new)
         }
         None => SeriesSelection::disabled(),
     };
@@ -765,6 +757,7 @@ async fn write_samples_inner(
     if let Some(guard) = guard {
         guard.narthex_samples_written(&info);
     }
+    let selection_role = selection.role();
     let (series_index, delta) = match index {
         Some(index) if index_rows > 0 => {
             // A covering row stands for the whole bucket, so the file has to span it too; the
@@ -788,14 +781,16 @@ async fn write_samples_inner(
         }
         None => (None, None),
     };
-    if let Some(wiring) = &cache {
+    // One terminal action per index file: written, or omitted because a published row covers it.
+    // A file the cache could not admit at all counts as bypassed.
+    if let Some(role) = cache.as_ref().map(|wiring| wiring.cache.role()) {
         crate::metrics::NARTHEX_SERIES_CACHE_FILES_TOTAL
             .with_label_values(&[
-                wiring.cache.role(),
-                if series_index.is_some() {
-                    "written"
-                } else {
-                    "skipped"
+                role,
+                match (selection_role, series_index.is_some()) {
+                    (None, _) => "bypass",
+                    (Some(_), true) => "written",
+                    (Some(_), false) => "skipped",
                 },
             ])
             .inc();
@@ -922,6 +917,11 @@ pub(crate) async fn write_bulk_series(
     mut selection: SeriesSelection,
 ) -> Result<NarthexBulkOutput> {
     let series = part.series();
+    if selection.bounds().is_none() {
+        // Nothing decides anything, so the compressed blocks are written as they are. This is the
+        // default path while the cache is disabled.
+        return write_bulk_series_blocks(layer, cache, metadata, part, time_range, guard).await;
+    }
     let mut decisions = Vec::with_capacity(series.block_count());
     let (mut any_tight, mut any_cover) = (false, false);
     let mut all_tight = true;
@@ -1006,6 +1006,38 @@ pub(crate) async fn write_bulk_series(
     Ok(NarthexBulkOutput {
         series: Some(series_index),
         delta: selection.into_delta(),
+    })
+}
+
+/// Writes every block of `part` unchanged, without deciding anything per row.
+async fn write_bulk_series_blocks(
+    layer: &AccessLayer,
+    cache: Option<&WriteCacheRef>,
+    metadata: store_api::metadata::RegionMetadataRef,
+    part: &NarthexBulkPart,
+    time_range: FileTimeRange,
+    guard: &dyn SstWriteGuard,
+) -> Result<NarthexBulkOutput> {
+    let mut index = SeriesSstWriter::new(
+        NarthexTarget {
+            store: layer.object_store(),
+            region_dir: &layer.build_region_dir(metadata.region_id),
+            cache,
+        },
+        FileId::random(),
+        metadata,
+        time_range,
+        OperationType::Flush,
+        Some(guard),
+    )
+    .await?;
+    if let Err(error) = index.writer.append_blocks(part.series()).await {
+        return Err(abort_narthex_write(index.writer, error).await);
+    }
+    let series_index = index.finish(time_range).await?;
+    Ok(NarthexBulkOutput {
+        series: Some(series_index),
+        delta: None,
     })
 }
 

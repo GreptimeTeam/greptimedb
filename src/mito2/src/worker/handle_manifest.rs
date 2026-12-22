@@ -328,6 +328,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 .add_files(region.file_purger.clone(), manifest.files.values().cloned())
                 .build();
         region.version_control.overwrite_current(Arc::new(version));
+        // The installed manifest replaces this node's view of the region's series indexes. A
+        // window cached against the old view no longer names a row the region publishes, so it is
+        // dropped rather than allowed to admit a skip.
+        if let Some(cache) = &self.series_index_cache {
+            cache.invalidate_owner(crate::series_index::cache::region_owner(region_id));
+        }
         // Restore last sequence from the manifest.
         if let Some(sequence) = manifest.committed_sequence {
             region.version_control.update_last_sequence(sequence);

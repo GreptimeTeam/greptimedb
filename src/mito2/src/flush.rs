@@ -579,6 +579,8 @@ impl RegionFlushTask {
         {
             Ok(manifest_version) => {
                 uncommitted.disarm_cleanup();
+                // The edit that references these indexes is published, so no retry reuses them.
+                uncommitted.release_series_index_records();
                 manifest_version
             }
             Err(e) => {
@@ -759,6 +761,13 @@ impl MemtableSstWriter {
     /// metadata client cannot be read. Without one the effective TTL is unknown and the cache
     /// stays off.
     async fn cache_allows_coverage(&self, version: &VersionRef, cache: &SeriesIndexCache) -> bool {
+        // A table-level TTL wins over the database option, so the metadata round trip cannot
+        // change it. Skipping it keeps a covered flush from waiting on it.
+        if let Some(ttl) = version.options.ttl
+            && !version.options.compaction_override
+        {
+            return allows_coverage(ttl, cache.bucket());
+        }
         let ttl = match &self.schema_metadata_manager {
             Some(manager) => {
                 match crate::compaction::find_dynamic_options(
@@ -902,8 +911,8 @@ impl MemtableSstWriter {
             // A Parquet region never writes a Narthex index, so it is not a bypass.
             Some(_) if !narthex_region => None,
             Some(cache) if sample_indexes.is_some() => {
-                crate::metrics::NARTHEX_SERIES_CACHE_FILES_TOTAL
-                    .with_label_values(&[cache.role(), "bypass_sketch"])
+                crate::metrics::NARTHEX_SERIES_CACHE_GATE_TOTAL
+                    .with_label_values(&[cache.role(), "sketch"])
                     .inc();
                 None
             }
@@ -911,8 +920,8 @@ impl MemtableSstWriter {
                 if self.cache_allows_coverage(version, cache).await {
                     Some(cache.clone())
                 } else {
-                    crate::metrics::NARTHEX_SERIES_CACHE_FILES_TOTAL
-                        .with_label_values(&[cache.role(), "bypass_ttl"])
+                    crate::metrics::NARTHEX_SERIES_CACHE_GATE_TOTAL
+                        .with_label_values(&[cache.role(), "ttl"])
                         .inc();
                     None
                 }
@@ -1110,10 +1119,13 @@ impl MemtableSstWriter {
             let uncommitted = uncommitted.clone();
             let write_type = self.kind.write_type();
             let region_id = self.region_id;
+            // A partition change replaces the rows a cached window stands for, so the window is
+            // scoped to the routing version the rows are written under.
+            let partition_expr_version = version.metadata.partition_expr_version;
             let cache = series_cache.map(|cache| NarthexSeriesCacheOptions {
                 cache: cache.clone(),
                 owner: region_owner(region_id),
-                version: 0,
+                version: partition_expr_version,
                 time_range: None,
             });
             let task = common_runtime::spawn_global(async move {
@@ -1201,10 +1213,11 @@ impl MemtableSstWriter {
                 }
             }
             let metadata = version.metadata.clone();
+            let partition_expr_version = version.metadata.partition_expr_version;
             let cache = series_cache.map(|cache| NarthexSeriesCacheOptions {
                 cache: cache.clone(),
                 owner: region_owner(region_id),
-                version: 0,
+                version: partition_expr_version,
                 time_range: Some(encoded.sst_info.time_range),
             });
             let task = common_runtime::spawn_global(async move {
@@ -1222,17 +1235,28 @@ impl MemtableSstWriter {
                             )
                             .await?;
                         metrics.write_batch = start.elapsed();
-                        if preserve_encoded_ssts
-                            && let Some(previous) = part.take_flush_series_index()
-                        {
+                        if preserve_encoded_ssts && let Some(previous) = part.flush_series_index() {
                             // The earlier attempt may already have published this index, so the
-                            // retry reuses it and keeps its cache rows.
+                            // retry reuses it and keeps its cache rows. The record is registered
+                            // for this attempt too, so publishing the edit drops it.
+                            uncommitted.track_series_index_record(
+                                previous.file.file_id,
+                                part.series_index_handle(),
+                            );
                             (Some(previous.file), previous.delta)
                         } else {
                             let unit = metadata.time_index_type().unit();
                             let selection = cache
+                                .as_ref()
                                 .map(|cache| cache.selection(unit))
                                 .unwrap_or_else(SeriesSelection::disabled);
+                            if let Some(cache) = &cache
+                                && selection.role().is_none()
+                            {
+                                crate::metrics::NARTHEX_SERIES_CACHE_FILES_TOTAL
+                                    .with_label_values(&[cache.cache.role(), "bypass"])
+                                    .inc();
+                            }
                             let output = match crate::sst::narthex::write_bulk_series(
                                 &access_layer,
                                 cache_manager.write_cache(),
@@ -1272,11 +1296,20 @@ impl MemtableSstWriter {
                                 uncommitted.track_series_index(series_index);
                             }
                             let delta = output.delta.map(Arc::new);
-                            if let Some(series_index) = &index {
-                                part.set_flush_series_index(FlushedSeriesIndex {
-                                    file: series_index.clone(),
-                                    delta: delta.clone(),
-                                });
+                            match &index {
+                                Some(series_index) => {
+                                    uncommitted.track_series_index_record(
+                                        series_index.file_id,
+                                        part.series_index_handle(),
+                                    );
+                                    part.set_flush_series_index(FlushedSeriesIndex {
+                                        file: series_index.clone(),
+                                        delta: delta.clone(),
+                                    });
+                                }
+                                // Every row is covered by a published index, so this attempt has
+                                // no file to reuse and no reason to keep an older record.
+                                None => part.clear_flush_series_index(),
                             }
                             (index, delta)
                         }

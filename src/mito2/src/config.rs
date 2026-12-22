@@ -376,18 +376,32 @@ impl MitoConfig {
                 DEFAULT_SERIES_INDEX_MAINTENANCE_INTERVAL;
         }
 
-        // An invalid bucket would either split a V2 time bound or cross a merge window.
-        if crate::series_index::coverage::CoverageBucketConfig::new(
-            self.experimental_series_index_coverage_bucket.as_secs() as i64,
-        )
-        .is_err()
-        {
+        // An invalid bucket would either split a V2 time bound or cross a merge window. A
+        // sub-second bucket is rejected rather than truncated: the configured value and the one
+        // the writer uses would otherwise disagree.
+        let bucket = self.experimental_series_index_coverage_bucket;
+        let valid_bucket = bucket.subsec_nanos() == 0
+            && i64::try_from(bucket.as_secs()).is_ok_and(|seconds| {
+                crate::series_index::coverage::CoverageBucketConfig::new(seconds).is_ok()
+            });
+        if !valid_bucket {
             warn!(
-                "Sanitize series index coverage bucket {} to {:?}",
-                self.experimental_series_index_coverage_bucket.as_secs(),
-                DEFAULT_SERIES_INDEX_COVERAGE_BUCKET
+                "Sanitize series index coverage bucket {:?} to {:?}",
+                bucket, DEFAULT_SERIES_INDEX_COVERAGE_BUCKET
             );
             self.experimental_series_index_coverage_bucket = DEFAULT_SERIES_INDEX_COVERAGE_BUCKET;
+        }
+
+        // A budget below the shard floor cannot hold its own cache table, so the cache would
+        // exceed the limit it was given. Disable it instead of overshooting.
+        let cache_size = self.experimental_series_index_cache_size.as_bytes() as usize;
+        if cache_size != 0 && cache_size < crate::series_index::cache::MIN_CACHE_BYTES {
+            warn!(
+                "Disable the series index cache: budget {}B is below the {}B minimum",
+                cache_size,
+                crate::series_index::cache::MIN_CACHE_BYTES
+            );
+            self.experimental_series_index_cache_size = ReadableSize(0);
         }
 
         if self.global_write_buffer_reject_size <= self.global_write_buffer_size {
@@ -581,6 +595,65 @@ mod tests {
             config.experimental_series_index_maintenance_interval,
             MitoConfig::default().experimental_series_index_maintenance_interval
         );
+    }
+
+    #[test]
+    fn test_series_index_cache_config() {
+        let defaults = MitoConfig::default();
+        assert_eq!(
+            defaults.experimental_series_index_cache_size,
+            ReadableSize::mb(128)
+        );
+        assert_eq!(
+            defaults.experimental_series_index_coverage_bucket,
+            Duration::from_secs(6 * 3600)
+        );
+
+        // A valid bucket and budget survive sanitizing unchanged.
+        let mut config: MitoConfig = toml::from_str(
+            "experimental_series_index_cache_size = '512MiB'\n\
+             experimental_series_index_coverage_bucket = '1h'",
+        )
+        .unwrap();
+        config.sanitize("/data").unwrap();
+        assert_eq!(
+            config.experimental_series_index_cache_size,
+            ReadableSize::mb(512)
+        );
+        assert_eq!(
+            config.experimental_series_index_coverage_bucket,
+            Duration::from_secs(3600)
+        );
+
+        // Zero disables the cache and stays zero.
+        let mut config: MitoConfig =
+            toml::from_str("experimental_series_index_cache_size = '0B'").unwrap();
+        config.sanitize("/data").unwrap();
+        assert_eq!(config.experimental_series_index_cache_size, ReadableSize(0));
+
+        // A sub-second bucket is rejected instead of being truncated to whole seconds.
+        let mut config: MitoConfig =
+            toml::from_str("experimental_series_index_coverage_bucket = '60500ms'").unwrap();
+        config.sanitize("/data").unwrap();
+        assert_eq!(
+            config.experimental_series_index_coverage_bucket,
+            MitoConfig::default().experimental_series_index_coverage_bucket
+        );
+
+        // A bucket that does not divide the merge window is rejected.
+        let mut config: MitoConfig =
+            toml::from_str("experimental_series_index_coverage_bucket = '7h'").unwrap();
+        config.sanitize("/data").unwrap();
+        assert_eq!(
+            config.experimental_series_index_coverage_bucket,
+            MitoConfig::default().experimental_series_index_coverage_bucket
+        );
+
+        // A budget below the shard floor disables the cache rather than overshooting it.
+        let mut config: MitoConfig =
+            toml::from_str("experimental_series_index_cache_size = '4KiB'").unwrap();
+        config.sanitize("/data").unwrap();
+        assert_eq!(config.experimental_series_index_cache_size, ReadableSize(0));
     }
 }
 

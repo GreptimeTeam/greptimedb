@@ -1572,20 +1572,25 @@ impl super::writer::EncodedSeries {
             return Err(invalid("incomplete bulk series block"));
         };
         let unit = self.bounds.unit;
+        // The columns hold the bit patterns of `i64` timestamps, so they are compared as signed
+        // values: an unsigned minimum over negative timestamps would invert the range.
         let file_range = (
             Timestamp::new(
                 self.bounds.value(
                     mins.iter()
-                        .copied()
+                        .map(|value| *value as i64)
                         .min()
-                        .ok_or_else(|| invalid("empty bulk series block"))?
-                        as i64,
+                        .ok_or_else(|| invalid("empty bulk series block"))?,
                 ),
                 unit,
             ),
             Timestamp::new(
-                self.bounds
-                    .value(maxs.iter().copied().max().unwrap_or_default() as i64),
+                self.bounds.value(
+                    maxs.iter()
+                        .map(|value| *value as i64)
+                        .max()
+                        .unwrap_or_default(),
+                ),
                 unit,
             ),
         );

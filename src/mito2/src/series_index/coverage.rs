@@ -30,7 +30,7 @@ use crate::sst::file::FileTimeRange;
 pub(crate) const MERGE_BUCKET_SECONDS: i64 = 5 * 24 * 60 * 60;
 
 /// Finest per-series time bound a Narthex V2 series index can express, in seconds.
-const TIME_BOUNDS_SECONDS: i64 = 60;
+pub(crate) const TIME_BOUNDS_SECONDS: i64 = 60;
 
 /// Length of the window a single cache entry covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -3350,9 +3350,11 @@ async fn test_narthex_flush_builds_series_sketch(#[case] direct: bool) {
         let crate::memtable::EncodedData::Narthex(part) = &input.data else {
             panic!("expected encoded samples");
         };
-        assert_eq!(
-            &part.take_flush_series_index().unwrap().file.file_id,
-            &series_file.meta_ref().file_id
+        // The edit that references the index is published, so the retry record of the encoded
+        // part is gone: it never outlives the object it names.
+        assert!(
+            part.flush_series_index().is_none(),
+            "a published index leaves no retry record behind"
         );
     }
     let file = series_file;

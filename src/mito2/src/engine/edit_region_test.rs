@@ -3028,11 +3028,51 @@ async fn test_ingest_narthex_samples_requires_a_covering_index() {
         .ingest_samples_with_series_index(region_id, samples.clone(), index.clone(), 0)
         .await
         .unwrap();
-    // The index published above covers the same samples.
+
+    // A samples-only ingest is accepted while a published index overlaps the samples, and it
+    // publishes the samples without adding an index.
+    let mut next: FileMeta = samples.clone();
+    next.file_id = FileId::random();
     engine
-        .ingest_narthex_samples(region_id, samples, None, 0)
+        .ingest_narthex_samples(region_id, next.clone(), None, 0)
         .await
         .unwrap();
+    let version = engine.find_region(region_id).unwrap().version();
+    assert_eq!(1, version.ssts.series_indexes().len());
+    assert!(
+        version
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files.values())
+            .any(|file| file.file_id().file_id() == next.file_id),
+        "the samples-only ingest publishes its file"
+    );
+
+    // A range no published index covers is still refused.
+    let mut uncovered: FileMeta = next.clone();
+    uncovered.file_id = FileId::random();
+    uncovered.time_range = (
+        common_time::Timestamp::new_millisecond(index.time_range.1.value() + 3_600_000),
+        common_time::Timestamp::new_millisecond(index.time_range.1.value() + 3_600_001),
+    );
+    let error = engine
+        .ingest_narthex_samples(region_id, uncovered, None, 0)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status_code(), StatusCode::InvalidArguments);
+
+    // An index that does not contain its samples is rejected by the pairing rules.
+    let mut outside = index.clone();
+    outside.time_range = (
+        common_time::Timestamp::new_millisecond(index.time_range.0.value() + 1),
+        index.time_range.1,
+    );
+    let error = engine
+        .ingest_narthex_samples(region_id, samples, Some(outside), 0)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status_code(), StatusCode::InvalidArguments);
 }
 
 #[tokio::test]

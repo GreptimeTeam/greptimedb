@@ -45,6 +45,9 @@ use crate::sst::file::FileTimeRange;
 pub(crate) const WAYS: usize = 8;
 /// Independent locks over the set array. Must be a power of two.
 const SHARDS: usize = 64;
+/// Smallest budget the cache accepts: every shard holds at least one set, and the sets take half
+/// of the budget, so anything below this cannot honour its own limit.
+pub(crate) const MIN_CACHE_BYTES: usize = SHARDS * size_of::<Set>() / 2;
 /// Buckets an owner may keep cached: the current one and the previous one.
 pub(crate) const MAX_ACTIVE_BUCKETS: usize = 2;
 
@@ -125,11 +128,7 @@ struct OwnerScopes {
     buckets: Vec<(i64, u32)>,
 }
 
-impl OwnerScopes {
-    fn is_empty(&self) -> bool {
-        self.buckets.is_empty()
-    }
-}
+impl OwnerScopes {}
 
 /// Never reuses a scope id, so a stale scope cannot name a live entry.
 #[derive(Debug, Default)]
@@ -163,9 +162,15 @@ impl SeriesIndexCache {
         role: &'static str,
     ) -> Result<Arc<Self>> {
         let bucket = CoverageBucketConfig::new(bucket_seconds)?;
+        crate::series_index::columnar::require(
+            capacity_bytes >= MIN_CACHE_BYTES,
+            &format!(
+                "series index cache budget {capacity_bytes}B is below the {MIN_CACHE_BYTES}B minimum"
+            ),
+        )?;
         let set_bytes = size_of::<Set>();
-        // A quarter pays for the registry and probe scratch, half pays for deltas that wait for
-        // their manifest edit to be published.
+        // Half pays for the sets, a quarter for the registry, and a quarter for the rows that wait
+        // for their manifest edit to be published.
         let reserve = capacity_bytes / 4;
         let set_budget = capacity_bytes - 2 * reserve;
         let sets_per_shard = (set_budget / set_bytes / SHARDS).max(1);
@@ -233,14 +238,29 @@ impl SeriesIndexCache {
             exhausted,
         } = &mut *registry;
         let entry = owners.entry(owner).or_default();
-        if entry.is_empty() && entry.version != version {
-            entry.version = version;
-        }
         if entry.version != version {
             for (_, id) in entry.buckets.drain(..) {
                 active.remove(&id);
             }
             entry.version = version;
+        }
+        // A newer bucket retires every window two buckets behind it, so a sparse or interrupted
+        // writer cannot keep an old window alive by asking for it again.
+        let newest = entry.buckets.iter().map(|(bucket, _)| *bucket).max();
+        let floor = newest.map(|newest| newest.saturating_sub(1));
+        if let Some(floor) = floor {
+            let mut retired = Vec::new();
+            entry.buckets.retain(|(bucket, id)| {
+                if *bucket < floor {
+                    retired.push(*id);
+                    false
+                } else {
+                    true
+                }
+            });
+            for id in retired {
+                active.remove(&id);
+            }
         }
         if let Some((_, id)) = entry
             .buckets
@@ -254,9 +274,7 @@ impl SeriesIndexCache {
                 id: *id,
             });
         }
-        let newest = entry.buckets.iter().map(|(bucket, _)| *bucket).max();
-        if newest.is_some_and(|newest| newest.checked_sub(1).is_none_or(|floor| bucket_id < floor))
-        {
+        if floor.is_some_and(|floor| bucket_id < floor) {
             return None;
         }
         let id = *next_id;
@@ -346,29 +364,6 @@ impl SeriesIndexCache {
             scope,
             id,
         )
-    }
-
-    /// Decisions for `ids` in input order.
-    pub fn probe_batch(
-        &self,
-        scope: CacheScope,
-        ids: &[MetricSeriesId],
-        decisions: &mut [SeriesWriteDecision],
-    ) {
-        debug_assert_eq!(ids.len(), decisions.len());
-        let registry = self
-            .registry
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (id, decision) in ids.iter().zip(decisions.iter_mut()) {
-            *decision = probe_sets(
-                &self.shards,
-                self.sets_per_shard,
-                &registry.active,
-                scope,
-                *id,
-            );
-        }
     }
 
     /// Starts recording the rows of one write.
@@ -484,20 +479,28 @@ impl SeriesIndexCache {
                 && (entry.scope_id == 0
                     || (entry.scope_id != scope.id && !active_scopes.contains(&entry.scope_id)))
             {
-                reusable = Some(slot);
-                crate::metrics::NARTHEX_SERIES_CACHE_EVICTIONS
-                    .with_label_values(&[self.role, "reclaimed"])
-                    .inc();
+                reusable = Some((slot, entry.scope_id != 0));
             }
         }
-        let slot = reusable.unwrap_or_else(|| {
-            let slot = usize::from(set.victim_cursor);
-            set.victim_cursor = ((slot + 1) % WAYS) as u8;
-            crate::metrics::NARTHEX_SERIES_CACHE_EVICTIONS
-                .with_label_values(&[self.role, "conflict"])
-                .inc();
-            slot
-        });
+        let slot = reusable.map_or_else(
+            || {
+                let slot = usize::from(set.victim_cursor);
+                set.victim_cursor = ((slot + 1) % WAYS) as u8;
+                crate::metrics::NARTHEX_SERIES_CACHE_EVICTIONS
+                    .with_label_values(&[self.role, "conflict"])
+                    .inc();
+                slot
+            },
+            |(slot, reclaimed)| {
+                // Filling a free slot is not an eviction.
+                if reclaimed {
+                    crate::metrics::NARTHEX_SERIES_CACHE_EVICTIONS
+                        .with_label_values(&[self.role, "reclaimed"])
+                        .inc();
+                }
+                slot
+            },
+        );
         set.entries[slot] = CacheEntry {
             scope_id: scope.id,
             table_id: id.table_id,
@@ -791,6 +794,11 @@ pub(crate) struct SeriesSelection {
     delta: Option<WrittenSeriesDelta>,
     /// Set by the first row written with the whole bucket, even when recording the row fails.
     covered: bool,
+    /// Decision already taken for the series whose run the writer is in.
+    ///
+    /// A series that continues across batches or pages keeps the decision of its first row: the
+    /// probe runs once and the row is recorded once, so one index row costs one delta entry.
+    last: Option<(MetricSeriesId, SeriesWriteDecision)>,
 }
 
 impl SeriesSelection {
@@ -800,6 +808,7 @@ impl SeriesSelection {
             filter: None,
             delta: None,
             covered: false,
+            last: None,
         }
     }
 
@@ -810,6 +819,7 @@ impl SeriesSelection {
             filter: Some(filter),
             delta: Some(delta),
             covered: false,
+            last: None,
         }
     }
 
@@ -822,12 +832,19 @@ impl SeriesSelection {
         let Some(filter) = &self.filter else {
             return SeriesWriteDecision::WriteTight;
         };
-        let decision = filter.decide(id, range);
         // A row outside the bucket keeps its actual range and says nothing about the bucket,
-        // so it must not install an entry for it.
-        if filter.bounds().contains(range) {
-            self.record(id, decision);
+        // so it must not install an entry for it, nor inherit the bucket's decision.
+        if !filter.bounds().contains(range) {
+            return SeriesWriteDecision::WriteTight;
         }
+        if let Some((last, decision)) = self.last
+            && last == id
+        {
+            return decision;
+        }
+        let decision = filter.decide(id, range);
+        self.record(id, decision);
+        self.last = Some((id, decision));
         decision
     }
 
@@ -840,10 +857,17 @@ impl SeriesSelection {
         let Some(filter) = &self.filter else {
             return SeriesWriteDecision::WriteTight;
         };
-        let decision = filter.decide_rounded(id, range);
-        if filter.bounds().contains_rounded(range) {
-            self.record(id, decision);
+        if !filter.bounds().contains_rounded(range) {
+            return SeriesWriteDecision::WriteTight;
         }
+        if let Some((last, decision)) = self.last
+            && last == id
+        {
+            return decision;
+        }
+        let decision = filter.decide_rounded(id, range);
+        self.record(id, decision);
+        self.last = Some((id, decision));
         decision
     }
 
@@ -1162,7 +1186,7 @@ mod tests {
 
     #[test]
     fn a_delta_stops_recording_past_the_budget() {
-        let cache = SeriesIndexCache::new(4 * 1024, HOUR, "datanode").unwrap();
+        let cache = SeriesIndexCache::new(8 * 1024, HOUR, "datanode").unwrap();
         let filter = filter(&cache, 0);
         let mut delta = filter.new_delta();
         for tsid in 0..10_000 {
@@ -1182,6 +1206,74 @@ mod tests {
             assert!(cache.capacity() >= WAYS);
             assert_eq!(size_of::<Set>(), 136);
         }
+    }
+
+    /// A sparse or interrupted writer cannot keep an old window alive by asking for it again.
+    #[test]
+    fn a_gap_retires_the_older_window() {
+        let cache = cache();
+        let old = cache.acquire_scope(1, 0, 10).unwrap();
+        let newest = cache.acquire_scope(1, 0, 13).unwrap();
+        assert!(cache.scope_is_active(newest));
+        assert!(cache.acquire_scope(1, 0, 10).is_none());
+        assert!(!cache.scope_is_active(old));
+        // The previous bucket of the newest one is still admissible.
+        assert!(cache.acquire_scope(1, 0, 12).is_some());
+    }
+
+    /// Filling a free slot is not an eviction.
+    #[test]
+    fn empty_slots_are_not_evictions() {
+        let cache = cache();
+        let filter = filter(&cache, 0);
+        let before = crate::metrics::NARTHEX_SERIES_CACHE_EVICTIONS
+            .with_label_values(&["datanode", "reclaimed"])
+            .get();
+        commit(&cache, &filter, &[(1, false), (2, false), (3, false)]);
+        assert_eq!(
+            before,
+            crate::metrics::NARTHEX_SERIES_CACHE_EVICTIONS
+                .with_label_values(&["datanode", "reclaimed"])
+                .get()
+        );
+    }
+
+    /// One series that spans several runs is probed and recorded once.
+    #[test]
+    fn a_series_run_is_recorded_once() {
+        let cache = cache();
+        let mut selection = SeriesSelection::new(filter(&cache, 0));
+        for minute in 1..4 {
+            let at = HOUR * minute;
+            assert_eq!(
+                SeriesWriteDecision::WriteTight,
+                selection.decide(id(1), (ts(at), ts(at + 1_000)))
+            );
+        }
+        let delta = selection.into_delta().expect("the run is recorded");
+        assert_eq!(1, delta.tight().len());
+        cache.commit_written(&delta);
+        // The second visit writes the whole bucket and is recorded once as well.
+        let mut selection = SeriesSelection::new(filter(&cache, 0));
+        assert_eq!(
+            SeriesWriteDecision::WriteCover,
+            selection.decide(id(1), (ts(1_000), ts(2_000)))
+        );
+        assert_eq!(
+            SeriesWriteDecision::WriteCover,
+            selection.decide(id(1), (ts(3_000), ts(4_000)))
+        );
+        let delta = selection
+            .into_delta()
+            .expect("the covering run is recorded");
+        assert_eq!(1, delta.covered().len());
+    }
+
+    /// A budget that cannot hold the shard floor is refused instead of being exceeded.
+    #[test]
+    fn a_tiny_budget_is_rejected() {
+        assert!(SeriesIndexCache::new(MIN_CACHE_BYTES - 1, HOUR, "datanode").is_err());
+        assert!(SeriesIndexCache::new(MIN_CACHE_BYTES, HOUR, "datanode").is_ok());
     }
 
     fn ts(value: i64) -> Timestamp {

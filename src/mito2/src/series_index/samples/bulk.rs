@@ -33,10 +33,30 @@ use crate::sst::location::narthex_part_path;
 use crate::sst::{DEFAULT_WRITE_BUFFER_SIZE, DEFAULT_WRITE_CONCURRENCY};
 
 /// Series index written for one encoded part, with the rows a retry still has to commit.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct FlushedSeriesIndex {
     pub(crate) file: FileMeta,
     pub(crate) delta: Option<Arc<WrittenSeriesDelta>>,
+}
+
+/// Clears the retry record of one encoded part from outside the write path.
+///
+/// A retry may reuse the index an earlier attempt wrote, so the record outlives the attempt that
+/// created it. Whoever deletes that file, or publishes the edit that references it, drops the
+/// record through this handle: a record that outlives its file would let a later retry publish a
+/// missing object.
+#[derive(Debug, Clone)]
+pub(crate) struct FlushedSeriesIndexHandle(Arc<MemoryArtifact>);
+
+impl FlushedSeriesIndexHandle {
+    /// Drops the record, releasing the rows it keeps and any reservation they still hold.
+    pub(crate) fn clear(&self) {
+        *self
+            .0
+            .flush_series_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -68,12 +88,20 @@ impl NarthexBulkPart {
     }
 
     /// Series index of a previous attempt at this encoded part.
-    pub(crate) fn take_flush_series_index(&self) -> Option<FlushedSeriesIndex> {
+    ///
+    /// The record stays until it is cleared, so every retry reuses the same index file instead
+    /// of leaving the earlier one behind.
+    pub(crate) fn flush_series_index(&self) -> Option<FlushedSeriesIndex> {
         self.0
             .flush_series_index
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+            .clone()
+    }
+
+    /// Handle that clears the record of the last attempt at this part.
+    pub(crate) fn series_index_handle(&self) -> FlushedSeriesIndexHandle {
+        FlushedSeriesIndexHandle(self.0.clone())
     }
 
     pub(crate) fn set_flush_series_index(&self, output: FlushedSeriesIndex) {
@@ -86,11 +114,7 @@ impl NarthexBulkPart {
 
     /// Drops the record of an attempt whose files were removed.
     pub(crate) fn clear_flush_series_index(&self) {
-        *self
-            .0
-            .flush_series_index
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.series_index_handle().clear();
     }
 
     pub(crate) async fn upload(

@@ -559,11 +559,14 @@ lazy_static! {
         "greptime_mito_narthex_series_cache_pending_bytes",
         "Narthex series cache bytes waiting for a published file",
     ).unwrap();
-    /// Wall time of the series cache probe of one write.
-    pub static ref NARTHEX_SERIES_CACHE_PROBE_ELAPSED: Histogram = register_histogram!(
-        "greptime_mito_narthex_series_cache_probe_seconds",
-        "Narthex series cache probe wall time in seconds",
-        exponential_buckets(0.0001, 8.0, 6).unwrap(),
+    /// Flushes the series index cache stayed out of, by the gate that rejected them.
+    ///
+    /// Counted once per flush task, not once per file: it answers "how much of the write traffic
+    /// never reaches the cache", which the per-file counters cannot.
+    pub static ref NARTHEX_SERIES_CACHE_GATE_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_narthex_series_cache_gate_total",
+        "Narthex flushes that bypass the series index cache by gate",
+        &["role", "reason"],
     ).unwrap();
     /// Timer of index creation.
     pub static ref INDEX_CREATE_ELAPSED: HistogramVec = register_histogram_vec!(

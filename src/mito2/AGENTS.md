@@ -151,6 +151,16 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 
 - Narthex L0 flush publishes samples and their series indexes in one edit. Sample compaction and series merging rewrite separate files. Keep the samples and series format specs focused on persisted layout, field semantics, and compatibility. Narthex index selection and scheduling policy lives in `series_index/task.rs`.
 
+- A Narthex flush may omit an index row when a published index already covers it
+  (`series_index/cache.rs`). Readers discover persisted series only through the
+  index, so this is safe only while three rules hold: entries are installed after
+  the edit that publishes the row is applied (`commit_written`), every path that
+  deletes or replaces an index invalidates the owning window (`invalidate_owner`,
+  `invalidate_buckets`, and `register_region` / `handle_region_sync` for a replaced
+  region instance), and a part's retry record (`UncommittedSsts::track_series_index_record`)
+  never outlives the file it names. Cache entries are scoped by the routing version,
+  so a partition change retires them without an explicit invalidation.
+
 - Flat batches end with the time index, `__primary_key`, `__sequence`, and
   `__op_type`, and readers find them by position (`sst/parquet/flat_format.rs`).
   An unordered scan's SST batches leave them out when the scan is not
