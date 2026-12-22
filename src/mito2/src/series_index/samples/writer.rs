@@ -38,7 +38,7 @@ use store_api::storage::{FileId, consts};
 use crate::cache::file_cache::FileType;
 use crate::error::{ComputeArrowSnafu, Result, SerdeJsonSnafu};
 use crate::read::FlatSource;
-use crate::series_index::artifact_writer::Outputs;
+use crate::series_index::artifact_writer::{Outputs, PairWriteMetrics, StageTimer};
 use crate::series_index::cache::{SeriesSelection, SeriesWriteDecision};
 use crate::series_index::columnar::writer::{ColumnarWriter, timestamp_values};
 use crate::series_index::format::FormatWriter;
@@ -110,6 +110,13 @@ enum Destination {
 }
 
 impl Destination {
+    fn series_timer(&self) -> Option<StageTimer<'_>> {
+        match self {
+            Self::Store { outputs, .. } => outputs.metrics.as_ref().map(|m| m.series()),
+            Self::Memory { .. } => None,
+        }
+    }
+
     fn is_open(&self) -> bool {
         match self {
             Self::Store { outputs, .. } => outputs.active.is_some(),
@@ -323,6 +330,12 @@ impl SamplesWriter {
         Ok(writer)
     }
 
+    pub(crate) fn set_pair_metrics(&mut self, metrics: Arc<PairWriteMetrics>) {
+        if let Destination::Store { outputs, .. } = &mut self.outputs {
+            outputs.metrics = Some(metrics);
+        }
+    }
+
     pub(crate) fn set_upload(&mut self, upload: crate::cache::write_cache::NarthexUpload) {
         if let Destination::Store { outputs, .. } = &mut self.outputs {
             outputs.upload = Some(upload);
@@ -346,6 +359,7 @@ impl SamplesWriter {
                     paths: Vec::new(),
                     committed: false,
                     upload: None,
+                    metrics: None,
                 },
                 parts: Default::default(),
             },
@@ -612,6 +626,7 @@ impl SamplesWriter {
                 rows /= 2;
             };
             if let Some(index) = index.as_deref_mut() {
+                let _timer = self.outputs.series_timer();
                 let ids = super::SampleIds::new(batch.column(key).as_ref())?;
                 let (times, unit) = timestamp_values(samples.column(0))?;
                 let mut first = offset;
@@ -784,6 +799,7 @@ impl SamplesWriter {
         while row < batch.num_rows() {
             let (id, end) = ids.run(row, batch.num_rows())?;
             if let Some(index) = index.as_deref_mut() {
+                let _timer = self.outputs.series_timer();
                 let values = &times.values()[row..end];
                 Self::append_index_run(
                     &mut self.selection,
@@ -1316,6 +1332,7 @@ mod tests {
                     paths: Vec::new(),
                     committed: false,
                     upload: None,
+                    metrics: None,
                 },
                 parts: Default::default(),
             },

@@ -35,8 +35,8 @@ use crate::error::{
 };
 use crate::metrics;
 use crate::metrics::{
-    WRITE_DRAIN_ELAPSED, WRITE_REJECT_TOTAL, WRITE_ROWS_TOTAL, WRITE_STAGE_ELAPSED,
-    WRITE_STALL_TOTAL,
+    WRITE_APPLY_BATCHES, WRITE_DRAIN_ELAPSED, WRITE_REJECT_TOTAL, WRITE_ROWS_TOTAL,
+    WRITE_STAGE_ELAPSED, WRITE_STALL_TOTAL,
 };
 use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
 use crate::region_write_ctx::{RegionWriteCtx, WriteSource};
@@ -113,23 +113,16 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     pub(crate) async fn apply_front_write(&mut self, result: Option<Result<AppendBatchResponse>>) {
         // Safety: the caller waited for the front write.
         let write = self.inflight_writes.queue.pop_front().unwrap();
-        self.apply_write(write, result).await;
-        self.apply_ready_writes().await;
+        let mut writes = vec![(write, result)];
+        self.inflight_writes.take_ready(&mut writes);
+        self.apply_writes(writes).await;
     }
 
     /// Applies the writes at the front of the queue whose append has completed.
     async fn apply_ready_writes(&mut self) {
-        while let Some(front) = self.inflight_writes.queue.front_mut() {
-            let result = match front.ticket.as_mut() {
-                None => None,
-                Some(ticket) => match ticket.as_mut().now_or_never() {
-                    Some(result) => Some(result),
-                    None => break,
-                },
-            };
-            let write = self.inflight_writes.queue.pop_front().unwrap();
-            self.apply_write(write, result).await;
-        }
+        let mut writes = Vec::new();
+        self.inflight_writes.take_ready(&mut writes);
+        self.apply_writes(writes).await;
     }
 
     /// Prepares the write requests and submits their WAL entries. The writes wait in flight
@@ -224,32 +217,54 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .push_back(region_ctxs, ticket, submitted_at, charge);
     }
 
-    /// Writes the memtables of a write whose append completed with `result`, then answers its
-    /// waiters. Its size counts toward the write buffer until it returns.
-    async fn apply_write(
-        &mut self,
-        mut write: InFlightWrite,
-        result: Option<Result<AppendBatchResponse>>,
-    ) {
+    /// Applies `writes`, which are in submission order. The contexts of a region that have not
+    /// failed become one, which is written to the memtable and then answers its waiters. A failed
+    /// context answers its waiters before that. The sizes of the writes count toward the write
+    /// buffer until it returns.
+    async fn apply_writes(&mut self, mut writes: Vec<CompletedWrite>) {
         let stalled = &self.stalled_requests.requests;
-        self.inflight_writes.retry_stalled |= write
-            .charge
-            .regions
+        self.inflight_writes.retry_stalled |= writes
             .iter()
+            .flat_map(|(write, _)| &write.charge.regions)
             .any(|(region, _)| stalled.contains_key(&region.region_id));
-        if let Some(result) = result {
-            observe_write_wal(write.submitted_at);
-            if !complete_wal(result, &mut write.region_ctxs) {
-                return;
+        let mut region_ctxs = HashMap::new();
+        let mut batches = 0;
+        for (write, result) in &mut writes {
+            if let Some(result) = result.take() {
+                observe_write_wal(write.submitted_at);
+                if !complete_wal(result, &mut write.region_ctxs) {
+                    continue;
+                }
+            }
+            self.listener.on_write_wal_end().await;
+            self.fail_writes_after_lease_expiry(&mut write.region_ctxs);
+            // Dropping a failed context answers its waiters with the error.
+            write
+                .region_ctxs
+                .retain(|_, region_ctx| !region_ctx.is_failed());
+            batches += usize::from(!write.region_ctxs.is_empty());
+            let completed = std::mem::take(&mut write.region_ctxs);
+            if region_ctxs.is_empty() {
+                region_ctxs = completed;
+                continue;
+            }
+            for (region_id, region_ctx) in completed {
+                match region_ctxs.entry(region_id) {
+                    hash_map::Entry::Vacant(e) => {
+                        e.insert(region_ctx);
+                    }
+                    hash_map::Entry::Occupied(mut e) => e.get_mut().absorb(region_ctx),
+                }
             }
         }
-        self.listener.on_write_wal_end().await;
-        self.fail_writes_after_lease_expiry(&mut write.region_ctxs);
-        // A memtable freeze may have happened while the append was in flight.
-        for region_ctx in write.region_ctxs.values_mut() {
+        if batches == 0 {
+            return;
+        }
+        WRITE_APPLY_BATCHES.observe(batches as f64);
+        // A memtable freeze may have happened while the appends were in flight.
+        for region_ctx in region_ctxs.values_mut() {
             region_ctx.refresh_version();
         }
-        let region_ctxs = std::mem::take(&mut write.region_ctxs);
 
         let (mut put_rows, mut delete_rows) = (0, 0);
         // Write to memtables.
@@ -922,6 +937,9 @@ impl Drop for InFlightWrite {
     }
 }
 
+/// A write taken from the queue with the result of its append, `None` if it has no WAL entry.
+type CompletedWrite = (InFlightWrite, Option<Result<AppendBatchResponse>>);
+
 /// What a write counts toward the write buffer limits until it is dropped. A write drops it after
 /// the memtables take its rows, and the limits read it before the memtable usage, so they may
 /// count a row twice for a moment but never miss it.
@@ -1011,6 +1029,20 @@ impl InFlightWrites {
             charge,
             batches: self.batches.clone(),
         });
+    }
+
+    /// Moves the writes at the front of the queue whose append has completed to `writes`.
+    fn take_ready(&mut self, writes: &mut Vec<CompletedWrite>) {
+        while let Some(front) = self.queue.front_mut() {
+            let result = match front.ticket.as_mut() {
+                None => None,
+                Some(ticket) => match ticket.as_mut().now_or_never() {
+                    Some(result) => Some(result),
+                    None => break,
+                },
+            };
+            writes.push((self.queue.pop_front().unwrap(), result));
+        }
     }
 
     /// Waits for the append of the front write, and stays pending while the queue is empty.
@@ -1116,7 +1148,7 @@ fn complete_wal(
 
 /// Consumes all contexts and notifies their waiters with the WAL error.
 fn fail_region_ctxs(e: Arc<Error>, region_ctxs: &mut HashMap<RegionId, RegionWriteCtx>) {
-    for (_, mut region_ctx) in region_ctxs.drain() {
+    for mut region_ctx in std::mem::take(region_ctxs).into_values() {
         region_ctx.set_error(e.clone());
     }
 }
@@ -1370,7 +1402,7 @@ pub(crate) mod tests {
     /// whole batch when `fail_append` is true.
     #[derive(Debug, Default)]
     pub(crate) struct MockLogStore {
-        failing_region: Option<RegionId>,
+        pub(crate) failing_region: Option<RegionId>,
         fail_append: bool,
         refuse_submit: bool,
         /// The next submission waits on this receiver first.
@@ -1760,10 +1792,17 @@ pub(crate) mod tests {
         let (ctx, rx) = new_region_ctx(region_id, false);
         let version_control = ctx.version_control().clone();
         region_ctxs.insert(region_id, ctx);
+        // A region without a WAL entry shares the outcome of the batch.
+        let skip_wal_region = RegionId::new(1, 2);
+        let (ctx, skip_wal_rx) = new_region_ctx(skip_wal_region, true);
+        let skip_wal_version = ctx.version_control().clone();
+        region_ctxs.insert(skip_wal_region, ctx);
 
         let ticket = submit_ticket(&wal, &mut region_ctxs).await;
         assert!(!complete_wal(ticket.await, &mut region_ctxs));
         check_wal_failure(region_ctxs, rx, version_control).await;
+        check_wal_error(skip_wal_rx).await;
+        assert_eq!(0, skip_wal_version.committed_sequence());
     }
 
     #[tokio::test]
@@ -1778,12 +1817,19 @@ pub(crate) mod tests {
         let (ctx, rx) = new_region_ctx(region_id, false);
         let version_control = ctx.version_control().clone();
         region_ctxs.insert(region_id, ctx);
+        // A region without a WAL entry shares the outcome of the batch.
+        let skip_wal_region = RegionId::new(1, 2);
+        let (ctx, skip_wal_rx) = new_region_ctx(skip_wal_region, true);
+        let skip_wal_version = ctx.version_control().clone();
+        region_ctxs.insert(skip_wal_region, ctx);
 
         assert!(matches!(
             submit_wal(&wal, &mut region_ctxs).await,
             Submitted::Failed
         ));
         check_wal_failure(region_ctxs, rx, version_control).await;
+        check_wal_error(skip_wal_rx).await;
+        assert_eq!(0, skip_wal_version.committed_sequence());
     }
 
     #[tokio::test]
@@ -1854,6 +1900,17 @@ pub(crate) mod tests {
         // All contexts are consumed and waiters are notified with the error
         // of the log store.
         assert!(region_ctxs.is_empty());
+        check_wal_error(rx).await;
+        let current = version_control.current();
+        assert_eq!(current.last_sequence, 1);
+        assert_eq!(current.committed_sequence, 0);
+        assert_eq!(current.last_entry_id, 0);
+        assert_eq!(current.version.flushed_sequence, 0);
+        assert_eq!(current.version.flushed_entry_id, 0);
+    }
+
+    /// Checks that the waiter gets the error of the log store.
+    async fn check_wal_error(rx: oneshot::Receiver<Result<AffectedRows>>) {
         let error = rx.await.unwrap().unwrap_err();
         let crate::error::Error::WriteGroup { source, .. } = &error else {
             panic!("unexpected error: {error:?}");
@@ -1868,11 +1925,5 @@ pub(crate) mod tests {
             ),
             "unexpected error: {source:?}"
         );
-        let current = version_control.current();
-        assert_eq!(current.last_sequence, 1);
-        assert_eq!(current.committed_sequence, 0);
-        assert_eq!(current.last_entry_id, 0);
-        assert_eq!(current.version.flushed_sequence, 0);
-        assert_eq!(current.version.flushed_entry_id, 0);
     }
 }
