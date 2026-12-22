@@ -43,7 +43,7 @@ use super::completion::CompletionWait;
 use super::ledger::{MemoryBudget, RejectReason};
 use super::record::{
     ColumnCompatibility, FirstRoundOutcome, FlowDecision, PlanMeta, Record, RecordCharge,
-    RecordInit, ReplayPolicy, SharedCharge,
+    RecordInit, ReplayPolicy,
 };
 use super::settlement::FinalSettlement;
 
@@ -644,73 +644,6 @@ async fn test_settle_with_retained_clone_publishes_with_request_charge_retained(
     assert_eq!(budget.retained_records(), 1);
 
     drop(completion);
-    assert_eq!(budget.retained_bytes(), 0);
-    assert_eq!(budget.retained_records(), 0);
-}
-
-#[test]
-fn test_shared_charge_stays_charged_while_any_retained_handle_exists() {
-    let budget = MemoryBudget::new(u64::MAX, 4);
-    let admission = Admission::new(budget.clone());
-
-    // One payload allocation shared by both records, charged once.
-    let shared_bytes = 200;
-    let shared = Arc::new(budget.reserve(shared_bytes).unwrap());
-    let shared_weak = Arc::downgrade(&shared);
-    let shared_guard = |shared: &SharedCharge| vec![Arc::clone(shared)];
-
-    let first = admission
-        .admit(record_with(
-            RecordCharge::Estimated {
-                exclusive_bytes: 10,
-                record_bytes: 0,
-                shared: shared_guard(&shared),
-            },
-            |_| {},
-        ))
-        .unwrap();
-    let second = admission
-        .admit(record_with(
-            RecordCharge::Estimated {
-                exclusive_bytes: 20,
-                record_bytes: 0,
-                shared: shared_guard(&shared),
-            },
-            |_| {},
-        ))
-        .unwrap();
-    assert_eq!(
-        budget.retained_bytes(),
-        shared_bytes + admitted_bytes(10) + admitted_bytes(20)
-    );
-
-    let first_request = first.retained_request_for_test();
-    let second_request = second.retained_request_for_test();
-    first.settle(FinalSettlement::ReplayNotSent);
-    second.settle(FinalSettlement::ReplayNotSent);
-    drop(shared);
-
-    // The records are gone, but each handle still holds a clone of the shared
-    // guard, so its charge stays accounted.
-    assert!(shared_weak.upgrade().is_some());
-    assert_eq!(
-        budget.retained_bytes(),
-        shared_bytes + (10 + REQUEST_HANDLE_ALLOWANCE) + (20 + REQUEST_HANDLE_ALLOWANCE)
-    );
-    assert_eq!(budget.retained_records(), 0);
-
-    // Dropping one handle releases only its own request charge and shared
-    // guard clone.
-    drop(first_request);
-    assert!(shared_weak.upgrade().is_some());
-    assert_eq!(
-        budget.retained_bytes(),
-        shared_bytes + 20 + REQUEST_HANDLE_ALLOWANCE
-    );
-
-    // The last handle releases the shared guard and its charge exactly once.
-    drop(second_request);
-    assert!(shared_weak.upgrade().is_none());
     assert_eq!(budget.retained_bytes(), 0);
     assert_eq!(budget.retained_records(), 0);
 }

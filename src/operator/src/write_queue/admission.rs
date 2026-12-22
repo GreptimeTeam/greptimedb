@@ -22,11 +22,9 @@
 //! that the write was enqueued or completed.
 //!
 //! Transitioning `Open -> Draining` closes the admission gate: later
-//! admissions are rejected, while records admitted before the transition may
-//! still be held by their callers awaiting handoff to later layers. This module
-//! does not insert records into a store, drain them in FIFO order or drain a
-//! background worker during shutdown; a later queue-store integration owns
-//! those steps.
+//! admissions are rejected, but an already returned [`AdmittedRecord`] remains
+//! valid. This module does not insert records into a store, drain them in FIFO
+//! order or drain a background worker during shutdown.
 
 use std::sync::Arc;
 
@@ -87,8 +85,7 @@ pub(crate) const COMPLETION_STATE_ALLOWANCE: u64 = 256;
 /// budget charges. Clones share one queue state, budget and entry-id counter.
 /// Independently constructed admissions have separate entry-id counters even
 /// when they share one budget, so an [`EntryId`] is unique only within one
-/// admission and its clones. Admission acceptance and its boundary with later
-/// queue-store integration are described in the module documentation.
+/// admission and its clones.
 #[derive(Clone)]
 pub(crate) struct Admission {
     inner: Arc<AdmissionInner>,
@@ -268,6 +265,10 @@ struct AdmissionInner {
     /// the entry id is committed.
     #[cfg(test)]
     admit_hook: Option<AdmissionHook>,
+    /// Test-only hook called inside the state-lock critical section after
+    /// ownership preparation and before the retry deadline is sampled.
+    #[cfg(test)]
+    before_retry_deadline_hook: Option<BeforeRetryDeadlineHook>,
     /// Test-only hook called before `transition` acquires the state lock.
     #[cfg(test)]
     transition_hook: Option<TransitionHook>,
@@ -275,6 +276,9 @@ struct AdmissionInner {
 
 #[cfg(test)]
 type AdmissionHook = Box<dyn Fn(Option<EntryId>) + Send + Sync>;
+
+#[cfg(test)]
+type BeforeRetryDeadlineHook = Box<dyn Fn() + Send + Sync>;
 
 #[cfg(test)]
 type TransitionHook = Box<dyn Fn(&Mutex<AdmissionState>) + Send + Sync>;
@@ -303,6 +307,8 @@ impl Admission {
                 #[cfg(test)]
                 admit_hook: None,
                 #[cfg(test)]
+                before_retry_deadline_hook: None,
+                #[cfg(test)]
                 transition_hook: None,
             }),
         }
@@ -328,7 +334,27 @@ impl Admission {
                 }),
                 budget,
                 admit_hook: Some(Box::new(admit_hook)),
+                before_retry_deadline_hook: None,
                 transition_hook: Some(Box::new(transition_hook)),
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_before_retry_deadline_hook(
+        budget: MemoryBudget,
+        hook: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            inner: Arc::new(AdmissionInner {
+                state: Mutex::new(AdmissionState {
+                    queue: QueueState::Open,
+                    next_entry_id: Some(0),
+                }),
+                budget,
+                admit_hook: None,
+                before_retry_deadline_hook: Some(Box::new(hook)),
+                transition_hook: None,
             }),
         }
     }
@@ -362,10 +388,7 @@ impl Admission {
     /// with [`AdmissionError::Draining`], or waits until the accepted record
     /// has been committed.
     ///
-    /// This method performs structural validation and resource accounting; it
-    /// does not check whether the write is eligible for the production retry
-    /// queue. Eligibility must be determined for the entire write call before
-    /// its first write RPC, and only eligible calls may reach admission.
+    /// This method performs structural validation and resource accounting.
     ///
     /// The retry window starts at acceptance: the absolute
     /// [`tokio::time::Instant`] deadline is sampled from the record's relative
@@ -447,6 +470,11 @@ impl Admission {
             .retain_request(request)
             .map_err(|_| AdmissionError::InvalidRecord)?;
         let retained_request = Arc::new(retained_request);
+
+        #[cfg(test)]
+        if let Some(hook) = &self.inner.before_retry_deadline_hook {
+            hook();
+        }
 
         // Ownership preparation is complete, so the retry window starts
         // immediately before the entry-id commit. On overflow, returning here
@@ -605,6 +633,49 @@ mod tests {
         assert!(deadline <= after.checked_add(Duration::from_secs(60)).unwrap());
         assert_eq!(admitted.retry_deadline(), deadline);
         assert!(admitted.is_before_retry_deadline_at(before));
+        assert_eq!(admitted.entry_id(), 0);
+        assert_eq!(budget.retained_bytes(), admitted_bytes(10));
+        assert_eq!(budget.retained_records(), 1);
+
+        drop(admitted);
+        assert_unaccounted(&budget);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_retry_deadline_is_sampled_after_ownership_preparation() {
+        const RETRY_BUDGET: Duration = Duration::from_secs(60);
+        const PAUSE_ADVANCE: Duration = Duration::from_secs(10);
+
+        let budget = MemoryBudget::new(u64::MAX, 4);
+        let offered = record_with(
+            RecordCharge::Estimated {
+                exclusive_bytes: 10,
+                record_bytes: 0,
+                shared: Vec::new(),
+            },
+            |init| init.retry_budget = RETRY_BUDGET,
+        );
+        let (hook_entered_tx, mut hook_entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_admit_tx, release_admit_rx) = mpsc::channel();
+        let hook_entered_tx = Mutex::new(hook_entered_tx);
+        let release_admit_rx = Mutex::new(release_admit_rx);
+
+        let admission = Admission::with_before_retry_deadline_hook(budget.clone(), move || {
+            hook_entered_tx.lock().send(()).unwrap();
+            release_admit_rx.lock().recv().unwrap();
+        });
+        let admitter = tokio::task::spawn_blocking(move || admission.admit(offered));
+        hook_entered_rx.recv().await.unwrap();
+
+        // The blocking admission is paused after ownership preparation but
+        // before deadline sampling. Advancing paused time while it is paused
+        // separates the sampling instant from the ownership-preparation path.
+        tokio::time::advance(PAUSE_ADVANCE).await;
+        let expected_start = Instant::now();
+        release_admit_tx.send(()).unwrap();
+
+        let admitted = admitter.await.unwrap().unwrap();
+        assert_eq!(admitted.retry_deadline(), expected_start + RETRY_BUDGET);
         assert_eq!(admitted.entry_id(), 0);
         assert_eq!(budget.retained_bytes(), admitted_bytes(10));
         assert_eq!(budget.retained_records(), 1);

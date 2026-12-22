@@ -36,8 +36,7 @@
 //! and the dispatcher live in `write_request`. The lower layers never depend
 //! on the layers above them. This foundation provides no queue store, replay
 //! runtime, worker, transport submission or frontend integration, and the
-//! queue is not
-//! operational yet.
+//! queue is not operational yet.
 //!
 //! # Completion
 //!
