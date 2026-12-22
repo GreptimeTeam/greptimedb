@@ -44,23 +44,28 @@ const SCHEMA_MATCHER: &str = "__schema__";
 const DATABASE_MATCHER: &str = "__database__";
 const FIELD_MATCHER: &str = "__field__";
 /// The table PromQL `info` reads when its label selector names no info metric.
-const DEFAULT_INFO_METRIC: &str = "target_info";
+pub const DEFAULT_INFO_METRIC: &str = "target_info";
 
-/// Whether `labels`, the second argument of PromQL `info`, selects the default info metric in the
-/// current schema: data label matchers only, with no name, modifier or `or`.
+/// Whether the arguments of PromQL `info` select [`DEFAULT_INFO_METRIC`]: no second argument, or
+/// a label selector naming data labels only, with no name, modifier or `or`.
 ///
-/// The planner accepts exactly this shape for the default metric in `query`'s `info_input`, and
-/// the two have to agree: a shape claimed here that the planner later reads differently would be
-/// authorized as the wrong table.
-pub fn reads_default_info_metric(labels: &PromVectorSelector) -> bool {
-    labels.name.is_none()
-        && labels.offset.is_none()
-        && labels.at.is_none()
-        && labels.matchers.or_matchers.is_empty()
-        && labels.matchers.matchers.iter().all(|matcher| {
-            ![METRIC_NAME, FIELD_MATCHER, SCHEMA_MATCHER, DATABASE_MATCHER]
-                .contains(&matcher.name.as_str())
-        })
+/// The planner accepts exactly this shape for the default metric, and authorization must agree:
+/// a shape claimed here that the planner reads differently would resolve the wrong table.
+pub fn reads_default_info_metric(args: &[Box<PromExpr>]) -> bool {
+    match args.get(1).map(|expr| expr.as_ref()) {
+        None => true,
+        Some(PromExpr::VectorSelector(labels)) => {
+            labels.name.is_none()
+                && labels.offset.is_none()
+                && labels.at.is_none()
+                && labels.matchers.or_matchers.is_empty()
+                && labels.matchers.matchers.iter().all(|matcher| {
+                    ![METRIC_NAME, FIELD_MATCHER, SCHEMA_MATCHER, DATABASE_MATCHER]
+                        .contains(&matcher.name.as_str())
+                })
+        }
+        Some(_) => false,
+    }
 }
 
 /// Format an [ObjectName] without any quote of its idents.
@@ -541,16 +546,15 @@ fn extract_tables_from_prom_expr(expr: &PromExpr, names: &mut HashSet<ObjectName
 
     impl TableCollector<'_> {
         /// `info` reads [`DEFAULT_INFO_METRIC`], a table that appears nowhere in the expression,
-        /// when its label selector is absent or [`reads_default_info_metric`].
+        /// when [`reads_default_info_metric`] holds for its arguments.
         fn visit_info(&mut self, args: &[Box<PromExpr>]) -> bool {
-            match args.get(1).map(|labels| labels.as_ref()) {
-                None => {}
-                Some(PromExpr::VectorSelector(labels)) if reads_default_info_metric(labels) => {
-                    self.default_info_selectors.push(labels);
-                }
+            if !reads_default_info_metric(args) {
                 // Anything else is left to the walk: it records a metric the selector names and
                 // reports every other shape as unresolved.
-                Some(_) => return true,
+                return true;
+            }
+            if let Some(PromExpr::VectorSelector(labels)) = args.get(1).map(|expr| expr.as_ref()) {
+                self.default_info_selectors.push(labels);
             }
             self.names
                 .insert(ObjectName(vec![ObjectNamePart::Identifier(

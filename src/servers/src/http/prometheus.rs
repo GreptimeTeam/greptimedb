@@ -1803,8 +1803,6 @@ fn resolved_promql_targets(
     Some(targets)
 }
 
-const DEFAULT_INFO_METRIC: &str = "target_info";
-
 fn collect_static_promql_targets(
     expr: &PromqlExpr,
     query_ctx: &QueryContextRef,
@@ -1834,19 +1832,13 @@ fn collect_static_promql_targets(
             collect_static_vector_target(vs, query_ctx, targets, unresolved_selectors)?
         }
         PromqlExpr::Call(Call { func, args }) => {
-            let default_info = func.name == "info"
-                && match args.args.get(1).map(|expr| expr.as_ref()) {
-                    None => true,
-                    Some(PromqlExpr::VectorSelector(labels)) => {
-                        sql::util::reads_default_info_metric(labels)
-                    }
-                    Some(_) => false,
-                };
+            let default_info =
+                func.name == "info" && sql::util::reads_default_info_metric(&args.args);
             if default_info {
                 targets.push(PermissionTableTarget::new(
                     query_ctx.current_catalog(),
                     query_ctx.current_schema(),
-                    DEFAULT_INFO_METRIC,
+                    sql::util::DEFAULT_INFO_METRIC,
                 ));
             }
             for (index, expr) in args.args.iter().enumerate() {
