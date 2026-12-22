@@ -1,0 +1,47 @@
+# PostgreSQL-style SQL/JSON paths for JSON2
+
+Target the behavior in PostgreSQL 19's [jsonpath type](https://www.postgresql.org/docs/19/datatype-json.html#DATATYPE-JSONPATH), [path language](https://www.postgresql.org/docs/19/functions-json.html#FUNCTIONS-SQLJSON-PATH) and [query functions](https://www.postgresql.org/docs/19/functions-json.html#FUNCTIONS-SQLJSON-QUERYING). This is an incremental subset, not a new persisted type or a replacement for `json_get`.
+
+## First milestone: return matching JSON items
+
+Expose two scalar functions with GreptimeDB's existing `json_path_` naming convention. A path is a string, not a new SQL type. Both accept JSON2 columns and the binary JSON values produced by `parse_json`. Both return binary JSON, usable by `json_to_string`, `json_get` and other JSON functions.
+
+| Evaluation result | `json_path_query_array(doc, path)` | `json_path_query_first(doc, path)` |
+| --- | --- | --- |
+| No items | `[]` | SQL `NULL` |
+| One JSON null | `[null]` | JSON `null` |
+| One array `[1,2]` | `[[1,2]]` | `[1,2]` |
+| Two numbers in order | `[1,2]` | `1` |
+| SQL `NULL` argument | SQL `NULL` | SQL `NULL` |
+| Invalid path, unsupported expression or strict structural error | Error | Error |
+
+```sql
+SELECT json_to_string(json_path_query_array(j, '$.books[*].price')) AS prices,
+       json_to_string(json_path_query_first(j, 'strict $.books[last].title')) AS title
+FROM library;
+```
+
+Start with `$`, `.key`, `."quoted key"`, `.*`, `[*]`, a single zero-based index or inclusive range per bracket, and `last` with an integer offset. Array order and duplicate values matter. Object enumeration follows the binary representation; do not depend on insertion order. Reject unsupported paths even when an earlier step has no matches.
+
+- `lax` (default): member access unwraps at most one array level per step. Array access treats a non-array as a singleton. Missing members, wrong shapes and out-of-range positions contribute no items. Clip ranges to the actual array, including empty arrays.
+- `strict`: require explicit array traversal and report structural mismatches. A successful first match does not hide an error in a later input item.
+- `silent` is an independent error policy, not a synonym for `lax`. It is deferred.
+
+## How this fits GreptimeDB
+
+1. **Storage.** `src/datatypes/src/vectors/json/builder.rs` splits v2 objects between typed Arrow children and a Parquet Variant remainder. An invalid Arrow child does not establish absence: explicit JSON nulls are preserved in the remainder. `JsonArray::project_to_v2` in `src/datatypes/src/vectors/json/array.rs` reconstructs the logical document. A path must not expose the reserved remainder field or invent JSON nulls for absent keys. The input is the **stored logical document**, not the original SQL string: `fill_missing_type_hints` in `src/datatypes/src/json.rs` inserts JSON nulls for absent declared paths on ingestion. Given `JSON2(meta.id BIGINT)` and `{"meta":{}}`, `$.meta.id` therefore matches JSON null while `$.meta.tag` matches nothing.
+2. **Planning.** `src/query/src/datafusion/json_expr_planner.rs` lowers dot access to `json_get` and infers scalar types. That is useful for a single typed projection, but loses presence and cardinality for a general path. Keep the new calls as ordinary scalar UDFs registered in `src/common/function/src/scalars/json.rs`. Accept the unresolved JSON2 struct during planning. `JsonTypeConcretizeRule` requests the whole column as `JsonNativeType::Variant` for a direct column argument outside `json_get`. `JsonSchemaConcretizeRule` describes complete JSON2 values crossing MergeScan as `Binary`.
+3. **Execution.** Evaluate over this existing logical binary input, not the physical storage struct. Use the pinned `jsonb` parser for accessor syntax and binary operations for traversal. Compile a constant path once per batch. Keep the ordered sequence separate from its consumer. Do not round-trip through JSON text or change the behavior of the existing JSONB `json_path_exists` and `json_path_match` functions.
+4. **Tradeoff.** A full-document scan has a cost, but a projected scalar alone cannot distinguish missing keys from JSON null or implement implicit unwrapping. Optimize only after establishing correctness. The earlier `feature/sql-json-path` prototype used `sql-json-path` with a text conversion to SIMD JSON. Reconsider an external evaluator for predicates only after checking numeric precision, error handling and the effects of workspace-wide serde features.
+
+## Follow-up milestones
+
+1. Extend the path grammar with ordered subscript lists, computed indexes and PostgreSQL recursive descent (`.**` with optional depth bounds). Bound expansion and nesting. Add differential tests against PostgreSQL, including duplicates in lax mode.
+2. Add `@`, named variables, nested filters, comparison and Boolean expressions, `exists`, `is unknown`, `starts with` and `like_regex`. Keep three-valued predicates distinct from sequences: `false` is still one item. Only true passes a filter. Compare explicit JSON null as a value. Reconcile existing `json_path_exists` and `json_path_match` behavior without changing legacy JSONB queries silently.
+3. Add arithmetic, `.type()`, `.size()`, conversions, numeric, string and object methods. Treat timezone-dependent date/time conversions separately from immutable functions. Add optional `vars` and `silent`, and plan `@?` and `@@` with PostgreSQL's operator-specific error suppression.
+4. Add the set-returning `json_path_query` using row expansion, not a scalar array alias. Address SQL-standard `JSON_EXISTS`, `JSON_VALUE`, `JSON_QUERY` and `JSON_TABLE` separately: they need SQL grammar, `PASSING`, result coercion, wrappers and `ON EMPTY`/`ON ERROR` policies.
+5. Benchmark and optimize exact paths, streaming first-match evaluation where safe, and typed projection plus remainder lookup. Check projection pruning, mixed `json_get` expressions and distributed execution before enabling pushdown.
+
+## Verification
+
+Run `cargo nextest run -p common-function` and `cargo sqlness bare -t json_path_query`. For a PostgreSQL reference, substitute `jsonb_path_query_array` and `jsonb_path_query_first` on equivalent `jsonb` documents; compare JSON values rather than serialized whitespace. The accessor examples were cross-checked against PostgreSQL 18.7. Verify the SQL results for typed and remainder fields before and after flush, SQL nulls, explicit JSON nulls, missing fields, array and object traversal, and strict errors. Keep legacy JSON cases passing. No storage format, protocol or configuration changes are required.
