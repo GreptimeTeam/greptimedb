@@ -167,12 +167,13 @@ impl MatchesFunction {
         let session_state = Self::session_state();
         let mut result = vec![None; data.len()];
         for (pattern, rows) in groups {
-            let selected = take(&data, &UInt32Array::from(rows.clone()), None)?;
+            let indices = UInt32Array::from(rows);
+            let selected = take(&data, &indices, None)?;
             let matched = self
                 .eval(selected, pattern, &session_state)?
-                .into_array(rows.len())?;
+                .into_array(indices.len())?;
             let matched = matched.as_boolean();
-            for (i, row) in rows.into_iter().enumerate() {
+            for (i, row) in indices.values().iter().copied().enumerate() {
                 result[row as usize] = matched.is_valid(i).then(|| matched.value(i));
             }
         }
@@ -1602,6 +1603,28 @@ mod test {
             .and_then(|x| x.to_array(rows.len()))
             .unwrap();
         let expected: ArrayRef = Arc::new(BooleanArray::from_iter(rows.iter().map(|r| r.2)));
+        assert_eq!(expected.as_ref(), actual.as_ref());
+    }
+
+    #[test]
+    fn matches_null_scalar_pattern_yields_null_per_row() {
+        let body: ArrayRef = Arc::new(StringArray::from(vec![Some("error"), None, Some("ok")]));
+        let args = ScalarFunctionArgs {
+            args: vec![
+                ColumnarValue::Array(body),
+                ColumnarValue::Scalar(ScalarValue::Utf8View(None)),
+            ],
+            arg_fields: vec![],
+            number_rows: 3,
+            return_field: Arc::new(Field::new("x", DataType::Boolean, true)),
+            config_options: Arc::new(ConfigOptions::new()),
+        };
+        let ColumnarValue::Array(actual) =
+            MatchesFunction::default().invoke_with_args(args).unwrap()
+        else {
+            panic!("a NULL pattern must yield an array");
+        };
+        let expected: ArrayRef = Arc::new(BooleanArray::from(vec![None; 3]));
         assert_eq!(expected.as_ref(), actual.as_ref());
     }
 

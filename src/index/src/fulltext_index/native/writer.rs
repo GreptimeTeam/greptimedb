@@ -24,7 +24,8 @@ use crate::fulltext_index::error::{
 };
 use crate::fulltext_index::native::{
     BLOCK_BYTES, DIRECT, DIRECT_MIN_ROWS, FORMAT_VERSION, MAX_FRAME_BYTES, MODE_LOWERED,
-    MODE_LOWERED_REGULAR, MODE_SENSITIVE, seal_frame, too_large, u32_len, write_varint,
+    MODE_LOWERED_REGULAR, MODE_SENSITIVE, is_indexed_term, seal_frame, too_large, u32_len,
+    write_varint,
 };
 
 /// Estimated bytes a new term reserves in the term map before it is inserted,
@@ -92,6 +93,7 @@ impl NativeIndexWriter {
             &lowered
         };
         let mut tokens = tokenize(text);
+        tokens.retain(|token| is_indexed_term(token));
         let reserve = |tokens: &[&str]| {
             tokens
                 .iter()
