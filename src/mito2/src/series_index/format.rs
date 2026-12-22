@@ -48,14 +48,13 @@ pub(crate) trait FormatWriter: Send {
 }
 
 /// Exact table IDs admitted by a `__table_id` restriction (`=`, positive `IN`, or an
-/// equality disjunction).
+/// equality disjunction). The selection is derived from a single conjunct; readers
+/// still evaluate every pushed filter exactly.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) enum TableIdSelection {
     #[default]
     Unrestricted,
-    /// Admits no table ID.
     Empty,
-    /// A single admitted table ID.
     Singleton(u32),
     /// Sorted, distinct IDs; at least two.
     Multiple(Box<[u32]>),

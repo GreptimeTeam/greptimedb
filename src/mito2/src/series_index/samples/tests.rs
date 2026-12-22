@@ -1363,19 +1363,27 @@ async fn table_id_in_list_skips_unrelated_sample_parts_and_keeps_rows(#[case] ip
     )
     .await;
     let allowed = TableIdSelection::only([3, 1]);
-    let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
-    let all = reader
+    let full = format
+        .reader(store.clone(), handle.clone())
+        .await
+        .unwrap()
         .read(full_request())
         .unwrap()
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
-    let expected: Vec<_> = collect_rows(&all)
+    let expected: Vec<_> = collect_rows(&full)
         .into_iter()
         .filter(|row| row.0 == 1 || row.0 == 3)
         .collect();
+    let (layer, reads) = recording_layer();
+    let reader = format
+        .reader(store.clone().layer(layer), handle.clone())
+        .await
+        .unwrap();
+    reads.lock().unwrap().clear();
     let mut request = full_request();
-    request.table_ids = allowed.clone();
+    request.table_ids = allowed;
     let rows = reader
         .read(request)
         .unwrap()
@@ -1399,17 +1407,6 @@ async fn table_id_in_list_skips_unrelated_sample_parts_and_keeps_rows(#[case] ip
             .filter(|part| part.first.table_id != 2)
             .map(|part| sample_part_path(&handle, part.part_id))
             .collect();
-        let (layer, reads) = recording_layer(|_| {});
-        let reader = format.reader(store.layer(layer), handle).await.unwrap();
-        reads.lock().unwrap().clear();
-        let mut request = full_request();
-        request.table_ids = allowed;
-        let _ = reader
-            .read(request)
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
         let reads = reads.lock().unwrap();
         for path in &allowed_paths {
             assert!(
@@ -1840,12 +1837,11 @@ impl mock::Read for RecordingRead {
     }
 }
 
-fn recording_layer(on_reader: impl Fn(&str) + Send + Sync + 'static) -> (mock::MockLayer, ReadLog) {
+fn recording_layer() -> (mock::MockLayer, ReadLog) {
     let reads: ReadLog = Arc::new(Mutex::new(Vec::new()));
     let observed = reads.clone();
     let layer = MockLayerBuilder::default()
         .reader_factory(Arc::new(move |path, _, inner| {
-            on_reader(path);
             Box::new(RecordingRead {
                 inner,
                 path: path.into(),
