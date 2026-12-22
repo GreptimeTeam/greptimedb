@@ -23787,3 +23787,206 @@ async fn rollup_cache_serves_a_sliding_request_like_the_original_plan() {
         "the phase-shifted request filled an entry of its own"
     );
 }
+
+/// A pure `count` over a Narthex logical table projects only the labels it reads.
+///
+/// One unpartitioned region holds every series: three match the selector and differ only in the
+/// `pod_zone` tag the count discards, two carry tags the matcher rejects, and every series is written
+/// on both sides of a flush while `api/a/west` ends with a stale marker. The count answers each
+/// matching series once, answers nothing for a regex that matches none, drops the stale series,
+/// and its region scan binds no label it does not read. A grouped count keeps the label it groups
+/// by.
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_native_promql_narthex_count_projects_only_its_labels() {
+    common_telemetry::init_default_ut_logging();
+    let observers: Arc<Mutex<BTreeMap<u64, Arc<NativePlanObserver>>>> = Arc::default();
+    let registered = Arc::clone(&observers);
+    let cluster = GreptimeDbClusterBuilder::new("distributed_native_promql_narthex_count")
+        .await
+        .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .with_datanode_plugins(move |datanode_id| {
+            let observer = Arc::new(NativePlanObserver::default());
+            registered
+                .lock()
+                .unwrap()
+                .insert(datanode_id, Arc::clone(&observer));
+            let plugins = Plugins::new();
+            plugins.insert(observer as PhysicalPlanWrapperRef);
+            plugins
+        })
+        .build(false)
+        .await;
+    let instance = cluster.fe_instance().clone();
+
+    execute_all(
+        &instance,
+        "CREATE TABLE narthex_count_phy (ts TIMESTAMP(3) TIME INDEX, val DOUBLE) ENGINE=metric \
+         WITH ('physical_metric_table'='true', 'primary_key_encoding'='sparse', 'sst_format'='narthex'); \
+         CREATE TABLE narthex_count (job STRING, instance STRING, pod_zone STRING, ts TIMESTAMP(3) TIME INDEX, \
+         val DOUBLE, PRIMARY KEY(job, instance, pod_zone)) ENGINE=metric \
+         WITH ('on_physical_table'='narthex_count_phy'); \
+         INSERT INTO narthex_count (job, instance, pod_zone, ts, val) VALUES \
+         ('api', 'a', 'east', 0, 1), ('api', 'a', 'east', 60000, 2), \
+         ('api', 'a', 'west', 0, 1), ('api', 'a', 'west', 60000, 2), \
+         ('api', 'b', 'east', 0, 1), ('api', 'b', 'east', 60000, 2), \
+         ('api', 'c', 'east', 0, 1), ('api', 'c', 'east', 60000, 2), \
+         ('web', 'a', 'east', 0, 1), ('web', 'a', 'east', 60000, 2); \
+         ADMIN FLUSH_TABLE('narthex_count_phy'); \
+         ADMIN BUILD_SERIES_INDEX('narthex_count_phy'); \
+         INSERT INTO narthex_count (job, instance, pod_zone, ts, val) VALUES \
+         ('api', 'a', 'east', 120000, 3), ('api', 'a', 'east', 180000, 4), \
+         ('api', 'a', 'west', 120000, 3), ('api', 'a', 'west', 180000, 4), \
+         ('api', 'b', 'east', 120000, 3), ('api', 'b', 'east', 180000, 4), \
+         ('api', 'c', 'east', 120000, 3), ('api', 'c', 'east', 180000, 4), \
+         ('web', 'a', 'east', 120000, 3), ('web', 'a', 'east', 180000, 4)",
+        QueryContext::arc(),
+    )
+    .await;
+    let column =
+        |name: &str, data_type: ColumnDataType, semantic_type: SemanticType| ColumnSchema {
+            column_name: name.into(),
+            datatype: data_type as i32,
+            semantic_type: semantic_type as i32,
+            ..Default::default()
+        };
+    instance
+        .handle_row_inserts(
+            RowInsertRequests {
+                inserts: vec![RowInsertRequest {
+                    table_name: "narthex_count".to_string(),
+                    rows: Some(Rows {
+                        schema: vec![
+                            column("job", ColumnDataType::String, SemanticType::Tag),
+                            column("instance", ColumnDataType::String, SemanticType::Tag),
+                            column("pod_zone", ColumnDataType::String, SemanticType::Tag),
+                            column(
+                                "ts",
+                                ColumnDataType::TimestampMillisecond,
+                                SemanticType::Timestamp,
+                            ),
+                            column("val", ColumnDataType::Float64, SemanticType::Field),
+                        ],
+                        rows: vec![Row {
+                            values: vec![
+                                ValueData::StringValue("api".into()).into(),
+                                ValueData::StringValue("a".into()).into(),
+                                ValueData::StringValue("west".into()).into(),
+                                ValueData::TimestampMillisecondValue(240_000).into(),
+                                ValueData::F64Value(f64::from_bits(PROMETHEUS_STALE_NAN_BITS))
+                                    .into(),
+                            ],
+                        }],
+                    }),
+                }],
+            },
+            QueryContext::arc(),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let clear = || {
+        for observer in observers.lock().unwrap().values() {
+            observer.clear();
+        }
+    };
+    let region_plan = || {
+        let observers = observers.lock().unwrap();
+        let mut served = observers
+            .values()
+            .filter(|observer| !observer.all_plans().is_empty());
+        let observer = served.next().expect("a datanode serves the one region");
+        assert!(served.next().is_none(), "one region, one serving datanode");
+        observer.root_plan()
+    };
+    let bound_labels = |plan: &Arc<dyn ExecutionPlan>| {
+        let scan = native_plan_nodes(plan)
+            .into_iter()
+            .find_map(|node| Arc::downcast::<SeriesScanExec>(node).ok())
+            .expect("the count reads the region's native series scan");
+        let RawLabelSource::PrimaryKey { logical_tags, .. } = scan.scan_binding() else {
+            panic!("the region series scan binds labels from the primary key");
+        };
+        logical_tags
+            .iter()
+            .map(|tag| tag.name.to_string())
+            .collect::<Vec<_>>()
+    };
+
+    let matching = "count(narthex_count{job=\"api\", instance=~\"a|b\"})";
+    let (_, rows) =
+        native_labelled_rows(promql_output(&instance, matching, "0", "240", "60s").await).await;
+    assert_eq!(
+        vec![
+            (0, BTreeMap::new(), 3.0),
+            (60_000, BTreeMap::new(), 3.0),
+            (120_000, BTreeMap::new(), 3.0),
+            (180_000, BTreeMap::new(), 3.0),
+            (240_000, BTreeMap::new(), 2.0),
+        ],
+        rows,
+        "{matching}: {rows:#?}"
+    );
+
+    clear();
+    let output = promql_output(&instance, matching, "180", "180", "60s").await;
+    let plan = output
+        .meta
+        .plan
+        .clone()
+        .expect("the count plans on the frontend");
+    let (_, rows) = native_labelled_rows(output).await;
+    assert_eq!(
+        vec![(180_000, BTreeMap::new(), 3.0)],
+        rows,
+        "{matching}: {rows:#?}"
+    );
+    assert_eq!(
+        vec![1],
+        merge_scan_region_counts(&plan),
+        "{matching}: the one region of an unpartitioned table: {plan:?}"
+    );
+    let projected = bound_labels(&region_plan());
+    assert!(
+        projected.iter().all(|label| label.as_str() != "pod_zone"),
+        "{matching}: the count discards `pod_zone`: {projected:?}"
+    );
+
+    let unmatched = "count(narthex_count{job=\"api\", instance=~\"absent-.*\"})";
+    let (_, rows) =
+        native_labelled_rows(promql_output(&instance, unmatched, "0", "180", "60s").await).await;
+    assert!(rows.is_empty(), "{unmatched}: {rows:#?}");
+
+    clear();
+    let grouped = "count by (job) (narthex_count{job=~\"api|web\", instance=~\"a|b\"})";
+    let (_, rows) =
+        native_labelled_rows(promql_output(&instance, grouped, "180", "180", "60s").await).await;
+    assert_eq!(
+        vec![
+            (
+                180_000,
+                BTreeMap::from([("job".to_string(), "api".to_string())]),
+                3.0
+            ),
+            (
+                180_000,
+                BTreeMap::from([("job".to_string(), "web".to_string())]),
+                1.0
+            ),
+        ],
+        rows,
+        "{grouped}: {rows:#?}"
+    );
+    let projected = bound_labels(&region_plan());
+    assert!(
+        projected.iter().any(|label| label.as_str() == "job"),
+        "{grouped}: a grouped count keeps `job`: {projected:?}"
+    );
+}
