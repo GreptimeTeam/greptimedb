@@ -1619,17 +1619,13 @@ impl MitoRegion {
             .manifest_ctx
             .staging_manifest()
             .await
-            .filter(|_| self.in_staging_session())
-            .map(|m| m.files.clone());
+            .filter(|_| self.in_staging_session());
 
         let files = match staging {
-            Some(staging_files) => {
-                let merged = manifest
-                    .files
-                    .clone()
-                    .into_iter()
-                    .chain(staging_files)
-                    .collect::<std::collections::HashMap<_, _>>();
+            Some(staging) => {
+                let mut merged =
+                    HashMap::with_capacity(manifest.files.len().max(staging.files.len()));
+                merged.extend(manifest.files.iter().chain(staging.files.iter()));
                 merged
                     .into_values()
                     .map(|meta| meta.as_ref().clone())
@@ -2274,7 +2270,7 @@ impl ManifestContext {
         action_list: RegionMetaActionList,
         is_staging: bool,
     ) -> Result<ManifestVersion> {
-        self.update_manifest_with_state_check(action_list, is_staging, |current_state, region_id| {
+        self.update_manifest_with_state_check(action_list, is_staging, expect_state == RegionLeaderState::Editing, |current_state, region_id| {
             // If expect_state is not downgrading, the current state must be either `expect_state` or downgrading.
             //
             // A downgrading leader rejects user writes but still allows
@@ -2391,8 +2387,13 @@ impl ManifestContext {
         &self,
         action_list: RegionMetaActionList,
     ) -> Result<ManifestVersion> {
-        self.update_manifest_with_state_check(action_list, false, Self::check_compaction_state)
-            .await
+        self.update_manifest_with_state_check(
+            action_list,
+            false,
+            false,
+            Self::check_compaction_state,
+        )
+        .await
     }
 
     /// Checks the proposal against the current manifest under the same write lock as
@@ -3076,9 +3077,20 @@ impl ManifestContext {
         &self,
         action_list: RegionMetaActionList,
         is_staging: bool,
+        direct_edit: bool,
         check_state: impl FnOnce(RegionRoleState, RegionId) -> Result<()>,
     ) -> Result<ManifestVersion> {
+        let timer = |stage: &str| {
+            direct_edit.then(|| {
+                crate::metrics::EDIT_STAGE_ELAPSED
+                    .with_label_values(&[stage])
+                    .start_timer()
+            })
+        };
+        let wait = timer("manifest_lock");
         let manager = self.manifest_manager.write().await;
+        drop(wait);
+        let _commit = timer("manifest_publish");
         let manifest = manager.manifest();
         // Checks state inside the lock. This is to ensure that we won't update the manifest
         // after `set_readonly_gracefully()` is called.

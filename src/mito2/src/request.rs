@@ -1654,6 +1654,7 @@ pub(crate) enum RegionEditKind {
 /// Request to edit a region directly.
 #[derive(Debug)]
 pub(crate) struct RegionEditRequest {
+    pub(crate) stage_started: Instant,
     pub(crate) region_id: RegionId,
     pub(crate) kind: RegionEditKind,
     pub(crate) edit: RegionEdit,
@@ -1677,6 +1678,7 @@ impl RegionEditRequest {
             region_id,
             edit,
             preload_sst_cache,
+            stage_started: Instant::now(),
             kind: RegionEditKind::Import { external: true },
             waiters: Waiters::one(waiter),
             staging_partition_expr: None,
@@ -1700,6 +1702,8 @@ pub(crate) enum RegionEditOutcome {
 /// Notifies the region of the result of editing its manifest.
 #[derive(Debug)]
 pub(crate) struct RegionEditResult {
+    /// End of the direct edit task, before notifying the worker.
+    pub(crate) published_at: Option<Instant>,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// Prevents a delayed completion from mutating a reopened region with the same id.

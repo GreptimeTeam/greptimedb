@@ -1,0 +1,1315 @@
+-- Full-text predicates must return the rows that evaluating them row by row
+-- returns, whatever the index backend and wherever the rows live. Each table goes
+-- through the same stages: one SST plus a memtable, two SSTs, and one compacted
+-- SST. Each stage first projects every predicate without a filter, which
+-- is the answer without an index, then filters by each predicate.
+--
+-- `granularity = '1'` and two-row row groups let the Bloom index prune row groups
+-- on this small table. Row 4 starts with U+0130 and row 5 with U+212A (Kelvin
+-- sign); `lower` maps them to `i` plus U+0307 and to `k`. `label` is NULL on even
+-- rows, so `NOT (a AND b)` is TRUE where `a` is FALSE and `b` is NULL.
+CREATE TABLE ft_sem_bloom_ci (
+    ts TIMESTAMP TIME INDEX,
+    msg STRING FULLTEXT INDEX WITH(analyzer = 'English', backend = 'bloom', case_sensitive = 'false', granularity = '1'),
+    label STRING
+) WITH ('max_row_group_row_count' = '2');
+
+Affected Rows: 0
+
+INSERT INTO ft_sem_bloom_ci VALUES
+    (1, 'Error: disk full', 'a'),
+    (2, 'terror alert', NULL),
+    (3, '错误error日志', 'b'),
+    (4, 'İerror at boot', NULL),
+    (5, 'Kerror kelvin', 'c');
+
+Affected Rows: 5
+
+ADMIN flush_table('ft_sem_bloom_ci');
+
++--------------------------------------+
+| ADMIN flush_table('ft_sem_bloom_ci') |
++--------------------------------------+
+| 0                                    |
++--------------------------------------+
+
+INSERT INTO ft_sem_bloom_ci VALUES
+    (6, '中文日志', NULL),
+    (7, 'connection refused by peer', 'd'),
+    (8, NULL, NULL),
+    (9, 'ERROR retry', 'e'),
+    (10, 'disk ok', NULL);
+
+Affected Rows: 5
+
+-- One SST and a memtable.
+SELECT ts, matches_term(msg, 'error') AS "cs_error", matches_term(lower(msg), 'error') AS "ci_error", matches_term(lower(msg), 'kerror') AS "ci_kerror", matches(msg, 'Error') AS "m_error", matches(msg, 'error -retry') AS "m_error_not_retry", matches(msg, '"Connection Refused"') AS "m_phrase", matches_term(msg, '中文') AS "han_pair", matches_term(msg, '中') AS "han_one", NOT (matches_term(lower(msg), 'disk') AND label = 'x') AS "not_and_null", matches_term(lower(msg), 'error') OR msg LIKE '%refused%' AS "or_like", matches_term(lower(msg), 'error') AND label IS NULL AS "and_label" FROM ft_sem_bloom_ci ORDER BY ts;
+
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+| ts                      | cs_error | ci_error | ci_kerror | m_error | m_error_not_retry | m_phrase | han_pair | han_one | not_and_null | or_like | and_label |
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+| 1970-01-01T00:00:00.001 | false    | true     | false     | true    | true              | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.002 | false    | false    | false     | false   | false             | false    | false    | false   | true         | false   | false     |
+| 1970-01-01T00:00:00.003 | true     | true     | false     | true    | true              | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.004 | true     | true     | false     | true    | true              | false    | false    | false   | true         | true    | true      |
+| 1970-01-01T00:00:00.005 | true     | false    | true      | false   | false             | false    | false    | false   | true         | false   | false     |
+| 1970-01-01T00:00:00.006 | false    | false    | false     | false   | false             | false    | true     | true    | true         | false   | false     |
+| 1970-01-01T00:00:00.007 | false    | false    | false     | false   | false             | true     | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.008 |          |          |           |         |                   |          |          |         |              |         |           |
+| 1970-01-01T00:00:00.009 | false    | true     | false     | true    | false             | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.010 | false    | false    | false     | false   | false             | false    | false    | false   |              | false   | false     |
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches_term(msg, 'error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.005 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches_term(lower(msg), 'error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches_term(lower(msg), 'kerror') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.005 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches(msg, 'Error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches(msg, 'error -retry') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches(msg, '"Connection Refused"') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.007 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches_term(msg, '中文') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.006 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches_term(msg, '中') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.006 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE NOT (matches_term(lower(msg), 'disk') AND label = 'x') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.002 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.005 |
+| 1970-01-01T00:00:00.006 |
+| 1970-01-01T00:00:00.007 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches_term(lower(msg), 'error') OR msg LIKE '%refused%' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.007 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches_term(lower(msg), 'error') AND label IS NULL ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.004 |
++-------------------------+
+
+ADMIN flush_table('ft_sem_bloom_ci');
+
++--------------------------------------+
+| ADMIN flush_table('ft_sem_bloom_ci') |
++--------------------------------------+
+| 0                                    |
++--------------------------------------+
+
+-- Two SSTs.
+SELECT ts, matches_term(msg, 'error') AS "cs_error", matches_term(lower(msg), 'error') AS "ci_error", matches_term(lower(msg), 'kerror') AS "ci_kerror", matches(msg, 'Error') AS "m_error", matches(msg, 'error -retry') AS "m_error_not_retry", matches(msg, '"Connection Refused"') AS "m_phrase", matches_term(msg, '中文') AS "han_pair", matches_term(msg, '中') AS "han_one", NOT (matches_term(lower(msg), 'disk') AND label = 'x') AS "not_and_null", matches_term(lower(msg), 'error') OR msg LIKE '%refused%' AS "or_like", matches_term(lower(msg), 'error') AND label IS NULL AS "and_label" FROM ft_sem_bloom_ci ORDER BY ts;
+
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+| ts                      | cs_error | ci_error | ci_kerror | m_error | m_error_not_retry | m_phrase | han_pair | han_one | not_and_null | or_like | and_label |
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+| 1970-01-01T00:00:00.001 | false    | true     | false     | true    | true              | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.002 | false    | false    | false     | false   | false             | false    | false    | false   | true         | false   | false     |
+| 1970-01-01T00:00:00.003 | true     | true     | false     | true    | true              | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.004 | true     | true     | false     | true    | true              | false    | false    | false   | true         | true    | true      |
+| 1970-01-01T00:00:00.005 | true     | false    | true      | false   | false             | false    | false    | false   | true         | false   | false     |
+| 1970-01-01T00:00:00.006 | false    | false    | false     | false   | false             | false    | true     | true    | true         | false   | false     |
+| 1970-01-01T00:00:00.007 | false    | false    | false     | false   | false             | true     | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.008 |          |          |           |         |                   |          |          |         |              |         |           |
+| 1970-01-01T00:00:00.009 | false    | true     | false     | true    | false             | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.010 | false    | false    | false     | false   | false             | false    | false    | false   |              | false   | false     |
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches_term(msg, 'error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.005 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches_term(lower(msg), 'error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches_term(lower(msg), 'kerror') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.005 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches(msg, 'Error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches(msg, 'error -retry') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches(msg, '"Connection Refused"') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.007 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches_term(msg, '中文') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.006 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches_term(msg, '中') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.006 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE NOT (matches_term(lower(msg), 'disk') AND label = 'x') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.002 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.005 |
+| 1970-01-01T00:00:00.006 |
+| 1970-01-01T00:00:00.007 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches_term(lower(msg), 'error') OR msg LIKE '%refused%' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.007 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches_term(lower(msg), 'error') AND label IS NULL ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.004 |
++-------------------------+
+
+ADMIN compact_table('ft_sem_bloom_ci');
+
++----------------------------------------+
+| ADMIN compact_table('ft_sem_bloom_ci') |
++----------------------------------------+
+| 0                                      |
++----------------------------------------+
+
+-- One compacted SST.
+SELECT ts, matches_term(msg, 'error') AS "cs_error", matches_term(lower(msg), 'error') AS "ci_error", matches_term(lower(msg), 'kerror') AS "ci_kerror", matches(msg, 'Error') AS "m_error", matches(msg, 'error -retry') AS "m_error_not_retry", matches(msg, '"Connection Refused"') AS "m_phrase", matches_term(msg, '中文') AS "han_pair", matches_term(msg, '中') AS "han_one", NOT (matches_term(lower(msg), 'disk') AND label = 'x') AS "not_and_null", matches_term(lower(msg), 'error') OR msg LIKE '%refused%' AS "or_like", matches_term(lower(msg), 'error') AND label IS NULL AS "and_label" FROM ft_sem_bloom_ci ORDER BY ts;
+
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+| ts                      | cs_error | ci_error | ci_kerror | m_error | m_error_not_retry | m_phrase | han_pair | han_one | not_and_null | or_like | and_label |
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+| 1970-01-01T00:00:00.001 | false    | true     | false     | true    | true              | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.002 | false    | false    | false     | false   | false             | false    | false    | false   | true         | false   | false     |
+| 1970-01-01T00:00:00.003 | true     | true     | false     | true    | true              | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.004 | true     | true     | false     | true    | true              | false    | false    | false   | true         | true    | true      |
+| 1970-01-01T00:00:00.005 | true     | false    | true      | false   | false             | false    | false    | false   | true         | false   | false     |
+| 1970-01-01T00:00:00.006 | false    | false    | false     | false   | false             | false    | true     | true    | true         | false   | false     |
+| 1970-01-01T00:00:00.007 | false    | false    | false     | false   | false             | true     | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.008 |          |          |           |         |                   |          |          |         |              |         |           |
+| 1970-01-01T00:00:00.009 | false    | true     | false     | true    | false             | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.010 | false    | false    | false     | false   | false             | false    | false    | false   |              | false   | false     |
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches_term(msg, 'error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.005 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches_term(lower(msg), 'error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches_term(lower(msg), 'kerror') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.005 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches(msg, 'Error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches(msg, 'error -retry') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches(msg, '"Connection Refused"') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.007 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches_term(msg, '中文') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.006 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches_term(msg, '中') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.006 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE NOT (matches_term(lower(msg), 'disk') AND label = 'x') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.002 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.005 |
+| 1970-01-01T00:00:00.006 |
+| 1970-01-01T00:00:00.007 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches_term(lower(msg), 'error') OR msg LIKE '%refused%' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.007 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_ci WHERE matches_term(lower(msg), 'error') AND label IS NULL ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.004 |
++-------------------------+
+
+DROP TABLE ft_sem_bloom_ci;
+
+Affected Rows: 0
+
+CREATE TABLE ft_sem_bloom_cs (
+    ts TIMESTAMP TIME INDEX,
+    msg STRING FULLTEXT INDEX WITH(analyzer = 'English', backend = 'bloom', case_sensitive = 'true', granularity = '1'),
+    label STRING
+) WITH ('max_row_group_row_count' = '2');
+
+Affected Rows: 0
+
+INSERT INTO ft_sem_bloom_cs VALUES
+    (1, 'Error: disk full', 'a'),
+    (2, 'terror alert', NULL),
+    (3, '错误error日志', 'b'),
+    (4, 'İerror at boot', NULL),
+    (5, 'Kerror kelvin', 'c');
+
+Affected Rows: 5
+
+ADMIN flush_table('ft_sem_bloom_cs');
+
++--------------------------------------+
+| ADMIN flush_table('ft_sem_bloom_cs') |
++--------------------------------------+
+| 0                                    |
++--------------------------------------+
+
+INSERT INTO ft_sem_bloom_cs VALUES
+    (6, '中文日志', NULL),
+    (7, 'connection refused by peer', 'd'),
+    (8, NULL, NULL),
+    (9, 'ERROR retry', 'e'),
+    (10, 'disk ok', NULL);
+
+Affected Rows: 5
+
+-- One SST and a memtable.
+SELECT ts, matches_term(msg, 'error') AS "cs_error", matches_term(lower(msg), 'error') AS "ci_error", matches_term(lower(msg), 'kerror') AS "ci_kerror", matches(msg, 'Error') AS "m_error", matches(msg, 'error -retry') AS "m_error_not_retry", matches(msg, '"Connection Refused"') AS "m_phrase", matches_term(msg, '中文') AS "han_pair", matches_term(msg, '中') AS "han_one", NOT (matches_term(lower(msg), 'disk') AND label = 'x') AS "not_and_null", matches_term(lower(msg), 'error') OR msg LIKE '%refused%' AS "or_like", matches_term(lower(msg), 'error') AND label IS NULL AS "and_label" FROM ft_sem_bloom_cs ORDER BY ts;
+
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+| ts                      | cs_error | ci_error | ci_kerror | m_error | m_error_not_retry | m_phrase | han_pair | han_one | not_and_null | or_like | and_label |
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+| 1970-01-01T00:00:00.001 | false    | true     | false     | true    | true              | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.002 | false    | false    | false     | false   | false             | false    | false    | false   | true         | false   | false     |
+| 1970-01-01T00:00:00.003 | true     | true     | false     | true    | true              | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.004 | true     | true     | false     | true    | true              | false    | false    | false   | true         | true    | true      |
+| 1970-01-01T00:00:00.005 | true     | false    | true      | false   | false             | false    | false    | false   | true         | false   | false     |
+| 1970-01-01T00:00:00.006 | false    | false    | false     | false   | false             | false    | true     | true    | true         | false   | false     |
+| 1970-01-01T00:00:00.007 | false    | false    | false     | false   | false             | true     | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.008 |          |          |           |         |                   |          |          |         |              |         |           |
+| 1970-01-01T00:00:00.009 | false    | true     | false     | true    | false             | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.010 | false    | false    | false     | false   | false             | false    | false    | false   |              | false   | false     |
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches_term(msg, 'error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.005 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches_term(lower(msg), 'error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches_term(lower(msg), 'kerror') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.005 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches(msg, 'Error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches(msg, 'error -retry') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches(msg, '"Connection Refused"') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.007 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches_term(msg, '中文') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.006 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches_term(msg, '中') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.006 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE NOT (matches_term(lower(msg), 'disk') AND label = 'x') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.002 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.005 |
+| 1970-01-01T00:00:00.006 |
+| 1970-01-01T00:00:00.007 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches_term(lower(msg), 'error') OR msg LIKE '%refused%' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.007 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches_term(lower(msg), 'error') AND label IS NULL ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.004 |
++-------------------------+
+
+ADMIN flush_table('ft_sem_bloom_cs');
+
++--------------------------------------+
+| ADMIN flush_table('ft_sem_bloom_cs') |
++--------------------------------------+
+| 0                                    |
++--------------------------------------+
+
+-- Two SSTs.
+SELECT ts, matches_term(msg, 'error') AS "cs_error", matches_term(lower(msg), 'error') AS "ci_error", matches_term(lower(msg), 'kerror') AS "ci_kerror", matches(msg, 'Error') AS "m_error", matches(msg, 'error -retry') AS "m_error_not_retry", matches(msg, '"Connection Refused"') AS "m_phrase", matches_term(msg, '中文') AS "han_pair", matches_term(msg, '中') AS "han_one", NOT (matches_term(lower(msg), 'disk') AND label = 'x') AS "not_and_null", matches_term(lower(msg), 'error') OR msg LIKE '%refused%' AS "or_like", matches_term(lower(msg), 'error') AND label IS NULL AS "and_label" FROM ft_sem_bloom_cs ORDER BY ts;
+
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+| ts                      | cs_error | ci_error | ci_kerror | m_error | m_error_not_retry | m_phrase | han_pair | han_one | not_and_null | or_like | and_label |
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+| 1970-01-01T00:00:00.001 | false    | true     | false     | true    | true              | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.002 | false    | false    | false     | false   | false             | false    | false    | false   | true         | false   | false     |
+| 1970-01-01T00:00:00.003 | true     | true     | false     | true    | true              | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.004 | true     | true     | false     | true    | true              | false    | false    | false   | true         | true    | true      |
+| 1970-01-01T00:00:00.005 | true     | false    | true      | false   | false             | false    | false    | false   | true         | false   | false     |
+| 1970-01-01T00:00:00.006 | false    | false    | false     | false   | false             | false    | true     | true    | true         | false   | false     |
+| 1970-01-01T00:00:00.007 | false    | false    | false     | false   | false             | true     | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.008 |          |          |           |         |                   |          |          |         |              |         |           |
+| 1970-01-01T00:00:00.009 | false    | true     | false     | true    | false             | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.010 | false    | false    | false     | false   | false             | false    | false    | false   |              | false   | false     |
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches_term(msg, 'error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.005 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches_term(lower(msg), 'error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches_term(lower(msg), 'kerror') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.005 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches(msg, 'Error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches(msg, 'error -retry') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches(msg, '"Connection Refused"') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.007 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches_term(msg, '中文') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.006 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches_term(msg, '中') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.006 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE NOT (matches_term(lower(msg), 'disk') AND label = 'x') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.002 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.005 |
+| 1970-01-01T00:00:00.006 |
+| 1970-01-01T00:00:00.007 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches_term(lower(msg), 'error') OR msg LIKE '%refused%' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.007 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches_term(lower(msg), 'error') AND label IS NULL ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.004 |
++-------------------------+
+
+ADMIN compact_table('ft_sem_bloom_cs');
+
++----------------------------------------+
+| ADMIN compact_table('ft_sem_bloom_cs') |
++----------------------------------------+
+| 0                                      |
++----------------------------------------+
+
+-- One compacted SST.
+SELECT ts, matches_term(msg, 'error') AS "cs_error", matches_term(lower(msg), 'error') AS "ci_error", matches_term(lower(msg), 'kerror') AS "ci_kerror", matches(msg, 'Error') AS "m_error", matches(msg, 'error -retry') AS "m_error_not_retry", matches(msg, '"Connection Refused"') AS "m_phrase", matches_term(msg, '中文') AS "han_pair", matches_term(msg, '中') AS "han_one", NOT (matches_term(lower(msg), 'disk') AND label = 'x') AS "not_and_null", matches_term(lower(msg), 'error') OR msg LIKE '%refused%' AS "or_like", matches_term(lower(msg), 'error') AND label IS NULL AS "and_label" FROM ft_sem_bloom_cs ORDER BY ts;
+
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+| ts                      | cs_error | ci_error | ci_kerror | m_error | m_error_not_retry | m_phrase | han_pair | han_one | not_and_null | or_like | and_label |
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+| 1970-01-01T00:00:00.001 | false    | true     | false     | true    | true              | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.002 | false    | false    | false     | false   | false             | false    | false    | false   | true         | false   | false     |
+| 1970-01-01T00:00:00.003 | true     | true     | false     | true    | true              | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.004 | true     | true     | false     | true    | true              | false    | false    | false   | true         | true    | true      |
+| 1970-01-01T00:00:00.005 | true     | false    | true      | false   | false             | false    | false    | false   | true         | false   | false     |
+| 1970-01-01T00:00:00.006 | false    | false    | false     | false   | false             | false    | true     | true    | true         | false   | false     |
+| 1970-01-01T00:00:00.007 | false    | false    | false     | false   | false             | true     | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.008 |          |          |           |         |                   |          |          |         |              |         |           |
+| 1970-01-01T00:00:00.009 | false    | true     | false     | true    | false             | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.010 | false    | false    | false     | false   | false             | false    | false    | false   |              | false   | false     |
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches_term(msg, 'error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.005 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches_term(lower(msg), 'error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches_term(lower(msg), 'kerror') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.005 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches(msg, 'Error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches(msg, 'error -retry') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches(msg, '"Connection Refused"') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.007 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches_term(msg, '中文') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.006 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches_term(msg, '中') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.006 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE NOT (matches_term(lower(msg), 'disk') AND label = 'x') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.002 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.005 |
+| 1970-01-01T00:00:00.006 |
+| 1970-01-01T00:00:00.007 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches_term(lower(msg), 'error') OR msg LIKE '%refused%' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.007 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_bloom_cs WHERE matches_term(lower(msg), 'error') AND label IS NULL ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.004 |
++-------------------------+
+
+DROP TABLE ft_sem_bloom_cs;
+
+Affected Rows: 0
+
+CREATE TABLE ft_sem_tantivy (
+    ts TIMESTAMP TIME INDEX,
+    msg STRING FULLTEXT INDEX WITH(analyzer = 'English', backend = 'tantivy', case_sensitive = 'false', granularity = '1'),
+    label STRING
+) WITH ('max_row_group_row_count' = '2');
+
+Affected Rows: 0
+
+INSERT INTO ft_sem_tantivy VALUES
+    (1, 'Error: disk full', 'a'),
+    (2, 'terror alert', NULL),
+    (3, '错误error日志', 'b'),
+    (4, 'İerror at boot', NULL),
+    (5, 'Kerror kelvin', 'c');
+
+Affected Rows: 5
+
+ADMIN flush_table('ft_sem_tantivy');
+
++-------------------------------------+
+| ADMIN flush_table('ft_sem_tantivy') |
++-------------------------------------+
+| 0                                   |
++-------------------------------------+
+
+INSERT INTO ft_sem_tantivy VALUES
+    (6, '中文日志', NULL),
+    (7, 'connection refused by peer', 'd'),
+    (8, NULL, NULL),
+    (9, 'ERROR retry', 'e'),
+    (10, 'disk ok', NULL);
+
+Affected Rows: 5
+
+-- One SST and a memtable.
+SELECT ts, matches_term(msg, 'error') AS "cs_error", matches_term(lower(msg), 'error') AS "ci_error", matches_term(lower(msg), 'kerror') AS "ci_kerror", matches(msg, 'Error') AS "m_error", matches(msg, 'error -retry') AS "m_error_not_retry", matches(msg, '"Connection Refused"') AS "m_phrase", matches_term(msg, '中文') AS "han_pair", matches_term(msg, '中') AS "han_one", NOT (matches_term(lower(msg), 'disk') AND label = 'x') AS "not_and_null", matches_term(lower(msg), 'error') OR msg LIKE '%refused%' AS "or_like", matches_term(lower(msg), 'error') AND label IS NULL AS "and_label" FROM ft_sem_tantivy ORDER BY ts;
+
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+| ts                      | cs_error | ci_error | ci_kerror | m_error | m_error_not_retry | m_phrase | han_pair | han_one | not_and_null | or_like | and_label |
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+| 1970-01-01T00:00:00.001 | false    | true     | false     | true    | true              | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.002 | false    | false    | false     | false   | false             | false    | false    | false   | true         | false   | false     |
+| 1970-01-01T00:00:00.003 | true     | true     | false     | true    | true              | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.004 | true     | true     | false     | true    | true              | false    | false    | false   | true         | true    | true      |
+| 1970-01-01T00:00:00.005 | true     | false    | true      | false   | false             | false    | false    | false   | true         | false   | false     |
+| 1970-01-01T00:00:00.006 | false    | false    | false     | false   | false             | false    | true     | true    | true         | false   | false     |
+| 1970-01-01T00:00:00.007 | false    | false    | false     | false   | false             | true     | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.008 |          |          |           |         |                   |          |          |         |              |         |           |
+| 1970-01-01T00:00:00.009 | false    | true     | false     | true    | false             | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.010 | false    | false    | false     | false   | false             | false    | false    | false   |              | false   | false     |
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches_term(msg, 'error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.005 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches_term(lower(msg), 'error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches_term(lower(msg), 'kerror') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.005 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches(msg, 'Error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches(msg, 'error -retry') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches(msg, '"Connection Refused"') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.007 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches_term(msg, '中文') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.006 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches_term(msg, '中') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.006 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE NOT (matches_term(lower(msg), 'disk') AND label = 'x') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.002 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.005 |
+| 1970-01-01T00:00:00.006 |
+| 1970-01-01T00:00:00.007 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches_term(lower(msg), 'error') OR msg LIKE '%refused%' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.007 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches_term(lower(msg), 'error') AND label IS NULL ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.004 |
++-------------------------+
+
+ADMIN flush_table('ft_sem_tantivy');
+
++-------------------------------------+
+| ADMIN flush_table('ft_sem_tantivy') |
++-------------------------------------+
+| 0                                   |
++-------------------------------------+
+
+-- Two SSTs.
+SELECT ts, matches_term(msg, 'error') AS "cs_error", matches_term(lower(msg), 'error') AS "ci_error", matches_term(lower(msg), 'kerror') AS "ci_kerror", matches(msg, 'Error') AS "m_error", matches(msg, 'error -retry') AS "m_error_not_retry", matches(msg, '"Connection Refused"') AS "m_phrase", matches_term(msg, '中文') AS "han_pair", matches_term(msg, '中') AS "han_one", NOT (matches_term(lower(msg), 'disk') AND label = 'x') AS "not_and_null", matches_term(lower(msg), 'error') OR msg LIKE '%refused%' AS "or_like", matches_term(lower(msg), 'error') AND label IS NULL AS "and_label" FROM ft_sem_tantivy ORDER BY ts;
+
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+| ts                      | cs_error | ci_error | ci_kerror | m_error | m_error_not_retry | m_phrase | han_pair | han_one | not_and_null | or_like | and_label |
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+| 1970-01-01T00:00:00.001 | false    | true     | false     | true    | true              | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.002 | false    | false    | false     | false   | false             | false    | false    | false   | true         | false   | false     |
+| 1970-01-01T00:00:00.003 | true     | true     | false     | true    | true              | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.004 | true     | true     | false     | true    | true              | false    | false    | false   | true         | true    | true      |
+| 1970-01-01T00:00:00.005 | true     | false    | true      | false   | false             | false    | false    | false   | true         | false   | false     |
+| 1970-01-01T00:00:00.006 | false    | false    | false     | false   | false             | false    | true     | true    | true         | false   | false     |
+| 1970-01-01T00:00:00.007 | false    | false    | false     | false   | false             | true     | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.008 |          |          |           |         |                   |          |          |         |              |         |           |
+| 1970-01-01T00:00:00.009 | false    | true     | false     | true    | false             | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.010 | false    | false    | false     | false   | false             | false    | false    | false   |              | false   | false     |
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches_term(msg, 'error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.005 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches_term(lower(msg), 'error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches_term(lower(msg), 'kerror') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.005 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches(msg, 'Error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches(msg, 'error -retry') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches(msg, '"Connection Refused"') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.007 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches_term(msg, '中文') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.006 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches_term(msg, '中') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.006 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE NOT (matches_term(lower(msg), 'disk') AND label = 'x') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.002 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.005 |
+| 1970-01-01T00:00:00.006 |
+| 1970-01-01T00:00:00.007 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches_term(lower(msg), 'error') OR msg LIKE '%refused%' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.007 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches_term(lower(msg), 'error') AND label IS NULL ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.004 |
++-------------------------+
+
+ADMIN compact_table('ft_sem_tantivy');
+
++---------------------------------------+
+| ADMIN compact_table('ft_sem_tantivy') |
++---------------------------------------+
+| 0                                     |
++---------------------------------------+
+
+-- One compacted SST.
+SELECT ts, matches_term(msg, 'error') AS "cs_error", matches_term(lower(msg), 'error') AS "ci_error", matches_term(lower(msg), 'kerror') AS "ci_kerror", matches(msg, 'Error') AS "m_error", matches(msg, 'error -retry') AS "m_error_not_retry", matches(msg, '"Connection Refused"') AS "m_phrase", matches_term(msg, '中文') AS "han_pair", matches_term(msg, '中') AS "han_one", NOT (matches_term(lower(msg), 'disk') AND label = 'x') AS "not_and_null", matches_term(lower(msg), 'error') OR msg LIKE '%refused%' AS "or_like", matches_term(lower(msg), 'error') AND label IS NULL AS "and_label" FROM ft_sem_tantivy ORDER BY ts;
+
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+| ts                      | cs_error | ci_error | ci_kerror | m_error | m_error_not_retry | m_phrase | han_pair | han_one | not_and_null | or_like | and_label |
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+| 1970-01-01T00:00:00.001 | false    | true     | false     | true    | true              | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.002 | false    | false    | false     | false   | false             | false    | false    | false   | true         | false   | false     |
+| 1970-01-01T00:00:00.003 | true     | true     | false     | true    | true              | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.004 | true     | true     | false     | true    | true              | false    | false    | false   | true         | true    | true      |
+| 1970-01-01T00:00:00.005 | true     | false    | true      | false   | false             | false    | false    | false   | true         | false   | false     |
+| 1970-01-01T00:00:00.006 | false    | false    | false     | false   | false             | false    | true     | true    | true         | false   | false     |
+| 1970-01-01T00:00:00.007 | false    | false    | false     | false   | false             | true     | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.008 |          |          |           |         |                   |          |          |         |              |         |           |
+| 1970-01-01T00:00:00.009 | false    | true     | false     | true    | false             | false    | false    | false   | true         | true    | false     |
+| 1970-01-01T00:00:00.010 | false    | false    | false     | false   | false             | false    | false    | false   |              | false   | false     |
++-------------------------+----------+----------+-----------+---------+-------------------+----------+----------+---------+--------------+---------+-----------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches_term(msg, 'error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.005 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches_term(lower(msg), 'error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches_term(lower(msg), 'kerror') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.005 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches(msg, 'Error') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches(msg, 'error -retry') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches(msg, '"Connection Refused"') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.007 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches_term(msg, '中文') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.006 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches_term(msg, '中') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.006 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE NOT (matches_term(lower(msg), 'disk') AND label = 'x') ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.002 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.005 |
+| 1970-01-01T00:00:00.006 |
+| 1970-01-01T00:00:00.007 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches_term(lower(msg), 'error') OR msg LIKE '%refused%' ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.001 |
+| 1970-01-01T00:00:00.003 |
+| 1970-01-01T00:00:00.004 |
+| 1970-01-01T00:00:00.007 |
+| 1970-01-01T00:00:00.009 |
++-------------------------+
+
+SELECT ts FROM ft_sem_tantivy WHERE matches_term(lower(msg), 'error') AND label IS NULL ORDER BY ts;
+
++-------------------------+
+| ts                      |
++-------------------------+
+| 1970-01-01T00:00:00.004 |
++-------------------------+
+
+DROP TABLE ft_sem_tantivy;
+
+Affected Rows: 0
+

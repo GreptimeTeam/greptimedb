@@ -21,6 +21,7 @@ use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use common_telemetry::{debug, info, warn};
 use snafu::{OptionExt, ResultExt};
@@ -39,6 +40,7 @@ use crate::manifest::action::{
     WalRecoveryEdit,
 };
 use crate::memtable::MemtableBuilderProvider;
+use crate::metrics::{EDIT_STAGE_ELAPSED, NARTHEX_INGEST_PAIRS};
 use crate::region::opener::{sanitize_region_options, version_builder_from_manifest_fields};
 use crate::region::options::RegionOptions;
 use crate::region::version::VersionControlRef;
@@ -101,20 +103,30 @@ impl RegionEditQueue {
     }
 
     fn dequeue(&mut self) -> Option<RegionEditRequest> {
-        fn mergeable_edit_kind(request: &RegionEditRequest) -> Option<RegionEditKind> {
+        // Generic raw additions share a sequence. Paired Narthex ingests
+        // preserve one sequence per original request, even in a single edit.
+        fn merge_key(request: &RegionEditRequest) -> Option<(RegionEditKind, bool)> {
             let edit = &request.edit;
-            // Only the `RegionEdit`:
-            // 1. contains the "raw" (file without a sequence) files to add,
-            // 2. and no `committed_sequence`,
-            // 3. and all other fields are empty,
-            // can it be merged.
-            //
-            // However, merging them means they will all share a same sequence, and if there are
-            // overlapping data in the files, the dedup is uncertain. This is a caution that must
-            // be noticed for editing region.
+            let paired = !edit.series_indexes_to_add.is_empty();
+            if paired {
+                let ([sample], [index]) = (
+                    edit.files_to_add.as_slice(),
+                    edit.series_indexes_to_add.as_slice(),
+                ) else {
+                    return None;
+                };
+                if !matches!(request.kind, RegionEditKind::Ingest { .. })
+                    || !matches!(sample.format, file::FileFormat::NarthexSamples(_))
+                    || !matches!(index.format, file::FileFormat::NarthexSeriesIndex(_))
+                    || !file::is_supported_level(sample.level)
+                    || !sample.valid_inventory()
+                    || !index.valid_inventory()
+                {
+                    return None;
+                }
+            }
             (edit.files_to_add.iter().all(|f| f.sequence.is_none())
                 && edit.files_to_remove.is_empty()
-                && edit.series_indexes_to_add.is_empty()
                 && edit.series_indexes_to_remove.is_empty()
                 && edit.timestamp_ms.is_none()
                 && edit.compaction_time_window.is_none()
@@ -122,20 +134,27 @@ impl RegionEditQueue {
                 && edit.flushed_sequence.is_none()
                 && edit.committed_sequence.is_none()
                 && edit.wal_recovery == WalRecoveryEdit::default())
-            .then_some(request.kind)
+            .then_some((request.kind, paired))
         }
 
         let mut merged = self.requests.pop_front()?;
-        let Some(kind) = mergeable_edit_kind(&merged) else {
+        let queue_time = EDIT_STAGE_ELAPSED.with_label_values(&["region_queue"]);
+        queue_time.observe(merged.stage_started.elapsed().as_secs_f64());
+        let Some(key) = merge_key(&merged) else {
             return Some(merged);
         };
 
-        // Merged edits share their kind (including the ingestion version) and staging binding.
         while let Some(request) = self.requests.pop_front_if(|request| {
-            mergeable_edit_kind(request) == Some(kind)
+            merge_key(request) == Some(key)
                 && request.staging_partition_expr == merged.staging_partition_expr
+                && request.preload_sst_cache == merged.preload_sst_cache
         }) {
+            queue_time.observe(request.stage_started.elapsed().as_secs_f64());
             merged.edit.files_to_add.extend(request.edit.files_to_add);
+            merged
+                .edit
+                .series_indexes_to_add
+                .extend(request.edit.series_indexes_to_add);
             merged.waiters.merge(request.waiters);
         }
         debug!(
@@ -356,8 +375,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// binding. Queued edits bypass this admission check.
     pub(crate) fn handle_incoming_region_edit(
         &mut self,
-        request: RegionEditRequest,
+        mut request: RegionEditRequest,
     ) -> RegionEditDispatch {
+        EDIT_STAGE_ELAPSED
+            .with_label_values(&["worker_queue"])
+            .observe(request.stage_started.elapsed().as_secs_f64());
+        request.stage_started = Instant::now();
         let region_id = request.region_id;
         if Self::is_edit_without_staging_binding(&request)
             && self.has_pending_enter_staging(region_id)
@@ -367,11 +390,15 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 .reply_with(|| RegionBusySnafu { region_id }.fail());
             return RegionEditDispatch::Rejected;
         }
-        self.handle_region_edit(request)
+        self.handle_region_edit(request, false)
     }
 
     /// Executes an admitted edit and reports whether the queue can continue draining.
-    fn handle_region_edit(&mut self, request: RegionEditRequest) -> RegionEditDispatch {
+    fn handle_region_edit(
+        &mut self,
+        request: RegionEditRequest,
+        queued: bool,
+    ) -> RegionEditDispatch {
         let region_id = request.region_id;
         let Some(region) = self.regions.get_region(region_id) else {
             request
@@ -437,7 +464,16 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return RegionEditDispatch::Rejected;
         }
 
+        if !queued {
+            EDIT_STAGE_ELAPSED
+                .with_label_values(&["region_queue"])
+                .observe(0.0);
+        }
+        let prepare = EDIT_STAGE_ELAPSED
+            .with_label_values(&["prepare"])
+            .start_timer();
         let RegionEditRequest {
+            stage_started: _,
             region_id: _,
             kind,
             mut edit,
@@ -476,10 +512,15 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             region.version_control.update_last_sequence(sequence);
         }
 
+        drop(prepare);
+        let scheduled = Instant::now();
         let request_sender = self.sender.clone();
         // Now the region is in editing state.
         // Updates manifest in background.
         common_runtime::spawn_global(async move {
+            EDIT_STAGE_ELAPSED
+                .with_label_values(&["task_wait"])
+                .observe(scheduled.elapsed().as_secs_f64());
             let result = edit_region(&region, &mut edit, is_staging)
                 .await
                 .map(|()| {
@@ -489,12 +530,19 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                             .ingested_parquet_bytes
                             .fetch_add(ingested_bytes, Ordering::Relaxed);
                     }
+                    if matches!(kind, RegionEditKind::Ingest { .. })
+                        && !edit.series_indexes_to_add.is_empty()
+                        && edit.series_indexes_to_add.len() == edit.files_to_add.len()
+                    {
+                        NARTHEX_INGEST_PAIRS.observe(edit.files_to_add.len() as f64);
+                    }
                     RegionEditOutcome::Written
                 })
                 .map_err(Arc::new);
             let notify = WorkerRequest::Background {
                 region_id,
                 notify: BackgroundNotify::RegionEdit(RegionEditResult {
+                    published_at: Some(Instant::now()),
                     region_id,
                     origin: region,
                     waiters,
@@ -523,6 +571,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
     /// Handles region edit result.
     pub(crate) async fn handle_region_edit_result(&mut self, edit_result: RegionEditResult) {
+        let apply = edit_result.published_at.map(|at| {
+            EDIT_STAGE_ELAPSED
+                .with_label_values(&["notify_queue"])
+                .observe(at.elapsed().as_secs_f64());
+            EDIT_STAGE_ELAPSED
+                .with_label_values(&["apply"])
+                .start_timer()
+        });
         let region = match self.regions.get_region(edit_result.region_id) {
             Some(region) => region,
             None => {
@@ -623,6 +679,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             need_compaction
         };
 
+        drop(apply);
         edit_result
             .waiters
             .reply_with(|| match &edit_result.result {
@@ -793,7 +850,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             };
             // Synchronously completed or rejected edits produce no completion notification. Keep draining them so neither
             // the next edit nor the staging boundary is stranded. Execution bypasses admission.
-            match self.handle_region_edit(request) {
+            match self.handle_region_edit(request, true) {
                 RegionEditDispatch::Started | RegionEditDispatch::Queued => return,
                 RegionEditDispatch::Completed | RegionEditDispatch::Rejected => continue,
             }
@@ -1055,6 +1112,54 @@ fn prepare_region_edit(
         for index in &mut edit.series_indexes_to_add {
             index.make_mut().partition_expr = ingest_scope.clone();
         }
+    }
+    // A grouped ingest has just one shared index. Only the FIFO coalescer
+    // produces multiple indexes, in the same order as the sample files.
+    if is_ingest && edit.series_indexes_to_add.len() > 1 {
+        snafu::ensure!(
+            edit.files_to_add.len() == edit.series_indexes_to_add.len(),
+            crate::error::InvalidRequestSnafu {
+                region_id,
+                reason: "Unpaired Narthex ingest"
+            }
+        );
+        let mut seen = HashSet::new();
+        let mut last = current.last_sequence;
+        let mut bytes = 0u64;
+        let samples = std::mem::take(&mut edit.files_to_add);
+        let indexes = std::mem::take(&mut edit.series_indexes_to_add);
+        for (mut sample, index) in samples.into_iter().zip(indexes) {
+            // A retry must not reinstall an old index after Series maintenance.
+            if !seen.insert(sample.file_id())
+                || current.version.ssts.levels().iter().any(|level| {
+                    level
+                        .files
+                        .get(&sample.file_id)
+                        .is_some_and(|f| f.file_id() == sample.file_id())
+                })
+            {
+                continue;
+            }
+            last = last
+                .checked_add(1)
+                .context(crate::error::InvalidRequestSnafu {
+                    region_id,
+                    reason: "Region sequence exhausted",
+                })?;
+            let file = sample.make_mut();
+            file.partition_expr = ingest_scope.clone();
+            file.row_sequence_provenance = None;
+            file.sequence = NonZeroU64::new(last);
+            file.preserve_row_sequence = false;
+            file.dedup_marker_trusted = false;
+            bytes = bytes.saturating_add(file.file_size);
+            edit.files_to_add.push(sample);
+            edit.series_indexes_to_add.push(index);
+        }
+        if last != current.last_sequence {
+            edit.committed_sequence = Some(last);
+        }
+        return Ok(bytes);
     }
     // Single-file edits need no allocation for duplicate detection.
     let single_file = edit.files_to_add.len() == 1;

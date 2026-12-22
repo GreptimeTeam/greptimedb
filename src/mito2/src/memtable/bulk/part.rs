@@ -569,6 +569,11 @@ impl UnorderedPart {
         }))
     }
 
+    /// Returns the buffered parts in push order.
+    pub(crate) fn parts(&self) -> &[BulkPart] {
+        &self.parts
+    }
+
     /// Clears all parts from this collection.
     pub fn clear(&mut self) {
         self.parts.clear();
@@ -2288,7 +2293,6 @@ impl MultiBulkPart {
 pub(crate) fn bulk_primary_keys(
     batch: &RecordBatch,
 ) -> Option<crate::memtable::BoxedPrimaryKeyIterator> {
-    use datatypes::arrow::array::BinaryArray;
     let column = batch.column_by_name(store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME)?;
     let (values, indices) =
         if let Some(dictionary) = column.as_any().downcast_ref::<PrimaryKeyArray>() {
