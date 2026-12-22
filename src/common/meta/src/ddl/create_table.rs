@@ -126,7 +126,9 @@ impl CreateTableProcedure {
                 .options
                 .extra_options
                 .remove(METRIC_INTERNAL_KLL_KEY);
-            if task.table_info.is_physical_table() && !*DISABLE_METRIC_INTERNAL_KLL {
+            if task.table_info.meta.options.is_narthex_physical_table()
+                && !*DISABLE_METRIC_INTERNAL_KLL
+            {
                 task.create_table
                     .table_options
                     .insert(METRIC_INTERNAL_KLL_KEY.into(), String::new());

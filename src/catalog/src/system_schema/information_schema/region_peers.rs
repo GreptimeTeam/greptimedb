@@ -16,6 +16,9 @@ use core::pin::pin;
 use std::sync::{Arc, Weak};
 
 use arrow_schema::SchemaRef as ArrowSchemaRef;
+pub use catalog_api::information_schema::region_peers::{
+    IS_LEADER, PEER_ID, REGION_ID, TABLE_CATALOG, TABLE_NAME, TABLE_SCHEMA,
+};
 use common_catalog::consts::INFORMATION_SCHEMA_REGION_PEERS_TABLE_ID;
 use common_error::ext::BoxedError;
 use common_meta::rpc::router::RegionRoute;
@@ -46,13 +49,7 @@ use crate::system_schema::information_schema::{
     InformationSchemaTableScope, InformationTable, Predicates, REGION_PEERS,
 };
 
-pub const TABLE_CATALOG: &str = "table_catalog";
-pub const TABLE_SCHEMA: &str = "table_schema";
-pub const TABLE_NAME: &str = "table_name";
-pub const REGION_ID: &str = "region_id";
-pub const PEER_ID: &str = "peer_id";
 const PEER_ADDR: &str = "peer_addr";
-pub const IS_LEADER: &str = "is_leader";
 const STATUS: &str = "status";
 const DOWN_SECONDS: &str = "down_seconds";
 const INIT_CAPACITY: usize = 42;
@@ -109,7 +106,7 @@ impl InformationSchemaRegionPeers {
 
 impl InformationTable for InformationSchemaRegionPeers {
     fn scope(&self) -> InformationSchemaTableScope {
-        InformationSchemaTableScope::Catalog
+        InformationSchemaTableScope::Global
     }
 }
 

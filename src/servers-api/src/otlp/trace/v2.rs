@@ -14,9 +14,8 @@
 
 use api::v1::value::ValueData;
 use api::v1::{ColumnDataType, ColumnSchema, RowInsertRequests, SemanticType};
-use snafu::ensure;
 
-use crate::error::{Result, TimestampOverflowSnafu};
+use crate::error::Result;
 use crate::otlp::trace::span::TraceSpan;
 use crate::otlp::trace::v1::{FixedTraceColumnIndexes, span_duration_nano};
 use crate::otlp::trace::{
@@ -96,37 +95,21 @@ fn write_span_to_row(
     span: &TraceSpan,
     columns: &V2TraceColumnIndexes,
 ) -> Result<()> {
-    ensure!(
-        span.start_in_nanosecond <= i64::MAX as u64,
-        TimestampOverflowSnafu {
-            error: "`span.start_in_nanosecond`",
-        }
-    );
-    ensure!(
-        span.end_in_nanosecond <= i64::MAX as u64,
-        TimestampOverflowSnafu {
-            error: "`span.end_in_nanosecond`",
-        }
-    );
+    let (start, end) = span.timestamps_nano()?;
     let mut row = writer.alloc_one_row();
 
-    let duration = span_duration_nano(span);
     for (index, value) in [
         (
             columns.span.timestamp,
-            Some(ValueData::TimestampNanosecondValue(
-                span.start_in_nanosecond as i64,
-            )),
+            Some(ValueData::TimestampNanosecondValue(start)),
         ),
         (
             columns.span.timestamp_end,
-            Some(ValueData::TimestampNanosecondValue(
-                span.end_in_nanosecond as i64,
-            )),
+            Some(ValueData::TimestampNanosecondValue(end)),
         ),
         (
             columns.span.duration_nano,
-            Some(ValueData::I64Value(duration)),
+            Some(ValueData::I64Value(span_duration_nano(start, end))),
         ),
         (
             columns.span.parent_span_id,

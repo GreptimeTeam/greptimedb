@@ -81,13 +81,14 @@ pub fn build_aux_table_requests(
 }
 
 pub fn write_span_to_row(writer: &mut TableData, span: TraceSpan) -> Result<()> {
+    let (start, end) = span.timestamps_nano()?;
     let mut row = writer.alloc_one_row();
 
     // write ts
     row_writer::write_ts_to_nanos(
         writer,
         TIMESTAMP_COLUMN,
-        Some(span.start_in_nanosecond as i64),
+        Some(start),
         Precision::Nanosecond,
         &mut row,
     )?;
@@ -97,9 +98,7 @@ pub fn write_span_to_row(writer: &mut TableData, span: TraceSpan) -> Result<()> 
         make_column_data(
             TIMESTAMP_END_COLUMN,
             ColumnDataType::TimestampNanosecond,
-            Some(ValueData::TimestampNanosecondValue(
-                span.end_in_nanosecond as i64,
-            )),
+            Some(ValueData::TimestampNanosecondValue(end)),
         ),
         // v0 stays UInt64: the signed->unsigned coercion only runs on the v1 path, so
         // a signed column would break writes into existing v0 tables.
@@ -273,6 +272,21 @@ mod tests {
         assert_eq!(schema[idx].datatype, ColumnDataType::Uint64 as i32);
         assert_eq!(rows[0].values[idx].value_data, Some(ValueData::U64Value(1)));
         assert_eq!(rows[1].values[idx].value_data, Some(ValueData::U64Value(0)));
+    }
+
+    #[test]
+    fn test_span_timestamp_above_i64_max_is_rejected() {
+        for (start, end) in [(0, u64::MAX), (i64::MAX as u64 + 1, i64::MAX as u64 + 2)] {
+            let mut span = make_span("svc", "trace", "span");
+            span.start_in_nanosecond = start;
+            span.end_in_nanosecond = end;
+
+            let result = build_trace_table_data(&[span]);
+            assert!(
+                matches!(result, Err(crate::error::Error::TimestampOverflow { .. })),
+                "start={start}, end={end}"
+            );
+        }
     }
 
     #[test]
