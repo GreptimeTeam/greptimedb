@@ -189,47 +189,26 @@ impl JsonArray<'_> {
                 builder.try_push_value_ref(&value.as_value_ref())
             }
         };
-        if !is_v2 {
+        if is_v2 {
+            self.visit_json2_rows(append)?;
+        } else {
             for i in 0..self.inner.len() {
                 append(self.try_get_value(i)?)?;
             }
-            return Ok(builder.try_build()?.to_arrow_array());
         }
-
-        let fixed = target_layout.max_auto_expanded_paths() == Some(0)
-            && target_layout
-                .type_hints()
-                .starts_with(logical_settings.type_hints());
-        let reused = self.visit_json2_rows(fixed.then_some(&target), append)?;
-        let result = builder.try_build()?.to_arrow_array();
-        if reused.is_empty() {
-            return Ok(result);
-        }
-        let root = result.as_struct();
-        let mut columns = root.columns().to_vec();
-        for (index, column) in reused {
-            columns[index] = column;
-        }
-        Ok(Arc::new(
-            StructArray::try_new(root.fields().clone(), columns, root.nulls().cloned())
-                .context(ArrowComputeSnafu)?,
-        ))
+        Ok(builder.try_build()?.to_arrow_array())
     }
 
     fn json2_values(&self) -> Result<Vec<Value>> {
         let mut values = Vec::with_capacity(self.inner.len());
-        self.visit_json2_rows(None, |value| {
+        self.visit_json2_rows(|value| {
             values.push(value);
             Ok(())
         })?;
         Ok(values)
     }
 
-    fn visit_json2_rows(
-        &self,
-        target: Option<&DataType>,
-        mut visit: impl FnMut(Value) -> Result<()>,
-    ) -> Result<Vec<(usize, ArrayRef)>> {
+    fn visit_json2_rows(&self, mut visit: impl FnMut(Value) -> Result<()>) -> Result<()> {
         let structs = self.inner.as_struct_opt().context(AlignJsonArraySnafu {
             reason: "JSON2 layout v2 root array must be a struct",
         })?;
@@ -239,18 +218,6 @@ impl JsonArray<'_> {
         } else {
             vec![None; structs.len()]
         };
-        let mut reused = Vec::new();
-        let mut decode = Vec::new();
-        for (child, column) in structs.fields().iter().zip(structs.columns()) {
-            if child.name() == JSON2_REMAINDER_FIELD_NAME {
-                continue;
-            }
-            if let Some(reuse) = reusable_column(target, child.name(), column, &remainders)? {
-                reused.push(reuse);
-            } else {
-                decode.push((child, column));
-            }
-        }
         let mut path = Vec::new();
 
         for (i, remainder) in remainders.iter_mut().enumerate() {
@@ -270,7 +237,10 @@ impl JsonArray<'_> {
                 }
             };
 
-            for &(child, column) in &decode {
+            for (child, column) in structs.fields().iter().zip(structs.columns()) {
+                if child.name() == JSON2_REMAINDER_FIELD_NAME {
+                    continue;
+                }
                 let mut value = JsonArray::from(column).try_get_value(i)?;
                 // Arrow child nulls cannot distinguish a missing path from an explicit JSON
                 // null. Builders preserve explicit null presence in the remainder, so nulls
@@ -284,7 +254,7 @@ impl JsonArray<'_> {
             visit(Value::Object(object))?;
         }
 
-        Ok(reused)
+        Ok(())
     }
 
     /// Projects this JSON array to `target` for query evaluation.
@@ -354,40 +324,6 @@ impl JsonArray<'_> {
             .collect::<Result<Vec<_>>>()?;
         project_json_values(values, to_type)
     }
-}
-
-// Preserve shared string payloads when another branch changes layout. A JSON null
-// marker in the remainder is safe only if the corresponding explicit value is null.
-fn reusable_column(
-    target: Option<&DataType>,
-    name: &str,
-    column: &ArrayRef,
-    remainders: &[Option<Value>],
-) -> Result<Option<(usize, ArrayRef)>> {
-    let Some(DataType::Struct(fields)) = target else {
-        return Ok(None);
-    };
-    let Some((index, field)) = fields.find(name) else {
-        return Ok(None);
-    };
-    let source = column.data_type();
-    let target = field.data_type();
-    if source != target && json2_string_type(source, &DataType::Utf8View).as_ref() != Some(target) {
-        return Ok(None);
-    }
-    for (i, row) in remainders.iter().enumerate() {
-        if let Some(value) = row.as_ref().and_then(|v| v.get(name))
-            && !(value.is_null() && column.is_null(i))
-        {
-            return Ok(None);
-        }
-    }
-    let column = if source == target {
-        column.clone()
-    } else {
-        cast(column.as_ref(), target).context(ArrowComputeSnafu)?
-    };
-    Ok(Some((index, column)))
 }
 
 fn merge_explicit_value(

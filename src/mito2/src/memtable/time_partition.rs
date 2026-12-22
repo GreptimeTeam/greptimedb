@@ -193,6 +193,7 @@ pub fn filter_record_batch(part: &BulkPart, min: i64, max: i64) -> Result<Option
         sequence: part.sequence,
         min_sequence: part.min_sequence,
         timestamp_index: part.timestamp_index,
+        partition_charges: part.partition_charges.clone(),
         raw_data: None,
     }))
 }
@@ -315,7 +316,7 @@ impl TimePartitions {
     }
 
     /// Writes a bulk part without converting.
-    fn write_bulk_inner(&self, part: BulkPart) -> Result<()> {
+    fn write_bulk_inner(&self, mut part: BulkPart) -> Result<()> {
         let time_type = self
             .metadata
             .time_index_column()
@@ -338,6 +339,9 @@ impl TimePartitions {
             return matching_parts[0].write_record_batch(part);
         }
 
+        if matching_parts.len() + missing_parts.len() > 1 {
+            part.partition_charges = Some(Default::default());
+        }
         for matching in matching_parts {
             matching.write_record_batch_partial(&part)?
         }
@@ -1280,6 +1284,7 @@ mod tests {
             sequence,
             min_sequence: sequence,
             timestamp_index: 0,
+            partition_charges: None,
             raw_data: None,
         }
     }
@@ -1419,6 +1424,7 @@ mod tests {
             sequence: 0,
             min_sequence: 0,
             timestamp_index: 0,
+            partition_charges: None,
             raw_data: None,
         };
 

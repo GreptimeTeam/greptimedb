@@ -59,6 +59,7 @@ fn random_array(num: usize) -> BulkPart {
         sequence: 0,
         min_sequence: 0,
         timestamp_index: 0,
+        partition_charges: None,
         raw_data: None,
     }
 }
@@ -93,6 +94,7 @@ fn filter_arrow_impl(part: &BulkPart, min: i64, max: i64) -> Option<BulkPart> {
         sequence: 0,
         min_sequence: 0,
         timestamp_index: part.timestamp_index,
+        partition_charges: None,
         raw_data: None,
     })
 }

@@ -640,6 +640,7 @@ impl AllocTracker {
         MemoryCharge {
             tracker: self.clone(),
             bytes,
+            shared: Vec::new(),
         }
     }
 
@@ -691,11 +692,19 @@ impl Drop for AllocTracker {
 pub(crate) struct MemoryCharge {
     tracker: Arc<AllocTracker>,
     bytes: usize,
+    // Allocation address and its charge, held until the last fragment or reader drops.
+    shared: Vec<(usize, Arc<MemoryCharge>)>,
 }
 
 impl MemoryCharge {
     pub(crate) fn bytes(&self) -> usize {
+        // Readers clone the outer charge. Only fragments share the inner charges.
         self.bytes
+            + self
+                .shared
+                .iter()
+                .map(|(_, c)| c.bytes.div_ceil(Arc::strong_count(c)))
+                .sum::<usize>()
     }
 }
 

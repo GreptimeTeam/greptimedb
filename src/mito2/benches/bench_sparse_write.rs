@@ -216,6 +216,7 @@ fn build_bulk(keys: &[Vec<u8>], dictionary: bool) -> BulkPart {
         sequence: 1,
         min_sequence: 1,
         timestamp_index: 1,
+        partition_charges: None,
         raw_data: None,
     }
 }
