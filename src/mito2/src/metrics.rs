@@ -69,6 +69,19 @@ lazy_static! {
         )
         .unwrap();
 
+    /// Queue timings are per request. Publication and apply timings are per edit.
+    pub static ref EDIT_STAGE_ELAPSED: HistogramVec = register_histogram_vec!(
+        "greptime_mito_region_edit_stage_elapsed_seconds",
+        "Direct Region edit elapsed seconds by stage",
+        &[STAGE_LABEL],
+        exponential_buckets(0.00001, 2.0, 25).unwrap(),
+    ).unwrap();
+    pub static ref NARTHEX_INGEST_PAIRS: Histogram = register_histogram!(
+        "greptime_mito_narthex_ingest_pairs",
+        "New samples and series pairs per successful manifest publication",
+        exponential_buckets(1.0, 2.0, 8).unwrap(),
+    ).unwrap();
+
     /// Close-time WAL releases that the log store failed to admit.
     pub static ref WAL_RELEASE_ADMISSION_FAILURE_TOTAL: IntCounter = register_int_counter!(
         "greptime_mito_wal_release_admission_failure_total",

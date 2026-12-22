@@ -1724,6 +1724,7 @@ async fn publish_series_index_edit(
         waiters: Waiters::one(tx),
         is_staging: false,
         preload_sst_cache: false,
+        published_at: None,
         update_region_state: false,
     });
     worker
