@@ -32,6 +32,7 @@ use datafusion::functions_aggregate::array_agg::array_agg_udaf;
 use datafusion::functions_aggregate::average::avg_udaf;
 use datafusion::functions_aggregate::count::count_udaf;
 use datafusion::functions_aggregate::nth_value::nth_value_udaf;
+use datafusion::functions_aggregate::percentile_cont::percentile_cont_udaf;
 use datafusion::functions_aggregate::sum::sum_udaf;
 use datafusion::optimizer::AnalyzerRule;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercion;
@@ -259,6 +260,42 @@ fn dummy_table_scan_with_ts() -> LogicalPlan {
             .build()
             .unwrap(),
     )
+}
+
+fn percentile_table_scan(schema: SchemaRef, batch: Option<RecordBatch>) -> LogicalPlan {
+    let table_provider = Arc::new(DummyTableProvider::new(schema, batch));
+    let table_source = DefaultTableSource::new(table_provider);
+    LogicalPlan::TableScan(
+        TableScanBuilder::new(TableReference::bare("TestTable"), Arc::new(table_source))
+            .with_projection(None)
+            .with_filters(vec![])
+            .with_fetch(None)
+            .build()
+            .unwrap(),
+    )
+}
+
+fn percentile_cont_agg(
+    value: Expr,
+    percentile: Expr,
+    distinct: bool,
+    filter: Option<Box<Expr>>,
+    order_by: Vec<SortExpr>,
+) -> Expr {
+    Expr::AggregateFunction(AggregateFunction::new_udf(
+        percentile_cont_udaf(),
+        vec![value, percentile],
+        distinct,
+        filter,
+        order_by,
+        None,
+    ))
+}
+
+fn split_percentile_cont_plan(schema: SchemaRef, aggr_exprs: Vec<Expr>) -> StepAggrPlan {
+    let scan = percentile_table_scan(schema, None);
+    let aggr = Aggregate::try_new(Arc::new(scan), vec![], aggr_exprs).unwrap();
+    StateMergeHelper::split_aggr_node(aggr).unwrap()
 }
 
 fn create_avg_state_groups_accumulator() -> Box<dyn GroupsAccumulator> {
@@ -1518,4 +1555,264 @@ fn test_hard_ordered_aggr_not_steppable() {
         approx_percentile_cont_udaf(),
         vec![number, lit(0.5f64)]
     )]));
+}
+
+#[tokio::test]
+async fn test_split_shares_percentile_cont_state_across_percentiles() {
+    let ctx = SessionContext::new();
+    let schema: SchemaRef = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+        "number",
+        DataType::Float64,
+        true,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Float64Array::from(vec![
+            Some(1.0),
+            Some(2.0),
+            None,
+            Some(3.0),
+            Some(4.0),
+        ])) as ArrayRef],
+    )
+    .unwrap();
+
+    let number = || Expr::Column(Column::new_unqualified("number"));
+    let plan = LogicalPlan::Aggregate(
+        Aggregate::try_new(
+            Arc::new(percentile_table_scan(schema, Some(batch))),
+            vec![],
+            vec![
+                percentile_cont_agg(number(), lit(0.25f64), false, None, vec![]),
+                percentile_cont_agg(number(), lit(0.75f64), false, None, vec![]),
+            ],
+        )
+        .unwrap(),
+    );
+
+    let phy_unsplit = ctx.state().create_physical_plan(&plan).await.unwrap();
+    let unsplit = execute_phy_plan(&phy_unsplit).await.unwrap();
+    assert_eq!(unsplit.len(), 1);
+    assert_eq!(unsplit[0].num_columns(), 2);
+    assert_eq!(unsplit[0].num_rows(), 1);
+
+    let LogicalPlan::Aggregate(aggr) = plan else {
+        panic!("expected aggregate plan");
+    };
+    let split = StateMergeHelper::split_aggr_node(aggr).unwrap();
+
+    let LogicalPlan::Aggregate(lower) = &split.lower_state else {
+        panic!("expected lower aggregate plan");
+    };
+    assert_eq!(lower.aggr_expr.len(), 1, "{}", split.lower_state);
+    let state_func = get_aggr_func(&lower.aggr_expr[0]).unwrap();
+    assert_eq!(state_func.func.name(), "__percentile_cont_state");
+    let state_col = split
+        .lower_state
+        .schema()
+        .as_arrow()
+        .field(0)
+        .name()
+        .clone();
+
+    let LogicalPlan::Aggregate(upper) = &split.upper_merge else {
+        panic!("expected upper aggregate plan");
+    };
+    assert_eq!(upper.aggr_expr.len(), 2);
+    let mut merge_wrappers = Vec::new();
+    for expr in &upper.aggr_expr {
+        let aggr = get_aggr_func(expr).unwrap();
+        assert_eq!(aggr.params.args.len(), 1);
+        let Expr::Column(column) = &aggr.params.args[0] else {
+            panic!("upper merge must reference the shared state column: {expr}");
+        };
+        assert_eq!(&column.name, &state_col);
+        let wrapper = aggr
+            .func
+            .inner()
+            .downcast_ref::<MergeWrapper>()
+            .expect("upper merge must use MergeWrapper");
+        merge_wrappers.push(wrapper);
+    }
+    assert_ne!(merge_wrappers[0].name(), merge_wrappers[1].name());
+    assert_ne!(merge_wrappers[0], merge_wrappers[1]);
+
+    let phy_split = ctx
+        .state()
+        .create_physical_plan(&split.upper_merge)
+        .await
+        .unwrap();
+    let split_batches = execute_phy_plan(&phy_split).await.unwrap();
+    assert_eq!(split_batches.len(), 1);
+    assert_eq!(split_batches[0].num_columns(), 2);
+    assert_eq!(split_batches[0].num_rows(), 1);
+    assert_eq!(split_batches[0].column(0), unsplit[0].column(0));
+    assert_eq!(split_batches[0].column(1), unsplit[0].column(1));
+    assert_eq!(
+        split_batches[0]
+            .column(0)
+            .as_primitive::<Float64Type>()
+            .value(0),
+        1.75
+    );
+    assert_eq!(
+        split_batches[0]
+            .column(1)
+            .as_primitive::<Float64Type>()
+            .value(0),
+        3.25
+    );
+}
+
+#[test]
+fn test_percentile_cont_state_does_not_depend_on_percentile() {
+    let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+        "number",
+        DataType::Float64,
+        true,
+    )]));
+    let input: ArrayRef = Arc::new(Float64Array::from(vec![
+        Some(1.0),
+        Some(2.0),
+        None,
+        Some(3.0),
+        Some(4.0),
+    ]));
+    let state_for = |percentile: f64| {
+        let wrapper = StateWrapper::new((*percentile_cont_udaf()).clone()).unwrap();
+        let exprs = vec![col("number", &schema).unwrap(), physical_lit(percentile)];
+        let expr_fields = exprs
+            .iter()
+            .map(|expr| expr.return_field(&schema).unwrap())
+            .collect::<Vec<_>>();
+        let return_field = Arc::new(Field::new(
+            format!("__percentile_cont_state(number,{percentile})"),
+            wrapper
+                .return_type(&[DataType::Float64, DataType::Float64])
+                .unwrap(),
+            true,
+        ));
+        let acc_args = AccumulatorArgs {
+            return_field,
+            schema: &schema,
+            ignore_nulls: false,
+            order_bys: &[],
+            is_reversed: false,
+            name: "__percentile_cont_state(number)",
+            is_distinct: false,
+            exprs: &exprs,
+            expr_fields: &expr_fields,
+        };
+        let mut accumulator = wrapper.accumulator(acc_args).unwrap();
+        accumulator.update_batch(&[input.clone()]).unwrap();
+        accumulator.state().unwrap()
+    };
+
+    let p25 = state_for(0.25);
+    let p75 = state_for(0.75);
+    assert_eq!(p25, p75);
+    assert_eq!(p25.len(), 1);
+    assert!(matches!(&p25[0], ScalarValue::List(_)));
+}
+
+#[test]
+fn test_split_does_not_share_unsupported_percentile_cont_state() {
+    let schema: SchemaRef = Arc::new(arrow_schema::Schema::new(vec![
+        Field::new("number", DataType::Float64, true),
+        Field::new("other", DataType::Float64, true),
+        Field::new("p", DataType::Float64, true),
+        Field::new("q", DataType::Float64, true),
+    ]));
+    let number = || Expr::Column(Column::new_unqualified("number"));
+    let other = || Expr::Column(Column::new_unqualified("other"));
+    let p = || Expr::Column(Column::new_unqualified("p"));
+    let q = || Expr::Column(Column::new_unqualified("q"));
+    let cases: Vec<(&str, Vec<Expr>)> = vec![
+        (
+            "different input",
+            vec![
+                percentile_cont_agg(number(), lit(0.25f64), false, None, vec![]),
+                percentile_cont_agg(other(), lit(0.75f64), false, None, vec![]),
+            ],
+        ),
+        (
+            "distinct",
+            vec![
+                percentile_cont_agg(number(), lit(0.25f64), true, None, vec![]),
+                percentile_cont_agg(number(), lit(0.75f64), true, None, vec![]),
+            ],
+        ),
+        (
+            "filtered",
+            vec![
+                percentile_cont_agg(
+                    number(),
+                    lit(0.25f64),
+                    false,
+                    Some(Box::new(number().gt(lit(0.0f64)))),
+                    vec![],
+                ),
+                percentile_cont_agg(
+                    number(),
+                    lit(0.75f64),
+                    false,
+                    Some(Box::new(number().gt(lit(0.0f64)))),
+                    vec![],
+                ),
+            ],
+        ),
+        (
+            "ordered",
+            vec![
+                percentile_cont_agg(
+                    number(),
+                    lit(0.25f64),
+                    false,
+                    None,
+                    vec![SortExpr::new(number(), true, true)],
+                ),
+                percentile_cont_agg(
+                    number(),
+                    lit(0.75f64),
+                    false,
+                    None,
+                    vec![SortExpr::new(number(), true, true)],
+                ),
+            ],
+        ),
+        (
+            "non-column input",
+            vec![
+                percentile_cont_agg(lit(1.0f64), lit(0.25f64), false, None, vec![]),
+                percentile_cont_agg(lit(1.0f64), lit(0.75f64), false, None, vec![]),
+            ],
+        ),
+        (
+            "non-literal percentile",
+            vec![
+                percentile_cont_agg(number(), p(), false, None, vec![]),
+                percentile_cont_agg(number(), q(), false, None, vec![]),
+            ],
+        ),
+        (
+            "invalid percentile",
+            vec![
+                percentile_cont_agg(number(), lit(0.25f64), false, None, vec![]),
+                percentile_cont_agg(number(), lit(1.5f64), false, None, vec![]),
+            ],
+        ),
+    ];
+
+    for (case, aggr_exprs) in cases {
+        let split = split_percentile_cont_plan(schema.clone(), aggr_exprs);
+        let LogicalPlan::Aggregate(lower) = &split.lower_state else {
+            panic!("{case}: expected lower aggregate plan");
+        };
+        assert_eq!(
+            lower.aggr_expr.len(),
+            2,
+            "{case}: unsupported percentile_cont aggregates must not share state:\n{}",
+            split.lower_state
+        );
+    }
 }

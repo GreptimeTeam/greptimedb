@@ -32,9 +32,10 @@ use common_telemetry::debug;
 use datafusion::functions_aggregate::all_default_aggregate_functions;
 use datafusion::functions_aggregate::count::Count;
 use datafusion::functions_aggregate::min_max::{Max, Min};
+use datafusion::functions_aggregate::percentile_cont::PercentileCont;
 use datafusion::optimizer::AnalyzerRule;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercion;
-use datafusion_common::{Column, ScalarValue};
+use datafusion_common::{Column, DFSchema, ScalarValue};
 use datafusion_expr::expr::{AggregateFunction, AggregateFunctionParams};
 use datafusion_expr::function::StateFieldsArgs;
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
@@ -43,6 +44,7 @@ use datafusion_expr::{
     GroupsAccumulator, LogicalPlan, Signature,
 };
 use datafusion_physical_expr::aggregate::{AggregateFunctionExpr, LoweredAggregateBuilder};
+use datafusion_physical_expr::expressions::Literal;
 use datatypes::arrow::datatypes::{DataType, Field};
 use store_api::storage::StatAggrKind;
 
@@ -211,6 +213,7 @@ impl StateMergeHelper {
         };
         // (unaliased state expression, output column name)
         let mut lower_states: Vec<(Expr, String)> = vec![];
+        let mut percentile_cont_states: Vec<(Expr, String)> = vec![];
         let mut lower_output_names: HashSet<String> = aggr
             .group_expr
             .iter()
@@ -241,6 +244,7 @@ impl StateMergeHelper {
                 .iter()
                 .map(|e| e.to_field(&aggr.input.schema()).map(|(_, field)| field))
                 .collect::<Result<Vec<_>, _>>()?;
+            let percentile_share = percentile_cont_share(aggr_func, aggr.input.schema().as_ref());
 
             // first create the state function from the original aggregate function.
             let state_func = StateWrapper::new((*aggr_func.func).clone())?;
@@ -257,21 +261,35 @@ impl StateMergeHelper {
             // share one state expression, and schema names hide casts, so
             // `count(CAST(ts AS Int64))` is named `count(t.ts)` too. Identical states are
             // computed once; a different state with a taken name gets a numeric suffix.
-            let lower_state_output_col_name =
-                if let Some((_, name)) = lower_states.iter().find(|(e, _)| *e == expr) {
-                    name.clone()
-                } else {
-                    let base = expr.schema_name().to_string();
-                    let mut name = base.clone();
-                    let mut suffix = 0;
-                    while lower_output_names.contains(&name) {
-                        suffix += 1;
-                        name = format!("{base}_{suffix}");
-                    }
-                    lower_output_names.insert(name.clone());
-                    lower_states.push((expr, name.clone()));
-                    name
-                };
+            let shared_state_name = lower_states
+                .iter()
+                .find(|(e, _)| *e == expr)
+                .map(|(_, name)| name.clone())
+                .or_else(|| {
+                    percentile_share.as_ref().and_then(|value| {
+                        percentile_cont_states
+                            .iter()
+                            .find(|(shared_value, _)| shared_value == value)
+                            .map(|(_, name)| name.clone())
+                    })
+                });
+            let lower_state_output_col_name = if let Some(name) = shared_state_name {
+                name
+            } else {
+                let base = expr.schema_name().to_string();
+                let mut name = base.clone();
+                let mut suffix = 0;
+                while lower_output_names.contains(&name) {
+                    suffix += 1;
+                    name = format!("{base}_{suffix}");
+                }
+                lower_output_names.insert(name.clone());
+                lower_states.push((expr, name.clone()));
+                if let Some(value) = &percentile_share {
+                    percentile_cont_states.push((value.clone(), name.clone()));
+                }
+                name
+            };
 
             // then create the merge function using the physical expression of the original aggregate function
             let (name, human_display) = match aggr_expr {
@@ -363,6 +381,60 @@ impl StateMergeHelper {
             lower_state: fixed_lower_plan,
             upper_merge: upper_plan,
         })
+    }
+}
+
+/// Returns the shared state key for a plain Float64 `percentile_cont` column
+/// with a legal Float64 literal percentile.
+fn percentile_cont_share(aggr_func: &AggregateFunction, schema: &DFSchema) -> Option<Expr> {
+    if aggr_func.params.distinct
+        || aggr_func.params.filter.is_some()
+        || !aggr_func.params.order_by.is_empty()
+        || aggr_func.params.null_treatment.is_some()
+        || !aggr_func.func.inner().is::<PercentileCont>()
+    {
+        return None;
+    }
+    let [value, percentile] = aggr_func.params.args.as_slice() else {
+        return None;
+    };
+    if !matches!(value, Expr::Column(_)) {
+        return None;
+    }
+    let (_, field) = value.to_field(schema).ok()?;
+    if field.data_type() != &DataType::Float64 {
+        return None;
+    }
+    let Expr::Literal(ScalarValue::Float64(Some(percentile)), _) = percentile else {
+        return None;
+    };
+    if !(0.0..=1.0).contains(percentile) {
+        return None;
+    }
+    Some(value.clone())
+}
+
+fn merge_wrapper_name(inner: &AggregateUDF, original_phy_expr: &AggregateFunctionExpr) -> String {
+    let base = aggr_merge_func_name(inner.name());
+    if !inner.inner().is::<PercentileCont>() {
+        return base;
+    }
+    let percentile = original_phy_expr
+        .expressions()
+        .into_iter()
+        .nth(1)
+        .and_then(|expr| {
+            let literal = expr.downcast_ref::<Literal>()?;
+            match literal.value() {
+                ScalarValue::Float64(Some(percentile)) if (0.0..=1.0).contains(percentile) => {
+                    Some(*percentile)
+                }
+                _ => None,
+            }
+        });
+    match percentile {
+        Some(percentile) => format!("{base}_{percentile}"),
+        None => base,
     }
 }
 
@@ -1006,7 +1078,7 @@ impl MergeWrapper {
         original_phy_expr: Arc<AggregateFunctionExpr>,
         original_input_fields: Vec<FieldRef>,
     ) -> datafusion_common::Result<Self> {
-        let name = aggr_merge_func_name(inner.name());
+        let name = merge_wrapper_name(&inner, &original_phy_expr);
         // the input type is actually struct type, which is the state fields of the original aggregate function.
         let merge_signature = Signature::user_defined(datafusion_expr::Volatility::Immutable);
         let return_field = inner.return_field(&original_input_fields)?.clone();
@@ -1022,6 +1094,10 @@ impl MergeWrapper {
 
     pub fn inner(&self) -> &AggregateUDF {
         &self.inner
+    }
+
+    pub fn original_aggregate_expr(&self) -> &AggregateFunctionExpr {
+        &self.original_phy_expr
     }
 }
 
@@ -1100,7 +1176,7 @@ impl AggregateUDFImpl for MergeWrapper {
 
 impl PartialEq for MergeWrapper {
     fn eq(&self, other: &Self) -> bool {
-        self.inner == other.inner
+        self.inner == other.inner && self.name == other.name
     }
 }
 
@@ -1109,6 +1185,7 @@ impl Eq for MergeWrapper {}
 impl Hash for MergeWrapper {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.inner.hash(state);
+        self.name.hash(state);
     }
 }
 

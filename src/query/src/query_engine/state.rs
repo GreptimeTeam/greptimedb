@@ -735,6 +735,8 @@ impl QueryPlanner for DfQueryPlanner {
         logical_plan: &DfLogicalPlan,
         session: &dyn Session,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let rewritten = crate::optimizer::share_percentiles::share_percentiles(logical_plan)?;
+        let logical_plan = rewritten.as_ref().unwrap_or(logical_plan);
         self.physical_planner
             .create_physical_plan(logical_plan, session)
             .await
