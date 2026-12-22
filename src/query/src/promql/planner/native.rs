@@ -550,7 +550,7 @@ impl PromPlanner {
     /// list and tick unit, and a label-set merge (a named physical table) keeps the original
     /// route. Whether those per-metric `Partial` aggregates run on the regions is a placement
     /// decision taken from the collected whole-series route of that table, not here.
-    fn discovered_split_inputs(plan: &LogicalPlan, tree: &NativeTree) -> Option<DiscoveredSplit> {
+    fn discovered_split_inputs(plan: &LogicalPlan, tree: &NativeTree) -> Option<Vec<SplitInput>> {
         let leaves = tree.root().inputs();
         let [leaf] = leaves.as_slice() else {
             return None;
@@ -562,16 +562,13 @@ impl PromPlanner {
         {
             return None;
         }
-        let sources: Vec<&LogicalPlan> = match plan {
-            LogicalPlan::Union(union) => union.inputs.iter().map(Arc::as_ref).collect(),
-            single => vec![single],
+        let (sources, single): (&[Arc<LogicalPlan>], Option<&LogicalPlan>) = match plan {
+            LogicalPlan::Union(union) => (union.inputs.as_slice(), None),
+            single => (&[], Some(single)),
         };
-        if sources.is_empty() {
-            return None;
-        }
-        let mut physical: Option<TableReference> = None;
-        let mut inputs = Vec::with_capacity(sources.len());
-        for source in sources {
+        let mut physical: Option<&TableReference> = None;
+        let mut inputs = Vec::with_capacity(sources.len() + usize::from(single.is_some()));
+        for source in sources.iter().map(Arc::as_ref).chain(single) {
             let LogicalPlan::Extension(extension) = source else {
                 return None;
             };
@@ -587,9 +584,7 @@ impl PromPlanner {
             let LogicalPlan::TableScan(table_scan) = scan else {
                 return None;
             };
-            if *physical.get_or_insert_with(|| table_scan.table_name.clone())
-                != table_scan.table_name
-            {
+            if *physical.get_or_insert(&table_scan.table_name) != &table_scan.table_name {
                 return None;
             }
             inputs.push(SplitInput {
@@ -598,7 +593,7 @@ impl PromPlanner {
                 metric: Some(Arc::from(source.metric_name())),
             });
         }
-        Some(DiscoveredSplit { inputs })
+        (!inputs.is_empty()).then_some(inputs)
     }
 
     /// The unit of the time index `scan` reads.
@@ -1952,12 +1947,12 @@ impl PromPlanner {
                     {
                         table
                     }
-                    _ if partial_here => match discovered.as_ref() {
-                        Some(discovered) => match &discovered.inputs[0].input {
-                            LogicalPlan::TableScan(table) => table,
-                            _ => continue,
-                        },
-                        None => continue,
+                    _ if partial_here => match discovered.as_ref().and_then(|d| d.first()) {
+                        Some(SplitInput {
+                            input: LogicalPlan::TableScan(table),
+                            ..
+                        }) => table,
+                        _ => continue,
                     },
                     _ => continue,
                 };
@@ -2112,7 +2107,7 @@ impl PromPlanner {
                 // states for one `Final`. An unknown route keeps the split folding the composed
                 // source above the regions.
                 let inputs = match discovered {
-                    Some(discovered) if partial_on_regions => discovered.inputs,
+                    Some(inputs) if partial_on_regions => inputs,
                     _ => {
                         let Some(rawinput) = children.into_iter().next() else {
                             return Ok(declined("split_aggregate_has_no_input"));
@@ -2885,12 +2880,6 @@ struct SplitInput {
     metric: Option<Arc<str>>,
 }
 
-/// A discovered selector's structurally split per-metric inputs: each source's bare scan of the
-/// physical table every source reads, and each source's metric and tag binding.
-struct DiscoveredSplit {
-    inputs: Vec<SplitInput>,
-}
-
 /// Builds the two nodes a split native aggregate runs in.
 ///
 /// A state-exporting [`FusedSeries`] runs the per-series prefix and the `Partial` aggregate over
@@ -2905,7 +2894,7 @@ fn plan_split_aggregate(
     partial: NativeTree,
     final_tree: NativeTree,
     binding: FusedSeriesBinding,
-    inputs: Vec<SplitInput>,
+    mut inputs: Vec<SplitInput>,
     value_schema: DFSchemaRef,
     format: FusedOutputFormat,
 ) -> Result<FusedSeries> {
@@ -2933,13 +2922,14 @@ fn plan_split_aggregate(
         .context(DataFusionPlanningSnafu);
     }
     // The cut aggregate's grid differs from the statement's when a subquery above the cut re-grids.
+    let grid = Arc::clone(&state.grid);
     let mut partials = Vec::with_capacity(inputs.len());
-    for input in inputs {
+    let produce = |tree: NativeTree, input: SplitInput| -> Result<LogicalPlan> {
         let node = FusedSeries::try_new_state_export(
             Arc::clone(&promql),
-            partial.clone(),
+            tree,
             FusedSeriesBinding {
-                grid: Arc::clone(&state.grid),
+                grid: Arc::clone(&grid),
                 time_index: binding.time_index.clone(),
                 tags: input.tags,
                 metric_name: input.metric,
@@ -2947,9 +2937,16 @@ fn plan_split_aggregate(
             vec![input.input],
         )
         .context(DataFusionPlanningSnafu)?;
-        partials.push(LogicalPlan::Extension(Extension {
+        Ok(LogicalPlan::Extension(Extension {
             node: Arc::new(node),
-        }));
+        }))
+    };
+    let last = inputs.pop();
+    for input in inputs {
+        partials.push(produce(partial.clone(), input)?);
+    }
+    if let Some(input) = last {
+        partials.push(produce(partial, input)?);
     }
     let state_input = if partials.len() == 1 {
         partials.remove(0)
