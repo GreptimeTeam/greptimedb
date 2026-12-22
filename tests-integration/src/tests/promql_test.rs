@@ -23788,14 +23788,14 @@ async fn rollup_cache_serves_a_sliding_request_like_the_original_plan() {
     );
 }
 
-/// A pure `count` over a Narthex logical table projects only the labels it reads.
+/// A pure `count` or `sum` over a Narthex logical table projects only the labels it reads.
 ///
 /// One unpartitioned region holds every series: three match the selector and differ only in the
-/// `pod_zone` tag the count discards, two carry tags the matcher rejects, and every series is written
-/// on both sides of a flush while `api/a/west` ends with a stale marker. The count answers each
-/// matching series once, answers nothing for a regex that matches none, drops the stale series,
-/// and its region scan binds no label it does not read. A grouped count keeps the label it groups
-/// by.
+/// `pod_zone` tag the aggregate discards, two carry tags the matcher rejects, and every series is
+/// written on both sides of a flush while `api/a/west` ends with a stale marker. Each matching
+/// series is answered once by the count, sums add their values, a regex that matches none answers
+/// nothing, the stale series is dropped, and the region's local projected scan reads no label it
+/// does not need. A grouped aggregate keeps and projects only the label it groups by.
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_native_promql_narthex_count_projects_only_its_labels() {
     common_telemetry::init_default_ut_logging();
@@ -23906,15 +23906,13 @@ async fn distributed_native_promql_narthex_count_projects_only_its_labels() {
         assert!(served.next().is_none(), "one region, one serving datanode");
         observer.root_plan()
     };
-    let bound_labels = |plan: &Arc<dyn ExecutionPlan>| {
+    let projected_labels = |plan: &Arc<dyn ExecutionPlan>| {
         let scan = native_plan_nodes(plan)
             .into_iter()
             .find_map(|node| Arc::downcast::<SeriesScanExec>(node).ok())
-            .expect("the count reads the region's native series scan");
-        let RawLabelSource::PrimaryKey { logical_tags, .. } = scan.scan_binding() else {
-            panic!("the region series scan binds labels from the primary key");
-        };
-        logical_tags
+            .expect("the aggregate reads the region's native series scan");
+        scan.projected_tags()
+            .expect("the regional partial aggregate reads a local projected scan")
             .iter()
             .map(|tag| tag.name.to_string())
             .collect::<Vec<_>>()
@@ -23953,10 +23951,35 @@ async fn distributed_native_promql_narthex_count_projects_only_its_labels() {
         merge_scan_region_counts(&plan),
         "{matching}: the one region of an unpartitioned table: {plan:?}"
     );
-    let projected = bound_labels(&region_plan());
+    let projected = projected_labels(&region_plan());
     assert!(
-        projected.iter().all(|label| label.as_str() != "pod_zone"),
-        "{matching}: the count discards `pod_zone`: {projected:?}"
+        projected.is_empty(),
+        "{matching}: the count discards every label: {projected:?}"
+    );
+
+    let sum = "sum(narthex_count{job=\"api\", instance=~\"a|b\"})";
+    clear();
+    let output = promql_output(&instance, sum, "180", "180", "60s").await;
+    let plan = output
+        .meta
+        .plan
+        .clone()
+        .expect("the sum plans on the frontend");
+    let (_, rows) = native_labelled_rows(output).await;
+    assert_eq!(
+        vec![(180_000, BTreeMap::new(), 12.0)],
+        rows,
+        "{sum}: {rows:#?}"
+    );
+    assert_eq!(
+        vec![1],
+        merge_scan_region_counts(&plan),
+        "{sum}: the one region of an unpartitioned table: {plan:?}"
+    );
+    let projected = projected_labels(&region_plan());
+    assert!(
+        projected.is_empty(),
+        "{sum}: the sum discards every label: {projected:?}"
     );
 
     let unmatched = "count(narthex_count{job=\"api\", instance=~\"absent-.*\"})";
@@ -23984,9 +24007,38 @@ async fn distributed_native_promql_narthex_count_projects_only_its_labels() {
         rows,
         "{grouped}: {rows:#?}"
     );
-    let projected = bound_labels(&region_plan());
-    assert!(
-        projected.iter().any(|label| label.as_str() == "job"),
-        "{grouped}: a grouped count keeps `job`: {projected:?}"
+    let projected = projected_labels(&region_plan());
+    assert_eq!(
+        vec!["job".to_string()],
+        projected,
+        "{grouped}: a grouped count keeps only `job`: {projected:?}"
+    );
+
+    let grouped_sum = "sum by (job) (narthex_count{job=~\"api|web\", instance=~\"a|b\"})";
+    clear();
+    let (_, rows) =
+        native_labelled_rows(promql_output(&instance, grouped_sum, "180", "180", "60s").await)
+            .await;
+    assert_eq!(
+        vec![
+            (
+                180_000,
+                BTreeMap::from([("job".to_string(), "api".to_string())]),
+                12.0
+            ),
+            (
+                180_000,
+                BTreeMap::from([("job".to_string(), "web".to_string())]),
+                4.0
+            ),
+        ],
+        rows,
+        "{grouped_sum}: {rows:#?}"
+    );
+    let projected = projected_labels(&region_plan());
+    assert_eq!(
+        vec!["job".to_string()],
+        projected,
+        "{grouped_sum}: a grouped sum keeps only `job`: {projected:?}"
     );
 }

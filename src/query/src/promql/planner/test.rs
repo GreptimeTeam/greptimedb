@@ -24,6 +24,12 @@ use common_base::Plugins;
 use common_catalog::consts::{
     DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, FILE_ENGINE, METRIC_ENGINE, MITO_ENGINE,
 };
+use common_meta::cache::new_table_route_cache;
+use common_meta::key::table_route::{TableRouteKey, TableRouteValue};
+use common_meta::kv_backend::KvBackendRef;
+use common_meta::kv_backend::memory::MemoryKvBackend;
+use common_meta::rpc::router::{Region, RegionRoute};
+use common_meta::rpc::store::PutRequest;
 use common_query::native_histogram::{
     CUSTOM_BUCKETS_SCHEMA, CounterResetHint, NativeHistogram, build_histogram_array,
 };
@@ -47,6 +53,9 @@ use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, Schema, is_metric_name_field};
 use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::SeriesFrameDeclaration;
+use moka::future::CacheBuilder;
+use partition::cache::new_partition_info_cache;
+use partition::manager::PartitionRuleManager;
 use promql::extension_plan::FieldKind;
 use promql::extension_plan::{
     FusedSeries, HistogramFold, InputLocality, RawSeriesSource, input_locality,
@@ -59,6 +68,7 @@ use promql::vector_match::{Cardinality, FillValues, MatchingLabels};
 use promql_parser::label::{Labels, METRIC_NAME};
 use promql_parser::parser;
 use session::context::{MetricDiscoveryScope, QueryContext, QueryContextRef};
+use store_api::storage::RegionId;
 use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 use table::Table;
 use table::metadata::{FilterPushDownType, TableInfoBuilder, TableMetaBuilder};
@@ -1009,6 +1019,25 @@ async fn build_test_table_provider_with_tsid_tag_fields_and_ctx(
     logical_times: &[String],
     base_ctx: QueryContextRef,
 ) -> DfTableSourceProvider {
+    build_test_table_provider_with_tsid_tag_fields_and_ctx_and_format(
+        table_specs,
+        tag_names,
+        logical_field_order,
+        logical_times,
+        base_ctx,
+        false,
+    )
+    .await
+}
+
+async fn build_test_table_provider_with_tsid_tag_fields_and_ctx_and_format(
+    table_specs: &[((String, String), usize, usize)],
+    tag_names: &[Vec<String>],
+    logical_field_order: Option<&[usize]>,
+    logical_times: &[String],
+    base_ctx: QueryContextRef,
+    narthex: bool,
+) -> DfTableSourceProvider {
     let catalog_list = MemoryCatalogManager::with_default_setup();
 
     let physical_table_name = "phy";
@@ -1079,6 +1108,12 @@ async fn build_test_table_provider_with_tsid_tag_fields_and_ctx(
         options
             .extra_options
             .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), "true".to_string());
+        if narthex {
+            options.extra_options.insert(
+                store_api::mito_engine_options::SST_FORMAT_KEY.to_string(),
+                "narthex".to_string(),
+            );
+        }
         let table_meta = TableMetaBuilder::empty()
             .schema(schema)
             .options(options)
@@ -4590,6 +4625,332 @@ async fn native_fused_label_rewrite_lowers_canonical_boundary() {
             .any(|name| name == &expression),
         "the boundary publishes the expression-named value column `{expression}`: {plan}"
     );
+}
+
+/// A metric provider whose physical table is stored in Narthex when `narthex` is set.
+async fn count_narthex_metric_provider(narthex: bool) -> DfTableSourceProvider {
+    build_test_table_provider_with_tsid_tag_fields_and_ctx_and_format(
+        &[(
+            (DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string()),
+            1,
+            1,
+        )],
+        &[vec!["tag_0".to_string()]],
+        None,
+        &["timestamp".to_string()],
+        QueryContext::arc(),
+        narthex,
+    )
+    .await
+}
+
+/// The physical metric table fixture's id, whose single region route proves every series complete.
+const COUNT_PROJECTION_PHYSICAL_TABLE_ID: u32 = 999;
+
+async fn build_dist_proven_state(table_id: u32) -> QueryEngineState {
+    use common_meta::key::{MetadataKey, MetadataValue};
+
+    let backend: KvBackendRef = Arc::new(MemoryKvBackend::<common_meta::error::Error>::default());
+    backend
+        .put(
+            PutRequest::new()
+                .with_key(TableRouteKey::new(table_id).to_bytes())
+                .with_value(
+                    TableRouteValue::physical(vec![RegionRoute {
+                        region: Region {
+                            id: RegionId::new(table_id, 0),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }])
+                    .try_as_raw_value()
+                    .unwrap(),
+                ),
+        )
+        .await
+        .unwrap();
+    let table_route_cache = Arc::new(new_table_route_cache(
+        "count-projection-route-test".to_string(),
+        CacheBuilder::new(16).build(),
+        backend.clone(),
+    ));
+    let partition_info_cache = Arc::new(new_partition_info_cache(
+        "count-projection-partition-test".to_string(),
+        CacheBuilder::new(16).build(),
+        table_route_cache.clone(),
+    ));
+    let partition_rule_manager = Arc::new(PartitionRuleManager::new(
+        backend,
+        table_route_cache,
+        partition_info_cache,
+    ));
+    QueryEngineState::new(
+        new_memory_catalog_manager().unwrap(),
+        Some(partition_rule_manager),
+        None,
+        None,
+        None,
+        None,
+        true,
+        Plugins::default(),
+        QueryOptions::default(),
+    )
+}
+
+async fn build_dist_count_projection_plan(
+    query: &str,
+    provider: DfTableSourceProvider,
+    state: &QueryEngineState,
+) -> LogicalPlan {
+    PromPlanner::stmt_to_plan_with_annotations(provider, &build_eval_stmt(query), state, None, true)
+        .await
+        .unwrap()
+}
+
+/// Direct `count`/`sum` over one verified Narthex logical table keeps only grouping tags and
+/// filter columns in the bare Partial scan projection while the binding keeps the full tag list
+/// and order.
+#[tokio::test]
+async fn native_direct_aggregate_over_narthex_projects_only_grouping_tags() {
+    let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
+    for (query, keep_tag, tag_predicate) in [
+        ("count(some_metric)", false, false),
+        ("sum(some_metric)", false, false),
+        (r#"sum(some_metric{tag_0="x"})"#, true, true),
+        ("count by (tag_0) (some_metric)", true, false),
+        ("sum by (tag_0) (some_metric)", true, false),
+    ] {
+        let plan = build_dist_count_projection_plan(
+            query,
+            count_narthex_metric_provider(true).await,
+            &state,
+        )
+        .await;
+        let display = plan.display_indent_schema().to_string();
+        let final_node = find_final_split(&plan)
+            .unwrap_or_else(|| panic!("`{query}` over the verified table must split: {display}"));
+        let partial = partial_below(final_node)
+            .unwrap_or_else(|| panic!("the final half must read a partial producer: {display}"));
+        assert_eq!(
+            Some("some_metric"),
+            partial.binding().metric_name.as_deref(),
+            "{display}"
+        );
+        assert_eq!(
+            vec!["tag_0".to_string()],
+            partial.binding().tags,
+            "`{query}` keeps the full label binding: {display}"
+        );
+        let [LogicalPlan::TableScan(scan)] = partial.inputs()[..] else {
+            panic!("`{query}` must keep the bare region scan: {display}");
+        };
+        assert_eq!(Some(vec!["field_0"]), scan_projected_field_names(&plan));
+        assert_eq!(
+            keep_tag,
+            scan.projected_schema
+                .fields()
+                .iter()
+                .any(|field| field.name() == "tag_0"),
+            "`{query}` keeps a tag the projection reads: {display}"
+        );
+        assert!(
+            scan.filters
+                .iter()
+                .any(|filter| format!("{filter:?}").contains("__table_id")),
+            "`{query}` keeps the logical table restriction: {display}"
+        );
+        assert!(
+            scan.filters
+                .iter()
+                .any(|filter| format!("{filter:?}").contains("timestamp")),
+            "`{query}` keeps the time bound: {display}"
+        );
+        assert_eq!(
+            tag_predicate,
+            scan.filters
+                .iter()
+                .any(|filter| format!("{filter:?}").contains("tag_0")),
+            "`{query}` keeps a tag predicate when stated: {display}"
+        );
+        if tag_predicate {
+            datafusion_optimizer::analyzer::AnalyzerRule::analyze(
+                &crate::optimizer::const_normalization::ConstNormalizationRule,
+                plan.clone(),
+                &datafusion_common::config::ConfigOptions::default(),
+            )
+            .unwrap_or_else(|error| panic!("`{query}` must normalize its matcher filter: {error}"));
+        }
+    }
+}
+
+/// Other aggregate shapes, grouping forms and tables keep their full scan projection and binding;
+/// a route without the complete-series proof keeps a raw source.
+#[tokio::test]
+async fn native_group_projection_requires_the_direct_narthex_by_shape() {
+    let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
+    for (query, narthex) in [
+        ("count(some_metric)", false),
+        ("count(rate(some_metric[5m]))", true),
+        ("count without (tag_0) (some_metric)", true),
+        ("count by (__name__) (some_metric)", true),
+    ] {
+        let plan = build_dist_count_projection_plan(
+            query,
+            count_narthex_metric_provider(narthex).await,
+            &state,
+        )
+        .await;
+        let display = plan.display_indent_schema().to_string();
+        let partial = find_final_split(&plan)
+            .and_then(partial_below)
+            .unwrap_or_else(|| panic!("`{query}` must split: {display}"));
+        assert!(
+            partial.binding().tags.contains(&"tag_0".to_string()),
+            "`{query}` keeps its bound tags: {display}"
+        );
+        let [LogicalPlan::TableScan(scan)] = partial.inputs()[..] else {
+            panic!("`{query}` keeps the bare scan: {display}");
+        };
+        assert!(
+            scan.projected_schema
+                .fields()
+                .iter()
+                .any(|field| field.name() == "tag_0"),
+            "`{query}` keeps the tag projection: {display}"
+        );
+    }
+
+    // Two value fields are not the single-Float shape the optimization admits.
+    let two_fields = build_test_table_provider_with_tsid_tag_fields_and_ctx_and_format(
+        &[(
+            (DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string()),
+            1,
+            2,
+        )],
+        &[vec!["tag_0".to_string()]],
+        None,
+        &["timestamp".to_string()],
+        QueryContext::arc(),
+        true,
+    )
+    .await;
+    let plan = build_dist_count_projection_plan("count(some_metric)", two_fields, &state).await;
+    let display = plan.display_indent_schema().to_string();
+    let partial = find_final_split(&plan)
+        .and_then(partial_below)
+        .unwrap_or_else(|| panic!("the two-field count must split: {display}"));
+    assert!(
+        partial.binding().tags.contains(&"tag_0".to_string()),
+        "a two-field count keeps its bound tags: {display}"
+    );
+    let [LogicalPlan::TableScan(scan)] = partial.inputs()[..] else {
+        panic!("the two-field count keeps the bare scan: {display}");
+    };
+    assert!(
+        scan.projected_schema
+            .fields()
+            .iter()
+            .any(|field| field.name() == "tag_0"),
+        "a two-field count keeps the tag projection: {display}"
+    );
+
+    // Without a complete-series route proof the count reads through a RawSeriesSource, whose own
+    // tags remain complete.
+    let unproven = build_dist_query_engine_state();
+    let plan = build_dist_count_projection_plan(
+        "count(some_metric)",
+        count_narthex_metric_provider(true).await,
+        &unproven,
+    )
+    .await;
+    let display = plan.display_indent_schema().to_string();
+    let partial = find_final_split(&plan)
+        .and_then(partial_below)
+        .unwrap_or_else(|| panic!("the unproven count must split: {display}"));
+    assert!(
+        partial.binding().tags.contains(&"tag_0".to_string()),
+        "an unproven route keeps bound tags: {display}"
+    );
+    let [LogicalPlan::Extension(Extension { node })] = partial.inputs()[..] else {
+        panic!("the unproven route reads through a raw source: {display}");
+    };
+    let source = node
+        .as_any()
+        .downcast_ref::<RawSeriesSource>()
+        .unwrap_or_else(|| panic!("the unproven route reads through RawSeriesSource: {display}"));
+    assert!(
+        source.tags().contains(&"tag_0".to_string()),
+        "the raw source keeps complete tags: {display}"
+    );
+    assert!(!source.merges_label_sets(), "{display}");
+}
+
+/// A label rewrite collects the label set it collapses before the aggregate above answers, so the
+/// fold stays complete over the canonical merge and the scan below keeps the rewritten tag.
+#[tokio::test]
+async fn native_group_projection_requires_the_canonical_merge_for_label_replace() {
+    let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
+    let query = r#"sum(label_replace(some_metric, "tag_0", "x", "tag_0", "(.*)"))"#;
+    let plan =
+        build_dist_count_projection_plan(query, count_narthex_metric_provider(true).await, &state)
+            .await;
+    let display = plan.display_indent_schema().to_string();
+    let complete = find_fused_series(&plan)
+        .unwrap_or_else(|| panic!("`{query}` must keep the native route: {display}"));
+    assert!(
+        matches!(
+            &complete.tree().root().expr,
+            NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Complete
+        ),
+        "`{query}` answers complete above the rewrite's boundary: {display}"
+    );
+    let merge = fused_stages(&plan)
+        .into_iter()
+        .find(|fused| matches!(fused.tree().root().expr, NativeExpr::Merge { .. }))
+        .unwrap_or_else(|| panic!("`{query}` must collect its rewritten label sets: {display}"));
+    assert!(
+        merge.is_canonical_producer(),
+        "`{query}` collects the rewritten label set canonically: {display}"
+    );
+    let scans = table_scans(&plan);
+    assert_eq!(1, scans.len(), "`{query}` keeps its bare scan: {display}");
+    assert!(
+        scans[0]
+            .projected_schema
+            .fields()
+            .iter()
+            .any(|field| field.name() == "tag_0"),
+        "`{query}` keeps the tag projection: {display}"
+    );
+}
+
+/// A direct physical metric table still merges equal label sets, so its count keeps the label
+/// source and tags.
+#[tokio::test]
+async fn native_count_over_physical_metric_table_keeps_label_set_merge() {
+    let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
+    let plan = build_dist_count_projection_plan(
+        "count(phy)",
+        count_narthex_metric_provider(true).await,
+        &state,
+    )
+    .await;
+    let display = plan.display_indent_schema().to_string();
+    let partial = find_final_split(&plan)
+        .and_then(partial_below)
+        .unwrap_or_else(|| panic!("count over the physical table must split: {display}"));
+    assert!(
+        partial.binding().tags.contains(&"tag_0".to_string()),
+        "a physical metric table keeps its tags: {display}"
+    );
+    let [LogicalPlan::Extension(Extension { node })] = partial.inputs()[..] else {
+        panic!("the physical table is read through a source: {display}");
+    };
+    let source = node
+        .as_any()
+        .downcast_ref::<RawSeriesSource>()
+        .unwrap_or_else(|| panic!("the physical table is read through RawSeriesSource: {display}"));
+    assert!(source.merges_label_sets(), "{display}");
 }
 
 /// Metric logical scans retain their table-id restriction on the direct fused scan input.

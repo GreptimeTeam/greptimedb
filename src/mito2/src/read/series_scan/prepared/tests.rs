@@ -569,6 +569,7 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
         candidates: source.candidates.clone(),
         metrics: source.metrics.clone(),
         reservation: source.reservation.clone(),
+        series_requests: source.series_requests.clone(),
         samples: Arc::new(
             source
                 .samples
@@ -2876,4 +2877,254 @@ fn candidate_runs_match_a_set_across_many_readers() {
             .collect();
         assert_eq!(collect_candidates(&readers), expected, "round {round}");
     }
+}
+
+fn bound_tag(metadata: &store_api::metadata::RegionMetadata, name: &str) -> BoundTag {
+    BoundTag {
+        column_id: metadata.column_by_name(name).unwrap().column_id,
+        name: Arc::from(name),
+    }
+}
+
+fn projection_labels(metadata: store_api::metadata::RegionMetadataRef) -> RawLabelSource {
+    let tags = ["tag_0", "tag_1", "tag_2"].map(|name| bound_tag(&metadata, name));
+    RawLabelSource::PrimaryKey {
+        metric_name: Arc::from("fixture"),
+        physical_metadata: metadata,
+        logical_tags: tags.to_vec().into(),
+    }
+}
+
+async fn projection_fixture() -> (TestEnv, MitoEngine, MitoRegionRef) {
+    let mut env = TestEnv::with_prefix("prepared-projection").await;
+    let engine = env
+        .create_engine(MitoConfig {
+            schedule_compaction_after_edit: false,
+            min_compaction_interval: Duration::from_secs(3600),
+            experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+            ..Default::default()
+        })
+        .await;
+    let rule = partition::expr::col("tag_2").eq(Value::from("z"));
+    let mut create = crate::test_util::CreateRequestBuilder::new()
+        .tag_num(3)
+        .field_num(1)
+        .insert_option("primary_key_encoding", "sparse")
+        .insert_option("sst_format", "narthex")
+        .partition_expr_json(Some(rule.as_json_str().unwrap()))
+        .build();
+    let reserved = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);
+    create
+        .column_metadatas
+        .splice(0..0, reserved.column_metadatas.into_iter().take(2));
+    create
+        .primary_key
+        .splice(0..0, reserved.primary_key.into_iter().take(2));
+    let id = store_api::storage::RegionId::new(11546, 0);
+    engine
+        .handle_request(id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    let region = engine.get_region(id).unwrap();
+    let metadata = region.metadata();
+    for (tsid, tags, timestamp) in [(1u64, ["x", "y", "z"], 1000i64), (2, ["x", "w", "z"], 2000)] {
+        let key = new_sparse_primary_key(&tags, &metadata, 10, tsid);
+        engine
+            .handle_request(
+                region.region_id,
+                crate::test_util::sparse_metric_put(key, timestamp, Some(1.0)),
+            )
+            .await
+            .unwrap();
+    }
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+    (env, engine, region)
+}
+
+fn projection_scan_input(
+    region: &MitoRegionRef,
+    predicate: Vec<datafusion_expr::Expr>,
+) -> ScanInput {
+    let version = region.version();
+    let mapper = FlatProjectionMapper::new(
+        &version.metadata,
+        (0..version.metadata.column_metadatas.len()).collect(),
+    )
+    .unwrap();
+    ScanInput::builder(region.access_layer.clone(), mapper)
+        .with_files(
+            version
+                .ssts
+                .levels()
+                .iter()
+                .flat_map(|level| level.files())
+                .cloned()
+                .collect(),
+        )
+        .with_merge_mode(version.options.merge_mode())
+        .with_narthex_format(version.options.sst_format == Some(crate::sst::FormatType::Narthex))
+        .with_narthex_series_indexes(version.ssts.series_indexes().values().cloned().collect())
+        .with_predicate(PredicateGroup::new(&version.metadata, &predicate).unwrap())
+        .build()
+}
+
+#[tokio::test]
+async fn projected_scan_series_read_request_projection_keeps_matcher_and_partition_dependencies() {
+    use datafusion_expr::Expr;
+
+    let (_env, engine, region) = projection_fixture().await;
+    let metadata = region.metadata();
+    let matcher = Expr::Not(Box::new(col("tag_1").eq(lit("absent"))));
+    let cases: [(Vec<BoundTag>, Vec<&str>); 2] = [
+        (
+            Vec::new(),
+            vec![
+                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+                DATA_SCHEMA_TSID_COLUMN_NAME,
+                "tag_1",
+                "tag_2",
+            ],
+        ),
+        (
+            vec![bound_tag(&metadata, "tag_0")],
+            vec![
+                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+                DATA_SCHEMA_TSID_COLUMN_NAME,
+                "tag_0",
+                "tag_1",
+                "tag_2",
+            ],
+        ),
+    ];
+    for (projected, expected) in cases {
+        let mut scan = SeriesScan::new(projection_scan_input(&region, vec![matcher.clone()]));
+        scan.set_logical_region(true);
+        let binding = projection_labels(scan.metadata());
+        let projected: Arc<[BoundTag]> = projected.into();
+        let ctx = QueryScanContext::default();
+        let metrics = ExecutionPlanMetricsSet::new();
+        let stream = scan
+            .scan_projected_series_partition(&ctx, &metrics, 0, &binding, &projected)
+            .unwrap()
+            .unwrap();
+        let chunks = stream.try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(
+            2,
+            chunks.len(),
+            "distinct series stay separate after label pruning"
+        );
+        let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
+        let requests = source.series_requests.lock().unwrap();
+        assert!(!requests.is_empty());
+        for request in requests.iter() {
+            let mut projection = request.projection.clone();
+            projection.sort_unstable();
+            assert_eq!(
+                expected,
+                projection.iter().map(String::as_str).collect::<Vec<_>>()
+            );
+        }
+    }
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn preparation_rejects_incompatible_projection_and_binding_reuse() {
+    use datafusion_expr::Expr;
+
+    let (_env, engine, region) = projection_fixture().await;
+    let metadata = region.metadata();
+    let matcher = Expr::Not(Box::new(col("tag_1").eq(lit("absent"))));
+    let mut scan = SeriesScan::new(projection_scan_input(&region, vec![matcher]));
+    scan.set_logical_region(true);
+    let binding = projection_labels(scan.metadata());
+    let raw = scan.prepare_raw_scan(&binding).unwrap().unwrap();
+    let context = scan.stream_ctx.clone();
+    let ranges = scan
+        .properties()
+        .partitions
+        .iter()
+        .flatten()
+        .copied()
+        .collect::<Vec<_>>();
+    let metrics_set = ExecutionPlanMetricsSet::new();
+    let metrics = PartitionMetrics::new(
+        metadata.region_id,
+        0,
+        "SeriesScan",
+        std::time::Instant::now(),
+        false,
+        &metrics_set,
+    );
+    let pool = QueryScanContext::default().memory_pool.clone();
+    let projected: Arc<[BoundTag]> = vec![bound_tag(&metadata, "tag_0")].into();
+    let prepare = |preparation: &Arc<Preparation>,
+                   labels: RawLabelSource,
+                   projected: Option<Arc<[BoundTag]>>| {
+        let preparation = Arc::clone(preparation);
+        let context = context.clone();
+        let ranges = ranges.clone();
+        let raw = raw.clone();
+        let metrics = metrics.clone();
+        let pool = pool.clone();
+        async move {
+            preparation
+                .prepare_source(context, ranges, labels, raw, projected, metrics, pool)
+                .await
+        }
+    };
+    let preparation = Arc::new(Preparation::default());
+    let source = prepare(&preparation, binding.clone(), Some(projected.clone()))
+        .await
+        .unwrap();
+    let reused = prepare(&preparation, binding.clone(), Some(projected.clone()))
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&source, &reused));
+
+    let other: Arc<[BoundTag]> = Vec::new().into();
+    let error = match prepare(&preparation, binding.clone(), Some(other)).await {
+        Ok(_) => panic!("a different projection must not reuse the prepared source"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("projected label binding changed"), "{error}");
+
+    let error = match prepare(&preparation, binding.clone(), None).await {
+        Ok(_) => panic!("a full binding must not reuse a projected source"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("projected label binding changed"), "{error}");
+
+    let mut changed = binding.clone();
+    if let RawLabelSource::PrimaryKey { metric_name, .. } = &mut changed {
+        *metric_name = Arc::from("other");
+    }
+    let error = match prepare(&preparation, changed, Some(projected.clone())).await {
+        Ok(_) => panic!("a different binding must not reuse the prepared source"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("label binding changed"), "{error}");
+
+    assert!(
+        preparation
+            .prepare_batches(
+                context.clone(),
+                ranges.clone(),
+                metrics.clone(),
+                pool.clone(),
+            )
+            .await
+            .is_err(),
+        "the batch representation must not reuse a primary-key source"
+    );
+
+    let preparation = Arc::new(Preparation::default());
+    prepare(&preparation, binding.clone(), None).await.unwrap();
+    let error = match prepare(&preparation, binding, Some(projected)).await {
+        Ok(_) => panic!("a projected scan must not reuse a full source"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("projected label binding changed"), "{error}");
+    engine.stop().await.unwrap();
 }

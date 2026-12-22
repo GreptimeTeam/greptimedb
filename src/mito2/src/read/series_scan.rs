@@ -49,8 +49,8 @@ use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::is_metric_engine_internal_column;
 use store_api::region_engine::{
-    PartitionRange, PrepareRequest, QueryScanContext, RawLabelSource, RegionScanner,
-    ScannerProperties, SendableRawSeriesStream,
+    BoundTag, LocalProjectedSeriesStream, PartitionRange, PrepareRequest, PreparedSeriesSource,
+    QueryScanContext, RawLabelSource, RegionScanner, ScannerProperties, SendableRawSeriesStream,
 };
 use store_api::storage::consts::{ReservedColumnId, is_internal_column};
 use table::predicate::Predicate;
@@ -446,10 +446,11 @@ impl SeriesScan {
         ctx: &QueryScanContext,
         metrics_set: &ExecutionPlanMetricsSet,
         label_source: &RawLabelSource,
+        projected_tags: Option<Arc<[BoundTag]>>,
         preparation: Result<Option<RawScanPreparation>, BoxedError>,
     ) -> futures::future::BoxFuture<
         'static,
-        Result<Option<Arc<dyn store_api::region_engine::PreparedSeriesSource>>, BoxedError>,
+        Result<Option<Arc<prepared::ColumnarPreparedSource>>, BoxedError>,
     > {
         let scan_pool = ctx.memory_pool.clone();
         let state = self.prepared.clone();
@@ -473,11 +474,57 @@ impl SeriesScan {
             let Some(preparation) = preparation? else {
                 return Ok(None);
             };
-            state
-                .prepare(stream_ctx, ranges, labels, preparation, metrics, scan_pool)
-                .await
-                .map(Some)
+            let source = state
+                .prepare_source(
+                    stream_ctx,
+                    ranges,
+                    labels,
+                    preparation,
+                    projected_tags,
+                    metrics,
+                    scan_pool,
+                )
+                .await?;
+            Ok(Some(source))
         })
+    }
+
+    fn projected_request_is_valid(
+        &self,
+        label_source: &RawLabelSource,
+        projected_tags: &[BoundTag],
+    ) -> Result<bool, BoxedError> {
+        if self.mode != SeriesScanMode::Prepared || !self.properties.is_logical_region() {
+            return Ok(false);
+        }
+        let RawLabelSource::PrimaryKey {
+            logical_tags,
+            physical_metadata,
+            ..
+        } = label_source
+        else {
+            return Ok(false);
+        };
+        if !Arc::ptr_eq(self.stream_ctx.input.mapper.metadata(), physical_metadata) {
+            return Ok(false);
+        }
+        let mut source = logical_tags.iter();
+        if !projected_tags.iter().all(|tag| {
+            source
+                .by_ref()
+                .any(|candidate| candidate.column_id == tag.column_id && candidate.name == tag.name)
+        }) {
+            return Ok(false);
+        }
+        let schema = self.stream_ctx.input.mapper.output_schema();
+        let arrow = schema.arrow_schema();
+        if projected_tags
+            .iter()
+            .any(|tag| arrow.field_with_name(tag.name.as_ref()).is_err())
+        {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     #[tracing::instrument(
@@ -823,6 +870,19 @@ impl RegionScanner for SeriesScan {
             .map(|preparation| preparation.schema))
     }
 
+    fn raw_series_projected_schema(
+        &self,
+        label_source: &RawLabelSource,
+        projected_tags: &[BoundTag],
+    ) -> Result<Option<Arc<SeriesSchema>>, BoxedError> {
+        if !self.projected_request_is_valid(label_source, projected_tags)? {
+            return Ok(None);
+        }
+        Ok(self
+            .prepare_raw_scan(label_source)?
+            .map(|preparation| preparation.schema))
+    }
+
     fn raw_series_identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
         if self.mode == SeriesScanMode::Prepared {
             datatypes::series::frame::SeriesIdentityEncoding::MetricId
@@ -861,21 +921,15 @@ impl RegionScanner for SeriesScan {
                 .check_scan_limit()
                 .map_err(BoxedError::new)
                 .map(|_| Some(preparation));
-            let future = self.prepare_series_with_raw(ctx, metrics_set, label_source, preparation);
+            let future =
+                self.prepare_series_with_raw(ctx, metrics_set, label_source, None, preparation);
             let labels = label_source.clone();
-            let stream = async_stream::try_stream! {
-                let source = future.await?.ok_or_else(|| BoxedError::new(InvalidRecordBatchSnafu { reason: "columnar prepared capability disappeared" }.build()))?;
-                let n = source.num_series() as u128;
-                let start = (n * partition as u128 / partitions as u128) as usize;
-                let end = (n * (partition + 1) as u128 / partitions as u128) as usize;
-                let mut reader = source.read_series(start..end)?;
-                while let Some(chunk) = reader.try_next().await? { yield chunk; }
-            };
+            let stream = prepared::partition_chunks(future, partition, partitions, false);
             return Ok(Some(raw::from_stream(
                 schema,
                 labels,
                 SeriesOrdering::KeyThenTime,
-                Box::pin(stream),
+                stream,
             )));
         }
         // Read Parquet regions through the ordinary per-series scan.
@@ -901,6 +955,52 @@ impl RegionScanner for SeriesScan {
         )))
     }
 
+    fn scan_projected_series_partition(
+        &self,
+        ctx: &QueryScanContext,
+        metrics_set: &ExecutionPlanMetricsSet,
+        partition: usize,
+        label_source: &RawLabelSource,
+        projected_tags: &[BoundTag],
+    ) -> Result<Option<LocalProjectedSeriesStream>, BoxedError> {
+        if !self.projected_request_is_valid(label_source, projected_tags)? {
+            return Ok(None);
+        }
+        let Some(preparation) = self.prepare_raw_scan(label_source)? else {
+            return Ok(None);
+        };
+        let partitions = self.properties.num_partitions().max(1);
+        if partition >= partitions {
+            return Err(BoxedError::new(
+                PartitionOutOfRangeSnafu {
+                    given: partition,
+                    all: partitions,
+                }
+                .build(),
+            ));
+        }
+        let schema = preparation.schema.clone();
+        let projected: Arc<[BoundTag]> = projected_tags.to_vec().into();
+        let preparation = self
+            .check_scan_limit()
+            .map_err(BoxedError::new)
+            .map(|_| Some(preparation));
+        let future = self.prepare_series_with_raw(
+            ctx,
+            metrics_set,
+            label_source,
+            Some(Arc::clone(&projected)),
+            preparation,
+        );
+        let stream = prepared::partition_chunks(future, partition, partitions, true);
+        Ok(Some(LocalProjectedSeriesStream::new(
+            schema,
+            SeriesOrdering::KeyThenTime,
+            projected,
+            stream,
+        )))
+    }
+
     fn prepare_series(
         &self,
         ctx: &QueryScanContext,
@@ -917,7 +1017,13 @@ impl RegionScanner for SeriesScan {
             .check_scan_limit()
             .map_err(BoxedError::new)
             .and_then(|_| self.prepare_raw_scan(label_source));
-        self.prepare_series_with_raw(ctx, metrics_set, label_source, preparation)
+        let future =
+            self.prepare_series_with_raw(ctx, metrics_set, label_source, None, preparation);
+        Box::pin(async move {
+            Ok(future
+                .await?
+                .map(|source| source as Arc<dyn PreparedSeriesSource>))
+        })
     }
 
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {

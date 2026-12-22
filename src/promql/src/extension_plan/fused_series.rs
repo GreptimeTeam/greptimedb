@@ -45,6 +45,7 @@
 //! was not compiled against, or an output schema the conversion cannot classify.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::fmt::{self, Formatter};
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
@@ -110,9 +111,9 @@ use crate::histogram_eval::HISTOGRAM_ROUTING_EXCLUDED_LABELS;
 use crate::native::execute::{InputId, NativeExecutionState, NativeExecutor, SourceFacts};
 use crate::native::metrics::NodeMetricsSnapshot;
 use crate::native::plan::{
-    AggregateStage, AggregateStateSchema, BoundInput, BoundMap, Grouping, InstantValue, MapOp,
-    NativeExpr, NativeNode, NativeTree, NativeType, isolated_candidate_ranking,
-    reads_across_series,
+    AggregateKind, AggregateStage, AggregateStateSchema, BoundInput, BoundMap, Grouping,
+    InstantValue, MapOp, NativeExpr, NativeNode, NativeTree, NativeType,
+    isolated_candidate_ranking, reads_across_series,
 };
 use crate::native::state::{StateChunk, state_row_from_frame_row};
 use crate::raw_time::RawTimeUnit;
@@ -748,6 +749,70 @@ impl FusedSeries {
         &self.binding
     }
 
+    /// The source-ordered tags a validated regional `Partial` count/sum over one raw
+    /// instant-sample field reads, or `None` when the tree is any other shape.
+    ///
+    /// The grouping may be empty; every group label must be an ordinary table tag. The returned
+    /// list preserves `tags`' source order rather than the grouping label order, so a scan
+    /// narrows its projected labels without reordering the source columns.
+    pub fn local_partial_aggregate_projection(
+        tree: &NativeTree,
+        tags: &[String],
+    ) -> Option<Vec<String>> {
+        let NativeExpr::Aggregate { input, op } = &tree.root().expr else {
+            return None;
+        };
+        if op.stage != AggregateStage::Partial
+            || !matches!(op.kind, AggregateKind::Count | AggregateKind::Sum)
+            || op.field_kind != FieldKind::Float
+            || !matches!(&tree.root().output, NativeType::AggregateState(_))
+        {
+            return None;
+        }
+        let Grouping::By(labels) = &op.group else {
+            return None;
+        };
+        if !keys_survive_metadata_drop(tags.iter().map(String::as_str)) {
+            return None;
+        }
+        let mut needed = HashSet::with_capacity(labels.len());
+        for label in labels.iter() {
+            let label = label.as_ref();
+            if !needed.insert(label)
+                || !keys_survive_metadata_drop([label])
+                || !tags.iter().any(|tag| tag.as_str() == label)
+            {
+                return None;
+            }
+        }
+        let NativeExpr::Instant {
+            input: selected,
+            op,
+        } = &input.expr
+        else {
+            return None;
+        };
+        if op.value != InstantValue::Sample {
+            return None;
+        }
+        let NativeExpr::Input(bound) = &selected.expr else {
+            return None;
+        };
+        if bound.source_index != 0 || bound.ordering == SeriesOrdering::Interleaved {
+            return None;
+        }
+        let schema = bound.output.samples()?;
+        if schema.eval_grid.is_some() || schema.fields.len() != 1 {
+            return None;
+        }
+        Some(
+            tags.iter()
+                .filter(|tag| needed.contains(tag.as_str()))
+                .cloned()
+                .collect(),
+        )
+    }
+
     /// The physical node that runs raw frame sources as this node's inputs.
     ///
     /// Each tuple binds a frame producer to its label source and ordering. Building the node
@@ -894,6 +959,10 @@ impl FusedSeries {
                         && count < width
                         && matching_policy.is_none()
                         && !isolated_candidate
+                        && crate::extension_plan::raw_series_source::projected_series_scan(
+                            input.as_ref(),
+                        )
+                        .is_none()
                     {
                         return routed_frames(input, width, SeriesRouting::RawPrimaryKey);
                     }
@@ -2611,6 +2680,30 @@ impl FusedSeriesExec {
                 )));
             }
             ensure_frame_matches_label_source(input.schema().as_ref(), label_source)?;
+            if let Some(projected) =
+                crate::extension_plan::raw_series_source::projected_series_scan(input.as_ref())
+                    .and_then(|scan| scan.projected_tags())
+            {
+                let expected = FusedSeries::local_partial_aggregate_projection(&tree, &tags);
+                let valid = format == FusedOutputFormat::SeriesFrame
+                    && inputs.len() == 1
+                    && index == 0
+                    && source_kinds[index] == FusedInputKind::Raw
+                    && expected.as_ref().is_some_and(|expected| {
+                        projected.len() == expected.len()
+                            && projected
+                                .iter()
+                                .zip(expected)
+                                .all(|(actual, expected)| actual.name.as_ref() == expected.as_str())
+                    });
+                if !valid {
+                    return Err(DataFusionError::Plan(
+                        "a local projected series scan is only valid for one validated regional \
+                         Partial count/sum over a single raw instant-sample field"
+                            .into(),
+                    ));
+                }
+            }
             let expected_content = match source_kinds[index] {
                 FusedInputKind::Raw => FrameContent::Raw,
                 FusedInputKind::Evaluated => FrameContent::Evaluated,
@@ -2986,11 +3079,18 @@ impl FusedSeriesExec {
             let chunks = match series_execution_plan(input.as_ref()) {
                 Some(plan) => Some(plan.execute_series(partition, Arc::clone(&context))?),
                 None if matches!(kind, FusedInputKind::Raw) => {
-                    crate::extension_plan::raw_series_source::typed_scan_chunks(
+                    match crate::extension_plan::raw_series_source::local_projected_scan_chunks(
                         input.as_ref(),
                         partition,
                         &context,
-                    )?
+                    )? {
+                        Some(chunks) => Some(chunks),
+                        None => crate::extension_plan::raw_series_source::typed_scan_chunks(
+                            input.as_ref(),
+                            partition,
+                            &context,
+                        )?,
+                    }
                 }
                 None => None,
             };

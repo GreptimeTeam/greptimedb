@@ -397,6 +397,33 @@ fn series_scan(plan: &dyn ExecutionPlan) -> Option<&SeriesScanExec> {
     }
 }
 
+pub(super) fn projected_series_scan(plan: &dyn ExecutionPlan) -> Option<&SeriesScanExec> {
+    series_scan(plan).filter(|scan| scan.projected_tags().is_some())
+}
+
+pub(super) fn local_projected_scan_chunks(
+    plan: &dyn ExecutionPlan,
+    partition: usize,
+    context: &TaskContext,
+) -> DataFusionResult<Option<SendableSeriesStream>> {
+    let Some(scan) = series_scan(plan) else {
+        return Ok(None);
+    };
+    if scan.projected_tags().is_none() {
+        return Ok(None);
+    }
+    let stream = scan
+        .execute_local_projected_series(partition, context)?
+        .ok_or_else(|| {
+            DataFusionError::Execution("local projected series scan has no local stream".into())
+        })?;
+    Ok(Some(
+        stream
+            .map(|chunk| chunk.map(|chunk| HandedSeriesChunk::uncharged(SeriesChunk::Raw(chunk))))
+            .boxed(),
+    ))
+}
+
 pub(super) fn typed_scan_chunks(
     plan: &dyn ExecutionPlan,
     partition: usize,
