@@ -446,6 +446,7 @@ impl SeriesScan {
         ctx: &QueryScanContext,
         metrics_set: &ExecutionPlanMetricsSet,
         label_source: &RawLabelSource,
+        partition: usize,
         preparation: Result<Option<RawScanPreparation>, BoxedError>,
     ) -> futures::future::BoxFuture<
         'static,
@@ -466,7 +467,7 @@ impl SeriesScan {
             &self.stream_ctx,
             ctx.explain_verbose,
             metrics_set,
-            0,
+            partition,
             &self.metrics_list,
         );
         Box::pin(async move {
@@ -861,7 +862,13 @@ impl RegionScanner for SeriesScan {
                 .check_scan_limit()
                 .map_err(BoxedError::new)
                 .map(|_| Some(preparation));
-            let future = self.prepare_series_with_raw(ctx, metrics_set, label_source, preparation);
+            let future = self.prepare_series_with_raw(
+                ctx,
+                metrics_set,
+                label_source,
+                partition,
+                preparation,
+            );
             let labels = label_source.clone();
             let stream = async_stream::try_stream! {
                 let source = future.await?.ok_or_else(|| BoxedError::new(InvalidRecordBatchSnafu { reason: "columnar prepared capability disappeared" }.build()))?;
@@ -894,7 +901,7 @@ impl RegionScanner for SeriesScan {
             preparation.schema,
             label_source.clone(),
             preparation.fields,
-            metrics,
+            move |cost| metrics.inc_convert_batch_cost(cost),
             preparation.predicates,
             SeriesOrdering::KeyThenTime,
             self.stream_ctx.input.append_mode,
@@ -917,7 +924,7 @@ impl RegionScanner for SeriesScan {
             .check_scan_limit()
             .map_err(BoxedError::new)
             .and_then(|_| self.prepare_raw_scan(label_source));
-        self.prepare_series_with_raw(ctx, metrics_set, label_source, preparation)
+        self.prepare_series_with_raw(ctx, metrics_set, label_source, 0, preparation)
     }
 
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
