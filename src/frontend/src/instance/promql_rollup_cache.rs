@@ -577,8 +577,12 @@ where
     // `try_join` returns as soon as either side fails, dropping the pending tail
     // future so a failed prefix does not wait for it. Polling the first tail batch
     // here starts the read while the prefix is still merging.
-    let ((), (mut stream, collector, mut next_batch)) =
-        futures::future::try_join(prefix, tail).await?;
+    let ((), (mut stream, collector, mut next_batch)) = CancellableFuture::new(
+        futures::future::try_join(prefix, tail),
+        Arc::clone(cancellation_handle),
+    )
+    .await
+    .map_err(|_| server_error::CancelledSnafu.build())??;
     let stream_schema = stream.schema();
     let expected_schema = prefix_schema.as_ref().unwrap_or(&stream_schema);
     if stream_schema.arrow_schema() != expected_schema.arrow_schema() {
@@ -1177,6 +1181,45 @@ mod tests {
         }
     }
 
+    /// A sink that holds every merge on `release` and signals when one reaches it.
+    struct HeldPrefixSink {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<StartSignal>,
+        merged: Arc<std::sync::atomic::AtomicUsize>,
+        discarded: Arc<std::sync::atomic::AtomicBool>,
+        done: Arc<tokio::sync::Notify>,
+    }
+
+    impl PrometheusRangeBatchSink for HeldPrefixSink {
+        fn merge_batch(&self, _batch: RecordBatch) -> server_error::Result<()> {
+            self.entered.notify_one();
+            self.release.wait();
+            self.merged
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn discard(&self) {
+            self.discarded
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for HeldPrefixSink {
+        fn drop(&mut self) {
+            self.done.notify_one();
+        }
+    }
+
+    /// Releases a held start signal even when a test unwinds.
+    struct ReleaseOnDrop(Arc<StartSignal>);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.signal();
+        }
+    }
+
     /// An executor that signals its window started and waits until the test releases it.
     struct HeldTailExecutor {
         started: Arc<tokio::sync::Notify>,
@@ -1207,6 +1250,33 @@ mod tests {
                 rows_of(&stmt).as_stream(),
                 PromqlAnnotationCollector::default(),
             ))
+        }
+    }
+
+    /// An executor that is pending on its first poll and fails on the next.
+    struct SecondPollFailExecutor {
+        polls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl WindowExecutor for SecondPollFailExecutor {
+        async fn execute_window_stream(
+            &self,
+            _stmt: EvalStmt,
+        ) -> server_error::Result<(SendableRecordBatchStream, PromqlAnnotationCollector)> {
+            std::future::poll_fn(|cx| {
+                if self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(())
+                }
+            })
+            .await;
+            Err(UnexpectedResultSnafu {
+                reason: "the tail failed".to_string(),
+            }
+            .build())
         }
     }
 
@@ -2387,6 +2457,158 @@ mod tests {
             None,
             stored(&cache, span(HEAD_MS + SPAN_MS, 5)),
             "a failed request publishes no coverage"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_ready_tail_while_the_prefix_is_held_returns_cancelled() {
+        let cache = cache();
+        fill(&cache, span(HEAD_MS, SPAN_STEPS));
+        let stmt = stmt_from("cpu", HEAD_MS, 40, STEP_MS);
+        let now = at(HEAD_MS + 25 * STEP_MS);
+        let handle = Arc::new(CancellationHandle::default());
+        let release = Arc::new(StartSignal::default());
+        let _release = ReleaseOnDrop(Arc::clone(&release));
+        let merged = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sink: PrometheusRangeBatchSinkRef = Arc::new(RecordingSink {
+            merged: Arc::clone(&merged),
+            first_merged: Arc::new(tokio::sync::Notify::new()),
+            wait_for_tail: Some(Arc::clone(&release)),
+        });
+        let executor = RecordingExecutor::default();
+
+        let outcome = {
+            let mut run = Box::pin(execute_range(
+                &executor,
+                &cache,
+                identity(),
+                &stmt,
+                now,
+                Some(&sink),
+                Arc::clone(&handle),
+            ));
+
+            assert!(futures::poll!(run.as_mut()).is_pending());
+            assert_eq!(
+                vec![(HEAD_MS + SPAN_MS, HEAD_MS + 39 * STEP_MS)],
+                executor.windows(),
+                "the tail ran and its first batch is ready on the first poll"
+            );
+
+            handle.cancel();
+            futures::poll!(run.as_mut())
+        };
+
+        let error = match outcome {
+            std::task::Poll::Ready(Err(error)) => error,
+            other => {
+                panic!("cancellation must return before the held prefix is released: {other:?}")
+            }
+        };
+        assert!(
+            matches!(&error, server_error::Error::Cancelled { .. }),
+            "cancellation returns the cancelled error: {error}"
+        );
+        assert_eq!(
+            0,
+            merged.load(std::sync::atomic::Ordering::SeqCst),
+            "the held prefix merged nothing before the cancellation returned"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_tail_returns_before_the_held_prefix_and_stops_it() {
+        let cache = cache();
+        let prefix_span = span(HEAD_MS, SPAN_STEPS);
+        let points = points_in(prefix_span);
+        let first = rows_at(&points[..10]);
+        let second = rows_at(&points[10..]);
+        let schema = first.schema();
+        let rows = RecordBatches::try_new(
+            schema,
+            vec![
+                first.take().pop().expect("one batch"),
+                second.take().pop().expect("one batch"),
+            ],
+        )
+        .unwrap();
+        fill_with(&cache, prefix_span, rows);
+        let stmt = stmt_from("cpu", HEAD_MS, 40, STEP_MS);
+        let now = at(HEAD_MS + 25 * STEP_MS);
+        let handle = Arc::new(CancellationHandle::default());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(StartSignal::default());
+        let _release = ReleaseOnDrop(Arc::clone(&release));
+        let merged = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let discarded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = Arc::new(tokio::sync::Notify::new());
+        let sink: PrometheusRangeBatchSinkRef = Arc::new(HeldPrefixSink {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            merged: Arc::clone(&merged),
+            discarded: Arc::clone(&discarded),
+            done: Arc::clone(&done),
+        });
+        let executor = SecondPollFailExecutor {
+            polls: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        let outcome = {
+            let mut run = Box::pin(execute_range(
+                &executor,
+                &cache,
+                identity(),
+                &stmt,
+                now,
+                Some(&sink),
+                Arc::clone(&handle),
+            ));
+
+            assert!(futures::poll!(run.as_mut()).is_pending());
+            tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                .await
+                .expect("the prefix merge is running and held");
+            futures::poll!(run.as_mut())
+        };
+
+        let error = match outcome {
+            std::task::Poll::Ready(Err(error)) => error,
+            other => {
+                panic!("the tail error must return before the prefix is released: {other:?}")
+            }
+        };
+        assert!(
+            matches!(
+                &error,
+                server_error::Error::UnexpectedResult { reason, .. } if reason == "the tail failed"
+            ),
+            "the tail's own error is returned: {error}"
+        );
+        assert!(
+            handle.is_cancelled(),
+            "dropping the failed join cancels the prefix guard"
+        );
+        assert!(
+            !discarded.load(std::sync::atomic::Ordering::SeqCst),
+            "a failed request leaves the partial response to the caller to drop"
+        );
+        assert_eq!(0, cache.hit_count(), "a failed prefix counts no hit");
+        assert_eq!(1, cache.entry_count(), "a failed request publishes nothing");
+        assert_eq!(
+            None,
+            stored(&cache, span(HEAD_MS + SPAN_MS, 5)),
+            "a failed request publishes no coverage"
+        );
+
+        drop(sink);
+        release.signal();
+        tokio::time::timeout(Duration::from_secs(5), done.notified())
+            .await
+            .expect("the cancelled prefix job finished");
+        assert_eq!(
+            1,
+            merged.load(std::sync::atomic::Ordering::SeqCst),
+            "the guard stops the prefix before its second batch"
         );
     }
 
