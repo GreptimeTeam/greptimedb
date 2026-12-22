@@ -7,7 +7,7 @@
 
 [case]
 name = "prom_rollup_cache_real_tail_slide"
-description = "Frontend rollup cache serving a one-step sliding 2048-series rate range with a real 5m tail"
+description = "Native PromQL frontend rollup cache serving a one-step sliding 2048-series rate range with a real 5m tail"
 
 [scenario]
 kind = "prom_remote_write_then_query"
@@ -23,6 +23,12 @@ step_millis = 60_000
 chunk_series_count = 256
 timeout_seconds = 600
 visibility_timeout_seconds = 300
+# Both targets must run the existing engine default; the driver's outer-script
+# opt-in appends `[query] experimental_native_promql = true` to both rendered
+# frontend configs. These untimed SHOW statements prove that default at runtime
+# before measurement starts and fail the run closed when it is not true.
+base_setup_sql = ["SHOW query.experimental_native_promql"]
+candidate_setup_sql = ["SHOW query.experimental_native_promql"]
 
 [scenario.remote_write.value]
 pattern = "linear"
@@ -43,6 +49,9 @@ ttl = "1h"
 # First query is the untimed prime: the runner validates queries[0] once before
 # any timed sample, so this is the one-step preceding window that fills the cache.
 # Keeping iterations = 0 prevents a second request for the prime window.
+# The timed HTTP request carries no per-request hint or session option:
+# `require_native` is forbidden on `prom_http`, so the verified engine default
+# routes it natively on both targets.
 [[scenario.queries]]
 name = "prime_prev_step"
 kind = "prom_http"
@@ -65,3 +74,16 @@ end = "__MEASURED_END__"
 step = "60s"
 warmup = 0
 iterations = 1
+
+# Separate untimed plan probe: `require_native` makes the runner request the
+# native route and inspect this TQL ANALYZE JSON plan tree for a FusedSeries node
+# on every target, failing closed if the same expression is declined. It does
+# not time or observe the `prom_http` requests, prove cache reuse/hits, or act as
+# a scan witness; it only proves the planner route for the same expression.
+[[scenario.queries]]
+name = "native_route_plan_probe"
+kind = "sql"
+query = "TQL ANALYZE FORMAT JSON (__MEASURED_START__, __MEASURED_END__, '60s') rate(prom_rollup_cache_real_tail_slide{host=~\"host.*\"}[5m])"
+require_native = true
+warmup = 0
+iterations = 0

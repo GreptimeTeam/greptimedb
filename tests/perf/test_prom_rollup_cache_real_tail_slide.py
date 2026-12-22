@@ -41,6 +41,21 @@ START_CLOCK = MINUTE + 58.312
 EXIT_CLOCK = MINUTE + 63.0
 
 
+def make_prepare_report(base_value: object = "true", candidate_value: object = "true") -> dict:
+    def target(name: str, value: object) -> dict:
+        return {
+            "name": name,
+            "status": "ok",
+            "setup_sql": [{
+                "sql": driver.NATIVE_OPTION_QUERY,
+                "ok": True,
+                "response": {"data": [{driver.NATIVE_OPTION_KEY: value}]},
+            }],
+        }
+
+    return {"status": "ok", "base": target("base", base_value), "candidate": target("candidate", candidate_value)}
+
+
 def response(start: int) -> dict:
     result = [{
         "metric": {"__name__": "prom_rollup_cache_real_tail_slide", "host": f"host{index % 1024:04d}", "instance": f"instance{index:06d}"},
@@ -57,15 +72,20 @@ def make_report(m_s: int = M, measured: dict | None = None) -> dict:
             "name": name, "status": "measured", "validation_errors": [],
             "validation": [{"ok": True, "status": 200, "query": driver.QUERY, "latency_ms": 1.0, "response": prime}],
             "measurements": [
-                {"name": driver.PRIME_NAME, "iterations": 0, "samples": [], "status": "ok"},
+                {"name": driver.PRIME_NAME, "iterations": 0, "samples": [], "status": "ok", "latency_ms_median": None, "latency_ms_p95": None},
                 {"name": driver.MEASURED_NAME, "iterations": 1, "status": "ok", "latency_ms_median": 2.0, "latency_ms_p95": 2.0,
                  "samples": [{"ok": True, "status": 200, "query": driver.QUERY, "latency_ms": 2.0, "response": measured}]},
+                {"name": driver.PROBE_NAME, "iterations": 0, "samples": [], "status": "ok", "latency_ms_median": None, "latency_ms_p95": None},
             ],
         }
 
     return {"status": "ok", "queries": [
-        {"name": driver.PRIME_NAME, "start": str(m_s - 3600), "end": str(m_s - 60), "step": "60s", "warmup": 0, "iterations": 0},
-        {"name": driver.MEASURED_NAME, "start": str(m_s - 3540), "end": str(m_s), "step": "60s", "warmup": 0, "iterations": 1},
+        {"name": driver.PRIME_NAME, "kind": "prom_http", "query": driver.QUERY, "start": str(m_s - 3600), "end": str(m_s - 60),
+         "step": "60s", "warmup": 0, "iterations": 0},
+        {"name": driver.MEASURED_NAME, "kind": "prom_http", "query": driver.QUERY, "start": str(m_s - 3540), "end": str(m_s),
+         "step": "60s", "warmup": 0, "iterations": 1},
+        {"name": driver.PROBE_NAME, "kind": "sql", "query": driver.probe_query(m_s), "start": None, "end": None, "step": None,
+         "warmup": 0, "iterations": 0, "require_native": True},
     ], "targets": [target("base"), target("candidate")]}
 
 
@@ -87,11 +107,28 @@ class RealTailSlideCaseTest(unittest.TestCase):
         base, candidate = self.report["targets"]
         measured = candidate["measurements"][1]
         sample = measured["samples"][0]
-        bad_candidate = {**candidate, "measurements": [candidate["measurements"][0], {**measured, "samples": [{**sample, "response": varied(sample["response"])}]}]}
+        probe = candidate["measurements"][2]
+        bad_measured = {**candidate, "measurements": [
+            candidate["measurements"][0],
+            {**measured, "samples": [{**sample, "response": varied(sample["response"])}]},
+            probe,
+        ]}
         bad_reports = [
-            ({**self.report, "targets": [base, bad_candidate]}, "differ"),
+            ({**self.report, "targets": [base, bad_measured]}, "differ"),
             ({**self.report, "status": "failed"}, "not successful"),
-            ({**self.report, "targets": [base, {**candidate, "measurements": [candidate["measurements"][0], {**measured, "latency_ms_median": 0}]}]}, "positive timing"),
+            ({**self.report, "targets": [base, {**candidate, "measurements": [
+                candidate["measurements"][0],
+                {**measured, "latency_ms_median": 0},
+                probe,
+            ]}]}, "positive timing"),
+            ({**self.report, "targets": [base, {**candidate, "measurements": [
+                candidate["measurements"][0], measured, {**probe, "iterations": 1},
+            ]}]}, "probe must be untimed"),
+            ({**self.report, "targets": [base, {**candidate, "validation_errors": [{"error": "legacy route"}]}]}, "not successful"),
+            ({**self.report, "queries": [
+                self.report["queries"][0], self.report["queries"][1],
+                {k: v for k, v in self.report["queries"][2].items() if k != "require_native"},
+            ]}, "native_route_plan_probe"),
         ]
         for bad, message in bad_reports:
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
@@ -140,6 +177,46 @@ class RealTailSlideCaseTest(unittest.TestCase):
                 ):
                     raise KeyError("entered")
             self.assertIn(f'start = "{MINUTE - 1 - 3600}"', runtime.read_text(encoding="utf-8"))
+            rendered = tomllib.loads(runtime.read_text(encoding="utf-8"))
+            self.assertEqual(rendered["scenario"]["queries"][2]["query"], driver.probe_query(MINUTE - 1))
+
+    def test_native_default_and_plan_probe_are_verified_before_measure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            prepare = Path(tmp) / "prepare-remote.json"
+            prepare.write_text(json.dumps(make_prepare_report()), encoding="utf-8")
+            driver.validate_native_default(prepare)
+            for bad, message in (
+                (make_prepare_report(base_value="false"), "base target does not default to Native PromQL"),
+                (make_prepare_report(candidate_value=False), "candidate target does not default to Native PromQL"),
+                ({"status": "ok", "base": {"status": "ok", "setup_sql": []}, "candidate": make_prepare_report()["candidate"]},
+                 "base prepare target lacks one"),
+                ({"status": "failed"}, "prepare report is not successful"),
+            ):
+                with self.subTest(message=message):
+                    prepare.write_text(json.dumps(bad), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, message):
+                        driver.validate_native_default(prepare)
+
+            runtime, report_path = Path(tmp) / "case.runtime.toml", Path(tmp) / "report.json"
+            template = driver.TEMPLATE.read_text(encoding="utf-8")
+            prepare.write_text(json.dumps(make_prepare_report(base_value="false")), encoding="utf-8")
+            entered = False
+            with self.assertRaisesRegex(RuntimeError, "native|Native PromQL"):
+                with driver.measure_window(
+                    runtime, template, ((M - 3900 + 59) // 60) * 60, (M // 60) * 60, report_path,
+                    lambda: float(START_CLOCK), monotonic=lambda: 10.0, prepare_path=prepare,
+                ):
+                    entered = True
+            self.assertFalse(entered)
+            self.assertEqual(json.loads(report_path.read_text(encoding="utf-8"))["status"], "failed")
+            prepare.unlink()
+            with self.assertRaisesRegex(RuntimeError, "cannot read native-route prepare report"):
+                with driver.measure_window(
+                    runtime, template, ((M - 3900 + 59) // 60) * 60, (M // 60) * 60, report_path,
+                    lambda: float(START_CLOCK), monotonic=lambda: 10.0, prepare_path=prepare,
+                ):
+                    entered = True
+            self.assertFalse(entered)
 
     def test_outer_hooks_only_the_measure_subprocess(self) -> None:
         outer, events = driver.load_outer(), []
@@ -165,12 +242,39 @@ class RealTailSlideCaseTest(unittest.TestCase):
         self.assertNotIn("hook-exit", events[measure + 2 :])
         self.assertIn("finalize-remote", events[measure + 2 :])
 
+    def test_outer_appends_case_frontend_config_only_when_opted_in(self) -> None:
+        outer = driver.load_outer()
+        for extra in (None, driver.NATIVE_FRONTEND_CONFIG):
+            with self.subTest(extra=bool(extra)), tempfile.TemporaryDirectory() as tmp:
+                def run(command, **kwargs):
+                    phase = command[1]
+                    if phase == "render-remote-config":
+                        Path(command[command.index("--output") + 1]).write_text("[prom_store]\nenable = true\n", encoding="utf-8")
+                    if phase == "measure":
+                        Path(command[command.index("--output") + 1]).write_text(
+                            json.dumps({"status": "ok", "targets": [], "thresholds": []}), encoding="utf-8")
+                    return types.SimpleNamespace(returncode=0)
+
+                args = types.SimpleNamespace(http_timeout="1")
+                if extra is not None:
+                    args.remote_frontend_config_extra = extra
+                with (patch.object(outer, "allocate_ports", return_value=list(range(10000, 10016))),
+                      patch.object(outer, "start_component"), patch.object(outer, "stop_component"),
+                      patch.object(outer.subprocess, "run", side_effect=run)):
+                    status = outer.run_remote_case(args, Path("case.toml"), Path(tmp), Path("base"), Path("candidate"),
+                                                   Path("fixture"), Path("runner"))
+                self.assertEqual(status, 0)
+                expected = "[prom_store]\nenable = true\n" + (extra or "")
+                for target in ("base", "candidate"):
+                    self.assertEqual((Path(tmp) / target / "frontend-prom-store.toml").read_text(encoding="utf-8"), expected)
+
     def test_run_case_returns_nonzero_and_failed_report_outside_phase(self) -> None:
         now, test, outer = [START_CLOCK], self, types.SimpleNamespace()
 
         def run_remote_case(args, case, work_dir, *binaries, measure_context=None):
             case_path, work = Path(case), Path(work_dir)
             test.assertEqual(case_path.read_text(encoding="utf-8").count("__PRIME_START__"), 1)
+            (work / "prepare-remote.json").write_text(json.dumps(make_prepare_report()), encoding="utf-8")
             with measure_context:
                 (work / "query-regression-report.json").write_text(json.dumps({"status": "ok", "targets": [], "thresholds": []}), encoding="utf-8")
                 now[0] = float(MINUTE + 118.0)
@@ -238,10 +342,43 @@ class RealTailSlideCaseTest(unittest.TestCase):
             for path in artifacts:
                 self.assertEqual(path.read_bytes(), before[path], path.name)
 
-    def test_shipped_template_pins_candidate_only_5m_tail(self) -> None:
-        prom_store = tomllib.loads(driver.TEMPLATE.read_text(encoding="utf-8"))["scenario"]["remote_write"]["prom_store"]
+    def test_run_case_requests_native_engine_default_for_both_targets(self) -> None:
+        outer, seen = types.SimpleNamespace(), []
+
+        def run_remote_case(args, case, work_dir, *binaries, measure_context=None):
+            seen.append(getattr(args, "remote_frontend_config_extra", None))
+            (Path(work_dir) / "query-regression-report.json").write_text(
+                json.dumps({"status": "ok", "targets": [], "thresholds": []}), encoding="utf-8")
+            return 0
+
+        outer.run_remote_case = run_remote_case
+        with tempfile.TemporaryDirectory() as tmp:
+            args = types.SimpleNamespace(work_dir=Path(tmp), http_timeout="300", base_bin=Path("base"),
+                                         candidate_bin=Path("candidate"), fixture_generator=Path("fixture"), runner=Path("runner"),
+                                         summary_script=Path(tmp) / "missing.py", summary_output=None)
+            self.assertEqual(driver.run_case(args, outer, clock=lambda: float(START_CLOCK)), 0)
+        self.assertEqual(seen, [driver.NATIVE_FRONTEND_CONFIG])
+
+    def test_shipped_template_pins_candidate_only_5m_tail_and_native_route(self) -> None:
+        scenario = tomllib.loads(driver.TEMPLATE.read_text(encoding="utf-8"))["scenario"]
+        remote_write = scenario["remote_write"]
+        prom_store = remote_write["prom_store"]
         self.assertNotIn("promql_rollup_cache", prom_store)
         self.assertEqual(prom_store["candidate_promql_rollup_cache"]["tail"], "5m")
+        self.assertEqual(remote_write["base_setup_sql"], [driver.NATIVE_OPTION_QUERY])
+        self.assertEqual(remote_write["candidate_setup_sql"], [driver.NATIVE_OPTION_QUERY])
+        queries = scenario["queries"]
+        self.assertEqual([query["name"] for query in queries],
+                         [driver.PRIME_NAME, driver.MEASURED_NAME, driver.PROBE_NAME])
+        for query in queries[:2]:
+            self.assertEqual(query["kind"], "prom_http")
+            self.assertNotIn("require_native", query)
+        probe = queries[2]
+        self.assertEqual(probe["kind"], "sql")
+        self.assertIs(probe["require_native"], True)
+        self.assertEqual((probe["warmup"], probe["iterations"]), (0, 0))
+        self.assertEqual(probe["query"],
+                         "TQL ANALYZE FORMAT JSON (__MEASURED_START__, __MEASURED_END__, '60s') " + driver.QUERY)
 
 
 if __name__ == "__main__":

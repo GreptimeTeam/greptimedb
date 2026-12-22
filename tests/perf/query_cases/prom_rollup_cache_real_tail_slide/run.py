@@ -35,9 +35,16 @@ OUTER_SCRIPT = REPO_ROOT / ".github/scripts/query-regression-run.py"
 SUMMARY_SCRIPT = REPO_ROOT / ".github/scripts/query-regression-summary.py"
 CASE_NAME = "prom_rollup_cache_real_tail_slide"
 QUERY = 'rate(prom_rollup_cache_real_tail_slide{host=~"host.*"}[5m])'
-PRIME_NAME, MEASURED_NAME = "prime_prev_step", "slide_refresh_real_tail"
+NATIVE_OPTION_QUERY = "SHOW query.experimental_native_promql"
+NATIVE_OPTION_KEY = "query.experimental_native_promql"
+NATIVE_FRONTEND_CONFIG = "[query]\nexperimental_native_promql = true\n"
+PRIME_NAME, MEASURED_NAME, PROBE_NAME = "prime_prev_step", "slide_refresh_real_tail", "native_route_plan_probe"
 STEP_S, POINTS, SERIES = 60, 60, 2048
 RAW_PAST_S, RAW_SAMPLES = 3960, 120
+
+
+def probe_query(m_s: int) -> str:
+    return f"TQL ANALYZE FORMAT JSON ({m_s - 3540}, {m_s}, '60s') {QUERY}"
 
 
 def _require(condition: object, message: str) -> None:
@@ -52,8 +59,11 @@ def render_case(template: str, raw_start_s: int, m_s: int | None = None) -> str:
         return text
     windows = {"__PRIME_START__": m_s - 3600, "__PRIME_END__": m_s - 60, "__MEASURED_START__": m_s - 3540, "__MEASURED_END__": m_s}
     for token, value in windows.items():
-        _require(f'"{token}"' in text, f"template missing {token}")
-        text = text.replace(f'"{token}"', f'"{value}"')
+        quoted = f'"{token}"'
+        _require(quoted in text or token in text, f"template missing {token}")
+        if quoted in text:
+            text = text.replace(quoted, f'"{value}"')
+        text = text.replace(token, str(value))
     return text
 
 
@@ -97,14 +107,48 @@ def _normalize(response: object, start_s: int) -> dict:
     return normalized
 
 
+def validate_native_default(prepare_path: Path) -> None:
+    try:
+        report = json.loads(prepare_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"cannot read native-route prepare report {prepare_path}: {error}") from error
+    _require(isinstance(report, dict) and report.get("status") == "ok", "prepare report is not successful")
+    for target_name in ("base", "candidate"):
+        target = report.get(target_name)
+        _require(isinstance(target, dict) and target.get("status") == "ok", f"{target_name} prepare target is not successful")
+        setup = target.get("setup_sql")
+        _require(isinstance(setup, list), f"{target_name} prepare target lacks setup SQL results")
+        matches = [entry for entry in setup if isinstance(entry, dict) and entry.get("sql") == NATIVE_OPTION_QUERY]
+        _require(len(matches) == 1, f"{target_name} prepare target lacks one {NATIVE_OPTION_QUERY} result")
+        entry = matches[0]
+        _require(entry.get("ok") is True, f"{target_name} {NATIVE_OPTION_QUERY} did not succeed")
+        response = entry.get("response")
+        data = response.get("data") if isinstance(response, dict) else None
+        _require(isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict),
+                 f"{target_name} {NATIVE_OPTION_QUERY} response has no single row")
+        values = [value for key, value in data[0].items() if str(key).lower() == NATIVE_OPTION_KEY]
+        _require(len(values) == 1, f"{target_name} {NATIVE_OPTION_QUERY} response names no option")
+        value = values[0]
+        _require(value is True or (isinstance(value, str) and value.lower() == "true"),
+                 f"{target_name} target does not default to Native PromQL (got {value!r})")
+
+
 def validate_report(report: object, m_s: int) -> None:
     _require(isinstance(report, dict) and report.get("status") == "ok", "measure report is not successful")
-    expected = [(PRIME_NAME, m_s - 3600, m_s - 60, 0), (MEASURED_NAME, m_s - 3540, m_s, 1)]
+    prime_start, prime_end, measured_start, measured_end = m_s - 3600, m_s - 60, m_s - 3540, m_s
+    expected = [
+        (PRIME_NAME, "prom_http", QUERY, str(prime_start), str(prime_end), "60s", 0, 0, False),
+        (MEASURED_NAME, "prom_http", QUERY, str(measured_start), str(measured_end), "60s", 0, 1, False),
+        (PROBE_NAME, "sql", probe_query(m_s), None, None, None, 0, 0, True),
+    ]
     queries = report.get("queries")
-    _require(isinstance(queries, list) and len(queries) == 2, "report must hold exactly the prime and measured queries")
-    for query, (name, start_s, end_s, iterations) in zip(queries, expected):
-        actual = (query.get("name"), str(query.get("start")), str(query.get("end")), query.get("step"), query.get("warmup"), query.get("iterations")) if isinstance(query, dict) else None
-        _require(actual == (name, str(start_s), str(end_s), "60s", 0, iterations), f"report query {name} does not match minute {m_s}")
+    _require(isinstance(queries, list) and len(queries) == 3, "report must hold the prime, measured and native-route probe queries")
+    for query, expectation in zip(queries, expected):
+        actual = (
+            query.get("name"), query.get("kind"), query.get("query"), query.get("start"), query.get("end"),
+            query.get("step"), query.get("warmup"), query.get("iterations"), bool(query.get("require_native", False)),
+        ) if isinstance(query, dict) else None
+        _require(actual == expectation, f"report query {expectation[0]} does not match minute {m_s}")
     targets = report.get("targets")
     _require(isinstance(targets, list) and [t.get("name") for t in targets if isinstance(t, dict)] == ["base", "candidate"], "report must hold base and candidate targets")
     normalized = {}
@@ -116,8 +160,8 @@ def validate_report(report: object, m_s: int) -> None:
         prime = validations[0]
         _require(prime.get("ok") is True and prime.get("status") == 200 and _positive(prime.get("latency_ms")), f"{name} prime validation did not succeed")
         measurements = target.get("measurements")
-        _require(isinstance(measurements, list) and [m.get("name") for m in measurements if isinstance(m, dict)] == [PRIME_NAME, MEASURED_NAME], f"{name} target lacks prime and measured shapes")
-        prime_measure, measured = measurements
+        _require(isinstance(measurements, list) and [m.get("name") for m in measurements if isinstance(m, dict)] == [PRIME_NAME, MEASURED_NAME, PROBE_NAME], f"{name} target lacks prime, measured and probe shapes")
+        prime_measure, measured, probe = measurements
         _require(prime_measure.get("iterations") == 0 and prime_measure.get("samples") == [] and prime_measure.get("status") == "ok", f"{name} prime query was not untimed")
         samples = measured.get("samples")
         _require(measured.get("iterations") == 1 and measured.get("status") == "ok" and isinstance(samples, list) and len(samples) == 1, f"{name} target must measure exactly one slide")
@@ -125,6 +169,9 @@ def validate_report(report: object, m_s: int) -> None:
         _require(sample.get("ok") is True and sample.get("status") == 200 and sample.get("query") == QUERY
                  and _positive(sample.get("latency_ms")) and _positive(measured.get("latency_ms_median"))
                  and _positive(measured.get("latency_ms_p95")), f"{name} measured slide is not a successful positive timing")
+        _require(probe.get("iterations") == 0 and probe.get("samples") == [] and probe.get("status") == "ok"
+                 and probe.get("latency_ms_median") is None and probe.get("latency_ms_p95") is None,
+                 f"{name} native-route probe must be untimed")
         normalized[name] = (_normalize(prime.get("response"), m_s - 3600), _normalize(sample.get("response"), m_s - 3540))
     _require(normalized["base"] == normalized["candidate"], "base and candidate results differ for the prime or measured window")
 
@@ -132,7 +179,7 @@ def validate_report(report: object, m_s: int) -> None:
 @contextmanager
 def measure_window(
     runtime_case: Path, template: str, raw_start_s: int, raw_end_s: int, report_path: Path, clock,
-    monotonic=None,
+    monotonic=None, prepare_path: Path | None = None,
 ):
     monotonic = monotonic or time.monotonic
     started = clock()
@@ -151,6 +198,12 @@ def measure_window(
         error = f"fixture [{raw_start_s}, {raw_end_s}] does not cover the window from M={m_s}"
         mark_failed(report_path, error)
         raise RuntimeError(error)
+    if prepare_path is not None:
+        try:
+            validate_native_default(Path(prepare_path))
+        except Exception as error:
+            mark_failed(report_path, error)
+            raise RuntimeError(str(error)) from error
     runtime_case.write_text(render_case(template, raw_start_s, m_s), encoding="utf-8")
     yield
     report = None
@@ -200,11 +253,15 @@ def run_case(args: argparse.Namespace, outer, *, clock=time.time) -> int:
     raw_end_s = raw_start_s + (RAW_SAMPLES - 1) * STEP_S
     runtime_case.write_text(render_case(template, raw_start_s), encoding="utf-8")
     status, error = 1, None
+    args.remote_frontend_config_extra = NATIVE_FRONTEND_CONFIG
     try:
         status = outer.run_remote_case(
             args, runtime_case, work_dir,
             Path(args.base_bin), Path(args.candidate_bin), Path(args.fixture_generator), Path(args.runner),
-            measure_context=measure_window(runtime_case, template, raw_start_s, raw_end_s, report_path, clock),
+            measure_context=measure_window(
+                runtime_case, template, raw_start_s, raw_end_s, report_path, clock,
+                prepare_path=work_dir / "prepare-remote.json",
+            ),
         )
     except Exception as exc:
         print(f"error: {exc}", flush=True)

@@ -484,6 +484,13 @@ def run_remote_case(
         render_status = subprocess.run(render, check=False).returncode
         if render_status != 0:
             return render_status
+        extra_frontend_config = getattr(args, "remote_frontend_config_extra", None)
+        if extra_frontend_config:
+            if not isinstance(extra_frontend_config, str):
+                raise RuntimeError("remote_frontend_config_extra must be a string")
+            existing = target.frontend_config.read_text(encoding="utf-8")
+            separator = "" if not existing or existing.endswith("\n") else "\n"
+            target.frontend_config.write_text(existing + separator + extra_frontend_config, encoding="utf-8")
 
     procs: dict[tuple[str, str], subprocess.Popen[bytes]] = {}
     report = work_dir / "query-regression-report.json"
