@@ -75,8 +75,12 @@ pub struct NativeIndexWriter {
     base: u64,
     /// Length-prefixed FST of each encoded segment, written into the footer.
     directories: Vec<u8>,
+    /// Rank of the term whose row count a pair's word must reach; see
+    /// [`COMMON_TERMS`]. A field so tests can change it.
     pub(super) common_terms: usize,
+    /// Rows each word of a pair must have; see [`PAIR_MIN_ROWS`].
     pub(super) pair_min_rows: u32,
+    /// Tokens of the rows rebuilt at once to find pairs; see [`REBUILD_TOKENS`].
     pub(super) rebuild_tokens: usize,
     /// Bytes the pairs of a segment and the rows rebuilt to find them may
     /// take; a segment whose pairs need more has none.
@@ -138,9 +142,14 @@ impl TermPositions {
 /// The separator dictionary of a blob with positions.
 #[derive(Default)]
 struct Separators {
+    /// Id of each separator in `list`.
     ids: HashMap<Box<str>, u32>,
+    /// Separators in id order, written into the footer.
     list: Vec<Box<str>>,
+    /// Some separator was not listed because the dictionary was full or it was
+    /// too long; it is recorded as [`SEPARATOR_UNKNOWN`].
     has_unknown: bool,
+    /// Bytes charged for `ids` and `list`.
     memory: usize,
 }
 
@@ -484,7 +493,8 @@ struct Block {
     keys: Vec<u8>,
     /// Row id deltas of each term, as varints, in term order.
     postings: Vec<u8>,
-    /// `None` unless the writer records positions.
+    /// Encoded occurrences of each term, in term order; `None` unless the
+    /// writer records positions.
     positions: Option<Vec<u8>>,
 }
 
