@@ -39,6 +39,7 @@ use crate::manifest::manager::RemoveFileOptions;
 use crate::region::ManifestStats;
 use crate::sst::FormatType;
 use crate::sst::file::{self, FileMeta, FileMetaRef};
+use crate::sst::file_map::FileMap;
 use crate::sst::file_metadata::FileMetadataInternerRef;
 use crate::wal::EntryId;
 
@@ -222,13 +223,13 @@ pub struct RegionManifest {
     pub metadata: RegionMetadataRef,
     /// SST files.
     #[serde(with = "codec::file_map")]
-    pub files: HashMap<FileId, FileMetaRef>,
+    pub files: FileMap<FileMetaRef>,
     #[serde(
         default,
-        skip_serializing_if = "HashMap::is_empty",
+        skip_serializing_if = "FileMap::is_empty",
         with = "codec::file_map"
     )]
-    pub series_indexes: HashMap<FileId, FileMetaRef>,
+    pub series_indexes: FileMap<FileMetaRef>,
     /// Removed files, which are not in the current manifest but may still be kept for a while.
     /// This is a list of (set of files, timestamp) pairs, where the timestamp is the time when
     /// the files are removed from manifest. The timestamp is in milliseconds since unix epoch.
@@ -410,12 +411,12 @@ impl RemapStagingBlob {
 #[derive(Serialize)]
 struct SharedManifestFiles<'a> {
     #[serde(serialize_with = "codec::file_map::serialize")]
-    files: &'a HashMap<FileId, FileMetaRef>,
+    files: &'a FileMap<FileMetaRef>,
     #[serde(
-        skip_serializing_if = "HashMap::is_empty",
+        skip_serializing_if = "FileMap::is_empty",
         serialize_with = "codec::file_map::serialize"
     )]
-    series_indexes: &'a HashMap<FileId, FileMetaRef>,
+    series_indexes: &'a FileMap<FileMetaRef>,
 }
 
 impl RegionManifest {
@@ -464,8 +465,8 @@ impl RegionManifest {
 pub struct RegionManifestBuilder {
     file_metadata_interner: FileMetadataInternerRef,
     metadata: Option<RegionMetadataRef>,
-    files: HashMap<FileId, FileMetaRef>,
-    series_indexes: HashMap<FileId, FileMetaRef>,
+    files: FileMap<FileMetaRef>,
+    series_indexes: FileMap<FileMetaRef>,
     pub removed_files: RemovedFilesRecord,
     flushed_entry_id: EntryId,
     flushed_sequence: SequenceNumber,
@@ -690,7 +691,7 @@ impl RegionManifestBuilder {
         }
     }
 
-    pub fn files(&self) -> &HashMap<FileId, FileMetaRef> {
+    pub fn files(&self) -> &FileMap<FileMetaRef> {
         &self.files
     }
 
@@ -1304,7 +1305,7 @@ mod tests {
             serde_json::from_str(region_metadata).expect("Failed to parse region metadata");
         let manifest = RegionManifest {
             metadata: metadata.clone(),
-            files: HashMap::new(),
+            files: Default::default(),
             flushed_entry_id: 0,
             flushed_sequence: 0,
             committed_sequence: None,
@@ -1498,7 +1499,7 @@ mod tests {
             new_from_old,
             RegionManifest {
                 metadata: metadata.clone(),
-                files: HashMap::new(),
+                files: Default::default(),
                 removed_files: Default::default(),
                 flushed_entry_id: 0,
                 flushed_sequence: 0,
@@ -1516,7 +1517,7 @@ mod tests {
 
         let new_manifest = RegionManifest {
             metadata: metadata.clone(),
-            files: HashMap::new(),
+            files: Default::default(),
             removed_files: Default::default(),
             flushed_entry_id: 0,
             flushed_sequence: 0,
