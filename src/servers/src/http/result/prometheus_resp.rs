@@ -216,8 +216,24 @@ impl PrometheusJsonResponse {
     }
 
     /// Merges data and annotations from another expanded PromQL query response.
+    ///
+    /// The first error is kept, a failed response never carries partial data, and
+    /// annotations merge and deduplicate in every case.
     pub(crate) fn append_query_response(&mut self, mut other: Self) {
-        self.data.append(other.data);
+        let self_failed = self.error.is_some();
+        let other_failed = other.error.is_some();
+        if !self_failed && !other_failed {
+            self.data.append(other.data);
+        } else if other_failed && !self_failed {
+            self.status = other.status;
+            self.error = other.error.take();
+            self.error_type = other.error_type.take();
+            self.status_code = other.status_code;
+            self.data = PrometheusResponse::None;
+            self.resp_metrics.clear();
+        } else {
+            self.data = PrometheusResponse::None;
+        }
         merge_annotations(&mut self.warnings, other.warnings.take());
         merge_annotations(&mut self.infos, other.infos.take());
     }
@@ -1122,6 +1138,63 @@ mod tests {
                 ..
             }) if series.len() == 1 && series[0].values.len() == 3
         ));
+    }
+
+    #[test]
+    fn append_query_response_keeps_the_first_error() {
+        let success = || {
+            PrometheusJsonResponse::success(PrometheusResponse::PromData(PromData {
+                result_type: "vector".to_string(),
+                result: PromQueryResult::Vector(Vec::new()),
+            }))
+        };
+        let error = |error_type, message| PrometheusJsonResponse::error(error_type, message);
+
+        let mut response = error(StatusCode::Unsupported, "first");
+        response.warnings = Some(vec!["first warning".to_string()]);
+        let mut other = success();
+        other.infos = Some(vec!["other info".to_string()]);
+        response.append_query_response(other);
+        assert_eq!(Some("first".to_string()), response.error);
+        assert_eq!(Some(StatusCode::Unsupported), response.status_code);
+        assert!(matches!(response.data, PrometheusResponse::None));
+        assert_eq!(response.warnings, Some(vec!["first warning".to_string()]));
+        assert_eq!(response.infos, Some(vec!["other info".to_string()]));
+
+        let mut response = success();
+        response.warnings = Some(vec!["left warning".to_string()]);
+        response
+            .resp_metrics
+            .insert("metric".to_string(), serde_json::Value::from(1));
+        let mut other = error(StatusCode::InvalidArguments, "last");
+        other.warnings = Some(vec!["right warning".to_string()]);
+        other.infos = Some(vec!["last info".to_string()]);
+        response.append_query_response(other);
+        assert_eq!(Some("last".to_string()), response.error);
+        assert_eq!(Some(StatusCode::InvalidArguments), response.status_code);
+        assert!(matches!(response.data, PrometheusResponse::None));
+        assert!(response.resp_metrics.is_empty());
+        assert_eq!(
+            response.warnings,
+            Some(vec![
+                "left warning".to_string(),
+                "right warning".to_string()
+            ])
+        );
+        assert_eq!(response.infos, Some(vec!["last info".to_string()]));
+
+        let mut response = error(StatusCode::Unsupported, "first");
+        response.infos = Some(vec!["first info".to_string()]);
+        let mut other = error(StatusCode::InvalidArguments, "last");
+        other.infos = Some(vec!["first info".to_string(), "last info".to_string()]);
+        response.append_query_response(other);
+        assert_eq!(Some("first".to_string()), response.error);
+        assert_eq!(Some(StatusCode::Unsupported), response.status_code);
+        assert!(matches!(response.data, PrometheusResponse::None));
+        assert_eq!(
+            response.infos,
+            Some(vec!["first info".to_string(), "last info".to_string()])
+        );
     }
 
     #[tokio::test]
