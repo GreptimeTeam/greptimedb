@@ -564,6 +564,7 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
         merge_field_start: 0,
         context: source.context.clone(),
         labels: source.labels.clone(),
+        projected_tags: source.projected_tags.clone(),
         raw: source.raw.clone(),
         sample_schema: source.sample_schema.clone(),
         candidates: source.candidates.clone(),
@@ -2949,7 +2950,7 @@ fn projection_scan_input(
     let version = region.version();
     let mapper = FlatProjectionMapper::new(
         &version.metadata,
-        (0..version.metadata.column_metadatas.len()).collect(),
+        0..version.metadata.column_metadatas.len(),
     )
     .unwrap();
     ScanInput::builder(region.access_layer.clone(), mapper)
@@ -3086,13 +3087,13 @@ async fn preparation_rejects_incompatible_projection_and_binding_reuse() {
     let other: Arc<[BoundTag]> = Vec::new().into();
     let error = match prepare(&preparation, binding.clone(), Some(other)).await {
         Ok(_) => panic!("a different projection must not reuse the prepared source"),
-        Err(error) => error.to_string(),
+        Err(error) => format!("{error:?}"),
     };
     assert!(error.contains("projected label binding changed"), "{error}");
 
     let error = match prepare(&preparation, binding.clone(), None).await {
         Ok(_) => panic!("a full binding must not reuse a projected source"),
-        Err(error) => error.to_string(),
+        Err(error) => format!("{error:?}"),
     };
     assert!(error.contains("projected label binding changed"), "{error}");
 
@@ -3102,7 +3103,7 @@ async fn preparation_rejects_incompatible_projection_and_binding_reuse() {
     }
     let error = match prepare(&preparation, changed, Some(projected.clone())).await {
         Ok(_) => panic!("a different binding must not reuse the prepared source"),
-        Err(error) => error.to_string(),
+        Err(error) => format!("{error:?}"),
     };
     assert!(error.contains("label binding changed"), "{error}");
 
@@ -3123,7 +3124,7 @@ async fn preparation_rejects_incompatible_projection_and_binding_reuse() {
     prepare(&preparation, binding.clone(), None).await.unwrap();
     let error = match prepare(&preparation, binding, Some(projected)).await {
         Ok(_) => panic!("a projected scan must not reuse a full source"),
-        Err(error) => error.to_string(),
+        Err(error) => format!("{error:?}"),
     };
     assert!(error.contains("projected label binding changed"), "{error}");
     engine.stop().await.unwrap();
