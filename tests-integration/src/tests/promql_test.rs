@@ -21743,10 +21743,12 @@ async fn distributed_native_promql_narthex_aggregate_ratio_finals_before_divisio
     );
 }
 
-/// Creates a physical Narthex metric table partitioned on `(__table_id, __tsid)` with
-/// `__tsid < tsid_split` and `__tsid >= tsid_split`. The hidden identity columns are not
-/// defined by the logical schema, so the rules are built directly instead of through
-/// `PARTITION ON COLUMNS`.
+/// Creates the Narthex physical table, its `named` logical table, and the fixture rows.
+///
+/// The physical table is partitioned on `(__table_id, __tsid)` with `__tsid < tsid_split`
+/// and `__tsid >= tsid_split`. The hidden identity columns are not defined by the logical
+/// schema, so the rules are built directly instead of through `PARTITION ON COLUMNS`, and
+/// the rows are written as a physical sparse batch routed through the `__tsid` rule.
 async fn create_tsid_split_narthex_table(
     instance: &Arc<Instance>,
     sql: &str,
@@ -21755,9 +21757,13 @@ async fn create_tsid_split_narthex_table(
 ) {
     use common_meta::rpc::ddl::{DdlTask, SubmitDdlTaskRequest};
     use datatypes::value::Value;
+    use operator::insert::TsidHash;
+    use operator::req_convert::insert::sparse_rows_to_record_batch;
     use operator::statement::ddl::create_table_info;
+    use operator::write_dispatcher::WriteAttribution;
     use partition::expr::col;
     use partition::multi_dim::MultiDimPartitionRule;
+    use sql::ast::object_name_to_string_unquoted;
     use sql::statements::statement::Statement;
     use store_api::metric_engine_consts::{
         DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
@@ -21769,6 +21775,7 @@ async fn create_tsid_split_narthex_table(
     else {
         panic!("expected CREATE TABLE");
     };
+    let physical_name = object_name_to_string_unquoted(&stmt.name);
     let create = operator::expr_helper::create_to_expr(&stmt, &ctx).unwrap();
     let keys = METRIC_PARTITION_COLUMNS.map(String::from).to_vec();
     let rules = vec![
@@ -21783,7 +21790,7 @@ async fn create_tsid_split_narthex_table(
         .collect();
     let task = DdlTask::new_create_table(create, partitions, info);
     let executor_ctx = common_meta::procedure_executor::ExecutorContext {
-        query_context: Some(operator::utils::to_meta_query_context(ctx)),
+        query_context: Some(operator::utils::to_meta_query_context(ctx.clone())),
         ..Default::default()
     };
     instance
@@ -21791,6 +21798,140 @@ async fn create_tsid_split_narthex_table(
         .submit_ddl_task(executor_ctx, SubmitDdlTaskRequest::new(task))
         .await
         .unwrap();
+
+    let logical_name = "named";
+    execute_all(
+        instance,
+        &format!(
+            "CREATE TABLE {logical_name} (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, \
+             PRIMARY KEY(host)) ENGINE=metric WITH ('on_physical_table'='{physical_name}')"
+        ),
+        ctx.clone(),
+    )
+    .await;
+    instance.cache_invalidator().invalidate_all().unwrap();
+
+    let catalog = instance.catalog_manager();
+    let physical_table = catalog
+        .table(
+            DEFAULT_CATALOG_NAME,
+            DEFAULT_SCHEMA_NAME,
+            &physical_name,
+            Some(ctx.as_ref()),
+        )
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("physical table {physical_name} not found"));
+    let logical_table = catalog
+        .table(
+            DEFAULT_CATALOG_NAME,
+            DEFAULT_SCHEMA_NAME,
+            logical_name,
+            Some(ctx.as_ref()),
+        )
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("logical table {logical_name} not found"));
+    let logical_table_id = logical_table.table_info().table_id();
+
+    let row_schema = vec![
+        ColumnSchema {
+            column_name: "host".to_string(),
+            datatype: ColumnDataType::String as i32,
+            semantic_type: SemanticType::Tag as i32,
+            ..Default::default()
+        },
+        ColumnSchema {
+            column_name: "ts".to_string(),
+            datatype: ColumnDataType::TimestampMillisecond as i32,
+            semantic_type: SemanticType::Timestamp as i32,
+            ..Default::default()
+        },
+        ColumnSchema {
+            column_name: "val".to_string(),
+            datatype: ColumnDataType::Float64 as i32,
+            semantic_type: SemanticType::Field as i32,
+            ..Default::default()
+        },
+        ColumnSchema {
+            column_name: DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string(),
+            datatype: ColumnDataType::Uint32 as i32,
+            semantic_type: SemanticType::Tag as i32,
+            ..Default::default()
+        },
+        ColumnSchema {
+            column_name: DATA_SCHEMA_TSID_COLUMN_NAME.to_string(),
+            datatype: ColumnDataType::Uint64 as i32,
+            semantic_type: SemanticType::Tag as i32,
+            ..Default::default()
+        },
+    ];
+    let rows = [
+        ("host_a", 60_000_i64, 1.0_f64),
+        ("host_a", 120_000, 2.0),
+        ("host_a", 180_000, 3.0),
+        ("host_b", 60_000, 4.0),
+        ("host_b", 120_000, 5.0),
+        ("host_b", 180_000, 6.0),
+        ("host_d", 60_000, 7.0),
+        ("host_d", 120_000, 8.0),
+        ("host_d", 180_000, 9.0),
+    ];
+    let rows = Rows {
+        schema: row_schema,
+        rows: rows
+            .iter()
+            .map(|(host, ts, val)| Row {
+                values: vec![
+                    ValueData::StringValue((*host).to_string()).into(),
+                    ValueData::TimestampMillisecondValue(*ts).into(),
+                    ValueData::F64Value(*val).into(),
+                    ValueData::U32Value(logical_table_id).into(),
+                    ValueData::U64Value(
+                        TsidHash::Xxh3.tsid_from_sorted_tags([("host", *host)].into_iter()),
+                    )
+                    .into(),
+                ],
+            })
+            .collect(),
+    };
+
+    let physical_info = physical_table.table_info();
+    let mut encode_info = (*physical_info).clone();
+    let table_id_index = encode_info
+        .meta
+        .schema
+        .column_index_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+        .unwrap();
+    let tsid_index = encode_info
+        .meta
+        .schema
+        .column_index_by_name(DATA_SCHEMA_TSID_COLUMN_NAME)
+        .unwrap();
+    let host_index = encode_info
+        .meta
+        .schema
+        .column_index_by_name("host")
+        .unwrap();
+    encode_info.meta.primary_key_indices = vec![table_id_index, tsid_index, host_index];
+    let batch = sparse_rows_to_record_batch(&rows, &encode_info).unwrap();
+    let written = instance
+        .inserter()
+        .flush_bulk_batch(
+            physical_info,
+            batch,
+            ctx.clone(),
+            WriteAttribution::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(written, 9);
+    execute_all(
+        instance,
+        &format!("ADMIN FLUSH_TABLE('{physical_name}')"),
+        ctx,
+    )
+    .await;
 }
 
 /// `count(named{host=~...})` over a logical table on a Narthex physical table already partitioned
@@ -21822,18 +21963,6 @@ async fn distributed_native_promql_narthex_count_regex_over_a_tsid_split() {
          PRIMARY KEY(host)) ENGINE=metric \
          WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
         TSID_SPLIT,
-        QueryContext::arc(),
-    )
-    .await;
-    execute_all(
-        &instance,
-        "CREATE TABLE named (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, \
-         PRIMARY KEY(host)) ENGINE=metric WITH ('on_physical_table'='named_phy'); \
-         INSERT INTO named (host, ts, val) VALUES \
-         ('host_a', 60000, 1), ('host_a', 120000, 2), ('host_a', 180000, 3), \
-         ('host_b', 60000, 4), ('host_b', 120000, 5), ('host_b', 180000, 6), \
-         ('host_d', 60000, 7), ('host_d', 120000, 8), ('host_d', 180000, 9); \
-         ADMIN FLUSH_TABLE('named_phy');",
         QueryContext::arc(),
     )
     .await;
