@@ -37,7 +37,7 @@ const DEFAULT_CACHE_TTI: Duration = Duration::from_secs(5 * 60);
 
 fn default_cache<K: Send + Sync + Hash + Eq + 'static, V: Send + Sync + Clone + 'static>()
 -> Cache<K, V> {
-    cache_with_capacity(DEFAULT_CACHE_MAX_CAPACITY)
+    cache_with_capacity(DEFAULT_CACHE_MAX_CAPACITY, true)
 }
 
 fn table_cache_capacity(value: Option<&str>) -> u64 {
@@ -49,11 +49,17 @@ fn table_cache_capacity(value: Option<&str>) -> u64 {
 
 fn cache_with_capacity<K: Send + Sync + Hash + Eq + 'static, V: Send + Sync + Clone + 'static>(
     capacity: u64,
+    expire: bool,
 ) -> Cache<K, V> {
-    CacheBuilder::new(capacity)
-        .time_to_live(DEFAULT_CACHE_TTL)
-        .time_to_idle(DEFAULT_CACHE_TTI)
-        .build()
+    let builder = CacheBuilder::new(capacity);
+    if expire {
+        builder
+            .time_to_live(DEFAULT_CACHE_TTL)
+            .time_to_idle(DEFAULT_CACHE_TTI)
+            .build()
+    } else {
+        builder.build()
+    }
 }
 
 pub const FLOW_INFO_CACHE_NAME: &str = "flow_info_cache";
@@ -152,11 +158,24 @@ pub fn build_datanode_layered_cache_registry(kv_backend: KvBackendRef) -> Layere
 /// registry construction. Each limit counts entries. Unset, invalid or zero
 /// values keep the default capacity. Expiry and invalidation are unchanged.
 pub fn build_fundamental_cache_registry(kv_backend: KvBackendRef) -> CacheRegistry {
+    build_registry(kv_backend, true)
+}
+
+/// Builds the FE registry without TTL or TTI on table names, information and
+/// routes. Requires invalidation broadcasts and a full reset on reconnect.
+pub fn build_frontend_cache_registry_without_table_expiry(
+    kv_backend: KvBackendRef,
+) -> CacheRegistry {
+    build_registry(kv_backend, false)
+}
+
+fn build_registry(kv_backend: KvBackendRef, expire_tables: bool) -> CacheRegistry {
     let capacity = |key: &str| table_cache_capacity(std::env::var(key).ok().as_deref());
     // Builds table info cache
-    let cache = cache_with_capacity(capacity(
-        "GREPTIMEDB_EXPERIMENTAL_TABLE_INFO_CACHE_MAX_ENTRIES",
-    ));
+    let cache = cache_with_capacity(
+        capacity("GREPTIMEDB_EXPERIMENTAL_TABLE_INFO_CACHE_MAX_ENTRIES"),
+        expire_tables,
+    );
     let table_info_cache = Arc::new(new_table_info_cache(
         TABLE_INFO_CACHE_NAME.to_string(),
         cache,
@@ -164,9 +183,10 @@ pub fn build_fundamental_cache_registry(kv_backend: KvBackendRef) -> CacheRegist
     ));
 
     // Builds table name cache
-    let cache = cache_with_capacity(capacity(
-        "GREPTIMEDB_EXPERIMENTAL_TABLE_NAME_CACHE_MAX_ENTRIES",
-    ));
+    let cache = cache_with_capacity(
+        capacity("GREPTIMEDB_EXPERIMENTAL_TABLE_NAME_CACHE_MAX_ENTRIES"),
+        expire_tables,
+    );
     let table_name_cache = Arc::new(new_table_name_cache(
         TABLE_NAME_CACHE_NAME.to_string(),
         cache,
@@ -174,9 +194,10 @@ pub fn build_fundamental_cache_registry(kv_backend: KvBackendRef) -> CacheRegist
     ));
 
     // Builds table route cache
-    let cache = cache_with_capacity(capacity(
-        "GREPTIMEDB_EXPERIMENTAL_TABLE_ROUTE_CACHE_MAX_ENTRIES",
-    ));
+    let cache = cache_with_capacity(
+        capacity("GREPTIMEDB_EXPERIMENTAL_TABLE_ROUTE_CACHE_MAX_ENTRIES"),
+        expire_tables,
+    );
     let table_route_cache = Arc::new(new_table_route_cache(
         TABLE_ROUTE_CACHE_NAME.to_string(),
         cache,
@@ -271,6 +292,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn capacity_only_keeps_the_entry_limit() {
+        let policy = cache_with_capacity::<u64, u64>(262144, false).policy();
+        assert_eq!(policy.max_capacity(), Some(262144));
+        assert_eq!(policy.time_to_live(), None);
+        assert_eq!(policy.time_to_idle(), None);
+    }
+
+    #[test]
     fn table_cache_overrides_keep_expiry_and_default_on_invalid_capacity() {
         for value in [
             None,
@@ -282,7 +311,7 @@ mod tests {
         ] {
             assert_eq!(table_cache_capacity(value), DEFAULT_CACHE_MAX_CAPACITY);
         }
-        let cache = cache_with_capacity::<u64, u64>(table_cache_capacity(Some("262144")));
+        let cache = cache_with_capacity::<u64, u64>(table_cache_capacity(Some("262144")), true);
         assert_eq!(cache.policy().max_capacity(), Some(262144));
         assert_eq!(cache.policy().time_to_live(), Some(DEFAULT_CACHE_TTL));
         assert_eq!(cache.policy().time_to_idle(), Some(DEFAULT_CACHE_TTI));

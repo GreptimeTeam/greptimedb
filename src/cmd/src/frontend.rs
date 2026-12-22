@@ -19,7 +19,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cache::{build_fundamental_cache_registry, with_default_composite_cache_registry};
+use cache::{
+    build_frontend_cache_registry_without_table_expiry, build_fundamental_cache_registry,
+    with_default_composite_cache_registry,
+};
 use catalog::information_extension::DistributedInformationExtension;
 use catalog::information_schema::InformationExtensionRef;
 use catalog::kvbackend::{
@@ -444,11 +447,18 @@ impl StartCommand {
         let readonly_meta_backend = new_read_only_meta_kv_backend(meta_client.clone());
 
         // TODO(discord9): add helper function to ease the creation of cache registry&such
-        let cached_meta_backend = CachedKvBackendBuilder::new(readonly_meta_backend.clone())
-            .cache_max_capacity(cache_max_capacity)
-            .cache_ttl(cache_ttl)
-            .cache_tti(cache_tti)
-            .build();
+        // Capacity-only caches rely on Meta broadcasts and the full cache
+        // invalidation on heartbeat reconnect. Keep expiry by default.
+        let capacity_only =
+            std::env::var("GREPTIMEDB_EXPERIMENTAL_FE_METADATA_CACHE_CAPACITY_ONLY").as_deref()
+                == Ok("true");
+        let builder = CachedKvBackendBuilder::new(readonly_meta_backend.clone())
+            .cache_max_capacity(cache_max_capacity);
+        let cached_meta_backend = if capacity_only {
+            builder.build_without_expiry()
+        } else {
+            builder.cache_ttl(cache_ttl).cache_tti(cache_tti).build()
+        };
         let cached_meta_backend = Arc::new(cached_meta_backend);
 
         // Builds cache registry
@@ -457,8 +467,11 @@ impl StartCommand {
                 .add_cache(cached_meta_backend.clone())
                 .build(),
         );
-        let fundamental_cache_registry =
-            build_fundamental_cache_registry(readonly_meta_backend.clone());
+        let fundamental_cache_registry = if capacity_only {
+            build_frontend_cache_registry_without_table_expiry(readonly_meta_backend.clone())
+        } else {
+            build_fundamental_cache_registry(readonly_meta_backend.clone())
+        };
         let mut layered_cache_builder = with_default_composite_cache_registry(
             layered_cache_builder.add_cache_registry(fundamental_cache_registry),
         )

@@ -91,6 +91,18 @@ impl CachedKvBackendBuilder {
             .time_to_live(cache_ttl)
             .time_to_idle(cache_tti)
             .build();
+        self.finish(cache)
+    }
+
+    /// For FE metadata with explicit invalidation and a full reset on reconnect.
+    pub fn build_without_expiry(self) -> CachedKvBackend {
+        let capacity = self
+            .cache_max_capacity
+            .unwrap_or(DEFAULT_CACHE_MAX_CAPACITY);
+        self.finish(CacheBuilder::new(capacity).build())
+    }
+
+    fn finish(self, cache: CacheBackend) -> CachedKvBackend {
         let kv_backend = self.inner;
         let name = format!("CachedKvBackend({})", kv_backend.name());
         let version = AtomicUsize::new(0);
@@ -513,7 +525,7 @@ mod tests {
     use meta_client::client::MetaClientBuilder;
     use tokio::sync::Barrier;
 
-    use super::{CachedKvBackend, new_read_only_meta_kv_backend};
+    use super::{CachedKvBackend, CachedKvBackendBuilder, new_read_only_meta_kv_backend};
 
     #[derive(Default)]
     pub struct SimpleKvBackend {
@@ -624,6 +636,28 @@ mod tests {
             assert_eq!(get_execute_times.load(Ordering::SeqCst), 3);
             assert_eq!(batch_get_execute_times.load(Ordering::SeqCst), 2);
         }
+    }
+
+    #[tokio::test]
+    async fn test_capacity_only_cache_invalidation() {
+        let inner = Arc::new(MemoryKvBackend::new());
+        let cached = CachedKvBackendBuilder::new(inner.clone())
+            .cache_max_capacity(262144)
+            .build_without_expiry();
+        assert_eq!(cached.cache.policy().max_capacity(), Some(262144));
+        assert_eq!(cached.cache.policy().time_to_idle(), None);
+        assert_eq!(cached.cache.policy().time_to_live(), None);
+        add_some_vals(inner.as_ref()).await;
+        for key in [b"k1", b"k2"] {
+            assert!(cached.get(key).await.unwrap().is_some());
+            inner.delete(key, false).await.unwrap();
+            assert!(cached.get(key).await.unwrap().is_some());
+        }
+        cached.invalidate_key(b"k1").await;
+        assert!(cached.get(b"k1").await.unwrap().is_none());
+        assert!(cached.get(b"k2").await.unwrap().is_some());
+        KvCacheInvalidator::invalidate_all(&cached);
+        assert!(cached.get(b"k2").await.unwrap().is_none());
     }
 
     #[tokio::test]
