@@ -4415,3 +4415,146 @@ async fn test_term_selection_keeps_failed_file_residual() {
     assert!(input.statistics_split.is_none());
     assert!(input.term_selection.is_none());
 }
+
+/// A covered SST without native postings is scanned with the full filter next to
+/// one counted from its postings.
+#[tokio::test]
+async fn test_metadata_aggr_scans_sst_without_term_postings() {
+    use api::v1::value::ValueData;
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::{ColumnSchema, FulltextBackend, FulltextOptions};
+    use store_api::region_request::RegionBuildIndexRequest;
+
+    use crate::test_util::{build_rows, flush_region, put_rows, rows_schema};
+
+    let mut env = TestEnv::new().await;
+    let listener = Arc::new(crate::engine::listener::IndexBuildListener::default());
+    // Flushes build no index; only an explicit build does.
+    let config = MitoConfig {
+        experimental_metadata_aggr: true,
+        ..crate::engine::index_build_test::async_build_mode_config(false)
+    };
+    let engine = env
+        .create_engine_with(config, None, Some(listener.clone()), None)
+        .await;
+    let region_id = RegionId::new(1, 1);
+    env.get_schema_metadata_manager()
+        .register_region_table_info(
+            region_id.table_id(),
+            "term_count_mixed",
+            "greptime",
+            "public",
+            None,
+            env.get_kv_backend(),
+        )
+        .await;
+    let mut request = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .build();
+    request.column_metadatas[1].column_schema =
+        ColumnSchema::new("field_0", ConcreteDataType::string_datatype(), true);
+    request.column_metadatas[1]
+        .column_schema
+        .set_fulltext_options(&FulltextOptions {
+            enable: true,
+            backend: FulltextBackend::Tantivy,
+            ..Default::default()
+        })
+        .unwrap();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+
+    let texts = [
+        // Indexed SST: 3 matches.
+        "ERROR disk full",
+        "error: terror",
+        "warn disk",
+        "error_code=7",
+        // SST without an index: 2 matches.
+        "Error retry disk",
+        "terror",
+        "ok",
+        "error error",
+        // Memtable: 1 match.
+        "error disk",
+        "fine",
+    ];
+    let put = async |start: usize, end: usize| {
+        let mut rows = build_rows(start, end);
+        for (row, text) in rows.iter_mut().zip(&texts[start..end]) {
+            row.values[1] = api::v1::Value {
+                value_data: Some(ValueData::StringValue(text.to_string())),
+            };
+        }
+        put_rows(
+            &engine,
+            region_id,
+            api::v1::Rows {
+                schema: schema.clone(),
+                rows,
+            },
+        )
+        .await;
+    };
+    put(0, 4).await;
+    flush_region(&engine, region_id, None).await;
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::BuildIndex(RegionBuildIndexRequest::default()),
+        )
+        .await
+        .unwrap();
+    listener.wait_finish(1).await;
+    put(4, 8).await;
+    flush_region(&engine, region_id, None).await;
+    put(8, 10).await;
+
+    let region = engine.get_region(region_id).unwrap();
+    let files = region.all_manifest_files().await.0;
+    assert_eq!(files.len(), 2);
+    assert_eq!(
+        files.iter().filter(|file| file.index_file_size > 0).count(),
+        1
+    );
+
+    let cache = Arc::new(
+        crate::cache::CacheManager::builder()
+            .index_metadata_size(1 << 20)
+            .index_content_size(1 << 20)
+            .index_content_page_size(64)
+            .puffin_metadata_size(1 << 20)
+            .build(),
+    );
+    let udf = matches_term_udf();
+    let request = ScanRequest {
+        filters: vec![udf.call(vec![
+            datafusion::functions::string::lower().call(vec![col("field_0")]),
+            lit("error"),
+        ])],
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        ..Default::default()
+    };
+    let scanner = crate::read::scan_region::ScanRegion::new(
+        region.version(),
+        region.access_layer.clone(),
+        request.clone(),
+        crate::cache::CacheStrategy::EnableAll(cache),
+    )
+    .with_experimental_metadata_aggr(true)
+    .region_scanner()
+    .await
+    .unwrap();
+    let (plan, count) = sql_aggregate_on(
+        scanner,
+        request,
+        "SELECT count(*) FROM t WHERE matches_term(lower(field_0), 'error')",
+    )
+    .await;
+    assert!(plan.contains("PartialStatAggrExec: exact_rows=3"), "{plan}");
+    assert_eq!(count, ScalarValue::Int64(Some(6)));
+    engine.stop().await.unwrap();
+}
