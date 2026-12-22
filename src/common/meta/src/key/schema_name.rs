@@ -111,23 +111,6 @@ impl TryFrom<&HashMap<String, String>> for SchemaNameValue {
             })
             .transpose()?
             .map(|ttl| ttl.into());
-        // Reject values this release cannot use, so a direct gRPC create
-        // behaves like the SQL parser. Keys outside the known database options
-        // keep their historical pass-through behavior.
-        for (key, value) in &value {
-            if key == OPT_KEY_TTL || !table::requests::validate_database_option(key) {
-                continue;
-            }
-            table::requests::validate_database_option_value(key, Some(value)).map_err(
-                |reason| {
-                    ParseOptionSnafu {
-                        key: key.clone(),
-                        value: format!("{value} ({reason})"),
-                    }
-                    .build()
-                },
-            )?;
-        }
         let extra_options = value
             .iter()
             .filter_map(|(k, v)| {
@@ -144,46 +127,6 @@ impl TryFrom<&HashMap<String, String>> for SchemaNameValue {
             extra_options,
             ..Default::default()
         })
-    }
-}
-
-#[cfg(test)]
-mod window_option_tests {
-    use super::*;
-
-    #[test]
-    fn test_schema_options_reject_unrepresentable_window() {
-        // A direct gRPC create bypasses the SQL parser, so the metadata entry
-        // validates the value itself.
-        for window in ["0s", "500ms", "999ms"] {
-            let options = HashMap::from([
-                ("compaction.type".to_string(), "twcs".to_string()),
-                (
-                    "compaction.twcs.time_window".to_string(),
-                    window.to_string(),
-                ),
-            ]);
-            assert!(SchemaNameValue::try_from(&options).is_err(), "{window}");
-        }
-        let options = HashMap::from([
-            ("compaction.type".to_string(), "twcs".to_string()),
-            ("compaction.twcs.time_window".to_string(), "1h".to_string()),
-            (
-                "compaction.twcs.active_window.l1_merge_trigger".to_string(),
-                "32".to_string(),
-            ),
-        ]);
-        let value = SchemaNameValue::try_from(&options).unwrap();
-        assert_eq!(
-            Some(&"1h".to_string()),
-            value.extra_options.get("compaction.twcs.time_window")
-        );
-        assert_eq!(
-            Some(&"32".to_string()),
-            value
-                .extra_options
-                .get("compaction.twcs.active_window.l1_merge_trigger")
-        );
     }
 }
 

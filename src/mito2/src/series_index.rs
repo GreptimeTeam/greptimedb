@@ -45,10 +45,7 @@ pub use crate::series_index::remote::{
 pub(crate) use crate::series_index::remote::{
     validate_merged_series_index, validate_remote_removed,
 };
-pub(crate) use crate::series_index::task::{
-    INDEX_BUCKET_SECONDS, IndexBucketProgress, SeriesIndexTaskState, index_bucket_progress,
-    spawn_series_index_tasks,
-};
+pub(crate) use crate::series_index::task::{SeriesIndexTaskState, spawn_series_index_tasks};
 
 pub(crate) const MERGE_FAN_IN: usize = 4;
 

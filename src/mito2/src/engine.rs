@@ -1179,14 +1179,14 @@ impl MitoEngine {
 
     /// Lazily emits bounded batches of layout progress.
     ///
-    /// The scan starts at execution time, prunes nodes and regions before
-    /// computing a region's windows, and yields a batch as soon as it is full,
-    /// so a limited or cancelled query stops traversing the remaining regions.
-    pub fn scan_compaction_progress_projected(
+    /// The scan starts at execution time and walks the live regions through weak
+    /// references, so a slow or cancelled query never pins a closed instance.
+    /// Nodes and regions are pruned before their files are grouped into windows,
+    /// and a batch is yielded as soon as it is full.
+    pub fn scan_compaction_progress(
         &self,
         filters: &[Expr],
         batch_size: usize,
-        _projection: Option<&[usize]>,
     ) -> futures::stream::BoxStream<'static, Result<Vec<CompactionProgressEntry>>> {
         let engine = self.clone();
         let filters = MetadataFilter::new(filters);
@@ -1200,7 +1200,17 @@ impl MitoEngine {
             }
             let batch_size = batch_size.max(1);
             let mut batch = Vec::with_capacity(batch_size);
-            for region in engine.inner.workers.all_regions() {
+            let schema_metadata_manager = engine.inner.workers.schema_metadata_manager().clone();
+            for region in engine.inner.workers.region_weak_refs() {
+                let Some(region) = region.upgrade() else {
+                    continue;
+                };
+                // A replaced instance can outlive its registration, but only the
+                // registered one reports the current layout.
+                match engine.inner.workers.get_region(region.region_id) {
+                    Some(current) if Arc::ptr_eq(&current, &region) => {}
+                    _ => continue,
+                }
                 if !filters.matches(|column| match column {
                     compaction_progress::REGION_ID => {
                         Some(ScalarValue::UInt64(Some(region.region_id.as_u64())))
@@ -1212,7 +1222,10 @@ impl MitoEngine {
                 }) {
                     continue;
                 }
-                let entries = match region.compaction_progress_entries(node_id).await {
+                let entries = match region
+                    .compaction_progress_entries(node_id, &schema_metadata_manager)
+                    .await
+                {
                     Ok(entries) => entries,
                     Err(error) => {
                         yield Err(error);

@@ -67,135 +67,6 @@ use crate::test_util::{
 };
 
 #[tokio::test]
-async fn test_truncate_all_converges_compaction_progress() {
-    use store_api::region_request::RegionTruncateRequest;
-
-    let mut env = TestEnv::new().await;
-    let engine = env.create_engine(MitoConfig::default()).await;
-    let region_id = RegionId::new(9, 3);
-    let create = CreateRequestBuilder::new().build();
-    let schema = rows_schema(&create);
-    engine
-        .handle_request(region_id, RegionRequest::Create(create))
-        .await
-        .unwrap();
-    put_rows(
-        &engine,
-        region_id,
-        Rows {
-            schema: schema.clone(),
-            rows: build_rows_for_key("a", 0, 10, 0),
-        },
-    )
-    .await;
-    flush_region(&engine, region_id, None).await;
-    assert_eq!(
-        Some(0.0),
-        wait_for_progress_value(&engine, region_id, 0.0).await
-    );
-
-    // A truncate of all data converges without scheduling a scan.
-    engine
-        .handle_request(
-            region_id,
-            RegionRequest::Truncate(RegionTruncateRequest::All),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        Some(1.0),
-        wait_for_progress_value(&engine, region_id, 1.0).await
-    );
-}
-
-/// Waits until the published progress equals `expected`.
-async fn wait_for_progress_value(
-    engine: &MitoEngine,
-    region_id: RegionId,
-    expected: f64,
-) -> Option<f64> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let progress = engine
-            .get_region_statistic(region_id)
-            .and_then(|statistic| statistic.compaction_progress);
-        if progress == Some(expected) {
-            return progress;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "expected {expected}, last progress {progress:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-/// Waits for the event-driven refresh to publish a sample.
-async fn wait_for_compaction_progress(engine: &MitoEngine, region_id: RegionId) -> Option<f64> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(progress) = engine
-            .get_region_statistic(region_id)
-            .and_then(|statistic| statistic.compaction_progress)
-        {
-            return Some(progress);
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "compaction progress was never published for {region_id}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-#[tokio::test]
-async fn test_compaction_progress_is_published_in_the_background() {
-    let mut env = TestEnv::new().await;
-    let engine = env.create_engine(MitoConfig::default()).await;
-    let region_id = RegionId::new(9, 1);
-    let create = CreateRequestBuilder::new().build();
-    let schema = rows_schema(&create);
-    engine
-        .handle_request(region_id, RegionRequest::Create(create))
-        .await
-        .unwrap();
-
-    // The install schedules the refresh; an empty region is converged.
-    assert_eq!(
-        Some(1.0),
-        wait_for_compaction_progress(&engine, region_id).await
-    );
-
-    put_rows(
-        &engine,
-        region_id,
-        Rows {
-            schema: schema.clone(),
-            rows: build_rows_for_key("a", 0, 10, 0),
-        },
-    )
-    .await;
-    flush_region(&engine, region_id, None).await;
-
-    // One level-0 file stays below the merge trigger, so nothing is
-    // schedulable while the layout is still pending.
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let progress = engine
-            .get_region_statistic(region_id)
-            .and_then(|statistic| statistic.compaction_progress);
-        if progress == Some(0.0) {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "progress never dropped: {progress:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-#[tokio::test]
 async fn test_engine_new_stop() {
     test_engine_new_stop_with_format(false).await;
     test_engine_new_stop_with_format(true).await;
@@ -3056,4 +2927,155 @@ async fn test_cancel_compaction_task(#[case] commit_gate: bool) {
         0
     );
     engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_compaction_progress_follows_the_installed_files() {
+    use crate::metrics::compaction_progress::tests::progress_metric_sample;
+    use store_api::region_request::RegionTruncateRequest;
+
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(u32::MAX, 13);
+    let create = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&create);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+
+    // An empty region is converged, and the gauge carries the same value.
+    let progress = |engine: &MitoEngine| {
+        engine
+            .get_region_statistic(region_id)
+            .and_then(|statistic| statistic.compaction_progress)
+    };
+    assert_eq!(Some(1.0), progress(&engine));
+    assert_eq!(Some(1.0), progress_metric_sample(region_id));
+
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: schema.clone(),
+            rows: build_rows_for_key("a", 0, 10, 0),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+
+    // One visible level-0 file is pending even below the merge trigger.
+    assert_eq!(Some(0.0), progress(&engine));
+    assert_eq!(Some(0.0), progress_metric_sample(region_id));
+
+    // A second flush keeps the ratio at zero.
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: schema.clone(),
+            rows: build_rows_for_key("b", 10, 20, 1),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+    assert_eq!(Some(0.0), progress(&engine));
+
+    // Truncating every file converges without waiting for a background task.
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Truncate(RegionTruncateRequest::All),
+        )
+        .await
+        .unwrap();
+    assert_eq!(Some(1.0), progress(&engine));
+    assert_eq!(Some(1.0), progress_metric_sample(region_id));
+}
+
+#[tokio::test]
+async fn test_region_compaction_progress_metric_lifecycle() {
+    use crate::metrics::compaction_progress::remove_region_compaction_progress;
+    use crate::metrics::compaction_progress::tests::progress_metric_sample;
+    use store_api::region_request::{RegionCloseRequest, RegionDropRequest};
+
+    let mut env = TestEnv::with_prefix("compaction-progress-metric").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let region_id = RegionId::new(u32::MAX, 14);
+    remove_region_compaction_progress(region_id);
+    let request = CreateRequestBuilder::new().build();
+    let table_dir = request.table_dir.clone();
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    assert_eq!(Some(1.0), progress_metric_sample(region_id));
+
+    let old_region = engine.get_region(region_id).unwrap();
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Close(RegionCloseRequest::default()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(None, progress_metric_sample(region_id));
+    // Releasing an instance that already released its series is harmless.
+    old_region.deactivate_region_compaction_progress_metric();
+    assert_eq!(None, progress_metric_sample(region_id));
+
+    reopen_region(&engine, region_id, table_dir, true, HashMap::new()).await;
+    assert_eq!(Some(1.0), progress_metric_sample(region_id));
+    // The closed instance can no longer remove the reopened instance's series.
+    old_region.deactivate_region_compaction_progress_metric();
+    assert_eq!(Some(1.0), progress_metric_sample(region_id));
+
+    // A layout install of the live instance publishes its new value.
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: rows_schema(&CreateRequestBuilder::new().build()),
+            rows: build_rows(0, 3),
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+    assert_eq!(Some(0.0), progress_metric_sample(region_id));
+
+    let drop_id = RegionId::new(u32::MAX, 15);
+    remove_region_compaction_progress(drop_id);
+    engine
+        .handle_request(
+            drop_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(Some(1.0), progress_metric_sample(drop_id));
+    engine
+        .handle_request(
+            drop_id,
+            RegionRequest::Drop(RegionDropRequest {
+                fast_path: false,
+                force: false,
+                partial_drop: false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(None, progress_metric_sample(drop_id));
+
+    let stop_id = RegionId::new(u32::MAX, 16);
+    remove_region_compaction_progress(stop_id);
+    engine
+        .handle_request(
+            stop_id,
+            RegionRequest::Create(CreateRequestBuilder::new().build()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(Some(1.0), progress_metric_sample(stop_id));
+    engine.stop().await.unwrap();
+    assert_eq!(None, progress_metric_sample(stop_id));
 }

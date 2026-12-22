@@ -103,7 +103,7 @@ pub struct DatanodeInspectRequest {
 pub enum DatanodeInspectKind {
     /// Live compaction cycles.
     CompactionTasks,
-    /// Layout progress of compaction windows and series index buckets.
+    /// Layout progress of the compaction time windows.
     CompactionProgress,
     /// List SST entries recorded in manifest
     SstManifest,

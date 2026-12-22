@@ -65,9 +65,9 @@ impl WindowedCompactionPicker {
         current_version: &CompactionVersion,
     ) -> i64 {
         self.compaction_time_window_seconds
-            .or(crate::compaction::twcs::window_seconds(
-                current_version.compaction_time_window,
-            ))
+            .or(current_version
+                .compaction_time_window
+                .map(|t| t.as_secs() as i64))
             .unwrap_or_else(|| {
                 let levels = current_version.ssts.levels();
                 let inferred = infer_time_bucket(levels[0].files());

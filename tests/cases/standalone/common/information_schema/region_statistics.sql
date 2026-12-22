@@ -69,4 +69,11 @@ SELECT min_timestamp, max_timestamp
        FROM INFORMATION_SCHEMA.REGION_STATISTICS WHERE table_id
        IN (SELECT TABLE_ID FROM INFORMATION_SCHEMA.TABLES WHERE table_name = 'empty_region' and table_schema = 'public');
 
+-- A region without a visible sample file holds nothing to compact, so its
+-- layout is converged.
+-- SQLNESS SLEEP 2s
+SELECT compaction_progress
+       FROM INFORMATION_SCHEMA.REGION_STATISTICS WHERE table_id
+       IN (SELECT TABLE_ID FROM INFORMATION_SCHEMA.TABLES WHERE table_name = 'empty_region' and table_schema = 'public');
+
 DROP TABLE empty_region;

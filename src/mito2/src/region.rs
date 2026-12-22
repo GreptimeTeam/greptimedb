@@ -24,7 +24,7 @@ use std::cell::OnceCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use common_base::hash::partition_expr_version;
@@ -32,7 +32,6 @@ use common_meta::key::SchemaMetadataManagerRef;
 use common_recordbatch::adapter::RegionQueryStatCounters;
 use common_recordbatch::filter::MetadataFilter;
 use common_telemetry::{error, info, warn};
-use common_time::Timestamp;
 use common_time::timestamp::TimeUnit;
 use crossbeam_utils::atomic::AtomicCell;
 use datafusion_common::ScalarValue;
@@ -58,7 +57,7 @@ pub use utils::*;
 
 use crate::access_layer::AccessLayerRef;
 use crate::compaction::CompactionStateRef;
-use crate::compaction::progress::{self, ProgressPolicy, ProgressSummary};
+use crate::compaction::progress;
 use crate::engine::region_hook::{PendingManifestHook, RegionHookRef};
 use crate::error::{
     CatchupAbandonedSnafu, CompactionCancelledSnafu, EndStagingSnafu, Error,
@@ -76,10 +75,9 @@ use crate::manifest::action::{
 use crate::manifest::manager::RegionManifestManager;
 use crate::memtable::MemtableId;
 use crate::memtable::version::MemtableVersion;
-use crate::metrics::compaction_progress::RegionCompactionProgressMetric;
 use crate::metrics::manifest_size::RegionManifestSizeMetric;
 use crate::region::options::RegionOptions;
-use crate::region::version::{ProgressChange, VersionControlRef, VersionRef};
+use crate::region::version::{VersionControlRef, VersionRef};
 use crate::request::{OnFailure, OptionOutputTx};
 use crate::sst::file::{FileHandle, FileMeta, FileMetaRef, FileTimeRange, RegionFileId, overlaps};
 use crate::sst::file_metadata::FileMetadataInternerRef;
@@ -369,8 +367,6 @@ pub struct MitoRegion {
     pub(crate) manifest_ctx: ManifestContextRef,
     /// SST file purger.
     pub(crate) file_purger: FilePurgerRef,
-    /// Resolves options the region inherits from its database.
-    schema_resolver: SchemaOptionsResolver,
     /// The provider of log store.
     pub(crate) provider: Provider,
     /// Last flush time in millis.
@@ -391,11 +387,6 @@ pub struct MitoRegion {
     pub(crate) topic_latest_entry_id: AtomicU64,
     /// Latest sampled storage usage for heartbeat reports.
     storage_stats: Mutex<StorageStatsSnapshot>,
-    /// Latest sampled compaction progress of the SST layout.
-    compaction_progress: Mutex<CompactionProgressCache>,
-    /// Serializes layout computations of this region, across instance
-    /// replacements and between the background refresh and inspection scans.
-    progress_gate: Arc<tokio::sync::Mutex<()>>,
     /// Region stats.
     pub(crate) region_stats: RegionStats,
     /// manifest stats
@@ -472,124 +463,6 @@ impl StorageStatsSnapshot {
     }
 }
 
-/// Published layout progress and the state of its background refresh.
-#[derive(Debug, Default)]
-struct CompactionProgressCache {
-    /// Latest published summary. Only aggregate counters are retained.
-    snapshot: Option<ProgressSummary>,
-    /// Latest requested layout generation.
-    generation: u64,
-    /// Generation of the published summary.
-    published_generation: u64,
-    /// Bumped when the rules that judge the layout change. A computation that
-    /// started under an older epoch is discarded instead of published.
-    epoch: u64,
-    /// Whether a refresh is queued or running for this instance.
-    scheduled: bool,
-    /// Compaction plan deferring refreshes, with the instant the deferral began.
-    deferred: Option<(u64, Instant)>,
-    /// Whether this instance may publish the gauge.
-    active: bool,
-    /// Gauge guard of this instance, created on the first publish.
-    metric: Option<RegionCompactionProgressMetric>,
-}
-
-impl CompactionProgressCache {
-    /// Whether a compaction batch still defers refreshes.
-    ///
-    /// The bound guarantees that a missed batch-end notification cannot suppress
-    /// progress forever.
-    fn deferring(&self) -> bool {
-        self.deferred
-            .is_some_and(|(_, since)| since.elapsed() < MAX_PROGRESS_DEFERRAL)
-    }
-
-    /// Records one layout or policy change and reports whether a task must start.
-    fn mark_changed(&mut self) -> bool {
-        self.generation = self.generation.wrapping_add(1);
-        if self.deferring() {
-            return false;
-        }
-        self.deferred = None;
-        if self.scheduled {
-            false
-        } else {
-            self.scheduled = true;
-            true
-        }
-    }
-
-    /// Starts deferring refreshes for one compaction plan.
-    fn start_deferral(&mut self, plan_id: u64) {
-        if self.deferred.is_none() {
-            self.deferred = Some((plan_id, Instant::now()));
-        }
-    }
-
-    /// Ends the deferral of `plan_id`, and reports whether a merged refresh must start.
-    fn finish_deferral(&mut self, plan_id: u64) -> bool {
-        match self.deferred {
-            Some((deferred_plan, _)) if deferred_plan != plan_id => false,
-            _ => self.end_deferral(),
-        }
-    }
-
-    /// Invalidates results computed under older rules.
-    fn invalidate_policy(&mut self) {
-        self.epoch = self.epoch.wrapping_add(1);
-    }
-
-    /// Publishes a converged summary and invalidates every older computation.
-    fn reset(&mut self) -> ProgressSummary {
-        self.generation = self.generation.wrapping_add(1);
-        self.published_generation = self.generation;
-        self.epoch = self.epoch.wrapping_add(1);
-        let summary = ProgressSummary::converged();
-        self.snapshot = Some(summary);
-        summary
-    }
-
-    /// Ends a deferral and reports whether a merged refresh must start.
-    fn end_deferral(&mut self) -> bool {
-        self.deferred = None;
-        if !self.scheduled && self.generation > self.published_generation {
-            self.scheduled = true;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Applies one computed summary and reports whether more work waits.
-    ///
-    /// A summary computed under superseded rules is dropped. Otherwise a
-    /// monotonic sample is published even while a newer layout waits, so
-    /// continuous writes cannot starve the summary.
-    fn install(
-        &mut self,
-        generation: u64,
-        epoch: u64,
-        computed: Option<ProgressSummary>,
-    ) -> Option<ProgressSummary> {
-        let epoch_current = self.epoch == epoch;
-        let mut published = None;
-        if let (Some(summary), true) = (computed, epoch_current) {
-            if generation > self.published_generation {
-                self.published_generation = generation;
-                self.snapshot = Some(summary);
-                published = Some(summary);
-            }
-        }
-        // A failed round without a newer event must stop: retrying the same
-        // generation would spin on a persistent error.
-        let pending = self.generation > generation || !epoch_current;
-        if !(pending && self.active) {
-            self.scheduled = false;
-        }
-        published
-    }
-}
-
 /// Runtime statistics of a region.
 #[derive(Debug)]
 pub(crate) struct RegionStats {
@@ -629,61 +502,6 @@ impl RegionStats {
 }
 
 pub type MitoRegionRef = Arc<MitoRegion>;
-
-/// Resolves the options a region inherits from its database.
-///
-/// The manager keeps no `Debug` representation that belongs in a region dump.
-#[derive(Clone, Default)]
-struct SchemaOptionsResolver(Option<SchemaMetadataManagerRef>);
-
-impl std::fmt::Debug for SchemaOptionsResolver {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SchemaOptionsResolver")
-    }
-}
-
-impl SchemaOptionsResolver {
-    fn new(manager: SchemaMetadataManagerRef) -> Self {
-        Self(Some(manager))
-    }
-}
-
-/// Longest a compaction plan may defer progress refreshes. A missed batch-end
-/// notification falls back to the ordinary event-driven refresh.
-const MAX_PROGRESS_DEFERRAL: Duration = Duration::from_secs(10);
-
-/// Limits concurrent layout computations across all regions so a burst of
-/// installs cannot occupy every compaction worker. A permit covers one round,
-/// so a hot region cannot monopolize it.
-static PROGRESS_REFRESH_LIMIT: LazyLock<tokio::sync::Semaphore> = LazyLock::new(|| {
-    let permits = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1)
-        .clamp(1, 4);
-    tokio::sync::Semaphore::new(permits)
-});
-
-fn progress_refresh_limit() -> &'static tokio::sync::Semaphore {
-    &PROGRESS_REFRESH_LIMIT
-}
-
-/// Computation gates of live regions, shared across instance replacements so a
-/// reopened region never computes its layout concurrently with the old one.
-static PROGRESS_GATES: LazyLock<Mutex<HashMap<RegionId, Weak<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn progress_gate(region_id: RegionId) -> Arc<tokio::sync::Mutex<()>> {
-    let mut gates = PROGRESS_GATES
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    gates.retain(|_, gate| gate.strong_count() > 0);
-    if let Some(gate) = gates.get(&region_id).and_then(Weak::upgrade) {
-        return gate;
-    }
-    let gate = Arc::new(tokio::sync::Mutex::new(()));
-    gates.insert(region_id, Arc::downgrade(&gate));
-    gate
-}
 
 #[derive(Debug, Clone)]
 pub(crate) struct StagingPartitionInfo {
@@ -747,337 +565,98 @@ impl MitoRegion {
 
     /// Grants gauge publication when this instance enters the live map.
     pub(crate) fn activate_region_compaction_progress_metric(&self) {
-        let mut cache = self.lock_compaction_progress();
-        cache.active = true;
-        if let Some(metric) = &cache.metric {
-            metric.activate();
+        if self.compaction_progress_enabled() {
+            self.version_control.activate_file_progress_metric();
         }
     }
 
     /// Revokes gauge publication before removal or replacement of this instance.
     pub(crate) fn deactivate_region_compaction_progress_metric(&self) {
-        let mut cache = self.lock_compaction_progress();
-        cache.active = false;
-        cache.scheduled = false;
-        cache.deferred = None;
-        if let Some(metric) = cache.metric.take() {
-            metric.deactivate();
-        }
-    }
-
-    fn lock_compaction_progress(&self) -> std::sync::MutexGuard<'_, CompactionProgressCache> {
-        self.compaction_progress
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+        self.version_control.deactivate_file_progress_metric();
     }
 
     /// Whether this region takes part in the progress views.
     ///
     /// Metric engine metadata regions store region bookkeeping rows rather than
-    /// samples, and inherit different options from their data region, so they
+    /// samples and inherit different options from their data region, so they
     /// stay out of every observation path.
     fn compaction_progress_enabled(&self) -> bool {
         self.path_type() != PathType::Metadata
     }
 
-    /// Installs the hook that reacts to layout-changing version installs.
+    /// Returns the layout progress of every sample window for inspection.
     ///
-    /// A region is created before this hook exists, so the caller installs it
-    /// once the shared instance is available.
-    pub(crate) fn install_compaction_progress_hook(self: &Arc<Self>) {
-        let region = Arc::downgrade(self);
-        let _ = self
-            .version_control
-            .set_install_hook(Arc::new(move |change| {
-                if let Some(region) = region.upgrade() {
-                    region.on_compaction_progress_change(change);
-                }
-            }));
-    }
-
-    /// Reacts to one version install.
-    fn on_compaction_progress_change(self: &Arc<Self>, change: ProgressChange) {
-        match change {
-            ProgressChange::Reset => self.reset_compaction_progress(),
-            ProgressChange::Layout => self.schedule_compaction_progress_refresh(),
-            // The removed files already left the layout, so an older sample
-            // must not be published; the next one is computed from scratch.
-            ProgressChange::Invalidate => {
-                self.lock_compaction_progress().invalidate_policy();
-                self.schedule_compaction_progress_refresh()
-            }
-            ProgressChange::Policy => {
-                self.lock_compaction_progress().invalidate_policy();
-                self.schedule_compaction_progress_refresh()
-            }
-        }
-    }
-
-    /// Publishes a converged summary without computing anything.
-    ///
-    /// Used when the layout is known to be empty, so a truncate or a drop does
-    /// not need a background scan.
-    fn reset_compaction_progress(self: &Arc<Self>) {
-        if !self.compaction_progress_enabled() {
-            return;
-        }
-        let mut cache = self.lock_compaction_progress();
-        let summary = cache.reset();
-        Self::publish_summary_locked(&mut cache, self.region_id, summary);
-    }
-
-    /// Marks the layout stale and schedules one background refresh.
-    ///
-    /// Only this call may schedule work: a change that lands while a task runs
-    /// bumps the generation, and the running task computes once more before it
-    /// exits. Nothing here blocks, so it is safe under a version or manifest
-    /// lock.
-    pub(crate) fn schedule_compaction_progress_refresh(self: &Arc<Self>) {
-        if !self.compaction_progress_enabled() {
-            return;
-        }
-        if self.lock_compaction_progress().mark_changed() {
-            self.spawn_compaction_progress_task();
-        }
-    }
-
-    /// Publishes a converged summary when the region holds no file.
-    ///
-    /// A freshly created region needs no background scan.
-    pub(crate) fn resolve_empty_compaction_progress(self: &Arc<Self>) {
-        if !self.compaction_progress_enabled() {
-            return;
-        }
-        let version = self.version();
-        let empty = version
-            .ssts
-            .levels()
-            .iter()
-            .all(|level| level.files().next().is_none())
-            && version.ssts.series_indexes().is_empty();
-        drop(version);
-        if empty {
-            self.reset_compaction_progress();
-        } else {
-            self.schedule_compaction_progress_refresh();
-        }
-    }
-
-    /// Defers refreshes while one compaction plan installs its units.
-    pub(crate) fn defer_compaction_progress(&self, plan_id: u64) {
-        if self.compaction_progress_enabled() {
-            self.lock_compaction_progress().start_deferral(plan_id);
-        }
-    }
-
-    /// Ends the deferral of one compaction plan and schedules the merged
-    /// refresh, if any is pending.
-    pub(crate) fn finish_compaction_progress_batch(self: &Arc<Self>, plan_id: u64) {
-        if !self.compaction_progress_enabled() {
-            return;
-        }
-        if self.lock_compaction_progress().finish_deferral(plan_id) {
-            self.spawn_compaction_progress_task();
-        }
-    }
-
-    fn spawn_compaction_progress_task(self: &Arc<Self>) {
-        if tokio::runtime::Handle::try_current().is_err() {
-            // Without a runtime nothing can run in the background; the next
-            // event retries.
-            self.lock_compaction_progress().scheduled = false;
-            return;
-        }
-        let region = Arc::downgrade(self);
-        common_runtime::spawn_global(async move {
-            loop {
-                // Wait for a global permit while holding only a weak reference,
-                // so a queued region can be dropped without waiting here.
-                let permit = progress_refresh_limit().acquire().await.ok();
-                let Some(region) = region.upgrade() else {
-                    break;
-                };
-                let again = region.run_compaction_progress_round().await;
-                drop(permit);
-                if !again {
-                    break;
-                }
-            }
-        });
-    }
-
-    /// Runs one layout computation round and reports whether another waits.
-    ///
-    /// The gate guard moves into the blocking computation, so a cancelled
-    /// inspection query cannot release it while the work still runs. The region
-    /// version is dropped before the metadata lookup so no memtable is pinned
-    /// across I/O.
-    async fn run_compaction_progress_round(self: &Arc<Self>) -> bool {
-        let (generation, epoch) = {
-            let cache = self.lock_compaction_progress();
-            (cache.generation, cache.epoch)
-        };
-        let gate = self.progress_gate.clone();
-        let guard = gate.lock_owned().await;
-        let version = self.version();
-        let ssts = version.ssts.clone();
-        let metadata = version.metadata.clone();
-        let options = version.options.clone();
-        let persisted_window = version.compaction_time_window;
-        drop(version);
-
-        let computed = match self
-            .resolve_progress_policy(&options, persisted_window)
-            .await
-        {
-            Ok(policy) => {
-                let region_id = self.region_id;
-                match common_runtime::spawn_blocking_compact(move || {
-                    let _guard = guard;
-                    progress::compute_summary(
-                        &ssts,
-                        &metadata,
-                        &policy,
-                        Timestamp::current_millis(),
-                    )
-                })
-                .await
-                {
-                    Ok(Ok(summary)) => Some(summary),
-                    Ok(Err(error)) => {
-                        warn!(error; "Failed to compute compaction progress for region {}", region_id);
-                        None
-                    }
-                    Err(error) => {
-                        warn!(error; "Compaction progress task failed for region {}", region_id);
-                        None
-                    }
-                }
-            }
-            Err(error) => {
-                warn!(error; "Failed to resolve compaction options for region {}", self.region_id);
-                None
-            }
-        };
-
-        let mut cache = self.lock_compaction_progress();
-        if let Some(summary) = cache.install(generation, epoch, computed) {
-            Self::publish_summary_locked(&mut cache, self.region_id, summary);
-        }
-        // `install` clears the flag when nothing waits.
-        cache.scheduled
-    }
-
-    /// Resolves the effective options, including the database they belong to.
-    ///
-    /// A failure is reported instead of silently substituting local defaults,
-    /// so an unknown policy never looks like a converged region.
-    async fn resolve_progress_policy(
-        &self,
-        raw_options: &RegionOptions,
-        persisted_window: Option<Duration>,
-    ) -> crate::error::Result<ProgressPolicy> {
-        let raw_options = raw_options.clone();
-        let Some(manager) = self.schema_resolver.0.as_ref() else {
-            return Ok(ProgressPolicy::from_options(&raw_options, persisted_window));
-        };
-        let resolved =
-            crate::compaction::find_dynamic_options(self.region_id, &raw_options, manager).await;
-        let (compaction, ttl) = match resolved {
-            Ok(resolved) => resolved,
-            // A table outside the metadata cache has no database level options
-            // to inherit, which is not an unknown policy. Any other failure is
-            // reported so a wrong policy never looks converged.
-            Err(crate::error::Error::GetSchemaMetadata { source, .. })
-                if matches!(source, common_meta::error::Error::TableInfoNotFound { .. }) =>
-            {
-                return Ok(ProgressPolicy::from_options(&raw_options, persisted_window));
-            }
-            Err(error) => return Err(error),
-        };
-        Ok(ProgressPolicy {
-            options: RegionOptions {
-                compaction,
-                ..raw_options
-            },
-            ttl,
-            persisted_window,
-        })
-    }
-
-    /// Returns the layout progress of every window for inspection.
-    ///
-    /// The scan shares the instance gate with the background refresh, so one
-    /// region never computes its layout twice at the same time. The result is
-    /// not written back to the published summary.
+    /// The scan reads the installed version only, so it changes neither the
+    /// heartbeat value nor the gauge. The window width follows the picker: the
+    /// installed width, the effective options, the inferred level-0 span. Only
+    /// a region whose installed version carries no usable width asks the
+    /// metadata for the options it inherits from its database.
     pub(crate) async fn compaction_progress_entries(
         self: &Arc<Self>,
         node_id: Option<u64>,
-    ) -> crate::error::Result<Vec<CompactionProgressEntry>> {
+        schema_metadata_manager: &SchemaMetadataManagerRef,
+    ) -> Result<Vec<CompactionProgressEntry>> {
         if !self.compaction_progress_enabled() {
             return Ok(Vec::new());
         }
-        let gate = self.progress_gate.clone();
-        let guard = gate.lock_owned().await;
+        // Sample the installed version and the role next to each other.
+        let region_role: Arc<str> = self.region_role().to_string().into();
         let version = self.version();
         let ssts = version.ssts.clone();
-        let metadata = version.metadata.clone();
         let options = version.options.clone();
         let persisted_window = version.compaction_time_window;
         drop(version);
-        let policy = self
-            .resolve_progress_policy(&options, persisted_window)
-            .await?;
-        let region_role = self.region_role().to_string();
+        if ssts.levels().iter().all(|level| level.files.is_empty()) {
+            return Ok(Vec::new());
+        }
+
+        let window_seconds = match progress::window_seconds(persisted_window) {
+            Some(window_seconds) => window_seconds,
+            None => {
+                let configured = self
+                    .effective_window_seconds(&options, schema_metadata_manager)
+                    .await?;
+                configured.unwrap_or_else(|| progress::inferred_window_seconds(&ssts))
+            }
+        };
+
         let region_id = self.region_id;
-        common_runtime::spawn_blocking_compact(move || {
-            let _guard = guard;
-            progress::compute_entries(
-                region_id,
-                &ssts,
-                &metadata,
-                &policy,
-                node_id,
-                &region_role,
-                Timestamp::current_millis(),
-            )
+        Ok(common_runtime::spawn_blocking_compact(move || {
+            progress::window_entries(region_id, &ssts, node_id, window_seconds, &region_role)
         })
         .await
-        .context(JoinSnafu)?
+        .context(JoinSnafu)?)
     }
 
-    fn publish_summary_locked(
-        cache: &mut CompactionProgressCache,
-        region_id: RegionId,
-        summary: ProgressSummary,
-    ) {
-        if !cache.active {
-            return;
-        }
-        let metric = cache.metric.get_or_insert_with(|| {
-            let metric = RegionCompactionProgressMetric::new(region_id);
-            metric.activate();
-            metric
-        });
-        metric.publish(
-            summary.overall,
-            summary.sample.progress(),
-            summary.series_index(),
-        );
-    }
-
-    /// Share of the region's bytes already in the converged layout.
+    /// Returns the window width of the effective compaction options.
     ///
-    /// Reads the last published summary so a heartbeat never computes, and
-    /// reports nothing until the first summary exists.
-    fn compaction_progress_value(&self) -> Option<f64> {
-        if !self.compaction_progress_enabled() {
-            return None;
+    /// A region that inherits its compaction options from its database resolves
+    /// them as the compaction scheduler does. A table the metadata does not
+    /// know keeps its own options; any other failure is reported.
+    async fn effective_window_seconds(
+        &self,
+        options: &RegionOptions,
+        schema_metadata_manager: &SchemaMetadataManagerRef,
+    ) -> Result<Option<i64>> {
+        let local = progress::window_seconds(options.compaction.time_window());
+        if options.compaction_override {
+            return Ok(local);
         }
-        self.lock_compaction_progress()
-            .snapshot
-            .as_ref()
-            .map(|summary| summary.overall)
+        match crate::compaction::find_dynamic_options(
+            self.region_id,
+            options,
+            schema_metadata_manager,
+        )
+        .await
+        {
+            Ok((compaction, _)) => Ok(progress::window_seconds(compaction.time_window())),
+            Err(Error::GetSchemaMetadata { source, .. })
+                if matches!(source, common_meta::error::Error::TableInfoNotFound { .. }) =>
+            {
+                Ok(local)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn remove_region_metrics(&self) {
@@ -1917,8 +1496,17 @@ impl MitoRegion {
             min_timestamp: stats.time_range.map(|(min, _)| min),
             max_timestamp: stats.time_range.map(|(_, max)| max),
             has_pending_tails: version.has_pending_tails(),
-            compaction_progress: self.compaction_progress_value(),
+            compaction_progress: self.compaction_progress_value(&version),
         }
+    }
+
+    /// Share of the region's visible sample files already at level 1.
+    ///
+    /// The value comes from the installed version, so it follows a version
+    /// install. Metadata regions of the metric engine report nothing.
+    fn compaction_progress_value(&self, version: &VersionRef) -> Option<f64> {
+        self.compaction_progress_enabled()
+            .then(|| progress::region_progress(&version.ssts))
     }
 
     /// Sets the state of the region to given state if the current state equals to
@@ -4430,10 +4018,10 @@ fn manifest_file_matches(meta: &FileMeta, filters: &MetadataFilter) -> bool {
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
-    use std::time::Duration;
 
     use common_datasource::compression::CompressionType;
     use common_test_util::temp_dir::create_temp_dir;
+    use common_time::Timestamp;
     use crossbeam_utils::atomic::AtomicCell;
     use object_store::ObjectStore;
     use object_store::services::Fs;
@@ -4452,12 +4040,10 @@ mod tests {
     use crate::manifest::storage::delta_file;
     use crate::manifest::storage::staging::staging_manifest_path;
 
-    use crate::compaction::progress::{ProgressSummary, TrackProgress};
     use crate::region::{
-        CompactionProgressCache, IndexBuildSource, IndexPublication, IndexPublicationStale,
-        ManifestContext, ManifestState, ManifestStats, MitoRegion, PromotionFence,
-        RegionLeaderState, RegionRoleState, RegionStats, RoleTransition, StagingPartitionInfo,
-        TailPublication, TailsEditor, next_state, progress_gate,
+        IndexBuildSource, IndexPublication, IndexPublicationStale, ManifestContext, ManifestState,
+        ManifestStats, MitoRegion, PromotionFence, RegionLeaderState, RegionRoleState, RegionStats,
+        RoleTransition, StagingPartitionInfo, TailPublication, TailsEditor, next_state,
     };
     use crate::sst::FormatType;
     use crate::sst::file::{FileHandle, FileMeta};
@@ -4470,7 +4056,6 @@ mod tests {
     #[test]
     fn test_manifest_file_predicates() {
         use common_recordbatch::filter::MetadataFilter;
-        use common_time::Timestamp;
         use datafusion_common::ScalarValue;
         use datafusion_expr::{col, lit};
         let meta = super::FileMeta {
@@ -4512,7 +4097,6 @@ mod tests {
     #[test]
     fn test_manifest_timestamp_overflow_is_null() {
         use common_recordbatch::filter::MetadataFilter;
-        use common_time::Timestamp;
         use datafusion_expr::col;
         let meta = super::FileMeta {
             time_range: (
@@ -4635,207 +4219,8 @@ mod tests {
             topic_latest_entry_id: Default::default(),
             storage_stats: Default::default(),
             region_stats: RegionStats::new(),
-            compaction_progress: Default::default(),
-            progress_gate: crate::region::progress_gate(metadata.region_id),
-            schema_resolver: Default::default(),
             stats: ManifestStats::default(),
         }
-    }
-
-    #[test]
-    fn test_progress_cache_coalesces_changes() {
-        // Ten layout changes while one task is queued start exactly one task.
-        let mut cache = CompactionProgressCache {
-            active: true,
-            ..Default::default()
-        };
-        assert!(cache.mark_changed());
-        for _ in 0..9 {
-            assert!(!cache.mark_changed());
-        }
-        assert_eq!(10, cache.generation);
-        assert!(cache.scheduled);
-    }
-
-    #[test]
-    fn test_progress_cache_defers_during_a_compaction_batch() {
-        let mut cache = CompactionProgressCache {
-            active: true,
-            ..Default::default()
-        };
-        cache.start_deferral(7);
-        for _ in 0..5 {
-            assert!(!cache.mark_changed());
-        }
-        assert!(!cache.scheduled);
-        // A batch ends with exactly one merged refresh.
-        assert!(cache.finish_deferral(7));
-        assert!(cache.scheduled);
-        // The summary the batch produced is published before the merge runs.
-        let summary = ProgressSummary::converged();
-        assert_eq!(
-            Some(summary),
-            cache.install(cache.generation, cache.epoch, Some(summary))
-        );
-        assert_eq!(Some(summary), cache.snapshot);
-    }
-
-    #[test]
-    fn test_progress_cache_publishes_monotonically() {
-        let mut cache = CompactionProgressCache {
-            active: true,
-            ..Default::default()
-        };
-        // The first change starts the task.
-        assert!(cache.mark_changed());
-        let generation = cache.generation;
-        // A second change lands while the computation runs.
-        assert!(!cache.mark_changed());
-        let older = ProgressSummary {
-            sample: TrackProgress {
-                total_bytes: 100,
-                pending_bytes: 100,
-            },
-            ..ProgressSummary::converged()
-        };
-        // The finished sample is still published, and the newer layout waits.
-        assert_eq!(
-            Some(older),
-            cache.install(generation, cache.epoch, Some(older))
-        );
-        assert!(cache.scheduled);
-        assert_eq!(Some(older), cache.snapshot);
-
-        // Once the newest layout is installed the task stops.
-        let newest = ProgressSummary::converged();
-        assert_eq!(
-            Some(newest),
-            cache.install(cache.generation, cache.epoch, Some(newest))
-        );
-        assert!(!cache.scheduled);
-        assert_eq!(Some(newest), cache.snapshot);
-    }
-
-    #[test]
-    fn test_progress_cache_drops_a_superseded_policy() {
-        let mut cache = CompactionProgressCache {
-            active: true,
-            ..Default::default()
-        };
-        assert!(cache.mark_changed());
-        let (generation, epoch) = (cache.generation, cache.epoch);
-        cache.invalidate_policy();
-        // A summary computed under the old rules is dropped.
-        assert_eq!(
-            None,
-            cache.install(generation, epoch, Some(ProgressSummary::converged()))
-        );
-        assert!(cache.scheduled);
-        assert!(cache.snapshot.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_progress_gate_outlives_a_cancelled_waiter() {
-        // Cancelling a query must not release the gate while its blocking
-        // computation still runs, otherwise the next computation overlaps it.
-        let region_id = RegionId::new(1, 1);
-        let gate = progress_gate(region_id);
-        let worker_gate = gate.clone();
-        let (started_tx, started) = tokio::sync::oneshot::channel();
-        let (release_tx, release) = std::sync::mpsc::channel::<()>();
-        let task = tokio::spawn(async move {
-            let guard = worker_gate.lock_owned().await;
-            let _ = tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                let _ = started_tx.send(());
-                let _ = release.recv();
-            })
-            .await;
-        });
-        started.await.unwrap();
-        // Simulate a cancelled request: the outer future is dropped.
-        task.abort();
-        let mut second = tokio::spawn(async move {
-            let _guard = gate.lock_owned().await;
-        });
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut second)
-                .await
-                .is_err(),
-            "the gate was released while the computation still ran"
-        );
-        let _ = release_tx.send(());
-        tokio::time::timeout(Duration::from_secs(5), second)
-            .await
-            .expect("the gate is released once the computation ends")
-            .unwrap();
-    }
-
-    #[test]
-    fn test_progress_gate_is_shared_per_region() {
-        // A reopened instance must use the same gate as the replaced one.
-        let region_id = RegionId::new(2, 3);
-        let first = progress_gate(region_id);
-        let second = progress_gate(region_id);
-        assert!(Arc::ptr_eq(&first, &second));
-        // A released gate is replaced instead of reused.
-        drop(first);
-        drop(second);
-        let third = progress_gate(region_id);
-        assert_eq!(1, Arc::strong_count(&third));
-    }
-
-    #[test]
-    fn test_progress_cache_stops_after_a_failed_round() {
-        // A failed computation must not retry the same generation: a persistent
-        // metadata error would otherwise spin forever.
-        let mut cache = CompactionProgressCache {
-            active: true,
-            ..Default::default()
-        };
-        assert!(cache.mark_changed());
-        let (generation, epoch) = (cache.generation, cache.epoch);
-        assert_eq!(None, cache.install(generation, epoch, None));
-        assert!(!cache.scheduled);
-        assert!(cache.snapshot.is_none());
-
-        // The next layout event schedules one more attempt.
-        assert!(cache.mark_changed());
-        assert!(cache.scheduled);
-    }
-
-    #[test]
-    fn test_progress_cache_deferral_is_plan_scoped() {
-        let mut cache = CompactionProgressCache {
-            active: true,
-            ..Default::default()
-        };
-        cache.start_deferral(7);
-        assert!(!cache.mark_changed());
-        // Another plan's release must not end this plan's deferral.
-        assert!(!cache.finish_deferral(8));
-        assert!(!cache.scheduled);
-        assert!(cache.finish_deferral(7));
-        assert!(cache.scheduled);
-    }
-
-    #[test]
-    fn test_progress_cache_reset_converges() {
-        let mut cache = CompactionProgressCache {
-            active: true,
-            ..Default::default()
-        };
-        assert!(cache.mark_changed());
-        let (generation, epoch) = (cache.generation, cache.epoch);
-        let summary = cache.reset();
-        assert_eq!(1.0, summary.overall);
-        // A computation that started before the reset cannot overwrite it.
-        assert_eq!(
-            None,
-            cache.install(generation, epoch, Some(ProgressSummary::converged()))
-        );
-        assert_eq!(Some(summary), cache.snapshot);
-        assert_eq!(cache.generation, cache.published_generation);
     }
 
     #[tokio::test]
@@ -6316,9 +5701,6 @@ mod tests {
             topic_latest_entry_id: Default::default(),
             storage_stats: Default::default(),
             region_stats: RegionStats::new(),
-            compaction_progress: Default::default(),
-            progress_gate: crate::region::progress_gate(metadata.region_id),
-            schema_resolver: Default::default(),
             stats: ManifestStats::default(),
         };
 

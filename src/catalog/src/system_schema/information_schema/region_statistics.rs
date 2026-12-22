@@ -88,10 +88,10 @@ const INIT_CAPACITY: usize = 42;
 /// - `region_role`: The region role.
 /// - `min_timestamp`: Earliest timestamp of the region's data.
 /// - `max_timestamp`: Latest timestamp of the region's data.
-/// - `compaction_progress`: Share of the region's sample and series index bytes
-///   already in the converged layout, in `[0.0, 1.0]`. It describes the layout,
-///   so it can stay below 1.0 while no compaction is runnable. `NULL` before the
-///   first sample and for engines that do not report progress.
+/// - `compaction_progress`: Share of the region's visible sample SST files that
+///   already sit in level 1, in `[0.0, 1.0]`. It describes the installed layout,
+///   so it can stay below 1.0 while no compaction is runnable. `NULL` for
+///   engines that do not report progress.
 #[derive(Debug)]
 pub(super) struct InformationSchemaRegionStatistics {
     schema: SchemaRef,

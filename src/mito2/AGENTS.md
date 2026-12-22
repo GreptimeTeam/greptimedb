@@ -269,19 +269,20 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
 - Loaded regions have resident compaction state, including `Idle` and handed-off
   DDLs. Publish create/open/catchup results through the worker's `register_region`;
   only close/drop unregisters them. See `compaction/scheduler/state.rs`.
-- Compaction progress (`compaction/progress.rs`, `region.rs`) is event driven. A
-  `VersionControl` install hook fires only for file, window or option changes;
-  regions coalesce changes and run at most one background computation, deferring
-  while a compaction batch publishes its units. Time passing never schedules a
-  recompute, so the published summary is as fresh as the last layout event and a
-  static region does no progress work. Metadata regions (`PathType::Metadata`)
-  stay out of the cache, gauge and inspection scan. Inspection recomputes the
-  detail under the same per-region gate, so a region never computes twice at
-  once. The gate is shared per region id and its guard covers the blocking
-  work, so a cancelled query or a reopened instance cannot overlap a
-  computation. Retries require a newer layout event, and a compaction plan
-  defers refreshes only until that plan is released. Do not add periodic
-  progress sweeps or TTL timers.
+- Compaction progress (`compaction/progress.rs`, `region.rs`) counts the visible
+  sample SST files: the reported share is `l1_files / (l0_files + l1_files)`, and
+  1 for a region without a visible sample file. The heartbeat path reads the two
+  level maps of the installed version, so it costs two `len()` calls and never
+  scans. Per-window detail exists only for the inspection table; it groups files
+  by their maximum timestamp and resolves the window width from the installed
+  width, then the effective options, then the inferred level-0 span. Metadata
+  regions (`PathType::Metadata`) stay out of the statistic, the gauge and the
+  inspection scan. The gauge is written when the region enters the live map and
+  after an install that changes sample files, a truncate, or a follower
+  overwrite; close, drop and stop remove it. Publication state lives on the
+  region instance, so a replaced instance can neither publish a stale value nor
+  remove its successor's series. Do not add periodic sweeps or background
+  recomputation for this metric.
 - Explicit truncate (`worker/handle_truncate.rs`): `All` removes all data;
   `ByTimeRanges` removes fully contained files. Stale compaction results must
   not reinstate truncated inputs.

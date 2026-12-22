@@ -91,9 +91,6 @@ impl<S> RegionWorkerLoop<S> {
                         }
                         let progress =
                             made_progress(edit.files_to_add.len(), edit.files_to_remove.len());
-                        // A batch publishes several units; defer the layout
-                        // refresh so they coalesce into one computation.
-                        region.defer_compaction_progress(plan_id);
                         self.apply_published_edit(&region, edit.clone(), &[]).await;
                         if remote {
                             record_remote_l0_inputs(&edit);
@@ -145,7 +142,6 @@ impl<S> RegionWorkerLoop<S> {
                     )
                     .await;
                 self.listener.on_compaction_result_notified(region_id).await;
-                region.finish_compaction_progress_batch(plan_id);
                 match transition {
                     CompactionTransition::AutomaticFollowupScheduled => {
                         region.update_schedule_compaction_millis()
@@ -173,7 +169,6 @@ impl<S> RegionWorkerLoop<S> {
         // to idle and release DDLs fenced behind its picking phase.
         // Such a pick never produces an execution callback, so the worker must
         // execute the returned DDLs from this notification.
-        let plan_id = request.plan_id;
         let transition = self
             .compaction_scheduler
             .handle_compaction_pick_finished(
@@ -182,14 +177,6 @@ impl<S> RegionWorkerLoop<S> {
                 self.schema_metadata_manager.clone(),
             )
             .await;
-        // A terminal pick releases the plan's deferral; a successful pick
-        // leaves the plan's own release to notify it.
-        if matches!(
-            transition,
-            CompactionTransition::NoAction | CompactionTransition::DdlReady(_)
-        ) {
-            region.finish_compaction_progress_batch(plan_id);
-        }
         match transition {
             CompactionTransition::AutomaticFollowupScheduled => {
                 // There will be a followup compaction so we need to update the
@@ -207,11 +194,6 @@ impl<S> RegionWorkerLoop<S> {
             }
         }
     }
-
-    /// Ends a compaction batch's progress deferral once the region is idle.
-    ///
-    /// Units publish independently, so the layout refresh waits until no cycle
-    /// is live instead of running once per unit.
 
     /// Handles compaction request submitted to region worker.
     pub(crate) async fn handle_compaction_request(
@@ -347,12 +329,8 @@ impl<S> RegionWorkerLoop<S> {
         }
 
         error!(req.err; "Failed to compact region: {}", req.region_id);
-        let plan_id = req.execution.plan_id();
         self.compaction_scheduler
             .on_execution_failed(req.region_id, &req.execution, req.err);
-        if let Some(region) = self.regions.get_region(req.region_id) {
-            region.finish_compaction_progress_batch(plan_id);
-        }
     }
 
     /// Schedule compaction for the region if necessary.

@@ -1,6 +1,7 @@
--- Layout progress of the compaction windows and series index buckets.
--- The table reports how many bytes of the installed SST layout already broke no
--- compaction rule, so it can stay below 1.0 while no compaction is runnable.
+-- Layout progress of the compaction time windows of a region.
+-- The table reports which share of the visible sample SST files of a window
+-- already sits at level 1, so it can stay below 1.0 while no compaction is
+-- runnable.
 
 DESC TABLE information_schema.compaction_progress;
 
@@ -12,6 +13,10 @@ CREATE TABLE progress_demo (
     host STRING,
     ts TIMESTAMP TIME INDEX,
     val DOUBLE,
+) ENGINE=mito
+WITH (
+    'compaction.type' = 'twcs',
+    'compaction.twcs.time_window' = '1h'
 );
 
 INSERT INTO progress_demo VALUES ('a', 1000, 1.0);
@@ -20,23 +25,19 @@ INSERT INTO progress_demo VALUES ('b', 2000, 2.0);
 ADMIN FLUSH_TABLE('progress_demo');
 
 -- SQLNESS SLEEP 2s
--- Level-0 files of the active window are pending until they are merged, even
+-- Both level-0 files of the window are pending until they are merged, even
 -- though a single flush alone cannot reach the merge trigger.
-SELECT kind,
-       window_seconds > 0 AS has_window,
-       window_state,
-       total_files >= 2 AS at_least_two,
-       l0_files >= 2 AS has_l0,
-       pending_files = l0_files AS all_l0_pending,
-       pending_reason,
-       converged
+SELECT window_seconds,
+       l0_files,
+       l1_files,
+       l0_files + l1_files AS total_files,
+       compaction_progress,
+       is_compacting
 FROM information_schema.compaction_progress
 WHERE table_id = (SELECT table_id FROM information_schema.tables
-                  WHERE table_schema = 'public' AND table_name = 'progress_demo')
-  AND kind = 'sample';
+                  WHERE table_schema = 'public' AND table_name = 'progress_demo');
 
--- The published summary follows the layout event, so a heartbeat sample sees
--- the same pending window as the detail above once it has propagated.
+-- The region value is the same share over both levels.
 -- SQLNESS SLEEP 2s
 SELECT compaction_progress
 FROM information_schema.region_statistics
@@ -52,11 +53,10 @@ ADMIN COMPACT_TABLE(
 );
 
 -- SQLNESS SLEEP 2s
-SELECT kind, window_state, l0_files, pending_files, pending_reason, converged, compaction_progress
+SELECT window_seconds, l0_files, l1_files, compaction_progress
 FROM information_schema.compaction_progress
 WHERE table_id = (SELECT table_id FROM information_schema.tables
-                  WHERE table_schema = 'public' AND table_name = 'progress_demo')
-  AND kind = 'sample';
+                  WHERE table_schema = 'public' AND table_name = 'progress_demo');
 
 -- SQLNESS SLEEP 2s
 SELECT compaction_progress

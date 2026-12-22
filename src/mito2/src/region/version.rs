@@ -23,7 +23,7 @@
 //! Reason: data may be flushed/compacted and some data with old sequence may be removed
 //! and became invisible between step 1 and 2, so need to acquire version at first.
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use common_telemetry::info;
@@ -36,6 +36,9 @@ use crate::manifest::action::{PendingTail, RegionEdit, TruncateKind};
 use crate::memtable::time_partition::TimePartitions;
 use crate::memtable::version::{MemtableVersion, MemtableVersionRef};
 use crate::memtable::{MemtableBuilderRef, MemtableId};
+use crate::metrics::compaction_progress::{
+    remove_region_compaction_progress, set_region_compaction_progress,
+};
 use crate::region::options::RegionOptions;
 use crate::sst::file::{FileMeta, FileMetaRef, RegionFileId};
 use crate::sst::file_purger::FilePurgerRef;
@@ -46,43 +49,20 @@ use crate::wal::EntryId;
 ///
 /// It manages metadata in a copy-on-write fashion. Any modification to a region's metadata
 /// will generate a new [Version].
-/// Why an install can change the published layout progress.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProgressChange {
-    /// The installed files changed. A completed older sample may still publish.
-    Layout,
-    /// The installed files changed under conditions that make an older sample
-    /// misleading, such as a partial truncate.
-    Invalidate,
-    /// The rules that judge the layout changed.
-    Policy,
-    /// The layout is known to be empty.
-    Reset,
-}
-
-/// Hook woken after a layout-changing install.
-type InstallHook = Arc<dyn Fn(ProgressChange) + Send + Sync>;
-
-/// Hook storage that keeps region dumps free of closure internals.
-#[derive(Default)]
-struct InstallHookCell(std::sync::OnceLock<InstallHook>);
-
-impl std::fmt::Debug for InstallHookCell {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.0.get().is_some() {
-            "InstallHookCell(installed)"
-        } else {
-            "InstallHookCell(empty)"
-        })
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct VersionControl {
     data: RwLock<VersionControlData>,
-    /// Invoked after an install that can change the SST layout or its policy.
-    /// The hook must not block: it only schedules background work.
-    install_hook: InstallHookCell,
+    /// Publication state of this instance's compaction progress gauge.
+    file_progress: Mutex<FileProgressPublication>,
+}
+
+/// Publication state of one instance's file-count progress gauge.
+#[derive(Debug, Default)]
+struct FileProgressPublication {
+    /// Whether this instance is the one in the live map.
+    active: bool,
+    /// Whether this instance wrote the time series and must remove it.
+    published: bool,
 }
 
 impl VersionControl {
@@ -99,24 +79,54 @@ impl VersionControl {
                 last_entry_id: flushed_entry_id,
                 is_dropped: false,
             }),
-            install_hook: InstallHookCell::default(),
+            file_progress: Mutex::new(FileProgressPublication::default()),
         }
     }
 
-    /// Installs the hook invoked after a layout-changing install.
+    /// Grants gauge publication to this instance and publishes its current value.
     ///
-    /// Only the first hook wins; a region instance installs it once, right
-    /// after it becomes shared.
-    pub(crate) fn set_install_hook(&self, hook: InstallHook) {
-        let _ = self.install_hook.0.set(hook);
+    /// Only the instance in the live map publishes, so a region that is reopened
+    /// or replaced keeps a single time series.
+    pub(crate) fn activate_file_progress_metric(&self) {
+        let mut publication = self.lock_file_progress();
+        publication.active = true;
+        self.write_file_progress(&mut publication);
     }
 
-    /// Wakes the layout progress refresh. Callers must have dropped the data
-    /// lock; the hook only schedules work.
-    fn notify_install(&self, change: ProgressChange) {
-        if let Some(hook) = self.install_hook.0.get() {
-            hook(change);
+    /// Revokes publication and removes the time series this instance wrote.
+    pub(crate) fn deactivate_file_progress_metric(&self) {
+        let mut publication = self.lock_file_progress();
+        publication.active = false;
+        if publication.published {
+            publication.published = false;
+            remove_region_compaction_progress(self.region_id());
         }
+    }
+
+    fn lock_file_progress(&self) -> std::sync::MutexGuard<'_, FileProgressPublication> {
+        // Metrics must keep working after an unrelated panic poisons the lock.
+        self.file_progress
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Publishes the installed progress when this instance may publish.
+    ///
+    /// Callers must have dropped the data lock. The installed version is read
+    /// while the publication lock is held, so a value computed from an older
+    /// version can never overwrite a newer one.
+    fn publish_file_progress(&self) {
+        let mut publication = self.lock_file_progress();
+        if publication.active {
+            self.write_file_progress(&mut publication);
+        }
+    }
+
+    fn write_file_progress(&self, publication: &mut FileProgressPublication) {
+        let version = self.data.read().unwrap().version.clone();
+        let progress = crate::compaction::progress::region_progress(&version.ssts);
+        set_region_compaction_progress(version.metadata.region_id, progress);
+        publication.published = true;
     }
 
     /// Returns the id of the region controlled by this instance.
@@ -197,7 +207,6 @@ impl VersionControl {
         let mut version_data = self.data.write().unwrap();
         version_data.version = new_version;
         drop(version_data);
-        self.notify_install(ProgressChange::Policy);
     }
 
     /// Apply edit to current version.
@@ -210,21 +219,13 @@ impl VersionControl {
         purger: FilePurgerRef,
     ) {
         let version = self.current().version;
-        let current_window = version.compaction_time_window;
         let builder = VersionBuilder::from_version(version);
         let committed_sequence = edit.as_ref().and_then(|e| e.committed_sequence);
-        let mut change = None;
+        // Only sample files carry the level that the progress counts.
+        let sample_files_changed = edit
+            .as_ref()
+            .is_some_and(|edit| !edit.files_to_add.is_empty() || !edit.files_to_remove.is_empty());
         let builder = if let Some(edit) = edit {
-            if edit.has_file_changes() {
-                change = Some(ProgressChange::Layout);
-            }
-            if let Some(window) = edit.compaction_time_window {
-                if Some(window) != current_window {
-                    // A new window re-groups every file, so an older sample
-                    // computed with the previous width is misleading.
-                    change = Some(ProgressChange::Policy);
-                }
-            }
             builder.apply_edit(edit, purger)
         } else {
             builder
@@ -242,8 +243,8 @@ impl VersionControl {
             .max(version_data.committed_sequence);
         version_data.version = new_version;
         drop(version_data);
-        if let Some(change) = change {
-            self.notify_install(change);
+        if sample_files_changed {
+            self.publish_file_progress();
         }
     }
 
@@ -262,7 +263,6 @@ impl VersionControl {
             Arc::new(VersionBuilder::new(version.metadata.clone(), new_mutable).build());
         data.version = new_version;
         drop(data);
-        self.notify_install(ProgressChange::Reset);
     }
 
     /// Alter schema of the region.
@@ -286,7 +286,6 @@ impl VersionControl {
         let mut version_data = self.data.write().unwrap();
         version_data.version = new_version;
         drop(version_data);
-        self.notify_install(ProgressChange::Policy);
     }
 
     /// Alter metadata of the region without rebuilding memtables.
@@ -301,7 +300,6 @@ impl VersionControl {
         let mut version_data = self.data.write().unwrap();
         version_data.version = new_version;
         drop(version_data);
-        self.notify_install(ProgressChange::Policy);
     }
 
     /// Alter schema and format of the region.
@@ -331,16 +329,11 @@ impl VersionControl {
         let mut version_data = self.data.write().unwrap();
         version_data.version = new_version;
         drop(version_data);
-        self.notify_install(ProgressChange::Policy);
     }
 
     /// Truncate current version.
     pub(crate) fn truncate(&self, truncate_kind: TruncateKind, series_indexes: Vec<RegionFileId>) {
         let version = self.current().version;
-        let change = match &truncate_kind {
-            TruncateKind::All { .. } => ProgressChange::Reset,
-            TruncateKind::Partial { .. } => ProgressChange::Invalidate,
-        };
 
         match truncate_kind {
             TruncateKind::All {
@@ -374,7 +367,7 @@ impl VersionControl {
                 self.data.write().unwrap().version = Arc::new(builder.build());
             }
         };
-        self.notify_install(change);
+        self.publish_file_progress();
     }
 
     /// Discards all memtables while preserving persisted SST files.
@@ -405,7 +398,7 @@ impl VersionControl {
         version_data.last_sequence = version_data.last_sequence.max(version.flushed_sequence);
         version_data.version = version;
         drop(version_data);
-        self.notify_install(ProgressChange::Layout);
+        self.publish_file_progress();
     }
 
     fn new_mutable_from_version(

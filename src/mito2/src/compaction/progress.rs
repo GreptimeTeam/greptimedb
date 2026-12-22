@@ -12,306 +12,221 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Layout progress of the compaction windows and series index buckets.
+//! File-count progress of the visible sample SSTs.
 //!
-//! The progress describes how many bytes of the installed SST layout already
-//! broke no compaction rule. It is not the progress of a running task: a region
-//! whose scheduler is idle can stay below full progress while a single level-0
-//! file waits for its trigger.
+//! Progress is the share of the visible sample files that already sit in level
+//! 1: `l1_files / (l0_files + l1_files)`. The region value reads the two level
+//! maps directly, so a heartbeat sample costs nothing beyond two `len()` calls.
+//! Per-window detail groups the same files by their maximum timestamp and is
+//! only built when the inspection table is queried.
 //!
-//! Verdicts come from the same pickers that schedule work
-//! ([`crate::compaction::twcs`] and [`crate::series_index::task`]), so the two
-//! views cannot drift apart.
+//! The metric describes the installed layout: a region can stay below 1.0 while
+//! its scheduler is idle, and a running compaction changes nothing until its
+//! new version is installed.
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
-use common_time::{TimeToLive, Timestamp};
-use store_api::compaction_progress::{
-    CompactionProgressEntry, CompactionProgressKind, PendingReason, WindowState, progress_ratio,
-};
-use store_api::metadata::RegionMetadata;
+use store_api::compaction_progress::{CompactionProgressEntry, l1_file_ratio};
 use store_api::storage::RegionId;
 
-use crate::error::Result;
-use crate::region::options::RegionOptions;
-use crate::series_index;
+use super::buckets::infer_time_bucket;
+use super::twcs::time_window_start;
+use crate::sst::file::FileHandle;
 use crate::sst::version::SstVersion;
 
-/// Inputs that decide the layout verdicts.
-///
-/// `options` carries the effective compaction options, including the ones this
-/// region inherits from its database, and `ttl` the effective time to live.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ProgressPolicy {
-    /// Effective region options.
-    pub(crate) options: RegionOptions,
-    /// Effective time to live.
-    pub(crate) ttl: TimeToLive,
-    /// Window width persisted with the manifest, used when options carry none.
-    pub(crate) persisted_window: Option<Duration>,
-}
-
-impl ProgressPolicy {
-    /// Builds the policy of a version without database-level inheritance.
-    pub(crate) fn from_options(
-        options: &RegionOptions,
-        persisted_window: Option<Duration>,
-    ) -> Self {
-        Self {
-            options: options.clone(),
-            ttl: options.ttl.unwrap_or_default(),
-            persisted_window,
-        }
-    }
-}
-
-/// Aggregated progress of one track.
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
-pub(crate) struct TrackProgress {
-    /// Bytes of every file assigned to the track.
-    pub(crate) total_bytes: u64,
-    /// Bytes of the files a rule selects.
-    pub(crate) pending_bytes: u64,
-}
-
-impl TrackProgress {
-    /// Share of bytes already converged, with an empty track converged.
-    pub(crate) fn progress(&self) -> f64 {
-        progress_ratio(self.pending_bytes, self.total_bytes)
-    }
-}
-
-/// Published summary of the layout. The background refresh stores only this.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct ProgressSummary {
-    /// Sample track totals.
-    pub(crate) sample: TrackProgress,
-    /// Series index track totals.
-    pub(crate) index: TrackProgress,
-    /// Weighted progress of both tracks.
-    pub(crate) overall: f64,
-}
-
-impl ProgressSummary {
-    /// Summary of a region that holds nothing to compact.
-    pub(crate) fn converged() -> Self {
-        Self {
-            sample: TrackProgress::default(),
-            index: TrackProgress::default(),
-            overall: 1.0,
-        }
-    }
-
-    /// Series index progress, absent when the region holds no index byte.
-    pub(crate) fn series_index(&self) -> Option<f64> {
-        (self.index.total_bytes > 0).then(|| self.index.progress())
-    }
-}
-
-impl Default for ProgressSummary {
-    fn default() -> Self {
-        Self::converged()
-    }
-}
-
-/// Layout of one SST version before it is summarized or exposed as rows.
-struct LayoutProgress {
-    sample_windows: Vec<crate::compaction::twcs::WindowProgress>,
-    buckets: Vec<series_index::IndexBucketProgress>,
-}
-
-/// Evaluates the layout once; both the summary and the inspection rows read it.
-fn evaluate_layout(
-    ssts: &SstVersion,
-    metadata: &RegionMetadata,
-    policy: &ProgressPolicy,
-    now: Timestamp,
-) -> Result<LayoutProgress> {
-    let mapper = ssts.primary_key_mapper();
+/// Returns the progress of the whole region from the installed file counts.
+pub(crate) fn region_progress(ssts: &SstVersion) -> f64 {
     let levels = ssts.levels();
-    let sample_windows = crate::compaction::twcs::sample_window_progress(
-        &policy.options,
-        policy.persisted_window,
-        levels,
-        &mapper,
-        policy.ttl,
-        now,
-    );
-    let buckets = series_index::index_bucket_progress(
-        levels.iter().flat_map(|level| level.files()),
-        ssts.series_indexes().values(),
-        metadata.partition_expr.as_deref(),
-        policy.ttl,
-        now,
-    )?;
-    Ok(LayoutProgress {
-        sample_windows,
-        buckets,
-    })
+    let l0_files = levels.first().map_or(0, |level| level.files.len() as u64);
+    let l1_files = levels.get(1).map_or(0, |level| level.files.len() as u64);
+    l1_file_ratio(l0_files, l1_files)
 }
 
-/// Computes the published summary of one SST version.
+/// Converts a configured window into whole seconds usable for window alignment.
 ///
-/// The background refresh uses this entry point: it never builds inspection
-/// rows, region role strings or compaction reservations.
-pub(crate) fn compute_summary(
-    ssts: &SstVersion,
-    metadata: &RegionMetadata,
-    policy: &ProgressPolicy,
-    now: Timestamp,
-) -> Result<ProgressSummary> {
-    let layout = evaluate_layout(ssts, metadata, policy, now)?;
-    let mut sample = TrackProgress::default();
-    for window in &layout.sample_windows {
-        sample.total_bytes = sample.total_bytes.saturating_add(window.total_bytes);
-        sample.pending_bytes = sample.pending_bytes.saturating_add(window.pending_bytes);
-    }
-    let mut index = TrackProgress::default();
-    for bucket in &layout.buckets {
-        index.total_bytes = index.total_bytes.saturating_add(bucket.total_bytes);
-        index.pending_bytes = index.pending_bytes.saturating_add(bucket.pending_bytes);
-    }
-    let overall = overall_progress(&sample, &index);
-    Ok(ProgressSummary {
-        sample,
-        index,
-        overall,
-    })
+/// Window alignment has second resolution only, so a smaller window carries no
+/// usable width and is treated as unconfigured.
+pub(crate) fn window_seconds(window: Option<Duration>) -> Option<i64> {
+    let seconds = window?.as_secs();
+    (seconds >= 1)
+        .then(|| i64::try_from(seconds).ok())
+        .flatten()
 }
 
-/// Computes the inspection rows of one SST version.
+/// Infers the window width from the visible level-0 files.
 ///
-/// It also samples the compaction reservations, so a window reports whether a
-/// plan currently holds one of its inputs.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn compute_entries(
+/// An empty level falls back to the widest predefined bucket.
+pub(crate) fn inferred_window_seconds(ssts: &SstVersion) -> i64 {
+    if let Some(level) = ssts.levels().first() {
+        return infer_time_bucket(level.files());
+    }
+    infer_time_bucket(std::iter::empty::<&FileHandle>())
+}
+
+/// Groups the visible sample files of one region into windows.
+///
+/// Each file belongs to exactly one window: the one that holds its maximum
+/// timestamp, as in the TWCS picker. Windows without a file produce no entry.
+pub(crate) fn window_entries(
     region_id: RegionId,
     ssts: &SstVersion,
-    metadata: &RegionMetadata,
-    policy: &ProgressPolicy,
     node_id: Option<u64>,
-    region_role: &str,
-    now: Timestamp,
-) -> Result<Vec<CompactionProgressEntry>> {
-    let layout = evaluate_layout(ssts, metadata, policy, now)?;
-    let mut entries = Vec::with_capacity(layout.sample_windows.len() + layout.buckets.len());
-    for window in layout.sample_windows {
-        let reason = if window.expired {
-            PendingReason::TtlExpired
-        } else if window.pending_l0 {
-            PendingReason::L0Merge
-        } else if window.pending_reduction {
-            PendingReason::FileReduction
-        } else if window.pending_overlap {
-            PendingReason::OverlapResolution
-        } else {
-            PendingReason::None
-        };
-        let state = match window.state {
-            crate::compaction::twcs::ProgressWindowState::Active => WindowState::Active,
-            crate::compaction::twcs::ProgressWindowState::Settling => WindowState::Settling,
-            crate::compaction::twcs::ProgressWindowState::Inactive => WindowState::Inactive,
-        };
-        entries.push(CompactionProgressEntry {
-            region_id,
-            table_id: region_id.table_id(),
-            node_id,
-            kind: CompactionProgressKind::Sample,
-            window_start_seconds: window.window,
-            window_seconds: window.window_seconds,
-            window_state: state,
-            total_files: window.total_files,
-            total_bytes: window.total_bytes,
-            l0_files: window.l0_files,
-            l0_bytes: window.l0_bytes,
-            l1_files: window.l1_files,
-            l1_bytes: window.l1_bytes,
-            pending_files: window.pending_files,
-            pending_bytes: window.pending_bytes,
-            pending_reason: reason,
-            is_compacting: Some(window.is_compacting),
-            region_role: region_role.into(),
-        });
-    }
-    for bucket in layout.buckets {
-        let reason = if bucket.expired {
-            PendingReason::TtlExpired
-        } else if bucket.pending_merge {
-            PendingReason::IndexMerge
-        } else {
-            PendingReason::None
-        };
-        entries.push(CompactionProgressEntry {
-            region_id,
-            table_id: region_id.table_id(),
-            node_id,
-            kind: CompactionProgressKind::SeriesIndex,
-            window_start_seconds: bucket
-                .bucket
-                .saturating_mul(series_index::INDEX_BUCKET_SECONDS),
-            window_seconds: series_index::INDEX_BUCKET_SECONDS,
-            window_state: if bucket.active {
-                WindowState::Active
+    window_seconds: i64,
+    region_role: &Arc<str>,
+) -> Vec<CompactionProgressEntry> {
+    let mut windows: BTreeMap<i64, CompactionProgressEntry> = BTreeMap::new();
+    for level in ssts.levels() {
+        for file in level.files() {
+            let level_number = file.level();
+            if level_number > 1 {
+                continue;
+            }
+            let (_, end) = file.time_range();
+            let window_start_seconds = time_window_start(end, window_seconds);
+            let entry =
+                windows
+                    .entry(window_start_seconds)
+                    .or_insert_with(|| CompactionProgressEntry {
+                        region_id,
+                        table_id: region_id.table_id(),
+                        node_id,
+                        window_start_seconds,
+                        window_seconds,
+                        l0_files: 0,
+                        l0_bytes: 0,
+                        l1_files: 0,
+                        l1_bytes: 0,
+                        is_compacting: false,
+                        region_role: Arc::clone(region_role),
+                    });
+            let size = file.size();
+            if level_number == 0 {
+                entry.l0_files += 1;
+                entry.l0_bytes = entry.l0_bytes.saturating_add(size);
             } else {
-                WindowState::Inactive
-            },
-            total_files: bucket.total_files,
-            total_bytes: bucket.total_bytes,
-            l0_files: 0,
-            l0_bytes: 0,
-            l1_files: 0,
-            l1_bytes: 0,
-            pending_files: bucket.pending_files,
-            pending_bytes: bucket.pending_bytes,
-            pending_reason: reason,
-            is_compacting: None,
-            region_role: region_role.into(),
-        });
+                entry.l1_files += 1;
+                entry.l1_bytes = entry.l1_bytes.saturating_add(size);
+            }
+            entry.is_compacting |= file.compacting();
+        }
     }
-    Ok(entries)
-}
-
-/// Weighted progress: each non-empty track contributes half its own share.
-pub(crate) fn overall_progress(sample: &TrackProgress, index: &TrackProgress) -> f64 {
-    match (sample.total_bytes > 0, index.total_bytes > 0) {
-        (false, false) => 1.0,
-        (true, false) => sample.progress(),
-        (false, true) => index.progress(),
-        (true, true) => 0.5 * sample.progress() + 0.5 * index.progress(),
-    }
+    windows.into_values().collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use common_time::Timestamp;
+    use store_api::storage::FileId;
+
     use super::*;
+    use crate::sst::file::{FileMeta, Level};
+    use crate::test_util::memtable_util::metadata_for_test;
+    use crate::test_util::new_noop_file_purger;
 
-    #[test]
-    fn test_overall_weighting() {
-        let empty = TrackProgress::default();
-        assert_eq!(1.0, overall_progress(&empty, &empty));
+    fn file(level: Level, end_millis: i64, size: u64) -> FileMeta {
+        FileMeta {
+            region_id: RegionId::new(1, 2),
+            file_id: FileId::random(),
+            time_range: (
+                Timestamp::new_millisecond(0),
+                Timestamp::new_millisecond(end_millis),
+            ),
+            level,
+            file_size: size,
+            ..Default::default()
+        }
+    }
 
-        let sample = TrackProgress {
-            total_bytes: 100,
-            pending_bytes: 20,
-        };
-        assert!((0.8 - overall_progress(&sample, &empty)).abs() < 1e-9);
-
-        let index = TrackProgress {
-            total_bytes: 10,
-            pending_bytes: 8,
-        };
-        // Each non-empty track contributes half of its own share, so a small
-        // index track is not diluted by a large sample track.
-        assert!((0.5 * 0.8 + 0.5 * 0.2 - overall_progress(&sample, &index)).abs() < 1e-9);
-        // With one track empty the other track keeps its own share.
-        assert!((0.8 - overall_progress(&sample, &empty)).abs() < 1e-9);
+    fn sst_version(files: Vec<FileMeta>) -> SstVersion {
+        let mut version = SstVersion::new(metadata_for_test());
+        version.add_files(new_noop_file_purger(), files.into_iter());
+        version
     }
 
     #[test]
-    fn test_progress_ratio_is_clamped() {
-        assert_eq!(1.0, progress_ratio(0, 0));
-        assert_eq!(0.0, progress_ratio(10, 10));
-        assert_eq!(0.5, progress_ratio(5, 10));
-        assert_eq!(0.0, progress_ratio(20, 10));
+    fn test_region_progress_counts_files() {
+        // An empty layout is converged.
+        assert_eq!(1.0, region_progress(&sst_version(vec![])));
+        // A visible level-0 file stays pending regardless of its size.
+        assert_eq!(0.0, region_progress(&sst_version(vec![file(0, 1, 0)])));
+        assert_eq!(1.0, region_progress(&sst_version(vec![file(1, 1, 100)])));
+        // File counts decide the ratio; bytes never enter it.
+        assert_eq!(
+            0.25,
+            region_progress(&sst_version(vec![
+                file(0, 1, 1),
+                file(0, 1, 1),
+                file(0, 1, 1),
+                file(1, 1, 100_000),
+            ]))
+        );
+    }
+
+    #[test]
+    fn test_window_entries_group_by_max_timestamp() {
+        let ssts = sst_version(vec![
+            file(0, 10 * 60 * 1000, 2),
+            file(1, 59 * 60 * 1000, 998),
+            file(0, 61 * 60 * 1000, 3),
+        ]);
+        let role: Arc<str> = "Leader".into();
+        let region_id = RegionId::new(1, 2);
+        let entries = window_entries(region_id, &ssts, Some(3), 3600, &role);
+
+        assert_eq!(2, entries.len());
+        let first = &entries[0];
+        assert_eq!(0, first.window_start_seconds);
+        assert_eq!(3600, first.window_seconds);
+        assert_eq!(region_id, first.region_id);
+        assert_eq!(region_id.table_id(), first.table_id);
+        assert_eq!(Some(3), first.node_id);
+        assert_eq!("Leader", first.region_role.as_ref());
+        assert_eq!(1, first.l0_files);
+        assert_eq!(2, first.l0_bytes);
+        assert_eq!(1, first.l1_files);
+        assert_eq!(998, first.l1_bytes);
+        assert_eq!(0.5, first.compaction_progress());
+        assert!(!first.is_compacting);
+
+        assert_eq!(3600, entries[1].window_start_seconds);
+        assert_eq!(1, entries[1].l0_files);
+        assert_eq!(0.0, entries[1].compaction_progress());
+
+        // Per-window counts add up to the region totals.
+        let l0: u64 = entries.iter().map(|entry| entry.l0_files).sum();
+        let l1: u64 = entries.iter().map(|entry| entry.l1_files).sum();
+        assert_eq!(ssts.levels()[0].files.len() as u64, l0);
+        assert_eq!(ssts.levels()[1].files.len() as u64, l1);
+    }
+
+    #[test]
+    fn test_window_entries_report_reservations() {
+        let ssts = sst_version(vec![file(0, 1, 10)]);
+        let handle = ssts.levels()[0].files.values().next().unwrap().clone();
+        handle.set_compacting(true);
+        let role: Arc<str> = "Leader".into();
+        let entries = window_entries(RegionId::new(1, 2), &ssts, None, 3600, &role);
+        assert_eq!(1, entries.len());
+        assert!(entries[0].is_compacting);
+    }
+
+    #[test]
+    fn test_window_width_falls_back_in_order() {
+        assert_eq!(Some(3600), window_seconds(Some(Duration::from_secs(3600))));
+        assert_eq!(Some(1), window_seconds(Some(Duration::from_millis(1000))));
+        // A sub-second or zero width cannot align a window.
+        assert_eq!(None, window_seconds(Some(Duration::from_millis(500))));
+        assert_eq!(None, window_seconds(Some(Duration::ZERO)));
+        assert_eq!(None, window_seconds(None));
+
+        // Without a configured width the level-0 span picks the bucket.
+        let ssts = sst_version(vec![file(0, 10_000, 1)]);
+        assert_eq!(3600, inferred_window_seconds(&ssts));
+        // Nothing to span falls back to the widest predefined bucket.
+        assert_eq!(7 * 24 * 3600, inferred_window_seconds(&sst_version(vec![])));
     }
 }

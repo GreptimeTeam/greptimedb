@@ -49,8 +49,6 @@ use store_api::region_request::{PathType, RegionRequirements};
 use store_api::storage::{ColumnId, RegionId};
 use tokio::sync::Semaphore;
 
-use common_meta::key::SchemaMetadataManagerRef;
-
 use crate::access_layer::AccessLayer;
 use crate::cache::file_cache::{FileCache, FileType, IndexKey};
 use crate::cache::{CacheManagerRef, SstMetaPreparation, prepare_sst_meta};
@@ -69,7 +67,6 @@ use crate::memtable::bulk::part::BulkPart;
 use crate::memtable::time_partition::TimePartitions;
 use crate::memtable::{MemtableBuilderProvider, ensure_json2_uses_flat_format};
 use crate::metrics::{CACHE_FILL_DOWNLOADED_FILES, CACHE_FILL_PENDING_FILES};
-use crate::region::SchemaOptionsResolver;
 use crate::region::options::RegionOptions;
 use crate::region::version::{Version, VersionBuilder, VersionControl, VersionControlRef};
 use crate::region::{
@@ -178,7 +175,6 @@ pub(crate) struct RegionOpener {
     replay_checkpoint: Option<u64>,
     file_ref_manager: FileReferenceManagerRef,
     partition_expr_fetcher: PartitionExprFetcherRef,
-    schema_metadata_manager: SchemaMetadataManagerRef,
     hook: Option<RegionHookRef>,
 }
 
@@ -199,7 +195,6 @@ impl RegionOpener {
         time_provider: TimeProviderRef,
         file_ref_manager: FileReferenceManagerRef,
         partition_expr_fetcher: PartitionExprFetcherRef,
-        schema_metadata_manager: SchemaMetadataManagerRef,
     ) -> RegionOpener {
         RegionOpener {
             index_registry: None,
@@ -223,7 +218,6 @@ impl RegionOpener {
             replay_checkpoint: None,
             file_ref_manager,
             partition_expr_fetcher,
-            schema_metadata_manager,
             hook: None,
         }
     }
@@ -475,7 +469,7 @@ impl RegionOpener {
         ));
         let now = self.time_provider.current_time_millis();
 
-        let region = Arc::new(MitoRegion {
+        Ok(Arc::new(MitoRegion {
             region_id,
             compaction_state: Default::default(),
             version_control,
@@ -495,7 +489,6 @@ impl RegionOpener {
                 self.cache_manager,
                 self.file_ref_manager.clone(),
             ),
-            schema_resolver: SchemaOptionsResolver::new(self.schema_metadata_manager.clone()),
             provider,
             last_flush_millis: AtomicI64::new(now),
             last_schedule_compaction_millis: AtomicI64::new(now),
@@ -503,12 +496,8 @@ impl RegionOpener {
             topic_latest_entry_id: AtomicU64::new(flushed_entry_id),
             storage_stats: Default::default(),
             region_stats: RegionStats::new(),
-            compaction_progress: Default::default(),
-            progress_gate: crate::region::progress_gate(region_id),
             stats: self.stats,
-        });
-        region.install_compaction_progress_hook();
-        Ok(region)
+        }))
     }
 
     /// Opens an existing region in read only mode.
@@ -750,7 +739,6 @@ impl RegionOpener {
                 self.node_lease.clone(),
             )),
             file_purger,
-            schema_resolver: SchemaOptionsResolver::new(self.schema_metadata_manager.clone()),
             provider: provider.clone(),
             last_flush_millis: AtomicI64::new(now),
             last_schedule_compaction_millis: AtomicI64::new(now),
@@ -759,13 +747,10 @@ impl RegionOpener {
             storage_stats: StorageStatsSnapshot::new(&version_control.current().version, sst_stats)
                 .into(),
             region_stats: RegionStats::new(),
-            compaction_progress: Default::default(),
-            progress_gate: crate::region::progress_gate(region_id),
             stats: self.stats.clone(),
         };
 
         let region = Arc::new(region);
-        region.install_compaction_progress_hook();
 
         if !self.defer_cache_preload {
             maybe_preload_caches(&region, config, &self.cache_manager);
@@ -932,20 +917,6 @@ pub(crate) fn sanitize_open_request_options(options: &mut HashMap<String, String
     if append_mode_enabled && options.remove("merge_mode").is_some() {
         common_telemetry::warn!(
             "Ignoring merge_mode in open request options because append_mode is enabled"
-        );
-    }
-
-    // Windows persisted before the one-second minimum was enforced cannot be
-    // represented as whole seconds any more. Treat them as unconfigured instead
-    // of failing to open the region.
-    let window_key = store_api::mito_engine_options::TWCS_TIME_WINDOW;
-    let sub_second = options
-        .get(window_key)
-        .and_then(|value| humantime::parse_duration(value).ok())
-        .is_some_and(|window| window < std::time::Duration::from_secs(1));
-    if sub_second && options.remove(window_key).is_some() {
-        common_telemetry::warn!(
-            "Ignoring a stored compaction window below one second; the window is inferred again"
         );
     }
 }
@@ -1673,13 +1644,6 @@ fn maybe_preload_sst_meta_cache(
                 }
             }
         }
-        // Backfilling a missing primary key range changes the overlap verdicts
-        // without installing a new version, so the batch reports whether it
-        // hydrated anything and the layout progress refreshes once.
-        let missing_before = files
-            .iter()
-            .filter(|file| file.raw_primary_key_range().is_none())
-            .count();
         let preloading_start = Instant::now();
         let loaded = preload_sst_meta_cache_for_files(
             region_id,
@@ -1689,16 +1653,9 @@ fn maybe_preload_sst_meta_cache(
             path_type,
             object_store,
             region_metadata,
-            files.clone(),
+            files,
         )
         .await;
-        let missing_after = files
-            .iter()
-            .filter(|file| file.raw_primary_key_range().is_none())
-            .count();
-        if missing_before > missing_after {
-            region.schedule_compaction_progress_refresh();
-        }
         let preloading_cost = preloading_start.elapsed();
 
         if loaded > 0 {

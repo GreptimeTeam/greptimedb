@@ -134,10 +134,9 @@ pub struct RegionStat {
     /// when false.
     #[serde(default, skip_serializing_if = "store_api::is_false")]
     pub has_pending_tails: bool,
-    /// Share of the region's sample and series index bytes that already reached the
-    /// converged layout, in `[0.0, 1.0]`. Absent before the first progress sample,
-    /// from a datanode that predates the field, and from engines that do not report
-    /// compaction progress.
+    /// Share of the region's visible sample SST files that already sit in level 1,
+    /// in `[0.0, 1.0]`. Absent from a datanode that predates the field and from
+    /// engines that do not report compaction progress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_progress: Option<datatypes::value::OrderedF64>,
 }

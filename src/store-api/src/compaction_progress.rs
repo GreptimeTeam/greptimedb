@@ -14,10 +14,11 @@
 
 //! Schema and inspection entries of `information_schema.compaction_progress`.
 //!
-//! One entry describes the layout of one time window (samples) or one series
-//! index bucket of a physical region. Entries report how far the current SST
-//! layout is from the converged state defined by the compaction rules; a region
-//! may therefore stay below 100% while its scheduler is idle.
+//! One entry describes one time window of the visible sample SSTs of a physical
+//! region. Progress is the share of the window's files that already sit in
+//! level 1: `l1_files / (l0_files + l1_files)`. A window therefore stays below
+//! 1 while any level-0 file is visible, even when the scheduler has no runnable
+//! work.
 
 use std::sync::Arc;
 
@@ -42,131 +43,24 @@ use crate::storage::{RegionId, ScanRequest, TableId};
 pub const REGION_ID: &str = "region_id";
 pub const TABLE_ID: &str = "table_id";
 pub const NODE_ID: &str = "node_id";
-pub const KIND: &str = "kind";
 pub const WINDOW_START: &str = "window_start";
 pub const WINDOW_END: &str = "window_end";
 pub const WINDOW_SECONDS: &str = "window_seconds";
-pub const WINDOW_STATE: &str = "window_state";
-pub const TOTAL_FILES: &str = "total_files";
-pub const TOTAL_BYTES: &str = "total_bytes";
 pub const L0_FILES: &str = "l0_files";
 pub const L0_BYTES: &str = "l0_bytes";
 pub const L1_FILES: &str = "l1_files";
 pub const L1_BYTES: &str = "l1_bytes";
-pub const PENDING_FILES: &str = "pending_files";
-pub const PENDING_BYTES: &str = "pending_bytes";
 pub const COMPACTION_PROGRESS: &str = "compaction_progress";
-pub const CONVERGED: &str = "converged";
-pub const PENDING_REASON: &str = "pending_reason";
 pub const IS_COMPACTING: &str = "is_compacting";
 pub const REGION_ROLE: &str = "region_role";
 pub const WINDOW_START_SECONDS: &str = "window_start_seconds";
 
-/// Which compaction track an entry describes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CompactionProgressKind {
-    /// Sample SSTs covered by TWCS.
-    Sample,
-    /// Narthex series indexes merged in five-day buckets.
-    SeriesIndex,
-}
-
-impl CompactionProgressKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Sample => "sample",
-            Self::SeriesIndex => "series_index",
-        }
-    }
-
-    /// Parses the column value. Unknown values are rejected so a reader never
-    /// silently groups an entry under the wrong track.
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "sample" => Some(Self::Sample),
-            "series_index" => Some(Self::SeriesIndex),
-            _ => None,
-        }
-    }
-}
-
-/// Lifecycle state of a window relative to the active one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum WindowState {
-    /// The window that receives the newest writes.
-    Active,
-    /// The window right before the active one, where late data still lands.
-    Settling,
-    /// Any older window.
-    Inactive,
-}
-
-impl WindowState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Settling => "settling",
-            Self::Inactive => "inactive",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "active" => Some(Self::Active),
-            "settling" => Some(Self::Settling),
-            "inactive" => Some(Self::Inactive),
-            _ => None,
-        }
-    }
-}
-
-/// Highest-priority reason that files of an entry are pending.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum PendingReason {
-    /// Every file of the entry is converged.
-    None,
-    /// Expired samples or indexes waiting for removal.
-    TtlExpired,
-    /// Level-0 samples waiting for a merge.
-    L0Merge,
-    /// Level-1 samples a file reduction would merge.
-    FileReduction,
-    /// Level-1 samples overlapping another file of an inactive window.
-    OverlapResolution,
-    /// Series indexes a four-way merge would combine.
-    IndexMerge,
-}
-
-impl PendingReason {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::TtlExpired => "ttl_expired",
-            Self::L0Merge => "l0_merge",
-            Self::FileReduction => "file_reduction",
-            Self::OverlapResolution => "overlap_resolution",
-            Self::IndexMerge => "index_merge",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "none" => Some(Self::None),
-            "ttl_expired" => Some(Self::TtlExpired),
-            "l0_merge" => Some(Self::L0Merge),
-            "file_reduction" => Some(Self::FileReduction),
-            "overlap_resolution" => Some(Self::OverlapResolution),
-            "index_merge" => Some(Self::IndexMerge),
-            _ => None,
-        }
-    }
-}
-
-/// Layout progress of one window or series index bucket.
+/// Layout progress of one time window.
 ///
-/// `total_*` covers every file assigned to the entry, including expired,
-/// append-exempt and in-flight files. `pending_*` is the deduplicated union of
-/// the files a rule selects, so it never exceeds `total_*`.
+/// `l0_*` and `l1_*` count every visible file of that level in the window,
+/// including zero-byte, expired, append-exempt and in-flight files. The window
+/// is assigned by the files' maximum timestamp, so each file belongs to exactly
+/// one window.
 #[derive(Debug, Clone)]
 pub struct CompactionProgressEntry {
     /// Physical region that references the files.
@@ -175,48 +69,28 @@ pub struct CompactionProgressEntry {
     pub table_id: TableId,
     /// Reporting node. Standalone reports 0; unknown identity is `None`.
     pub node_id: Option<u64>,
-    /// Track of this entry.
-    pub kind: CompactionProgressKind,
-    /// Inclusive start of the window or bucket, in seconds since the epoch.
+    /// Inclusive start of the window, in seconds since the epoch.
     pub window_start_seconds: i64,
-    /// Window or bucket width in seconds.
+    /// Window width in seconds.
     pub window_seconds: i64,
-    /// Lifecycle state of the window.
-    pub window_state: WindowState,
-    /// Number of files assigned to the entry.
-    pub total_files: u64,
-    /// Bytes of the files assigned to the entry.
-    pub total_bytes: u64,
-    /// Number of level-0 sample files.
+    /// Number of level-0 sample files in the window.
     pub l0_files: u64,
-    /// Bytes of level-0 sample files.
+    /// Bytes of the level-0 sample files.
     pub l0_bytes: u64,
-    /// Number of level-1 sample files.
+    /// Number of level-1 sample files in the window.
     pub l1_files: u64,
-    /// Bytes of level-1 sample files.
+    /// Bytes of the level-1 sample files.
     pub l1_bytes: u64,
-    /// Number of distinct files a rule selects.
-    pub pending_files: u64,
-    /// Bytes of the distinct files a rule selects.
-    pub pending_bytes: u64,
-    /// Highest-priority pending reason.
-    pub pending_reason: PendingReason,
-    /// Whether a compaction plan reserves a sample input of this window. `None`
-    /// when the track cannot report per-window reservations.
-    pub is_compacting: Option<bool>,
+    /// Whether a compaction plan reserves an input of this window.
+    pub is_compacting: bool,
     /// Region role sampled together with the layout.
     pub region_role: Arc<str>,
 }
 
 impl CompactionProgressEntry {
-    /// Share of bytes already converged, in `[0.0, 1.0]`.
+    /// Share of the window's files already at level 1, in `[0.0, 1.0]`.
     pub fn compaction_progress(&self) -> f64 {
-        progress_ratio(self.pending_bytes, self.total_bytes)
-    }
-
-    /// Whether the entry holds no pending file.
-    pub fn converged(&self) -> bool {
-        self.pending_files == 0
+        l1_file_ratio(self.l0_files, self.l1_files)
     }
 
     /// Exclusive end of the window, or `None` when the sum overflows.
@@ -241,23 +115,15 @@ impl CompactionProgressEntry {
             ColumnSchema::new(REGION_ID, Ty::uint64_datatype(), false),
             ColumnSchema::new(TABLE_ID, Ty::uint32_datatype(), false),
             ColumnSchema::new(NODE_ID, Ty::uint64_datatype(), true),
-            ColumnSchema::new(KIND, Ty::string_datatype(), false),
             ColumnSchema::new(WINDOW_START, Ty::timestamp_nanosecond_datatype(), true),
             ColumnSchema::new(WINDOW_END, Ty::timestamp_nanosecond_datatype(), true),
             ColumnSchema::new(WINDOW_SECONDS, Ty::int64_datatype(), false),
-            ColumnSchema::new(WINDOW_STATE, Ty::string_datatype(), false),
-            ColumnSchema::new(TOTAL_FILES, Ty::uint64_datatype(), false),
-            ColumnSchema::new(TOTAL_BYTES, Ty::uint64_datatype(), false),
             ColumnSchema::new(L0_FILES, Ty::uint64_datatype(), false),
             ColumnSchema::new(L0_BYTES, Ty::uint64_datatype(), false),
             ColumnSchema::new(L1_FILES, Ty::uint64_datatype(), false),
             ColumnSchema::new(L1_BYTES, Ty::uint64_datatype(), false),
-            ColumnSchema::new(PENDING_FILES, Ty::uint64_datatype(), false),
-            ColumnSchema::new(PENDING_BYTES, Ty::uint64_datatype(), false),
             ColumnSchema::new(COMPACTION_PROGRESS, Ty::float64_datatype(), false),
-            ColumnSchema::new(CONVERGED, Ty::boolean_datatype(), false),
-            ColumnSchema::new(PENDING_REASON, Ty::string_datatype(), false),
-            ColumnSchema::new(IS_COMPACTING, Ty::boolean_datatype(), true),
+            ColumnSchema::new(IS_COMPACTING, Ty::boolean_datatype(), false),
             ColumnSchema::new(REGION_ROLE, Ty::string_datatype(), false),
             ColumnSchema::new(WINDOW_START_SECONDS, Ty::int64_datatype(), false),
         ]))
@@ -270,23 +136,15 @@ impl CompactionProgressEntry {
                 REGION_ID => ScalarValue::UInt64(Some(self.region_id.as_u64())),
                 TABLE_ID => ScalarValue::UInt32(Some(self.table_id)),
                 NODE_ID => ScalarValue::UInt64(self.node_id),
-                KIND => ScalarValue::Utf8(Some(self.kind.as_str().to_string())),
                 WINDOW_START => ScalarValue::TimestampNanosecond(self.window_start_nanos(), None),
                 WINDOW_END => ScalarValue::TimestampNanosecond(self.window_end_nanos(), None),
                 WINDOW_SECONDS => ScalarValue::Int64(Some(self.window_seconds)),
-                WINDOW_STATE => ScalarValue::Utf8(Some(self.window_state.as_str().to_string())),
-                TOTAL_FILES => ScalarValue::UInt64(Some(self.total_files)),
-                TOTAL_BYTES => ScalarValue::UInt64(Some(self.total_bytes)),
                 L0_FILES => ScalarValue::UInt64(Some(self.l0_files)),
                 L0_BYTES => ScalarValue::UInt64(Some(self.l0_bytes)),
                 L1_FILES => ScalarValue::UInt64(Some(self.l1_files)),
                 L1_BYTES => ScalarValue::UInt64(Some(self.l1_bytes)),
-                PENDING_FILES => ScalarValue::UInt64(Some(self.pending_files)),
-                PENDING_BYTES => ScalarValue::UInt64(Some(self.pending_bytes)),
                 COMPACTION_PROGRESS => ScalarValue::Float64(Some(self.compaction_progress())),
-                CONVERGED => ScalarValue::Boolean(Some(self.converged())),
-                PENDING_REASON => ScalarValue::Utf8(Some(self.pending_reason.as_str().to_string())),
-                IS_COMPACTING => ScalarValue::Boolean(self.is_compacting),
+                IS_COMPACTING => ScalarValue::Boolean(Some(self.is_compacting)),
                 REGION_ROLE => ScalarValue::Utf8(Some(self.region_role.to_string())),
                 WINDOW_START_SECONDS => ScalarValue::Int64(Some(self.window_start_seconds)),
                 _ => return None,
@@ -324,6 +182,19 @@ pub fn window_seconds_to_nanos(seconds: i64) -> Option<i64> {
         .map(|ts| ts.value())
 }
 
+/// Returns the share of the sample files already at level 1.
+///
+/// A layout without a single visible sample file is converged.
+pub fn l1_file_ratio(l0_files: u64, l1_files: u64) -> f64 {
+    // Convert before adding so the sum cannot wrap at `u64::MAX`.
+    let total = l0_files as f64 + l1_files as f64;
+    if total == 0.0 {
+        1.0
+    } else {
+        l1_files as f64 / total
+    }
+}
+
 /// Converts compaction progress batches using a schema prepared once per scan.
 /// Repeated projected columns share the same Arrow array.
 pub struct CompactionProgressBatchBuilder {
@@ -349,9 +220,6 @@ impl CompactionProgressBatchBuilder {
                     entries.iter().map(|e| e.table_id),
                 )),
                 NODE_ID => Arc::new(UInt64Array::from_iter(entries.iter().map(|e| e.node_id))),
-                KIND => Arc::new(StringArray::from_iter_values(
-                    entries.iter().map(|e| e.kind.as_str()),
-                )),
                 WINDOW_START => Arc::new(TimestampNanosecondArray::from_iter(
                     entries.iter().map(|e| e.window_start_nanos()),
                 )),
@@ -360,15 +228,6 @@ impl CompactionProgressBatchBuilder {
                 )),
                 WINDOW_SECONDS => Arc::new(Int64Array::from_iter_values(
                     entries.iter().map(|e| e.window_seconds),
-                )),
-                WINDOW_STATE => Arc::new(StringArray::from_iter_values(
-                    entries.iter().map(|e| e.window_state.as_str()),
-                )),
-                TOTAL_FILES => Arc::new(UInt64Array::from_iter_values(
-                    entries.iter().map(|e| e.total_files),
-                )),
-                TOTAL_BYTES => Arc::new(UInt64Array::from_iter_values(
-                    entries.iter().map(|e| e.total_bytes),
                 )),
                 L0_FILES => Arc::new(UInt64Array::from_iter_values(
                     entries.iter().map(|e| e.l0_files),
@@ -382,23 +241,11 @@ impl CompactionProgressBatchBuilder {
                 L1_BYTES => Arc::new(UInt64Array::from_iter_values(
                     entries.iter().map(|e| e.l1_bytes),
                 )),
-                PENDING_FILES => Arc::new(UInt64Array::from_iter_values(
-                    entries.iter().map(|e| e.pending_files),
-                )),
-                PENDING_BYTES => Arc::new(UInt64Array::from_iter_values(
-                    entries.iter().map(|e| e.pending_bytes),
-                )),
                 COMPACTION_PROGRESS => Arc::new(Float64Array::from_iter_values(
                     entries.iter().map(|e| e.compaction_progress()),
                 )),
-                CONVERGED => Arc::new(BooleanArray::from_iter(
-                    entries.iter().map(|e| Some(e.converged())),
-                )),
-                PENDING_REASON => Arc::new(StringArray::from_iter_values(
-                    entries.iter().map(|e| e.pending_reason.as_str()),
-                )),
                 IS_COMPACTING => Arc::new(BooleanArray::from_iter(
-                    entries.iter().map(|e| e.is_compacting),
+                    entries.iter().map(|e| Some(e.is_compacting)),
                 )),
                 REGION_ROLE => Arc::new(StringArray::from_iter_values(
                     entries.iter().map(|e| e.region_role.as_ref()),
@@ -417,15 +264,6 @@ impl CompactionProgressBatchBuilder {
     }
 }
 
-/// Returns the converged share of an entry, with an empty entry converged.
-pub fn progress_ratio(pending_bytes: u64, total_bytes: u64) -> f64 {
-    if total_bytes == 0 {
-        1.0
-    } else {
-        (1.0 - (pending_bytes as f64 / total_bytes as f64)).clamp(0.0, 1.0)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use datafusion_expr::{col, lit};
@@ -437,29 +275,33 @@ mod tests {
             region_id: RegionId::new(1, 42),
             table_id: 1,
             node_id: Some(7),
-            kind: CompactionProgressKind::Sample,
             window_start_seconds: 60,
             window_seconds: 60,
-            window_state: WindowState::Active,
-            total_files: 4,
-            total_bytes: 100,
-            l0_files: 4,
-            l0_bytes: 100,
-            l1_files: 0,
-            l1_bytes: 0,
-            pending_files: 4,
-            pending_bytes: 100,
-            pending_reason: PendingReason::L0Merge,
-            is_compacting: Some(false),
+            l0_files: 3,
+            l0_bytes: 300,
+            l1_files: 1,
+            l1_bytes: 100,
+            is_compacting: false,
             region_role: "Leader".into(),
         }
     }
 
     #[test]
+    fn test_l1_file_ratio() {
+        // An empty layout is converged.
+        assert_eq!(1.0, l1_file_ratio(0, 0));
+        assert_eq!(0.0, l1_file_ratio(1, 0));
+        assert_eq!(1.0, l1_file_ratio(0, 1));
+        assert_eq!(0.5, l1_file_ratio(1, 1));
+        assert_eq!(0.75, l1_file_ratio(1, 3));
+        // File counts drive the ratio, not the byte sizes of the files.
+        assert_eq!(0.5, l1_file_ratio(u64::MAX, u64::MAX));
+    }
+
+    #[test]
     fn test_progress_and_bounds() {
         let entry = entry();
-        assert_eq!(0.0, entry.compaction_progress());
-        assert!(!entry.converged());
+        assert_eq!(0.25, entry.compaction_progress());
         assert_eq!(Some(120), entry.window_end_seconds());
         assert_eq!(
             Some(
@@ -472,15 +314,13 @@ mod tests {
         );
 
         let empty = CompactionProgressEntry {
-            total_files: 0,
-            total_bytes: 0,
-            pending_files: 0,
-            pending_bytes: 0,
-            pending_reason: PendingReason::None,
+            l0_files: 0,
+            l0_bytes: 0,
+            l1_files: 0,
+            l1_bytes: 0,
             ..entry
         };
         assert_eq!(1.0, empty.compaction_progress());
-        assert!(empty.converged());
     }
 
     #[test]
@@ -503,29 +343,53 @@ mod tests {
     fn test_schema_projection_and_pruning() {
         let entry = entry();
         let batch = CompactionProgressEntry::to_record_batch(&[entry.clone()]).unwrap();
-        assert_eq!(22, batch.num_columns());
+        assert_eq!(14, batch.num_columns());
 
         let plan = CompactionProgressEntry::build_plan(ScanRequest {
-            projection: Some(vec![0, 3]),
-            filters: vec![col(KIND).eq(lit("sample")), col(REGION_ID).eq(lit(1u64))],
+            projection: Some(vec![0, 5, 9]),
+            filters: vec![
+                col(L0_FILES).gt(lit(0u64)),
+                col(WINDOW_START_SECONDS).eq(lit(60i64)),
+            ],
             limit: Some(1),
             ..Default::default()
         })
         .unwrap();
-        assert_eq!(2, plan.schema().fields().len());
+        assert_eq!(3, plan.schema().fields().len());
 
         // Repeated projections share one array in the batch builder.
         let schema = CompactionProgressEntry::schema();
-        let projected = Arc::new(schema.arrow_schema().project(&[0, 0, 18]).unwrap());
+        let names = schema.column_schemas();
+        assert_eq!(14, names.len());
+        assert_eq!(REGION_ID, names[0].name);
+        assert_eq!(COMPACTION_PROGRESS, names[10].name);
+        assert_eq!(WINDOW_START_SECONDS, names[13].name);
+        let l1_index = names
+            .iter()
+            .position(|column| column.name == L1_FILES)
+            .unwrap();
+        let projected = Arc::new(schema.arrow_schema().project(&[0, 0, l1_index]).unwrap());
         let batch = CompactionProgressBatchBuilder::new(projected)
             .build(&[entry.clone()])
             .unwrap();
         assert_eq!(3, batch.num_columns());
         assert_eq!(batch.column(0), batch.column(1));
 
+        // An empty projection still reports one row per entry.
+        let projected = Arc::new(schema.arrow_schema().project(&[]).unwrap());
+        let batch = CompactionProgressBatchBuilder::new(projected)
+            .build(&[entry.clone(), entry.clone()])
+            .unwrap();
+        assert_eq!(0, batch.num_columns());
+        assert_eq!(2, batch.num_rows());
+
+        let filter = MetadataFilter::new(&[col(L1_FILES).eq(lit(0u64))]);
+        assert!(!entry.matches(&filter));
         let filter = MetadataFilter::new(&[col(WINDOW_START_SECONDS).gt(lit(60i64))]);
         assert!(!entry.matches(&filter));
         let filter = MetadataFilter::new(&[col(WINDOW_START_SECONDS).gt(lit(1i64))]);
+        assert!(entry.matches(&filter));
+        let filter = MetadataFilter::new(&[col(IS_COMPACTING).eq(lit(false))]);
         assert!(entry.matches(&filter));
     }
 }
