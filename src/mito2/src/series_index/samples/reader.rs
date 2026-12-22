@@ -167,6 +167,17 @@ impl NarthexBulkPart {
         }
     }
 
+    /// Decodes the in-memory sample blocks one batch at a time.
+    #[cfg(test)]
+    pub(crate) fn read(&self, schema: SchemaRef) -> impl Iterator<Item = Result<RecordBatch>> {
+        let mut blocks = self.blocks(schema);
+        std::iter::from_fn(move || match blocks.seek(&mut |_, _| Ok(true)) {
+            Ok(true) => Some(blocks.decode()),
+            Ok(false) => None,
+            Err(e) => Some(Err(e)),
+        })
+    }
+
     /// Decode only the selected blocks. The schema excludes the raw primary key.
     pub(crate) fn selected(
         &self,
@@ -185,16 +196,6 @@ impl NarthexBulkPart {
                     id: block.id,
                 }),
             )
-        })
-    }
-
-    /// Decodes the in-memory sample blocks one batch at a time.
-    pub(crate) fn read(&self, schema: SchemaRef) -> impl Iterator<Item = Result<RecordBatch>> {
-        let mut blocks = self.blocks(schema);
-        std::iter::from_fn(move || match blocks.seek(&mut |_, _| Ok(true)) {
-            Ok(true) => Some(blocks.decode()),
-            Ok(false) => None,
-            Err(e) => Some(Err(e)),
         })
     }
 }
