@@ -1104,7 +1104,9 @@ impl SeriesIndexTask {
         }
         // Several requests waited for the same failure. Report it to each of them
         // instead of rebuilding the rest from its message, which would turn a
-        // retryable region state into an argument error.
+        // retryable region state into an argument error. The single-waiter path above
+        // keeps returning the original error; this wrapper is only paid when the
+        // failure is actually shared.
         let shared = Arc::new(error);
         let _ = first.sender.send(Err(shared_manual_failure(&shared)));
         for request in requests {
@@ -2057,8 +2059,11 @@ async fn publish_series_index_edit(
 
 /// Repeats one maintenance failure for the requests queued behind the first.
 ///
-/// The failure is shared rather than rebuilt, so every waiter keeps the status code
-/// and retry hint of the original error.
+/// The failure is shared rather than rebuilt, so every waiter keeps the status code,
+/// retry hint and source chain of the original error. The original error cannot be
+/// cloned, so a single waiter still receives it directly while several waiters all
+/// receive this wrapper; handing the original to the first waiter would leave the
+/// others rebuilding an argument error from its message.
 #[derive(Debug)]
 struct SharedManualFailure(Arc<Error>);
 
@@ -2068,7 +2073,11 @@ impl std::fmt::Display for SharedManualFailure {
     }
 }
 
-impl std::error::Error for SharedManualFailure {}
+impl std::error::Error for SharedManualFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
 
 impl StackError for SharedManualFailure {
     fn debug_fmt(&self, layer: usize, buf: &mut Vec<String>) {
@@ -2076,7 +2085,9 @@ impl StackError for SharedManualFailure {
     }
 
     fn next(&self) -> Option<&dyn StackError> {
-        self.0.next()
+        // The original error is this wrapper's source, so it belongs to the chain.
+        // Skipping it to `self.0.next()` drops one layer of the reported failure.
+        Some(self.0.as_ref())
     }
 }
 
@@ -3428,6 +3439,92 @@ mod tests {
         assert!(task.pending_manual.contains_key(&region_id));
         assert!(task.ready.contains(&region_id));
         assert!(task.deferred_wakes.is_empty());
+        engine.stop().await.unwrap();
+    }
+
+    /// Every waiter behind one shared failure keeps the original status code, retry
+    /// hint and source chain, instead of an argument error rebuilt from its message.
+    #[tokio::test]
+    async fn test_shared_manual_failure_keeps_status_retry_and_source() {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        let region = create_mergeable_series_region(&engine, region_id).await;
+        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
+        let regions = Arc::new(RegionMap::default());
+        regions.insert_region(region.clone());
+        let resources = Arc::new(SeriesTaskResources {
+            worker_id: 0,
+            write_cache: None,
+            regions,
+            schema_metadata_manager: env.get_schema_metadata_manager(),
+            state: Arc::new(state),
+            registry: Arc::new(IndexRegistry::from_config(&MitoConfig::default(), None).unwrap()),
+            plugins: Plugins::new(),
+            unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
+            local_semaphore: Arc::new(Semaphore::new(1)),
+            periodic_maintenance_runs: AtomicUsize::new(0),
+        });
+        let mut task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
+
+        // A single waiter still receives the original error, so only a shared failure
+        // pays for the wrapper.
+        let (sender, single) = oneshot::channel();
+        task.pending_manual
+            .entry(region_id)
+            .or_default()
+            .push_back(PendingManual {
+                origin: Arc::downgrade(&region),
+                sender,
+            });
+        task.fail_pending_manual(region_id, RegionBusySnafu { region_id }.build());
+        assert!(matches!(
+            single.await.unwrap(),
+            Err(Error::RegionBusy { .. })
+        ));
+
+        let original = RegionBusySnafu { region_id }.build();
+        let status = original.status_code();
+        let hint = original.retry_hint();
+        assert_eq!(hint, RetryHint::Retryable);
+        let mut waiters = Vec::new();
+        for _ in 0..2 {
+            let (sender, waiter) = oneshot::channel();
+            task.pending_manual
+                .entry(region_id)
+                .or_default()
+                .push_back(PendingManual {
+                    origin: Arc::downgrade(&region),
+                    sender,
+                });
+            waiters.push(waiter);
+        }
+        task.fail_pending_manual(region_id, original);
+
+        for waiter in waiters {
+            let error = waiter.await.unwrap().unwrap_err();
+            assert_eq!(error.status_code(), status);
+            assert_eq!(error.retry_hint(), hint);
+            // `BoxedError` forwards `source()` to its inner error, so the chain is
+            // External -> SharedManualFailure -> the original error.
+            let mut source = std::error::Error::source(&error);
+            let mut original = None;
+            while let Some(current) = source {
+                if let Some(found) = current.downcast_ref::<Error>() {
+                    original = Some(found);
+                }
+                source = current.source();
+            }
+            let original =
+                original.expect("the shared failure keeps the original error as a source");
+            assert_eq!(original.status_code(), status);
+            assert_eq!(original.retry_hint(), hint);
+        }
         engine.stop().await.unwrap();
     }
 
