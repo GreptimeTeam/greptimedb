@@ -649,11 +649,26 @@ mod tests {
             MitoConfig::default().experimental_series_index_coverage_bucket
         );
 
-        // A budget below the shard floor disables the cache rather than overshooting it.
+        // A budget that cannot hold the shard floor disables the cache rather than overshooting
+        // it. The floor is twice the table the sets need, because the table is half the budget.
+        for size in ["4KiB", "8KiB", "16KiB"] {
+            let mut config: MitoConfig =
+                toml::from_str(&format!("experimental_series_index_cache_size = '{size}'"))
+                    .unwrap();
+            config.sanitize("/data").unwrap();
+            assert_eq!(
+                config.experimental_series_index_cache_size,
+                ReadableSize(0),
+                "{size}"
+            );
+        }
         let mut config: MitoConfig =
-            toml::from_str("experimental_series_index_cache_size = '4KiB'").unwrap();
+            toml::from_str("experimental_series_index_cache_size = '17KiB'").unwrap();
         config.sanitize("/data").unwrap();
-        assert_eq!(config.experimental_series_index_cache_size, ReadableSize(0));
+        assert_eq!(
+            config.experimental_series_index_cache_size,
+            ReadableSize::kb(17)
+        );
     }
 }
 

@@ -45,9 +45,11 @@ use crate::sst::file::FileTimeRange;
 pub(crate) const WAYS: usize = 8;
 /// Independent locks over the set array. Must be a power of two.
 const SHARDS: usize = 64;
-/// Smallest budget the cache accepts: every shard holds at least one set, and the sets take half
-/// of the budget, so anything below this cannot honour its own limit.
-pub(crate) const MIN_CACHE_BYTES: usize = SHARDS * size_of::<Set>() / 2;
+/// Smallest budget the cache accepts.
+///
+/// Every shard holds at least one set, and the sets take half of the budget, so a smaller budget
+/// could not hold its own table and would exceed the limit it was given.
+pub(crate) const MIN_CACHE_BYTES: usize = 2 * SHARDS * size_of::<Set>();
 /// Buckets an owner may keep cached: the current one and the previous one.
 pub(crate) const MAX_ACTIVE_BUCKETS: usize = 2;
 
@@ -1112,7 +1114,7 @@ mod tests {
 
     #[test]
     fn the_registry_capacity_stops_new_owners() {
-        let cache = SeriesIndexCache::new(16 * 1024, HOUR, "datanode").unwrap();
+        let cache = SeriesIndexCache::new(MIN_CACHE_BYTES, HOUR, "datanode").unwrap();
         let capacity = cache.owner_capacity;
         assert!(capacity > 0);
         for owner in 0..capacity as u64 {
@@ -1125,7 +1127,7 @@ mod tests {
 
     #[test]
     fn scope_ids_are_never_reused_after_exhaustion() {
-        let cache = SeriesIndexCache::new(16 * 1024, HOUR, "datanode").unwrap();
+        let cache = SeriesIndexCache::new(MIN_CACHE_BYTES, HOUR, "datanode").unwrap();
         cache
             .registry
             .write()
@@ -1186,7 +1188,7 @@ mod tests {
 
     #[test]
     fn a_delta_stops_recording_past_the_budget() {
-        let cache = SeriesIndexCache::new(8 * 1024, HOUR, "datanode").unwrap();
+        let cache = SeriesIndexCache::new(MIN_CACHE_BYTES, HOUR, "datanode").unwrap();
         let filter = filter(&cache, 0);
         let mut delta = filter.new_delta();
         for tsid in 0..10_000 {
@@ -1200,9 +1202,10 @@ mod tests {
 
     #[test]
     fn capacity_is_bounded_by_the_budget() {
-        for bytes in [64 * 1024, 1024 * 1024, 128 * 1024 * 1024] {
+        for bytes in [MIN_CACHE_BYTES, 64 * 1024, 1024 * 1024, 128 * 1024 * 1024] {
             let cache = SeriesIndexCache::new(bytes, HOUR, "datanode").unwrap();
-            assert!(cache.table_bytes() + 2 * (bytes / 4) <= bytes);
+            assert!(cache.table_bytes() + 2 * (bytes / 4) <= bytes, "{bytes}");
+            assert!(cache.sets_per_shard >= 1, "{bytes}");
             assert!(cache.capacity() >= WAYS);
             assert_eq!(size_of::<Set>(), 136);
         }
