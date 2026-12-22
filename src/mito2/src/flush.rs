@@ -2922,14 +2922,21 @@ mod tests {
         );
     }
 
+    /// Fails the first `failures` deletions of the paths that contain `failing`.
     struct FailingDeleter {
         inner: Deleter,
         failing: &'static str,
+        failures: Arc<AtomicUsize>,
     }
 
     impl Delete for FailingDeleter {
         async fn delete(&mut self, path: &str, args: OpDelete) -> MockResult<()> {
-            if path.contains(self.failing) {
+            if path.contains(self.failing)
+                && self
+                    .failures
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                    .is_ok()
+            {
                 return Err(MockError::new(ErrorKind::Unexpected, "failed to delete"));
             }
             self.inner.delete(path, args).await
@@ -2941,76 +2948,82 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::success(false, "nothing", 0, 0)]
-    #[case::temp_files_not_listed(true, "nothing", 8, 0)]
-    #[case::temp_files_not_deleted(false, ATOMIC_WRITE_DIR, 8, 0)]
-    #[case::some_temp_files_not_deleted(false, ".puffin.", 4, 0)]
-    #[case::ssts_not_deleted(false, "sst-dir/", 0, 2)]
+    #[case::success(false, "", 0, 0, 0)]
+    #[case::temp_files_not_listed(true, "", 0, 4, 0)]
+    #[case::temp_files_not_deleted(false, ATOMIC_WRITE_DIR, usize::MAX, 4, 0)]
+    #[case::first_temp_file_not_deleted(false, ATOMIC_WRITE_DIR, 1, 1, 0)]
+    #[case::ssts_not_deleted(false, "sst-dir/", usize::MAX, 0, 2)]
     #[tokio::test]
     async fn test_uncommitted_ssts_cleanup_temp_files(
         #[case] fail_list: bool,
         #[case] failing: &'static str,
+        #[case] failures: usize,
         #[case] expect_temp_files: usize,
         #[case] expect_ssts: usize,
+        #[values(false, true)] with_write_cache: bool,
     ) {
         let env = SchedulerEnv::new().await;
         let (list_layer, temp_dir_lists) = temp_dir_list_layer(fail_list);
+        let failures = Arc::new(AtomicUsize::new(failures));
         let delete_layer = MockLayerBuilder::default()
             .deleter_factory(Arc::new(move |inner| {
-                Box::new(FailingDeleter { inner, failing })
+                Box::new(FailingDeleter {
+                    inner,
+                    failing,
+                    failures: failures.clone(),
+                })
             }))
             .build()
             .unwrap();
-        let store = ObjectStore::new(Memory::default())
-            .unwrap()
-            .layer(list_layer)
-            .layer(delete_layer);
-        let access_layer = access_layer_on(&env, "sst-dir/", store.clone());
-
+        let new_store = || {
+            ObjectStore::new(Memory::default())
+                .unwrap()
+                .layer(list_layer.clone())
+                .layer(delete_layer.clone())
+        };
+        let main_store = new_store();
+        let access_layer = access_layer_on(&env, "sst-dir/", main_store.clone());
         let region_id = RegionId::new(1, 1);
+        let (cache_manager, temp_store, prefix, initial_index) = if with_write_cache {
+            let local_store = new_store();
+            let cache_manager = new_cache_manager(&env, local_store.clone(), None).await;
+            let prefix = format!("{ATOMIC_WRITE_DIR}{}.", region_id.as_u64());
+            (Some(cache_manager), local_store, prefix, ".0.puffin")
+        } else {
+            let prefix = ATOMIC_WRITE_DIR.to_string();
+            (None, main_store.clone(), prefix, ".puffin")
+        };
+
         let temp_files = |file_id: FileId| {
-            [
-                format!("{ATOMIC_WRITE_DIR}{file_id}.parquet.suffix"),
-                format!("{ATOMIC_WRITE_DIR}{file_id}.puffin.suffix"),
-                format!(
-                    "{ATOMIC_WRITE_DIR}{}.{file_id}.parquet.suffix",
-                    region_id.as_u64()
-                ),
-                format!(
-                    "{ATOMIC_WRITE_DIR}{}.{file_id}.0.puffin.suffix",
-                    region_id.as_u64()
-                ),
-            ]
+            [".parquet", initial_index].map(|name| format!("{prefix}{file_id}{name}.suffix"))
         };
         let tracked = [FileId::random(), FileId::random()];
         // The files of another write, and a later index of a tracked file.
         let mut running = temp_files(FileId::random()).to_vec();
-        running.push(format!(
-            "{ATOMIC_WRITE_DIR}{}.{}.1.puffin.suffix",
-            region_id.as_u64(),
-            tracked[0]
-        ));
-        running.push(format!("{ATOMIC_WRITE_DIR}{}.1.puffin.suffix", tracked[0]));
-        let ssts = tracked.map(|file_id| {
-            crate::sst::location::sst_file_path(
-                access_layer.table_dir(),
-                RegionFileId::new(region_id, file_id),
-                access_layer.path_type(),
-            )
-        });
+        running.push(format!("{prefix}{}.1.puffin.suffix", tracked[0]));
         for path in tracked
             .into_iter()
             .flat_map(temp_files)
             .chain(running.clone())
-            .chain(ssts)
         {
-            store
+            temp_store
+                .write(&path, Bytes::from_static(b"data"))
+                .await
+                .unwrap();
+        }
+        for file_id in tracked {
+            let path = crate::sst::location::sst_file_path(
+                access_layer.table_dir(),
+                RegionFileId::new(region_id, file_id),
+                access_layer.path_type(),
+            );
+            main_store
                 .write(&path, Bytes::from_static(b"data"))
                 .await
                 .unwrap();
         }
 
-        let uncommitted = UncommittedSsts::new(region_id, access_layer, None);
+        let uncommitted = UncommittedSsts::new(region_id, access_layer, cache_manager);
         uncommitted.track(&tracked.map(|file_id| SstInfo {
             file_id,
             ..Default::default()
@@ -3019,21 +3032,15 @@ mod tests {
         assert_eq!(expect_ssts > 0, result.is_err(), "{result:?}");
         assert_eq!(1, temp_dir_lists.load(Ordering::Relaxed));
 
-        let left: Vec<_> = store
-            .list_with("/")
-            .recursive(true)
-            .await
-            .unwrap()
-            .into_iter()
-            .filter(|entry| entry.metadata().is_file())
+        let entries = temp_store.list_with("/").recursive(true).await.unwrap();
+        let temp_left: Vec<_> = entries
+            .iter()
             .map(|entry| entry.path().to_string())
+            .filter(|path| path.starts_with(ATOMIC_WRITE_DIR) && !path.ends_with('/'))
             .collect();
-        let (temp_left, ssts_left): (Vec<_>, Vec<_>) = left
-            .into_iter()
-            .partition(|path| path.starts_with(ATOMIC_WRITE_DIR));
         assert!(running.iter().all(|path| temp_left.contains(path)));
         assert_eq!(running.len() + expect_temp_files, temp_left.len());
-        assert_eq!(expect_ssts, ssts_left.len(), "{ssts_left:?}");
+        assert_eq!(expect_ssts, count_parquet_files(&main_store).await);
     }
 
     #[tokio::test]

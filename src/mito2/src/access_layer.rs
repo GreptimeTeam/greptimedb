@@ -1169,7 +1169,7 @@ mod tests {
             .await
             .unwrap();
 
-        access_layer
+        let err = access_layer
             .put_sst(
                 &Bytes::from_static(b"sst"),
                 RegionId::new(1024, 1),
@@ -1185,6 +1185,7 @@ mod tests {
             )
             .await
             .unwrap_err();
+        assert!(format!("{err:?}").contains("failed to close"), "{err:?}");
         assert!(store.exists(&index_temp_file).await.unwrap());
     }
 
