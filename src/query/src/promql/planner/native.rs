@@ -1852,12 +1852,11 @@ impl PromPlanner {
             && self
                 .routes_keep_series_in_one_region(&prepared[0].0, query_engine_state)
                 .await?;
-        // A route proof that every physical partition stays within one primary key supersedes the
+        // A route proof that each complete primary key stays in one region supersedes the
         // metadata-only split guess: a verified logical metric scan routes its physical table by
         // identity keys that are not labels.
-        let mut proven_whole_series = Vec::new();
         if partial_on_regions {
-            proven_whole_series.push(0);
+            prepared[0].6 = false;
         }
         // The compiler assigns a distinct source index to each selector occurrence. Fetch
         // the routing fact once per table, before folding the tree from those occurrences.
@@ -1866,9 +1865,9 @@ impl PromPlanner {
                 let mut routes = vec![SelectorRoute::default(); prepared.len()];
                 let mut tables = HashMap::new();
                 for (input, (scan, _, metric, _, tags, _, split)) in
-                    compiled.inputs.iter().zip(&prepared)
+                    compiled.inputs.iter().zip(prepared.iter_mut())
                 {
-                    let LogicalPlan::TableScan(table) = scan else {
+                    let LogicalPlan::TableScan(table) = &*scan else {
                         continue;
                     };
                     if metric.is_none() {
@@ -1884,9 +1883,9 @@ impl PromPlanner {
                         proved
                     };
                     if proved {
-                        proven_whole_series.push(input.source_index);
+                        *split = false;
                     }
-                    if proved || !*split {
+                    if !*split {
                         routes[input.source_index] = SelectorRoute {
                             whole_series: proved,
                             keys_survive_metadata_drop: keys_survive_metadata_drop(
@@ -1905,11 +1904,6 @@ impl PromPlanner {
             } else {
                 None
             };
-        for index in proven_whole_series {
-            if let Some(input) = prepared.get_mut(index) {
-                input.6 = false;
-            }
-        }
         let window_on_regions = single_bare_scan
             && !required_placement
             && placement.as_ref().is_some_and(RegionalPlacement::at_root);
