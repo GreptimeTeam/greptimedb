@@ -83,10 +83,10 @@ use table::requests::{
     SEMANTIC_METRIC_UNIT, SEMANTIC_VALUE_MIXED,
 };
 
-use super::result::prometheus_resp::PrometheusRangeSink;
 pub use super::result::prometheus_resp::{PromSampleValue, PrometheusJsonResponse};
 use crate::http::authorize::{first_non_empty, select_database};
 use crate::http::header::collect_plan_metrics;
+use crate::http::result::prometheus_resp::PrometheusRangeSink;
 use crate::otlp::metrics::ucum_to_openmetrics_unit;
 use crate::prom_store::{FIELD_NAME_LABEL, METRIC_NAME_LABEL, is_database_selection_label};
 use crate::prometheus_handler::{

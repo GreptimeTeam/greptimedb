@@ -81,15 +81,18 @@ pub fn metric_name_matches(table_name: &str, matchers: &[Matcher]) -> bool {
 /// The request-private destination of a Prometheus range query's batches.
 ///
 /// The HTTP response layer owns the per-series accumulator and hands one of these
-/// to the handler, which merges the cached prefix while the tail runs and each
-/// verified tail batch as it arrives. A handler that does not split its result
-/// leaves the sink unused, and a request that bypasses discards and never finishes
-/// the sink, so nothing merged into it is emitted.
+/// to the handler. Whenever the query has a nonempty rest, including a cold fill
+/// with no cached prefix, the handler merges the cached prefix (if any) while the
+/// tail runs and each verified tail batch as it arrives. The buffer is emitted
+/// only when the handler returns [`PrometheusRangeResult::Sinked`]; returning
+/// [`PrometheusRangeResult::Output`] keeps the handler's own result instead, and
+/// a request that bypasses discards the partial buffer before falling back to its
+/// original plan, so nothing merged into the sink is emitted.
 pub trait PrometheusRangeBatchSink: Send + Sync {
     /// Merges one batch into the request's response buffer.
     fn merge_batch(&self, batch: RecordBatch) -> Result<()>;
 
-    /// Drops every batch merged so far, when the request falls back to its own plan.
+    /// Frees every batch merged so far before the request falls back to its own plan.
     fn discard(&self) {}
 }
 
@@ -97,9 +100,11 @@ pub type PrometheusRangeBatchSinkRef = Arc<dyn PrometheusRangeBatchSink>;
 
 /// What a handler did with a range query that was offered a sink.
 pub enum PrometheusRangeResult {
-    /// Every batch of the answer was merged into the sink.
+    /// Every batch of the answer was merged into the sink and the caller emits
+    /// the finished sink buffer.
     Sinked,
-    /// The handler kept its ordinary result for the caller to convert.
+    /// The handler kept its ordinary result; the caller converts it and does not
+    /// emit the sink buffer.
     Output(Output),
 }
 
@@ -219,12 +224,15 @@ pub trait PrometheusHandler {
         self.do_query(query.query(), query_ctx).await
     }
 
-    /// Executes a parsed range query, reporting its batches to `sink` when the
-    /// rollup cache serves a cached prefix.
+    /// Executes a parsed range query, reporting its batches to `sink` whenever
+    /// there is a nonempty rest, including a cold fill with no cached prefix.
     ///
-    /// The default implementation runs [`Self::do_query_parsed`] and returns its
-    /// output, so only a caller that supplies a sink opts the handler in and
-    /// every other consumer keeps its ordinary path.
+    /// Returns [`PrometheusRangeResult::Sinked`] once every batch is merged into
+    /// `sink`, or [`PrometheusRangeResult::Output`] to let the caller convert the
+    /// ordinary result instead. The default implementation runs
+    /// [`Self::do_query_parsed`] and returns its output, so only a caller that
+    /// supplies a sink opts the handler in and every other consumer keeps its
+    /// ordinary path.
     async fn do_range_query_with_sink(
         &self,
         query: ParsedPromQuery,
