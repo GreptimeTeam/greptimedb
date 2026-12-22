@@ -111,7 +111,8 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
         self.regular
     }
 
-    /// Returns the rows that contain `term` as a token.
+    /// Returns the rows that contain `term` as a token. A term that fails
+    /// [`is_indexed_term`](super::is_indexed_term) is never found.
     pub async fn find(&self, term: impl AsRef<[u8]>) -> Result<RoaringBitmap> {
         let term = term.as_ref();
         let mut rows = RoaringBitmap::new();
