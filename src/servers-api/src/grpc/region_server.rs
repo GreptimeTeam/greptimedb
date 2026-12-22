@@ -22,11 +22,11 @@ use common_runtime::runtime::RuntimeTrait;
 use common_telemetry::tracing::info_span;
 use common_telemetry::tracing_context::{FutureExt, TracingContext};
 use common_telemetry::warn;
-use snafu::{OptionExt, ResultExt};
-use tokio_util::task::AbortOnDropHandle;
+use snafu::OptionExt;
 use tonic::{Request, Response, Status};
 
-use crate::error::{InvalidQuerySnafu, JoinTaskSnafu, Result};
+use crate::error::{InvalidQuerySnafu, Result};
+use crate::grpc::cancellation::{TaskDropPolicy, await_request_task};
 use crate::grpc::{TonicResult, cancellation};
 
 #[async_trait]
@@ -66,9 +66,13 @@ impl RegionServerRequestHandler {
         );
         let handler = self.handler.clone();
 
-        let cancel_on_drop = matches!(request.body, Some(region_request::Body::SketchQuery(_)));
+        let policy = match &request.body {
+            // Cancelling a sketch query stops further blob fetches.
+            Some(region_request::Body::SketchQuery(_)) => TaskDropPolicy::Abort,
+            _ => TaskDropPolicy::Detach,
+        };
 
-        // Keep region work off the gRPC runtime and propagate task panics.
+        // Region work runs off the gRPC runtime. Awaiting the task propagates panics.
         // The gRPC response path logs the errors it receives during `tonic::Status`
         // conversion. Standalone calls `RegionServerHandler` directly.
         let handle = self.runtime.spawn(async move {
@@ -78,15 +82,7 @@ impl RegionServerRequestHandler {
                 .await
         });
 
-        let result = if cancel_on_drop {
-            // Stop fetching sketch blobs when the caller no longer needs the result.
-            AbortOnDropHandle::new(handle).await
-        } else {
-            // Mutations must outlive the RPC to avoid cancellation between state updates.
-            // https://www.greptime.com/blogs/2023-01-12-hidden-control-flow.html
-            handle.await
-        };
-        result.context(JoinTaskSnafu)?
+        await_request_task(handle, policy).await
     }
 }
 
