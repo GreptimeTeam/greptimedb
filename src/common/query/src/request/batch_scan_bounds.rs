@@ -324,8 +324,7 @@ pub struct BatchScanBoundsWireResponse {
     pub version: u32,
     /// Per-region bounds entries.
     pub regions: Vec<WireRegionScanBoundsEntry>,
-    /// Total metadata work units consumed on the datanode.
-    #[serde(default)]
+    /// Total metadata work units consumed on the datanode. Required even for zero work.
     pub consumed_work_units: usize,
 }
 
@@ -417,6 +416,22 @@ mod tests {
     fn fixture_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../../tests/compatibility/wire/flight_scan_bounds")
+    }
+
+    #[test]
+    fn test_scan_bounds_v1_requires_consumed_work_units() {
+        let bytes =
+            std::fs::read(fixture_dir().join("response_v1_missing_consumed_work_units.json"))
+                .unwrap();
+        let err = BatchScanBoundsWireResponse::decode_response(&bytes).unwrap_err();
+        assert!(err.contains("consumed_work_units"), "{err}");
+
+        let mut reply: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        reply["consumed_work_units"] = 0.into();
+        let bytes = serde_json::to_vec(&reply).unwrap();
+        let response = BatchScanBoundsWireResponse::decode_response(&bytes).unwrap();
+        assert_eq!(response.consumed_work_units, 0);
+        assert!(response.regions[0].bounds.is_some());
     }
 
     #[test]

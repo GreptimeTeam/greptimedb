@@ -16,8 +16,7 @@
 //! extraction, single-route peer batching, and shared query work-unit budgeting.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use api::v1::SemanticType;
@@ -25,7 +24,7 @@ use api::v1::region::RegionRequestHeader;
 use common_catalog::consts::{MITO_ENGINE, MITO2_ENGINE};
 use common_meta::key::table_route::PhysicalTableRouteValue;
 use common_meta::peer::Peer;
-use common_query::request::{BatchScanBoundsRequest, BatchScanBoundsResponse};
+use common_query::request::BatchScanBoundsRequest;
 use common_telemetry::tracing_context::TracingContext;
 use datafusion::config::{ConfigExtension, ExtensionOptions};
 use datafusion::datasource::DefaultTableSource;
@@ -62,6 +61,10 @@ pub const DEFAULT_JOIN_SCAN_BOUNDS_MAX_CONCURRENT_PEERS: usize = 16;
 
 const MAX_EXTRACTED_SCAN_CONJUNCTS: usize = 256;
 const MAX_EXTRACTED_OPERAND_BYTES: usize = 4 * 1024;
+const EMPTY_SCAN_BOUNDS: RegionScanBounds = RegionScanBounds {
+    max_rows: 0,
+    scan_cost_bytes: 0,
+};
 
 /// Per-query configuration options controlling Frontend join scan-bound inspection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,30 +169,48 @@ pub struct ExtractedScanBoundsPlan {
 #[derive(Debug)]
 pub(crate) struct JoinScanBoundsQueryScope {
     pub(crate) deadline: Instant,
-    remaining_work_units: AtomicUsize,
-    unstarted_scans: AtomicUsize,
+    budget: Mutex<ScanBudget>,
     pub(crate) peer_semaphore: Arc<Semaphore>,
     eligible_occurrences: HashSet<MergeScanOccurrenceKey>,
 }
 
+#[derive(Debug)]
+struct ScanBudget {
+    /// Work left after charging completed scans, including any outstanding reservations.
+    unspent: usize,
+    reserved: usize,
+    unstarted_scans: usize,
+}
+
+impl ScanBudget {
+    fn available(&self) -> usize {
+        self.unspent.saturating_sub(self.reserved)
+    }
+}
+
 impl JoinScanBoundsQueryScope {
-    /// Creates a scope directly for unit testing budget slicing and reclamation.
-    #[cfg(test)]
-    pub(crate) fn new_for_test(
+    fn new(
         deadline: Instant,
         max_work_units: usize,
         max_concurrent_peers: usize,
-        occurrences: impl IntoIterator<Item = MergeScanOccurrenceKey>,
+        eligible_occurrences: HashSet<MergeScanOccurrenceKey>,
     ) -> Self {
-        let eligible_occurrences: HashSet<_> = occurrences.into_iter().collect();
-        let count = eligible_occurrences.len();
         Self {
             deadline,
-            remaining_work_units: AtomicUsize::new(max_work_units),
-            unstarted_scans: AtomicUsize::new(count.max(1)),
+            budget: Mutex::new(ScanBudget {
+                unspent: max_work_units,
+                reserved: 0,
+                unstarted_scans: eligible_occurrences.len(),
+            }),
             peer_semaphore: Arc::new(Semaphore::new(max_concurrent_peers.max(1))),
             eligible_occurrences,
         }
+    }
+
+    fn budget(&self) -> MutexGuard<'_, ScanBudget> {
+        self.budget
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Returns whether `key` belongs to an admitted candidate Join in this query.
@@ -199,47 +220,36 @@ impl JoinScanBoundsQueryScope {
 
     /// Returns the currently remaining shared work units in this query scope.
     #[cfg(test)]
-    pub(crate) fn remaining_work_units(&self) -> usize {
-        self.remaining_work_units.load(Ordering::SeqCst)
+    fn remaining_work_units(&self) -> usize {
+        self.budget().available()
     }
 
     /// Atomically reserves a fair slice of the remaining work-unit budget for one `MergeScan`.
     ///
     /// Returns `0` when the shared budget is exhausted.
-    pub(crate) fn reserve_scan_budget(&self, min_needed: usize) -> usize {
+    fn reserve_scan_budget(&self, min_needed: usize) -> usize {
         if min_needed == 0 {
             return 0;
         }
-        let scans_left = self
-            .unstarted_scans
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                Some(n.saturating_sub(1))
-            })
-            .unwrap_or(1)
-            .max(1);
-
-        let mut allocated = 0usize;
-        let _ = self
-            .remaining_work_units
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |rem| {
-                if rem < min_needed {
-                    allocated = 0;
-                    return None;
-                }
-                let fair = rem.div_ceil(scans_left).max(min_needed).min(rem);
-                allocated = fair;
-                Some(rem - fair)
-            });
+        let mut budget = self.budget();
+        let scans_left = budget.unstarted_scans.max(1);
+        budget.unstarted_scans = budget.unstarted_scans.saturating_sub(1);
+        let available = budget.available();
+        if available < min_needed {
+            return 0;
+        }
+        let allocated = available.div_ceil(scans_left).max(min_needed);
+        budget.reserved += allocated;
         allocated
     }
 
     /// Accounts for reported work, including ranges counted after reading memtable stats.
     fn settle_scan_budget(&self, reserved: usize, consumed: usize) {
-        let _ = self.remaining_work_units.fetch_update(
-            Ordering::SeqCst,
-            Ordering::SeqCst,
-            |remaining| Some(remaining.saturating_add(reserved).saturating_sub(consumed)),
-        );
+        // A scan can exceed its reservation. Keeping outstanding reservations separate
+        // ensures a later refund cannot erase that overage.
+        let mut budget = self.budget();
+        budget.reserved -= reserved;
+        budget.unspent = budget.unspent.saturating_sub(consumed);
     }
 }
 
@@ -344,14 +354,12 @@ pub(crate) fn build_join_scan_bounds_query_scope(
 
     let deadline = Instant::now().checked_add(options.timeout)?;
     let eligible_occurrences = collect_eligible_join_occurrences(plan, deadline)?;
-    let scan_count = eligible_occurrences.len();
-    Some(Arc::new(JoinScanBoundsQueryScope {
+    Some(Arc::new(JoinScanBoundsQueryScope::new(
         deadline,
-        remaining_work_units: AtomicUsize::new(options.max_work_units),
-        unstarted_scans: AtomicUsize::new(scan_count.max(1)),
-        peer_semaphore: Arc::new(Semaphore::new(options.max_concurrent_peers.max(1))),
+        options.max_work_units,
+        options.max_concurrent_peers,
         eligible_occurrences,
-    }))
+    )))
 }
 
 fn collect_eligible_join_occurrences(
@@ -904,48 +912,25 @@ pub fn merge_all_or_nothing_region_bounds(
     selected_regions: &[RegionId],
     entries: impl IntoIterator<Item = (RegionId, Option<RegionScanBounds>)>,
 ) -> Option<RegionScanBounds> {
-    if selected_regions.is_empty() {
-        return entries
-            .into_iter()
-            .next()
-            .is_none()
-            .then_some(RegionScanBounds {
-                max_rows: 0,
-                scan_cost_bytes: 0,
-            });
-    }
-
-    let expected: HashSet<RegionId> = selected_regions.iter().copied().collect();
-    if expected.len() != selected_regions.len() {
+    let mut remaining: HashSet<_> = selected_regions.iter().copied().collect();
+    if remaining.len() != selected_regions.len() {
         return None;
     }
 
-    let mut resolved: HashMap<RegionId, RegionScanBounds> =
-        HashMap::with_capacity(selected_regions.len());
-    for (region_id, maybe_bounds) in entries {
-        if !expected.contains(&region_id) {
+    let mut total = EMPTY_SCAN_BOUNDS;
+    for (region_id, bounds) in entries {
+        if !remaining.remove(&region_id) {
             return None;
         }
-        let bounds = maybe_bounds?;
-        if resolved.insert(region_id, bounds).is_some() {
-            return None;
-        }
+        total = checked_add_bounds(total, bounds?)?;
     }
+    remaining.is_empty().then_some(total)
+}
 
-    if resolved.len() != expected.len() {
-        return None;
-    }
-
-    let mut sum_rows = 0_u64;
-    let mut sum_bytes = 0_u64;
-    for region_id in selected_regions {
-        let b = resolved.get(region_id)?;
-        sum_rows = sum_rows.checked_add(b.max_rows)?;
-        sum_bytes = sum_bytes.checked_add(b.scan_cost_bytes)?;
-    }
+fn checked_add_bounds(a: RegionScanBounds, b: RegionScanBounds) -> Option<RegionScanBounds> {
     Some(RegionScanBounds {
-        max_rows: sum_rows,
-        scan_cost_bytes: sum_bytes,
+        max_rows: a.max_rows.checked_add(b.max_rows)?,
+        scan_cost_bytes: a.scan_cost_bytes.checked_add(b.scan_cost_bytes)?,
     })
 }
 
@@ -1021,10 +1006,7 @@ pub(crate) async fn resolve_occurrence_scan_bounds(
 
     let extracted = extract_scan_bounds_subplan(remote_plan, table_info, scope.deadline)?;
     if selected_regions.is_empty() {
-        return Some(RegionScanBounds {
-            max_rows: 0,
-            scan_cost_bytes: 0,
-        });
+        return Some(EMPTY_SCAN_BOUNDS);
     }
 
     let peer_batches = group_regions_by_peer_single_route(
@@ -1039,8 +1021,7 @@ pub(crate) async fn resolve_occurrence_scan_bounds(
         return None;
     }
 
-    let batches_vec: Vec<(Peer, Vec<RegionId>)> = peer_batches.into_values().collect();
-    let batch_counts: Vec<usize> = batches_vec.iter().map(|(_, ids)| ids.len()).collect();
+    let batch_counts: Vec<usize> = peer_batches.values().map(|(_, ids)| ids.len()).collect();
     let Some(batch_allocs) = slice_work_units_proportionally(scan_budget, &batch_counts) else {
         scope.settle_scan_budget(scan_budget, 0);
         return None;
@@ -1054,8 +1035,8 @@ pub(crate) async fn resolve_occurrence_scan_bounds(
     let table_id = table_info.table_id();
     let deadline = scope.deadline;
 
-    let futures = batches_vec
-        .into_iter()
+    let futures = peer_batches
+        .into_values()
         .zip(batch_allocs.iter().copied())
         .map(|((peer, region_ids), alloc)| {
             let handler = region_query_handler.clone();
@@ -1074,21 +1055,24 @@ pub(crate) async fn resolve_occurrence_scan_bounds(
                 let req = BatchScanBoundsRequest {
                     header,
                     table_id,
-                    region_ids,
+                    region_ids: region_ids.clone(),
                     expected_columns,
                     filters,
                     deadline,
                     max_work_units: Some(alloc),
                 };
                 let target = RegionQueryTarget::new(peer);
-                tokio::time::timeout_at(deadline.into(), handler.do_get_scan_bounds(&target, req))
-                    .await
-                    .ok()
-                    .flatten()
+                let response = tokio::time::timeout_at(
+                    deadline.into(),
+                    handler.do_get_scan_bounds(&target, req),
+                )
+                .await
+                .ok()??;
+                Some((region_ids, response))
             }
         });
 
-    let responses: Vec<Option<BatchScanBoundsResponse>> = join_all(futures).await;
+    let responses = join_all(futures).await;
     let mut total_consumed = 0usize;
     let mut exceeded = false;
     for (resp, alloc) in responses.iter().zip(batch_allocs) {
@@ -1096,12 +1080,12 @@ pub(crate) async fn resolve_occurrence_scan_bounds(
             // The Flight client also converts transport failures into an
             // all-unknown reply. No work was reported in either case.
             None => alloc,
-            Some(r)
+            Some((_, r))
                 if r.consumed_work_units == 0 && r.regions.iter().all(|e| e.bounds.is_none()) =>
             {
                 alloc
             }
-            Some(r) => {
+            Some((_, r)) => {
                 exceeded |= r.consumed_work_units > alloc;
                 r.consumed_work_units
             }
@@ -1114,25 +1098,30 @@ pub(crate) async fn resolve_occurrence_scan_bounds(
         return None;
     }
 
-    let mut all_entries = Vec::with_capacity(selected_regions.len());
-    for resp in responses {
-        let resp = resp?;
-        for entry in resp.regions {
-            all_entries.push((entry.region_id, entry.bounds));
-        }
+    // The route partitions selected regions into disjoint batches. Check each batch
+    // against its own request so one peer cannot supply another peer's missing region.
+    let mut total = EMPTY_SCAN_BOUNDS;
+    for response in responses {
+        let (region_ids, response) = response?;
+        let entries = response
+            .regions
+            .into_iter()
+            .map(|entry| (entry.region_id, entry.bounds));
+        let batch = merge_all_or_nothing_region_bounds(&region_ids, entries)?;
+        total = checked_add_bounds(total, batch)?;
     }
-
-    merge_all_or_nothing_region_bounds(selected_regions, all_entries)
+    Some(total)
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::RwLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use api::v1::region::{RemoteDynFilterUnregister, RemoteDynFilterUpdate};
     use async_trait::async_trait;
     use common_meta::rpc::router::{Region, RegionRoute};
-    use common_query::request::{QueryRequest, RegionScanBoundsEntry};
+    use common_query::request::{BatchScanBoundsResponse, QueryRequest, RegionScanBoundsEntry};
     use common_recordbatch::SendableRecordBatchStream;
     use datafusion::execution::SessionStateBuilder;
     use datafusion::execution::config::SessionConfig;
@@ -1191,6 +1180,22 @@ mod tests {
         Expr::Literal(ScalarValue::TimestampMillisecond(Some(v), None), None)
     }
 
+    fn test_route(leaders: &[(RegionId, &Peer)]) -> PhysicalTableRouteValue {
+        PhysicalTableRouteValue::new(
+            leaders
+                .iter()
+                .map(|&(id, peer)| RegionRoute {
+                    region: Region {
+                        id,
+                        ..Default::default()
+                    },
+                    leader_peer: Some(peer.clone()),
+                    ..Default::default()
+                })
+                .collect(),
+        )
+    }
+
     #[derive(Default)]
     struct CountingBoundsHandler {
         calls: AtomicUsize,
@@ -1198,9 +1203,8 @@ mod tests {
         unimplemented: bool,
         consumed_per_region: usize,
         bounds_by_region: HashMap<RegionId, Option<RegionScanBounds>>,
+        response_ids_by_peer: HashMap<u64, Vec<RegionId>>,
     }
-
-    use std::sync::Mutex;
 
     #[async_trait]
     impl RegionQueryHandler for CountingBoundsHandler {
@@ -1253,8 +1257,10 @@ mod tests {
                     &request.region_ids,
                 ));
             }
-            let regions = request
-                .region_ids
+            let regions = self
+                .response_ids_by_peer
+                .get(&target.peer().id)
+                .unwrap_or(&request.region_ids)
                 .iter()
                 .map(|&id| RegionScanBoundsEntry {
                     region_id: id,
@@ -1546,6 +1552,86 @@ mod tests {
         assert!(extract_scan_bounds_subplan(&left_remote, &bad_info, deadline).is_none());
     }
 
+    #[test]
+    fn test_scan_bounds_budget_settlement_order() {
+        let keys = [1, 2, 3, 4].map(MergeScanOccurrenceKey::NodePtr);
+        for (first, second, expected) in [(35, 6, 0), (6, 35, 0), (35, 1, 4), (1, 35, 4)] {
+            let scope = JoinScanBoundsQueryScope::new(
+                Instant::now() + Duration::from_secs(2),
+                40,
+                2,
+                keys.into(),
+            );
+            let a = scope.reserve_scan_budget(1);
+            let b = scope.reserve_scan_budget(1);
+            assert_eq!((a, b), (10, 10));
+            scope.settle_scan_budget(a, first);
+            scope.settle_scan_budget(b, second);
+            assert_eq!(scope.remaining_work_units(), expected);
+            assert_eq!(scope.reserve_scan_budget(1), expected / 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_scan_bounds_reject_misrouted_or_overflowing_peer_responses() {
+        let info = test_mito_table_info(200, "events");
+        let scan = LogicalPlanBuilder::scan("events", test_logical_source(&info), None)
+            .unwrap()
+            .build()
+            .unwrap();
+        let key = MergeScanOccurrenceKey::NodePtr(1);
+        let a = RegionId::new(200, 0);
+        let b = RegionId::new(200, 1);
+        let p1 = Peer::new(1, "127.0.0.1:4001");
+        let p2 = Peer::new(2, "127.0.0.1:4002");
+        let route = test_route(&[(a, &p1), (b, &p2)]);
+        let bound = RegionScanBounds {
+            max_rows: 10,
+            scan_cost_bytes: 100,
+        };
+
+        for (left, right, b_cost) in [
+            // Both replies together cover [a, b] exactly once, but the wrong peer answered.
+            (vec![a, b], vec![], 100),
+            (vec![b], vec![a], 100),
+            // Each batch is valid, but their combined byte count overflows.
+            (vec![a], vec![b], u64::MAX),
+        ] {
+            let scope = JoinScanBoundsQueryScope::new(
+                Instant::now() + Duration::from_secs(2),
+                20,
+                2,
+                [key].into(),
+            );
+            let b_bound = RegionScanBounds {
+                scan_cost_bytes: b_cost,
+                ..bound
+            };
+            let handler = Arc::new(CountingBoundsHandler {
+                consumed_per_region: 2,
+                bounds_by_region: HashMap::from([(a, Some(bound)), (b, Some(b_bound))]),
+                response_ids_by_peer: HashMap::from([(p1.id, left), (p2.id, right)]),
+                ..Default::default()
+            });
+            let handler_ref: RegionQueryHandlerRef = handler.clone();
+            let bounds = resolve_occurrence_scan_bounds(
+                &scope,
+                key,
+                &scan,
+                &info,
+                200,
+                &route,
+                &[a, b],
+                &QueryContext::arc(),
+                &handler_ref,
+            )
+            .await;
+            assert_eq!(handler.calls.load(Ordering::SeqCst), 2);
+            assert_eq!(bounds, None);
+            assert_eq!(scope.remaining_work_units(), 16);
+        }
+    }
+
     #[tokio::test]
     async fn test_scan_bounds_single_route_batching_budget_reclamation_and_unimplemented_fallback()
     {
@@ -1557,32 +1643,7 @@ mod tests {
         let p1 = Peer::new(1, "127.0.0.1:4001");
         let p2 = Peer::new(2, "127.0.0.1:4002");
 
-        let route = PhysicalTableRouteValue::new(vec![
-            RegionRoute {
-                region: Region {
-                    id: r0,
-                    ..Default::default()
-                },
-                leader_peer: Some(p1.clone()),
-                ..Default::default()
-            },
-            RegionRoute {
-                region: Region {
-                    id: r1,
-                    ..Default::default()
-                },
-                leader_peer: Some(p1.clone()),
-                ..Default::default()
-            },
-            RegionRoute {
-                region: Region {
-                    id: r2,
-                    ..Default::default()
-                },
-                leader_peer: Some(p2.clone()),
-                ..Default::default()
-            },
-        ]);
+        let route = test_route(&[(r0, &p1), (r1, &p1), (r2, &p2)]);
 
         let scan_a = LogicalPlanBuilder::scan("events", src.clone(), None)
             .unwrap()
@@ -1599,17 +1660,14 @@ mod tests {
 
         let key_a = MergeScanOccurrenceKey::ProducerId(RemoteDynFilterProducerId::new(1));
         let key_b = MergeScanOccurrenceKey::ProducerId(RemoteDynFilterProducerId::new(2));
-        let scope = JoinScanBoundsQueryScope::new_for_test(
+        let scope = JoinScanBoundsQueryScope::new(
             Instant::now() + Duration::from_secs(2),
             60,
             4,
-            [key_a, key_b],
+            [key_a, key_b].into(),
         );
 
         let handler = Arc::new(CountingBoundsHandler {
-            calls: AtomicUsize::new(0),
-            requests: Mutex::new(Vec::new()),
-            unimplemented: false,
             consumed_per_region: 2,
             bounds_by_region: HashMap::from([
                 (
@@ -1634,6 +1692,7 @@ mod tests {
                     }),
                 ),
             ]),
+            ..Default::default()
         });
         let handler_ref: RegionQueryHandlerRef = handler.clone();
         let query_ctx = QueryContext::arc();
@@ -1702,11 +1761,11 @@ mod tests {
 
         // A single range inspection can cross its reservation. Debit the
         // overage against later scans and never return partial bounds.
-        let small = JoinScanBoundsQueryScope::new_for_test(
+        let small = JoinScanBoundsQueryScope::new(
             Instant::now() + Duration::from_secs(2),
             2,
             1,
-            [key_a, key_b],
+            [key_a, key_b].into(),
         );
         assert!(
             resolve_occurrence_scan_bounds(
@@ -1730,11 +1789,11 @@ mod tests {
             unimplemented: true,
             ..Default::default()
         });
-        let scope2 = JoinScanBoundsQueryScope::new_for_test(
+        let scope2 = JoinScanBoundsQueryScope::new(
             Instant::now() + Duration::from_secs(2),
             60,
             4,
-            [key_a],
+            [key_a].into(),
         );
         assert_eq!(
             resolve_occurrence_scan_bounds(

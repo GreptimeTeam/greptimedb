@@ -5,3 +5,7 @@ Frozen JSON wire fixtures for `FlightService::get_flight_info` (`FlightDescripto
 ```shell
 cargo nextest run -p common-query -E 'test(scan_bounds)'
 ```
+
+Version 1 requires `consumed_work_units` even when its value is zero.
+`response_v1_missing_consumed_work_units.json` has valid region bounds but omits
+that field. The decoder must reject it so the client falls back to unknown bounds.
