@@ -817,8 +817,10 @@ fn term_leaf(expr: &Expr) -> Option<TermLeaf<'_>> {
     let [Expr::Column(column)] = lower.args.as_slice() else {
         return None;
     };
+    // `TermConjunction` reads an empty column name as no term leaf at all.
     (func.name() == "matches_term"
         && lower.name() == "lower"
+        && !column.name.is_empty()
         && !term.is_empty()
         && term
             .bytes()
@@ -1798,6 +1800,7 @@ mod tests {
             // The complement of a posting also holds NULL text.
             vec![not(term("k0", "a"))],
             vec![term("k0", "a"), term("v0", "b")],
+            vec![term("", "a")],
             // Not a string column.
             vec![term("v0", "a")],
             // Not single native tokens of lowercased text.
