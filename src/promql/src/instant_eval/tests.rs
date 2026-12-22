@@ -370,8 +370,9 @@ fn single_point_selection_reads_only_its_candidate_row() {
     let at = rows as i64 - 1;
     let selected = select_instants(&times, &fields, at..=at, 1, 10, 0).unwrap();
     assert_eq!(selected, (vec![rows as u64 - 1], vec![at]));
-    assert!(
-        AXIS_ROWS_READ.get() <= 1,
+    assert_eq!(
+        AXIS_ROWS_READ.get(),
+        1,
         "single point read {} rows of a {rows} row axis",
         AXIS_ROWS_READ.get()
     );
