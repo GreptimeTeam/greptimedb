@@ -1704,7 +1704,9 @@ fn test_percentile_cont_state_does_not_depend_on_percentile() {
             expr_fields: &expr_fields,
         };
         let mut accumulator = wrapper.accumulator(acc_args).unwrap();
-        accumulator.update_batch(&[input.clone()]).unwrap();
+        accumulator
+            .update_batch(std::slice::from_ref(&input))
+            .unwrap();
         accumulator.state().unwrap()
     };
 

@@ -250,12 +250,13 @@ struct EligiblePercentile {
     percentile: f64,
 }
 
+/// Maps an aggregate expression index to its cluster number and member field index.
+type ClusterMemberIndex = Vec<Option<(usize, usize)>>;
+
 /// Returns all eligible clusters and each aggregate index's cluster number and
 /// member field index. `None` means no cluster has at least two percentile
 /// calls to share.
-fn collect_clusters(
-    aggregate: &Aggregate,
-) -> Option<(Vec<PercentileCluster>, Vec<Option<(usize, usize)>>)> {
+fn collect_clusters(aggregate: &Aggregate) -> Option<(Vec<PercentileCluster>, ClusterMemberIndex)> {
     let schema = aggregate.input.schema().as_ref();
     let mut clusters: Vec<PercentileCluster> = Vec::new();
     let mut cluster_of = vec![None; aggregate.aggr_expr.len()];
@@ -356,9 +357,7 @@ fn eligible_percentile(expr: &Expr, schema: &DFSchema) -> Option<EligiblePercent
     let [value, percentile] = args.as_slice() else {
         return None;
     };
-    if value.as_ref().downcast_ref::<PhysicalColumn>().is_none() {
-        return None;
-    }
+    value.as_ref().downcast_ref::<PhysicalColumn>()?;
     let percentile = physical_literal_percentile(percentile.as_ref())?;
     Some(EligiblePercentile {
         input: PercentileInput::MergedState {
