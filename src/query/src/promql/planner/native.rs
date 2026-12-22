@@ -185,6 +185,9 @@ type PreparedInput = (
     bool,
 );
 
+/// The output tags, row tags, value fields and time column a statement's rows layout publishes.
+type RowsLayout = (Vec<String>, Vec<String>, Vec<String>, String);
+
 /// A fully placed native operand and the evaluated layout its frame carries.
 struct NativeFramePlan {
     plan: LogicalPlan,
@@ -2894,8 +2897,6 @@ fn fused_output_schema(
         .context(DataFusionPlanningSnafu)
 }
 
-/// The output tags, row tags, value fields and time column a statement's rows layout publishes.
-///
 /// `frame_tags` replaces the tags derived from the root when a frame already carries them. A
 /// synthetic time column (when no input reads a table) moves off a value or tag collision.
 fn rows_layout(
@@ -2905,7 +2906,7 @@ fn rows_layout(
     frame_tags: Option<&[String]>,
     time: String,
     named_by_a_real_input: bool,
-) -> Option<(Vec<String>, Vec<String>, Vec<String>, String)> {
+) -> Option<RowsLayout> {
     let output_tags = match &root.output {
         NativeType::Scalar(_) => Vec::new(),
         NativeType::Samples(_) => match frame_tags {
