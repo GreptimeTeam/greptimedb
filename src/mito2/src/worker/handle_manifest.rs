@@ -17,13 +17,12 @@
 //! It updates the manifest and applies the changes to the region in background.
 
 use std::collections::HashSet;
-use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use common_telemetry::{debug, info, warn};
+use common_telemetry::{info, warn};
 use snafu::{OptionExt, ResultExt};
 use store_api::logstore::LogStore;
 use store_api::metadata::RegionMetadataRef;
@@ -37,7 +36,6 @@ use crate::error::{
 };
 use crate::manifest::action::{
     RegionChange, RegionEdit, RegionMetaAction, RegionMetaActionList, RegionTruncate, TruncateKind,
-    WalRecoveryEdit,
 };
 use crate::memtable::MemtableBuilderProvider;
 use crate::metrics::{EDIT_STAGE_ELAPSED, NARTHEX_INGEST_PAIRS};
@@ -57,8 +55,7 @@ use crate::sst::index::IndexBuildType;
 use crate::wal::EntryId;
 use crate::worker::RegionWorkerLoop;
 use crate::worker::handle_close;
-
-pub(crate) type RegionEditQueues = HashMap<RegionId, RegionEditQueue>;
+use crate::worker::pending::PendingRequest;
 
 /// Outcome of admitting a region edit, independent of subsequent region role changes.
 pub(crate) enum RegionEditDispatch {
@@ -68,144 +65,7 @@ pub(crate) enum RegionEditDispatch {
     Rejected,
 }
 
-/// A queue for region edits waiting behind an active edit or ALTER.
-///
-/// Normal writes and bulk inserts that arrive during `Editing` use the stalled-write queue instead.
-/// When an edit completes, those writes are handled before the next queued edit starts, preserving
-/// sequence ordering between direct SST edits and WAL/memtable writes unless global reject
-/// backpressure rejects them first.
-/// Everything is done in the region worker loop.
-pub(crate) struct RegionEditQueue {
-    region_id: RegionId,
-    requests: VecDeque<RegionEditRequest>,
-}
-
-impl RegionEditQueue {
-    const QUEUE_MAX_LEN: usize = 128;
-
-    fn new(region_id: RegionId) -> Self {
-        Self {
-            region_id,
-            requests: VecDeque::new(),
-        }
-    }
-
-    fn enqueue(&mut self, request: RegionEditRequest) -> RegionEditDispatch {
-        if self.requests.len() >= Self::QUEUE_MAX_LEN {
-            request.waiters.reply_with(|| {
-                RegionBusySnafu {
-                    region_id: self.region_id,
-                }
-                .fail()
-            });
-            return RegionEditDispatch::Rejected;
-        };
-        self.requests.push_back(request);
-        RegionEditDispatch::Queued
-    }
-
-    fn dequeue(&mut self) -> Option<RegionEditRequest> {
-        // Generic raw additions share a sequence. Paired Narthex ingests
-        // preserve one sequence per original request, even in a single edit.
-        fn merge_key(request: &RegionEditRequest) -> Option<(RegionEditKind, bool)> {
-            let edit = &request.edit;
-            let paired = !edit.series_indexes_to_add.is_empty();
-            if paired {
-                let ([sample], [index]) = (
-                    edit.files_to_add.as_slice(),
-                    edit.series_indexes_to_add.as_slice(),
-                ) else {
-                    return None;
-                };
-                if !matches!(request.kind, RegionEditKind::Ingest { .. })
-                    || !matches!(sample.format, file::FileFormat::NarthexSamples(_))
-                    || !matches!(index.format, file::FileFormat::NarthexSeriesIndex(_))
-                    || !file::is_supported_level(sample.level)
-                    || !sample.valid_inventory()
-                    || !index.valid_inventory()
-                {
-                    return None;
-                }
-            }
-            (edit.files_to_add.iter().all(|f| f.sequence.is_none())
-                && edit.files_to_remove.is_empty()
-                && edit.series_indexes_to_remove.is_empty()
-                && edit.timestamp_ms.is_none()
-                && edit.compaction_time_window.is_none()
-                && edit.flushed_entry_id.is_none()
-                && edit.flushed_sequence.is_none()
-                && edit.committed_sequence.is_none()
-                && edit.wal_recovery == WalRecoveryEdit::default())
-            .then_some((request.kind, paired))
-        }
-
-        let mut merged = self.requests.pop_front()?;
-        let queue_time = EDIT_STAGE_ELAPSED.with_label_values(&["region_queue"]);
-        queue_time.observe(merged.stage_started.elapsed().as_secs_f64());
-        let Some(key) = merge_key(&merged) else {
-            return Some(merged);
-        };
-
-        while let Some(request) = self.requests.pop_front_if(|request| {
-            merge_key(request) == Some(key)
-                && request.staging_partition_expr == merged.staging_partition_expr
-                && request.preload_sst_cache == merged.preload_sst_cache
-        }) {
-            queue_time.observe(request.stage_started.elapsed().as_secs_f64());
-            merged.edit.files_to_add.extend(request.edit.files_to_add);
-            merged
-                .edit
-                .series_indexes_to_add
-                .extend(request.edit.series_indexes_to_add);
-            merged.waiters.merge(request.waiters);
-        }
-        debug!(
-            "the files to add: [{}] are merged in one edit",
-            merged
-                .edit
-                .files_to_add
-                .iter()
-                .map(|x| x.file_id.to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        Some(merged)
-    }
-
-    fn is_empty(&self) -> bool {
-        self.requests.is_empty()
-    }
-
-    fn reject_all_as_not_found(mut self) {
-        while let Some(request) = self.requests.pop_front() {
-            request.waiters.reply_with(|| {
-                RegionNotFoundSnafu {
-                    region_id: self.region_id,
-                }
-                .fail()
-            });
-        }
-    }
-}
-
 impl<S: LogStore> RegionWorkerLoop<S> {
-    /// Rejects queued DDL and region edit requests as region not found.
-    pub(crate) fn reject_region_requests_as_not_found(&mut self, region_id: RegionId) {
-        if let Some(queue) = self.pending_ddls.remove(region_id) {
-            for ddl in queue {
-                ddl.sender.send(RegionNotFoundSnafu { region_id }.fail());
-            }
-        }
-        self.reject_region_edits_as_not_found(region_id);
-    }
-
-    /// Rejects edits belonging to an abandoned staging without dropping queued controls.
-    pub(crate) fn reject_region_edits_as_not_found(&mut self, region_id: RegionId) {
-        if let Some(edit_queue) = self.region_edit_queues.remove(&region_id) {
-            edit_queue.reject_all_as_not_found();
-        }
-    }
-
     /// Handles region change result.
     pub(crate) async fn handle_manifest_region_change_result(
         &mut self,
@@ -370,7 +230,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             || self
                 .compaction_scheduler
                 .has_pending_enter_staging(region_id)
-            || self.pending_ddls.has_enter_staging(region_id)
+            || self.pending_requests.has_enter_staging(region_id)
     }
 
     /// While EnterStaging drains admitted edits, new imports and direct ingestion need a staging
@@ -387,10 +247,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         if Self::is_edit_without_staging_binding(&request)
             && self.has_pending_enter_staging(region_id)
         {
-            request
-                .waiters
-                .reply_with(|| RegionBusySnafu { region_id }.fail());
-            return RegionEditDispatch::Rejected;
+            return reject_busy_edit(request);
         }
         self.handle_region_edit(request, false)
     }
@@ -420,10 +277,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // A close-time flush ends with the region removed. A close that left staging keeps the
         // region writable until then, so an edit meant for staging would run as a normal edit.
         if self.flush_scheduler.has_close_time_flush(region_id) {
-            request
-                .waiters
-                .reply_with(|| RegionBusySnafu { region_id }.fail());
-            return RegionEditDispatch::Rejected;
+            return reject_busy_edit(request);
         }
 
         // A close may have abandoned the staging this edit belongs to, even if its flush failed.
@@ -453,17 +307,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 Some(RegionOperation::Edit | RegionOperation::Alter)
             ) || (region.is_writable() && self.scheduler_blocks_region_edits(region_id))
             {
-                return self
-                    .region_edit_queues
-                    .entry(region_id)
-                    .or_insert_with(|| RegionEditQueue::new(region_id))
-                    .enqueue(request);
-            } else {
-                request
-                    .waiters
-                    .reply_with(|| RegionBusySnafu { region_id }.fail());
+                return match self.pending_requests.enqueue_edit(request) {
+                    Ok(()) => RegionEditDispatch::Queued,
+                    Err(request) => reject_busy_edit(request),
+                };
             }
-            return RegionEditDispatch::Rejected;
+            return reject_busy_edit(request);
         }
 
         if !queued {
@@ -695,14 +544,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         }
     }
 
-    /// Retains a control request without blocking the worker that receives its completion.
-    pub(crate) fn enqueue_region_ddl(&mut self, ddl: SenderDdlRequest) {
-        let region_id = ddl.region_id;
-        if let Err(ddl) = self.pending_ddls.enqueue(ddl) {
-            ddl.sender.send(RegionBusySnafu { region_id }.fail());
-        }
-    }
-
     /// Whether a scheduler holds lifecycle work that must finish before edits run.
     ///
     /// Running ordinary and repartition flushes retain concurrency with edits through the
@@ -719,7 +560,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return false;
         };
         self.can_defer_ddl_request(ddl, &region)
-            && self.has_work_ahead_of_ddl(ddl.region_id, &region, &ddl.request)
+            && (self.pending_requests.has_work_ahead_of_ddl(ddl)
+                || self.scheduler_blocks_region_edits(ddl.region_id)
+                || region.state().blocks_ddl())
     }
 
     /// Whether this request may wait for ongoing work in the current region state.
@@ -753,31 +596,13 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     && !(request.flush_on_close && version.has_pending_tails())
                     // A later close cannot bypass an earlier close's flush requirement.
                     && (handle_close::close_needs_flush(region, request)
-                        || self.pending_ddls.has_close(ddl.region_id))
+                        || self.pending_requests.has_close(ddl.region_id))
             }
             _ => false,
         }
     }
 
-    /// Whether active work or queue ordering requires this DDL to wait.
-    /// EnterStaging also waits for previously accepted edits to drain.
-    fn has_work_ahead_of_ddl(
-        &self,
-        region_id: RegionId,
-        region: &MitoRegionRef,
-        request: &DdlRequest,
-    ) -> bool {
-        self.pending_ddls.contains_region(region_id)
-            || self.scheduler_blocks_region_edits(region_id)
-            || region.state().blocks_ddl()
-            || (matches!(request, DdlRequest::EnterStaging(_))
-                && self
-                    .region_edit_queues
-                    .get(&region_id)
-                    .is_some_and(|queue| !queue.is_empty()))
-    }
-
-    /// Controls retain priority, except that staging first drains its accepted edit prefix.
+    /// Resumes admitted requests while the region and its schedulers allow progress.
     pub(crate) async fn dispatch_pending_region_requests(&mut self, region_id: RegionId) {
         loop {
             if self.scheduler_blocks_region_edits(region_id) {
@@ -790,38 +615,16 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             {
                 return;
             }
-            let drain_edits = self.pending_ddls.front_is_enter_staging(region_id);
-            if !drain_edits
-                || self
-                    .region_edit_queues
-                    .get(&region_id)
-                    .is_none_or(|queue| queue.is_empty())
-            {
-                let next = self.pending_ddls.pop_front(region_id);
-                if let Some(ddl) = next {
-                    self.execute_ddl_request(ddl).await;
-                    continue;
+            match self.pending_requests.pop_next(region_id) {
+                Some(PendingRequest::Ddl(ddl)) => self.execute_ddl_request(ddl).await,
+                Some(PendingRequest::Edit(request)) => {
+                    // Synchronous completions and rejections have no notification to resume the queue.
+                    match self.handle_region_edit(request, true) {
+                        RegionEditDispatch::Started | RegionEditDispatch::Queued => return,
+                        RegionEditDispatch::Completed | RegionEditDispatch::Rejected => continue,
+                    }
                 }
-            }
-            let next = self
-                .region_edit_queues
-                .get_mut(&region_id)
-                .and_then(RegionEditQueue::dequeue);
-            if self
-                .region_edit_queues
-                .get(&region_id)
-                .is_some_and(RegionEditQueue::is_empty)
-            {
-                self.region_edit_queues.remove(&region_id);
-            }
-            let Some(request) = next else {
-                return;
-            };
-            // Synchronously completed or rejected edits produce no completion notification. Keep draining them so neither
-            // the next edit nor the staging boundary is stranded. Execution bypasses admission.
-            match self.handle_region_edit(request, true) {
-                RegionEditDispatch::Started | RegionEditDispatch::Queued => return,
-                RegionEditDispatch::Completed | RegionEditDispatch::Rejected => continue,
+                None => return,
             }
         }
     }
@@ -1038,6 +841,14 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     }
 }
 
+fn reject_busy_edit(request: RegionEditRequest) -> RegionEditDispatch {
+    let region_id = request.region_id;
+    request
+        .waiters
+        .reply_with(|| RegionBusySnafu { region_id }.fail());
+    RegionEditDispatch::Rejected
+}
+
 /// Prepares the edit and returns the newly ingested Parquet bytes to count after publication.
 fn prepare_region_edit(
     region: &MitoRegionRef,
@@ -1241,63 +1052,6 @@ mod tests {
     use super::*;
     use crate::sst::file::FileMeta;
     use crate::test_util::{CreateRequestBuilder, TestEnv};
-
-    #[test]
-    fn test_edit_queue_preserves_staging_bindings_and_import_source() {
-        for (left, right) in [
-            (None, None),
-            (Some("a"), Some("a")),
-            (None, Some("a")),
-            (Some("a"), None),
-            (Some("a"), Some("b")),
-        ] {
-            let external = RegionEditKind::Import { external: true };
-            let internal = RegionEditKind::Import { external: false };
-            let ingest = |partition_expr_version| RegionEditKind::Ingest {
-                partition_expr_version,
-            };
-            for (left_kind, right_kind) in [
-                (external, external),
-                (internal, internal),
-                (external, internal),
-                (internal, external),
-                (ingest(1), ingest(1)),
-                (ingest(0), ingest(1)),
-                (external, ingest(0)),
-                (ingest(0), external),
-            ] {
-                let region_id = RegionId::new(1, 1);
-                let mut queue = RegionEditQueue::new(region_id);
-                let mut receivers = Vec::new();
-                for (binding, kind) in [(left, left_kind), (right, right_kind)] {
-                    let (sender, receiver) = tokio::sync::oneshot::channel();
-                    let mut request =
-                        RegionEditRequest::new(region_id, RegionEdit::default(), false, sender);
-                    request.kind = kind;
-                    request.staging_partition_expr = binding.map(str::to_string);
-                    assert!(matches!(queue.enqueue(request), RegionEditDispatch::Queued));
-                    receivers.push(receiver);
-                }
-                let first = queue.dequeue().unwrap();
-                assert_eq!(left, first.staging_partition_expr.as_deref());
-                assert_eq!(left_kind, first.kind);
-                first.waiters.reply_with(|| Ok(()));
-                assert!(receivers[0].try_recv().unwrap().is_ok());
-                if left != right || left_kind != right_kind {
-                    assert!(matches!(
-                        receivers[1].try_recv(),
-                        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-                    ));
-                    let second = queue.dequeue().unwrap();
-                    assert_eq!(right, second.staging_partition_expr.as_deref());
-                    assert_eq!(right_kind, second.kind);
-                    second.waiters.reply_with(|| Ok(()));
-                }
-                assert!(receivers[1].try_recv().unwrap().is_ok());
-                assert!(queue.is_empty());
-            }
-        }
-    }
 
     /// A proof states whose allocator numbered a file's bytes, so admission keeps the proof of a
     /// route that read it out of committed inventory and drops what an external caller states

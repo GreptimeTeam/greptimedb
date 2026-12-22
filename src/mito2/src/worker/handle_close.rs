@@ -54,7 +54,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             let _manager = region.manifest_ctx.manifest_manager.write().await;
             region.abort_staging();
             // Edits queued behind a staged edit belong to the staging that has just ended.
-            self.reject_region_edits_as_not_found(region_id);
+            self.pending_requests.reject_edits_as_not_found(region_id);
         }
 
         // The refusal and the flush decision use one snapshot of the state, so a concurrent role
@@ -105,7 +105,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
 
-        let pending_closes = self.take_pending_closes(region_id);
+        let pending_closes = self.pending_requests.take_closes(region_id);
         self.close_region(region_id).await;
         for ddl in pending_closes {
             ddl.sender.send(Ok(0));
@@ -175,13 +175,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
     /// Gives closes accepted during an edit the same terminal flush result.
     fn attach_pending_closes_to_flush(&mut self, region_id: RegionId) {
-        for ddl in self.take_pending_closes(region_id) {
+        for ddl in self.pending_requests.take_closes(region_id) {
             self.flush_scheduler.add_ddl_request_to_pending(ddl);
         }
-    }
-
-    fn take_pending_closes(&mut self, region_id: RegionId) -> Vec<SenderDdlRequest> {
-        self.pending_ddls.take_closes(region_id)
     }
 }
 
