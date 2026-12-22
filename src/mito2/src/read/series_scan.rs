@@ -155,15 +155,6 @@ pub struct SeriesScan {
 impl SeriesScan {
     /// Creates a new [SeriesScan].
     pub(crate) fn new(input: ScanInput) -> Self {
-        // A scan input owns a fresh predicate group, also shared with its memtables. A range
-        // loader detached by a dropped stream and a reset can still publish under the key it
-        // admitted before the reset, so a scan that can admit a range-cache key declines
-        // dynamic filters until all execution state has independent ownership. Without a key
-        // there is nothing to contaminate, and the group stays open for dynamic statistics
-        // and Parquet pruning. Residual filters above the scan remain authoritative.
-        if input.cache_strategy.has_range_result_cache() && input.scan_fingerprint().is_some() {
-            input.predicate.disable_dynamic_install_for_series();
-        }
         let mode = if input.requires_narthex_preparation() {
             SeriesScanMode::Prepared
         } else {
@@ -1003,12 +994,27 @@ impl RegionScanner for SeriesScan {
         self.properties.clear_dyn_filters_mask();
         self.prepared = Arc::new(prepared::Preparation::default());
         self.clear_preflight_cache();
-        // The next execution starts from the static predicate. A filter accepted by a
-        // non-cacheable scan belongs to the previous execution: leaving it installed would
-        // prune the next one with stale keys and let a new filter append to it. Clearing
-        // also keeps a cacheable scan permanently closed, because a permanently closed group
-        // is never reopened, while a cache-closed group reopens.
-        self.stream_ctx.input.predicate.clear_dyn_filters();
+        // A filter accepted by the previous execution must not prune the next one, and
+        // reused memtable ranges must not keep it either. A cache-capable legacy scan
+        // retires the old group even before admission so a detached loader cannot admit
+        // a static key after the reset.
+        let retire = matches!(self.mode, SeriesScanMode::Legacy)
+            && self
+                .stream_ctx
+                .input
+                .cache_strategy
+                .has_range_result_cache();
+        if let Some(predicate) = self
+            .stream_ctx
+            .input
+            .predicate
+            .reset_series_execution(retire)
+        {
+            let input = self.stream_ctx.input.with_execution_predicate(predicate);
+            let ranges = self.stream_ctx.ranges.clone();
+            let query_start = self.stream_ctx.query_start;
+            self.stream_ctx = Arc::new(StreamContext::with_ranges(input, ranges, query_start));
+        }
         let num_workers = common_stat::get_total_cpu_cores().max(1);
         self.pruner = Arc::new(Pruner::new(self.stream_ctx.clone(), num_workers));
         self.legacy_receivers.lock().unwrap().clear();

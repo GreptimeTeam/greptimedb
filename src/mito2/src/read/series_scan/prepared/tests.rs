@@ -1620,11 +1620,9 @@ async fn reset_state_and_other_bindings_drop_the_preflight_cache() {
     engine.stop().await.unwrap();
 }
 
-/// A series scan that can admit a range-result-cache key declines dynamic filters because
-/// detached tasks can outlive reset. Until predicate ownership is per execution, rejecting an
-/// offer leaves preflight unchanged.
+/// A cacheable legacy series scan accepts dynamic filters, which invalidate preflight until reset.
 #[tokio::test]
-async fn rejected_dynamic_filters_preserve_the_preflight_cache() {
+async fn accepted_dynamic_filters_invalidate_the_preflight_cache() {
     use datafusion::physical_plan::expressions::{DynamicFilterPhysicalExpr, lit as physical_lit};
 
     let (_env, engine, region) = parquet_fixture().await;
@@ -1638,14 +1636,21 @@ async fn rejected_dynamic_filters_preserve_the_preflight_cache() {
     assert_eq!(1, scanner.preflight_runs());
     let dynamic_filter = Arc::new(DynamicFilterPhysicalExpr::new(vec![], physical_lit(true)));
     assert_eq!(
-        vec![false],
+        vec![true],
         scanner.add_dyn_filter_to_predicate(vec![dynamic_filter])
     );
+    assert!(scanner.raw_series_schema(&binding).unwrap().is_none());
+    assert_eq!(
+        2,
+        scanner.preflight_runs(),
+        "an accepted offer must invalidate preflight"
+    );
+    scanner.reset_state();
     assert!(scanner.raw_series_schema(&binding).unwrap().is_some());
     assert_eq!(
-        1,
+        3,
         scanner.preflight_runs(),
-        "a rejected offer must not invalidate preflight"
+        "reset must clear the accepted dynamic filter"
     );
     engine.stop().await.unwrap();
 }

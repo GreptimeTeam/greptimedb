@@ -5754,6 +5754,110 @@ async fn test_reset_state_discards_dynamic_field_pruning() {
     }
 }
 
+/// A default-cached legacy series scan accepts a dynamic hint before cache admission,
+/// applies dynamic prefilter pruning, and rejects late hints after a static commitment.
+#[tokio::test]
+async fn test_series_scan_dynamic_install_bypasses_cache_and_reset_restores_static() {
+    let mut env = TestEnv::with_prefix("test_series_scan_dynamic_install_bypasses_cache").await;
+    let engine = env
+        .create_engine(MitoConfig {
+            default_flat_format: true,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new()
+        .insert_option("max_row_group_row_count", "2")
+        .build();
+    let column_schemas = test_util::rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    test_util::put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: column_schemas,
+            rows: test_util::build_rows(0, 6),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region_id, None).await;
+
+    let scanner = engine
+        .scanner(
+            region_id,
+            ScanRequest {
+                filters: vec![col("tag_0").gt_eq(lit("0"))],
+                distribution: Some(TimeSeriesDistribution::PerSeries),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let Scanner::Series(mut scanner) = scanner else {
+        panic!("expected series scan");
+    };
+    assert_eq!("legacy", scanner.mode());
+    let field = Arc::new(Column::new("field_0", 1));
+    let dynamic = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![field.clone()],
+        physical_lit(true),
+    ));
+    assert_eq!(
+        vec![true],
+        scanner.add_dyn_filter_to_predicate(vec![dynamic.clone()])
+    );
+    dynamic
+        .update(Arc::new(BinaryExpr::new(
+            field.clone(),
+            Operator::Gt,
+            physical_lit(2.0_f64),
+        )))
+        .unwrap();
+    let ctx = store_api::region_engine::QueryScanContext::default();
+    let batches = scanner
+        .scan_partition(&ctx, &ExecutionPlanMetricsSet::default(), 0)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(vec![3.0, 4.0, 5.0], scan_field_values(&batches));
+    assert_eq!(
+        (0, 0),
+        scanner.range_cache_counts_for_test(),
+        "dynamic execution must bypass the static range cache"
+    );
+
+    scanner.reset_state();
+    dynamic.update(physical_lit(false)).unwrap();
+    let batches = scanner
+        .scan_partition(&ctx, &ExecutionPlanMetricsSet::default(), 0)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut values = scan_field_values(&batches);
+    values.sort_by(f64::total_cmp);
+    assert_eq!(vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0], values);
+
+    let late = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![field],
+        physical_lit(true),
+    ));
+    assert_eq!(vec![false], scanner.add_dyn_filter_to_predicate(vec![late]));
+    assert!(
+        scanner
+            .input()
+            .predicate_group()
+            .predicate()
+            .unwrap()
+            .dyn_filters()
+            .is_empty()
+    );
+}
+
 /// A scanner reset replaces its pruner, and hence its dynamic inverted applier.
 #[tokio::test]
 async fn test_dynamic_index_reset_pruner_wiring() {
@@ -5835,6 +5939,106 @@ async fn test_dynamic_index_reset_pruner_wiring() {
         let second = run(scanner.as_ref()).try_collect::<Vec<_>>().await.unwrap();
         assert_eq!(vec!["2"], values(&second));
     }
+}
+
+/// A dynamic reset retires the old group and clears filters shared by reused memtable
+/// ranges, so the next static execution still reads mixed SST and memtable rows.
+#[tokio::test]
+async fn test_series_scan_dynamic_reset_clears_reused_memtable_predicate() {
+    let mut env = TestEnv::with_prefix("test_series_scan_dynamic_reset_memtable").await;
+    let engine = env
+        .create_engine(MitoConfig {
+            default_flat_format: true,
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 2);
+    let request = CreateRequestBuilder::new().build();
+    let schema = test_util::rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    test_util::put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: schema.clone(),
+            rows: test_util::build_rows(0, 3),
+        },
+    )
+    .await;
+    test_util::flush_region(&engine, region_id, None).await;
+    test_util::put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema,
+            rows: test_util::build_rows(3, 6),
+        },
+    )
+    .await;
+
+    let scanner = engine
+        .scanner(
+            region_id,
+            ScanRequest {
+                filters: vec![col("tag_0").gt_eq(lit("0"))],
+                distribution: Some(TimeSeriesDistribution::PerSeries),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let Scanner::Series(mut scanner) = scanner else {
+        panic!("expected series scan");
+    };
+    assert_eq!("legacy", scanner.mode());
+    let old_group = scanner.input().predicate_group().clone();
+    let tag = Arc::new(Column::new("tag_0", 0));
+    let dynamic = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![tag.clone()],
+        physical_lit(true),
+    ));
+    assert_eq!(
+        vec![true],
+        scanner.add_dyn_filter_to_predicate(vec![dynamic.clone()])
+    );
+    dynamic
+        .update(Arc::new(BinaryExpr::new(
+            tag.clone(),
+            Operator::Eq,
+            physical_lit("9"),
+        )))
+        .unwrap();
+
+    scanner.reset_state();
+    assert!(
+        old_group.predicate().unwrap().dyn_filters().is_empty(),
+        "reused memtable ranges must not retain the previous dynamic filter"
+    );
+    assert!(
+        !old_group.close_dynamic_install_for_cache(),
+        "the retired group must not admit a static range-cache key"
+    );
+
+    let ctx = store_api::region_engine::QueryScanContext::default();
+    let batches = scanner
+        .scan_partition(&ctx, &ExecutionPlanMetricsSet::default(), 0)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut values = scan_field_values(&batches);
+    values.sort_by(f64::total_cmp);
+    assert_eq!(vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0], values);
+
+    let late = Arc::new(DynamicFilterPhysicalExpr::new(
+        vec![tag],
+        physical_lit(true),
+    ));
+    assert!(!old_group.add_dyn_filters(vec![late]));
+    assert!(old_group.predicate().unwrap().dyn_filters().is_empty());
 }
 
 fn scan_field_values(batches: &[common_recordbatch::RecordBatch]) -> Vec<f64> {
@@ -7392,10 +7596,10 @@ async fn test_mito_raw_series_invalid_binding_before_legacy_read() {
         rows
     );
 
-    // A series scan that can admit a range-result-cache key declines dynamic hints because
-    // detached tasks can outlive reset. A rejected offer must neither disable native execution
-    // nor remove any rows. Files plus a tag filter make this scan able to admit a key.
-    use common_query::series_frame::unpack_raw_series;
+    // A cacheable legacy series scan accepts dynamic hints before it commits to a static
+    // range-cache key. Accepted hints still disable native raw planning, and a plan built
+    // before the hint is caught at execute time. Files plus a tag filter make this scan able
+    // to admit a key.
     use datafusion::execution::TaskContext;
     use datafusion::physical_plan::ExecutionPlan;
     test_util::flush_region(&engine, region_id, None).await;
@@ -7429,14 +7633,17 @@ async fn test_mito_raw_series_invalid_binding_before_legacy_read() {
     let before_source = dynamic_source_for(before.as_ref());
     let before_scan = Arc::new(RegionScanExec::new(before, dynamic_request.clone(), None).unwrap());
     assert_eq!(
-        vec![false],
+        vec![true],
         before_scan.add_dyn_filters_to_predicate(vec![make_dynamic()])
     );
-    let before_plan = before_scan
-        .clone()
-        .try_to_series_scan(before_source)
-        .unwrap()
-        .expect("rejected hint leaves native planning unchanged");
+    assert!(
+        before_scan
+            .clone()
+            .try_to_series_scan(before_source)
+            .unwrap()
+            .is_none(),
+        "an accepted dynamic hint makes native raw planning ineligible"
+    );
 
     let after = engine
         .handle_query(region_id, dynamic_request.clone())
@@ -7450,37 +7657,15 @@ async fn test_mito_raw_series_invalid_binding_before_legacy_read() {
         .unwrap()
         .expect("native plan before dynamic wrapper installation");
     assert_eq!(
-        vec![false],
+        vec![true],
         after_scan.add_dyn_filters_to_predicate(vec![make_dynamic()])
     );
-    for plan in [before_plan, after_plan] {
-        let schema = plan.series_schema().clone();
-        let frames = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
-        let chunks = unpack_raw_series(frames, Some(schema))
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-        let mut rows = chunks
-            .iter()
-            .flat_map(|chunk| {
-                chunk
-                    .time
-                    .as_buffer()
-                    .iter()
-                    .enumerate()
-                    .map(|(i, time)| {
-                        let SampleRef::Float(value) = chunk.fields.get(0).unwrap().sample(i) else {
-                            panic!("expected raw float sample")
-                        };
-                        (*time, value)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        rows.sort_by_key(|(time, _)| *time);
-        assert_eq!(vec![(0, 0.0), (1000, 1.0)], rows);
-    }
+    assert!(
+        after_plan
+            .execute(0, Arc::new(TaskContext::default()))
+            .is_err(),
+        "a raw plan must not execute after its dynamic hint is installed"
+    );
 }
 
 #[tokio::test]

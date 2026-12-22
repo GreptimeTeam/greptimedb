@@ -115,6 +115,8 @@ pub(crate) struct DynamicInvertedIndexConfig {
     pub(crate) puffin_manager_factory: PuffinManagerFactory,
     /// File cache, if enabled.
     pub(crate) file_cache: Option<FileCacheRef>,
+    /// Whether a file cache miss may queue a download into the file cache.
+    pub(crate) download_on_miss: bool,
     /// Inverted index cache, if enabled.
     pub(crate) inverted_index_cache: Option<InvertedIndexCacheRef>,
     /// Puffin metadata cache, if enabled.
@@ -835,7 +837,7 @@ fn build_applier(
         config.puffin_manager_factory.clone(),
     )
     .with_dynamic_metrics()
-    .with_file_cache(config.file_cache.clone())
+    .with_file_cache(config.file_cache.clone(), config.download_on_miss)
     .with_inverted_index_cache(config.inverted_index_cache.clone())
     .with_puffin_metadata_cache(config.puffin_metadata_cache.clone())
     .build(atoms)

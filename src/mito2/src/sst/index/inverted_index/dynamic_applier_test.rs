@@ -1037,6 +1037,7 @@ fn dynamic_applier(
             store: object_store,
             puffin_manager_factory: env.get_puffin_manager(),
             file_cache: None,
+            download_on_miss: false,
             inverted_index_cache: cache.inverted_index_cache().cloned(),
             puffin_metadata_cache: cache.puffin_metadata_cache().cloned(),
             indexed_column_ids: metadata.inverted_indexed_column_ids(std::iter::empty()),
@@ -1483,7 +1484,7 @@ async fn test_dynamic_index_range_cache_late_install_and_reset() {
     assert_eq!(vec![2; 10], tags);
 }
 
-/// A detached legacy series loader must remain static across drop and reset.
+/// A detached legacy series loader remains static across drop, reset, and a new dynamic execution.
 #[tokio::test]
 async fn test_dynamic_index_series_reset_cannot_contaminate_range_cache() {
     let (env, object_store, file) = single_file_env().await;
@@ -1515,29 +1516,41 @@ async fn test_dynamic_index_series_reset_cannot_contaminate_range_cache() {
     series.reset_state();
 
     let rejected_before = crate::metrics::DYNAMIC_INDEX_FILTER_TOTAL
-        .with_label_values(&["series", "rejected_install"])
+        .with_label_values(&["range_cache", "rejected_install"])
         .get();
     let b = dyn_handle(phys_eq("tag", ScalarValue::Int64(Some(2))));
     assert_eq!(
-        vec![false],
+        vec![true],
         series.add_dyn_filter_to_predicate(vec![b.clone()])
     );
+    assert!(!memtable_group.add_dyn_filters(vec![b.clone()]));
+    assert!(!memtable_group.close_dynamic_install_for_cache());
     assert!(
         crate::metrics::DYNAMIC_INDEX_FILTER_TOTAL
-            .with_label_values(&["series", "rejected_install"])
+            .with_label_values(&["range_cache", "rejected_install"])
             .get()
             > rejected_before
     );
-    assert!(!memtable_group.add_dyn_filters(vec![b.clone()]));
     assert!(memtable_group.predicate().unwrap().dyn_filters().is_empty());
-    assert!(
+    assert_eq!(
+        1,
         series
             .input()
             .predicate_group()
             .predicate()
             .unwrap()
             .dyn_filters()
-            .is_empty()
+            .len()
+    );
+
+    // The new execution owns a fresh predicate, filters with B and bypasses the
+    // static cache entry while the old detached loader is still paused.
+    let rows = collect_series_rows(&mut series).await;
+    assert_eq!(vec![2; 10], cache_test_tags(&rows));
+    assert_eq!(
+        (0, 0),
+        series.range_cache_counts_for_test(),
+        "a dynamic execution must not admit the static range-cache key"
     );
 
     // The old distributor continues independently, drains its range stream and
@@ -1628,8 +1641,71 @@ async fn test_dynamic_index_series_reset_cannot_contaminate_range_cache() {
     assert_eq!(1, stats.applied_files, "{stats:?}");
 }
 
-/// A legacy series scan that cannot admit a range-cache key keeps accepting dynamic filters
-/// for the statistics and Parquet paths; a cacheable one stays permanently static.
+/// A reset retires a dynamic execution before cache admission, so its old pruner cannot
+/// later admit a static key after the filters are cleared for memtable reuse.
+#[tokio::test]
+async fn test_dynamic_index_series_dynamic_reset_retires_cache_admission() {
+    let (env, object_store, file) = single_file_env().await;
+    let metadata = test_metadata();
+    let cache = Arc::new(
+        CacheManager::builder()
+            .range_result_cache_size(1024 * 1024)
+            .index_content_page_size(1024 * 1024)
+            .build(),
+    );
+    let context = cache_test_context(&env, object_store.clone(), &metadata, &file, cache.clone());
+    let range = context.partition_ranges()[0];
+    let a = dyn_handle(phys_eq("tag", ScalarValue::Int64(Some(1))));
+    assert_eq!(vec![true], context.add_dyn_filter_to_predicate(vec![a]));
+
+    // Prefetch the file under the dynamic filter so the old pruner caches a dynamically
+    // pruned builder before any static key admission.
+    let pruner = Arc::new(Pruner::new(context.clone(), 1));
+    pruner.add_partition_ranges(std::slice::from_ref(&range));
+    pruner.add_partition_ranges(std::slice::from_ref(&range));
+    let old_applier = pruner.dynamic_inverted_applier_for_test().unwrap().clone();
+    let mut reader_metrics = ReaderMetrics::default();
+    let row_group = context.ranges[range.identifier].row_group_indices[0];
+    let ranges = pruner
+        .build_file_ranges(
+            row_group,
+            context.range_pre_filter_mode(&range),
+            &cache_test_metrics(metadata.region_id),
+            &mut reader_metrics,
+        )
+        .await
+        .unwrap();
+    assert!(!ranges.is_empty());
+    assert_eq!(1, old_applier.stats().applied_files);
+
+    let old_group = context.input.predicate_group().clone();
+    let fresh = old_group
+        .reset_series_execution(true)
+        .expect("cache-capable legacy reset isolates the next execution");
+    assert!(
+        old_group.predicate().unwrap().dyn_filters().is_empty(),
+        "the retired group clears its filters for reused memtable ranges"
+    );
+    assert!(
+        !old_group.close_dynamic_install_for_cache(),
+        "a retired dynamic group must never admit a static range-cache key"
+    );
+    let partition = cache_test_partition(&context, &range);
+    assert!(
+        build_range_cache_key(&context, &range, Some(&partition)).is_none(),
+        "the old pruner cannot admit a key after reset"
+    );
+
+    // New filters reach only the fresh execution, never the retired pruner's predicate.
+    let b = dyn_handle(phys_eq("tag", ScalarValue::Int64(Some(2))));
+    assert!(!old_group.add_dyn_filters(vec![b.clone()]));
+    assert!(fresh.add_dyn_filters(vec![b]));
+    assert!(old_group.predicate().unwrap().dyn_filters().is_empty());
+    assert_eq!(1, fresh.predicate().unwrap().dyn_filters().len());
+}
+
+/// A legacy series scan accepts dynamic filters before static cache admission for the
+/// statistics and Parquet paths; a cacheable one then bypasses the static cache.
 #[tokio::test]
 async fn test_dynamic_index_series_install_requires_cache_key() {
     let (env, object_store, file) = single_file_env().await;
@@ -1681,7 +1757,8 @@ async fn test_dynamic_index_series_install_requires_cache_key() {
     let rows = collect_series_rows(&mut uncached).await;
     assert_eq!(vec![2; 10], cache_test_tags(&rows));
 
-    // A cacheable scan can admit a key, so its group stays permanently static.
+    // A cacheable scan accepts a filter installed before execution, filters with
+    // it, and bypasses the static range cache.
     let cache = Arc::new(
         CacheManager::builder()
             .range_result_cache_size(1024 * 1024)
@@ -1696,15 +1773,23 @@ async fn test_dynamic_index_series_install_requires_cache_key() {
         cache,
     ));
     assert_eq!("legacy", cacheable.mode());
-    assert_eq!(vec![false], cacheable.add_dyn_filter_to_predicate(vec![b]));
-    assert!(
+    assert_eq!(vec![true], cacheable.add_dyn_filter_to_predicate(vec![b]));
+    assert_eq!(
+        1,
         cacheable
             .input()
             .predicate_group()
             .predicate()
             .unwrap()
             .dyn_filters()
-            .is_empty()
+            .len()
+    );
+    let rows = collect_series_rows(&mut cacheable).await;
+    assert_eq!(vec![2; 10], cache_test_tags(&rows));
+    assert_eq!(
+        (0, 0),
+        cacheable.range_cache_counts_for_test(),
+        "a dynamic execution must not admit the static range cache"
     );
 }
 
@@ -1810,6 +1895,7 @@ async fn test_dynamic_index_projected_column_binding_declines() {
             store: object_store.clone(),
             puffin_manager_factory: env.get_puffin_manager(),
             file_cache: None,
+            download_on_miss: false,
             inverted_index_cache: cache.inverted_index_cache().cloned(),
             puffin_metadata_cache: cache.puffin_metadata_cache().cloned(),
             indexed_column_ids: indexed_column_ids(&metadata),

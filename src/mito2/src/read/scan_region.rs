@@ -1215,7 +1215,7 @@ pub struct ScanInput {
     /// Counters that should receive query-load metrics.
     pub(crate) query_stat_counters: Option<RegionQueryStatCounters>,
     #[cfg(feature = "enterprise")]
-    extension_ranges: Vec<BoxedExtensionRange>,
+    extension_ranges: Arc<Vec<BoxedExtensionRange>>,
 }
 
 /// Cached output of scan request analysis: the optional range-cache fingerprint
@@ -1239,20 +1239,17 @@ pub(crate) struct ScanInputBuilder {
 }
 
 impl ScanInput {
-    /// Returns this scan restricted to the given sources, sharing the read
-    /// view and every query setting. Opens no SST data.
-    pub(crate) fn with_sources(
+    /// Copies this input's immutable read view and settings with new sources and predicate.
+    fn copy_with_sources_and_predicate(
         &self,
         files: Vec<FileHandle>,
         memtables: Vec<MemRangeBuilder>,
-    ) -> Option<Self> {
-        #[cfg(feature = "enterprise")]
-        if !self.extension_ranges.is_empty() {
-            return None;
-        }
-        Some(Self {
-            metadata_aggr_stats: None,
+        predicate: PredicateGroup,
+    ) -> Self {
+        Self {
+            metadata_aggr_stats: self.metadata_aggr_stats.clone(),
             row_preserving_request: self.row_preserving_request,
+            // Split plans are one-shot SeqScan state; SeriesScan never carries one.
             statistics_split: None,
             metadata_tag_scan: self.metadata_tag_scan.clone(),
             access_layer: self.access_layer.clone(),
@@ -1260,7 +1257,7 @@ impl ScanInput {
             read_cols: self.read_cols.clone(),
             time_range: self.time_range,
             scan_analysis: self.scan_analysis.clone(),
-            predicate: self.predicate.clone(),
+            predicate,
             region_partition_expr: self.region_partition_expr.clone(),
             memtables,
             files,
@@ -1293,8 +1290,31 @@ impl ScanInput {
             json2_rewrite_targets: self.json2_rewrite_targets.clone(),
             query_stat_counters: self.query_stat_counters.clone(),
             #[cfg(feature = "enterprise")]
-            extension_ranges: Vec::new(),
-        })
+            extension_ranges: self.extension_ranges.clone(),
+        }
+    }
+
+    /// Returns a copy of this input with a fresh execution predicate.
+    pub(crate) fn with_execution_predicate(&self, predicate: PredicateGroup) -> Self {
+        self.copy_with_sources_and_predicate(self.files.clone(), self.memtables.clone(), predicate)
+    }
+
+    /// Returns this scan restricted to the given sources, sharing the read
+    /// view and every query setting. Opens no SST data.
+    pub(crate) fn with_sources(
+        &self,
+        files: Vec<FileHandle>,
+        memtables: Vec<MemRangeBuilder>,
+    ) -> Option<Self> {
+        #[cfg(feature = "enterprise")]
+        if !self.extension_ranges.is_empty() {
+            return None;
+        }
+        let mut input =
+            self.copy_with_sources_and_predicate(files, memtables, self.predicate.clone());
+        input.metadata_aggr_stats = None;
+        input.statistics_split = None;
+        Some(input)
     }
 
     /// Creates a new [ScanInputBuilder].
@@ -1347,7 +1367,7 @@ impl ScanInput {
                 json2_rewrite_targets: Arc::default(),
                 query_stat_counters: None,
                 #[cfg(feature = "enterprise")]
-                extension_ranges: Vec::new(),
+                extension_ranges: Arc::new(Vec::new()),
             },
             read_policy: ScanReadPolicy::Default,
         }
@@ -1742,7 +1762,7 @@ impl ScanInputBuilder {
         mut self,
         extension_ranges: Vec<BoxedExtensionRange>,
     ) -> Self {
-        self.input.extension_ranges = extension_ranges;
+        self.input.extension_ranges = Arc::new(extension_ranges);
         self
     }
 }
@@ -1783,10 +1803,7 @@ impl ScanInput {
     /// Create one lazy dynamic applier per execution; never store it in ScanInput.
     pub(crate) fn new_dynamic_inverted_applier(&self) -> Option<Arc<DynamicInvertedIndexApplier>> {
         let indexed_column_ids = self.dynamic_indexed_column_ids.as_ref()?;
-        if indexed_column_ids.is_empty()
-            || self.compaction
-            || self.predicate.dynamic_install_is_permanently_closed()
-        {
+        if indexed_column_ids.is_empty() || self.compaction {
             return None;
         }
         Some(Arc::new(DynamicInvertedIndexApplier::new(
@@ -1796,6 +1813,7 @@ impl ScanInput {
                 store: self.access_layer.object_store().clone(),
                 puffin_manager_factory: self.access_layer.puffin_manager_factory().clone(),
                 file_cache: self.cache_strategy.write_cache().map(|w| w.file_cache()),
+                download_on_miss: self.cache_strategy.download_on_miss(),
                 inverted_index_cache: self.cache_strategy.inverted_index_cache().cloned(),
                 puffin_metadata_cache: self.cache_strategy.puffin_metadata_cache().cloned(),
                 metadata: self.mapper.metadata().clone(),
@@ -2273,7 +2291,7 @@ impl ScanInput {
 impl ScanInput {
     #[cfg(feature = "enterprise")]
     pub(crate) fn extension_ranges(&self) -> &[BoxedExtensionRange] {
-        &self.extension_ranges
+        self.extension_ranges.as_slice()
     }
 
     /// Get a boxed [ExtensionRange] by the index in all ranges.
@@ -2988,9 +3006,8 @@ enum DynamicInstallState {
     Open,
     /// A static range-cache key was admitted during this execution.
     CacheClosed,
-    /// A cacheable series scan may have a detached loader that outlives reset, so it
-    /// permanently declines installation to protect the key it admitted.
-    PermanentClosed,
+    /// The execution ended; its cache admission is permanently closed.
+    Retired,
 }
 
 /// Predicates to evaluate.
@@ -3004,7 +3021,7 @@ pub struct PredicateGroup {
     predicate_without_region: Predicate,
     /// Region partition expression restored from metadata.
     region_partition_expr: Option<PartitionExpr>,
-    /// Serializes cache admission and permanent scanner-local rejection against installation.
+    /// Serializes cache admission against dynamic-filter installation.
     dynamic_install_state: Arc<Mutex<DynamicInstallState>>,
 }
 
@@ -3103,15 +3120,13 @@ impl PredicateGroup {
             return true;
         }
         let state = self.dynamic_install_state.lock().unwrap();
-        let index = match *state {
-            DynamicInstallState::Open => None,
-            DynamicInstallState::CacheClosed => Some("range_cache"),
-            DynamicInstallState::PermanentClosed => Some("series"),
-        };
-        if let Some(index) = index {
+        if matches!(
+            *state,
+            DynamicInstallState::CacheClosed | DynamicInstallState::Retired
+        ) {
             for _ in &dyn_filters {
                 crate::metrics::DYNAMIC_INDEX_FILTER_TOTAL
-                    .with_label_values(&[index, "rejected_install"])
+                    .with_label_values(&["range_cache", "rejected_install"])
                     .inc();
             }
             return false;
@@ -3121,25 +3136,13 @@ impl PredicateGroup {
         true
     }
 
-    /// Returns whether this group permanently declines dynamic-filter installation.
-    pub(crate) fn dynamic_install_is_permanently_closed(&self) -> bool {
-        let state = self.dynamic_install_state.lock().unwrap();
-        *state == DynamicInstallState::PermanentClosed
-    }
-
-    /// Permanently decline series filters while its detached tasks may outlive reset.
-    /// This is called before exposing the fresh scanner; its memtable clones share the state.
-    pub(crate) fn disable_dynamic_install_for_series(&self) {
-        let mut state = self.dynamic_install_state.lock().unwrap();
-        self.predicate_all.clear_dyn_filters();
-        self.predicate_without_region.clear_dyn_filters();
-        *state = DynamicInstallState::PermanentClosed;
-    }
-
     /// Close installation only if the entire execution has no dynamic filters. A static
     /// key then remains static through prefetch, shared loaders and both series phases.
     pub(crate) fn close_dynamic_install_for_cache(&self) -> bool {
         let mut state = self.dynamic_install_state.lock().unwrap();
+        if *state == DynamicInstallState::Retired {
+            return false;
+        }
         if !self.predicate_all.dyn_filters().is_empty()
             || !self.predicate_without_region.dyn_filters().is_empty()
         {
@@ -3151,8 +3154,35 @@ impl PredicateGroup {
         true
     }
 
+    /// Clears dynamic filters for reused memtable ranges. Returns a fresh execution
+    /// predicate and retires the old group when `retire` is set or the previous execution
+    /// may have admitted a static range-cache key, so detached loaders can never admit
+    /// one or see the next execution's filters.
+    pub(crate) fn reset_series_execution(&self, retire: bool) -> Option<Self> {
+        let mut state = self.dynamic_install_state.lock().unwrap();
+        let isolate = retire
+            || matches!(
+                *state,
+                DynamicInstallState::CacheClosed | DynamicInstallState::Retired
+            );
+        self.predicate_all.clear_dyn_filters();
+        self.predicate_without_region.clear_dyn_filters();
+        if !isolate {
+            return None;
+        }
+        *state = DynamicInstallState::Retired;
+        Some(Self {
+            time_filters: self.time_filters.clone(),
+            predicate_all: Predicate::new(self.predicate_all.exprs().to_vec()),
+            predicate_without_region: Predicate::new(
+                self.predicate_without_region.exprs().to_vec(),
+            ),
+            region_partition_expr: self.region_partition_expr.clone(),
+            dynamic_install_state: Arc::new(Mutex::new(DynamicInstallState::Open)),
+        })
+    }
+
     /// Reset a sequential or unordered execution after its streams have been dropped.
-    /// A permanently disabled series group must never be reopened by reset.
     pub(crate) fn clear_dyn_filters(&self) {
         let mut state = self.dynamic_install_state.lock().unwrap();
         self.predicate_all.clear_dyn_filters();
