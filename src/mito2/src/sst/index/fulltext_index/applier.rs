@@ -28,7 +28,7 @@ use index::bloom_filter::applier::{BloomFilterApplier, InListPredicate};
 use index::bloom_filter::reader::{BloomFilterReadMetrics, BloomFilterReaderImpl};
 use index::fulltext_index::Config;
 use index::fulltext_index::error::{Error as IndexError, Result as IndexResult};
-use index::fulltext_index::native::NativeIndexReader;
+use index::fulltext_index::native::{NativeIndexReader, is_indexed_term};
 use index::target::IndexTarget;
 use object_store::ObjectStore;
 use puffin::puffin_manager::cache::PuffinMetadataCacheRef;
@@ -603,6 +603,10 @@ impl FulltextIndexApplier {
         let mut rows: Option<RoaringBitmap> = None;
         // Each predicate is a disjunction of probes, and predicates are conjoined.
         for predicate in predicates {
+            // An unindexed probe may still match rows the postings don't hold.
+            if !predicate.list.iter().all(is_indexed_term) {
+                continue;
+            }
             let mut any = RoaringBitmap::new();
             for probe in &predicate.list {
                 any |= reader.find(probe).await?;
@@ -1005,7 +1009,7 @@ mod tests {
     use datatypes::json::{JsonSettings, JsonTypeHint};
     use datatypes::schema::{ColumnSchema, FulltextAnalyzer};
     use index::fulltext_index::Analyzer;
-    use index::fulltext_index::native::{MAX_TERM_BUDGET, NativeIndexWriter};
+    use index::fulltext_index::native::{MAX_TERM_BUDGET, MAX_TERM_BYTES, NativeIndexWriter};
     use index::fulltext_index::tokenizer::{self, ScriptTokenizer};
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
@@ -1101,6 +1105,41 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn test_native_skips_unindexed_terms() {
+        let long = "x".repeat(MAX_TERM_BYTES + 1);
+        let mut writer = NativeIndexWriter::new(false, MAX_TERM_BUDGET);
+        for text in [format!("{long} ok"), "ok".to_string(), "warn".to_string()] {
+            writer.push(&text).unwrap();
+        }
+        let blob = writer.finish().unwrap();
+        let term = |term: &str| FulltextTerm {
+            col_lowered: true,
+            term: term.to_string(),
+        };
+
+        let request = FulltextRequest {
+            terms: vec![term(&long)],
+            ..Default::default()
+        };
+        assert_eq!(
+            FulltextIndexApplier::native_rows(&blob, 3, &request)
+                .await
+                .unwrap(),
+            None
+        );
+
+        let request = FulltextRequest {
+            terms: vec![term(&long), term("ok")],
+            ..Default::default()
+        };
+        let rows = FulltextIndexApplier::native_rows(&blob, 3, &request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.iter().collect::<Vec<_>>(), vec![0, 1]);
     }
 
     #[test]

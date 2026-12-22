@@ -266,31 +266,33 @@ impl InformationSchemaColumnsBuilder {
     /// Construct the `information_schema.columns` virtual table
     async fn make_columns(&mut self, request: Option<ScanRequest>) -> Result<RecordBatch> {
         let catalog_name = self.catalog_name.clone();
+        let query_ctx = self.query_ctx.clone();
         let catalog_manager = self
             .catalog_manager
             .upgrade()
             .context(UpgradeWeakCatalogManagerRefSnafu)?;
         let visibility = RowVisibility::for_scan(
             catalog_manager.as_ref(),
-            self.query_ctx.as_ref(),
+            query_ctx.as_ref(),
             &catalog_name,
             INFORMATION_SCHEMA_NAME,
         )?;
         let predicates = Predicates::from_scan_request(&request);
 
-        for schema_name in catalog_manager.schema_names(&catalog_name, None).await? {
-            let mut stream = catalog_manager.tables(&catalog_name, &schema_name, None);
+        let schemas = catalog_manager
+            .schema_names(&catalog_name, query_ctx.as_deref())
+            .await?;
+        for schema_name in schemas {
+            let mut stream =
+                catalog_manager.tables(&catalog_name, &schema_name, query_ctx.as_deref());
 
             while let Some(table) = stream.try_next().await? {
                 let info = table.table_info();
-                if !visibility.is_visible(MetadataObject::Table {
-                    catalog: &catalog_name,
-                    schema: &schema_name,
-                    table: &info.name,
-                    is_physical_metric_table: info.is_physical_table(),
-                    is_system_object: common_catalog::consts::system_schema_name(&schema_name)
-                        .is_some(),
-                })? {
+                if !visibility.is_visible(MetadataObject::table(
+                    &catalog_name,
+                    &schema_name,
+                    &info,
+                ))? {
                     continue;
                 }
                 let keys = &info.meta.primary_key_indices;

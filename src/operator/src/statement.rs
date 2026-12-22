@@ -28,6 +28,7 @@ pub mod export_logical_tables;
 mod export_timing;
 pub mod import_packed;
 mod kill;
+mod partition;
 pub mod semantic_graph;
 mod set;
 mod show;
@@ -36,6 +37,7 @@ mod tql;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use ::partition::manager::PartitionRuleManagerRef;
 use api::v1::RowInsertRequests;
 use catalog::CatalogManagerRef;
 use catalog::kvbackend::KvBackendCatalogManager;
@@ -63,7 +65,6 @@ use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::ColumnSchema;
 use humantime::format_duration;
 use itertools::Itertools;
-use partition::manager::PartitionRuleManagerRef;
 use query::QueryEngineRef;
 use query::parser::QueryStatement;
 use session::context::{Channel, QueryContextBuilder, QueryContextRef};
@@ -413,12 +414,8 @@ impl StatementExecutor {
             }
             #[cfg(feature = "enterprise")]
             Statement::UndropTable(stmt) => {
-                let (catalog, schema, table) =
-                    table_idents_to_full_name(stmt.table_name(), &query_ctx)
-                        .map_err(BoxedError::new)
-                        .context(ExternalSnafu)?;
-                self.undrop_table(TableName::new(catalog, schema, table), query_ctx)
-                    .await
+                let prepared = self.prepare_undrop_table(&stmt, &query_ctx).await?;
+                self.undrop_table(prepared, query_ctx).await
             }
             Statement::DropDatabase(stmt) => {
                 self.drop_database(
