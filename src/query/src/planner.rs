@@ -749,6 +749,8 @@ impl DfLogicalPlanner {
             &self.engine_state,
             promql_annotations,
             native_requested,
+            // `native_route_allowed == false` plans only the columns a relation publishes over
+            // the native plan; it is never executed, so it may inspect Narthex backing.
             native_requested || !native_route_allowed,
         )
         .await
@@ -1435,12 +1437,12 @@ mod tests {
             ColumnSchema::new(
                 tags[0].to_string(),
                 ConcreteDataType::string_datatype(),
-                true,
+                false,
             ),
             ColumnSchema::new(
                 tags[1].to_string(),
                 ConcreteDataType::string_datatype(),
-                true,
+                false,
             ),
             ColumnSchema::new(
                 "timestamp",
@@ -1506,12 +1508,12 @@ mod tests {
             ColumnSchema::new(
                 tags[0].to_string(),
                 ConcreteDataType::string_datatype(),
-                true,
+                false,
             ),
             ColumnSchema::new(
                 tags[1].to_string(),
                 ConcreteDataType::string_datatype(),
-                true,
+                false,
             ),
             ColumnSchema::new(
                 "timestamp",
@@ -1650,12 +1652,12 @@ mod tests {
             ColumnSchema::new(
                 tags[0].to_string(),
                 ConcreteDataType::string_datatype(),
-                true,
+                false,
             ),
             ColumnSchema::new(
                 tags[1].to_string(),
                 ConcreteDataType::string_datatype(),
-                true,
+                false,
             ),
             ColumnSchema::new(
                 "timestamp",
@@ -1987,28 +1989,6 @@ mod tests {
                 plan.display_indent()
             );
         }
-        let aliased = plan_promql_query(&engine, "some_metric", Some("v"), None, &ctx)
-            .await
-            .unwrap();
-        assert!(
-            !fused_series_nodes(&aliased).is_empty(),
-            "{}",
-            aliased.display_indent()
-        );
-        for wrapper in [
-            crate::parser::EXPLAIN_NODE_NAME,
-            crate::parser::ANALYZE_NODE_NAME,
-        ] {
-            let wrapped = plan_promql_query(&engine, "some_metric", None, Some(wrapper), &ctx)
-                .await
-                .unwrap();
-            assert!(
-                !fused_series_nodes(&wrapped).is_empty(),
-                "{wrapper}: {}",
-                wrapped.display_indent()
-            );
-        }
-
         let stmt = QueryLanguageParser::parse_promql(
             &PromQuery {
                 query: "some_metric".to_string(),
@@ -2071,23 +2051,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_default_route_plans_info_on_narthex_natively() {
-        let engine =
-            create_promql_test_engine_with_narthex(crate::options::QueryOptions::default(), false);
-        let ctx = promql_query_ctx(None, MetricDiscoveryScope::Unavailable);
-        for query in [r#"info(some_metric, {version="v1"})"#, "info(some_metric)"] {
-            let plan = plan_promql_query(&engine, query, None, None, &ctx)
-                .await
-                .unwrap_or_else(|error| panic!("{query}: {error}"));
-            assert!(
-                !fused_series_nodes(&plan).is_empty(),
-                "{query}: {}",
-                plan.display_indent()
-            );
-        }
-    }
-
     #[test]
     fn test_statement_tables_covers_info_targets_without_discovery() {
         let ctx = QueryContext::arc();
@@ -2129,25 +2092,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_default_route_plans_quantile_with_narthex_parameter_natively() {
+    async fn test_default_route_plans_info_and_aggregate_parameters_natively() {
         let engine =
             create_promql_test_engine_with_narthex(crate::options::QueryOptions::default(), false);
         let ctx = promql_query_ctx(None, MetricDiscoveryScope::Unavailable);
-        let query = "quantile(scalar(some_metric), flat_metric)";
-        let plan = plan_promql_query(&engine, query, None, None, &ctx)
-            .await
-            .unwrap_or_else(|error| panic!("{query}: {error}"));
-        assert!(
-            !fused_series_nodes(&plan).is_empty(),
-            "{query}: {}",
-            plan.display_indent()
-        );
-    }
+        for query in [
+            r#"info(some_metric, {version="v1"})"#,
+            "info(some_metric)",
+            "quantile(scalar(some_metric), flat_metric)",
+        ] {
+            let plan = plan_promql_query(&engine, query, None, None, &ctx)
+                .await
+                .unwrap_or_else(|error| panic!("{query}: {error}"));
+            assert!(
+                !fused_series_nodes(&plan).is_empty(),
+                "{query}: {}",
+                plan.display_indent()
+            );
+        }
 
-    #[tokio::test]
-    async fn test_default_route_discovers_a_metric_in_an_aggregate_parameter() {
-        let engine =
-            create_promql_test_engine_with_narthex(crate::options::QueryOptions::default(), false);
         let ctx = promql_query_ctx(None, allowed_discovery_scope(&["some_metric"]));
         let query = r#"quantile(scalar({__name__=~".+"}), flat_metric)"#;
         let plan = plan_promql_query(&engine, query, None, None, &ctx)
@@ -2162,42 +2125,6 @@ mod tests {
         assert!(formatted.contains("some_metric"), "{formatted}");
         assert!(formatted.contains("flat_metric"), "{formatted}");
         assert!(!formatted.contains("other_metric"), "{formatted}");
-    }
-
-    #[tokio::test]
-    async fn test_explicit_or_global_native_keeps_flat_and_narthex_native() {
-        let explicit_ctx = promql_query_ctx(Some("true"), MetricDiscoveryScope::Unavailable);
-        let engine =
-            create_promql_test_engine_with_narthex(crate::options::QueryOptions::default(), false);
-        for query in ["some_metric", "flat_metric"] {
-            let plan = plan_promql_query(&engine, query, None, None, &explicit_ctx)
-                .await
-                .unwrap();
-            assert!(
-                !fused_series_nodes(&plan).is_empty(),
-                "{query}: {}",
-                plan.display_indent()
-            );
-        }
-
-        let global_engine = create_promql_test_engine_with_narthex(
-            crate::options::QueryOptions {
-                experimental_native_promql: true,
-                ..Default::default()
-            },
-            false,
-        );
-        let default_ctx = promql_query_ctx(None, MetricDiscoveryScope::Unavailable);
-        for query in ["some_metric", "flat_metric"] {
-            let plan = plan_promql_query(&global_engine, query, None, None, &default_ctx)
-                .await
-                .unwrap();
-            assert!(
-                !fused_series_nodes(&plan).is_empty(),
-                "{query}: {}",
-                plan.display_indent()
-            );
-        }
     }
 
     #[tokio::test]

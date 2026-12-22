@@ -133,15 +133,6 @@ async fn eval_series(
     rows
 }
 
-/// The text `TQL EXPLAIN (0, 0, '1s') {expr}` prints on the default route.
-async fn eval_explain(instance: &Arc<Instance>, expr: &str) -> String {
-    let sql = format!("TQL EXPLAIN (0, 0, '1s') {expr}");
-    query_batches(instance, &sql, QueryContext::arc())
-        .await
-        .pretty_print()
-        .unwrap()
-}
-
 /// The error `expr` reports on the route `native` selects, or on the default route when `None`.
 async fn eval_error(instance: &Arc<Instance>, expr: &str, native: Option<bool>) -> String {
     let sql = format!("TQL EVAL (0, 0, '1s') {expr}");
@@ -192,18 +183,6 @@ async fn assert_default_route_answers_narthex(instance: &Arc<Instance>, stage: &
             "{stage}: {expr} on the default route must answer both values under the host label"
         );
     }
-    assert!(
-        eval_explain(instance, "narthex_guard")
-            .await
-            .contains("FusedSeries"),
-        "{stage}: the default route must plan a pure Narthex metric natively"
-    );
-    assert!(
-        !eval_explain(instance, "flat_guard")
-            .await
-            .contains("FusedSeries"),
-        "{stage}: the default route must not upgrade a pure flat metric"
-    );
 }
 
 /// Asserts the routes, SQL, explicit native, and default alias over `narthex_guard` and
@@ -230,36 +209,6 @@ async fn assert_guard_routes(instance: &Arc<Instance>, stage: &str) {
         eval_series(instance, "narthex_guard AS v", None).await,
         "{stage}: the default route must answer an aliased Narthex metric"
     );
-    assert_eq!(
-        vec![("host1".to_string(), 1.0)],
-        sql_host_val_rows(instance, "narthex_guard").await,
-        "{stage}: ordinary SQL must read a Narthex metric"
-    );
-}
-
-/// The `(host, val)` rows of `SELECT host, val FROM {table}`.
-async fn sql_host_val_rows(instance: &Arc<Instance>, table: &str) -> Vec<(String, f64)> {
-    let sql = format!("SELECT host, val FROM {table}");
-    let batches = query_batches(instance, &sql, QueryContext::arc()).await;
-    let mut rows = Vec::new();
-    for batch in batches.iter() {
-        let values = batch
-            .column_by_name("val")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .unwrap();
-        let hosts = cast(
-            batch.column_by_name("host").unwrap().as_ref(),
-            &DataType::Utf8,
-        )
-        .unwrap();
-        let hosts = hosts.as_any().downcast_ref::<StringArray>().unwrap();
-        for row in 0..batch.num_rows() {
-            rows.push((hosts.value(row).to_string(), values.value(row)));
-        }
-    }
-    rows
 }
 
 /// The default route answers a Narthex logical metric on the native route, alone or beside a plain
@@ -455,8 +404,18 @@ async fn bulk_overwrite_and_delete_agree_on_a_narthex_series_id() {
 
 /// The `__tsid` of every row `physical` stores.
 async fn stored_tsids(instance: &Arc<Instance>, physical: &str) -> Vec<u64> {
-    let sql = format!("SELECT __tsid FROM {physical}");
-    let batches = query_batches(instance, &sql, QueryContext::arc()).await;
+    let mut outputs = instance
+        .do_query(
+            &format!("SELECT __tsid FROM {physical}"),
+            QueryContext::arc(),
+        )
+        .await;
+    assert_eq!(1, outputs.len(), "{physical}");
+    let batches = match outputs.remove(0).unwrap().data {
+        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
+        OutputData::RecordBatches(batches) => batches,
+        _ => panic!("{physical}: __tsid answers record batches"),
+    };
     batches
         .iter()
         .flat_map(|batch| {

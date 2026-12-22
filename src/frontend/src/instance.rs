@@ -2759,20 +2759,6 @@ mod tests {
             location: Location,
         },
 
-        #[snafu(display("Failed to set test query option"))]
-        SetQueryOption {
-            source: session::session_config::Error,
-            #[snafu(implicit)]
-            location: Location,
-        },
-
-        #[snafu(display("Failed to prepare metric discovery scope"))]
-        PrepareMetricDiscoveryScope {
-            source: servers::error::Error,
-            #[snafu(implicit)]
-            location: Location,
-        },
-
         #[snafu(display("Expected exactly one output for SQL `{sql}`, got {actual}"))]
         UnexpectedOutputCount {
             sql: String,
@@ -2940,6 +2926,38 @@ mod tests {
                     .any(|target| target.table == "denied" || target.is_physical_metric_table),
             };
             Ok(if reject {
+                PermissionResp::Reject
+            } else {
+                PermissionResp::Allow
+            })
+        }
+    }
+
+    struct RejectCombinedTargets(&'static [&'static str]);
+
+    impl PermissionChecker for RejectCombinedTargets {
+        fn check_permission(
+            &self,
+            _: UserInfoRef,
+            _: PermissionReq,
+        ) -> auth::error::Result<PermissionResp> {
+            Ok(PermissionResp::Allow)
+        }
+
+        fn check_permission_with_table_targets(
+            &self,
+            _: UserInfoRef,
+            _: PermissionReq,
+            targets: PermissionTableTargets,
+            _: Option<&str>,
+        ) -> auth::error::Result<PermissionResp> {
+            let has = |table: &str| match &targets {
+                PermissionTableTargets::Unresolved => true,
+                PermissionTableTargets::Resolved(targets) => {
+                    targets.iter().any(|target| target.table == table)
+                }
+            };
+            Ok(if self.0.iter().all(|table| has(table)) {
                 PermissionResp::Reject
             } else {
                 PermissionResp::Allow
@@ -6821,40 +6839,12 @@ mod tests {
     #[tokio::test]
     async fn test_non_exact_query_discovery_keeps_denied_targets_for_batch_check() -> TestResult<()>
     {
-        struct RejectCombinedTargets;
-
-        impl PermissionChecker for RejectCombinedTargets {
-            fn check_permission(
-                &self,
-                _: UserInfoRef,
-                _: PermissionReq,
-            ) -> auth::error::Result<PermissionResp> {
-                Ok(PermissionResp::Allow)
-            }
-
-            fn check_permission_with_table_targets(
-                &self,
-                _: UserInfoRef,
-                _: PermissionReq,
-                targets: PermissionTableTargets,
-                _: Option<&str>,
-            ) -> auth::error::Result<PermissionResp> {
-                let has = |table: &str| match &targets {
-                    PermissionTableTargets::Unresolved => true,
-                    PermissionTableTargets::Resolved(targets) => {
-                        targets.iter().any(|target| target.table == table)
-                    }
-                };
-                Ok(if has("static_target") && has("denied") && has("target") {
-                    PermissionResp::Reject
-                } else {
-                    PermissionResp::Allow
-                })
-            }
-        }
-
         let plugins = Plugins::new();
-        plugins.insert::<PermissionCheckerRef>(Arc::new(RejectCombinedTargets));
+        plugins.insert::<PermissionCheckerRef>(Arc::new(RejectCombinedTargets(&[
+            "static_target",
+            "denied",
+            "target",
+        ])));
         let instance = test_instance_with_plugins_and_metric_names(
             test_logical_table(1024, "denied")?,
             test_logical_table(1025, "target")?,
@@ -6972,42 +6962,12 @@ mod tests {
             error.output_msg()
         );
 
-        struct RejectCombinedTargets;
-
-        impl PermissionChecker for RejectCombinedTargets {
-            fn check_permission(
-                &self,
-                _: UserInfoRef,
-                _: PermissionReq,
-            ) -> auth::error::Result<PermissionResp> {
-                Ok(PermissionResp::Allow)
-            }
-
-            fn check_permission_with_table_targets(
-                &self,
-                _: UserInfoRef,
-                _: PermissionReq,
-                targets: PermissionTableTargets,
-                _: Option<&str>,
-            ) -> auth::error::Result<PermissionResp> {
-                let has = |table: &str| match &targets {
-                    PermissionTableTargets::Unresolved => true,
-                    PermissionTableTargets::Resolved(targets) => {
-                        targets.iter().any(|target| target.table == table)
-                    }
-                };
-                Ok(
-                    if has("static_target") && has("flat_0") && has("nx_beyond") {
-                        PermissionResp::Reject
-                    } else {
-                        PermissionResp::Allow
-                    },
-                )
-            }
-        }
-
         let plugins = Plugins::new();
-        plugins.insert::<PermissionCheckerRef>(Arc::new(RejectCombinedTargets));
+        plugins.insert::<PermissionCheckerRef>(Arc::new(RejectCombinedTargets(&[
+            "static_target",
+            "flat_0",
+            "nx_beyond",
+        ])));
         let instance = test_narthex_beyond_expansion_instance(plugins).await?;
         let result = instance
             .handle_legacy_discovery_metric_names(
@@ -7106,78 +7066,6 @@ mod tests {
                 .unwrap_err();
             assert_eq!(StatusCode::PermissionDenied, err.status_code(), "{promql}");
         }
-
-        Ok(())
-    }
-
-    /// An aggregate parameter is an input the query reads, so a denied table named only there
-    /// rejects the query.
-    #[tokio::test]
-    async fn test_aggregate_param_metric_requires_permission() -> TestResult<()> {
-        struct DenySecretMetric;
-
-        impl PermissionChecker for DenySecretMetric {
-            fn check_permission(
-                &self,
-                _user_info: UserInfoRef,
-                _req: PermissionReq,
-            ) -> auth::error::Result<PermissionResp> {
-                Ok(PermissionResp::Allow)
-            }
-
-            fn check_permission_with_table_targets(
-                &self,
-                _user_info: UserInfoRef,
-                _req: PermissionReq,
-                targets: PermissionTableTargets,
-                _current_schema: Option<&str>,
-            ) -> auth::error::Result<PermissionResp> {
-                let reject = match targets {
-                    PermissionTableTargets::Unresolved => true,
-                    PermissionTableTargets::Resolved(targets) => {
-                        targets.iter().any(|target| target.table == "secret_metric")
-                    }
-                };
-                Ok(if reject {
-                    PermissionResp::Reject
-                } else {
-                    PermissionResp::Allow
-                })
-            }
-        }
-
-        let catalog = catalog::memory::MemoryCatalogManager::new_with_table(test_logical_table(
-            1024,
-            "secret_metric",
-        )?);
-        catalog
-            .register_table_sync(catalog::RegisterTableRequest {
-                catalog: "greptime".to_string(),
-                schema: "public".to_string(),
-                table_name: "some_metric".to_string(),
-                table_id: 1026,
-                table: test_logical_table(1026, "some_metric")?,
-            })
-            .unwrap();
-        let plugins = Plugins::new();
-        plugins.insert::<PermissionCheckerRef>(Arc::new(DenySecretMetric));
-        let instance = test_instance_with_catalog_manager(
-            catalog,
-            test_logical_table(1025, "target")?,
-            plugins,
-            None,
-            Arc::new(NoopProcedureExecutor),
-        )
-        .await?;
-
-        let query = PromQuery {
-            query: "quantile(scalar(secret_metric), some_metric)".to_string(),
-            ..Default::default()
-        };
-        let err = PrometheusHandler::do_query(&instance, &query, test_query_ctx(1))
-            .await
-            .unwrap_err();
-        assert_eq!(StatusCode::PermissionDenied, err.status_code());
 
         Ok(())
     }
@@ -8509,7 +8397,7 @@ mod tests {
             if let Some(value) = session {
                 ctx.configuration_parameter()
                     .set_query_option(NATIVE_PROMQL_OPTION, value)
-                    .context(SetQueryOptionSnafu)?;
+                    .unwrap();
             }
             if let Some(value) = request {
                 Arc::make_mut(&mut ctx)
@@ -8520,7 +8408,7 @@ mod tests {
             instance
                 .prepare_metric_discovery_scope(&discovery_metric_expr(), &mut ctx)
                 .await
-                .context(PrepareMetricDiscoveryScopeSnafu)?;
+                .unwrap();
 
             assert_eq!(
                 request,

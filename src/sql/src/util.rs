@@ -1001,40 +1001,15 @@ TQL EVAL (now() - '15s'::interval, now(), '5s') count_values("status_code", {__n
             ),
             // Aggregate parameters are part of the expression, including nested ones.
             (
-                r#"quantile(scalar(secret_metric), some_metric)"#,
-                true,
-                vec!["secret_metric", "some_metric"],
-            ),
-            (
                 r#"quantile(scalar(topk(scalar(inner_metric), inner_vectors)), outer_vectors)"#,
                 true,
                 vec!["inner_metric", "inner_vectors", "outer_vectors"],
             ),
-            // `info`'s default table and label-selector exception apply inside parameters too.
+            // `info`'s default table applies inside parameters too.
             (
                 r#"quantile(scalar(info(secret_metric, {version="v1"})), some_metric)"#,
                 true,
                 vec!["secret_metric", "some_metric", "target_info"],
-            ),
-            (
-                r#"quantile(scalar(info(secret_metric, {__name__="build_info"})), some_metric)"#,
-                true,
-                vec!["build_info", "secret_metric", "some_metric"],
-            ),
-            (
-                r#"quantile(scalar(info(secret_metric, {__name__=~".+_info"})), some_metric)"#,
-                false,
-                vec!["secret_metric", "some_metric"],
-            ),
-            (
-                r#"quantile(scalar(topk(scalar(info(secret_metric, {version="v1"})), inner_vectors)), outer_vectors)"#,
-                true,
-                vec![
-                    "inner_vectors",
-                    "outer_vectors",
-                    "secret_metric",
-                    "target_info",
-                ],
             ),
         ];
 

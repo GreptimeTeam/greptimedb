@@ -273,11 +273,16 @@ pub trait PrometheusHandler {
     /// The returned names are bounded by the Flat expansion limit.
     async fn legacy_discovery_metric_names(
         &self,
-        static_targets: Vec<PermissionTableTarget>,
-        matchers: Vec<Matcher>,
-        schema: &str,
-        ctx: &QueryContextRef,
-    ) -> Result<Vec<String>>;
+        _static_targets: Vec<PermissionTableTarget>,
+        _matchers: Vec<Matcher>,
+        _schema: &str,
+        _ctx: &QueryContextRef,
+    ) -> Result<Vec<String>> {
+        crate::error::NotSupportedSnafu {
+            feat: "legacy discovery metric names",
+        }
+        .fail()
+    }
 
     /// Query metric table names that carry data matching `matchers` in the time
     /// range. `matchers` must hold only ordinary label matchers: `__name__`

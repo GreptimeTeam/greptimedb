@@ -200,18 +200,6 @@ impl Instance {
         Ok(metric_names)
     }
 
-    /// Handles a metric names query constrained by matchers on ordinary labels.
-    ///
-    /// [`Instance::handle_query_metric_names`] answers from table metadata, which
-    /// cannot resolve a label matcher: whether a metric carries `pod="abc"` is a
-    /// property of its data. The metric engine multiplexes the logical tables of
-    /// one physical table into a region holding the union of their label columns
-    /// alongside `__table_id`, so a single distinct scan per physical table
-    /// resolves the matchers for all of its logical tables at once.
-    ///
-    /// Only metric engine tables are covered. Tables on other engines share no
-    /// column space to scan, and a scan per table does not scale to the table
-    /// counts this API is expected to answer over.
     #[tracing::instrument(skip_all)]
     pub(crate) async fn handle_query_metric_names_by_labels(
         &self,

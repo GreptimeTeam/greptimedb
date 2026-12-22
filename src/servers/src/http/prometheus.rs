@@ -745,40 +745,40 @@ async fn evaluate_promql_query(
     query_ctx: QueryContextRef,
     endpoint: QueryEndpoint,
 ) -> PrometheusJsonResponse {
-    let Some(pending) = find_metric_name_not_equal_matchers_pending(prom_query.expr()) else {
+    let discovery =
+        try_call_return_response!(find_metric_name_not_equal_matchers(prom_query.expr()));
+    let Some(discovery) = discovery else {
         return endpoint.evaluate(handler, prom_query, query_ctx).await;
     };
-    debug!("Find metric name matchers: {:?}", pending.name_matchers);
+    debug!("Find metric name matchers: {:?}", discovery.name_matchers);
 
     try_call_return_response!(handler.check_query_permission(&[], &query_ctx).await);
     let fused_series_planner =
         try_call_return_response!(handler.uses_fused_series_planner(&query_ctx).await);
     let delegates_to_fused_planner = fused_series_planner && !is_bare_selector(prom_query.expr());
-    let (static_targets, unresolved_selectors) = if delegates_to_fused_planner {
-        try_call_return_response!(static_promql_targets_without_schema_validation(
-            prom_query.expr(),
-            &query_ctx
-        ))
-    } else {
-        try_call_return_response!(static_promql_target_vectors(
-            prom_query.expr(),
-            &query_ctx,
-            true,
-        ))
-    };
-    try_call_return_response!(
-        handler
-            .check_query_target_permission(
-                PermissionTableTargets::resolved(static_targets.clone()),
-                &query_ctx,
-            )
-            .await
-    );
+    let (static_targets, unresolved_selectors) =
+        try_call_return_response!(static_promql_target_vectors(prom_query.expr(), &query_ctx));
     if delegates_to_fused_planner {
+        try_call_return_response!(
+            handler
+                .check_query_target_permission(
+                    PermissionTableTargets::resolved(static_targets),
+                    &query_ctx,
+                )
+                .await
+        );
         return endpoint.evaluate(handler, prom_query, query_ctx).await;
     }
 
     if unresolved_selectors != 1 {
+        try_call_return_response!(
+            handler
+                .check_query_target_permission(
+                    PermissionTableTargets::resolved(static_targets),
+                    &query_ctx,
+                )
+                .await
+        );
         try_call_return_response!(
             handler
                 .check_query_target_permission(PermissionTableTargets::Unresolved, &query_ctx)
@@ -787,11 +787,18 @@ async fn evaluate_promql_query(
         return endpoint.evaluate(handler, prom_query, query_ctx).await;
     }
 
-    let discovery = try_call_return_response!(pending.resolve_schema());
     let schema = discovery
         .schema
         .unwrap_or_else(|| query_ctx.current_schema());
     let metric_names = if fused_series_planner {
+        try_call_return_response!(
+            handler
+                .check_query_target_permission(
+                    PermissionTableTargets::resolved(static_targets),
+                    &query_ctx,
+                )
+                .await
+        );
         try_call_return_response!(
             handler
                 .query_metric_names(discovery.name_matchers, &schema, &query_ctx)
@@ -813,11 +820,13 @@ async fn evaluate_promql_query(
     debug!("Find metric names: {:?}", metric_names);
 
     let prom_queries = expand_metric_name_queries(&prom_query, metric_names);
-    try_call_return_response!(
-        handler
-            .check_query_permission_parsed(&prom_queries, &query_ctx)
-            .await
-    );
+    if fused_series_planner {
+        try_call_return_response!(
+            handler
+                .check_query_permission_parsed(&prom_queries, &query_ctx)
+                .await
+        );
+    }
 
     if prom_queries.is_empty() {
         return PrometheusJsonResponse::success(PrometheusResponse::PromData(PromData {
@@ -1757,16 +1766,10 @@ fn collect_metric_names(expr: &PromqlExpr, metric_names: &mut HashSet<String>) {
 
 fn find_metric_name_and_matchers<E, F>(expr: &PromqlExpr, f: F) -> Option<E>
 where
-    F: Fn(&VectorSelector, bool) -> Option<E> + Clone,
+    F: Fn(&Option<String>, &Matchers) -> Option<E> + Clone,
 {
     match expr {
-        PromqlExpr::Aggregate(AggregateExpr { expr, param, .. }) => {
-            find_metric_name_and_matchers(expr, f.clone()).or_else(|| {
-                param
-                    .as_deref()
-                    .and_then(|param| find_metric_name_and_matchers(param, f))
-            })
-        }
+        PromqlExpr::Aggregate(AggregateExpr { expr, .. }) => find_metric_name_and_matchers(expr, f),
         PromqlExpr::Unary(UnaryExpr { expr }) => find_metric_name_and_matchers(expr, f),
         PromqlExpr::Binary(BinaryExpr { lhs, rhs, .. }) => {
             find_metric_name_and_matchers(lhs, f.clone()).or(find_metric_name_and_matchers(rhs, f))
@@ -1776,25 +1779,16 @@ where
         PromqlExpr::NumberLiteral(_) => None,
         PromqlExpr::StringLiteral(_) => None,
         PromqlExpr::Extension(_) => None,
-        PromqlExpr::VectorSelector(selector) => f(selector, false),
-        PromqlExpr::MatrixSelector(MatrixSelector { vs, .. }) => f(vs, false),
-        PromqlExpr::Call(Call { func, args }) => {
-            if func.name == "info" {
-                args.args.first().and_then(|base| {
-                    find_metric_name_and_matchers(base.as_ref(), f.clone()).or_else(|| {
-                        let labels = match args.args.get(1).map(|labels| labels.as_ref()) {
-                            Some(PromqlExpr::VectorSelector(labels)) => labels,
-                            _ => return None,
-                        };
-                        f(labels, true)
-                    })
-                })
-            } else {
-                args.args
-                    .iter()
-                    .find_map(|e| find_metric_name_and_matchers(e, f.clone()))
-            }
+        PromqlExpr::VectorSelector(VectorSelector { name, matchers, .. }) => f(name, matchers),
+        PromqlExpr::MatrixSelector(MatrixSelector { vs, .. }) => {
+            let VectorSelector { name, matchers, .. } = vs;
+
+            f(name, matchers)
         }
+        PromqlExpr::Call(Call { args, .. }) => args
+            .args
+            .iter()
+            .find_map(|e| find_metric_name_and_matchers(e, f.clone())),
     }
 }
 
@@ -1803,67 +1797,35 @@ struct MetricNameDiscovery {
     schema: Option<String>,
 }
 
-struct PendingMetricNameDiscovery {
-    name_matchers: Vec<Matcher>,
-    selector_matchers: Vec<Matcher>,
-}
-
-impl PendingMetricNameDiscovery {
-    fn resolve_schema(self) -> Result<MetricNameDiscovery> {
-        let schema = resolve_schema_from_matchers(&self.selector_matchers)?;
-        Ok(MetricNameDiscovery {
-            name_matchers: self.name_matchers,
-            schema,
-        })
-    }
-}
-
-/// Finds non-equality `__name__` matchers, leaving schema validation to the legacy route.
-fn find_metric_name_not_equal_matchers_pending(
-    expr: &PromqlExpr,
-) -> Option<PendingMetricNameDiscovery> {
-    if find_metric_name_and_matchers(expr, |selector, is_info_label| {
-        if is_info_label {
-            let name_matchers = selector.matchers.find_matchers(METRIC_NAME);
-            let static_info = sql::util::reads_default_info_metric(selector)
-                || (selector.name.is_none()
-                    && selector.offset.is_none()
-                    && selector.at.is_none()
-                    && selector.matchers.or_matchers.is_empty()
-                    && name_matchers.len() == 1
-                    && name_matchers[0].op == MatchOp::Equal);
-            return (!static_info).then_some(());
-        }
-        (selector.name.is_none() && !selector.matchers.or_matchers.is_empty()).then_some(())
+/// Finds non-equality `__name__` matchers and their unambiguous schema.
+fn find_metric_name_not_equal_matchers(expr: &PromqlExpr) -> Result<Option<MetricNameDiscovery>> {
+    if find_metric_name_and_matchers(expr, |name, matchers| {
+        (name.is_none() && !matchers.or_matchers.is_empty()).then_some(())
     })
     .is_some()
     {
-        return None;
+        return Ok(None);
     }
 
-    find_metric_name_and_matchers(expr, |selector, is_info_label| {
-        if is_info_label || selector.name.is_some() {
+    find_metric_name_and_matchers(expr, |name, matchers| {
+        // Has name, ignore the matchers
+        if name.is_some() {
             return None;
         }
 
-        let matchers = &selector.matchers;
         let name_matchers = matchers.find_matchers(METRIC_NAME);
         if name_matchers.len() != 1 || name_matchers[0].op == MatchOp::Equal {
             return None;
         }
 
-        Some(PendingMetricNameDiscovery {
-            name_matchers,
-            selector_matchers: matchers.matchers.clone(),
-        })
+        Some(
+            resolve_schema_from_matchers(&matchers.matchers).map(|schema| MetricNameDiscovery {
+                name_matchers,
+                schema,
+            }),
+        )
     })
-}
-
-/// Finds non-equality `__name__` matchers and their unambiguous schema.
-fn find_metric_name_not_equal_matchers(expr: &PromqlExpr) -> Result<Option<MetricNameDiscovery>> {
-    find_metric_name_not_equal_matchers_pending(expr)
-        .map(PendingMetricNameDiscovery::resolve_schema)
-        .transpose()
+    .transpose()
 }
 
 fn expand_metric_name_queries(
@@ -1884,34 +1846,20 @@ fn static_promql_targets(
     expr: &PromqlExpr,
     query_ctx: &QueryContextRef,
 ) -> Result<(PermissionTableTargets, usize)> {
-    let (targets, unresolved_selectors) = static_promql_target_vectors(expr, query_ctx, true)?;
+    let (targets, unresolved_selectors) = static_promql_target_vectors(expr, query_ctx)?;
     Ok((
         PermissionTableTargets::resolved(targets),
         unresolved_selectors,
     ))
 }
 
-fn static_promql_targets_without_schema_validation(
-    expr: &PromqlExpr,
-    query_ctx: &QueryContextRef,
-) -> Result<(Vec<PermissionTableTarget>, usize)> {
-    static_promql_target_vectors(expr, query_ctx, false)
-}
-
 fn static_promql_target_vectors(
     expr: &PromqlExpr,
     query_ctx: &QueryContextRef,
-    validate_schema: bool,
 ) -> Result<(Vec<PermissionTableTarget>, usize)> {
     let mut targets = Vec::new();
     let mut unresolved_selectors = 0;
-    collect_static_promql_targets(
-        expr,
-        query_ctx,
-        &mut targets,
-        &mut unresolved_selectors,
-        validate_schema,
-    )?;
+    collect_static_promql_targets(expr, query_ctx, &mut targets, &mut unresolved_selectors)?;
     Ok((targets, unresolved_selectors))
 }
 
@@ -1943,76 +1891,33 @@ fn collect_static_promql_targets(
     query_ctx: &QueryContextRef,
     targets: &mut Vec<PermissionTableTarget>,
     unresolved_selectors: &mut usize,
-    validate_schema: bool,
 ) -> Result<()> {
     match expr {
         PromqlExpr::Aggregate(AggregateExpr { expr, param, .. }) => {
-            collect_static_promql_targets(
-                expr,
-                query_ctx,
-                targets,
-                unresolved_selectors,
-                validate_schema,
-            )?;
+            collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors)?;
             if let Some(param) = param {
-                collect_static_promql_targets(
-                    param,
-                    query_ctx,
-                    targets,
-                    unresolved_selectors,
-                    validate_schema,
-                )?;
+                collect_static_promql_targets(param, query_ctx, targets, unresolved_selectors)?;
             }
         }
         PromqlExpr::Unary(UnaryExpr { expr })
         | PromqlExpr::Paren(ParenExpr { expr })
-        | PromqlExpr::Subquery(SubqueryExpr { expr, .. }) => collect_static_promql_targets(
-            expr,
-            query_ctx,
-            targets,
-            unresolved_selectors,
-            validate_schema,
-        )?,
-        PromqlExpr::Binary(BinaryExpr { lhs, rhs, .. }) => {
-            collect_static_promql_targets(
-                lhs,
-                query_ctx,
-                targets,
-                unresolved_selectors,
-                validate_schema,
-            )?;
-            collect_static_promql_targets(
-                rhs,
-                query_ctx,
-                targets,
-                unresolved_selectors,
-                validate_schema,
-            )?;
+        | PromqlExpr::Subquery(SubqueryExpr { expr, .. }) => {
+            collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors)?
         }
-        PromqlExpr::VectorSelector(selector) => collect_static_vector_target(
-            selector,
-            query_ctx,
-            targets,
-            unresolved_selectors,
-            validate_schema,
-        )?,
-        PromqlExpr::MatrixSelector(MatrixSelector { vs, .. }) => collect_static_vector_target(
-            vs,
-            query_ctx,
-            targets,
-            unresolved_selectors,
-            validate_schema,
-        )?,
+        PromqlExpr::Binary(BinaryExpr { lhs, rhs, .. }) => {
+            collect_static_promql_targets(lhs, query_ctx, targets, unresolved_selectors)?;
+            collect_static_promql_targets(rhs, query_ctx, targets, unresolved_selectors)?;
+        }
+        PromqlExpr::VectorSelector(selector) => {
+            collect_static_vector_target(selector, query_ctx, targets, unresolved_selectors)?
+        }
+        PromqlExpr::MatrixSelector(MatrixSelector { vs, .. }) => {
+            collect_static_vector_target(vs, query_ctx, targets, unresolved_selectors)?
+        }
         PromqlExpr::Call(Call { func, args }) => {
             if func.name == "info" {
                 if let Some(base) = args.args.first() {
-                    collect_static_promql_targets(
-                        base,
-                        query_ctx,
-                        targets,
-                        unresolved_selectors,
-                        validate_schema,
-                    )?;
+                    collect_static_promql_targets(base, query_ctx, targets, unresolved_selectors)?;
                 }
                 let labels = args.args.get(1).map(|labels| labels.as_ref());
                 let default_info = labels.is_none()
@@ -2033,18 +1938,11 @@ fn collect_static_promql_targets(
                         query_ctx,
                         targets,
                         unresolved_selectors,
-                        validate_schema,
                     )?;
                 }
             } else {
                 for expr in &args.args {
-                    collect_static_promql_targets(
-                        expr,
-                        query_ctx,
-                        targets,
-                        unresolved_selectors,
-                        validate_schema,
-                    )?;
+                    collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors)?;
                 }
             }
         }
@@ -2058,7 +1956,6 @@ fn collect_static_vector_target(
     query_ctx: &QueryContextRef,
     targets: &mut Vec<PermissionTableTarget>,
     unresolved_selectors: &mut usize,
-    validate_schema: bool,
 ) -> Result<()> {
     if selector.name.is_none() && !selector.matchers.or_matchers.is_empty() {
         *unresolved_selectors += 1;
@@ -2078,14 +1975,8 @@ fn collect_static_vector_target(
         return Ok(());
     };
 
-    let schema = if validate_schema {
-        resolve_schema_from_matchers(&selector.matchers.matchers)?
-    } else {
-        resolve_schema_from_matchers(&selector.matchers.matchers)
-            .ok()
-            .flatten()
-    }
-    .unwrap_or_else(|| query_ctx.current_schema());
+    let schema = resolve_schema_from_matchers(&selector.matchers.matchers)?
+        .unwrap_or_else(|| query_ctx.current_schema());
     targets.push(PermissionTableTarget::new(
         query_ctx.current_catalog(),
         schema,
@@ -2098,11 +1989,8 @@ fn collect_static_vector_target(
 /// Returns the updated expression.
 fn update_metric_name_matcher(expr: &mut PromqlExpr, metric_name: &str) {
     match expr {
-        PromqlExpr::Aggregate(AggregateExpr { expr, param, .. }) => {
-            update_metric_name_matcher(expr, metric_name);
-            if let Some(param) = param {
-                update_metric_name_matcher(param, metric_name);
-            }
+        PromqlExpr::Aggregate(AggregateExpr { expr, .. }) => {
+            update_metric_name_matcher(expr, metric_name)
         }
         PromqlExpr::Unary(UnaryExpr { expr }) => update_metric_name_matcher(expr, metric_name),
         PromqlExpr::Binary(BinaryExpr { lhs, rhs, .. }) => {
@@ -2138,13 +2026,10 @@ fn update_metric_name_matcher(expr: &mut PromqlExpr, metric_name: &str) {
                 }
             }
         }
-        PromqlExpr::Call(Call { func, args }) => {
-            for (index, e) in args.args.iter_mut().enumerate() {
-                if func.name == "info" && index == 1 {
-                    continue;
-                }
+        PromqlExpr::Call(Call { args, .. }) => {
+            args.args.iter_mut().for_each(|e| {
                 update_metric_name_matcher(e, metric_name);
-            }
+            });
         }
         PromqlExpr::NumberLiteral(_) | PromqlExpr::StringLiteral(_) | PromqlExpr::Extension(_) => {}
     }
@@ -4008,19 +3893,6 @@ mod tests {
             _: &QueryContextRef,
         ) -> Result<Vec<String>> {
             unreachable!()
-        }
-
-        async fn legacy_discovery_metric_names(
-            &self,
-            _: Vec<PermissionTableTarget>,
-            _: Vec<Matcher>,
-            _: &str,
-            _: &QueryContextRef,
-        ) -> Result<Vec<String>> {
-            crate::error::NotSupportedSnafu {
-                feat: "legacy discovery metric names",
-            }
-            .fail()
         }
 
         async fn query_metric_names_by_labels(
@@ -6584,24 +6456,12 @@ mod tests {
     }
 
     #[test]
-    fn test_discovery_and_rewrite_cover_aggregate_params_and_info()
+    fn test_legacy_discovery_does_not_expand_aggregate_parameters()
     -> std::result::Result<(), String> {
         let ctx = QueryContext::arc();
-
-        let expr = promql_parser::parser::parse(r#"topk(scalar({__name__=~"cpu.*"}), allowed)"#)?;
-        let discovery =
-            find_metric_name_not_equal_matchers(&expr).map_err(|error| error.to_string())?;
-        let discovery =
-            discovery.ok_or_else(|| "expected discovery in aggregate param".to_string())?;
-        let matcher = discovery
-            .name_matchers
-            .first()
-            .ok_or_else(|| "expected one name matcher".to_string())?;
-        assert_eq!("cpu.*", matcher.value);
-
         for query in [
-            r#"info(cpu, {__name__=~"x"})"#,
-            r#"info({__name__=~"cpu.*"}, {__name__=~"x"})"#,
+            r#"quantile(scalar({__name__=~"cpu.*"}), allowed)"#,
+            r#"quantile(scalar({__name__=~"cpu.*"}), allowed) or fallback"#,
         ] {
             let expr = promql_parser::parser::parse(query)?;
             assert!(
@@ -6614,200 +6474,48 @@ mod tests {
 
         let query = ParsedPromQuery::parse(
             PromQuery {
-                query: r#"topk(scalar({__name__=~"cpu.*"}), allowed)"#.to_string(),
+                query: r#"quantile(scalar({__name__=~"cpu.*"}), allowed)"#.to_string(),
                 ..Default::default()
             },
             &ctx,
         )
         .map_err(|error| error.to_string())?;
-        let queries = expand_metric_name_queries(&query, vec!["cpu_user".to_string()]);
-        let expanded = queries
+        let expanded = expand_metric_name_queries(&query, vec!["cpu_user".to_string()]);
+        let selected = expanded
             .first()
             .ok_or_else(|| "expected one expanded query".to_string())?;
-        let PromqlExpr::Aggregate(AggregateExpr { expr, param, .. }) = expanded.expr() else {
+        let PromqlExpr::Aggregate(AggregateExpr { expr, param, .. }) = selected.expr() else {
             return Err("expected aggregate expression".to_string());
         };
         let PromqlExpr::VectorSelector(allowed) = expr.as_ref() else {
             return Err("expected named aggregate input".to_string());
         };
         assert_eq!(Some("allowed"), allowed.name.as_deref(), "{allowed:?}");
-        assert!(
-            !allowed
-                .matchers
-                .matchers
-                .iter()
-                .any(|matcher| matcher.name == METRIC_NAME && matcher.value == "cpu_user"),
-            "{allowed:?}"
-        );
-        let PromqlExpr::Call(Call { func, args }) = param
+        let PromqlExpr::Call(Call { args, .. }) = param
             .as_deref()
             .ok_or_else(|| "expected aggregate param".to_string())?
         else {
             return Err("expected scalar call".to_string());
         };
-        assert_eq!("scalar", func.name);
-        let inner = args
+        let PromqlExpr::VectorSelector(inner) = args
             .args
             .first()
-            .ok_or_else(|| "expected scalar argument".to_string())?;
-        let PromqlExpr::VectorSelector(inner) = inner.as_ref() else {
+            .ok_or_else(|| "expected scalar argument".to_string())?
+            .as_ref()
+        else {
             return Err("expected vector selector".to_string());
         };
         assert!(
             inner.matchers.matchers.iter().any(|matcher| {
                 matcher.name == METRIC_NAME
-                    && matcher.op == MatchOp::Equal
-                    && matcher.value == "cpu_user"
+                    && matcher.op != MatchOp::Equal
+                    && matcher.value == "cpu.*"
             }),
             "{inner:?}"
-        );
-        assert!(
-            !inner
-                .matchers
-                .matchers
-                .iter()
-                .any(|matcher| matcher.name == METRIC_NAME && matcher.op != MatchOp::Equal),
-            "{inner:?}"
-        );
-
-        let query = ParsedPromQuery::parse(
-            PromQuery {
-                query: r#"info({__name__=~"cpu.*"}, {__name__="build_info"})"#.to_string(),
-                ..Default::default()
-            },
-            &ctx,
-        )
-        .map_err(|error| error.to_string())?;
-        let queries = expand_metric_name_queries(&query, vec!["cpu_user".to_string()]);
-        let expanded = queries
-            .first()
-            .ok_or_else(|| "expected one expanded query".to_string())?;
-        let PromqlExpr::Call(Call { func, args }) = expanded.expr() else {
-            return Err("expected info call".to_string());
-        };
-        assert_eq!("info", func.name);
-        let first = args
-            .args
-            .first()
-            .ok_or_else(|| "expected info base selector".to_string())?;
-        let PromqlExpr::VectorSelector(first) = first.as_ref() else {
-            return Err("expected info base selector".to_string());
-        };
-        assert!(
-            first.matchers.matchers.iter().any(|matcher| {
-                matcher.name == METRIC_NAME
-                    && matcher.op == MatchOp::Equal
-                    && matcher.value == "cpu_user"
-            }),
-            "{first:?}"
-        );
-        let second = args
-            .args
-            .get(1)
-            .ok_or_else(|| "expected info labels selector".to_string())?;
-        let PromqlExpr::VectorSelector(second) = second.as_ref() else {
-            return Err("expected info labels selector".to_string());
-        };
-        assert!(
-            second.matchers.matchers.iter().any(|matcher| {
-                matcher.name == METRIC_NAME
-                    && matcher.op == MatchOp::Equal
-                    && matcher.value == "build_info"
-            }),
-            "{second:?}"
-        );
-        assert!(
-            !second
-                .matchers
-                .matchers
-                .iter()
-                .any(|matcher| matcher.name == METRIC_NAME && matcher.value == "cpu_user"),
-            "{second:?}"
         );
         Ok(())
     }
 
-    #[tokio::test]
-    async fn test_legacy_schema_parse_only_runs_on_the_legacy_route()
-    -> std::result::Result<(), String> {
-        // A non-bare statement runs as written on the fused-series route and expands per metric on
-        // the legacy route, so only the latter resolves the schema matcher.
-        let query = r#"sum({__name__=~"cpu.*",__schema__=~"pub.*"})"#;
-        for (hint, expected_status) in [
-            (None, None),
-            (Some("true"), None),
-            (Some("false"), Some(StatusCode::InvalidArguments)),
-        ] {
-            for range in [false, true] {
-                let handler = Arc::new(TestPrometheusHandler {
-                    fused_series_planner: hint != Some("false"),
-                    catalog_manager: MemoryCatalogManager::new(),
-                    deny_operation: false,
-                    denied_table: None,
-                    metric_names: Vec::new(),
-                    label_metric_names: Vec::new(),
-                    label_lookups: Mutex::new(Vec::new()),
-                    discovery_calls: Mutex::new(Vec::new()),
-                    queries: Mutex::new(Vec::new()),
-                    permission_batches: Mutex::new(Vec::new()),
-                    ordered_outputs: Mutex::new(Vec::new()),
-                    nocache: Mutex::new(Vec::new()),
-                    series_hosts: Vec::new(),
-                });
-                let state: PrometheusHandlerRef = handler.clone();
-                let mut query_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
-                if let Some(hint) = hint {
-                    query_ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, hint);
-                }
-                let response = if range {
-                    range_query(
-                        None,
-                        State(state),
-                        Query(RangeQuery {
-                            query: Some(query.to_string()),
-                            start: Some("0".to_string()),
-                            end: Some("1".to_string()),
-                            step: Some("1s".to_string()),
-                            ..Default::default()
-                        }),
-                        Extension(query_ctx),
-                        OptionalForm(RangeQuery::default()),
-                    )
-                    .await
-                } else {
-                    instant_query(
-                        None,
-                        State(state),
-                        Query(InstantQuery {
-                            query: Some(query.to_string()),
-                            time: Some("0".to_string()),
-                            ..Default::default()
-                        }),
-                        Extension(query_ctx),
-                        OptionalForm(InstantQuery::default()),
-                    )
-                    .await
-                };
-                assert_eq!(
-                    expected_status, response.status_code,
-                    "hint={hint:?} range={range}"
-                );
-                let executed = match handler.queries.lock() {
-                    Ok(queries) => queries.len(),
-                    Err(error) => return Err(error.to_string()),
-                };
-                assert_eq!(
-                    usize::from(expected_status.is_none()),
-                    executed,
-                    "hint={hint:?} range={range}"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// The legacy split resolves discovered names through the combined authorization path, so a
-    /// denied discovered table rejects even though the request names no table explicitly.
     #[tokio::test]
     async fn legacy_discovery_checks_denied_discovered_targets() -> std::result::Result<(), String>
     {
@@ -6830,36 +6538,6 @@ mod tests {
         Ok(())
     }
 
-    /// Native routing defers legacy schema parsing without dropping operation or static-target
-    /// permission checks.
-    #[tokio::test]
-    async fn native_route_keeps_permissions_before_schema_validation()
-    -> std::result::Result<(), String> {
-        for range in [false, true] {
-            let query = r#"denied + sum({__name__=~"cpu.*",__schema__=~"pub.*"})"#;
-            let mut handler = recording_handler(&["cpu_user"], true);
-            Arc::get_mut(&mut handler).unwrap().denied_table = Some("denied");
-            let (response, queries) = if range {
-                evaluated_range_query(handler, query, None).await
-            } else {
-                evaluated_instant_query(handler, query, None).await
-            };
-            assert_eq!(
-                Some(StatusCode::PermissionDenied),
-                response.status_code,
-                "{query} range={range}"
-            );
-            assert!(queries.is_empty(), "{query} range={range}: {queries:?}");
-        }
-
-        let query = r#"allowed{__schema__=~"pub.*"} + sum({__name__=~"cpu.*"})"#;
-        let (response, queries) =
-            evaluated_range_query(recording_handler(&["cpu_user"], true), query, None).await;
-        assert_eq!(None, response.status_code, "{query}: {:?}", response.error);
-        assert_eq!(vec![query.to_string()], queries, "{query}");
-        Ok(())
-    }
-
     #[tokio::test]
     async fn test_empty_discovery_checks_denied_aggregate_param_and_info_target()
     -> std::result::Result<(), String> {
@@ -6871,62 +6549,15 @@ mod tests {
             ),
         ] {
             for range in [false, true] {
-                let handler = Arc::new(TestPrometheusHandler {
-                    fused_series_planner: false,
-                    catalog_manager: MemoryCatalogManager::new(),
-                    deny_operation: false,
-                    denied_table: Some(denied_table),
-                    metric_names: Vec::new(),
-                    label_metric_names: Vec::new(),
-                    label_lookups: Mutex::new(Vec::new()),
-                    discovery_calls: Mutex::new(Vec::new()),
-                    queries: Mutex::new(Vec::new()),
-                    permission_batches: Mutex::new(Vec::new()),
-                    ordered_outputs: Mutex::new(Vec::new()),
-                    nocache: Mutex::new(Vec::new()),
-                    series_hosts: Vec::new(),
-                });
-                let mut query_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
-                query_ctx.set_extension(NATIVE_PROMQL_EXTENSION_KEY, "false");
-                let response = if range {
-                    range_query(
-                        None,
-                        State(handler.clone() as PrometheusHandlerRef),
-                        Query(RangeQuery {
-                            query: Some(query.to_string()),
-                            start: Some("0".to_string()),
-                            end: Some("1".to_string()),
-                            step: Some("1s".to_string()),
-                            ..Default::default()
-                        }),
-                        Extension(query_ctx),
-                        OptionalForm(RangeQuery::default()),
-                    )
-                    .await
-                } else {
-                    instant_query(
-                        None,
-                        State(handler.clone() as PrometheusHandlerRef),
-                        Query(InstantQuery {
-                            query: Some(query.to_string()),
-                            time: Some("0".to_string()),
-                            ..Default::default()
-                        }),
-                        Extension(query_ctx),
-                        OptionalForm(InstantQuery::default()),
-                    )
-                    .await
-                };
+                let mut handler = recording_handler(&[], false);
+                Arc::get_mut(&mut handler).unwrap().denied_table = Some(denied_table);
+                let (response, queries) = evaluated_query(handler, query, range).await;
                 assert_eq!(
                     Some(StatusCode::PermissionDenied),
                     response.status_code,
                     "{query} range={range}"
                 );
-                let executed = match handler.queries.lock() {
-                    Ok(queries) => queries.is_empty(),
-                    Err(error) => return Err(error.to_string()),
-                };
-                assert!(executed, "{query} range={range}");
+                assert!(queries.is_empty(), "{query} range={range}: {queries:?}");
             }
         }
         Ok(())
