@@ -34,6 +34,7 @@ use object_store::services::{GCS_SCHEME, MEMORY_SCHEME, OSS_SCHEME, S3_SCHEME};
 use object_store::{Entry, ErrorKind, Lister, ObjectStore};
 use serde::{Deserialize, Serialize};
 use snafu::{ResultExt as _, ensure};
+use store_api::ManifestVersion;
 use store_api::storage::{FileId, FileRef, FileRefsManifest, GcReport, IndexVersion, RegionId};
 use tokio::sync::{OwnedSemaphorePermit, TryAcquireError};
 use tokio_stream::StreamExt;
@@ -669,31 +670,30 @@ impl LocalGcWorker {
             region_id
         );
 
-        // The manifest snapshot is taken before the object listing, so an
-        // ingestion (for example `/v1/sst/ingest`) can commit an SST while we
-        // list. Recheck the snapshot once more without holding the manifest
-        // lock across remote deletion. An empty candidate set takes neither the
-        // lock nor the recheck.
-        let snapshot_changed = !deletable_files.is_empty()
-            && if let (Some(region), Some(snapshot)) = (&region, &manifest) {
-                let manifest_guard = region.manifest_ctx.manifest_manager.read().await;
-                manifest_guard.is_stopped()
-                    || manifest_guard.manifest().manifest_version != snapshot.manifest_version
-                    || !matches!(region.state(), RegionRoleState::Leader(_))
-            } else {
-                false
-            };
-        if !snapshot_changed
-            && !self.full_file_listing
-            && let Some(live) = &region
+        if !self.full_file_listing
+            && let (Some(live), Some(snapshot)) = (&region, &manifest)
             && deletable_files
                 .iter()
                 .any(|f| matches!(f, RemovedFile::Narthex(_)))
         {
             return self
-                .delete_narthex_batches(live, deletable_files, NARTHEX_GC_BATCH_SIZE)
+                .delete_narthex_batches(
+                    live,
+                    snapshot.manifest_version,
+                    deletable_files,
+                    NARTHEX_GC_BATCH_SIZE,
+                )
                 .await;
         }
+
+        // An ingestion can commit an SST while we list. Never hold the manifest
+        // lock across remote deletion.
+        let snapshot_changed = !deletable_files.is_empty()
+            && if let (Some(region), Some(snapshot)) = (&region, &manifest) {
+                Self::snapshot_changed(region, snapshot.manifest_version).await
+            } else {
+                false
+            };
         let delete_timer = GC_DURATION_SECONDS
             .with_label_values(&["delete_files"])
             .start_timer();
@@ -771,11 +771,19 @@ impl LocalGcWorker {
         })
     }
 
+    async fn snapshot_changed(region: &MitoRegionRef, version: ManifestVersion) -> bool {
+        let manager = region.manifest_ctx.manifest_manager.read().await;
+        manager.is_stopped()
+            || manager.manifest().manifest_version != version
+            || !matches!(region.state(), RegionRoleState::Leader(_))
+    }
+
     // Only live, manifest-tracked Narthex GC can acknowledge progress in chunks.
     // Full listings need a single extension reconciliation after the full inventory.
     async fn delete_narthex_batches(
         &self,
         region: &MitoRegionRef,
+        snapshot_version: ManifestVersion,
         files: Vec<RemovedFile>,
         batch_size: usize,
     ) -> Result<RegionGcOutcome> {
@@ -783,6 +791,16 @@ impl LocalGcWorker {
         let mut done = 0;
         let parts = NarthexParts::new();
         for batch in files.chunks(batch_size) {
+            // A later candidate may have become live during deletion or the hook.
+            // Clearing completed batches does not advance the manifest version.
+            if Self::snapshot_changed(region, snapshot_version).await {
+                return Ok(RegionGcOutcome {
+                    removed_files: files.into_iter().take(done).collect(),
+                    extension_cleanup_failed: false,
+                    snapshot_changed: true,
+                    completed: false,
+                });
+            }
             let start = std::time::Instant::now();
             let timer = GC_DURATION_SECONDS
                 .with_label_values(&["delete_files"])
