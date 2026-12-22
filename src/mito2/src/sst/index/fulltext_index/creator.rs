@@ -592,344 +592,269 @@ mod tests {
     use crate::read::{Batch, BatchColumn};
     use crate::sst::file::{RegionFileId, RegionIndexId};
     use crate::sst::index::fulltext_index::applier::FulltextIndexApplier;
-    use crate::sst::index::fulltext_index::applier::builder::{
-        FulltextQuery, FulltextRequest, FulltextTerm,
-    };
+    use crate::sst::index::fulltext_index::applier::builder::{FulltextRequest, FulltextTerm};
     use crate::sst::index::puffin_manager::PuffinManagerFactory;
 
     #[tokio::test]
     async fn test_json_fulltext_build_and_prune_both_formats() {
-        for backend in [FulltextBackend::Bloom, FulltextBackend::Tantivy] {
-            for flat in [false, true] {
-                let (dir, factory) =
-                    PuffinManagerFactory::new_for_test_async("json_fulltext").await;
-                let options = FulltextOptions::new(
-                    true,
-                    FulltextAnalyzer::English,
+        for flat in [false, true] {
+            let (dir, factory) = PuffinManagerFactory::new_for_test_async("json_fulltext").await;
+            let options = FulltextOptions::new(
+                true,
+                FulltextAnalyzer::English,
+                false,
+                FulltextBackend::Bloom,
+                1,
+                0.01,
+            )
+            .unwrap();
+            let hints = ["message", "other/\".field"].map(|name| JsonTypeHint {
+                path: vec![name.into()],
+                data_type: ConcreteDataType::string_datatype(),
+                inverted_index: false,
+                skipping_index: None,
+                fulltext_index: Some(options.clone()),
+            });
+            let mut column = ColumnSchema::new(
+                "attrs",
+                ConcreteDataType::json2(JsonNativeType::Object(JsonObjectType::new())),
+                true,
+            );
+            column.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+                JsonSettings::try_new(hints.to_vec(), Some(0)).unwrap(),
+            ))));
+            let mut builder = RegionMetadataBuilder::new(RegionId::new(1, 2));
+            builder.push_column_metadata(ColumnMetadata {
+                column_schema: column,
+                semantic_type: SemanticType::Field,
+                column_id: 1,
+            });
+            builder.push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
                     false,
-                    backend.clone(),
-                    1,
-                    0.01,
+                ),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 2,
+            });
+            let metadata = Arc::new(builder.build().unwrap());
+            let file_id = FileId::random();
+            let manager = new_intm_mgr(dir.path().to_string_lossy()).await;
+            let mut creator = FulltextIndexer::new(
+                &metadata.region_id,
+                &file_id,
+                &manager,
+                &metadata,
+                false,
+                1024,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let messages: ArrayRef = Arc::new(StringArray::from(vec![
+                Some("alpha"),
+                None,
+                Some("beta"),
+                Some("alpha"),
+            ]));
+            let other: ArrayRef = Arc::new(StringArray::from(vec![
+                Some("beta"),
+                None,
+                Some("alpha"),
+                Some(""),
+            ]));
+            let root: ArrayRef = Arc::new(StructArray::new(
+                vec![
+                    Field::new("message", messages.data_type().clone(), true),
+                    Field::new("other/\".field", other.data_type().clone(), true),
+                ]
+                .into(),
+                vec![messages, other],
+                Some(NullBuffer::from(vec![true, false, true, true])),
+            ));
+            for start in [0, 2] {
+                let array = root.slice(start, 2);
+                if flat {
+                    let batch = RecordBatch::try_new(
+                        Arc::new(Schema::new(vec![Field::new(
+                            "attrs",
+                            array.data_type().clone(),
+                            true,
+                        )])),
+                        vec![array],
+                    )
+                    .unwrap();
+                    creator.update_flat(&batch).await.unwrap();
+                } else {
+                    let mut batch = Batch::new(
+                        vec![],
+                        Arc::new(UInt64Vector::from_vec(vec![0, 1])),
+                        Arc::new(UInt64Vector::from_vec(vec![0, 0])),
+                        Arc::new(UInt8Vector::from_vec(vec![1, 1])),
+                        vec![BatchColumn {
+                            column_id: 1,
+                            data: Helper::try_into_vector(array).unwrap(),
+                        }],
+                    )
+                    .unwrap();
+                    creator.update(&mut batch).await.unwrap();
+                }
+            }
+            assert_eq!(creator.indexed_targets().count(), hints.len());
+            assert!(
+                creator
+                    .indexed_targets()
+                    .all(|target| matches!(target, IndexTarget::JsonPath(_)))
+            );
+            let bloom_targets: BTreeSet<_> = creator.bloom_indexed_targets().collect();
+            assert_eq!(bloom_targets, creator.indexed_targets().collect());
+            let store = mock_object_store();
+            let puffin = factory.build(
+                store.clone(),
+                RegionFilePathFactory::new("json_test".into(), PathType::Bare),
+            );
+            let index_id = RegionIndexId::new(RegionFileId::new(metadata.region_id, file_id), 0);
+            let mut writer = puffin.writer(&index_id).await.unwrap();
+            let (rows, bytes) = creator.finish(&mut writer).await.unwrap();
+            assert_eq!(rows, 4);
+            assert!(bytes > 0);
+            writer.finish().await.unwrap();
+            let cache = Arc::new(
+                crate::cache::index::bloom_filter_index::BloomFilterIndexCache::new(
+                    1024 * 1024,
+                    1024 * 1024,
+                    1024,
+                ),
+            );
+            for (path, term, expected) in [
+                ("message", "alpha", vec![0, 3]),
+                ("other/\".field", "alpha", vec![2]),
+                ("message", "hidden", vec![]),
+                ("message", "absent", vec![]),
+            ] {
+                let target = IndexTarget::new_json_path(1, vec![path.into()]).unwrap();
+                let request = FulltextRequest {
+                    terms: vec![FulltextTerm {
+                        col_lowered: false,
+                        term: term.into(),
+                    }],
+                    ..Default::default()
+                };
+                let applier = FulltextIndexApplier::new(
+                    "json_test".into(),
+                    PathType::Bare,
+                    store.clone(),
+                    BTreeMap::from([
+                        (target, request.clone()),
+                        (
+                            IndexTarget::new_json_path(1, vec!["missing".into()]).unwrap(),
+                            request,
+                        ),
+                    ]),
+                    factory.clone(),
+                    &metadata,
                 )
-                .unwrap();
-                let hints = ["message", "other/\".field"].map(|name| JsonTypeHint {
-                    path: vec![name.into()],
-                    data_type: ConcreteDataType::string_datatype(),
-                    inverted_index: false,
-                    skipping_index: None,
-                    fulltext_index: Some(options.clone()),
-                });
-                let mut column = ColumnSchema::new(
-                    "attrs",
-                    ConcreteDataType::json2(JsonNativeType::Object(JsonObjectType::new())),
-                    true,
-                );
-                column.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
-                    JsonSettings::try_new(hints.to_vec(), Some(0)).unwrap(),
-                ))));
-                let mut builder = RegionMetadataBuilder::new(RegionId::new(1, 2));
-                builder.push_column_metadata(ColumnMetadata {
-                    column_schema: column,
-                    semantic_type: SemanticType::Field,
-                    column_id: 1,
-                });
-                builder.push_column_metadata(ColumnMetadata {
-                    column_schema: ColumnSchema::new(
-                        "ts",
-                        ConcreteDataType::timestamp_millisecond_datatype(),
+                .with_bloom_filter_cache(Some(cache.clone()));
+                let requests = applier.compatible_requests_for_sst(&metadata).unwrap();
+                assert_eq!(requests.len(), 1);
+                for (changed_options, footer_compatible) in [
+                    (
+                        FulltextOptions {
+                            analyzer: FulltextAnalyzer::Chinese,
+                            ..options.clone()
+                        },
+                        true,
+                    ),
+                    (
+                        FulltextOptions {
+                            case_sensitive: true,
+                            ..options.clone()
+                        },
                         false,
                     ),
-                    semantic_type: SemanticType::Timestamp,
-                    column_id: 2,
-                });
-                let metadata = Arc::new(builder.build().unwrap());
-                let file_id = FileId::random();
-                let manager = new_intm_mgr(dir.path().to_string_lossy()).await;
-                let mut creator = FulltextIndexer::new(
-                    &metadata.region_id,
-                    &file_id,
-                    &manager,
-                    &metadata,
-                    false,
-                    1024,
-                )
-                .await
-                .unwrap()
-                .unwrap();
-                let messages: ArrayRef = Arc::new(StringArray::from(vec![
-                    Some("alpha"),
-                    None,
-                    Some("beta"),
-                    Some("alpha"),
-                ]));
-                let other: ArrayRef = Arc::new(StringArray::from(vec![
-                    Some("beta"),
-                    None,
-                    Some("alpha"),
-                    Some(""),
-                ]));
-                let root: ArrayRef = Arc::new(StructArray::new(
-                    vec![
-                        Field::new("message", messages.data_type().clone(), true),
-                        Field::new("other/\".field", other.data_type().clone(), true),
-                    ]
-                    .into(),
-                    vec![messages, other],
-                    Some(NullBuffer::from(vec![true, false, true, true])),
-                ));
-                for start in [0, 2] {
-                    let array = root.slice(start, 2);
-                    if flat {
-                        let batch = RecordBatch::try_new(
-                            Arc::new(Schema::new(vec![Field::new(
-                                "attrs",
-                                array.data_type().clone(),
-                                true,
-                            )])),
-                            vec![array],
-                        )
-                        .unwrap();
-                        creator.update_flat(&batch).await.unwrap();
-                    } else {
-                        let mut batch = Batch::new(
-                            vec![],
-                            Arc::new(UInt64Vector::from_vec(vec![0, 1])),
-                            Arc::new(UInt64Vector::from_vec(vec![0, 0])),
-                            Arc::new(UInt8Vector::from_vec(vec![1, 1])),
-                            vec![BatchColumn {
-                                column_id: 1,
-                                data: Helper::try_into_vector(array).unwrap(),
-                            }],
-                        )
-                        .unwrap();
-                        creator.update(&mut batch).await.unwrap();
-                    }
-                }
-                assert_eq!(creator.indexed_targets().count(), hints.len());
-                assert!(
-                    creator
-                        .indexed_targets()
-                        .all(|target| matches!(target, IndexTarget::JsonPath(_)))
-                );
-                let bloom_targets: BTreeSet<_> = creator.bloom_indexed_targets().collect();
-                if backend == FulltextBackend::Bloom {
-                    assert_eq!(bloom_targets, creator.indexed_targets().collect());
-                } else {
-                    assert!(bloom_targets.is_empty());
-                }
-                let store = mock_object_store();
-                let puffin = factory.build(
-                    store.clone(),
-                    RegionFilePathFactory::new("json_test".into(), PathType::Bare),
-                );
-                let index_id =
-                    RegionIndexId::new(RegionFileId::new(metadata.region_id, file_id), 0);
-                let mut writer = puffin.writer(&index_id).await.unwrap();
-                let (rows, bytes) = creator.finish(&mut writer).await.unwrap();
-                assert_eq!(rows, 4);
-                assert!(bytes > 0);
-                writer.finish().await.unwrap();
-                let cache = Arc::new(
-                    crate::cache::index::bloom_filter_index::BloomFilterIndexCache::new(
-                        1024 * 1024,
-                        1024 * 1024,
-                        1024,
+                    (
+                        FulltextOptions {
+                            backend: FulltextBackend::Tantivy,
+                            ..options.clone()
+                        },
+                        false,
                     ),
-                );
-                for (path, term, expected) in [
-                    ("message", "alpha", vec![0, 3]),
-                    ("other/\".field", "alpha", vec![2]),
-                    ("message", "hidden", vec![]),
-                    ("message", "absent", vec![]),
                 ] {
-                    let target = IndexTarget::new_json_path(1, vec![path.into()]).unwrap();
-                    let request = match backend {
-                        FulltextBackend::Tantivy => FulltextRequest {
-                            queries: vec![FulltextQuery(term.into())],
-                            ..Default::default()
-                        },
-                        FulltextBackend::Bloom => FulltextRequest {
-                            terms: vec![FulltextTerm {
-                                col_lowered: false,
-                                term: term.into(),
-                            }],
-                            ..Default::default()
-                        },
-                    };
-                    let applier = FulltextIndexApplier::new(
-                        "json_test".into(),
-                        PathType::Bare,
-                        store.clone(),
-                        BTreeMap::from([
-                            (target, request.clone()),
-                            (
-                                IndexTarget::new_json_path(1, vec!["missing".into()]).unwrap(),
-                                request,
-                            ),
-                        ]),
-                        factory.clone(),
-                        &metadata,
-                    )
-                    .with_bloom_filter_cache(Some(cache.clone()));
-                    let requests = applier.compatible_requests_for_sst(&metadata).unwrap();
-                    assert_eq!(requests.len(), 1);
-                    let other_backend = match backend {
-                        FulltextBackend::Bloom => FulltextBackend::Tantivy,
-                        FulltextBackend::Tantivy => FulltextBackend::Bloom,
-                    };
-                    for (changed_options, footer_compatible) in [
-                        (
-                            FulltextOptions {
-                                analyzer: FulltextAnalyzer::Chinese,
-                                ..options.clone()
-                            },
-                            backend == FulltextBackend::Bloom,
-                        ),
-                        (
-                            FulltextOptions {
-                                case_sensitive: true,
-                                ..options.clone()
-                            },
-                            false,
-                        ),
-                        (
-                            FulltextOptions {
-                                backend: other_backend,
-                                ..options.clone()
-                            },
-                            false,
-                        ),
-                    ] {
-                        let mut changed_hints = hints.to_vec();
-                        for hint in &mut changed_hints {
-                            hint.fulltext_index = Some(changed_options.clone());
-                        }
-                        let mut changed = (*metadata).clone();
-                        changed.column_metadatas[0]
-                            .column_schema
-                            .with_extension_type(&Json2ExtensionType::new(Arc::new(
-                                JsonMetadata::new(
-                                    JsonSettings::try_new(changed_hints, Some(0)).unwrap(),
-                                ),
-                            )));
-                        if backend == FulltextBackend::Tantivy && changed_options.backend == backend
-                        {
-                            // The footer and query agree, but the replacement blob uses
-                            // a different analyzer or case sensitivity. Skip row pruning.
-                            let changed_applier = FulltextIndexApplier::new(
-                                "json_test".into(),
-                                PathType::Bare,
-                                store.clone(),
-                                requests.as_ref().clone(),
-                                factory.clone(),
-                                &changed,
-                            );
-                            let compatible = changed_applier
-                                .compatible_requests_for_sst(&changed)
-                                .unwrap();
-                            assert!(
-                                changed_applier
-                                    .apply_fine(index_id, None, &compatible, None, None)
-                                    .await
-                                    .unwrap()
-                                    .is_none()
-                            );
-                        }
-                        assert_eq!(
-                            applier.compatible_requests_for_sst(&changed).is_some(),
-                            footer_compatible,
-                        );
+                    let mut changed_hints = hints.to_vec();
+                    for hint in &mut changed_hints {
+                        hint.fulltext_index = Some(changed_options.clone());
                     }
-                    assert!(
-                        applier
-                            .compatible_requests_for_sst(&mock_region_metadata(backend.clone()))
-                            .is_none()
+                    let mut changed = (*metadata).clone();
+                    changed.column_metadatas[0]
+                        .column_schema
+                        .with_extension_type(&Json2ExtensionType::new(Arc::new(
+                            JsonMetadata::new(
+                                JsonSettings::try_new(changed_hints, Some(0)).unwrap(),
+                            ),
+                        )));
+                    assert_eq!(
+                        applier.compatible_requests_for_sst(&changed).is_some(),
+                        footer_compatible,
                     );
-                    for _ in 0..2 {
-                        let dyn_predicate = table::predicate::Predicate::with_dyn_filters(
-                            vec![],
-                            vec![Arc::new(
+                }
+                assert!(
+                    applier
+                        .compatible_requests_for_sst(&mock_region_metadata(FulltextBackend::Bloom))
+                        .is_none()
+                );
+                for _ in 0..2 {
+                    let dyn_predicate = table::predicate::Predicate::with_dyn_filters(
+                        vec![],
+                        vec![Arc::new(
                             datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr::new(
-                                vec![], datafusion::physical_plan::expressions::lit(true),
+                                vec![],
+                                datafusion::physical_plan::expressions::lit(true),
                             ),
                         )],
-                        );
-                        let declined = crate::metrics::DYNAMIC_INDEX_FILTER_TOTAL
+                    );
+                    let declined = crate::metrics::DYNAMIC_INDEX_FILTER_TOTAL
+                        .with_label_values(&["fulltext", "declined"])
+                        .get();
+                    let ranges = applier
+                        .apply_coarse(
+                            index_id,
+                            None,
+                            [(4, true)].into_iter(),
+                            &requests,
+                            None,
+                            None,
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let with_dynamic = applier
+                        .apply_coarse(
+                            index_id,
+                            None,
+                            [(4, true)].into_iter(),
+                            &requests,
+                            Some(&dyn_predicate),
+                            None,
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(ranges, with_dynamic);
+                    assert!(
+                        crate::metrics::DYNAMIC_INDEX_FILTER_TOTAL
                             .with_label_values(&["fulltext", "declined"])
-                            .get();
-                        match backend {
-                            FulltextBackend::Tantivy => {
-                                let rows = applier
-                                    .apply_fine(index_id, None, &requests, None, None)
-                                    .await
-                                    .unwrap()
-                                    .unwrap();
-                                let with_dynamic = applier
-                                    .apply_fine(
-                                        index_id,
-                                        None,
-                                        &requests,
-                                        Some(&dyn_predicate),
-                                        None,
-                                    )
-                                    .await
-                                    .unwrap()
-                                    .unwrap();
-                                assert_eq!(rows, with_dynamic);
-                                assert!(
-                                    crate::metrics::DYNAMIC_INDEX_FILTER_TOTAL
-                                        .with_label_values(&["fulltext", "declined"])
-                                        .get()
-                                        > declined
-                                );
-                                assert_eq!(
-                                    rows.into_iter().collect::<Vec<_>>(),
-                                    expected.iter().map(|v| *v as RowId).collect::<Vec<_>>()
-                                );
-                            }
-                            FulltextBackend::Bloom => {
-                                let ranges = applier
-                                    .apply_coarse(
-                                        index_id,
-                                        None,
-                                        [(4, true)].into_iter(),
-                                        &requests,
-                                        None,
-                                        None,
-                                    )
-                                    .await
-                                    .unwrap()
-                                    .unwrap();
-                                let with_dynamic = applier
-                                    .apply_coarse(
-                                        index_id,
-                                        None,
-                                        [(4, true)].into_iter(),
-                                        &requests,
-                                        Some(&dyn_predicate),
-                                        None,
-                                    )
-                                    .await
-                                    .unwrap()
-                                    .unwrap();
-                                assert_eq!(ranges, with_dynamic);
-                                assert!(
-                                    crate::metrics::DYNAMIC_INDEX_FILTER_TOTAL
-                                        .with_label_values(&["fulltext", "declined"])
-                                        .get()
-                                        > declined
-                                );
-                                let rows: Vec<_> = ranges[0].1.iter().cloned().flatten().collect();
-                                // A Bloom filter may retain extra rows, but must retain every match.
-                                assert!(expected.iter().all(|row| rows.contains(row)));
-                                if expected.is_empty() {
-                                    assert!(
-                                        rows.len() < 4,
-                                        "path={path}, term={term}, flat={flat}, rows={rows:?}"
-                                    );
-                                }
-                            }
-                        }
+                            .get()
+                            > declined
+                    );
+                    let rows: Vec<_> = ranges[0].1.iter().cloned().flatten().collect();
+                    // A Bloom filter may retain extra rows, but must retain every match.
+                    assert!(expected.iter().all(|row| rows.contains(row)));
+                    if expected.is_empty() {
+                        assert!(
+                            rows.len() < 4,
+                            "path={path}, term={term}, flat={flat}, rows={rows:?}"
+                        );
                     }
                 }
             }
@@ -1072,24 +997,16 @@ mod tests {
         .unwrap()
     }
 
-    /// Applier factory that can handle both queries and terms.
-    ///
-    /// It builds a fulltext index with the given data rows, and returns a function
-    /// that can handle both queries and terms in a single request.
-    ///
-    /// The function takes two parameters:
-    /// - `queries`: A list of (ColumnId, query_string) pairs for fulltext queries
-    /// - `terms`: A list of (ColumnId, [(bool, String)]) for fulltext terms, where bool indicates if term is lowercased
+    /// Builds a Bloom fulltext index over `rows` and returns a function that applies
+    /// `(column, [(col_lowered, term)])` requests to it, one row per row group.
     async fn build_fulltext_applier_factory(
         prefix: &str,
-        backend: FulltextBackend,
         rows: &[(
             Option<&str>, // text_english_case_sensitive
             Option<&str>, // text_english_case_insensitive
             Option<&str>, // text_chinese
         )],
     ) -> impl Fn(
-        Vec<(ColumnId, &str)>,
         Vec<(ColumnId, Vec<(bool, &str)>)>,
         Option<BitVec>,
     ) -> BoxFuture<'static, Option<BTreeSet<RowId>>> {
@@ -1097,7 +1014,7 @@ mod tests {
         let table_dir = "table0".to_string();
         let sst_file_id = FileId::random();
         let object_store = mock_object_store();
-        let region_metadata = mock_region_metadata(backend.clone());
+        let region_metadata = mock_region_metadata(FulltextBackend::Bloom);
         let intm_mgr = new_intm_mgr(d.path().to_string_lossy()).await;
 
         let mut indexer = FulltextIndexer::new(
@@ -1125,24 +1042,13 @@ mod tests {
         let _ = indexer.finish(&mut writer).await.unwrap();
         writer.finish().await.unwrap();
 
-        move |queries: Vec<(ColumnId, &str)>,
-              terms_requests: Vec<(ColumnId, Vec<(bool, &str)>)>,
-              coarse_mask: Option<BitVec>| {
+        move |terms_requests: Vec<(ColumnId, Vec<(bool, &str)>)>, coarse_mask: Option<BitVec>| {
             let _d = &d;
             let table_dir = table_dir.clone();
             let object_store = object_store.clone();
             let factory = factory.clone();
 
             let mut requests: BTreeMap<IndexTarget, FulltextRequest> = BTreeMap::new();
-
-            // Add queries
-            for (column_id, query) in queries {
-                requests
-                    .entry(IndexTarget::ColumnId(column_id))
-                    .or_default()
-                    .queries
-                    .push(FulltextQuery(query.to_string()));
-            }
 
             // Add terms
             for (column_id, terms) in terms_requests {
@@ -1173,29 +1079,20 @@ mod tests {
             let requests = applier
                 .compatible_requests_for_sst(&region_metadata)
                 .unwrap();
-            let backend = backend.clone();
             async move {
-                match backend {
-                    FulltextBackend::Tantivy => applier
-                        .apply_fine(index_id, None, &requests, None, None)
-                        .await
-                        .unwrap(),
-                    FulltextBackend::Bloom => {
-                        let coarse_mask = coarse_mask.unwrap_or_default();
-                        let row_groups = (0..coarse_mask.len()).map(|i| (1, coarse_mask[i]));
-                        // row group id == row id
-                        let resp = applier
-                            .apply_coarse(index_id, None, row_groups, &requests, None, None)
-                            .await
-                            .unwrap();
-                        resp.map(|r| {
-                            r.into_iter()
-                                .filter(|(_, ranges)| !ranges.is_empty())
-                                .map(|(row_group_id, _)| row_group_id as RowId)
-                                .collect()
-                        })
-                    }
-                }
+                let coarse_mask = coarse_mask.unwrap_or_default();
+                let row_groups = (0..coarse_mask.len()).map(|i| (1, coarse_mask[i]));
+                // row group id == row id
+                let resp = applier
+                    .apply_coarse(index_id, None, row_groups, &requests, None, None)
+                    .await
+                    .unwrap();
+                resp.map(|r| {
+                    r.into_iter()
+                        .filter(|(_, ranges)| !ranges.is_empty())
+                        .map(|(row_group_id, _)| row_group_id as RowId)
+                        .collect()
+                })
             }
             .boxed()
         }
@@ -1245,41 +1142,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_fulltext_index_basic_case_sensitive_tantivy() {
-        let applier_factory = build_fulltext_applier_factory(
-            "test_fulltext_index_basic_case_sensitive_tantivy_",
-            FulltextBackend::Tantivy,
-            &[
-                (Some("hello"), None, None),
-                (Some("world"), None, None),
-                (None, None, None),
-                (Some("Hello, World"), None, None),
-            ],
-        )
-        .await;
-
-        let row_ids = applier_factory(vec![(1, "hello")], vec![], None).await;
-        assert_eq!(row_ids, Some(rows([0])));
-
-        let row_ids = applier_factory(vec![(1, "world")], vec![], None).await;
-        assert_eq!(row_ids, Some(rows([1])));
-
-        let row_ids = applier_factory(vec![(1, "Hello")], vec![], None).await;
-        assert_eq!(row_ids, Some(rows([3])));
-
-        let row_ids = applier_factory(vec![(1, "World")], vec![], None).await;
-        assert_eq!(row_ids, Some(rows([3])));
-
-        // Terms are left to the bloom backend.
-        let row_ids = applier_factory(vec![], vec![(1, vec![(false, "hello")])], None).await;
-        assert_eq!(row_ids, None);
-    }
-
-    #[tokio::test]
     async fn test_fulltext_index_basic_case_sensitive_bloom() {
         let applier_factory = build_fulltext_applier_factory(
             "test_fulltext_index_basic_case_sensitive_bloom_",
-            FulltextBackend::Bloom,
             &[
                 (Some("hello"), None, None),
                 (Some("world"), None, None),
@@ -1290,7 +1155,6 @@ mod tests {
         .await;
 
         let row_ids = applier_factory(
-            vec![],
             vec![(1, vec![(false, "hello")])],
             Some(BitVec::from_slice(&[0b1111])),
         )
@@ -1298,7 +1162,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([0])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(1, vec![(false, "hello")])],
             Some(BitVec::from_slice(&[0b1110])), // row 0 is filtered out
         )
@@ -1306,7 +1169,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(1, vec![(true, "hello")])],
             Some(BitVec::from_slice(&[0b1111])),
         )
@@ -1314,7 +1176,6 @@ mod tests {
         assert_eq!(row_ids, None);
 
         let row_ids = applier_factory(
-            vec![],
             vec![(1, vec![(false, "world")])],
             Some(BitVec::from_slice(&[0b1111])),
         )
@@ -1322,7 +1183,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([1])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(1, vec![(false, "world")])],
             Some(BitVec::from_slice(&[0b1101])), // row 1 is filtered out
         )
@@ -1330,7 +1190,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(1, vec![(true, "world")])],
             Some(BitVec::from_slice(&[0b1111])),
         )
@@ -1338,7 +1197,6 @@ mod tests {
         assert_eq!(row_ids, None);
 
         let row_ids = applier_factory(
-            vec![],
             vec![(1, vec![(false, "Hello")])],
             Some(BitVec::from_slice(&[0b1111])),
         )
@@ -1346,7 +1204,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([3])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(1, vec![(false, "Hello")])],
             Some(BitVec::from_slice(&[0b0111])), // row 3 is filtered out
         )
@@ -1354,7 +1211,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(1, vec![(true, "Hello")])],
             Some(BitVec::from_slice(&[0b1111])),
         )
@@ -1362,7 +1218,6 @@ mod tests {
         assert_eq!(row_ids, None);
 
         let row_ids = applier_factory(
-            vec![],
             vec![(1, vec![(false, "Hello, World")])],
             Some(BitVec::from_slice(&[0b1111])),
         )
@@ -1370,7 +1225,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([3])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(1, vec![(false, "Hello, World")])],
             Some(BitVec::from_slice(&[0b0111])), // row 3 is filtered out
         )
@@ -1378,7 +1232,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(1, vec![(true, "Hello, World")])],
             Some(BitVec::from_slice(&[0b1111])),
         )
@@ -1387,37 +1240,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_fulltext_index_basic_case_insensitive_tantivy() {
-        let applier_factory = build_fulltext_applier_factory(
-            "test_fulltext_index_basic_case_insensitive_tantivy_",
-            FulltextBackend::Tantivy,
-            &[
-                (None, Some("hello"), None),
-                (None, None, None),
-                (None, Some("world"), None),
-                (None, Some("Hello, World"), None),
-            ],
-        )
-        .await;
-
-        let row_ids = applier_factory(vec![(2, "hello")], vec![], None).await;
-        assert_eq!(row_ids, Some(rows([0, 3])));
-
-        let row_ids = applier_factory(vec![(2, "world")], vec![], None).await;
-        assert_eq!(row_ids, Some(rows([2, 3])));
-
-        let row_ids = applier_factory(vec![(2, "Hello")], vec![], None).await;
-        assert_eq!(row_ids, Some(rows([0, 3])));
-
-        let row_ids = applier_factory(vec![(2, "World")], vec![], None).await;
-        assert_eq!(row_ids, Some(rows([2, 3])));
-    }
-
-    #[tokio::test]
     async fn test_fulltext_index_basic_case_insensitive_bloom() {
         let applier_factory = build_fulltext_applier_factory(
             "test_fulltext_index_basic_case_insensitive_bloom_",
-            FulltextBackend::Bloom,
             &[
                 (None, Some("hello"), None),
                 (None, None, None),
@@ -1428,7 +1253,6 @@ mod tests {
         .await;
 
         let row_ids = applier_factory(
-            vec![],
             vec![(2, vec![(false, "hello")])],
             Some(BitVec::from_slice(&[0b1111])),
         )
@@ -1436,7 +1260,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([0, 3])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(2, vec![(false, "hello")])],
             Some(BitVec::from_slice(&[0b1110])), // row 0 is filtered out
         )
@@ -1444,7 +1267,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([3])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(2, vec![(false, "world")])],
             Some(BitVec::from_slice(&[0b1111])),
         )
@@ -1452,7 +1274,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([2, 3])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(2, vec![(false, "world")])],
             Some(BitVec::from_slice(&[0b1011])), // row 2 is filtered out
         )
@@ -1460,7 +1281,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([3])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(2, vec![(false, "Hello")])],
             Some(BitVec::from_slice(&[0b1111])),
         )
@@ -1468,7 +1288,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([0, 3])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(2, vec![(false, "Hello")])],
             Some(BitVec::from_slice(&[0b0111])), // row 3 is filtered out
         )
@@ -1476,7 +1295,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([0])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(2, vec![(false, "World")])],
             Some(BitVec::from_slice(&[0b1111])),
         )
@@ -1484,7 +1302,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([2, 3])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(2, vec![(false, "World")])],
             Some(BitVec::from_slice(&[0b0111])), // row 3 is filtered out
         )
@@ -1492,7 +1309,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([2])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(2, vec![(true, "hello")])],
             Some(BitVec::from_slice(&[0b1111])),
         )
@@ -1501,31 +1317,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_fulltext_index_basic_chinese_tantivy() {
-        let applier_factory = build_fulltext_applier_factory(
-            "test_fulltext_index_basic_chinese_tantivy_",
-            FulltextBackend::Tantivy,
-            &[
-                (None, None, Some("你好")),
-                (None, None, None),
-                (None, None, Some("世界")),
-                (None, None, Some("你好，世界")),
-            ],
-        )
-        .await;
-
-        let row_ids = applier_factory(vec![(3, "你好")], vec![], None).await;
-        assert_eq!(row_ids, Some(rows([0, 3])));
-
-        let row_ids = applier_factory(vec![(3, "世界")], vec![], None).await;
-        assert_eq!(row_ids, Some(rows([2, 3])));
-    }
-
-    #[tokio::test]
     async fn test_fulltext_index_basic_chinese_bloom() {
         let applier_factory = build_fulltext_applier_factory(
             "test_fulltext_index_basic_chinese_bloom_",
-            FulltextBackend::Bloom,
             &[
                 (None, None, Some("你好")),
                 (None, None, None),
@@ -1536,7 +1330,6 @@ mod tests {
         .await;
 
         let row_ids = applier_factory(
-            vec![],
             vec![(3, vec![(false, "你好")])],
             Some(BitVec::from_slice(&[0b1111])),
         )
@@ -1544,7 +1337,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([0, 3])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(3, vec![(false, "你好")])],
             Some(BitVec::from_slice(&[0b1110])), // row 0 is filtered out
         )
@@ -1552,7 +1344,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([3])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(3, vec![(false, "世界")])],
             Some(BitVec::from_slice(&[0b1111])),
         )
@@ -1560,7 +1351,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([2, 3])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(3, vec![(false, "世界")])],
             Some(BitVec::from_slice(&[0b1011])), // row 2 is filtered out
         )
@@ -1572,7 +1362,6 @@ mod tests {
     async fn test_fulltext_index_multi_terms_case_sensitive_bloom() {
         let applier_factory = build_fulltext_applier_factory(
             "test_fulltext_index_multi_terms_case_sensitive_bloom_",
-            FulltextBackend::Bloom,
             &[
                 (Some("Hello"), None, None),
                 (Some("World"), None, None),
@@ -1583,7 +1372,6 @@ mod tests {
         .await;
 
         let row_ids = applier_factory(
-            vec![],
             vec![(1, vec![(false, "hello"), (false, "world")])],
             Some(BitVec::from_slice(&[0b1111])),
         )
@@ -1591,7 +1379,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(1, vec![(false, "Hello"), (false, "World")])],
             Some(BitVec::from_slice(&[0b1111])),
         )
@@ -1599,7 +1386,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([3])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(1, vec![(true, "Hello"), (false, "World")])],
             Some(BitVec::from_slice(&[0b1111])),
         )
@@ -1607,7 +1393,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([1, 3])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(1, vec![(false, "Hello"), (true, "World")])],
             Some(BitVec::from_slice(&[0b1111])),
         )
@@ -1615,7 +1400,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([0, 3])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(1, vec![(true, "Hello"), (true, "World")])],
             Some(BitVec::from_slice(&[0b1111])),
         )
@@ -1627,7 +1411,6 @@ mod tests {
     async fn test_fulltext_index_multi_terms_case_insensitive_bloom() {
         let applier_factory = build_fulltext_applier_factory(
             "test_fulltext_index_multi_terms_case_insensitive_bloom_",
-            FulltextBackend::Bloom,
             &[
                 (None, Some("hello"), None),
                 (None, None, None),
@@ -1638,7 +1421,6 @@ mod tests {
         .await;
 
         let row_ids = applier_factory(
-            vec![],
             vec![(2, vec![(false, "hello"), (false, "world")])],
             Some(BitVec::from_slice(&[0b1111])),
         )
@@ -1646,7 +1428,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([3])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(2, vec![(true, "hello"), (false, "world")])],
             Some(BitVec::from_slice(&[0b1111])),
         )
@@ -1654,7 +1435,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([3])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(2, vec![(false, "hello"), (true, "world")])],
             Some(BitVec::from_slice(&[0b1111])),
         )
@@ -1662,7 +1442,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([3])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(2, vec![(true, "hello"), (true, "world")])],
             Some(BitVec::from_slice(&[0b1111])),
         )
@@ -1671,35 +1450,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_fulltext_index_multi_columns_tantivy() {
-        let applier_factory = build_fulltext_applier_factory(
-            "test_fulltext_index_multi_columns_tantivy_",
-            FulltextBackend::Tantivy,
-            &[
-                (Some("Hello"), None, Some("你好")),
-                (Some("World"), Some("world"), None),
-                (None, Some("World"), Some("世界")),
-                (
-                    Some("Hello, World"),
-                    Some("Hello, World"),
-                    Some("你好，世界"),
-                ),
-            ],
-        )
-        .await;
-
-        let row_ids = applier_factory(vec![(1, "Hello"), (3, "你好")], vec![], None).await;
-        assert_eq!(row_ids, Some(rows([0, 3])));
-
-        let row_ids = applier_factory(vec![(1, "World"), (2, "World")], vec![], None).await;
-        assert_eq!(row_ids, Some(rows([1, 3])));
-    }
-
-    #[tokio::test]
     async fn test_fulltext_index_multi_columns_bloom() {
         let applier_factory = build_fulltext_applier_factory(
             "test_fulltext_index_multi_columns_bloom_",
-            FulltextBackend::Bloom,
             &[
                 (Some("Hello"), None, Some("你好")),
                 (Some("World"), Some("world"), None),
@@ -1714,7 +1467,6 @@ mod tests {
         .await;
 
         let row_ids = applier_factory(
-            vec![],
             vec![
                 (1, vec![(false, "Hello")]),
                 (2, vec![(false, "world")]),
@@ -1726,7 +1478,6 @@ mod tests {
         assert_eq!(row_ids, Some(rows([3])));
 
         let row_ids = applier_factory(
-            vec![],
             vec![(1, vec![(false, "World")]), (2, vec![(false, "World")])],
             Some(BitVec::from_slice(&[0b1111])),
         )

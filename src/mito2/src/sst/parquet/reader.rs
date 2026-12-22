@@ -1006,20 +1006,6 @@ impl ParquetReaderBuilder {
             return output;
         }
 
-        let fulltext_filtered = self
-            .prune_row_groups_by_fulltext_index(
-                read_format.metadata(),
-                row_group_size,
-                num_row_groups,
-                &mut output,
-                metrics,
-                skip_fields,
-            )
-            .await;
-        if output.is_empty() {
-            return output;
-        }
-
         self.prune_row_groups_by_inverted_index(
             read_format,
             row_group_size,
@@ -1058,96 +1044,16 @@ impl ParquetReaderBuilder {
             return output;
         }
 
-        if !fulltext_filtered {
-            self.prune_row_groups_by_fulltext_bloom(
-                read_format.metadata(),
-                row_group_size,
-                parquet_meta,
-                &mut output,
-                metrics,
-                skip_fields,
-            )
-            .await;
-        }
+        self.prune_row_groups_by_fulltext_bloom(
+            read_format.metadata(),
+            row_group_size,
+            parquet_meta,
+            &mut output,
+            metrics,
+            skip_fields,
+        )
+        .await;
         output
-    }
-
-    /// Prunes row groups by fulltext index. Returns `true` if the row groups are pruned.
-    async fn prune_row_groups_by_fulltext_index(
-        &self,
-        sst_metadata: &RegionMetadataRef,
-        row_group_size: usize,
-        num_row_groups: usize,
-        output: &mut RowGroupSelection,
-        metrics: &mut ReaderFilterMetrics,
-        skip_fields: bool,
-    ) -> bool {
-        if !self.file_handle.meta_ref().fulltext_index_available() {
-            return false;
-        }
-
-        let mut pruned = false;
-        // If skip_fields is true, only apply the first applier (for tags).
-        let appliers = if skip_fields {
-            &self.fulltext_index_appliers[..1]
-        } else {
-            &self.fulltext_index_appliers[..]
-        };
-        for index_applier in appliers.iter().flatten() {
-            // Filter out index requests incompatible with this SST.
-            let Some(requests) = index_applier.compatible_requests_for_sst(sst_metadata) else {
-                continue;
-            };
-            let predicate_key = PredicateKey::new_fulltext(requests.clone());
-            // Fast path: return early if the result is in the cache.
-            let cached = self.get_cached_index_result(&predicate_key).await;
-            if let Some(result) = cached.as_ref()
-                && all_required_row_groups_searched(output, result)
-            {
-                index_applier.decline_dynamic(self.predicate.as_ref());
-                apply_selection_and_update_metrics(output, result, metrics, INDEX_TYPE_FULLTEXT);
-                metrics.fulltext_index_cache_hit += 1;
-                pruned = true;
-                continue;
-            }
-
-            // Slow path: apply the index from the file.
-            if self.cache_strategy.index_result_cache().is_some() {
-                metrics.fulltext_index_cache_miss += 1;
-            }
-            let file_size_hint = self.file_handle.meta_ref().index_file_size();
-            let apply_res = index_applier
-                .apply_fine(
-                    self.file_handle.index_id(),
-                    Some(file_size_hint),
-                    &requests,
-                    self.predicate.as_ref(),
-                    metrics.fulltext_index_apply_metrics.as_mut(),
-                )
-                .await;
-            let selection = match apply_res {
-                Ok(Some(res)) => {
-                    RowGroupSelection::from_row_ids(res, row_group_size, num_row_groups)
-                }
-                Ok(None) => continue,
-                Err(err) => {
-                    handle_index_error!(err, self.file_handle, INDEX_TYPE_FULLTEXT);
-                    continue;
-                }
-            };
-
-            self.apply_index_result_and_update_cache(
-                &predicate_key,
-                self.file_handle.file_id().file_id(),
-                selection,
-                output,
-                metrics,
-                INDEX_TYPE_FULLTEXT,
-            )
-            .await;
-            pruned = true;
-        }
-        pruned
     }
 
     /// Applies index to prune row groups.
@@ -1417,12 +1323,11 @@ impl ParquetReaderBuilder {
         output: &mut RowGroupSelection,
         metrics: &mut ReaderFilterMetrics,
         skip_fields: bool,
-    ) -> bool {
+    ) {
         if !self.file_handle.meta_ref().fulltext_index_available() {
-            return false;
+            return;
         }
 
-        let mut pruned = false;
         // If skip_fields is true, only apply the first applier (for tags).
         let appliers = if skip_fields {
             &self.fulltext_index_appliers[..1]
@@ -1443,7 +1348,6 @@ impl ParquetReaderBuilder {
                 index_applier.decline_dynamic(self.predicate.as_ref());
                 apply_selection_and_update_metrics(output, result, metrics, INDEX_TYPE_FULLTEXT);
                 metrics.fulltext_index_cache_hit += 1;
-                pruned = true;
                 continue;
             }
 
@@ -1498,9 +1402,7 @@ impl ParquetReaderBuilder {
                 INDEX_TYPE_FULLTEXT,
             )
             .await;
-            pruned = true;
         }
-        pruned
     }
 
     /// Computes row groups selection after min-max pruning.
@@ -3534,44 +3436,28 @@ mod tests {
                 > before
         );
 
-        for coarse in [false, true] {
-            let mut selection = RowGroupSelection::new(3, 6);
-            let before = crate::metrics::DYNAMIC_INDEX_FILTER_TOTAL
+        let mut selection = RowGroupSelection::new(3, 6);
+        let before = crate::metrics::DYNAMIC_INDEX_FILTER_TOTAL
+            .with_label_values(&["fulltext", "declined"])
+            .get();
+        builder
+            .prune_row_groups_by_fulltext_bloom(
+                &metadata,
+                3,
+                &fixture.parquet_meta,
+                &mut selection,
+                &mut metrics,
+                false,
+            )
+            .await;
+        assert_eq!(selection.row_count(), 3);
+        assert!(
+            crate::metrics::DYNAMIC_INDEX_FILTER_TOTAL
                 .with_label_values(&["fulltext", "declined"])
-                .get();
-            let pruned = if coarse {
-                builder
-                    .prune_row_groups_by_fulltext_bloom(
-                        &metadata,
-                        3,
-                        &fixture.parquet_meta,
-                        &mut selection,
-                        &mut metrics,
-                        false,
-                    )
-                    .await
-            } else {
-                builder
-                    .prune_row_groups_by_fulltext_index(
-                        &metadata,
-                        3,
-                        2,
-                        &mut selection,
-                        &mut metrics,
-                        false,
-                    )
-                    .await
-            };
-            assert!(pruned);
-            assert_eq!(selection.row_count(), 3);
-            assert!(
-                crate::metrics::DYNAMIC_INDEX_FILTER_TOTAL
-                    .with_label_values(&["fulltext", "declined"])
-                    .get()
-                    > before
-            );
-        }
-        assert_eq!(metrics.fulltext_index_cache_hit, 2);
+                .get()
+                > before
+        );
+        assert_eq!(metrics.fulltext_index_cache_hit, 1);
     }
 
     async fn prefilter_test_builder(
