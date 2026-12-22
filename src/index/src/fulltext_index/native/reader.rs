@@ -268,7 +268,7 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
         let words = tokenize(phrase);
         // No position or separator is recorded for an unindexed word, so even
         // an absent separator next to it proves nothing.
-        if !words.iter().all(|word| is_indexed_term(word)) {
+        if !words.iter().all(is_indexed_term) {
             return Ok(None);
         }
         let separator_ids = index
