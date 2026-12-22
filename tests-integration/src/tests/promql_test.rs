@@ -38,7 +38,9 @@ use datatypes::arrow::array::{
 use datatypes::arrow::compute::cast;
 use datatypes::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeUnit};
 use datatypes::series::frame::{FrameContent, FrameLabelMode, SeriesFrameDeclaration};
+use datatypes::series::time::GridSpec;
 use frontend::instance::Instance;
+use promql::range_eval::{RangeWindow, subquery_grid};
 use query::datafusion::{QUERY_FALLBACK_HINT, QUERY_PARALLELISM_HINT};
 use query::dist_plan::MergeScanExec;
 use query::options::QueryOptions;
@@ -12630,6 +12632,9 @@ async fn native_promql_window_over_a_time_partitioned_table_keeps_whole_series()
         "rate(native_time_partitioned[5m]) + rate(native_time_partitioned[5m])",
         "(rate(native_time_partitioned[5m]) + rate(native_time_partitioned[5m])) \
          + rate(native_time_partitioned[5m])",
+        // A subquery window over the time-split series takes the same whole-series fallback:
+        // the frontend folds `max_over_time` over raw region reads.
+        "max_over_time(native_time_partitioned[5m:30s])",
     ] {
         let sql = format!("TQL EVAL (300, 300, '1m') {query}");
         observer.clear();
@@ -12653,11 +12658,29 @@ async fn native_promql_window_over_a_time_partitioned_table_keeps_whole_series()
         );
         // A fallback plan also produces the existing plan's rows, so the admission has to be
         // asserted separately: the frontend tree must carry a fused node.
-        assert!(
-            find_plan_node(&root, "FusedSeriesExec").is_some(),
-            "{query}: the tree must run natively, not on the existing plan: {:?}",
-            display_plan_tree(&root)
-        );
+        let fused = find_plan_node(&root, "FusedSeriesExec").unwrap_or_else(|| {
+            panic!(
+                "{query}: the tree must run natively, not on the existing plan: {:?}",
+                display_plan_tree(&root)
+            )
+        });
+        if query.starts_with("max_over_time") {
+            assert_eq!(native, vec![(300_000, "h0".to_string(), 240.0)], "{query}");
+            let tree = fused_node_tree(&fused);
+            assert!(
+                tree.contains("Window: max_over_time") && tree.contains("Input: raw samples"),
+                "{query}: the frontend folds max_over_time over raw region reads: {tree}"
+            );
+            assert!(
+                observer
+                    .region_plans()
+                    .iter()
+                    .flat_map(|plan| fused_nodes_in_root(plan))
+                    .all(|node| !fused_node_tree(&node).contains("max_over_time")),
+                "{query}: no region may fold max_over_time: {:?}",
+                display_plan_tree(&root)
+            );
+        }
     }
 }
 
@@ -22120,6 +22143,305 @@ async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table()
             && !remote.contains("RawSeriesSource"),
         "{sql}: {remote}"
     );
+}
+
+/// A distributed subquery window exports the cheaper of its two grids.
+///
+/// `subquery_grid_probe` samples every 30s and adds `scale * step_index` per step, so its selected
+/// sample rises strictly and its 5m rate is `scale * (step_index - 4) / 30`. The statement range
+/// holds the same two outer grids in both directions: a 120s statement grid has two points where
+/// a 30s subquery grid has fourteen, and a 30s statement grid has five points where a 2m subquery
+/// grid has four. The first exports the evaluated outer grid, the second keeps the inner
+/// evaluated cut. A `rate` inner is not safe to place under the window, so it keeps the
+/// whole-series inner cut even when its grid is longer.
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_native_promql_subquery_window_exports_the_cheaper_grid() {
+    common_telemetry::init_default_ut_logging();
+    let cluster = GreptimeDbClusterBuilder::new("distributed_native_promql_subquery_grid_cost")
+        .await
+        .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        .build(false)
+        .await;
+    let instance = cluster.fe_instance().clone();
+    crate::test_util::create_legacy_narthex_table(
+        &instance,
+        "CREATE TABLE subquery_grid_probe_phy (job STRING, instance STRING, ts TIMESTAMP TIME \
+         INDEX, val DOUBLE, PRIMARY KEY(job, instance)) \
+         PARTITION ON COLUMNS (job) (job < 'db', job >= 'db') ENGINE=metric \
+         WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+        QueryContext::arc(),
+    )
+    .await;
+    execute_all(
+        &instance,
+        "CREATE TABLE subquery_grid_probe (job STRING, instance STRING, ts TIMESTAMP TIME INDEX, \
+         val DOUBLE, PRIMARY KEY(job, instance)) ENGINE=metric \
+         WITH ('on_physical_table'='subquery_grid_probe_phy')",
+        QueryContext::arc(),
+    )
+    .await;
+
+    const STEP_MS: i64 = 30_000;
+    const RANGE_MS: i64 = 300_000;
+    const START_S: i64 = 600;
+    const END_S: i64 = 720;
+    const BASE: f64 = 1_000_000.0;
+    const SERIES: [(&str, &str, f64); 4] = [
+        ("api", "0", 1.0),
+        ("api", "1", 2.0),
+        ("db", "0", 3.0),
+        ("db", "1", 4.0),
+    ];
+    let insert = SERIES
+        .iter()
+        .flat_map(|&(job, instance, scale)| {
+            (0..=24i64).map(move |index| {
+                format!(
+                    "('{job}', '{instance}', {}, {})",
+                    index * STEP_MS,
+                    BASE + scale * (index * (index + 1) / 2) as f64
+                )
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    execute_all(
+        &instance,
+        &format!("INSERT INTO subquery_grid_probe (job, instance, ts, val) VALUES {insert}"),
+        QueryContext::arc(),
+    )
+    .await;
+    execute_all(
+        &instance,
+        "ADMIN FLUSH_TABLE('subquery_grid_probe_phy')",
+        QueryContext::arc(),
+    )
+    .await;
+
+    let sample_value = |scale: f64, ts_ms: i64| {
+        let index = ts_ms / STEP_MS;
+        BASE + scale * (index * (index + 1) / 2) as f64
+    };
+    let rate_value = |scale: f64, ts_ms: i64| {
+        let index = ts_ms / STEP_MS;
+        scale * (index - 4) as f64 / 30.0
+    };
+    let expected_rows = |inner: GridSpec, outer: GridSpec, rate_inner: bool| {
+        let mut rows: Vec<(i64, BTreeMap<String, String>, f64)> = Vec::new();
+        for position in 0..outer.len {
+            let ts = outer.start_ms + position as i64 * outer.step_ms;
+            // Both series are monotonic, so the fold's maximum is the latest aligned inner point.
+            let index = (ts - inner.start_ms) / inner.step_ms;
+            let latest = inner.start_ms + index * inner.step_ms;
+            assert!(
+                (0..inner.len as i64).contains(&index) && latest > ts - RANGE_MS,
+                "the inner grid covers outer point {ts}"
+            );
+            for &(job, instance, scale) in &SERIES {
+                let value = if rate_inner {
+                    rate_value(scale, latest)
+                } else {
+                    sample_value(scale, latest)
+                };
+                let labels = BTreeMap::from([
+                    ("job".to_string(), job.to_string()),
+                    ("instance".to_string(), instance.to_string()),
+                ]);
+                rows.push((ts, labels, value));
+            }
+        }
+        rows.sort_by(|left, right| (&left.1, left.0).cmp(&(&right.1, right.0)));
+        rows
+    };
+    let window = RangeWindow {
+        range_ms: RANGE_MS,
+        offset_ms: 0,
+        anchor_ms: None,
+        modifier: None,
+    };
+
+    for (variant, outer_step_ms, inner_step_ms, rate_inner, expect_outer_grid) in [
+        (
+            "the inner grid is longer than the outer grid",
+            120_000i64,
+            30_000i64,
+            false,
+            true,
+        ),
+        (
+            "the inner grid is smaller than the outer grid",
+            30_000,
+            120_000,
+            false,
+            false,
+        ),
+        (
+            "a rate inner keeps the whole-series inner cut",
+            120_000,
+            30_000,
+            true,
+            false,
+        ),
+    ] {
+        let outer = GridSpec::try_from_range(START_S * 1000, END_S * 1000, outer_step_ms)
+            .expect("the statement grid is valid");
+        let inner = subquery_grid(outer, window, inner_step_ms)
+            .expect("the subquery grid is valid")
+            .expect("the subquery grid names points");
+        assert_eq!(
+            inner.len > outer.len,
+            expect_outer_grid || rate_inner,
+            "{variant}: the fixture grids must differ in the direction the case states"
+        );
+        let exported = if expect_outer_grid { outer } else { inner };
+        let inner_expr = if rate_inner {
+            "rate(subquery_grid_probe[5m])".to_string()
+        } else {
+            "subquery_grid_probe".to_string()
+        };
+        let sql = format!(
+            "TQL EVAL ({START_S}, {END_S}, '{}s') max_over_time({inner_expr}[5m:{}s])",
+            outer_step_ms / 1000,
+            inner_step_ms / 1000
+        );
+        let expected = expected_rows(inner, outer, rate_inner);
+
+        let before = cluster
+            .datanode_rpc_stats
+            .iter()
+            .map(|(id, stats)| (*id, stats.requests()))
+            .collect::<BTreeMap<_, _>>();
+        cluster.reset_network_do_get_peak();
+        let output = instance
+            .do_query(&sql, native_query_context(true, 2))
+            .await
+            .remove(0)
+            .unwrap_or_else(|error| panic!("{variant}: {sql}: {error:?}"));
+        let plan = output
+            .meta
+            .plan
+            .clone()
+            .unwrap_or_else(|| panic!("{variant}: {sql}: no frontend physical plan"));
+        assert_native_disjoint_shape(&plan, 1, 2);
+        let scan = native_plan_nodes(&plan)
+            .into_iter()
+            .find(|node| node.is::<MergeScanExec>())
+            .unwrap_or_else(|| panic!("{variant}: no merge scan: {sql}"));
+        let declaration = SeriesFrameDeclaration::parse(scan.schema().as_ref())
+            .unwrap_or_else(|error| panic!("{variant}: wire schema: {error}"));
+        assert_eq!(
+            (declaration.content(), declaration.labels()),
+            (FrameContent::Evaluated, FrameLabelMode::Explicit),
+            "{variant}: the regions export evaluated series frames: {sql}"
+        );
+        let declared = declaration
+            .series()
+            .eval_grid
+            .as_ref()
+            .unwrap_or_else(|| panic!("{variant}: the exported frame declares no grid: {sql}"))
+            .spec();
+        assert_eq!(
+            declared, exported,
+            "{variant}: the exported frame carries the cheaper grid: {sql}"
+        );
+
+        let remote = format!("{scan:?}");
+        assert!(
+            remote.contains("FusedSeries") && !remote.contains("RawSeriesSource"),
+            "{variant}: the regions evaluate the native tree over their own scan: {remote}"
+        );
+        assert_eq!(
+            expect_outer_grid,
+            remote.contains("function: MaxOverTime"),
+            "{variant}: the regions fold max_over_time only when they export the outer grid: \
+             {remote}"
+        );
+        if rate_inner {
+            assert!(
+                remote.contains("function: Rate"),
+                "{variant}: the inner rate is the evaluated cut: {remote}"
+            );
+        } else if !expect_outer_grid {
+            assert!(
+                remote.contains("Instant"),
+                "{variant}: the inner instant selection is the evaluated cut: {remote}"
+            );
+        }
+
+        let frontend = fused_nodes_in_root(&plan)
+            .iter()
+            .map(fused_node_tree)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if expect_outer_grid {
+            assert!(
+                !frontend.contains("max_over_time"),
+                "{variant}: the frontend does not fold max_over_time: {frontend}"
+            );
+        } else {
+            let outer_grid = format!(
+                "{}/{step}x{len}",
+                outer.start_ms,
+                step = outer.step_ms,
+                len = outer.len
+            );
+            assert!(
+                frontend.contains(&format!(
+                    "Window: max_over_time [{RANGE_MS}ms] offset 0 anchor - on grid {outer_grid}"
+                )),
+                "{variant}: the frontend folds max_over_time on the statement grid: {frontend}"
+            );
+        }
+
+        let (_, actual) = native_labelled_rows(output).await;
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "{variant}: rows: {sql}: {actual:?}"
+        );
+        for (actual, wanted) in actual.iter().zip(&expected) {
+            assert_eq!(
+                (actual.0, &actual.1),
+                (wanted.0, &wanted.1),
+                "{variant}: time and labels: {sql}: {actual:?}"
+            );
+            assert!(
+                (actual.2 - wanted.2).abs() <= 1e-9,
+                "{variant}: value at {} for {:?}: {} != {}: {sql}",
+                actual.0,
+                actual.1,
+                actual.2,
+                wanted.2
+            );
+        }
+        assert_eq!(
+            cluster.network_do_get_active(),
+            0,
+            "{variant}: every response body is finished: {sql}"
+        );
+        assert!(
+            cluster.network_do_get_peak_active() > 0,
+            "{variant}: region reads travel over the datanode network addresses: {sql}"
+        );
+        let after = cluster
+            .datanode_rpc_stats
+            .iter()
+            .map(|(id, stats)| (*id, stats.requests()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            before.len(),
+            2,
+            "{variant}: both datanodes are instrumented: {before:?}"
+        );
+        assert!(
+            before
+                .iter()
+                .all(|(id, requests)| after.get(id).is_some_and(|after| *after > *requests)),
+            "{variant}: both datanodes serve the scan: {before:?} -> {after:?}"
+        );
+    }
 }
 
 /// A narthex table partitioned on its sample value keeps every write, so one series can hold
