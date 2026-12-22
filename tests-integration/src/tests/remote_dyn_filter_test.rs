@@ -198,6 +198,136 @@ async fn test_remote_dyn_filter_large_join_e2e() {
     assert_no_seq_scan_dyn_filter(&explain_without_rdf);
 }
 
+/// The distributed harness has no flownode: this covers the chunked SELECT, not the Flow sink path.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_time_range_join_chunk_select_e2e() {
+    common_telemetry::init_default_ut_logging();
+
+    let distributed =
+        tests::create_distributed_instance("test_time_range_join_chunk_select_e2e").await;
+    let frontend = distributed.frontend();
+
+    for table in ["time_range_join_left", "time_range_join_right"] {
+        execute_sql(
+            &frontend,
+            &format!("CREATE TABLE {table} (host STRING, v DOUBLE, ts TIMESTAMP TIME INDEX)"),
+        )
+        .await;
+    }
+    execute_sql(
+        &frontend,
+        r#"
+        INSERT INTO time_range_join_left VALUES
+            ('host-a', 1.0, '2024-01-01T00:59:59Z'),
+            ('host-a', 2.0, '2024-01-01T01:00:00Z'),
+            ('host-a', 3.0, '2024-01-01T05:59:59Z'),
+            ('host-a', 4.0, '2024-01-01T06:00:00Z'),
+            ('host-a', 100.0, '2024-01-02T00:00:00Z')
+        "#,
+    )
+    .await;
+    execute_sql(
+        &frontend,
+        r#"
+        INSERT INTO time_range_join_right VALUES
+            ('host-a', 10.0, '2024-01-01T00:59:59Z'),
+            ('host-a', 10.0, '2024-01-01T01:00:00Z'),
+            ('host-a', 10.0, '2024-01-01T05:59:59Z'),
+            ('host-a', 10.0, '2024-01-01T06:00:00Z'),
+            ('host-a', 100.0, '2024-01-02T00:00:00Z')
+        "#,
+    )
+    .await;
+    for table in ["time_range_join_left", "time_range_join_right"] {
+        execute_sql(&frontend, &format!("ADMIN FLUSH_TABLE('{table}')")).await;
+    }
+
+    let query = r#"
+        SELECT
+            date_bin(INTERVAL '1 day', l.ts, '2024-01-01 00:00:00') AS day,
+            count(*) AS matched_count,
+            sum(l.v + r.v) AS total_value,
+            round(stddev_pop(l.v + r.v), 6) AS value_stddev
+        FROM (
+            SELECT
+                host,
+                ts,
+                sum(v) AS v
+            FROM
+                time_range_join_left
+            WHERE
+                ts >= '2024-01-01T00:00:00Z'
+                AND ts < '2024-01-02T00:00:00Z'
+            GROUP BY
+                host,
+                ts
+        ) l
+        INNER JOIN (
+            SELECT
+                host,
+                ts,
+                sum(v) AS v
+            FROM
+                time_range_join_right
+            WHERE
+                ts >= '2024-01-01T00:00:00Z'
+                AND ts < '2024-01-02T00:00:00Z'
+            GROUP BY
+                host,
+                ts
+        ) r ON l.host = r.host AND l.ts = r.ts
+        GROUP BY
+            day
+    "#;
+    let expected = "\
++---------------------+---------------+-------------+--------------+
+| day                 | matched_count | total_value | value_stddev |
++---------------------+---------------+-------------+--------------+
+| 2024-01-01T00:00:00 | 4             | 50.0        | 1.118034     |
++---------------------+---------------+-------------+--------------+";
+
+    for enabled in [false, true] {
+        let Output { data, meta } =
+            execute_sql_with_time_range_join_chunk(&frontend, query, enabled).await;
+        let plan = meta
+            .plan
+            .expect("the query output retains its physical plan");
+        assert_eq!(expected, data.pretty_print().await, "enabled={enabled}");
+
+        let metrics = query::analyze_plan_metrics_to_json_value(&plan, false).unwrap();
+        let stage0 = &metrics[0]["plan"];
+        let chunk = find_plan_node(stage0, "TimeRangeChunkSourceExec");
+        if enabled {
+            assert!(
+                find_plan_node(stage0, "ThrottleExec").is_some(),
+                "{metrics}"
+            );
+            let chunk = chunk.unwrap_or_else(|| panic!("expected the chunked join: {metrics}"));
+            for metric in [
+                "chunk_segments",
+                "chunk_segments_released",
+                "chunk_output_rows",
+            ] {
+                assert_eq!(
+                    chunk["metrics"][metric].as_u64(),
+                    Some(4),
+                    "metric {metric}: {metrics}"
+                );
+            }
+        } else {
+            assert!(
+                find_plan_node(stage0, "HashJoinExec").is_some(),
+                "{metrics}"
+            );
+            assert!(chunk.is_none(), "{metrics}");
+            assert!(
+                find_plan_node(stage0, "ThrottleExec").is_none(),
+                "{metrics}"
+            );
+        }
+    }
+}
+
 async fn prepare_remote_dyn_filter_tables(frontend: &Arc<Instance>) {
     execute_sql(
         frontend,
@@ -449,6 +579,33 @@ async fn execute_sql_with_query_parallelism_one(
         .await
         .remove(0)
         .unwrap()
+}
+
+async fn execute_sql_with_time_range_join_chunk(
+    instance: &Arc<Instance>,
+    sql: &str,
+    enabled: bool,
+) -> Output {
+    let mut query_ctx = QueryContext::with_db_name(None);
+    query_ctx.set_extension(QUERY_PARALLELISM_HINT, "2");
+    query_ctx.set_extension(
+        "query.experimental_time_range_join_chunk",
+        enabled.to_string(),
+    );
+    SqlQueryHandler::do_query(instance.as_ref(), sql, Arc::new(query_ctx))
+        .await
+        .remove(0)
+        .unwrap()
+}
+
+fn find_plan_node<'a>(node: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+    if node["name"] == name {
+        return Some(node);
+    }
+    node["children"]
+        .as_array()?
+        .iter()
+        .find_map(|child| find_plan_node(child, name))
 }
 
 fn assert_no_seq_scan_dyn_filter(explain: &str) {
