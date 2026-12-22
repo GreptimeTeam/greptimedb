@@ -3447,6 +3447,43 @@ async fn native_zero_match_takes_the_layout_of_its_set_operand() {
     assert_eq!(vec![expression.as_str()], values, "{output:?}");
 }
 
+/// A skipped selector keeps the field layout of its own table rather than borrowing a sibling's.
+///
+/// `narrow_total` carries one field and `wide_total` two. Laying the typed empty out from
+/// `wide_total` would give `absent` two value columns instead of the one its table selects.
+#[tokio::test]
+async fn native_skipped_selector_keeps_its_table_layout() {
+    let table_provider = build_test_table_provider_with_tsid_tag_names(
+        &[
+            (
+                (DEFAULT_SCHEMA_NAME.to_string(), "wide_total".to_string()),
+                1,
+                2,
+            ),
+            (
+                (DEFAULT_SCHEMA_NAME.to_string(), "narrow_total".to_string()),
+                1,
+                1,
+            ),
+        ],
+        &[vec!["tag_0".to_string()], vec!["tag_0".to_string()]],
+        None,
+    )
+    .await;
+    let query = r#"absent(narrow_total{missing!=""}) + on() wide_total"#;
+    let plan = build_native_fused_plan_with_provider(query, true, table_provider).await;
+    assert!(find_fused_series(&plan).is_some(), "{plan:?}");
+    let values = plan
+        .schema()
+        .fields()
+        .iter()
+        .filter(|field| field.data_type() == &ArrowDataType::Float64)
+        .map(|field| field.name().as_str())
+        .collect::<Vec<_>>();
+    let expression = parser::parse(query).unwrap().to_string();
+    assert_eq!(vec![expression.as_str()], values, "{plan:?}");
+}
+
 /// Plans `query` with the native fused-series route on or off.
 ///
 /// The table is the one [`build_test_table_provider`] builds — one tag `tag_0`, the millisecond
