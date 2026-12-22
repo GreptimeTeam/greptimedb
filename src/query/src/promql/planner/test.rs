@@ -3487,6 +3487,73 @@ async fn native_skipped_selector_keeps_its_table_layout() {
     assert_eq!(vec![expression.as_str()], values, "{plan:?}");
 }
 
+/// A skipped selector lays out the time column under its table's name before a live sibling's.
+///
+/// `lhs` carries the time index `ts`, `rhs` `event_ts`, and both carry the same fields. The typed
+/// empty `lhs{missing!=""}` is the first input with a known layout, so the answer publishes `ts`
+/// while only `rhs` scans. Without the skipping matcher both inputs scan and the answer still
+/// publishes `ts`.
+#[tokio::test]
+async fn native_skipped_selector_keeps_its_time_name_before_a_live_scan() {
+    async fn table_provider() -> DfTableSourceProvider {
+        build_test_table_provider_with_tsid_tag_fields_and_field_order_and_times(
+            &[
+                ((DEFAULT_SCHEMA_NAME.to_string(), "lhs".to_string()), 1, 1),
+                ((DEFAULT_SCHEMA_NAME.to_string(), "rhs".to_string()), 1, 1),
+            ],
+            &[vec!["tag_0".to_string()], vec!["tag_0".to_string()]],
+            None,
+            &["ts".to_string(), "event_ts".to_string()],
+        )
+        .await
+    }
+    let time_column = |plan: &LogicalPlan| {
+        plan.schema()
+            .fields()
+            .iter()
+            .filter(|field| matches!(field.data_type(), ArrowDataType::Timestamp(_, _)))
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>()
+    };
+    let query = r#"lhs{missing!=""} or rhs"#;
+    let plan = build_native_fused_plan_with_provider(query, true, table_provider().await).await;
+    assert!(find_fused_series(&plan).is_some(), "{plan:?}");
+    assert_eq!(vec!["ts"], time_column(&plan), "{plan:?}");
+    let scans = table_scans(&plan);
+    assert_eq!(1, scans.len(), "{plan:?}");
+    let filters = scans[0]
+        .filters
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    assert!(
+        filters.iter().any(|filter| filter.contains("event_ts")),
+        "the live scan binds its own time index: {plan:?}"
+    );
+
+    let query = "lhs or rhs";
+    let plan = build_native_fused_plan_with_provider(query, true, table_provider().await).await;
+    assert!(find_fused_series(&plan).is_some(), "{plan:?}");
+    assert_eq!(vec!["ts"], time_column(&plan), "{plan:?}");
+    let scans = table_scans(&plan);
+    assert_eq!(2, scans.len(), "{plan:?}");
+    let filters = scans
+        .iter()
+        .flat_map(|scan| scan.filters.iter())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    assert!(
+        filters.iter().any(|filter| filter.contains("event_ts")),
+        "{plan:?}"
+    );
+    assert!(
+        filters
+            .iter()
+            .any(|filter| !filter.contains("event_ts") && filter.contains("ts")),
+        "{plan:?}"
+    );
+}
+
 /// Plans `query` with the native fused-series route on or off.
 ///
 /// The table is the one [`build_test_table_provider`] builds — one tag `tag_0`, the millisecond

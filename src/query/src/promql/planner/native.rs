@@ -1534,12 +1534,17 @@ impl PromPlanner {
             prepared[index].0 = empty_discovered_frame(&schema)?;
             prepared[index].1 = Arc::clone(&schema);
         }
-        let named_by_a_real_input = prepared
-            .iter()
-            .any(|(scan, ..)| !is_empty_discovered_input(scan));
-        let Some((_, _, metric, time, tags, ..)) = prepared
+        let has_known_layout_input = prepared.iter().any(has_known_layout);
+        let Some((_, _, metric, _, tags, ..)) = prepared
             .iter()
             .find(|(scan, ..)| !is_empty_discovered_input(scan))
+            .or_else(|| prepared.first())
+        else {
+            return Ok(declined("statement_prepared_no_readable_input"));
+        };
+        let Some((_, _, _, time, ..)) = prepared
+            .iter()
+            .find(|input| has_known_layout(input))
             .or_else(|| prepared.first())
         else {
             return Ok(declined("statement_prepared_no_readable_input"));
@@ -2079,10 +2084,11 @@ impl PromPlanner {
         let Some(root_fields) = native_root_fields(tree.root()) else {
             return Ok(declined("root_has_no_value_columns"));
         };
-        // With only empty inputs, the time index is the synthetic `time` column
+        // With only unknown empty inputs, the time index is the synthetic `time` column
         // (`setup_context_for_empty_metric`); a value of the same name moves it to the first free
-        // `native_time_N`. A value colliding with a tag cannot be declared by this layout.
-        let time = if named_by_a_real_input {
+        // `native_time_N`. A value colliding with a tag cannot be declared by this layout. A known
+        // layout keeps its own time index name, which the rows layout refuses on collision.
+        let time = if has_known_layout_input {
             time
         } else {
             let value_names = expression_field_names(&expression, &root_fields);
