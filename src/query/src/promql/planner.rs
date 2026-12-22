@@ -7001,8 +7001,8 @@ pub(crate) async fn named_tables_back_narthex(
             continue;
         }
         let table_ref = match schema {
-            Some(schema) => TableReference::partial(schema, table),
-            None => TableReference::bare(table),
+            Some(schema) => TableReference::partial(schema.as_str(), table.as_str()),
+            None => TableReference::bare(table.as_str()),
         };
         let provider = match table_provider.resolve_table(table_ref).await {
             Ok(provider) => provider,
@@ -7022,8 +7022,8 @@ pub(crate) async fn named_tables_back_narthex(
                 .get(LOGICAL_TABLE_METADATA_KEY)
         {
             let physical_ref = match schema {
-                Some(schema) => TableReference::partial(schema, physical_name),
-                None => TableReference::bare(physical_name),
+                Some(schema) => TableReference::partial(schema.as_str(), physical_name.as_str()),
+                None => TableReference::bare(physical_name.as_str()),
             };
             match table_provider.resolve_table(physical_ref).await {
                 Ok(provider) => {
