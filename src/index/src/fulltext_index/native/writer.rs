@@ -39,15 +39,23 @@ const TERM_ENTRY_BYTES: usize = 72;
 /// encodes them as a new segment. Encoded frames can be taken out between rows
 /// with [`Self::take_encoded`] so they do not stay in memory.
 pub struct NativeIndexWriter {
+    /// Index terms as written instead of lowercased.
     case_sensitive: bool,
+    /// Some row has a character whose lowercase changes token boundaries.
     irregular: bool,
+    /// Rows pushed so far; the next row's id.
     pub(super) rows: u32,
+    /// Rows of each term of the current segment.
     terms: HashMap<Box<str>, RoaringBitmap>,
+    /// Bytes charged to `terms` against `budget`.
     charged: usize,
+    /// Term bytes after which the current segment is encoded.
     budget: usize,
     /// Encoded frames not taken yet. They start at blob offset `base`.
     encoded: Vec<u8>,
+    /// Blob offset of `encoded[0]`; frames taken out advance it.
     base: u64,
+    /// Length-prefixed FST of each encoded segment, written into the footer.
     directories: Vec<u8>,
 }
 
@@ -155,6 +163,8 @@ impl NativeIndexWriter {
         Ok(self.encoded)
     }
 
+    /// Encodes the buffered terms as one segment: posting frames go to
+    /// `encoded`, and the segment's FST directory goes to `directories`.
     pub(super) fn encode_segment(&mut self) -> Result<()> {
         if self.terms.is_empty() {
             return Ok(());
@@ -162,10 +172,13 @@ impl NativeIndexWriter {
         let mut directory = MapBuilder::memory();
         let mut block = Block::default();
         let mut codec = zstd::bulk::Compressor::new(1).context(IoSnafu)?;
+        // The FST takes keys in sorted order.
         let mut terms: Vec<_> = std::mem::take(&mut self.terms).into_iter().collect();
         terms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         for (term, rows) in terms {
             if rows.len() >= DIRECT_MIN_ROWS {
+                // A frequent term gets its own bitmap frame, keyed by the term.
+                // The open block is flushed first so keys stay sorted.
                 block.flush(&mut self.encoded, &mut directory, &mut codec, self.base)?;
                 let start = self.encoded.len();
                 rows.serialize_into(&mut self.encoded).context(IoSnafu)?;
@@ -174,6 +187,7 @@ impl NativeIndexWriter {
                     .insert(term.as_bytes(), DIRECT | address)
                     .context(BuildNativeDirectorySnafu)?;
             } else {
+                // Rare terms share a block, keyed by the block's last term.
                 block.push(term.as_bytes(), &rows)?;
                 if block.keys.len() + block.postings.len() >= BLOCK_BYTES {
                     block.flush(&mut self.encoded, &mut directory, &mut codec, self.base)?;
@@ -193,8 +207,12 @@ impl NativeIndexWriter {
 /// Terms with few rows, packed until the block reaches [`BLOCK_BYTES`].
 #[derive(Default)]
 struct Block {
+    /// The last term pushed: the prefix base of the next term and the block's
+    /// directory key.
     last_key: Vec<u8>,
+    /// Prefix-compressed terms, each with the length of its postings.
     keys: Vec<u8>,
+    /// Row id deltas of each term, as varints, in term order.
     postings: Vec<u8>,
 }
 
