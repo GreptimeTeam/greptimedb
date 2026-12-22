@@ -38,6 +38,7 @@ use crate::data::import_v2::error::{
     SnapshotStorageSnafu,
 };
 use crate::data::import_v2::executor::{DdlExecutor, DdlStatement};
+use crate::data::import_v2::preflight::check_target_schemas;
 use crate::data::import_v2::state::{ImportTaskKey, default_state_path, legacy_default_state_path};
 use crate::data::path::{data_dir_for_schema_chunk, ddl_path_for_schema};
 use crate::data::progress::{ProgressMode, build_progress_reporter};
@@ -65,7 +66,7 @@ pub struct ImportV2Command {
     #[clap(long, value_delimiter = ',')]
     schemas: Vec<String>,
 
-    /// Verify without importing (dry-run).
+    /// Print the import plan and check existing target schemas without importing.
     #[clap(long)]
     dry_run: bool,
 
@@ -226,6 +227,10 @@ impl Tool for Import {
 
 impl Import {
     async fn run(&self) -> Result<()> {
+        self.run_with_output(|line| println!("{line}")).await
+    }
+
+    async fn run_with_output(&self, mut print_line: impl FnMut(&str)) -> Result<()> {
         // 1. Read manifest
         let manifest = self
             .storage
@@ -287,21 +292,22 @@ impl Import {
             .await?;
         }
 
-        // 4. Dry-run mode: print DDL and exit
+        // 4. Print the local plan before attempting advisory target checks.
         if self.dry_run {
             info!("Dry-run mode - DDL statements to execute:");
-            println!();
+            print_line("");
             for (i, stmt) in ddl_statements.iter().enumerate() {
-                println!("-- Statement {}", i + 1);
-                println!("{};", stmt.sql);
-                println!();
+                print_line(&format!("-- Statement {}", i + 1));
+                print_line(&format!("{};", stmt.sql));
+                print_line("");
             }
             if !manifest.schema_only && !manifest.chunks.is_empty() {
                 for line in format_data_import_plan(&manifest.chunks, &schemas_to_import) {
-                    println!("{line}");
+                    print_line(&line);
                 }
-                println!();
+                print_line("");
             }
+            check_target_schemas(&self.database_client, &ddl_statements, &mut print_line).await;
             return Ok(());
         }
 
@@ -719,10 +725,12 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     use async_trait::async_trait;
+    use serde_json::json;
 
     use super::*;
     use crate::data::export_v2::manifest::{ChunkMeta, ChunkStatus, Manifest, TimeRange};
     use crate::data::export_v2::schema::SchemaSnapshot;
+    use crate::data::schema_export::tests::{records, start_mock_sql_server};
     use crate::data::snapshot_storage::SnapshotStorage;
 
     struct StubStorage {
@@ -789,9 +797,109 @@ mod tests {
                 .collect())
         }
 
+        async fn list_file_sizes_recursive(
+            &self,
+            _prefix: &str,
+        ) -> crate::data::export_v2::error::Result<Vec<(String, u64)>> {
+            unimplemented!("not needed in import_v2::command tests")
+        }
+
         async fn delete_snapshot(&self) -> crate::data::export_v2::error::Result<()> {
             unimplemented!("not needed in import_v2::command tests")
         }
+    }
+
+    async fn dry_run_output(mut import: Import) -> String {
+        import.dry_run = true;
+        let mut lines = Vec::new();
+        import
+            .run_with_output(|line| lines.push(line.to_owned()))
+            .await
+            .unwrap();
+        lines.join("\n")
+    }
+
+    #[tokio::test]
+    async fn dry_run_reports_dropped_column_without_importing() {
+        let tables = json!({"records": {
+            "schema": {"column_schemas": [{"name": "table_name", "data_type": "String"}]},
+            "rows": [["metrics"], ["unrelated"], ["a.b"]], "total_rows": 3
+        }});
+        let targets = [
+            records("a.b", r#"CREATE TABLE "a.b" (ts TIMESTAMP TIME INDEX)"#),
+            records("metrics", "CREATE TABLE metrics (ts TIMESTAMP TIME INDEX)"),
+        ];
+        let (client, server) = start_mock_sql_server(vec![
+            (
+                200,
+                json!({"output": [tables], "execution_time_ms": 0}).to_string(),
+            ),
+            (
+                200,
+                json!({"output": targets, "execution_time_ms": 0}).to_string(),
+            ),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let uri = url::Url::from_file_path(dir.path()).unwrap();
+        let storage = OpenDalStorage::from_uri(uri.as_str(), &Default::default()).unwrap();
+        let manifest = Manifest::new_schema_only("catalog".into(), vec!["public".into()]);
+        storage.write_manifest(&manifest).await.unwrap();
+        storage
+            .write_text(
+                &ddl_path_for_schema("public"),
+                r#"CREATE TABLE IF NOT EXISTS metrics (ts TIMESTAMP TIME INDEX, cpu DOUBLE);
+                   CREATE TABLE new_table (ts TIMESTAMP TIME INDEX);
+                   CREATE TABLE "public"."a.b" (ts TIMESTAMP TIME INDEX);
+                   CREATE VIEW v AS SELECT * FROM metrics;"#,
+            )
+            .await
+            .unwrap();
+
+        let mut import = import_against(client.addr(), manifest, vec![], None);
+        import.catalog = client.catalog().to_string();
+        import.storage = Box::new(storage);
+        import.database_client = client;
+        let output = dry_run_output(import).await;
+        assert!(
+            output.contains(
+                r#""public"."metrics": column "cpu" is missing on the target. Import does not add the column and drops any data for it."#
+            ),
+            "{output}"
+        );
+        assert_eq!(output.matches("-- Target schema").count(), 1);
+        assert!(output.contains("CREATE TABLE new_table"));
+        let queries = server.await.unwrap();
+        assert_eq!(queries.len(), 2);
+        assert!(queries[0].contains("information_schema.tables"));
+        assert!(queries[0].contains("table_catalog = 'catalog' AND table_schema = 'public'"));
+        assert_eq!(
+            queries[1],
+            "SHOW CREATE TABLE \"catalog\".\"public\".\"a.b\";\n\
+             SHOW CREATE TABLE \"catalog\".\"public\".\"metrics\";\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn dry_run_keeps_local_plan_when_target_query_fails() {
+        let server = RecordingServer::start().await;
+        let files = vec!["data/public/1/t.parquet".to_string()];
+        let manifest = data_manifest(
+            "01234567-89ab-cdef-0123-456789abcdef",
+            vec!["public".into()],
+            files.clone(),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state.json");
+        let mut import = import_against(&server.address, manifest, files, None);
+        import.state_path = Some(state.clone());
+
+        let output = dry_run_output(import).await;
+        assert!(output.contains("CREATE TABLE t "));
+        assert!(output.contains("public -> COPY DATABASE FROM"));
+        assert!(output.contains("Target schema checks skipped"));
+        assert_eq!(server.finish().await, ["POST /v1/sql HTTP/1.1"]);
+        assert!(!state.exists());
     }
 
     #[tokio::test]

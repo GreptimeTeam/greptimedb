@@ -41,6 +41,7 @@ use mito_codec::row_converter::{PrimaryKeyCodec, SortField, build_primary_key_co
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as};
+use snafu::ensure;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::RegionMetadataRef;
 use store_api::mito_engine_options::FloatFieldEncoding;
@@ -51,7 +52,7 @@ use crate::batch_size::{estimate_batch_size, widest_row_group_statistic};
 use crate::compaction::{
     Json2RewritePlans, collect_json2_rewrite_plans, rewrite_json2_batch, rewrite_json2_schema,
 };
-use crate::error::{Result, UnsupportedOperationSnafu};
+use crate::error::{Result, UnexpectedSnafu, UnsupportedOperationSnafu};
 use crate::flush::WriteBufferManagerRef;
 use crate::memtable::bulk::context::BulkIterContext;
 use crate::memtable::bulk::part::{
@@ -491,6 +492,7 @@ pub struct BulkMemtable {
     /// Max number of rows in a parquet row group for encoded parts.
     row_group_size: usize,
     float_field_encoding: FloatFieldEncoding,
+    narthex_format: bool,
 }
 
 impl std::fmt::Debug for BulkMemtable {
@@ -595,6 +597,7 @@ impl Memtable for BulkMemtable {
     ) -> Result<MemtableRanges> {
         let predicate = options.predicate;
         let sequence = options.sequence;
+        let keys_only = options.keys_only;
         let mut ranges = BTreeMap::new();
         let mut range_id = 0;
 
@@ -633,7 +636,46 @@ impl Memtable for BulkMemtable {
                 .flatten();
 
             // Adds range for unordered part if not empty
-            if !bulk_parts.unordered_part.is_empty()
+            if keys_only {
+                let unordered_parts = bulk_parts.unordered_part.parts();
+                ensure!(
+                    unordered_parts.len() == bulk_parts.unordered_charges.len(),
+                    UnexpectedSnafu {
+                        reason: format!(
+                            "unordered part count {} does not match charge count {}",
+                            unordered_parts.len(),
+                            bulk_parts.unordered_charges.len()
+                        ),
+                    }
+                );
+                for (part, charge) in unordered_parts.iter().zip(&bulk_parts.unordered_charges) {
+                    if part.num_rows() == 0 {
+                        continue;
+                    }
+                    let part_stats = part.to_memtable_stats(&self.metadata);
+                    let captured = part_stats.time_range;
+                    let range = MemtableRange::new(
+                        Arc::new(MemtableRangeContext::new(
+                            self.id,
+                            Box::new(BulkRangeIterBuilder {
+                                part: part.clone(),
+                                context: context.clone(),
+                                sequence,
+                                charges: vec![charge.clone()],
+                            }),
+                            predicate.clone(),
+                        )),
+                        part_stats,
+                    )
+                    .with_has_fixed_rows(has_fixed_rows);
+                    let range = match captured {
+                        Some(time_range) => range.with_captured_time_range(time_range),
+                        None => range,
+                    };
+                    ranges.insert(range_id, range);
+                    range_id += 1;
+                }
+            } else if !bulk_parts.unordered_part.is_empty()
                 && let Some(unordered_bulk_part) =
                     bulk_parts.unordered_part.to_bulk_part(&self.metadata)?
             {
@@ -852,7 +894,7 @@ impl BulkMemtable {
                     self.row_group_size,
                     self.float_field_encoding,
                 )
-                .with_narthex_format(self.compactor.lock().unwrap().narthex_format),
+                .with_narthex_format(self.narthex_format),
             )),
             compact_dispatcher: self.compact_dispatcher.clone(),
             compacting: Arc::new(AtomicBool::new(false)),
@@ -861,6 +903,7 @@ impl BulkMemtable {
             merge_mode: self.merge_mode,
             row_group_size: self.row_group_size,
             float_field_encoding: self.float_field_encoding,
+            narthex_format: self.narthex_format,
         })
     }
 
@@ -908,10 +951,12 @@ impl BulkMemtable {
             merge_mode,
             row_group_size,
             FloatFieldEncoding::default(),
+            false,
         )
     }
 
-    /// Creates a new BulkMemtable with the given row group size and float encoding.
+    /// Creates a new BulkMemtable with the given row group size, float encoding and
+    /// Narthex format flag.
     #[allow(clippy::too_many_arguments)]
     fn new_with_row_group_size_and_encoding(
         id: MemtableId,
@@ -923,6 +968,7 @@ impl BulkMemtable {
         merge_mode: MergeMode,
         row_group_size: usize,
         float_field_encoding: FloatFieldEncoding,
+        narthex_format: bool,
     ) -> Self {
         let config = config.sanitize();
         let region_id = metadata.region_id;
@@ -938,13 +984,10 @@ impl BulkMemtable {
             min_sequence: AtomicU64::new(u64::MAX),
             num_rows: AtomicUsize::new(0),
             written_bytes: AtomicUsize::new(0),
-            compactor: Arc::new(Mutex::new(MemtableCompactor::new(
-                region_id,
-                id,
-                config,
-                row_group_size,
-                float_field_encoding,
-            ))),
+            compactor: Arc::new(Mutex::new(
+                MemtableCompactor::new(region_id, id, config, row_group_size, float_field_encoding)
+                    .with_narthex_format(narthex_format),
+            )),
             compact_dispatcher,
             compacting: Arc::new(AtomicBool::new(false)),
             possibly_flushed: AtomicBool::new(false),
@@ -952,6 +995,7 @@ impl BulkMemtable {
             merge_mode,
             row_group_size,
             float_field_encoding,
+            narthex_format,
         }
     }
 
@@ -1155,10 +1199,6 @@ struct EncodedBulkRangeIterBuilder {
 }
 
 impl IterBuilder for EncodedBulkRangeIterBuilder {
-    fn primary_keys(&self) -> Option<crate::memtable::BoxedPrimaryKeyIterator> {
-        self.part.primary_keys()
-    }
-
     fn build(&self, _metrics: Option<MemScanMetrics>) -> Result<BoxedBatchIterator> {
         UnsupportedOperationSnafu {
             err_msg: "BatchIterator is not supported for encoded bulk memtable",
@@ -1909,7 +1949,7 @@ impl BulkMemtableBuilder {
 
 impl MemtableBuilder for BulkMemtableBuilder {
     fn build(&self, id: MemtableId, metadata: &RegionMetadataRef) -> MemtableRef {
-        let memtable = BulkMemtable::new_with_row_group_size_and_encoding(
+        Arc::new(BulkMemtable::new_with_row_group_size_and_encoding(
             id,
             self.config.clone(),
             metadata.clone(),
@@ -1919,9 +1959,8 @@ impl MemtableBuilder for BulkMemtableBuilder {
             self.merge_mode,
             self.row_group_size,
             self.float_field_encoding,
-        );
-        memtable.compactor.lock().unwrap().narthex_format = self.narthex_format;
-        Arc::new(memtable)
+            self.narthex_format,
+        ))
     }
 
     fn use_bulk_insert(&self, _metadata: &RegionMetadataRef) -> bool {
@@ -2963,6 +3002,7 @@ mod tests {
             MergeMode::LastRow,
             DEFAULT_ROW_GROUP_SIZE,
             FloatFieldEncoding::ByteStreamSplit,
+            false,
         );
 
         let bulk_part =
@@ -2995,6 +3035,38 @@ mod tests {
 
         assert!(!original_memtable.is_empty());
         assert_eq!(1, original_memtable.stats().num_rows);
+    }
+
+    #[test]
+    fn test_bulk_memtable_fork_does_not_wait_for_merge() {
+        let metadata = metadata_for_test();
+        let memtable = Arc::new(BulkMemtable::new_with_row_group_size_and_encoding(
+            333,
+            BulkMemtableConfig::default(),
+            metadata.clone(),
+            None,
+            None,
+            false,
+            MergeMode::LastRow,
+            DEFAULT_ROW_GROUP_SIZE,
+            FloatFieldEncoding::default(),
+            true,
+        ));
+
+        // A running merge holds the compactor lock until it finishes.
+        let merge_guard = memtable.compactor.lock().unwrap();
+        assert!(merge_guard.narthex_format);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let forking = memtable.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(forking.fork_inner(444, &metadata));
+        });
+        let forked = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(merge_guard);
+
+        let forked = forked.expect("fork waited for the running merge");
+        assert!(forked.narthex_format);
+        assert!(forked.compactor.lock().unwrap().narthex_format);
     }
 
     #[test]
@@ -3442,6 +3514,91 @@ mod tests {
             assert!(batch.num_rows() > 0);
         }
         assert_eq!(3, total_rows);
+    }
+
+    #[test]
+    fn test_keys_only_ranges_keep_unordered_buffers_unsorted() -> WhateverResult<()> {
+        use datatypes::value::Value;
+
+        let metadata = metadata_for_test();
+        let codec = build_primary_key_codec(&metadata);
+        let memtable = BulkMemtable::new(
+            1006,
+            BulkMemtableConfig::default(),
+            metadata,
+            None,
+            None,
+            false,
+            MergeMode::LastRow,
+        );
+        memtable.set_unordered_part_threshold(10);
+        memtable.set_unordered_part_compact_threshold(usize::MAX);
+
+        let encode_key = |k0: &str, k1: u32| -> WhateverResult<bytes::Bytes> {
+            let mut encoded = Vec::new();
+            codec.encode_values(
+                &[(0, Value::from(k0)), (1, Value::UInt32(k1))],
+                &mut encoded,
+            )?;
+            Ok(bytes::Bytes::from(encoded))
+        };
+        let z_key = encode_key("z", 1)?;
+        let a_key = encode_key("a", 2)?;
+
+        memtable.write_bulk(create_bulk_part_with_converter(
+            "z",
+            1,
+            vec![2000],
+            vec![Some(1.0)],
+            10,
+        )?)?;
+        memtable.write_bulk(create_bulk_part_with_converter(
+            "a",
+            2,
+            vec![1000],
+            vec![Some(2.0)],
+            20,
+        )?)?;
+        memtable.write_bulk(create_bulk_part_with_converter(
+            "z",
+            1,
+            vec![3000],
+            vec![Some(3.0)],
+            30,
+        )?)?;
+
+        let ranges = memtable.ranges(None, RangesOptions::default().with_keys_only(true))?;
+        assert_eq!(3, ranges.ranges.len());
+        let mut keys = Vec::new();
+        let mut time_ranges = Vec::new();
+        for range in ranges.ranges.values() {
+            time_ranges.push(range.stats().time_range());
+            let Some(keys_iter) = range.primary_keys() else {
+                return Err("keys-only range must expose primary keys"
+                    .to_string()
+                    .into());
+            };
+            keys.extend(keys_iter);
+        }
+        assert_eq!(vec![z_key.clone(), a_key, z_key], keys);
+        assert_eq!(
+            vec![
+                Some((
+                    Timestamp::new_millisecond(2000),
+                    Timestamp::new_millisecond(2000)
+                )),
+                Some((
+                    Timestamp::new_millisecond(1000),
+                    Timestamp::new_millisecond(1000)
+                )),
+                Some((
+                    Timestamp::new_millisecond(3000),
+                    Timestamp::new_millisecond(3000)
+                )),
+            ],
+            time_ranges
+        );
+        Ok(())
     }
 
     /// Helper to create a BulkPartWrapper from a BulkPart.

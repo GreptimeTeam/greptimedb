@@ -45,7 +45,7 @@ use datatypes::series::SeriesOrdering;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use smallvec::SmallVec;
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::is_metric_engine_internal_column;
 use store_api::region_engine::{
@@ -220,6 +220,10 @@ impl SeriesScan {
         &self,
         label_source: &RawLabelSource,
     ) -> Result<Option<RawScanPreparation>, BoxedError> {
+        self.stream_ctx
+            .input
+            .reject_metadata_tag_scan()
+            .map_err(BoxedError::new)?;
         if let Some(cached) = self.cached_preflight(label_source) {
             return Ok(cached);
         }
@@ -497,6 +501,41 @@ impl SeriesScan {
             &self.metrics_list,
         );
 
+        if let Some(hint) = self.stream_ctx.input.metadata_tag_scan.as_ref() {
+            ensure!(
+                partition < self.properties.num_partitions(),
+                PartitionOutOfRangeSnafu {
+                    given: partition,
+                    all: self.properties.num_partitions(),
+                }
+            );
+            let ranges = self
+                .properties
+                .partitions
+                .get(partition)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let output_schema = self.stream_ctx.input.mapper.output_schema();
+            let plan = prepared::narthex::MetadataTagPlan::new(
+                self.stream_ctx.clone(),
+                hint,
+                ranges,
+                partition,
+                self.properties.num_partitions(),
+                self.ranges_narrowed,
+                self.properties.is_logical_region(),
+            )?;
+            let stream = plan
+                .into_stream(ctx.memory_pool.clone(), metrics)
+                .map_err(|error| {
+                    common_recordbatch::error::ExternalSnafu.into_error(BoxedError::new(error))
+                });
+            return Ok(Box::pin(RecordBatchStreamWrapper::new(
+                output_schema,
+                stream,
+            )));
+        }
+
         let batch_stream =
             self.scan_batch_in_partition(ctx, partition, metrics.clone(), metrics_set)?;
 
@@ -658,6 +697,7 @@ impl SeriesScan {
 
     /// Scan [`Batch`] in all partitions one by one.
     pub(crate) fn scan_all_partitions(&self) -> Result<ScanBatchStream> {
+        self.stream_ctx.input.reject_metadata_tag_scan()?;
         let metrics_set = ExecutionPlanMetricsSet::new();
 
         let ctx = QueryScanContext::default();
@@ -766,6 +806,10 @@ impl RegionScanner for SeriesScan {
     }
 
     fn raw_series_ordering(&self) -> Result<SeriesOrdering, BoxedError> {
+        self.stream_ctx
+            .input
+            .reject_metadata_tag_scan()
+            .map_err(BoxedError::new)?;
         // Both prepared-columnar and ordinary scans guarantee key/time order.
         Ok(SeriesOrdering::KeyThenTime)
     }
@@ -779,14 +823,16 @@ impl RegionScanner for SeriesScan {
             .map(|preparation| preparation.schema))
     }
 
+    fn raw_series_identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        if self.mode == SeriesScanMode::Prepared {
+            datatypes::series::frame::SeriesIdentityEncoding::MetricId
+        } else {
+            Default::default()
+        }
+    }
+
     fn raw_series_has_explicit_labels(&self, labels: &RawLabelSource) -> Result<bool, BoxedError> {
-        let Some(mut raw) = self.prepare_raw_scan(labels)? else {
-            return Ok(false);
-        };
-        Ok(self.mode == SeriesScanMode::Prepared
-            && prepared::sample_merge_schema(&self.stream_ctx, &mut raw)
-                .map_err(BoxedError::new)?
-                .is_some())
+        Ok(self.mode == SeriesScanMode::Prepared && self.prepare_raw_scan(labels)?.is_some())
     }
 
     fn scan_series_partition(
@@ -810,12 +856,6 @@ impl RegionScanner for SeriesScan {
                     .build(),
                 ));
             }
-            // Preflight needs the declaration before the stream is polled, while preparation
-            // needs the original field indices and predicates to derive its own merge schema.
-            let explicit_labels =
-                prepared::sample_merge_schema(&self.stream_ctx, &mut preparation.clone())
-                    .map_err(BoxedError::new)?
-                    .is_some();
             let schema = preparation.schema.clone();
             let preparation = self
                 .check_scan_limit()
@@ -835,7 +875,6 @@ impl RegionScanner for SeriesScan {
                 schema,
                 labels,
                 SeriesOrdering::KeyThenTime,
-                explicit_labels,
                 Box::pin(stream),
             )));
         }

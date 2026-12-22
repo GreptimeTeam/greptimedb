@@ -73,6 +73,17 @@ pub enum FormatType {
     Narthex,
 }
 
+impl FormatType {
+    /// Returns the `sst_format` value that names this format, in every place it is reported.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PrimaryKey => "primary_key",
+            Self::Flat => "flat",
+            Self::Narthex => "narthex",
+        }
+    }
+}
+
 /// Iceberg-compatible column field ID key stored in Parquet column metadata.
 pub const PARQUET_FIELD_ID_KEY: &str = "PARQUET:field_id";
 

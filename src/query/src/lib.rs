@@ -32,6 +32,7 @@ pub mod query_engine;
 mod range_select;
 pub mod region_query;
 pub mod sql;
+mod table_progress;
 pub(crate) mod window_sort;
 
 #[cfg(test)]

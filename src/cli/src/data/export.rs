@@ -607,6 +607,7 @@ fn build_with_options(
 
 #[cfg(test)]
 mod tests {
+    use base64::prelude::*;
     use clap::Parser;
     use common_test_util::temp_dir::create_temp_dir;
 
@@ -684,6 +685,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_export_command_build_with_gcs_success() {
+        let credential = BASE64_STANDARD.encode(
+            r#"{"type":"authorized_user","client_id":"test","client_secret":"test","refresh_token":"test"}"#,
+        );
         let cmd = ExportCommand::parse_from([
             "export",
             "--addr",
@@ -696,13 +700,12 @@ mod tests {
             "--gcs-scope",
             "test-scope",
             "--gcs-credential",
-            "test-credential-content",
+            &credential,
             "--gcs-endpoint",
             "https://storage.googleapis.com",
         ]);
 
-        let result = cmd.build().await;
-        assert!(result.is_ok());
+        cmd.build().await.unwrap();
     }
 
     #[tokio::test]

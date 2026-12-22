@@ -19,6 +19,7 @@ api.workspace = true
 async-trait.workspace = true
 auth.workspace = true
 axum.workspace = true
+backon.workspace = true
 chrono.workspace = true
 clap.workspace = true
 client.workspace = true
@@ -80,6 +81,7 @@ tonic.workspace = true
 tower.workspace = true
 tracing.workspace = true
 typetag.workspace = true
+url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

@@ -20,6 +20,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::mem;
 #[cfg(any(test, feature = "testing"))]
 use std::sync::Mutex;
 #[cfg(any(test, feature = "testing"))]
@@ -42,8 +43,8 @@ use moka::ops::compute::Op;
 use moka::sync::Cache;
 use promql_parser::parser::EvalStmt;
 use query::promql::label_values::signed_millis_since_epoch;
-use query::promql::window::{WindowError, WindowGrid, is_windowable};
-use servers::error::{self as server_error, ExecuteQuerySnafu, UnexpectedResultSnafu};
+use query::promql::window::{WindowError, WindowGrid};
+use servers_api::error::{self as server_error, ExecuteQuerySnafu, UnexpectedResultSnafu};
 use snafu::ResultExt;
 use table::metadata::TableId;
 
@@ -63,6 +64,10 @@ const FILL_BYTES: u64 = 48;
 
 /// What one field of a key's schema is charged beyond the bytes of its text.
 const FIELD_BYTES: u64 = 64;
+
+/// What one source table of a key is charged beyond the bytes of its name: the
+/// `(String, TableId)` element the key's list holds.
+const SOURCE_BYTES: u64 = mem::size_of::<(String, TableId)>() as u64;
 
 /// What packing two adjacent fills into one batch adds beyond the rows of both: the packed
 /// batch's arrays and buffers, and the alignment `concat` rounds each new buffer up to.
@@ -85,7 +90,7 @@ pub enum QueryRoute {
 /// The schema is a key dimension because a table can change its schema while keeping its
 /// id: the metric engine alters a table in place when a new label appears, so a span
 /// filled before the ALTER and one read after it hold different rows under the same
-/// `table_id`, and a hit of the first must never be merged with a fill of the second.
+/// source table ids, and a hit of the first must never be merged with a fill of the second.
 ///
 /// The arrow schema is the comparison itself: `Field` and `Schema` compare and hash the
 /// same name, type, nullability and metadata, and both sort a metadata map's keys before
@@ -141,9 +146,9 @@ fn text_bytes(text: &str) -> u64 {
 /// would let one request answer another's points, which is why the list is
 /// exhaustive rather than minimal.
 ///
-/// The query text and source table are redacted in [`fmt::Debug`], since a query
-/// name and its selectors can carry tenant data; the alias and the read preference
-/// are not query text and are printed.
+/// The query text and source table names are redacted in [`fmt::Debug`], since a
+/// query name and its selectors can carry tenant data; the alias and the read
+/// preference are not query text and are printed.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct QueryIdentity {
     /// The tenant the query runs as.
@@ -154,14 +159,15 @@ pub struct QueryIdentity {
     pub schema: String,
     /// The query text exactly as the caller wrote it.
     pub query: String,
-    /// The expression's named source table, without catalog or schema.
-    pub source_table: String,
-    /// The id of the table [`QueryIdentity::source_table`] resolved to.
+    /// Every named source table the expression reads, sorted by name, each paired
+    /// with the id its name resolved to, without catalog or schema.
     ///
     /// A name alone does not identify the data: a table dropped and created again
     /// under the same name is a different table with different rows, so a span
     /// keyed on the name would answer one table's points from another's rows.
-    pub table_id: TableId,
+    /// Every source contributes its pair, so two expressions reading different
+    /// source sets never share spans.
+    pub source_tables: Vec<(String, TableId)>,
     /// The evaluation step, in milliseconds.
     ///
     /// A span keyed on one grid must never be served to another, so the step is a
@@ -169,25 +175,24 @@ pub struct QueryIdentity {
     /// identities. The caller reads it from the statement it evaluates, which is what
     /// makes a mismatch impossible rather than something planning has to reject.
     pub step_ms: i64,
-    /// The lookback delta planning applies, in milliseconds.
+    /// The lookback delta planning applies to instant selectors, in milliseconds.
     ///
-    /// Nothing in today's window allowlist reads `lookback_delta`: only subqueries do, and
-    /// no subquery is windowable, so this dimension currently separates no two requests
-    /// and must stay anyway. The day the allowlist admits an expression that reads the
-    /// delta — `deriv`, `predict_linear`, `holt_winters`, a subquery — two requests over
-    /// one span with different deltas answer different points, and a key without it would
-    /// serve one request's points to the other. Widening the allowlist has to keep this
-    /// field; removing it is not a cleanup, it is a correctness bug waiting for that day.
+    /// Only instant selectors consume the lookback: planning normalizes one to the last
+    /// sample within the delta at each evaluation point, while range functions such as
+    /// `deriv` and `predict_linear` read the range of their own selector instead. Two
+    /// requests over one span with different deltas answer an instant selector's points
+    /// differently, so a key without this field would serve one request's points to the
+    /// other.
     pub lookback_ms: i64,
     /// The planner that evaluated the query.
     pub route: QueryRoute,
     /// The output schema of the plan the spans were read from.
     ///
-    /// Two requests over one table can carry the same `table_id` and still answer
-    /// differently shaped rows, because an ALTER changes the schema in place. The
-    /// dimension is what keeps the spans of one shape from answering the other, and it
-    /// is the plan's own output schema, so a request cannot declare a shape it does not
-    /// produce.
+    /// Two requests over one source set can carry the same table ids and still
+    /// answer differently shaped rows, because an ALTER changes the schema in
+    /// place. The dimension is what keeps the spans of one shape from answering the
+    /// other, and it is the plan's own output schema, so a request cannot declare a
+    /// shape it does not produce.
     pub output_schema: PlanSchema,
     /// The optional output alias of a PromQL statement
     /// (`QueryStatement::Promql(_, alias)`).
@@ -205,33 +210,40 @@ pub struct QueryIdentity {
 }
 
 impl QueryIdentity {
-    /// The heap bytes the key's text holds, which is what an entry is charged for it.
+    /// The heap bytes the key holds, which is what an entry is charged for it.
     fn key_bytes(&self) -> u64 {
-        [
+        let bytes = [
             Some(&self.tenant),
             Some(&self.catalog),
             Some(&self.schema),
             Some(&self.query),
-            Some(&self.source_table),
             self.alias.as_ref(),
             self.read_preference.as_ref(),
         ]
         .into_iter()
         .flatten()
         .map(|text| text_bytes(text))
-        .fold(self.output_schema.bytes(), u64::saturating_add)
+        .fold(self.output_schema.bytes(), u64::saturating_add);
+        self.source_tables
+            .iter()
+            .map(|(name, _)| SOURCE_BYTES.saturating_add(text_bytes(name)))
+            .fold(bytes, u64::saturating_add)
     }
 }
 
 impl fmt::Debug for QueryIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let source_tables = self
+            .source_tables
+            .iter()
+            .map(|(_, table_id)| (REDACTED_QUERY, table_id))
+            .collect::<Vec<_>>();
         f.debug_struct("QueryIdentity")
             .field("tenant", &self.tenant)
             .field("catalog", &self.catalog)
             .field("schema", &self.schema)
             .field("query", &REDACTED_QUERY)
-            .field("source_table", &REDACTED_QUERY)
-            .field("table_id", &self.table_id)
+            .field("source_tables", &source_tables)
             .field("step_ms", &self.step_ms)
             .field("lookback_ms", &self.lookback_ms)
             .field("route", &self.route)
@@ -376,8 +388,8 @@ impl Cover {
 /// Why a statement must not be cached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BypassReason {
-    /// The expression is outside the windowable allowlist
-    /// ([`query::promql::window::is_windowable`]).
+    /// The expression is not a window-local expression
+    /// ([`query::promql::window::WindowError::NotEligible`]).
     NotWindowable,
     /// The statement's span or its step cannot be planned.
     InvalidSpan,
@@ -437,7 +449,7 @@ impl SpanPlan {
 ///
 /// The rule, in one place:
 ///
-/// - the expression has to be inside the windowable allowlist, because only there does one
+/// - the expression has to be a window-local expression, because only then does one
 ///   output point depend on nothing but its own window history — which is what makes the
 ///   rows of a completed read reusable for exactly the span it read;
 /// - every point before `now - tail` is cacheable, and nothing at or after it is: those
@@ -450,9 +462,6 @@ pub fn plan_spans(
     tail: Duration,
     now: SystemTime,
 ) -> Result<SpanPlan, BypassReason> {
-    if !is_windowable(&stmt.expr) {
-        return Err(BypassReason::NotWindowable);
-    }
     let grid = WindowGrid::of(stmt)?;
     let now_ms = signed_millis_since_epoch(now).map_err(|_| BypassReason::Overflow)?;
     let tail_ms = i64::try_from(tail.as_millis()).unwrap_or(i64::MAX);
@@ -895,13 +904,15 @@ impl PromqlRollupCache {
         u64::from(weight) <= self.config.max_bytes()
     }
 
-    /// Publishes `fill` as the newest rows of `identity`'s grid.
+    /// Publishes `fill` into the entry of `identity`'s grid.
     ///
     /// The fill is merged into whatever is resident, under moka's per-key lock, so two writes
     /// of one shape never interleave their merges:
     ///
-    /// - nothing resident, or a resident span the fill does not reach, or one the fill covers:
-    ///   the fill becomes the entry, with a deadline of its own;
+    /// - nothing resident, a resident span that ends before a gap the fill starts after, or
+    ///   one the fill covers: the fill becomes the entry, with a deadline of its own;
+    /// - a resident span that starts after a gap the fill ends before: nothing, because the
+    ///   entry keeps the newer data;
     /// - a resident span the fill touches: the fill is appended or prepended, and the entry
     ///   inherits the resident deadline, so a growing span is never served longer than the
     ///   fill that started it;
@@ -953,9 +964,14 @@ impl PromqlRollupCache {
         };
         let resident = current.span();
         let span = fill.span;
-        let disjoint = span.end_ms() < resident.start_ms() || span.start_ms() > resident.end_ms();
+        // One entry holds one span, so across a gap it keeps the side with newer data, not the
+        // later write.
+        if span.end_ms() < resident.start_ms() {
+            return Op::Nop;
+        }
+        let later = span.start_ms() > resident.end_ms();
         let covering = span.start_ms() <= resident.start_ms() && span.end_ms() >= resident.end_ms();
-        if disjoint || covering {
+        if later || covering {
             return self.weighed(identity, Arc::new(fill), None, now + self.config.ttl());
         }
         if span.start_ms() >= resident.start_ms() && span.end_ms() <= resident.end_ms() {
@@ -1295,7 +1311,7 @@ mod tests {
     #[test]
     fn a_non_windowable_expression_bypasses_the_cache() {
         let cache = cache();
-        let stmt = stmt_from("http_requests_total + 1", HEAD_MS, 10, STEP_MS);
+        let stmt = stmt_from("http_requests_total offset 1m", HEAD_MS, 10, STEP_MS);
         assert_eq!(
             cache.plan(&stmt, at(LATER_MS)),
             Err(BypassReason::NotWindowable)
@@ -1312,6 +1328,22 @@ mod tests {
         assert!(
             printed.contains(&TABLE_ID.to_string()),
             "the table id is part of the key, so it is printed: {printed}"
+        );
+
+        let multi = QueryIdentity {
+            source_tables: vec![
+                ("http_requests_total".to_string(), TABLE_ID),
+                ("request_duration_seconds".to_string(), TABLE_ID + 1),
+            ],
+            ..identity()
+        };
+        let printed = format!("{multi:?}");
+        assert!(!printed.contains("http_requests_total"));
+        assert!(!printed.contains("request_duration_seconds"));
+        assert!(printed.contains(REDACTED_QUERY));
+        assert!(
+            printed.contains(&(TABLE_ID + 1).to_string()),
+            "every source table id is printed: {printed}"
         );
     }
 
@@ -1520,12 +1552,12 @@ mod tests {
     }
 
     #[test]
-    fn a_fill_that_does_not_reach_the_resident_span_replaces_it() {
+    fn a_fill_after_a_gap_replaces_the_resident_span() {
         let cache = cache();
         publish(&cache, marked(span(HEAD_MS, SPAN_STEPS), 1));
 
-        // A gap: the two spans are not contiguous, so one entry cannot hold both and the
-        // newer fill is the one resident.
+        // A gap: the two spans are not contiguous, so one entry cannot hold both, and the
+        // fill holds the newer data.
         publish(&cache, marked(span(HEAD_MS + 2 * SPAN_MS, SPAN_STEPS), 2));
 
         let slices = fills(&cache, span(HEAD_MS + 2 * SPAN_MS, SPAN_STEPS));
@@ -1538,6 +1570,27 @@ mod tests {
                 .slices()
                 .is_empty(),
             "the span before the gap is gone"
+        );
+    }
+
+    #[test]
+    fn a_fill_before_a_gap_leaves_the_resident_span_and_its_deadline() {
+        let cache = cache();
+        let resident = span(HEAD_MS + 2 * SPAN_MS, SPAN_STEPS);
+        publish(&cache, marked(resident, 1));
+        let mid = Instant::now();
+
+        // The fill holds older data than the resident span, so the entry keeps the resident
+        // one, under the deadline it already had.
+        publish(&cache, marked(span(HEAD_MS, SPAN_STEPS), 2));
+
+        let slices = fills(&cache, resident);
+        assert_eq!(1, slices.len());
+        assert_eq!(resident, slices[0].0.span);
+        assert_eq!(vec![1; SPAN_STEPS as usize], marks(&slices[0].0.rows));
+        assert!(
+            served_at(&cache, resident, mid + TTL).slices().is_empty(),
+            "the dropped fill does not renew the resident deadline"
         );
     }
 
@@ -1773,7 +1826,7 @@ mod tests {
         // Dropping the table and creating it again under the same name leaves the request
         // otherwise identical and changes only the id the name resolves to.
         let recreated = Arc::new(QueryIdentity {
-            table_id: RECREATED_TABLE_ID,
+            source_tables: vec![("http_requests_total".to_string(), RECREATED_TABLE_ID)],
             ..identity()
         });
         let cover = cache.cover(&recreated, resident, Instant::now());
@@ -1865,7 +1918,7 @@ mod tests {
         let cache = PromqlRollupCache::new(tiny);
         for index in 0..6u32 {
             let identity = Arc::new(QueryIdentity {
-                table_id: TABLE_ID + index,
+                source_tables: vec![("http_requests_total".to_string(), TABLE_ID + index)],
                 ..identity()
             });
             cache.publish(&identity, filled(span(HEAD_MS, SPAN_STEPS)));
@@ -1901,6 +1954,23 @@ mod tests {
             long_weight - short_weight,
             u64::try_from(selector.len() - identity().query.len()).unwrap(),
             "the entry is charged every byte the key's text holds"
+        );
+
+        let multi_source = QueryIdentity {
+            source_tables: vec![
+                ("http_requests_total".to_string(), TABLE_ID),
+                ("request_duration_seconds".to_string(), TABLE_ID + 1),
+            ],
+            ..identity()
+        };
+        let multi_weight = u64::from(
+            value_weight(&multi_source, Some(&fill), None)
+                .expect("the multi-source key fits a weight"),
+        );
+        assert_eq!(
+            multi_weight - short_weight,
+            SOURCE_BYTES + u64::try_from("request_duration_seconds".len()).unwrap(),
+            "every source table pair is charged its element and its name"
         );
     }
 

@@ -14,13 +14,15 @@
 
 //! [ExtensionPlanner] implementation for distributed planner
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use ahash::HashMap;
 use arrow_schema::SortOptions;
 use async_trait::async_trait;
-use catalog::CatalogManagerRef;
+use catalog_api::CatalogManagerRef;
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
+use common_meta::rpc::router::RegionRoute;
 use common_telemetry::debug;
 use datafusion::catalog::Session;
 use datafusion::common::Result;
@@ -35,6 +37,7 @@ use datafusion_common::{DataFusionError, TableReference};
 use datafusion_expr::{Extension, LogicalPlan, UserDefinedLogicalNode};
 use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
 use datatypes::prelude::ConcreteDataType;
+use datatypes::series::frame::SeriesIdentityEncoding;
 use datatypes::value::Value;
 use partition::expr::{Operand, PartitionExpr, RestrictedOp};
 use partition::function::IcebergHash;
@@ -44,17 +47,21 @@ use snafu::{OptionExt, ResultExt};
 use store_api::metric_engine_consts::{DATA_SCHEMA_TABLE_ID_COLUMN_NAME, METRIC_ENGINE_NAME};
 use store_api::storage::{RegionId, TableId};
 use table::TableRef;
-use table::metadata::{TableInfo, TableType};
+use table::metadata::{TableInfo, TableInfoRef, TableType};
 use table::table::adapter::DfTableProviderAdapter;
 use table::table_name::TableName;
 
-use crate::dist_plan::MaterializedInput;
 use crate::dist_plan::PredicateExtractor;
+use crate::dist_plan::commutativity::requires_single_region_route;
 use crate::dist_plan::materialize_broadcast_join::MaterializeBroadcastJoin;
 use crate::dist_plan::materialize_exec::MaterializeExec;
-use crate::dist_plan::merge_scan::{MergeScanBroadcast, MergeScanExec, MergeScanLogicalPlan};
+use crate::dist_plan::merge_scan::{
+    MergeScanBroadcast, MergeScanExec, RouteLayout, requires_whole_series_routes,
+    routes_changed_error,
+};
 use crate::dist_plan::merge_sort::{MergeSortExec, MergeSortLogicalPlan};
 use crate::dist_plan::region_pruner::{ConstraintPruner, partition_comparison_matches};
+use crate::dist_plan::{MaterializedInput, MergeScanLogicalPlan};
 use crate::error::{CatalogSnafu, PartitionRuleManagerSnafu, TableNotFoundSnafu};
 use crate::optimizer::expr_depth;
 use crate::region_query::RegionQueryHandlerRef;
@@ -156,6 +163,119 @@ pub struct DistExtensionPlanner {
     enable_per_region_metrics: bool,
 }
 
+struct RegionReadPlan {
+    regions: Vec<RegionId>,
+    series_disjoint: bool,
+    route_layout: RouteLayout,
+    raw_identity: Option<SeriesIdentityEncoding>,
+}
+
+/// The partition layout captured by a scan's table metadata, including physical
+/// partition columns hidden from a logical metric table's schema.
+struct CapturedScanLayout {
+    columns: BTreeSet<String>,
+}
+
+impl CapturedScanLayout {
+    fn capture(table: &TableRef, table_info: &TableInfo) -> Self {
+        let mut columns = table_info
+            .meta
+            .partition_column_names()
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        if let Some(rules) = table.partition_rules() {
+            columns.extend(rules.extra_phy_cols_not_in_logical_table.iter().cloned());
+        }
+        Self { columns }
+    }
+
+    fn matches_route(&self, routes: &[RegionRoute]) -> bool {
+        routes_match_partition_layout(&self.columns, routes)
+    }
+}
+
+/// Whether the physical routes still describe the partition layout a scan captured.
+///
+/// A route that partitions on a column the captured scan does not know about has
+/// changed layout: a series the scan may hold in one region can now be split.
+/// Routes without partition expressions describe an unpartitioned layout, and a
+/// single region covers every layout, so it matches any captured layout. Missing
+/// entries may sit alongside partition expressions when every present expression
+/// uses captured columns; region pruning then falls back to all regions and
+/// disjointness remains unproven. A route with a nonempty legacy `Value`/`MaxValue`
+/// bound parses as no expression, but a route set where every region carries one
+/// still matches; legacy bounds mixed with missing entries or expressions do not.
+/// Duplicate region numbers or malformed route expressions do not match. Route
+/// leader placement is irrelevant here.
+fn routes_match_partition_layout(columns: &BTreeSet<String>, routes: &[RegionRoute]) -> bool {
+    if routes.is_empty() {
+        return false;
+    }
+    let mut partitioned = 0usize;
+    let mut legacy_bounds = 0usize;
+    let mut route_columns = BTreeSet::new();
+    let mut region_numbers = std::collections::HashSet::with_capacity(routes.len());
+    for route in routes {
+        if !region_numbers.insert(route.region.id.region_number()) {
+            return false;
+        }
+        let partition_expr = route.region.partition_expr();
+        match PartitionExpr::from_json_str(&partition_expr) {
+            Ok(Some(expr)) => {
+                partitioned += 1;
+                let mut names = std::collections::HashSet::new();
+                expr.collect_column_names(&mut names);
+                if names.is_empty() {
+                    return false;
+                }
+                route_columns.extend(names);
+            }
+            Ok(None) if !partition_expr.is_empty() => legacy_bounds += 1,
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+    }
+    if partitioned == 0 {
+        if legacy_bounds == routes.len() {
+            return true;
+        }
+        if legacy_bounds > 0 {
+            return false;
+        }
+        return columns.is_empty() || routes.len() == 1;
+    }
+    if legacy_bounds > 0 || columns.is_empty() {
+        return false;
+    }
+    route_columns.iter().all(|name| columns.contains(name))
+}
+
+fn routes_mix_missing_and_present_partition_expressions(routes: &[RegionRoute]) -> bool {
+    let mut missing = false;
+    let mut present = false;
+    for route in routes {
+        if route.region.partition_expr().is_empty() {
+            missing = true;
+        } else {
+            present = true;
+        }
+    }
+    missing && present
+}
+
+fn is_routes_changed_error(error: &DataFusionError) -> bool {
+    matches!(
+        error,
+        DataFusionError::External(source)
+            if source
+                .downcast_ref::<crate::error::Error>()
+                .is_some_and(|error| matches!(
+                    error,
+                    crate::error::Error::RoutesChangedDuringPlanning { .. }
+                ))
+    )
+}
+
 impl DistExtensionPlanner {
     pub fn new(
         catalog_manager: CatalogManagerRef,
@@ -200,23 +320,17 @@ impl ExtensionPlanner for DistExtensionPlanner {
         // slot at execution time, encodes the bound join once and ships it to the regions.
         if let Some(broadcast_join) = node.as_any().downcast_ref::<MaterializeBroadcastJoin>() {
             let remote_input = broadcast_join.remote_input();
-            // `MaterializedInput` is a leaf, so the probe fragment is the only scan of the
-            // template: routing and pruning only look at the probe side, because a plan with two
-            // inputs clears the extracted predicates.
-            //
-            // The plan to route with is the probe's merge scan input, not the fragment the
-            // regions run: the fragment carries the shell of the probe side, whose predicates
-            // name the columns of the boundary (a filter on a renamed partition column, for
-            // instance), while pruning matches bare column names against the physical table and
-            // would keep the wrong regions. An ordinary `MergeScan` of the same side routes on
-            // exactly this plan, so the broadcast stage keeps the same region set.
+            // Route on the same input as the probe's ordinary `MergeScan`. The join template
+            // has two inputs, and the probe fragment may carry extra filters above the scan.
             let routing_plan = broadcast_join.probe_routing();
             let Some(table_name) = Self::extract_full_table_name(routing_plan)? else {
                 return Err(DataFusionError::Plan(
                     "a materialized broadcast join has no region route table".to_string(),
                 ));
             };
-            let (regions, series_disjoint) = self.get_regions(&table_name, routing_plan).await?;
+            let route_plan = self.get_region_plan(&table_name, routing_plan).await?;
+            let regions = route_plan.regions;
+            let series_disjoint = route_plan.series_disjoint;
 
             let session_state =
                 session
@@ -256,6 +370,7 @@ impl ExtensionPlanner for DistExtensionPlanner {
                 self.enable_per_region_metrics,
             )?
             .with_raw_series_disjoint(series_disjoint)?
+            .with_route_layout(route_plan.route_layout)
             .with_broadcast(MergeScanBroadcast::new(materialize));
             return Ok(Some(Arc::new(merge_scan_plan) as _));
         }
@@ -279,29 +394,38 @@ impl ExtensionPlanner for DistExtensionPlanner {
         }
 
         let optimized_plan = input_plan;
-        let direct_raw = matches!(input_plan, LogicalPlan::Extension(extension)
-            if extension.node.as_any().is::<promql::extension_plan::RawSeriesSource>());
+        // A region-local series plan only answers correctly on the regions, so a routing failure
+        // is returned rather than replaced by a local plan.
+        let requires_regions = matches!(input_plan, LogicalPlan::Extension(extension)
+            if extension.node.as_any().is::<promql::extension_plan::RawSeriesSource>())
+            || requires_whole_series_routes(input_plan)?;
         let Some(table_name) = Self::extract_full_table_name(input_plan)? else {
-            if direct_raw {
+            if requires_regions {
                 return Err(DataFusionError::Plan(
-                    "raw series source has no region route table".into(),
+                    "a region-local series plan has no region route table".into(),
                 ));
             }
             // no relation found in input plan, going to execute them locally
             return fallback(optimized_plan).await;
         };
 
-        let (regions, series_disjoint) = match self.get_regions(&table_name, input_plan).await {
-            Ok(regions) => regions,
-            Err(error) if direct_raw => {
+        let route_plan = match self.get_region_plan(&table_name, input_plan).await {
+            Ok(route_plan) => route_plan,
+            Err(error) if requires_regions || is_routes_changed_error(&error) => {
                 return Err(error);
             }
             // Existing non-raw plans may still execute locally when no peers are found.
             Err(_) => return fallback(optimized_plan).await,
         };
+        let regions = route_plan.regions;
+        let series_disjoint = route_plan.series_disjoint;
 
         // TODO(ruihang): generate different execution plans for different variant merge operation
         let schema = merge_scan.schema().as_arrow();
+        let raw_schema = route_plan
+            .raw_identity
+            .map(|identity| identity.declare(Arc::new(schema.clone())));
+        let schema = raw_schema.as_deref().unwrap_or(schema);
         let session_state = session
             .as_any()
             .downcast_ref::<SessionState>()
@@ -343,7 +467,8 @@ impl ExtensionPlanner for DistExtensionPlanner {
             merge_scan.remote_dyn_filter_producer_id(),
             self.enable_per_region_metrics,
         )?
-        .with_raw_series_disjoint(series_disjoint)?;
+        .with_raw_series_disjoint(series_disjoint)?
+        .with_route_layout(route_plan.route_layout);
         let merge_scan_plan = Arc::new(merge_scan_plan) as Arc<dyn ExecutionPlan>;
         match label_set_source {
             Some(source) => source.merged_by_label_set(merge_scan_plan).map(Some),
@@ -378,12 +503,24 @@ impl DistExtensionPlanner {
         Ok(extractor.table_name)
     }
 
-    /// Selects the regions of the ordinary distributed plan.
+    #[cfg(test)]
     async fn get_regions(
         &self,
         table_name: &TableName,
         logical_plan: &LogicalPlan,
     ) -> Result<(Vec<RegionId>, bool)> {
+        self.get_region_plan(table_name, logical_plan)
+            .await
+            .map(|plan| (plan.regions, plan.series_disjoint))
+    }
+
+    /// Selects the regions of the ordinary distributed plan and the route layout
+    /// they were selected from.
+    async fn get_region_plan(
+        &self,
+        table_name: &TableName,
+        logical_plan: &LogicalPlan,
+    ) -> Result<RegionReadPlan> {
         let mut extractor = TableScanExtractor::default();
         let _ = logical_plan.visit(&mut extractor)?;
         // Resolving by name again could bind an authorized scan to a replacement table.
@@ -416,6 +553,11 @@ impl DistExtensionPlanner {
             .find_physical_table_route_with_id(table_info.table_id())
             .await
             .context(PartitionRuleManagerSnafu)?;
+        if requires_single_region_route(logical_plan)?
+            && !physical_route_single_region(physical_table_id, &physical_table_route.region_routes)
+        {
+            return Err(routes_changed_error(table_name));
+        }
         let all_regions = physical_table_route
             .region_routes
             .iter()
@@ -433,6 +575,28 @@ impl DistExtensionPlanner {
             table_info.meta.partition_key_indices,
             partition_columns,
             all_regions,
+        );
+        let route_layout = RouteLayout::new(
+            table_info.table_id(),
+            physical_table_id,
+            &physical_table_route.region_routes,
+        );
+        let captured_layout = CapturedScanLayout::capture(&table, &table_info);
+        if !captured_layout.matches_route(&physical_table_route.region_routes) {
+            debug!(
+                "DistExtensionPlanner: route layout no longer matches the captured scan for table {}: captured partition columns {:?}, route regions {:?}",
+                table_name,
+                captured_layout.columns,
+                physical_table_route
+                    .region_routes
+                    .iter()
+                    .map(|route| route.region.id.region_number())
+                    .collect::<Vec<_>>(),
+            );
+            return Err(routes_changed_error(table_name));
+        }
+        let missing_partition_expr_mixed = routes_mix_missing_and_present_partition_expressions(
+            &physical_table_route.region_routes,
         );
         let partitioned_by_table_id = physical_table_id != table_info.table_id()
             && table_info.meta.engine == METRIC_ENGINE_NAME
@@ -455,8 +619,9 @@ impl DistExtensionPlanner {
                     })
             };
 
-            if partition_expressions.is_empty()
-                && (!partitioned_by_table_id || all_regions.len() == 1)
+            if missing_partition_expr_mixed
+                || (partition_expressions.is_empty()
+                    && (!partitioned_by_table_id || all_regions.len() == 1))
             {
                 break 'pruning all_regions;
             }
@@ -508,8 +673,8 @@ impl DistExtensionPlanner {
             }
 
             // Repartition publishes new bounds before staging regions serve them. If any route is
-            // staging, skip hash inference for the whole table. This checks only the planning-time
-            // layout: MergeScanExec sends the selected IDs without a partition version.
+            // staging, skip hash inference for the whole table. MergeScanExec carries no partition
+            // version on the region request; it instead rechecks the route layout at execution.
             let scan_equalities = if partition_expressions.is_empty()
                 || physical_table_route
                     .region_routes
@@ -569,28 +734,57 @@ impl DistExtensionPlanner {
             .map(|region| RegionId::new(table_info.table_id(), region.region_number()))
             .collect::<Vec<_>>();
 
-        // A selected region is trivially disjoint. For several regions the proof must
-        // use the captured scan and the physical route's table metadata, not a logical
-        // metric table's possibly incomplete partition columns.
-        let series_disjoint = if regions.len() <= 1 {
-            true
-        } else if captured_table.is_none() {
-            false
-        } else {
-            let physical_info = if physical_table_id == table_info.table_id() {
-                Some(table_info.clone())
+        // For several regions the proof must use the captured scan.
+        let series_disjoint =
+            if missing_partition_expr_mixed || (captured_table.is_none() && regions.len() > 1) {
+                false
+            } else {
+                regions_series_disjoint(
+                    &self.catalog_manager,
+                    &table_info,
+                    physical_table_id,
+                    &physical_table_route.region_routes,
+                    &regions,
+                )
+                .await
+            };
+        // Logical metric tables inherit the identity layout of their physical data region.
+        let raw_identity = if matches!(logical_plan, LogicalPlan::Extension(extension)
+            if extension.node.as_any().is::<promql::extension_plan::RawSeriesSource>())
+        {
+            let physical = if physical_table_id == table_info.table_id() {
+                table_info
             } else {
                 self.catalog_manager
                     .table_info_by_id(physical_table_id)
                     .await
-                    .ok()
-                    .flatten()
+                    .context(CatalogSnafu)?
+                    .with_context(|| TableNotFoundSnafu {
+                        table: physical_table_id.to_string(),
+                    })?
             };
-            physical_info.is_some_and(|info| {
-                physical_regions_disjoint(&info, &physical_table_route.region_routes, &regions)
-            })
+            Some(
+                if physical
+                    .meta
+                    .options
+                    .extra_options
+                    .get(store_api::mito_engine_options::SST_FORMAT_KEY)
+                    .is_some_and(|format| format == "narthex")
+                {
+                    SeriesIdentityEncoding::MetricId
+                } else {
+                    SeriesIdentityEncoding::PrimaryKey
+                },
+            )
+        } else {
+            None
         };
-        Ok((regions, series_disjoint))
+        Ok(RegionReadPlan {
+            raw_identity,
+            regions,
+            series_disjoint,
+            route_layout,
+        })
     }
 
     /// Resolves the partition-column types that are safe to use for region pruning.
@@ -692,7 +886,9 @@ impl DistExtensionPlanner {
         table_name: &TableName,
         logical_plan: &LogicalPlan,
     ) -> Result<(Vec<RegionId>, bool)> {
-        self.get_regions(table_name, logical_plan).await
+        self.get_region_plan(table_name, logical_plan)
+            .await
+            .map(|plan| (plan.regions, plan.series_disjoint))
     }
 }
 
@@ -784,9 +980,64 @@ fn simplify_metric_partition_expr(
     }
 }
 
+/// Checks all regions of the table, so the proof holds for any regions physical planning selects
+/// unless the table is repartitioned in between; physical planning and execution separately
+/// recheck that the route layout still matches the captured scan.
+pub(crate) async fn table_series_disjoint(
+    catalog_manager: &CatalogManagerRef,
+    partition_rule_manager: &PartitionRuleManagerRef,
+    table_info: &TableInfoRef,
+) -> bool {
+    let Ok((physical_table_id, route)) = partition_rule_manager
+        .find_physical_table_route_with_id(table_info.table_id())
+        .await
+    else {
+        return false;
+    };
+    let regions = route
+        .region_routes
+        .iter()
+        .map(|route| RegionId::new(table_info.table_id(), route.region.id.region_number()))
+        .collect::<Vec<_>>();
+    regions_series_disjoint(
+        catalog_manager,
+        table_info,
+        physical_table_id,
+        &route.region_routes,
+        &regions,
+    )
+    .await
+}
+
+/// The proof uses the physical table's metadata, not a logical metric table's possibly incomplete
+/// partition columns.
+async fn regions_series_disjoint(
+    catalog_manager: &CatalogManagerRef,
+    table_info: &TableInfoRef,
+    physical_table_id: TableId,
+    routes: &[common_meta::rpc::router::RegionRoute],
+    regions: &[RegionId],
+) -> bool {
+    if regions.len() <= 1 {
+        return true;
+    }
+    let physical_info = if physical_table_id == table_info.table_id() {
+        Some(table_info.clone())
+    } else {
+        catalog_manager
+            .table_info_by_id(physical_table_id)
+            .await
+            .ok()
+            .flatten()
+    };
+    physical_info.is_some_and(|info| physical_regions_disjoint(&info, routes, regions))
+}
+
 /// Prove that every physical routing column belongs to the complete raw primary key.
 /// Unknown indices, missing route expressions, or route columns not represented in physical
 /// partition metadata cannot establish disjointness. Reserved-looking names have no special status.
+/// Nor can a staging route: repartition publishes the target rule on it while the region may still
+/// serve rows laid out by the previous rule.
 fn physical_regions_disjoint(
     table_info: &TableInfo,
     routes: &[common_meta::rpc::router::RegionRoute],
@@ -815,14 +1066,19 @@ fn physical_regions_disjoint(
         .iter()
         .map(|index| columns[*index].name.as_str())
         .collect::<std::collections::HashSet<_>>();
+    // `None` marks a region number with more than one route.
+    let mut routes_by_number = std::collections::HashMap::with_capacity(routes.len());
+    for route in routes {
+        routes_by_number
+            .entry(route.region.id.region_number())
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(route));
+    }
     for region in regions {
-        let mut matching = routes
-            .iter()
-            .filter(|route| route.region.id.region_number() == region.region_number());
-        let Some(route) = matching.next() else {
+        let Some(Some(route)) = routes_by_number.get(&region.region_number()) else {
             return false;
         };
-        if matching.next().is_some() {
+        if route.is_leader_staging() {
             return false;
         }
         let Ok(Some(expression)) = PartitionExpr::from_json_str(&route.region.partition_expr())
@@ -840,6 +1096,14 @@ fn physical_regions_disjoint(
         }
     }
     true
+}
+
+/// Whether the complete physical route has exactly one region, which owns every row.
+fn physical_route_single_region(physical_table_id: TableId, routes: &[RegionRoute]) -> bool {
+    let [route] = routes else {
+        return false;
+    };
+    route.region.id.table_id() == physical_table_id
 }
 
 fn partition_column_types(table_info: &TableInfo) -> Vec<(String, ConcreteDataType)> {
@@ -926,6 +1190,8 @@ mod tests {
     use catalog::memory::MemoryCatalogManager;
     use catalog::{CatalogManagerRef, RegisterTableRequest};
     use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
+    use common_error::ext::ErrorExt;
+    use common_error::status_code::StatusCode;
     use common_meta::cache::new_table_route_cache;
     use common_meta::key::TableMetadataManager;
     use common_meta::key::table_route::TableRouteValue;
@@ -957,7 +1223,7 @@ mod tests {
 
     use datafusion_expr::JoinType;
 
-    use super::{DistExtensionPlanner, physical_regions_disjoint};
+    use super::{DistExtensionPlanner, physical_regions_disjoint, routes_match_partition_layout};
     use crate::dist_plan::{MaterializeBroadcastJoin, MaterializedInput, MergeScanExec};
     use crate::region_query::{RegionQueryHandler, RegionQueryTarget};
 
@@ -1088,6 +1354,7 @@ mod tests {
                 physical_partition_keys,
                 table_route,
                 stale_partition_cache,
+                None,
             )
             .await;
         (planner, filtered_probe_plan(table_source), table_name)
@@ -1126,6 +1393,7 @@ mod tests {
             physical_partition_keys,
             TableRouteValue::physical(routes),
             None,
+            None,
         )
         .await
     }
@@ -1135,13 +1403,35 @@ mod tests {
         physical_partition_keys: Vec<usize>,
         table_route: TableRouteValue,
         stale_partition_cache: Option<PhysicalPartitionInfo>,
+        format: Option<&str>,
     ) -> (DistExtensionPlanner, Arc<DefaultTableSource>, TableName) {
-        let logical_info = table_info(LOGICAL_TABLE_ID, "logical", logical_columns, vec![0]);
-        let physical_info = table_info(
+        let mut physical_info = table_info(
             PHYSICAL_TABLE_ID,
             "physical",
             &["host", "rack", DATA_SCHEMA_TABLE_ID_COLUMN_NAME],
             physical_partition_keys,
+        );
+        if let Some(format) = format {
+            physical_info
+                .meta
+                .options
+                .extra_options
+                .insert("sst_format".into(), format.into());
+        }
+        let logical_partition_keys = physical_info
+            .meta
+            .partition_column_names()
+            .filter_map(|name| {
+                logical_columns
+                    .iter()
+                    .position(|column| *column == name.as_str())
+            })
+            .collect();
+        let logical_info = table_info(
+            LOGICAL_TABLE_ID,
+            "logical",
+            logical_columns,
+            logical_partition_keys,
         );
         let hidden_columns: Vec<_> = physical_info
             .meta
@@ -1262,6 +1552,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn raw_identity_uses_physical_table_format() {
+        use datatypes::series::frame::SeriesIdentityEncoding;
+        use promql::extension_plan::RawSeriesSource;
+        for (format, expected) in [
+            (None, SeriesIdentityEncoding::PrimaryKey),
+            (Some("narthex"), SeriesIdentityEncoding::MetricId),
+        ] {
+            let (planner, source, name) = planner_and_source_for_routes_with_partition_cache(
+                &["host"],
+                vec![0],
+                TableRouteValue::physical(vec![region_route(1, None)]),
+                None,
+                format,
+            )
+            .await;
+            let raw = RawSeriesSource::try_new(
+                Arc::from("logical"),
+                vec!["host".into()],
+                vec!["value".into()],
+                filtered_probe_plan(source),
+            )
+            .unwrap();
+            let plan = LogicalPlan::Extension(datafusion_expr::Extension {
+                node: Arc::new(raw),
+            });
+            let route = planner.get_region_plan(&name, &plan).await.unwrap();
+            assert_eq!(route.raw_identity, Some(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn range_pruning_ignores_filters_above_projection_or_limit() {
+        let (planner, source, table_name) = planner_and_source(
+            &["host", "rack"],
+            vec![0, 1],
+            physical_partition_expressions(),
+        )
+        .await;
+        let scan = LogicalPlanBuilder::scan("logical", source, None).unwrap();
+        let renamed = scan
+            .clone()
+            .project(vec![df_col("rack").alias("host")])
+            .unwrap();
+        let limited = scan.limit(0, Some(1)).unwrap();
+
+        for input in [renamed, limited] {
+            let plan = input
+                .filter(df_col("host").eq(lit("zzz")))
+                .unwrap()
+                .build()
+                .unwrap();
+            let (regions, _) = planner.get_regions(&table_name, &plan).await.unwrap();
+            assert_all_logical_regions(regions);
+        }
+    }
+
+    #[tokio::test]
+    async fn range_pruning_keeps_inner_filter_below_projection_and_limit() {
+        let (planner, source, table_name) = planner_and_source(
+            &["host", "rack"],
+            vec![0, 1],
+            physical_partition_expressions(),
+        )
+        .await;
+        // Only the inner host = 'a' constrains the partition key. The outer host is rack.
+        let plan = LogicalPlanBuilder::from(filtered_probe_plan(source))
+            .project(vec![df_col("rack").alias("host")])
+            .unwrap()
+            .limit(0, Some(1))
+            .unwrap()
+            .filter(df_col("host").eq(lit("zzz")))
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let (regions, _) = planner.get_regions(&table_name, &plan).await.unwrap();
+        assert_eq!(regions, vec![RegionId::new(LOGICAL_TABLE_ID, 1)]);
+    }
+
+    #[tokio::test]
+    async fn range_pruning_keeps_scan_filters_below_fetch() {
+        let (planner, source, table_name) =
+            planner_and_source(&["host"], vec![0, 1], physical_partition_expressions()).await;
+        let plan = LogicalPlanBuilder::scan_with_filters_fetch(
+            "logical",
+            source,
+            None,
+            vec![df_col("host").eq(lit("a"))],
+            Some(1),
+        )
+        .unwrap()
+        .filter(df_col("host").eq(lit("zzz")))
+        .unwrap()
+        .build()
+        .unwrap();
+
+        let (regions, _) = planner.get_regions(&table_name, &plan).await.unwrap();
+        assert_eq!(regions, vec![RegionId::new(LOGICAL_TABLE_ID, 1)]);
+    }
+
+    #[tokio::test]
     async fn region_routing_uses_captured_table() {
         let (mut planner, plan, table_name) = planner_and_plan(vec![0], vec![None]).await;
         planner.catalog_manager = MemoryCatalogManager::with_default_setup();
@@ -1339,8 +1730,11 @@ mod tests {
 
     #[tokio::test]
     async fn missing_physical_partition_datatype_falls_back_to_all_logical_regions() {
-        let (planner, plan, table_name) =
-            planner_and_plan(vec![0], physical_partition_expressions()).await;
+        let (mut planner, plan, table_name) =
+            planner_and_plan(vec![0, 1], physical_partition_expressions()).await;
+        // The captured layout still matches the route, but the physical table
+        // metadata needed for pruning is gone.
+        planner.catalog_manager = MemoryCatalogManager::with_default_setup();
 
         let (regions, _) = planner.get_regions(&table_name, &plan).await.unwrap();
         assert_all_logical_regions(regions);
@@ -1352,8 +1746,9 @@ mod tests {
         expressions[1] = None;
         let (planner, plan, table_name) = planner_and_plan(vec![0, 1], expressions).await;
 
-        let (regions, _) = planner.get_regions(&table_name, &plan).await.unwrap();
+        let (regions, disjoint) = planner.get_regions(&table_name, &plan).await.unwrap();
         assert_all_logical_regions(regions);
+        assert!(!disjoint);
     }
 
     #[tokio::test]
@@ -1432,9 +1827,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unfiltered_tag_partitioned_scan_keeps_all_regions() {
-        // The captured table still describes tag partitioning, even if a newer
-        // route already contains rules for __table_id.
+    async fn route_using_a_column_outside_the_captured_layout_is_request_outdated() {
+        // The captured table describes tag partitioning while the newer route
+        // contains rules for __table_id.
         let id = partition_col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME);
         let bound = Value::UInt32(LOGICAL_TABLE_ID);
         for tag_keys in [vec![0], vec![0, 1]] {
@@ -1443,13 +1838,13 @@ mod tests {
                 Some(id.clone().gt_eq(bound.clone())),
             ];
             let (planner, plan, table) = planner_and_plan(tag_keys, rules).await;
-            let (regions, _) = planner.get_regions(&table, plan.inputs()[0]).await.unwrap();
+            let error = planner
+                .get_regions(&table, plan.inputs()[0])
+                .await
+                .unwrap_err();
             assert_eq!(
-                regions,
-                vec![
-                    RegionId::new(LOGICAL_TABLE_ID, 1),
-                    RegionId::new(LOGICAL_TABLE_ID, 2)
-                ]
+                crate::error::Error::from(error).status_code(),
+                StatusCode::RequestOutdated
             );
         }
     }
@@ -1553,6 +1948,131 @@ mod tests {
     }
 
     #[test]
+    fn route_layout_matches_the_captured_partition_columns() {
+        let columns = ["host", "rack"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<std::collections::BTreeSet<_>>();
+        let routes = physical_partition_expressions()
+            .into_iter()
+            .enumerate()
+            .map(|(index, expression)| region_route(index as u32 + 1, expression))
+            .collect::<Vec<_>>();
+        assert!(routes_match_partition_layout(&columns, &routes));
+
+        let time_routes = vec![
+            region_route(
+                1,
+                Some(partition_col("timestamp").lt(Value::Int64(150_000))),
+            ),
+            region_route(
+                2,
+                Some(partition_col("timestamp").gt_eq(Value::Int64(150_000))),
+            ),
+        ];
+        assert!(!routes_match_partition_layout(&columns, &time_routes));
+        assert!(!routes_match_partition_layout(
+            &std::collections::BTreeSet::new(),
+            &time_routes
+        ));
+        assert!(routes_match_partition_layout(
+            &std::collections::BTreeSet::new(),
+            &[region_route(1, None)]
+        ));
+        assert!(routes_match_partition_layout(
+            &columns,
+            &[region_route(1, None)]
+        ));
+        assert!(!routes_match_partition_layout(
+            &columns,
+            &[region_route(1, None), region_route(2, None)]
+        ));
+        let mut expressions = physical_partition_expressions();
+        expressions[1] = None;
+        let incomplete = expressions
+            .clone()
+            .into_iter()
+            .enumerate()
+            .map(|(index, expression)| region_route(index as u32 + 1, expression))
+            .collect::<Vec<_>>();
+        assert!(routes_match_partition_layout(&columns, &incomplete));
+
+        let mut incomplete_unknown = expressions;
+        incomplete_unknown[2] = Some(partition_col("timestamp").lt(Value::Int64(0)));
+        let incomplete_unknown = incomplete_unknown
+            .into_iter()
+            .enumerate()
+            .map(|(index, expression)| region_route(index as u32 + 1, expression))
+            .collect::<Vec<_>>();
+        assert!(!routes_match_partition_layout(
+            &columns,
+            &incomplete_unknown
+        ));
+
+        let mut legacy = vec![region_route(1, None), region_route(2, None)];
+        legacy[0].region.partition_expr = r#"{"Value":{"UInt32":10}}"#.to_string();
+        legacy[1].region.partition_expr = r#""MaxValue""#.to_string();
+        assert!(routes_match_partition_layout(&columns, &legacy));
+
+        let mut mixed_legacy_missing = legacy.clone();
+        mixed_legacy_missing[1].region.partition_expr.clear();
+        assert!(!routes_match_partition_layout(
+            &columns,
+            &mixed_legacy_missing
+        ));
+
+        let mut mixed_legacy_expr = legacy.clone();
+        mixed_legacy_expr[1] = region_route(
+            2,
+            Some(partition_col("host").gt_eq(Value::String("m".into()))),
+        );
+        assert!(!routes_match_partition_layout(&columns, &mixed_legacy_expr));
+
+        let mut malformed_legacy = legacy.clone();
+        malformed_legacy[1].region.partition_expr = "{invalid".to_string();
+        assert!(!routes_match_partition_layout(&columns, &malformed_legacy));
+
+        let mut duplicate_legacy = legacy.clone();
+        duplicate_legacy.push(legacy[0].clone());
+        assert!(!routes_match_partition_layout(&columns, &duplicate_legacy));
+    }
+
+    #[tokio::test]
+    async fn legacy_multi_region_bounds_fall_back_to_all_regions_without_disjoint_proof() {
+        let mut routes = vec![region_route(1, None), region_route(2, None)];
+        routes[0].region.partition_expr = r#"{"Value":{"UInt32":10}}"#.to_string();
+        routes[1].region.partition_expr = r#""MaxValue""#.to_string();
+        let (planner, plan, table_name) = planner_and_plan_for_routes(vec![0], routes).await;
+
+        let (mut regions, disjoint) = planner.get_regions(&table_name, &plan).await.unwrap();
+        regions.sort_unstable();
+        assert_eq!(
+            regions,
+            vec![
+                RegionId::new(LOGICAL_TABLE_ID, 1),
+                RegionId::new(LOGICAL_TABLE_ID, 2)
+            ]
+        );
+        assert!(!disjoint);
+    }
+
+    #[tokio::test]
+    async fn route_layout_change_after_capture_is_request_outdated() {
+        // The captured table is partitioned by host while its route partitions
+        // by rack, a column the captured layout never described.
+        let rack_routes = vec![
+            Some(partition_col("rack").lt(Value::String("m".into()))),
+            Some(partition_col("rack").gt_eq(Value::String("m".into()))),
+        ];
+        let (planner, plan, table_name) = planner_and_plan(vec![0], rack_routes).await;
+        let error = planner.get_regions(&table_name, &plan).await.unwrap_err();
+        assert_eq!(
+            crate::error::Error::from(error).status_code(),
+            StatusCode::RequestOutdated
+        );
+    }
+
+    #[test]
     fn disjoint_requires_raw_key_routing_and_valid_unique_routes() {
         let regions = vec![
             RegionId::new(LOGICAL_TABLE_ID, 1),
@@ -1579,6 +2099,9 @@ mod tests {
         let mut duplicate = routes.clone();
         duplicate.push(routes[0].clone());
         assert!(!physical_regions_disjoint(&info, &duplicate, &regions));
+        let mut staging = routes.clone();
+        staging[1].set_leader_staging();
+        assert!(!physical_regions_disjoint(&info, &staging, &regions));
         let mut missing = routes.clone();
         missing[1] = region_route(2, None);
         assert!(!physical_regions_disjoint(&info, &missing, &regions));
@@ -1666,13 +2189,8 @@ mod tests {
         assert_eq!(vec![RegionId::new(LOGICAL_TABLE_ID, 1)], regions);
     }
 
-    /// The shell of the probe fragment must not select the regions. The fragment is what the
-    /// regions run, so its predicates are written against the columns of the boundary: a filter
-    /// on a renamed partition column (`host` here, the boundary's `k` of the review, carrying the
-    /// data of the fixture's `rack`) is matched by bare name against the physical table, which
-    /// reads two of the three regions and silently drops the rows of the third. An ordinary
-    /// `MergeScan` of the same side routes on its own input, so the broadcast stage routes on the
-    /// probe's merge scan input and keeps the same, full region set.
+    /// The broadcast stage must route on the probe's original merge scan input even when
+    /// the fragment sent to the regions carries an additional selective filter.
     #[tokio::test]
     async fn broadcast_region_pruning_ignores_the_probe_shell() {
         let (planner, table_source, table_name) = planner_and_source(
@@ -1687,12 +2205,11 @@ mod tests {
                 .unwrap()
                 .build()
                 .unwrap();
-        // The fragment the regions run: the shell of the probe side above the scan, renaming
-        // `rack` to the partition column `host` and filtering on the alias.
+        // Filter on the original column so the fragment alone still prunes a region.
         let probe = LogicalPlanBuilder::from(routing_plan.clone())
-            .project(vec![df_col("rack").alias("host")])
-            .unwrap()
             .filter(df_col("host").eq(lit("zzz")))
+            .unwrap()
+            .project(vec![df_col("rack").alias("host")])
             .unwrap()
             .build()
             .unwrap();

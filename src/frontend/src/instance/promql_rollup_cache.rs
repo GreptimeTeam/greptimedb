@@ -32,8 +32,8 @@ use datatypes::schema::{Schema, SchemaRef};
 use promql_parser::parser::EvalStmt;
 use query::parser::{PromQuery, QueryStatement};
 use query::promql::planner::plan_is_native;
-use query::promql::window::{WindowGrid, windowed_eval_stmt, windowed_source_table};
-use servers::error::{self as server_error, ExecuteQuerySnafu, UnexpectedResultSnafu};
+use query::promql::window::{WindowGrid, windowed_eval_stmt, windowed_source_tables};
+use servers_api::error::{self as server_error, ExecuteQuerySnafu, UnexpectedResultSnafu};
 use session::context::{QueryContextRef, REMOTE_QUERY_ID_EXTENSION_KEY, generate_remote_query_id};
 use snafu::ResultExt;
 use table::metadata::TableId;
@@ -90,18 +90,21 @@ impl Instance {
         if Self::windowed_expr_is_bare_selector(&eval_stmt.expr) {
             return Ok(None);
         }
-        // The identity keys the request on the id the source table name resolves to
-        // now, not on the name alone: a table created again under a dropped table's
+        // The identity keys the request on the id each source table name resolves to
+        // now, not on the names alone: a table created again under a dropped table's
         // name is another table, and its spans must not answer this one's requests.
-        let Some(table_id) = self
-            .promql_rollup_source_table_id(eval_stmt, query_ctx)
-            .await
+        let Some(source_tables) = self.promql_rollup_source_tables(eval_stmt, query_ctx).await
         else {
             return Ok(None);
         };
-        let Some(identity) =
-            Self::range_query_identity(query, eval_stmt, alias.clone(), plan, query_ctx, table_id)
-        else {
+        let Some(identity) = Self::range_query_identity(
+            query,
+            eval_stmt,
+            alias.clone(),
+            plan,
+            query_ctx,
+            source_tables,
+        ) else {
             return Ok(None);
         };
         let executor = StatementWindowExecutor {
@@ -166,55 +169,61 @@ impl Instance {
         }
     }
 
-    /// The id of the table the statement's named source resolves to.
+    /// The `(name, id)` pair of every table the statement's named sources resolve to.
     ///
-    /// The identity keys spans on it, so it is read from the catalog rather than
-    /// taken from the name: a table dropped and created again under the same name has
-    /// another id, and that is what tells its spans apart from the old ones.
+    /// The identity keys spans on the ids, so they are read from the catalog rather
+    /// than taken from the names: a table dropped and created again under the same
+    /// name has another id, and that is what tells its spans apart from the old
+    /// ones. Each source name is resolved once.
     ///
-    /// [`None`] when the expression names no cacheable table or the name resolves to
-    /// nothing this context can read: a request whose table cannot be identified keeps
-    /// its original plan, since its spans could not be told apart from another
-    /// table's either.
-    async fn promql_rollup_source_table_id(
+    /// [`None`] when the expression names no cacheable table or any source name
+    /// resolves to nothing this context can read: a request whose sources cannot all
+    /// be identified keeps its original plan, since its spans could not be told
+    /// apart from another table's either.
+    pub(crate) async fn promql_rollup_source_tables(
         &self,
         eval_stmt: &EvalStmt,
         query_ctx: &QueryContextRef,
-    ) -> Option<TableId> {
-        let source_table = windowed_source_table(&eval_stmt.expr).ok()?;
-        self.catalog_manager
-            .table_id(
-                query_ctx.current_catalog(),
-                &query_ctx.current_schema(),
-                source_table,
-                Some(query_ctx.as_ref()),
-            )
-            .await
-            .ok()?
+    ) -> Option<Vec<(String, TableId)>> {
+        let source_tables = windowed_source_tables(&eval_stmt.expr).ok()?;
+        let mut resolved = Vec::with_capacity(source_tables.len());
+        for source_table in source_tables {
+            let table_id = self
+                .catalog_manager
+                .table_id(
+                    query_ctx.current_catalog(),
+                    &query_ctx.current_schema(),
+                    source_table,
+                    Some(query_ctx.as_ref()),
+                )
+                .await
+                .ok()??;
+            resolved.push((source_table.to_string(), table_id));
+        }
+        Some(resolved)
     }
 
-    /// The reusable half of this request, or [`None`] when the expression has no
-    /// source table or a dimension does not fit the identity's integer fields,
-    /// because a narrowed value would key the same span under a different grid.
+    /// The reusable half of this request, or [`None`] when a dimension does not fit
+    /// the identity's integer fields, because a narrowed value would key the same
+    /// span under a different grid.
     ///
-    /// `table_id` is the id [`Instance::promql_rollup_source_table_id`] resolved the
-    /// statement's source table to; the caller resolves it, because the name alone
-    /// does not identify the table.
+    /// `source_tables` are the deterministic `(name, id)` pairs
+    /// [`Instance::promql_rollup_source_tables`] resolved; the caller resolves them,
+    /// because the names alone do not identify the tables.
     pub(crate) fn range_query_identity(
         query: &PromQuery,
         eval_stmt: &EvalStmt,
         alias: Option<String>,
         plan: &LogicalPlan,
         query_ctx: &QueryContextRef,
-        table_id: TableId,
+        source_tables: Vec<(String, TableId)>,
     ) -> Option<QueryIdentity> {
         Some(QueryIdentity {
             tenant: query_ctx.current_user().username().to_string(),
             catalog: query_ctx.current_catalog().to_string(),
             schema: query_ctx.current_schema(),
             query: query.query.clone(),
-            source_table: windowed_source_table(&eval_stmt.expr).ok()?.to_string(),
-            table_id,
+            source_tables,
             step_ms: i64::try_from(eval_stmt.interval.as_millis()).ok()?,
             lookback_ms: i64::try_from(eval_stmt.lookback_delta.as_millis()).ok()?,
             route: plan_route(plan),
@@ -388,8 +397,8 @@ pub(crate) enum RangeOutcome {
 /// span answers from the request's first cacheable point, and the read covers everything
 /// from the first point it does not to the end of the request, tail included. A request the
 /// resident span does not reach at its first point has no cover at all, so its one read is
-/// the whole region — and that read is what the next request of the same shape is served
-/// from.
+/// the whole region. That read is what the next request of the same shape is served from,
+/// unless it ends before a gap to the resident span: the entry keeps the newer side.
 pub(crate) async fn execute_range<E>(
     executor: &E,
     cache: &PromqlRollupCache,
@@ -1273,10 +1282,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_statement_outside_the_allowlist_bypasses_the_cache() {
+    async fn a_request_before_a_gap_does_not_evict_the_live_span() {
         let cache = cache();
-        // `avg` is not the one aggregate the window allowlist admits.
-        let stmt = stmt_from("avg(cpu)", HEAD_MS, 10, STEP_MS);
+        let executor = RecordingExecutor::default();
+        let at_step = |index: i64| HEAD_MS + index * STEP_MS;
+        // One viewer slides a live window while another views an older window the live span
+        // does not reach, on the same dashboard panel.
+        let live = |slide: i64| stmt_from("cpu", at_step(100 + slide), 60, STEP_MS);
+        let older = stmt_from("cpu", HEAD_MS, 20, STEP_MS);
+
+        merged(run(&executor, &cache, &live(0)).await.unwrap());
+        for slide in 1..=2 {
+            let rows = merged(run(&executor, &cache, &older).await.unwrap());
+            assert_eq!((0..20).map(at_step).collect::<Vec<_>>(), points(&rows));
+            let rows = merged(run(&executor, &cache, &live(slide)).await.unwrap());
+            assert_eq!(
+                (100 + slide..160 + slide).map(at_step).collect::<Vec<_>>(),
+                points(&rows)
+            );
+        }
+
+        assert_eq!(
+            vec![
+                (at_step(100), at_step(159)),
+                (HEAD_MS, at_step(19)),
+                (at_step(160), at_step(160)),
+                (HEAD_MS, at_step(19)),
+                (at_step(161), at_step(161)),
+            ],
+            executor.windows(),
+            "every live slide reads only its new point; the older window is read whole each time"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_non_windowable_statement_bypasses_the_cache() {
+        let cache = cache();
+        // A selector offset makes the statement not windowable.
+        let stmt = stmt_from("cpu offset 1m", HEAD_MS, 10, STEP_MS);
 
         assert!(matches!(
             run(&ForbiddenExecutor, &cache, &stmt).await.unwrap(),

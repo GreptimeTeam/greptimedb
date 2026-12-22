@@ -21,14 +21,16 @@ use common_telemetry::warn;
 use futures::future::join_all;
 use snafu::ensure;
 use store_api::metadata::ColumnMetadata;
-use store_api::metric_engine_consts::TABLE_COLUMN_METADATA_EXTENSION_KEY;
+use store_api::metric_engine_consts::{METRIC_ENGINE_NAME, TABLE_COLUMN_METADATA_EXTENSION_KEY};
 use store_api::storage::RegionId;
 use table::metadata::{TableId, TableInfo};
 use table::table_name::TableName;
 
-use crate::ddl::utils::raw_table_info::update_table_info_column_ids;
+use crate::ddl::utils::raw_table_info::{
+    build_new_physical_table_info, update_table_info_column_ids,
+};
 use crate::ddl::utils::{
-    add_peer_context_if_needed, convert_region_routes_to_detecting_regions,
+    add_peer_context_if_needed, convert_region_routes_to_detecting_regions, ensure_schema_exists,
     extract_column_metadatas, region_storage_path,
 };
 use crate::ddl::{CreateRequestBuilder, RegionFailureDetectorControllerRef};
@@ -64,7 +66,7 @@ impl CreateTableExecutor {
     }
 
     /// On the prepare step, it performs:
-    /// - Checks whether the table exists.
+    /// - Checks that the schema exists before looking up the table.
     /// - Returns the table id if the table exists.
     ///
     /// Abort(non-retry):
@@ -74,6 +76,12 @@ impl CreateTableExecutor {
         &self,
         table_metadata_manager: &TableMetadataManagerRef,
     ) -> Result<Option<TableId>> {
+        ensure_schema_exists(
+            table_metadata_manager,
+            &self.table_name.catalog_name,
+            &self.table_name.schema_name,
+        )
+        .await?;
         let table_name_value = table_metadata_manager
             .table_name_manager()
             .get(TableNameKey::new(
@@ -182,7 +190,16 @@ impl CreateTableExecutor {
         region_wal_options: RegionWalOptions,
     ) -> Result<()> {
         if !column_metadatas.is_empty() {
-            update_table_info_column_ids(&mut table_info, column_metadatas);
+            let unpartitioned_narthex = table_info.meta.engine == METRIC_ENGINE_NAME
+                && table_info.meta.options.is_narthex_physical_table()
+                && table_info.meta.partition_key_indices.is_empty();
+            if unpartitioned_narthex || table_info.has_metric_partition_keys() {
+                // Publish the region-owned identity columns and indexes before the
+                // first logical CREATE so REPARTITION can copy them.
+                table_info = build_new_physical_table_info(table_info, column_metadatas);
+            } else {
+                update_table_info_column_ids(&mut table_info, column_metadatas);
+            }
         }
         let detecting_regions =
             convert_region_routes_to_detecting_regions(&table_route.region_routes);

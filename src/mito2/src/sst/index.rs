@@ -84,8 +84,8 @@ use crate::request::{
 };
 use crate::schedule::scheduler::{Job, SchedulerRef};
 use crate::sst::file::{
-    ColumnIndexMetadata, FileHandle, IndexType, IndexTypes, JsonPathIndexSkip, RegionFileId,
-    RegionIndexId,
+    ColumnIndexMetadata, FileHandle, FileMeta, IndexType, IndexTypes, JsonPathIndexSkip,
+    RegionFileId, RegionIndexId,
 };
 use crate::sst::file_purger::FilePurgerRef;
 #[cfg(feature = "testing")]
@@ -222,6 +222,15 @@ pub struct IndexOutput {
 }
 
 impl IndexOutput {
+    /// Records the immutable sidecar produced for a newly created file.
+    pub fn apply_to(&self, file: &mut FileMeta) -> Result<()> {
+        file.indexes = self.build_indexes()?;
+        file.available_indexes = self.build_available_indexes();
+        file.index_version = self.version;
+        file.index_file_size = self.file_size;
+        Ok(())
+    }
+
     pub fn build_available_indexes(&self) -> IndexTypes {
         let mut kinds = SmallVec::<[kind::IndexKind; 6]>::new();
         for entry in &self.entries {
@@ -326,8 +335,10 @@ impl Indexer {
         creator: Box<dyn handler::IndexCreator>,
         memory_limit: Option<usize>,
         label: &'static str,
+        series_updates: bool,
     ) {
         self.creators.push(ActiveIndex {
+            series_updates,
             kinds,
             creator,
             memory_limit,
@@ -352,6 +363,7 @@ impl Indexer {
                 Box::new(creator),
                 None,
                 TYPE_INVERTED_INDEX,
+                false,
             );
         }
         if let Some(creator) = bloom_filter_indexer {
@@ -360,6 +372,7 @@ impl Indexer {
                 Box::new(creator),
                 None,
                 TYPE_BLOOM_FILTER_INDEX,
+                false,
             );
         }
         indexer.prepare_dense_pk_decoder(metadata);
@@ -406,6 +419,27 @@ impl Indexer {
         self.do_update_flat(batch).await;
         self.enforce_memory_limits().await;
         self.flush_mem_metrics();
+    }
+
+    pub(crate) fn requires_series_scan(&self) -> bool {
+        self.creators
+            .iter()
+            .any(|active| active.series_updates && active.creator.requires_row_scan())
+    }
+
+    pub(crate) async fn update_series(&mut self, key: &[u8], count: u64) -> Result<()> {
+        for active in &mut self.creators {
+            if active.series_updates && active.creator.requires_row_scan() {
+                active
+                    .creator
+                    .update_series(key, count)
+                    .context(ExternalSnafu {
+                        context: "update series index",
+                    })?;
+            }
+        }
+        self.enforce_memory_limits().await;
+        Ok(())
     }
 
     /// Finalizes the index creation.
@@ -485,6 +519,7 @@ impl Indexer {
 
 /// One handler's active creator and its shared memory accounting.
 struct ActiveIndex {
+    series_updates: bool,
     kinds: Vec<kind::IndexKind>,
     creator: Box<dyn handler::IndexCreator>,
     memory_limit: Option<usize>,
@@ -652,7 +687,13 @@ impl IndexerBuilderImpl {
                         TYPE_EXTENSION_INDEX
                     };
                     let limit = if builtin { None } else { context.memory_limit };
-                    indexer.push_creator(planned.kinds().to_vec(), creator, limit, label);
+                    indexer.push_creator(
+                        planned.kinds().to_vec(),
+                        creator,
+                        limit,
+                        label,
+                        planned.supports_series_updates(),
+                    );
                     if !builtin {
                         indexer.enforce_memory_limits().await;
                     }
@@ -1436,7 +1477,7 @@ impl IndexBuildTask {
         self.notify_worker(BackgroundNotify::IndexBuildRetry(BuildIndexRequest {
             region_id: self.region_id,
             build_type: self.reason.clone(),
-            file_metas: vec![self.source.file_meta.clone()],
+            file_metas: vec![self.source.file_meta.clone().into()],
             result_senders: self.result_senders.clone(),
         }))
         .await;
@@ -2006,7 +2047,7 @@ mod tests {
             .update_manifest(
                 RegionLeaderState::Writable,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
-                    files_to_add: vec![file_meta.clone()],
+                    files_to_add: vec![file_meta.clone().into()],
                     files_to_remove: Vec::new(),
                     timestamp_ms: None,
                     flushed_sequence: None,
@@ -3050,6 +3091,7 @@ mod tests {
                 Box::new(TestCreator),
                 None,
                 TYPE_INVERTED_INDEX,
+                false,
             );
             for kind in [kind::ExtensionIndexKind::Hll, kind::ExtensionIndexKind::Kll] {
                 indexer.push_creator(
@@ -3057,6 +3099,7 @@ mod tests {
                     Box::new(TestCreator),
                     Some(34),
                     TYPE_EXTENSION_INDEX,
+                    false,
                 );
             }
             let before = INDEX_CREATE_DISCARDED_TOTAL

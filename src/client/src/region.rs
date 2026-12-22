@@ -42,9 +42,8 @@ use common_telemetry::tracing::Span;
 use common_telemetry::tracing_context::TracingContext;
 use futures_util::Stream;
 use prost::Message;
-use query::query_engine::DefaultSerializer;
 use snafu::{OptionExt, ResultExt, location};
-use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
+use substrait::{DFLogicalSubstraitConvertor, DefaultSerializer, SubstraitPlan};
 use tokio_stream::StreamExt;
 use tonic::codec::CompressionEncoding;
 
@@ -728,11 +727,13 @@ mod tests {
                 end: 2001,
                 time_unit: api::v1::TimeUnit::Microsecond as i32,
             }),
-            columns: vec!["__table_id".into()],
-            queries: vec![api::v1::region::SketchQuery {
-                query: Some(api::v1::region::sketch_query::Query::DistinctCount(
-                    api::v1::region::SketchDistinctCountQuery {},
-                )),
+            items: vec![api::v1::region::ColumnSketchQuery {
+                column: "__table_id".into(),
+                op: Some(api::v1::region::SketchQuery {
+                    query: Some(api::v1::region::sketch_query::Query::DistinctCount(
+                        api::v1::region::SketchDistinctCountQuery {},
+                    )),
+                }),
             }],
         };
         let expected = api::v1::region::SketchResponse {
@@ -743,11 +744,15 @@ mod tests {
                 rows_squared_sum: 512.0,
                 max_file_rows: 1,
             }),
-            results: vec![api::v1::region::ColumnSketchResult {
+            groups: vec![api::v1::region::SketchResultGroup {
                 column_name: "__table_id".into(),
                 column_id: 42,
-                query: Some(request.queries[0].clone()),
                 ..Default::default()
+            }],
+            results: vec![api::v1::region::ColumnSketchResult {
+                group_index: 0,
+                query: request.items[0].op.clone(),
+                value: None,
             }],
         };
         let mut response = build_response(StatusCode::Success);
