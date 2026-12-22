@@ -2779,13 +2779,7 @@ async fn full_key_reader_reads_payload_windows_not_column_chunks() {
 }
 
 #[tokio::test]
-async fn series_merge_batches_leaf_reads() {
-    use std::sync::Mutex;
-
-    use object_store::layers::mock::MockLayerBuilder;
-
-    use super::reader::MERGE_LEAF_READ_WINDOW;
-
+async fn series_merge_fetches_all_leaves_per_part() {
     let store = store();
     let meta = metadata();
     let format = ColumnarSeriesFormat {
@@ -2795,93 +2789,43 @@ async fn series_merge_batches_leaf_reads() {
         ..Default::default()
     };
     // The first leaf stores the long label in both bounds. Each later key has a small leaf.
-    let mut keys: Vec<_> = (0..1200)
-        .map(|i| new_sparse_primary_key(&[&format!("host-{i:01024}"), "west"], &meta, 1, i))
+    let mut keys: Vec<_> = (0..128)
+        .map(|i| new_sparse_primary_key(&[&format!("host-{i:040}"), "west"], &meta, 1, i))
         .collect();
-    let host = "x".repeat(MERGE_LEAF_READ_WINDOW as usize / 2);
+    let host = "x".repeat(1024 * 1024);
     keys[0] = new_sparse_primary_key(&[&host, "west"], &meta, 1, 0);
     let handle = build(&format, &store, &[batch(&keys, false, 0)]).await;
-    let path = part_path(&handle, 0);
-    let reads = Arc::new(Mutex::new(Vec::new()));
-    let observed = reads.clone();
-    let layer = MockLayerBuilder::default()
-        .reader_factory(Arc::new(move |path, _, inner| {
-            Box::new(RecordingRead {
-                inner,
-                path: path.to_owned(),
-                reads: observed.clone(),
-            })
-        }))
-        .build()
+
+    let (observed, reads) = record_reads(store);
+    let reader = super::reader::ColumnarReader::open(observed, handle, &region_dir())
+        .await
         .unwrap();
-    let reader =
-        super::reader::ColumnarReader::open(store.clone().layer(layer), handle, &region_dir())
-            .await
-            .unwrap();
     let catalog = reader.catalog();
     assert_eq!(catalog.files.len(), 1);
     let trailer = catalog.final_trailer;
-    let start = trailer.payload_end;
-    let end = trailer.root.payload.offset;
-    let root = store
-        .read_with(&path)
-        .range(end..trailer.root.payload.end().unwrap())
-        .await
-        .unwrap()
-        .to_bytes();
-    let super::Page::Internal(children) = super::Page::decode(
-        &trailer.root.payload.unpack(&root).unwrap(),
-        &trailer.root,
-        trailer.depth,
-        start,
-        &catalog.tags,
-        catalog.time_bounds.is_some(),
-    )
-    .unwrap() else {
-        panic!("expected an internal root")
-    };
-    let first_end = children[0].payload.end().unwrap();
-    assert!(first_end - start > MERGE_LEAF_READ_WINDOW);
-    assert!(end - first_end > MERGE_LEAF_READ_WINDOW);
-    let batch_end = children[1..]
-        .iter()
-        .map(|child| child.payload.end().unwrap())
-        .take_while(|&offset| offset - first_end <= MERGE_LEAF_READ_WINDOW)
-        .last()
-        .unwrap();
+    let leaves = trailer.payload_end..trailer.root.payload.offset;
+    assert!(leaves.end - leaves.start > 2 * 1024 * 1024);
     reads.lock().unwrap().clear();
-    // OpenDAL can split a batch into concurrent reads that finish out of order.
-    let leaf_reads = || {
-        let mut ranges: Vec<_> = reads
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, r)| (start..end).contains(&r.offset()))
-            .map(|(_, r)| r.offset()..r.offset() + r.size().unwrap())
-            .collect();
-        ranges.sort_unstable_by_key(|r| r.start);
-        ranges
-    };
     let mut stream = reader.read_full_keys(entry().time_range);
     for (i, expected) in keys.iter().enumerate() {
         let (key, rows, _, _) = stream.try_next().await.unwrap().unwrap();
         assert_eq!(key.bytes(), expected.as_slice());
         assert_eq!(rows, 1);
         if i == 0 {
-            assert_eq!(leaf_reads().last().unwrap().end, first_end);
-        } else if i == 1 {
-            assert_eq!(leaf_reads().last().unwrap().end, batch_end);
+            // All leaf bytes are available before the merge yields its first key.
+            assert_reads_tile(&reads.lock().unwrap(), leaves.clone());
         }
     }
     assert!(stream.try_next().await.unwrap().is_none());
-    let ranges = leaf_reads();
-    assert!(ranges.len() < children.len());
-    let mut offset = start;
-    for range in ranges {
-        assert_eq!(range.start, offset);
-        offset = range.end;
-    }
-    assert_eq!(offset, end);
+    let reads = reads.lock().unwrap();
+    assert_reads_tile(&reads, leaves.clone());
+    assert!(
+        reads
+            .iter()
+            .filter(|(_, r)| leaves.contains(&r.offset()))
+            .count()
+            < keys.len()
+    );
 }
 
 /// A chunk that straddles a read window must be transferred once: the resident prefix is

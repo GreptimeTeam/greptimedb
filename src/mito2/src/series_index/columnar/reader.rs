@@ -857,9 +857,7 @@ impl LeafCursor<'_> {
                 let _timer = metrics.timer("columnar_series_metadata_wall");
                 check_metadata_encoding(child)?;
                 if pages.len() == 0 {
-                    *pages = fetch_leaf_pages(&part.reader, child, rest)
-                        .await?
-                        .into_iter();
+                    *pages = fetch_leaf_pages(&part.reader, children).await?.into_iter();
                 }
                 let page = pages
                     .next()
@@ -873,24 +871,14 @@ impl LeafCursor<'_> {
     }
 }
 
-/// Maximum span of a merge batch. A leaf larger than the window is fetched alone.
-pub(crate) const MERGE_LEAF_READ_WINDOW: u64 = 2 * 1024 * 1024;
-
 async fn fetch_leaf_pages(
     reader: &ObjectReader,
-    first: &PageReference,
-    rest: &[PageReference],
+    children: &[PageReference],
 ) -> Result<Vec<bytes::Bytes>> {
-    let start = first.payload.offset;
-    let mut ranges = Vec::new();
-    ranges.push(start..first.payload.end()?);
-    for child in rest {
-        let end = child.payload.end()?;
-        if end - start > MERGE_LEAF_READ_WINDOW {
-            break;
-        }
-        ranges.push(child.payload.offset..end);
-    }
+    let ranges = children
+        .iter()
+        .map(|child| Ok(child.payload.offset..child.payload.end()?))
+        .collect::<Result<Vec<_>>>()?;
     reader.fetch(ranges).await.context(OpenDalSnafu)
 }
 
