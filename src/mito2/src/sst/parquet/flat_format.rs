@@ -109,12 +109,19 @@ impl FlatWriteFormat {
             return Ok(batch.clone());
         };
 
-        let mut columns = batch.columns().to_vec();
-        let sequence_array = Arc::new(UInt64Array::from(vec![override_sequence; batch.num_rows()]));
-        columns[sequence_column_index(batch.num_columns())] = sequence_array;
-
-        RecordBatch::try_new(batch.schema(), columns).context(NewRecordBatchSnafu)
+        replace_sequence_column(batch, override_sequence)
     }
+}
+
+/// Replaces the sequence column of a flat SST batch with a uniform value.
+pub(crate) fn replace_sequence_column(
+    batch: &RecordBatch,
+    sequence: SequenceNumber,
+) -> Result<RecordBatch> {
+    let mut columns = batch.columns().to_vec();
+    columns[sequence_column_index(batch.num_columns())] =
+        Arc::new(UInt64Array::from_value(sequence, batch.num_rows()));
+    RecordBatch::try_new(batch.schema(), columns).context(NewRecordBatchSnafu)
 }
 
 /// Returns the position of the sequence column.
@@ -197,6 +204,8 @@ pub struct FlatReadFormat {
     parquet_adapter: ParquetAdapter,
     /// Output schema to wrap binary `__primary_key` back to a dictionary; `None` disables wrapping.
     pk_dict_wrap_schema: Option<SchemaRef>,
+    /// Whether batches end with the time index and internal columns.
+    has_fixed_columns: bool,
 }
 
 impl FlatReadFormat {
@@ -243,7 +252,28 @@ impl FlatReadFormat {
             read_cols,
             parquet_adapter,
             pk_dict_wrap_schema: None,
+            has_fixed_columns: true,
         })
+    }
+
+    /// Stops reading the time index and internal columns, so batches hold only the
+    /// projected columns. Keeps them if the projection includes the time index or the
+    /// file uses the primary key format.
+    ///
+    /// Must be called before setting an override sequence or reading the primary key
+    /// as binary, which rewrite those columns.
+    pub(crate) fn skip_fixed_columns(&mut self) {
+        debug_assert!(self.override_sequence.is_none() && self.pk_dict_wrap_schema.is_none());
+        if let ParquetAdapter::Flat(p) = &mut self.parquet_adapter
+            && p.format_projection.drop_fixed_columns()
+        {
+            self.has_fixed_columns = false;
+        }
+    }
+
+    /// Returns whether batches end with the time index and internal columns.
+    pub(crate) fn has_fixed_columns(&self) -> bool {
+        self.has_fixed_columns
     }
 
     /// Sets the sequence number to override.

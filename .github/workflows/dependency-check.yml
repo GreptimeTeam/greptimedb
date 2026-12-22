@@ -6,6 +6,10 @@ on:
     branches:
       - main
 
+# Least-privilege default for every job; jobs that need more grant it explicitly.
+permissions:
+  contents: read
+
 jobs:
   check-dependencies:
     if: ${{ github.event.pull_request.draft == false }}
@@ -19,6 +23,8 @@ jobs:
 
     - name: Set up Rust
       uses: actions-rust-lang/setup-rust-toolchain@v1
+      with:
+        cache: false
 
     - name: Run cargo tree
       run: cargo tree --prefix none > dependencies.txt

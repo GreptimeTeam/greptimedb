@@ -24,6 +24,7 @@ use datatypes::arrow::datatypes::DataType;
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::json::JsonSettings;
 use datatypes::schema::ColumnEncoding;
+use parquet::arrow::parquet_to_arrow_schema;
 use parquet::basic::{Compression, Encoding, ZstdLevel};
 use parquet::file::metadata::{KeyValue, ParquetMetaData};
 use parquet::file::properties::{
@@ -46,8 +47,6 @@ pub mod file_range;
 pub mod flat_format;
 pub mod format;
 pub(crate) mod helper;
-pub(crate) mod index_reader;
-pub(crate) mod index_writer;
 pub(crate) mod json_align;
 pub mod metadata;
 pub mod parallel_writer;
@@ -285,29 +284,103 @@ pub(crate) fn max_row_group_uncompressed_size(metadata: &ParquetMetaData) -> u64
 }
 
 /// Returns the size of the largest row group of `metadata`, counting string and binary values
-/// at their decoded size when the footer records it under [MAX_ROW_GROUP_VALUE_BYTES_KEY].
-pub(crate) fn max_row_group_decoded_size(metadata: &ParquetMetaData) -> u64 {
+/// at their decoded size (see [max_row_group_value_bytes]).
+pub fn max_row_group_decoded_size(metadata: &ParquetMetaData) -> u64 {
     max_row_group_uncompressed_size(metadata).max(max_row_group_value_bytes(metadata))
 }
 
-/// Returns the [MAX_ROW_GROUP_VALUE_BYTES_KEY] value of the footer, or 0 when it is absent.
+/// Returns the [MAX_ROW_GROUP_VALUE_BYTES_KEY] value of the footer, or the same quantity derived
+/// from the column chunk size statistics when the footer predates the key.
 pub(crate) fn max_row_group_value_bytes(metadata: &ParquetMetaData) -> u64 {
-    footer_u64(metadata, MAX_ROW_GROUP_VALUE_BYTES_KEY)
+    footer_u64(metadata, MAX_ROW_GROUP_VALUE_BYTES_KEY).unwrap_or_else(|| {
+        row_group_value_bytes_from_size_statistics(metadata)
+            .into_iter()
+            .map(|(_, bytes)| bytes)
+            .max()
+            .unwrap_or(0)
+    })
 }
 
-/// Returns the [MAX_ROW_VALUE_WIDTH_KEY] value of the footer, or 0 when it is absent.
+/// Returns the [MAX_ROW_VALUE_WIDTH_KEY] value of the footer, or the same quantity derived from
+/// the column chunk size statistics when the footer predates the key.
 pub(crate) fn max_row_value_width(metadata: &ParquetMetaData) -> u64 {
-    footer_u64(metadata, MAX_ROW_VALUE_WIDTH_KEY)
+    footer_u64(metadata, MAX_ROW_VALUE_WIDTH_KEY).unwrap_or_else(|| {
+        row_group_value_bytes_from_size_statistics(metadata)
+            .into_iter()
+            .filter(|(rows, _)| *rows > 0)
+            .map(|(rows, bytes)| bytes.div_ceil(rows))
+            .max()
+            .unwrap_or(0)
+    })
 }
 
-fn footer_u64(metadata: &ParquetMetaData, key: &str) -> u64 {
+/// Returns the value of `key`, or `None` when the footer has no parseable value for it.
+fn footer_u64(metadata: &ParquetMetaData, key: &str) -> Option<u64> {
     metadata
         .file_metadata()
-        .key_value_metadata()
-        .and_then(|kvs| kvs.iter().find(|kv| kv.key == key))
-        .and_then(|kv| kv.value.as_deref())
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0)
+        .key_value_metadata()?
+        .iter()
+        .find(|kv| kv.key == key)?
+        .value
+        .as_deref()?
+        .parse()
+        .ok()
+}
+
+/// Returns `(num_rows, value_bytes)` of each row group, where `value_bytes` sums the
+/// `unencoded_byte_array_data_bytes` size statistic of the column chunks that
+/// [var_len_value_bytes] counts: top-level string and binary columns that readers do not decode
+/// as dictionaries.
+///
+/// This stands in for [MAX_ROW_GROUP_VALUE_BYTES_KEY] in footers written without it. Parquet
+/// writers record the statistic per value, so repeated dictionary-encoded values count every
+/// time. Column chunks written with statistics disabled lack the statistic and count as 0.
+fn row_group_value_bytes_from_size_statistics(metadata: &ParquetMetaData) -> Vec<(u64, u64)> {
+    let file = metadata.file_metadata();
+    let Ok(arrow_schema) = parquet_to_arrow_schema(file.schema_descr(), file.key_value_metadata())
+    else {
+        return Vec::new();
+    };
+    let counted: Vec<bool> = file
+        .schema_descr()
+        .columns()
+        .iter()
+        .enumerate()
+        .map(|(leaf, column)| {
+            if column.path().parts().len() != 1 {
+                return false;
+            }
+            let root = file.schema_descr().get_column_root_idx(leaf);
+            arrow_schema.fields().get(root).is_some_and(|field| {
+                matches!(
+                    field.data_type(),
+                    DataType::Binary
+                        | DataType::LargeBinary
+                        | DataType::Utf8
+                        | DataType::LargeUtf8
+                        | DataType::BinaryView
+                        | DataType::Utf8View
+                )
+            })
+        })
+        .collect();
+
+    metadata
+        .row_groups()
+        .iter()
+        .map(|row_group| {
+            let bytes = row_group
+                .columns()
+                .iter()
+                .zip(&counted)
+                .filter(|(_, counted)| **counted)
+                .map(|(column, _)| {
+                    column.unencoded_byte_array_data_bytes().unwrap_or(0).max(0) as u64
+                })
+                .sum();
+            (row_group.num_rows().max(0) as u64, bytes)
+        })
+        .collect()
 }
 
 /// Values at least this long make min/max statistics of a field column useless for pruning,
@@ -503,17 +576,17 @@ mod tests {
     use common_base::readable_size::ReadableSize;
     use common_function::function::FunctionRef;
     use common_function::function_factory::ScalarFunctionFactory;
-    use common_function::scalars::matches::MatchesFunction;
     use common_function::scalars::matches_term::MatchesTermFunction;
+    use common_recordbatch::QueryMemoryTracker;
     use common_time::Timestamp;
     use datafusion_common::{Column, ScalarValue};
     use datafusion_expr::expr::ScalarFunction;
     use datafusion_expr::{BinaryExpr, Expr, Literal, Operator, col, lit};
     use datatypes::arrow;
     use datatypes::arrow::array::{
-        Array, ArrayRef, AsArray, BinaryDictionaryBuilder, Float32Array, Float64Array, Int32Array,
-        RecordBatch, StringArray, StringDictionaryBuilder, TimestampMillisecondArray, UInt8Array,
-        UInt64Array,
+        Array, ArrayRef, AsArray, BinaryArray, BinaryDictionaryBuilder, DictionaryArray,
+        Float32Array, Float64Array, Int32Array, RecordBatch, StringArray, StringDictionaryBuilder,
+        StructArray, TimestampMillisecondArray, UInt8Array, UInt32Array, UInt64Array,
     };
     use datatypes::arrow::datatypes::{DataType, Field, Schema, TimeUnit, UInt32Type};
     use datatypes::arrow::util::pretty::pretty_format_batches;
@@ -521,11 +594,12 @@ mod tests {
     use datatypes::schema::{
         CompressionOptions, FulltextAnalyzer, FulltextBackend, FulltextOptions,
     };
+    use index::target::IndexTarget;
     use object_store::ObjectStore;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::arrow::{ArrowWriter, AsyncArrowWriter};
     use parquet::basic::{Compression, Encoding, ZstdLevel};
-    use parquet::file::metadata::{KeyValue, PageIndexPolicy};
+    use parquet::file::metadata::{FileMetaData, KeyValue, PageIndexPolicy, ParquetMetaDataReader};
     use parquet::file::properties::WriterProperties;
     use parquet::schema::types::ColumnPath;
     use store_api::codec::PrimaryKeyEncoding;
@@ -1591,6 +1665,168 @@ mod tests {
         );
     }
 
+    async fn read_ahead_test_ranges(
+        object_store: ObjectStore,
+        value_bytes: usize,
+        tracker: Option<QueryMemoryTracker>,
+    ) -> smallvec::SmallVec<[file_range::FileRange; 2]> {
+        use crate::read::range::FileRangeBuilder;
+
+        let handle = sst_file_handle(0, 1000);
+        let file_path = FixedPathProvider {
+            region_file_id: handle.file_id(),
+        };
+        let mut seed = 1u64;
+        let values = (0..256)
+            .map(|_| {
+                (0..value_bytes)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        (seed >> 56) as u8
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let batch = new_record_batch_with_binary_values("a", &values);
+        let mut metrics = Metrics::new(WriteType::Flush);
+        let mut writer = ParquetWriter::new_with_object_store(
+            object_store.clone(),
+            build_test_binary_test_region_metadata(),
+            IndexConfig::default(),
+            NoopIndexBuilder,
+            file_path,
+            &mut metrics,
+        )
+        .await;
+        writer
+            .write_all_flat_as_primary_key(
+                new_flat_source_from_record_batches(vec![batch]),
+                None,
+                &WriteOptions {
+                    row_group_size: 64,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // No page cache: the reader gets the bytes read ahead only by handoff.
+        let (context, selection) =
+            ParquetReaderBuilder::new(FILE_DIR.to_string(), PathType::Bare, handle, object_store)
+                .memory_tracker(tracker)
+                .cache(CacheStrategy::Disabled)
+                .build_reader_input(&mut ReaderMetrics::default())
+                .await
+                .unwrap()
+                .unwrap();
+        let mut ranges = smallvec::SmallVec::new();
+        FileRangeBuilder::new(Arc::new(context), selection).build_ranges(-1, &mut ranges);
+        ranges
+    }
+
+    #[tokio::test]
+    async fn test_read_ahead_hands_the_reader_its_first_fetch() {
+        use crate::read::read_ahead::ReadAhead;
+        use crate::sst::parquet::file_range::FileRange;
+        use crate::sst::parquet::row_group::ParquetFetchMetrics;
+
+        // Counts storage reads independently of the fetch metrics under test.
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = reads.clone();
+        let layer = object_store::layers::mock::MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |_, _, inner| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                inner
+            }))
+            .build()
+            .unwrap();
+        let mut env = TestEnv::new().await.with_mock_layer(layer);
+        let object_store = env.init_object_store_manager();
+        let ranges = read_ahead_test_ranges(object_store, 2048, None).await;
+        assert_eq!(ranges.len(), 4);
+
+        // A new read-ahead keeps one row group ahead, so a scan that stops early
+        // wastes at most one row group.
+        let mut read_ahead = ReadAhead::default();
+        assert!(read_ahead.try_read(2, &ranges[2]));
+        assert!(!read_ahead.try_read(3, &ranges[3]));
+
+        // The row group read ahead reads nothing more from storage; the others do.
+        // The read ahead still shows in the metrics of the reader that uses it.
+        async fn read(
+            range: &FileRange,
+            prefetched: Option<crate::sst::parquet::push_decoder::PrefetchedRanges>,
+            reads: &std::sync::atomic::AtomicUsize,
+        ) -> (Vec<RecordBatch>, usize, usize) {
+            if let Some(prefetched) = &prefetched {
+                prefetched.clone().load().await;
+            }
+            let reads_before = reads.load(std::sync::atomic::Ordering::Relaxed);
+            let fetch_metrics = ParquetFetchMetrics::default();
+            let mut reader = range
+                .flat_reader_with_prefetched(None, Some(&fetch_metrics), prefetched)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut batches = Vec::new();
+            while let Some(batch) = reader.next_batch().await.unwrap() {
+                batches.push(batch);
+            }
+            let store_pages = fetch_metrics.data.lock().unwrap().pages_to_fetch_store;
+            let reads = reads.load(std::sync::atomic::Ordering::Relaxed) - reads_before;
+            (batches, reads, store_pages)
+        }
+        for (i, range) in ranges.iter().enumerate() {
+            let prefetched = if i == 2 { read_ahead.take(2) } else { None };
+            let (_, storage_reads, store_pages) = read(range, prefetched, &reads).await;
+            assert_eq!(storage_reads == 0, i == 2, "row group {i}");
+            assert!(store_pages > 0, "row group {i}");
+        }
+
+        // Bytes read ahead for another row group are not used.
+        let mut read_ahead = ReadAhead::default();
+        assert!(read_ahead.try_read(2, &ranges[2]));
+        let (batches, storage_reads, _) = read(&ranges[3], read_ahead.take(2), &reads).await;
+        assert!(storage_reads > 0);
+        assert_eq!(batches, read(&ranges[3], None, &reads).await.0);
+    }
+
+    #[tokio::test]
+    async fn test_read_ahead_uses_its_own_memory_share() {
+        use crate::read::read_ahead::ReadAhead;
+
+        let mut env = TestEnv::new().await;
+        let store = env.init_object_store_manager();
+        let tracker = QueryMemoryTracker::builder(4 * 1024 * 1024)
+            .optional_percent(50)
+            .build();
+        let ranges = read_ahead_test_ranges(store, 2048, Some(tracker.clone())).await;
+
+        // Required work holding its whole share doesn't stop reading ahead.
+        let required = tracker.reserve(tracker.limit()).unwrap();
+        let mut read_ahead = ReadAhead::default();
+        assert!(read_ahead.try_read(1, &ranges[1]));
+        let charged = tracker.optional_current();
+        assert!(charged > 0);
+        drop(required);
+
+        // A finished read handed to its reader stays charged to the window until the
+        // reader drops it; then its memory is released.
+        let read = read_ahead.take(1).unwrap();
+        read.clone().load().await;
+        assert!(read_ahead.live_bytes() >= read.len());
+        drop(read);
+        drop(read_ahead);
+        assert_eq!(tracker.optional_current(), 0);
+
+        // A used-up share declines the read.
+        let optional = tracker
+            .try_reserve_optional(2 * 1024 * 1024 - charged / 2)
+            .unwrap();
+        assert!(!ReadAhead::default().try_read(2, &ranges[2]));
+        drop(optional);
+    }
+
     #[tokio::test]
     async fn test_dictionary_encoded_values_keep_file_meta_size_and_record_decoded_size() {
         let mut env = TestEnv::new().await;
@@ -1706,6 +1942,137 @@ mod tests {
         assert_eq!(
             1024,
             estimate_batch_size(widest_row_group_statistic(footer))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_decoded_size_without_value_bytes_keys_uses_size_statistics() {
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        let handle = sst_file_handle(0, 1000);
+        let file_path = FixedPathProvider {
+            region_file_id: handle.file_id(),
+        };
+        let metadata = build_test_binary_test_region_metadata();
+        // 256 copies of one 32 KiB value decode to 8 MiB but dictionary-encode to one value. They
+        // stay below LARGE_VALUE_STATS_THRESHOLD, so the column keeps its size statistics like
+        // the files written before the footer keys existed. The long tag gives the primary key,
+        // which readers decode as a dictionary, size statistics as well.
+        let tag = "t".repeat(1024);
+        let values = vec![vec![7u8; 32 * 1024]; 256];
+        let batch = new_record_batch_with_binary_values(&tag, &values);
+        let mut metrics = Metrics::new(WriteType::Flush);
+        let mut writer = ParquetWriter::new_with_object_store(
+            object_store,
+            metadata,
+            IndexConfig::default(),
+            NoopIndexBuilder,
+            file_path,
+            &mut metrics,
+        )
+        .await;
+        let info = writer
+            .write_all_flat_as_primary_key(
+                new_flat_source_from_record_batches(vec![batch]),
+                None,
+                &WriteOptions::default(),
+            )
+            .await
+            .unwrap()
+            .remove(0);
+        let footer = info.file_metadata.as_ref().unwrap();
+        let file = footer.file_metadata();
+        let key_value_metadata: Vec<_> = file
+            .key_value_metadata()
+            .unwrap()
+            .iter()
+            .filter(|kv| {
+                kv.key != MAX_ROW_GROUP_VALUE_BYTES_KEY && kv.key != MAX_ROW_VALUE_WIDTH_KEY
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            file.key_value_metadata().unwrap().len(),
+            key_value_metadata.len() + 2
+        );
+        let with_key_value_metadata = |key_value_metadata| {
+            ParquetMetaData::new(
+                FileMetaData::new(
+                    file.version(),
+                    file.num_rows(),
+                    file.created_by().map(str::to_string),
+                    Some(key_value_metadata),
+                    file.schema_descr_ptr(),
+                    file.column_orders().cloned(),
+                ),
+                footer.row_groups().to_vec(),
+            )
+        };
+        let mut malformed_key_value_metadata = key_value_metadata.clone();
+        for key in [MAX_ROW_GROUP_VALUE_BYTES_KEY, MAX_ROW_VALUE_WIDTH_KEY] {
+            malformed_key_value_metadata.push(KeyValue::new(key.to_string(), String::new()));
+        }
+        let legacy = with_key_value_metadata(key_value_metadata);
+        let malformed = with_key_value_metadata(malformed_key_value_metadata);
+
+        assert!(max_row_group_uncompressed_size(&legacy) < 1024 * 1024);
+        assert_eq!(256 * 32 * 1024, max_row_group_decoded_size(&legacy));
+        assert_eq!(
+            max_row_group_decoded_size(footer),
+            max_row_group_decoded_size(&legacy)
+        );
+        assert_eq!(
+            2048,
+            estimate_batch_size(widest_row_group_statistic(&legacy))
+        );
+        // Keys without a parseable value fall back like absent ones.
+        assert_eq!(
+            max_row_group_decoded_size(&legacy),
+            max_row_group_decoded_size(&malformed)
+        );
+        assert_eq!(
+            max_row_value_width(&legacy),
+            max_row_value_width(&malformed)
+        );
+    }
+
+    #[test]
+    fn test_size_statistics_fallback_counts_only_top_level_var_len_columns() {
+        // Like the footer keys, the fallback skips dictionary columns, which readers decode as
+        // dictionaries, and leaves nested in a struct, such as JSON2 columns.
+        let rows = 256;
+        let value = vec![7u8; 32 * 1024];
+        let text = "s".repeat(32 * 1024);
+        let binary: ArrayRef = Arc::new(BinaryArray::from_iter_values(
+            (0..rows).map(|_| value.as_slice()),
+        ));
+        let dictionary: ArrayRef = Arc::new(DictionaryArray::<UInt32Type>::new(
+            UInt32Array::from(vec![0; rows]),
+            Arc::new(BinaryArray::from_iter_values([value.as_slice()])),
+        ));
+        let nested: ArrayRef = Arc::new(StructArray::from(vec![(
+            Arc::new(Field::new("s", DataType::Utf8, false)),
+            Arc::new(StringArray::from_iter_values(
+                (0..rows).map(|_| text.as_str()),
+            )) as ArrayRef,
+        )]));
+        let batch = RecordBatch::try_from_iter([
+            ("binary", binary),
+            ("dictionary", dictionary),
+            ("nested", nested),
+        ])
+        .unwrap();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        let footer = ParquetMetaDataReader::new()
+            .parse_and_finish(&Bytes::from(writer.into_inner().unwrap()))
+            .unwrap();
+
+        assert!(max_row_group_uncompressed_size(&footer) < 1024 * 1024);
+        assert_eq!(256 * 32 * 1024, max_row_group_decoded_size(&footer));
+        assert_eq!(
+            2048,
+            estimate_batch_size(widest_row_group_statistic(&footer))
         );
     }
 
@@ -1964,16 +2331,22 @@ mod tests {
         use index::inverted_index::format::reader::{InvertedIndexBlobReader, InvertedIndexReader};
         use puffin::puffin_manager::{PuffinManager, PuffinReader};
 
-        let columns = |kind| {
+        let targets = |kind| {
             info.index_metadata
                 .entries
                 .iter()
                 .filter(|entry| entry.kind.index_type() == kind)
-                .filter_map(|entry| entry.column_id)
+                .map(|entry| entry.target.clone())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(columns(IndexType::InvertedIndex), vec![0]);
-        assert_eq!(columns(IndexType::BloomFilterIndex), vec![1]);
+        assert_eq!(
+            targets(IndexType::InvertedIndex),
+            vec![IndexTarget::ColumnId(0)]
+        );
+        assert_eq!(
+            targets(IndexType::BloomFilterIndex),
+            vec![IndexTarget::ColumnId(1)]
+        );
         let reader = manager
             .reader(&RegionIndexId::new(
                 RegionFileId::new(region_id, info.file_id),
@@ -2205,6 +2578,7 @@ mod tests {
             .unwrap();
         let cached = index_result_cache
             .get(&plan.predicate_key, handle.file_id().file_id())
+            .await
             .unwrap();
         // inverted index will search all row groups
         assert!(cached.contains_row_group(0));
@@ -2261,6 +2635,7 @@ mod tests {
         let bloom_predicate_key = PredicateKey::new_bloom(bloom_predicates);
         let cached = index_result_cache
             .get(&bloom_predicate_key, handle.file_id().file_id())
+            .await
             .unwrap();
         assert!(cached.contains_row_group(2));
         assert!(cached.contains_row_group(3));
@@ -2334,6 +2709,7 @@ mod tests {
         let bloom_predicate_key = PredicateKey::new_bloom(bloom_predicates);
         let cached = index_result_cache
             .get(&bloom_predicate_key, handle.file_id().file_id())
+            .await
             .unwrap();
         assert!(cached.contains_row_group(0));
         assert!(cached.contains_row_group(1));
@@ -2722,6 +3098,114 @@ mod tests {
             ),
             info.time_range
         );
+    }
+
+    #[tokio::test]
+    async fn test_read_skips_fixed_columns_unless_compat_needs_them() {
+        use crate::read::read_columns::ReadColumns;
+
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        let metadata = Arc::new(sst_region_metadata());
+        // The physical sequence is zero and the file meta has one, so a read
+        // overrides the sequence column unless it skips it.
+        let mut file_meta = sst_file_handle(0, 1000).meta_ref().clone();
+        file_meta.sequence = std::num::NonZeroU64::new(7);
+        let handle = FileHandle::new(file_meta, Arc::new(NoopFilePurger));
+        let mut metrics = Metrics::new(WriteType::Flush);
+        let mut writer = ParquetWriter::new_with_object_store(
+            object_store.clone(),
+            metadata.clone(),
+            IndexConfig::default(),
+            NoopIndexBuilder,
+            FixedPathProvider {
+                region_file_id: handle.file_id(),
+            },
+            &mut metrics,
+        )
+        .await;
+        writer
+            .write_all_flat(
+                new_flat_source_from_record_batches(vec![
+                    new_record_batch_with_custom_sequence(&["a", "d"], 0, 60, 0),
+                    new_record_batch_with_custom_sequence(&["b", "f"], 0, 40, 0),
+                ]),
+                None,
+                &WriteOptions {
+                    row_group_size: 50,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let read = |expected: RegionMetadataRef, column_ids: Vec<u32>, skip: bool| {
+            let builder = ParquetReaderBuilder::new(
+                FILE_DIR.to_string(),
+                PathType::Bare,
+                handle.clone(),
+                object_store.clone(),
+            )
+            .projection(Some(ReadColumns::new(column_ids.clone())))
+            .expected_metadata(Some(expected.clone()))
+            .skip_fixed_columns(skip.then(|| {
+                let projection = column_ids
+                    .iter()
+                    .map(|id| expected.column_index_by_id(*id).unwrap())
+                    .collect();
+                Arc::new(
+                    crate::read::flat_projection::FlatProjectionMapper::new_with_read_columns(
+                        &expected,
+                        projection,
+                        ReadColumns::new(column_ids),
+                    )
+                    .unwrap(),
+                )
+            }));
+            async move {
+                let mut reader = builder.build().await.unwrap().unwrap();
+                let mut batches = Vec::new();
+                while let Some(batch) = reader.next_record_batch().await.unwrap() {
+                    batches.push(batch);
+                }
+                batches
+            }
+        };
+        let field_0 = metadata.column_by_name("field_0").unwrap().column_id;
+
+        let full = read(metadata.clone(), vec![field_0], false).await;
+        let skipped = read(metadata.clone(), vec![field_0], true).await;
+        assert!(full.iter().all(|batch| batch.num_columns() == 5));
+        assert!(skipped.iter().all(|batch| batch.num_columns() == 1));
+        let values = |batches: &[RecordBatch]| {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    let values = batch
+                        .column(0)
+                        .as_primitive::<datatypes::arrow::datatypes::UInt64Type>();
+                    values.values().to_vec()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(&full), values(&skipped));
+
+        // A projected column missing from the file needs schema compatibility, which
+        // reads the fixed columns.
+        let mut builder = RegionMetadataBuilder::from_existing(metadata.as_ref().clone());
+        builder.push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new("field_1", ConcreteDataType::uint64_datatype(), true),
+            semantic_type: SemanticType::Field,
+            column_id: 100,
+        });
+        let altered = Arc::new(builder.build().unwrap());
+        let batches = read(altered, vec![field_0, 100], true).await;
+        assert!(batches.iter().all(|batch| batch.num_columns() == 5));
+
+        // A projection with the time index keeps the fixed columns.
+        let ts = metadata.time_index_column().column_id;
+        let batches = read(metadata.clone(), vec![field_0, ts], true).await;
+        assert!(batches.iter().all(|batch| batch.num_columns() == 5));
     }
 
     #[tokio::test]
@@ -3147,6 +3631,84 @@ mod tests {
         assert_eq!(metrics.filter_metrics.rg_minmax_filtered, 0);
         assert_eq!(metrics.filter_metrics.rg_bloom_filtered, 0);
         assert_eq!(metrics.filter_metrics.rows_bloom_filtered, 100);
+    }
+
+    /// An anchored-prefix regex prunes row groups through the min/max statistics of the column it
+    /// matches: `tag_0 =~ '^mmm.*'` only matches values starting with `mmm`, so the row groups
+    /// holding `aaa` and `zzz` cannot contain a matching row.
+    #[tokio::test]
+    async fn test_write_flat_read_with_regex_prefix_pruning() {
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        let file_path = RegionFilePathFactory::new(FILE_DIR.to_string(), PathType::Bare);
+        let metadata = Arc::new(sst_region_metadata());
+
+        // One row group per tag value.
+        let flat_source = new_flat_source_from_record_batches(vec![
+            new_record_batch_by_range(&["aaa", "d"], 0, 50),
+            new_record_batch_by_range(&["mmm", "d"], 50, 100),
+            new_record_batch_by_range(&["zzz", "d"], 100, 150),
+        ]);
+        let write_opts = WriteOptions {
+            row_group_size: 50,
+            ..Default::default()
+        };
+        let indexer_builder = create_test_indexer_builder(
+            &env,
+            object_store.clone(),
+            file_path.clone(),
+            metadata.clone(),
+        );
+        let info = write_flat_sst(
+            object_store.clone(),
+            metadata.clone(),
+            indexer_builder,
+            file_path,
+            flat_source,
+            &write_opts,
+        )
+        .await;
+        assert_eq!(150, info.num_rows);
+        let handle = create_file_handle_from_sst_info(&info, &metadata);
+
+        // The answer without pruning, one batch per row group.
+        let mut all_reader = ParquetReaderBuilder::new(
+            FILE_DIR.to_string(),
+            PathType::Bare,
+            handle.clone(),
+            object_store.clone(),
+        )
+        .build()
+        .await
+        .unwrap()
+        .unwrap();
+        let mut all_batches = Vec::new();
+        while let Some(batch) = all_reader.next_record_batch().await.unwrap() {
+            all_batches.push(batch);
+        }
+        assert_eq!(3, all_batches.len());
+
+        let preds = vec![Expr::BinaryExpr(BinaryExpr {
+            left: Box::new(col("tag_0")),
+            op: Operator::RegexMatch,
+            right: Box::new(lit("^mmm.*")),
+        })];
+        let builder =
+            ParquetReaderBuilder::new(FILE_DIR.to_string(), PathType::Bare, handle, object_store)
+                .predicate(Some(Predicate::new(preds)));
+        let mut metrics = ReaderMetrics::default();
+        let (context, selection) = builder
+            .build_reader_input(&mut metrics)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut reader = ParquetReader::new(Arc::new(context), selection)
+            .await
+            .unwrap();
+        check_record_batch_reader_result(&mut reader, &all_batches[1..2]).await;
+
+        assert_eq!(metrics.filter_metrics.rg_total, 3);
+        assert_eq!(metrics.filter_metrics.rg_minmax_filtered, 2);
     }
 
     #[tokio::test]
@@ -3662,15 +4224,18 @@ mod tests {
         use crate::sst::index::kind::IndexKind;
         use index::bloom_filter::reader::{BloomFilterReader, BloomFilterReaderImpl};
         use puffin::puffin_manager::{PuffinManager, PuffinReader};
-        let mut columns = info
+        let mut targets = info
             .index_metadata
             .entries
             .iter()
             .filter(|entry| entry.kind == IndexKind::Fulltext)
-            .filter_map(|entry| entry.column_id)
+            .map(|entry| entry.target.clone())
             .collect::<Vec<_>>();
-        columns.sort_unstable();
-        assert_eq!(columns, vec![1, 2]);
+        targets.sort_unstable();
+        assert_eq!(
+            targets,
+            vec![IndexTarget::ColumnId(1), IndexTarget::ColumnId(2)]
+        );
         let manager = env
             .get_puffin_manager()
             .build(object_store.clone(), file_path.clone());
@@ -3714,13 +4279,6 @@ mod tests {
         let cache = create_test_cache();
 
         // Helper functions to create fulltext function expressions
-        let matches_func = || {
-            Arc::new(
-                ScalarFunctionFactory::from(Arc::new(MatchesFunction::default()) as FunctionRef)
-                    .provide(Default::default()),
-            )
-        };
-
         let matches_term_func = || {
             Arc::new(
                 ScalarFunctionFactory::from(
@@ -3778,11 +4336,14 @@ mod tests {
         assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 2);
         assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 100);
 
-        // Test 2: Filter by text_tantivy field using matches (tantivy backend)
-        // Expected: RG 2 and RG 3 (rows 100-200) which have "lazy" in query
+        // Test 2: Tantivy blobs no longer prune, so every row group is kept. This
+        // is the form `matches(text_tantivy, 'lazy')` is planned into.
         let preds = vec![Expr::ScalarFunction(ScalarFunction {
-            args: vec![col("text_tantivy"), "lazy".lit()],
-            func: matches_func(),
+            args: vec![
+                datafusion::functions::string::expr_fn::lower(col("text_tantivy")),
+                "lazy".lit(),
+            ],
+            func: matches_term_func(),
         })];
 
         let fulltext_applier = FulltextIndexApplierBuilder::new(
@@ -3815,15 +4376,346 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        // Verify selection contains RG 2 and RG 3 (text_tantivy="lazy dog")
-        assert_eq!(selection.row_group_count(), 2);
-        assert_eq!(50, selection.get(2).unwrap().row_count());
-        assert_eq!(50, selection.get(3).unwrap().row_count());
+        assert!(fulltext_applier.is_none());
+        assert_eq!(selection.row_group_count(), 4);
+        assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 0);
+    }
 
-        // Verify filtering metrics
+    /// Builds the fulltext bloom applier for `preds` and returns the row groups the reader
+    /// keeps, or `None` if every row group is pruned.
+    #[allow(clippy::too_many_arguments)]
+    async fn fulltext_row_group_selection(
+        env: &TestEnv,
+        object_store: &ObjectStore,
+        metadata: &Arc<RegionMetadata>,
+        handle: &FileHandle,
+        cache: &Arc<CacheManager>,
+        preds: Vec<Expr>,
+        metrics: &mut ReaderMetrics,
+    ) -> Option<RowGroupSelection> {
+        let fulltext_applier = FulltextIndexApplierBuilder::new(
+            FILE_DIR.to_string(),
+            PathType::Bare,
+            object_store.clone(),
+            env.get_puffin_manager(),
+            metadata,
+        )
+        .with_puffin_metadata_cache(cache.puffin_metadata_cache().cloned())
+        .with_bloom_filter_cache(cache.bloom_filter_index_cache().cloned())
+        .build(&preds)
+        .unwrap()
+        .map(Arc::new);
+        let builder = ParquetReaderBuilder::new(
+            FILE_DIR.to_string(),
+            PathType::Bare,
+            handle.clone(),
+            object_store.clone(),
+        )
+        .predicate(Some(Predicate::new(preds)))
+        .fulltext_index_appliers([None, fulltext_applier])
+        .cache(CacheStrategy::EnableAll(cache.clone()));
+
+        builder
+            .build_reader_input(metrics)
+            .await
+            .unwrap()
+            .map(|(_, selection)| selection)
+    }
+
+    #[tokio::test]
+    async fn test_write_flat_read_with_fulltext_or_index() {
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        let file_path = RegionFilePathFactory::new(FILE_DIR.to_string(), PathType::Bare);
+        let metadata = Arc::new(fulltext_region_metadata());
+        let row_group_size = 50;
+
+        // Each row group repeats one text: only rg0 has "alpha", only rg2 has "beta",
+        // only rg4 has "connection", and only rg5 has "timeout".
+        let flat_batches = vec![
+            new_fulltext_record_batch_by_range("a", "alpha zero", "quick brown fox", 0, 50),
+            new_fulltext_record_batch_by_range("b", "gamma zero", "quick brown fox", 50, 100),
+            new_fulltext_record_batch_by_range("c", "beta zero", "lazy dog", 100, 150),
+            new_fulltext_record_batch_by_range("d", "delta zero", "lazy dog", 150, 200),
+            new_fulltext_record_batch_by_range("e", "connection reset", "lazy dog", 200, 250),
+            new_fulltext_record_batch_by_range(
+                "f",
+                "timeout while connecting",
+                "lazy dog",
+                250,
+                300,
+            ),
+        ];
+        let flat_source = new_flat_source_from_record_batches(flat_batches);
+        let write_opts = WriteOptions {
+            row_group_size,
+            ..Default::default()
+        };
+        let indexer_builder = create_test_indexer_builder(
+            &env,
+            object_store.clone(),
+            file_path.clone(),
+            metadata.clone(),
+        );
+        let info = write_flat_sst(
+            object_store.clone(),
+            metadata.clone(),
+            indexer_builder,
+            file_path.clone(),
+            flat_source,
+            &write_opts,
+        )
+        .await;
+        let handle = create_file_handle_from_sst_info(&info, &metadata);
+        let cache = create_test_cache();
+
+        let matches_term_func = || {
+            Arc::new(
+                ScalarFunctionFactory::from(
+                    Arc::new(MatchesTermFunction::default()) as FunctionRef,
+                )
+                .provide(Default::default()),
+            )
+        };
+        let term = |name: &str| {
+            Expr::ScalarFunction(ScalarFunction {
+                args: vec![col("text_bloom"), name.lit()],
+                func: matches_term_func(),
+            })
+        };
+        // `matches_term(text_bloom, 'alpha') OR matches_term(text_bloom, 'beta')` keeps
+        // the row groups of both branches.
+        let mut metrics = ReaderMetrics::default();
+        let selection = fulltext_row_group_selection(
+            &env,
+            &object_store,
+            &metadata,
+            &handle,
+            &cache,
+            vec![term("alpha").or(term("beta"))],
+            &mut metrics,
+        )
+        .await
+        .unwrap();
+        assert_eq!(selection.row_group_count(), 2);
+        assert_eq!(50, selection.get(0).unwrap().row_count());
+        assert_eq!(50, selection.get(2).unwrap().row_count());
+        assert_eq!(metrics.filter_metrics.rg_total, 6);
+        assert_eq!(metrics.filter_metrics.rg_minmax_filtered, 0);
+        assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 4);
+        assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 200);
+
+        // Under `AND` no row group holds both terms, so every row group is pruned.
+        let mut metrics = ReaderMetrics::default();
+        assert!(
+            fulltext_row_group_selection(
+                &env,
+                &object_store,
+                &metadata,
+                &handle,
+                &cache,
+                vec![term("alpha"), term("beta")],
+                &mut metrics,
+            )
+            .await
+            .is_none()
+        );
+        assert_eq!(metrics.filter_metrics.rg_total, 6);
+        assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 6);
+        assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 300);
+
+        // A branch of two probes needs both of them, so
+        // `matches_term(text_bloom, 'connection refused') OR
+        // matches_term(text_bloom, 'timeout')` prunes rg4, which holds only
+        // "connection", while rg5 holds "timeout".
+        let mut metrics = ReaderMetrics::default();
+        let selection = fulltext_row_group_selection(
+            &env,
+            &object_store,
+            &metadata,
+            &handle,
+            &cache,
+            vec![term("connection refused").or(term("timeout"))],
+            &mut metrics,
+        )
+        .await
+        .unwrap();
+        assert_eq!(selection.row_group_count(), 1);
+        assert_eq!(50, selection.get(5).unwrap().row_count());
+        assert_eq!(metrics.filter_metrics.rg_total, 6);
+        assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 5);
+        assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 250);
+    }
+
+    #[tokio::test]
+    async fn test_write_flat_read_with_fulltext_or_conjunction_index() {
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        let file_path = RegionFilePathFactory::new(FILE_DIR.to_string(), PathType::Bare);
+        let metadata = Arc::new(fulltext_region_metadata());
+        let row_group_size = 50;
+
+        // rg0 holds "alpha", rg1 only "beta", rg2 both "beta" and "gamma", and rg3
+        // only "gamma".
+        let flat_batches = vec![
+            new_fulltext_record_batch_by_range("a", "alpha zero", "quick brown fox", 0, 50),
+            new_fulltext_record_batch_by_range("b", "beta zero", "quick brown fox", 50, 100),
+            new_fulltext_record_batch_by_range("c", "gamma beta zero", "lazy dog", 100, 150),
+            new_fulltext_record_batch_by_range("d", "gamma zero", "lazy dog", 150, 200),
+        ];
+        let flat_source = new_flat_source_from_record_batches(flat_batches);
+        let write_opts = WriteOptions {
+            row_group_size,
+            ..Default::default()
+        };
+        let indexer_builder = create_test_indexer_builder(
+            &env,
+            object_store.clone(),
+            file_path.clone(),
+            metadata.clone(),
+        );
+        let info = write_flat_sst(
+            object_store.clone(),
+            metadata.clone(),
+            indexer_builder,
+            file_path.clone(),
+            flat_source,
+            &write_opts,
+        )
+        .await;
+        let handle = create_file_handle_from_sst_info(&info, &metadata);
+        let cache = create_test_cache();
+
+        let matches_term_func = || {
+            Arc::new(
+                ScalarFunctionFactory::from(
+                    Arc::new(MatchesTermFunction::default()) as FunctionRef,
+                )
+                .provide(Default::default()),
+            )
+        };
+        let term = |name: &str| {
+            Expr::ScalarFunction(ScalarFunction {
+                args: vec![col("text_bloom"), name.lit()],
+                func: matches_term_func(),
+            })
+        };
+
+        // `matches_term(text_bloom, 'alpha') OR (matches_term(text_bloom, 'beta') AND
+        // matches_term(text_bloom, 'gamma'))` needs both probes of its conjunction, so
+        // rg1 holds "beta" without "gamma" and is pruned. A disjunction of its three
+        // leaves would keep rg1 and rg3.
+        let mut metrics = ReaderMetrics::default();
+        let selection = fulltext_row_group_selection(
+            &env,
+            &object_store,
+            &metadata,
+            &handle,
+            &cache,
+            vec![term("alpha").or(term("beta").and(term("gamma")))],
+            &mut metrics,
+        )
+        .await
+        .unwrap();
+        assert_eq!(selection.row_group_count(), 2);
+        assert_eq!(50, selection.get(0).unwrap().row_count());
+        assert_eq!(50, selection.get(2).unwrap().row_count());
         assert_eq!(metrics.filter_metrics.rg_total, 4);
         assert_eq!(metrics.filter_metrics.rg_minmax_filtered, 0);
         assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 2);
         assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 100);
+    }
+
+    #[tokio::test]
+    async fn test_write_flat_read_with_fulltext_regex_index() {
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        let file_path = RegionFilePathFactory::new(FILE_DIR.to_string(), PathType::Bare);
+        let metadata = Arc::new(fulltext_region_metadata());
+        let row_group_size = 50;
+
+        // Only rg0 holds `alpha`; every row group holds `code` and `status`.
+        let flat_batches = vec![
+            new_fulltext_record_batch_by_range("a", "code=alpha status", "quick brown fox", 0, 50),
+            new_fulltext_record_batch_by_range(
+                "b",
+                "code=gamma status",
+                "quick brown fox",
+                50,
+                100,
+            ),
+            new_fulltext_record_batch_by_range("c", "code=beta status", "lazy dog", 100, 150),
+        ];
+        let flat_source = new_flat_source_from_record_batches(flat_batches);
+        let write_opts = WriteOptions {
+            row_group_size,
+            ..Default::default()
+        };
+        let indexer_builder = create_test_indexer_builder(
+            &env,
+            object_store.clone(),
+            file_path.clone(),
+            metadata.clone(),
+        );
+        let info = write_flat_sst(
+            object_store.clone(),
+            metadata.clone(),
+            indexer_builder,
+            file_path.clone(),
+            flat_source,
+            &write_opts,
+        )
+        .await;
+        let handle = create_file_handle_from_sst_info(&info, &metadata);
+        let cache = create_test_cache();
+
+        let regex = |pattern: &str| {
+            Expr::BinaryExpr(BinaryExpr {
+                left: Box::new(col("text_bloom")),
+                op: Operator::RegexMatch,
+                right: Box::new(pattern.lit()),
+            })
+        };
+
+        // The pattern's own `=` and ` ` bracket `alpha`, so it is the only probe:
+        // rg1 and rg2 hold neither it nor a match. The class repetition keeps the
+        // predicate a regex: `SimplifyExpressions` turns a literal pattern such as
+        // `code=alpha status` into `LIKE '%code=alpha status%'` before the scan.
+        let mut metrics = ReaderMetrics::default();
+        let selection = fulltext_row_group_selection(
+            &env,
+            &object_store,
+            &metadata,
+            &handle,
+            &cache,
+            vec![regex("code=alpha [a-z]+")],
+            &mut metrics,
+        )
+        .await
+        .unwrap();
+        assert_eq!(selection.row_group_count(), 1);
+        assert_eq!(50, selection.get(0).unwrap().row_count());
+        assert_eq!(metrics.filter_metrics.rg_total, 3);
+        assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 2);
+        assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 100);
+
+        // `~ 'alpha'` can match with `alpha` inside a longer token, so it yields no
+        // probe and no request, and every row group is read.
+        let mut metrics = ReaderMetrics::default();
+        let selection = fulltext_row_group_selection(
+            &env,
+            &object_store,
+            &metadata,
+            &handle,
+            &cache,
+            vec![regex("alpha")],
+            &mut metrics,
+        )
+        .await
+        .unwrap();
+        assert_eq!(selection.row_group_count(), 3);
+        assert_eq!(metrics.filter_metrics.rg_total, 3);
+        assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 0);
+        assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 0);
     }
 }

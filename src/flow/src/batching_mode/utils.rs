@@ -199,22 +199,29 @@ fn extract_incremental_aggregate(plan: &LogicalPlan) -> Result<Option<&Aggregate
     }
 }
 
+/// Supported aggregate input shape: row-level filters stacked over a single
+/// table scan, where `SubqueryAlias` is a transparent wrapper for
+/// `FROM table AS alias`.
+///
+/// A flow can legitimately stack several `Filter` layers: its own retained
+/// predicate (`EXPIRE AFTER`) and the user's `WHERE` each become one, because
+/// `AddFilterRewriter` reaches the scan first and stacks its predicate above it.
+/// Stacked row-level predicates are one conjunction over the same rows, which is
+/// what the incremental rewrite needs from its delta input.
 fn check_input_plan_shape(plan: &LogicalPlan) -> Result<(), String> {
-    let plan = peel_subquery_aliases(plan);
-    match plan {
-        // Supported aggregate input shape: optional WHERE filter over a table scan.
-        // SubqueryAlias is a transparent naming wrapper for `FROM table AS alias`.
-        LogicalPlan::TableScan(_) => Ok(()),
-        LogicalPlan::Filter(filter) => match peel_subquery_aliases(filter.input.as_ref()) {
-            LogicalPlan::TableScan(_) => Ok(()),
-            _ => Err(
-                "unsupported aggregate input plan shape in incremental aggregate rewrite"
-                    .to_string(),
-            ),
-        },
-        _ => Err(
-            "unsupported aggregate input plan shape in incremental aggregate rewrite".to_string(),
-        ),
+    let mut plan = plan;
+    loop {
+        plan = peel_subquery_aliases(plan);
+        match plan {
+            LogicalPlan::TableScan(_) => return Ok(()),
+            LogicalPlan::Filter(filter) => plan = filter.input.as_ref(),
+            _ => {
+                return Err(
+                    "unsupported aggregate input plan shape in incremental aggregate rewrite"
+                        .to_string(),
+                );
+            }
+        }
     }
 }
 
@@ -1021,6 +1028,56 @@ pub async fn sql_to_df_plan(
     sql: &str,
     optimize: bool,
 ) -> Result<LogicalPlan, Error> {
+    let query_stmt = parse_flow_query(&query_ctx, sql)?;
+    // The plan's columns are matched against the sink table, so a TQL query must publish the same
+    // columns whichever PromQL route plans it.
+    let plan = engine
+        .planner()
+        .plan_relation(&query_stmt, query_ctx.clone())
+        .await
+        .map_err(BoxedError::new)
+        .context(ExternalSnafu)?;
+
+    let plan = if optimize {
+        apply_df_optimizer(plan, &query_ctx).await?
+    } else {
+        plan
+    };
+    Ok(plan)
+}
+
+/// The column the native PromQL route publishes each row's metric name under.
+const METRIC_NAME_COLUMN: &str = "__name__";
+
+/// Plans `sql` unoptimized, to be written into a sink table with `sink_schema`.
+///
+/// Before TQL flows were planned with `plan_relation`, a flow on the native PromQL route
+/// auto-created its sink from the native plan's own columns: the value named by that route, the
+/// labels, and `__name__` as a primary key column. A sink with `__name__` is still written from the
+/// statement's own plan, so such a flow keeps writing the same columns and the same series keys.
+/// `plan_relation` and `plan` only differ for a PromQL statement on the native route.
+async fn sql_to_df_plan_for_sink(
+    query_ctx: QueryContextRef,
+    engine: QueryEngineRef,
+    sql: &str,
+    sink_schema: &datatypes::schema::Schema,
+) -> Result<LogicalPlan, Error> {
+    if sink_schema
+        .column_schema_by_name(METRIC_NAME_COLUMN)
+        .is_none()
+    {
+        return sql_to_df_plan(query_ctx, engine, sql, false).await;
+    }
+    let query_stmt = parse_flow_query(&query_ctx, sql)?;
+    engine
+        .planner()
+        .plan(&query_stmt, query_ctx)
+        .await
+        .map_err(BoxedError::new)
+        .context(ExternalSnafu)
+}
+
+fn parse_flow_query(query_ctx: &QueryContextRef, sql: &str) -> Result<QueryStatement, Error> {
     let scheduled_time = query::options::parse_scheduled_time_datetime(&query_ctx.extensions())
         .map_err(BoxedError::new)
         .context(ExternalSnafu)?;
@@ -1054,7 +1111,7 @@ pub async fn sql_to_df_plan(
                     alias: eval.alias.clone(),
                 };
 
-                QueryLanguageParser::parse_promql(&promql, &query_ctx)
+                QueryLanguageParser::parse_promql(&promql, query_ctx)
                     .map_err(BoxedError::new)
                     .context(ExternalSnafu)?
             }
@@ -1065,19 +1122,7 @@ pub async fn sql_to_df_plan(
         },
         _ => QueryStatement::Sql(stmt.clone()),
     };
-    let plan = engine
-        .planner()
-        .plan(&query_stmt, query_ctx.clone())
-        .await
-        .map_err(BoxedError::new)
-        .context(ExternalSnafu)?;
-
-    let plan = if optimize {
-        apply_df_optimizer(plan, &query_ctx).await?
-    } else {
-        plan
-    };
-    Ok(plan)
+    Ok(query_stmt)
 }
 
 /// Generate a plan that matches the schema of the sink table
@@ -1112,7 +1157,7 @@ pub(crate) async fn gen_plan_with_matching_schema_and_values(
     allow_partial: bool,
     values: &BTreeMap<String, ScalarValue>,
 ) -> Result<LogicalPlan, Error> {
-    let plan = sql_to_df_plan(query_ctx.clone(), engine.clone(), sql, false).await?;
+    let plan = sql_to_df_plan_for_sink(query_ctx, engine, sql, &sink_table_schema).await?;
 
     let mut add_auto_column = ColumnMatcherRewriter::new_with_values(
         sink_table_schema,
@@ -1822,7 +1867,13 @@ impl TreeNodeRewriter for ColumnMatcherRewriter {
     }
 }
 
-/// Find out the `Filter` Node corresponding to innermost(deepest) `WHERE` and add a new filter expr to it
+/// Append `extra_filter` to the first `Filter` reached by the bottom-up (`f_up`) rewrite, or wrap
+/// the first `TableScan` reached in a new `Filter`.
+///
+/// `f_up` visits children before their parent, so a `TableScan` is reached before any `Filter`
+/// above it: for a plain `Filter(WHERE, TableScan)` the added predicate is therefore stacked as a
+/// new `Filter` above the scan rather than merged into the user's `WHERE`. Only the first match is
+/// rewritten.
 #[derive(Debug)]
 pub struct AddFilterRewriter {
     extra_filter: Expr,

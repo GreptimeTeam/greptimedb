@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use bytes::Bytes;
 use common_datasource::compression::CompressionType;
 use common_telemetry::{debug, info, warn};
 use object_store::ObjectStore;
@@ -27,8 +28,8 @@ use store_api::{MAX_VERSION, MIN_VERSION, ManifestVersion};
 use crate::cache::manifest_cache::ManifestCache;
 use crate::config::MitoConfig;
 use crate::error::{
-    EndStagingPendingSnafu, InstallManifestToSnafu, NoCheckpointSnafu, NoManifestsSnafu,
-    RegionStoppedSnafu, Result,
+    EndStagingPendingSnafu, InstallManifestToSnafu, ManifestCheckpointAdvancedSnafu,
+    NoCheckpointSnafu, NoManifestsSnafu, RegionStoppedSnafu, Result,
 };
 use crate::manifest::action::{
     RegionChange, RegionCheckpoint, RegionEdit, RegionManifest, RegionManifestBuilder,
@@ -130,7 +131,7 @@ pub struct RemoveFileOptions {
 /// }
 /// class RegionEdit {
 ///     -VersionNumber region_version
-///     -Vec~FileMeta~ files_to_add
+///     -Vec~FileMetaRef~ files_to_add
 ///     -Vec~FileMeta~ files_to_remove
 ///     -SequenceNumber flushed_sequence
 /// }
@@ -178,6 +179,9 @@ pub struct RegionManifestManager {
     staged: StagedActions,
     stats: ManifestStats,
     stopped: bool,
+    /// A delta may have landed without being installed. A later successful commit
+    /// can advance past it, so version equality alone no longer proves replay equivalence.
+    may_have_unapplied_manifest_update: bool,
 }
 
 /// Actions appended while a region is staging. They take no version and write nothing until
@@ -189,7 +193,7 @@ struct StagedActions {
     view: Option<Arc<RegionManifest>>,
     /// Encoded bytes of an end commit that may have been written. A retry commits the same bytes,
     /// and no other action is appended while they are kept.
-    attempted: Option<Vec<u8>>,
+    attempted_bytes: Option<Bytes>,
 }
 
 impl StagedActions {
@@ -216,6 +220,10 @@ impl StagedActions {
 }
 
 impl RegionManifestManager {
+    pub(crate) fn file_metadata_interner(&self) -> &FileMetadataInternerRef {
+        &self.file_metadata_interner
+    }
+
     /// Constructs a region's manifest and persist it.
     pub async fn new(
         metadata: RegionMetadataRef,
@@ -283,7 +291,9 @@ impl RegionManifestManager {
         // Persist region change.
         let action_list = RegionMetaActionList::new(actions);
 
-        store.save(version, &action_list.encode()?).await?;
+        store
+            .save(version, Bytes::from(action_list.encode()?))
+            .await?;
 
         let checkpointer = Checkpointer::new(region_id, options, store.clone(), MIN_VERSION);
         manifest_version.store(version, Ordering::Relaxed);
@@ -299,6 +309,7 @@ impl RegionManifestManager {
             staged: StagedActions::default(),
             stats: stats.clone(),
             stopped: false,
+            may_have_unapplied_manifest_update: false,
         };
         Ok(manager)
     }
@@ -333,6 +344,7 @@ impl RegionManifestManager {
         // calculate the manifest size from the latest checkpoint
         let mut version = MIN_VERSION;
         let checkpoint = Self::last_checkpoint(&mut store).await?;
+        let has_checkpoint = checkpoint.is_some();
         let last_checkpoint_version = checkpoint
             .as_ref()
             .map(|checkpoint| checkpoint.last_version)
@@ -362,7 +374,46 @@ impl RegionManifestManager {
         );
 
         // apply actions from storage
-        let manifests = store.fetch_manifests(version, MAX_VERSION).await?;
+        let deltas = store.delta_storage();
+        let entries = if store.is_conditional_publication() {
+            let entries = store.scan_conditional(version, !has_checkpoint).await?;
+            let has_gap = (replay_start_version..)
+                .zip(&entries)
+                .any(|(expected, (found, _))| *found != expected);
+            if has_gap
+                && let Some((checkpoint_version, _)) =
+                    store.find_checkpoint(version, true, false).await?
+            {
+                return ManifestCheckpointAdvancedSnafu {
+                    checkpoint_version,
+                    replay_start_version,
+                    manifest_dir: &options.manifest_dir,
+                }
+                .fail();
+            }
+            entries
+        } else {
+            deltas.scan(version, MAX_VERSION).await?
+        };
+        let manifests = deltas.fetch_manifests_from_entries(&entries).await?;
+        // A fenced writer can recreate a listed delta before its payload is read.
+        if store.is_conditional_publication()
+            && let Some((checkpoint_version, _)) = store
+                .find_checkpoint(version, true, !has_checkpoint && manifests.is_empty())
+                .await?
+        {
+            drop(manifests);
+            if let Some(cache) = &options.manifest_cache {
+                let keys: Vec<_> = entries.iter().map(|(_, e)| e.path().to_owned()).collect();
+                cache.remove_batch(&keys).await;
+            }
+            return ManifestCheckpointAdvancedSnafu {
+                checkpoint_version,
+                replay_start_version,
+                manifest_dir: &options.manifest_dir,
+            }
+            .fail();
+        }
         let replayed_deltas = manifests.len();
 
         for (manifest_version, raw_action_list) in manifests {
@@ -434,6 +485,7 @@ impl RegionManifestManager {
             staged: StagedActions::default(),
             stats: stats.clone(),
             stopped: false,
+            may_have_unapplied_manifest_update: false,
         };
         Ok(Some(manager))
     }
@@ -671,7 +723,12 @@ impl RegionManifestManager {
 
         for action in &action_list.actions {
             if let RegionMetaAction::Edit(edit) = action {
-                for file in edit.files_to_add.iter().chain(&edit.files_to_remove) {
+                for file in edit
+                    .files_to_add
+                    .iter()
+                    .map(AsRef::as_ref)
+                    .chain(&edit.files_to_remove)
+                {
                     ensure!(
                         file::is_supported_level(file.level),
                         crate::error::InvalidRequestSnafu {
@@ -687,8 +744,8 @@ impl RegionManifestManager {
             return Ok(self.last_version());
         }
 
-        let bytes = action_list.encode()?;
-        self.commit(action_list.actions, &bytes, allow_checkpoint, must_verify)
+        let bytes = Bytes::from(action_list.encode()?);
+        self.commit(action_list.actions, bytes, allow_checkpoint, must_verify)
             .await
     }
 
@@ -696,7 +753,7 @@ impl RegionManifestManager {
     async fn commit(
         &mut self,
         actions: Vec<RegionMetaAction>,
-        bytes: &[u8],
+        bytes: Bytes,
         mut allow_checkpoint: bool,
         must_verify: impl FnOnce() -> bool,
     ) -> Result<ManifestVersion> {
@@ -706,6 +763,9 @@ impl RegionManifestManager {
         } else {
             self.increase_version()
         };
+        // Set this before awaiting storage: dropping the future can also lose a response.
+        let previous_uncertainty =
+            std::mem::replace(&mut self.may_have_unapplied_manifest_update, true);
         self.store.save(version, bytes).await?;
         if conditional {
             if must_verify() {
@@ -728,6 +788,7 @@ impl RegionManifestManager {
             .checkpointer
             .update_manifest_removed_files(new_manifest)?;
         self.manifest = Arc::new(updated_manifest);
+        self.may_have_unapplied_manifest_update = previous_uncertainty;
         if allow_checkpoint {
             self.checkpointer
                 .maybe_do_checkpoint(self.manifest.as_ref())
@@ -758,17 +819,17 @@ impl RegionManifestManager {
             }
         );
 
-        let bytes = match &self.staged.attempted {
+        let bytes = match &self.staged.attempted_bytes {
             Some(bytes) => bytes.clone(),
-            None => self.staged.actions.encode()?,
+            None => Bytes::from(self.staged.actions.encode()?),
         };
         // A copy builds the new manifest; the staged list itself goes back for the region version.
         let actions = self.staged.actions.actions.clone();
-        let result = self.commit(actions, &bytes, true, must_verify).await;
+        let result = self.commit(actions, bytes.clone(), true, must_verify).await;
         if let Err(e) = &result
             && e.may_have_persisted_manifest_update()
         {
-            self.staged.attempted = Some(bytes);
+            self.staged.attempted_bytes = Some(bytes);
         }
         let version = result?;
         let committed = std::mem::take(&mut self.staged).actions;
@@ -782,7 +843,7 @@ impl RegionManifestManager {
 
     /// Stages `action_list` in memory.
     fn stage(&mut self, action_list: RegionMetaActionList) -> Result<()> {
-        if self.staged.attempted.is_some() {
+        if self.staged.attempted_bytes.is_some() {
             // A kept end commit must be retried with the same content: a retried import of
             // files that are already staged changes nothing, and nothing else is staged.
             ensure!(
@@ -845,6 +906,15 @@ impl RegionManifestManager {
         self.staged = StagedActions::default();
     }
 
+    /// Cancels a checkpoint still in preparation and waits out any publication and cleanup.
+    pub(crate) async fn cancel_pending_checkpoint(&mut self) {
+        // A cancelled encoder can finish in the background. It can no longer write or
+        // delete any object, so remap does not need to wait for it.
+        if !self.checkpointer.try_cancel_before_publication() {
+            self.wait_for_pending_checkpoint().await;
+        }
+    }
+
     /// Waits for an in-flight checkpoint to finish, including its cleanup.
     pub(crate) async fn wait_for_pending_checkpoint(&mut self) {
         self.checkpointer.wait_for_pending_checkpoint().await;
@@ -861,6 +931,9 @@ impl RegionManifestManager {
     pub fn clear_deleted_files(&mut self, deleted_files: Vec<RemovedFile>) {
         let mut manifest = (*self.manifest()).clone();
         manifest.removed_files.clear_deleted_files(deleted_files);
+        manifest
+            .removed_files
+            .update_file_removed_cnt_to_stats(&self.stats);
         self.set_manifest(Arc::new(manifest));
     }
 
@@ -871,6 +944,11 @@ impl RegionManifestManager {
     /// Retrieves the current [RegionManifest].
     pub fn manifest(&self) -> Arc<RegionManifest> {
         self.manifest.clone()
+    }
+
+    /// Returns the committed view only if no publication was left unresolved since open.
+    pub(crate) fn committed_manifest_if_certain(&self) -> Option<Arc<RegionManifest>> {
+        (!self.stopped && !self.may_have_unapplied_manifest_update).then(|| self.manifest())
     }
 
     /// Returns the manifest with the staged actions applied, or `None` if nothing is staged.
@@ -1084,7 +1162,7 @@ mod test {
                 manager
                     .update(
                         RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
-                            files_to_add: vec![file.clone()],
+                            files_to_add: vec![file.clone().into()],
                             ..Default::default()
                         })),
                         false,

@@ -14,7 +14,7 @@
 
 use std::any::Any;
 
-use common_error::ext::{ErrorExt, RetryHint};
+use common_error::ext::{BoxedError, ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use object_store::error::retry_hint_from_opendal_error;
@@ -131,9 +131,84 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
     },
+
+    #[snafu(display("Failed to decode row for column `{column}`: {reason}"))]
+    DecodeRow {
+        column: String,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Failed to connect to remote database, connection: {}",
+        redacted_connection
+    ))]
+    ConnectRemote {
+        redacted_connection: String,
+        #[snafu(implicit)]
+        location: Location,
+        source: BoxedError,
+    },
+
+    #[snafu(display("Failed to fetch rows from remote table `{}`", remote_table))]
+    FetchRows {
+        remote_table: String,
+        #[snafu(implicit)]
+        location: Location,
+        source: BoxedError,
+    },
+
+    #[snafu(display(
+        "Invalid `remote_table` value `{}`: the table name must not be empty",
+        remote_table
+    ))]
+    InvalidRemoteTable {
+        remote_table: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
+        "Cannot determine the schema for remote table `{}`: specify a schema-qualified table name or set a default database in the connection",
+        remote_table
+    ))]
+    MissingRemoteSchema {
+        remote_table: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Failed to project the scan schema"))]
+    ProjectSchema {
+        #[snafu(implicit)]
+        location: Location,
+        source: datatypes::error::Error,
+    },
+
+    #[snafu(display(
+        "Projection out of bounds, column_index: {}, bounds: {}",
+        column_index,
+        bounds
+    ))]
+    ProjectionOutOfBounds {
+        column_index: usize,
+        bounds: usize,
+        #[snafu(implicit)]
+        location: Location,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Builds an [`Error::DecodeRow`] for a column decode or validation failure.
+pub(crate) fn decode_err(column: &str, reason: impl std::fmt::Display) -> Error {
+    DecodeRowSnafu {
+        column: column.to_string(),
+        reason: reason.to_string(),
+    }
+    .build()
+}
 
 impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
@@ -150,6 +225,14 @@ impl ErrorExt for Error {
             RegionNotFound { .. } => StatusCode::RegionNotFound,
 
             RegionExists { .. } => StatusCode::Unexpected,
+
+            DecodeRow { .. }
+            | InvalidRemoteTable { .. }
+            | MissingRemoteSchema { .. }
+            | ProjectSchema { .. }
+            | ProjectionOutOfBounds { .. } => StatusCode::InvalidArguments,
+
+            ConnectRemote { .. } | FetchRows { .. } => StatusCode::Internal,
 
             CheckObject { .. }
             | StoreRegionManifest { .. }

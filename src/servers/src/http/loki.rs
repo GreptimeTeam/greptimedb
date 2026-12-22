@@ -39,16 +39,16 @@ use pipeline::{
 };
 use prost::Message;
 use quoted_string::test_utils::TestSpec;
+use servers_api::error::{
+    DecodeLokiRequestSnafu, DecompressSnappyLokiRequestSnafu, InvalidLokiLabelsSnafu,
+    InvalidLokiPayloadSnafu, ParseJsonSnafu, PipelineSnafu, Result, UnsupportedContentTypeSnafu,
+};
 use session::context::{Channel, QueryContext, QueryContextRef};
 use snafu::{OptionExt, ResultExt, ensure};
 use snap::raw::Decoder;
 use table::requests::{SEMANTIC_SIGNAL_TYPE, SEMANTIC_SOURCE, SIGNAL_TYPE_LOG, SOURCE_LOKI};
 use vrl::value::{KeyString, Value as VrlValue};
 
-use crate::error::{
-    DecodeLokiRequestSnafu, DecompressSnappyLokiRequestSnafu, InvalidLokiLabelsSnafu,
-    InvalidLokiPayloadSnafu, ParseJsonSnafu, PipelineSnafu, Result, UnsupportedContentTypeSnafu,
-};
 use crate::http::HttpResponse;
 use crate::http::event::{
     JSON_CONTENT_TYPE, LogState, PB_CONTENT_TYPE, PipelineIngestRequest, execute_log_context_req,
@@ -248,7 +248,8 @@ async fn build_loki_raw_insert_request(
     bytes: Bytes,
     memory_limiter: &crate::request_memory_limiter::ServerMemoryLimiter,
 ) -> Result<RowInsertRequest> {
-    let mut schema_info = SchemaInfo::from_schema_list(LOKI_INIT_SCHEMAS.clone());
+    let mut schema_info =
+        SchemaInfo::from_schema_list(LOKI_INIT_SCHEMAS.clone()).context(PipelineSnafu)?;
     let mut rows = Vec::with_capacity(256);
     let loki_rows = extract_item::<LokiRawItem>(content_type, bytes, memory_limiter).await?;
     for loki_row in loki_rows {
@@ -258,7 +259,7 @@ async fn build_loki_raw_insert_request(
             loki_row.line,
             loki_row.structured_metadata,
         );
-        process_labels(&mut schema_info, &mut row, loki_row.labels);
+        process_labels(&mut schema_info, &mut row, loki_row.labels)?;
         rows.push(row);
     }
 
@@ -810,9 +811,9 @@ fn process_labels(
     schema_info: &mut SchemaInfo,
     row: &mut Vec<GreptimeValue>,
     labels: Option<BTreeMap<String, String>>,
-) {
+) -> Result<()> {
     let Some(labels) = labels else {
-        return;
+        return Ok(());
     };
 
     let column_indexer = &mut schema_info.index;
@@ -821,8 +822,14 @@ fn process_labels(
     // insert labels
     for (k, v) in labels {
         if let Some(index) = column_indexer.get(&k) {
-            // exist in schema
-            // insert value using index
+            // The fixed columns come first; a label must not overwrite the log
+            // line or retype the timestamp / structured metadata column.
+            ensure!(
+                *index >= LOKI_INIT_SCHEMAS.len(),
+                InvalidLokiLabelsSnafu {
+                    msg: format!("label `{k}` conflicts with a reserved Loki column"),
+                }
+            );
             row[*index] = GreptimeValue {
                 value_data: Some(ValueData::StringValue(v)),
             };
@@ -837,7 +844,7 @@ fn process_labels(
                     datatype_extension: None,
                     options: None,
                 }
-                .into(),
+                .try_into()?,
             );
             column_indexer.insert(k, schemas.len() - 1);
 
@@ -846,6 +853,7 @@ fn process_labels(
             });
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -958,6 +966,30 @@ mod tests {
         assert_eq!(row_string_value(second, 3), Some("worker"));
         assert!(second.values[4].value_data.is_none());
         assert_eq!(row_string_value(second, 5), Some("worker-0"));
+    }
+
+    #[tokio::test]
+    async fn test_direct_ingest_rejects_labels_named_like_fixed_columns() {
+        for label in [
+            greptime_timestamp(),
+            LOKI_LINE_COLUMN,
+            LOKI_STRUCTURED_METADATA_COLUMN,
+        ] {
+            let payload = format!(
+                r#"{{"streams":[{{"stream":{{"{label}":"x"}},"values":[["1731748568804293888","body"]]}}]}}"#
+            );
+            let err = build_loki_raw_insert_request(
+                JSON_CONTENT_TYPE.clone(),
+                "custom_loki".to_string(),
+                Bytes::from(payload),
+                &ServerMemoryLimiter::default(),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("label `{label}` should be rejected"));
+            assert!(matches!(err, InvalidLokiLabels { .. }), "{err:?}");
+            assert!(err.to_string().contains(label), "{err}");
+        }
     }
 
     #[tokio::test]

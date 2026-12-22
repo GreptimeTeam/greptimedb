@@ -52,6 +52,7 @@ impl State for RemapManifest {
             &ctx.persistent_ctx.targets,
             &ctx.persistent_ctx.region_mapping,
             prepare_result.central_region,
+            ctx.volatile_ctx.use_remap_staging_blob,
         )?;
         let operation_timeout =
             ctx.next_operation_timeout()
@@ -103,6 +104,7 @@ impl RemapManifest {
         target_regions: &[TargetRegionDescriptor],
         region_mapping: &HashMap<RegionId, Vec<RegionId>>,
         central_region_id: RegionId,
+        use_remap_staging_blob: bool,
     ) -> Result<common_meta::instruction::RemapManifest> {
         let new_partition_exprs = target_regions
             .iter()
@@ -121,6 +123,8 @@ impl RemapManifest {
             input_regions: source_regions.iter().map(|r| r.region_id()).collect(),
             region_mapping: region_mapping.clone(),
             new_partition_exprs,
+            validate_only: false,
+            use_remap_staging_blob,
         })
     }
 

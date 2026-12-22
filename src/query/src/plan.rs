@@ -15,12 +15,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use catalog::CatalogManagerRef;
+use catalog_api::CatalogManagerRef;
 use datafusion::datasource::{DefaultTableSource, provider_as_source};
 use datafusion_common::TableReference;
 use datafusion_common::tree_node::{Transformed, TreeNodeRecursion, TreeNodeRewriter};
+use datafusion_expr::LogicalPlan;
 use datafusion_expr::logical_plan::TableScan;
-use datafusion_expr::{Expr, LogicalPlan};
 use session::context::{QueryContext, QueryContextRef};
 use snafu::ResultExt;
 use table::TableRef;
@@ -31,6 +31,31 @@ use table::table::adapter::DfTableProviderAdapter;
 use table::table_name::TableName;
 
 use crate::error::{CatalogSnafu, Result};
+
+pub(crate) fn is_bound_table_scan(scan: &TableScan) -> bool {
+    scan.source
+        .downcast_ref::<DefaultTableSource>()
+        .is_some_and(|source| {
+            source
+                .table_provider
+                .is::<crate::query_engine::BoundTableProvider>()
+        })
+}
+
+/// Returns whether a scan in the plan, including its subqueries, uses a
+/// statement-bound provider that cannot be reconstructed from a catalog name.
+pub fn contains_bound_table_scan(plan: &LogicalPlan) -> datafusion_common::Result<bool> {
+    let mut found = false;
+    plan.apply_with_subqueries(|node| {
+        if matches!(node, LogicalPlan::TableScan(scan) if is_bound_table_scan(scan)) {
+            found = true;
+            Ok(TreeNodeRecursion::Stop)
+        } else {
+            Ok(TreeNodeRecursion::Continue)
+        }
+    })?;
+    Ok(found)
+}
 
 struct TableNamesExtractAndRewriter {
     pub(crate) table_names: HashSet<TableName>,
@@ -163,7 +188,9 @@ pub async fn refresh_partition_columns(
             )
             .await
             .context(CatalogSnafu)?;
-        let Some(current) = current.filter(|t| t.table_info().table_id() == table_id) else {
+        let Some(current) = current
+            .filter(|t| t.table_info().table_id() == table_id && !t.requires_frontend_scan())
+        else {
             continue;
         };
         if has_same_partition_columns(&table, &current) {
@@ -201,7 +228,7 @@ fn scanned_base_table(scan: &TableScan) -> Option<TableRef> {
         .table_provider
         .downcast_ref::<DfTableProviderAdapter>()?;
     let table = provider.table();
-    (table.table_type() == TableType::Base).then_some(table)
+    (table.table_type() == TableType::Base && !table.requires_frontend_scan()).then_some(table)
 }
 
 fn has_same_partition_columns(left: &TableRef, right: &TableRef) -> bool {
@@ -243,20 +270,6 @@ fn with_unmapped_partition_columns(table: &TableRef, current: &TableRef) -> Tabl
     )
 }
 
-/// A trait to extract expressions from a logical plan.
-pub trait ExtractExpr {
-    /// Gets expressions from a logical plan.
-    /// It handles [Join] specially so [LogicalPlan::with_new_exprs()] can use the expressions
-    /// this method returns.
-    fn expressions_consider_join(&self) -> Vec<Expr>;
-}
-
-impl ExtractExpr for LogicalPlan {
-    fn expressions_consider_join(&self) -> Vec<Expr> {
-        self.expressions()
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
 
@@ -267,7 +280,9 @@ pub(crate) mod tests {
     use catalog::memory::MemoryCatalogManager;
     use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
     use datafusion::logical_expr::builder::LogicalTableSource;
-    use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder, col, lit, scalar_subquery};
+    use datafusion::logical_expr::{
+        Expr, LogicalPlan, LogicalPlanBuilder, col, lit, scalar_subquery,
+    };
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema as TableSchema};
     use session::context::QueryContextBuilder;

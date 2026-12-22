@@ -10,14 +10,14 @@ provided through handler traits, mostly implemented by `frontend`.
 
 | Area | Path | Entry point |
 | --- | --- | --- |
-| Lifecycle | `src/servers/src/server.rs` | Shared `Server` trait |
-| Handler boundary | `src/servers/src/query_handler.rs`, `src/servers/src/query_handler/` | Protocol-independent handler traits |
-| gRPC / Flight | `src/servers/src/grpc.rs`, `src/servers/src/grpc/` | gRPC services, auth, cancellation, builders |
+| Lifecycle | `src/servers-api/src/server.rs` | Shared `Server` trait |
+| Handler boundary | `src/servers-api/src/query_handler.rs`, `src/servers-api/src/query_handler/` | Protocol-independent handler traits |
+| gRPC / Flight | `src/servers/src/grpc.rs`, `src/servers/src/grpc/`, `src/servers-api/src/grpc/` | gRPC services, auth, cancellation, builders |
 | HTTP | `src/servers/src/http.rs`, `src/servers/src/http/` | Routes, middleware, protocol endpoints, output formats |
 | SQL protocols | `src/servers/src/mysql.rs`, `src/servers/src/mysql/`, `src/servers/src/postgres.rs`, `src/servers/src/postgres/` | MySQL/PostgreSQL servers and type conversion |
-| Observability protocols | `src/servers/src/prom_remote_write/`, `src/servers/src/prometheus.rs`, `src/servers/src/otlp/`, `src/servers/src/otel_arrow.rs` | Prometheus and OpenTelemetry conversion |
-| Exemplars | `src/servers/src/exemplar/`, `src/servers/src/exemplar.rs`, `src/servers/src/http/prom_store/exemplar.rs` | Shared row contract, millisecond query API, completion-aware metric/exemplar writes |
-| Resources / TLS | `src/servers/src/request_memory_limiter.rs`, `src/servers/src/tls.rs`, `src/servers/src/addrs.rs` | Memory admission, TLS, listener addresses |
+| Observability protocols | `src/servers-api/src/prom_remote_write/`, `src/servers-api/src/prometheus.rs`, `src/servers-api/src/otlp/`, `src/servers-api/src/otel_arrow.rs` | Prometheus and OpenTelemetry conversion |
+| Exemplars | `src/servers-api/src/exemplar/`, `src/servers-api/src/exemplar.rs`, `src/servers/src/http/prom_store/exemplar.rs` | Shared row contract, millisecond query API, completion-aware metric/exemplar writes |
+| Resources / TLS | `src/servers-api/src/request_memory_limiter.rs`, `src/servers-api/src/tls.rs`, `src/servers-api/src/addrs.rs` | Memory admission, TLS, listener addresses |
 
 ## Change coupling
 
@@ -25,12 +25,17 @@ provided through handler traits, mostly implemented by `frontend`.
 - gRPC wire changes start in `greptime-proto`; update builders and handlers here
   after bumping it.
 - Auth or `QueryContext` changes must cover HTTP, gRPC, MySQL, and PostgreSQL
-  entry points.
-- A protocol handler that changes the `QueryContext` catalog or schema after
-  authentication (HTTP `db` query/form parameters, MySQL `COM_INIT_DB`) calls
-  `UserProvider::authorize` for the new scope before mutating the context. The
-  HTTP middleware authorizes only the scope it extracts itself
-  (`extract_catalog_and_schema` in `http/authorize.rs`).
+  entry points. Admin HTTP authentication uses `http/authorize.rs` and requires
+  the `metasrv.admin` permission action independently of database authorization.
+- HTTP authentication (`check_http_auth` in `http/authorize.rs`) verifies
+  credentials only without authorizing a schema. Single-schema routes enforce
+  schema admission via `bind_schema_scope` or `select_database` (before mutating
+  the context for query/form `db` parameters), while SQL endpoints authorize
+  explicit schemas strictly and fall back to unselected `""` on omitted schema
+  when `"public"` is denied or absent. MySQL `COM_INIT_DB` likewise calls
+  `UserProvider::authorize` before mutating the session context.
+- HTTP TLS lives in `http/listener.rs`, uses the shared `TlsOption` and gRPC
+  enablement semantics, and applies to both frontend HTTP listeners.
 - Internal frontend gRPC listeners set `Channel::Internal` in server-owned request
   extensions. Handlers preserve it through query execution and metering; client
   flow metadata does not grant an internal channel.
@@ -46,7 +51,7 @@ provided through handler traits, mostly implemented by `frontend`.
 ## Testing
 
 ```bash
-cargo nextest run -p servers
+cargo nextest run -p servers-api -p servers
 ```
 
 Keep protocol translation here and permissions/database behavior in frontend.
@@ -58,7 +63,7 @@ Logical-table physical flushes retain partition columns in Arrow RPC payloads an
 pass all region writes to the operator write dispatcher together; the dispatcher
 owns peer resolution and retries. See `batcher/logical_table/region_write.rs`.
 
-`prom_remote_write/decode.rs` and `benches/prom_decode.rs` resolve
+The decoder test embeds the wire fixture. The benchmark `benches/prom_decode.rs` resolves
 `benches/write_request.pb.data` using `CARGO_MANIFEST_DIR` at **run time**
 (`std::env::var`, not `env!`). `cargo nextest run` and `cargo bench` set it;
 direct test/benchmark-binary execution requires setting it to the crate directory.

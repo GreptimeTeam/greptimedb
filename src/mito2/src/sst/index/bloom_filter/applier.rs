@@ -124,6 +124,9 @@ pub struct BloomFilterIndexApplier {
     /// File cache to read the index file.
     file_cache: Option<FileCacheRef>,
 
+    /// Whether a read that misses the file cache queues a download into it.
+    download_on_miss: bool,
+
     /// Factory to create puffin manager.
     puffin_manager_factory: PuffinManagerFactory,
 
@@ -167,6 +170,7 @@ impl BloomFilterIndexApplier {
             path_type,
             object_store,
             file_cache: None,
+            download_on_miss: false,
             puffin_manager_factory,
             remote_puffin_manager,
             cached_puffin_manager: None,
@@ -177,7 +181,11 @@ impl BloomFilterIndexApplier {
         }
     }
 
-    pub fn with_file_cache(mut self, file_cache: Option<FileCacheRef>) -> Self {
+    pub fn with_file_cache(
+        mut self,
+        file_cache: Option<FileCacheRef>,
+        download_on_miss: bool,
+    ) -> Self {
         self.cached_puffin_manager = file_cache.as_ref().map(|cache| {
             self.puffin_manager_factory.build_cached(
                 &self.remote_puffin_manager,
@@ -186,6 +194,7 @@ impl BloomFilterIndexApplier {
             )
         });
         self.file_cache = file_cache;
+        self.download_on_miss = download_on_miss;
         self
     }
 
@@ -406,7 +415,7 @@ impl BloomFilterIndexApplier {
 
         // Trigger background download if file cache and file size are available
         trigger_index_background_download(
-            self.file_cache.as_ref(),
+            self.file_cache.as_ref().filter(|_| self.download_on_miss),
             &file_id,
             file_size_hint,
             &path_factory,
@@ -510,7 +519,6 @@ mod tests {
 
     use super::*;
     use crate::sst::file::RegionFileId;
-    use crate::sst::index::IndexBuildType;
     use crate::sst::index::bloom_filter::creator::BloomFilterIndexer;
     use crate::sst::index::bloom_filter::creator::tests::{
         mock_object_store, mock_region_metadata, new_batch, new_intm_mgr,
@@ -520,7 +528,6 @@ mod tests {
     async fn test_json_skipping_build_and_prune_both_formats() {
         use crate::read::{Batch, BatchColumn};
         use common_function::scalars::json::json_get::JsonGetWithType;
-        use common_function::scalars::udf::create_udf;
         use datafusion_common::ScalarValue;
         use datafusion_expr::expr::ScalarFunction;
         use datatypes::arrow::array::{ArrayRef, Int64Array, StructArray};
@@ -568,7 +575,6 @@ mod tests {
                 &metadata,
                 new_intm_mgr(dir.path().to_string_lossy()).await,
                 None,
-                IndexBuildType::Flush,
             )
             .unwrap()
             .unwrap();
@@ -621,7 +627,7 @@ mod tests {
             writer.finish().await.unwrap();
             let json_expr = |path: &str, ty| {
                 Expr::ScalarFunction(ScalarFunction::new_udf(
-                    Arc::new(create_udf(Arc::new(JsonGetWithType::default()))),
+                    JsonGetWithType::udf(),
                     vec![col("field_u64"), lit(path), Expr::Literal(ty, None)],
                 ))
             };
@@ -887,7 +893,6 @@ mod tests {
             &region_metadata,
             intm_mgr,
             memory_usage_threshold,
-            IndexBuildType::Flush,
         )
         .unwrap()
         .unwrap();

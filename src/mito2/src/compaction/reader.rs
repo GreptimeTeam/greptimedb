@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY;
+use common_telemetry::error;
 use common_time::Timestamp;
 use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit;
@@ -58,6 +59,12 @@ pub(crate) struct CompactionSstReaderBuilder<'a> {
     pub(crate) merge_mode: MergeMode,
     /// Max number of inputs decoded concurrently ahead of the merge.
     pub(crate) read_parallelism: usize,
+    /// Reads a missing input as an empty range instead of failing the merge.
+    ///
+    /// The edit a successful merge publishes removes every input from the manifest, so enabling
+    /// this drops the rows of the missing input. It mirrors the emergency switch the query path
+    /// honors and exists to keep a datanode usable until the object is restored.
+    pub(crate) ignore_file_not_found: bool,
 }
 
 impl CompactionSstReaderBuilder<'_> {
@@ -138,8 +145,10 @@ impl CompactionSstReaderBuilder<'_> {
             // We use special cache strategy for compaction.
             .with_cache(CacheStrategy::Compaction(self.cache))
             .with_filter_deleted(self.filter_deleted)
-            // We ignore file not found error during compaction.
-            .with_ignore_file_not_found(true)
+            // A missing input fails the merge by default: the published edit removes every
+            // input, so reading it as an empty range would delete its rows. The emergency
+            // switch shared with the query path makes that loss an explicit operator choice.
+            .with_ignore_file_not_found(self.ignore_file_not_found)
             .with_merge_mode(self.merge_mode);
 
         // Narthex prepared reads take sample time bounds from ScanInput::time_range;
@@ -160,6 +169,11 @@ impl CompactionSstReaderBuilder<'_> {
     }
 
     /// Reads the footers of all inputs concurrently, keeping the input order.
+    ///
+    /// A file that cannot be read fails the whole merge: footers not only size the output row
+    /// groups and drive JSON2 schema planning, the published edit removes every input regardless,
+    /// so skipping an unreadable file drops its rows. Only an operator who enables
+    /// [`CompactionSstReaderBuilder::ignore_file_not_found`] accepts that loss.
     async fn collect_parquet_metadata(&self) -> Result<Vec<Arc<ParquetMetaData>>> {
         if self.narthex_format {
             return Ok(Vec::new());
@@ -169,14 +183,15 @@ impl CompactionSstReaderBuilder<'_> {
             .iter()
             .map(|file_handle| self.read_parquet_metadata(file_handle))
             .collect();
-        let metadata: Vec<_> = futures::stream::iter(reads)
+        let metadata: Vec<Option<_>> = futures::stream::iter(reads)
             .buffered(MAX_CONCURRENT_METADATA_READS)
             .try_collect()
             .await?;
         Ok(metadata.into_iter().flatten().collect())
     }
 
-    /// Reads the parquet metadata of `file_handle`, or `None` if the file is gone.
+    /// Reads the parquet metadata of `file_handle`, or `None` when the object is gone and
+    /// skipping is enabled.
     async fn read_parquet_metadata(
         &self,
         file_handle: &FileHandle,
@@ -184,7 +199,7 @@ impl CompactionSstReaderBuilder<'_> {
         let file_path =
             file_handle.file_path(self.sst_layer.table_dir(), self.sst_layer.path_type());
         let file_size = file_handle.meta_ref().file_size;
-        match self
+        let metadata = self
             .sst_layer
             .read_sst(file_handle.clone())
             .cache(CacheStrategy::Compaction(self.cache.clone()))
@@ -194,11 +209,17 @@ impl CompactionSstReaderBuilder<'_> {
                 &mut MetadataCacheMetrics::default(),
                 PageIndexPolicy::default(),
             )
-            .await
-        {
+            .await;
+        match metadata {
             Ok(metadata) => Ok(Some(metadata.0.parquet_metadata())),
-            Err(e) if e.is_object_not_found() => Ok(None),
-            Err(e) => Err(e),
+            Err(error) if self.ignore_file_not_found && error.is_object_not_found() => {
+                error!(
+                    error; "Compaction input is missing and is read as empty; its rows are lost when the edit commits, file: {}",
+                    file_handle.file_id().file_id()
+                );
+                Ok(None)
+            }
+            Err(error) => Err(error),
         }
     }
 }
@@ -236,7 +257,7 @@ pub(crate) fn json2_rewrite_targets(
 const MAX_CONCURRENT_METADATA_READS: usize = 8;
 
 /// Number of merged batches buffered between the merge task and the SST writer.
-const MERGED_BATCH_CHANNEL_SIZE: usize = 2;
+pub(crate) const MERGED_BATCH_CHANNEL_SIZE: usize = 2;
 
 /// Reads and merges `source` on a separate task, so the SST writer can encode
 /// merged batches while the next ones are being read and merged.
@@ -261,25 +282,27 @@ fn time_range_to_predicate(
         .unwrap()
         .unit();
 
+    // These are schema column names, not SQL identifiers: `col` would re-parse and
+    // lowercase them, so a mixed-case time index column would not be found.
     let exprs = match (range.start(), range.end()) {
         (Some(start), Some(end)) => {
             vec![
-                datafusion_expr::col(ts_col.column_schema.name.clone())
+                datafusion_expr::ident(ts_col.column_schema.name.clone())
                     .gt_eq(ts_to_lit(*start, ts_col_unit)?),
-                datafusion_expr::col(ts_col.column_schema.name.clone())
+                datafusion_expr::ident(ts_col.column_schema.name.clone())
                     .lt(ts_to_lit(*end, ts_col_unit)?),
             ]
         }
         (Some(start), None) => {
             vec![
-                datafusion_expr::col(ts_col.column_schema.name.clone())
+                datafusion_expr::ident(ts_col.column_schema.name.clone())
                     .gt_eq(ts_to_lit(*start, ts_col_unit)?),
             ]
         }
 
         (None, Some(end)) => {
             vec![
-                datafusion_expr::col(ts_col.column_schema.name.clone())
+                datafusion_expr::ident(ts_col.column_schema.name.clone())
                     .lt(ts_to_lit(*end, ts_col_unit)?),
             ]
         }
@@ -312,14 +335,234 @@ fn ts_to_lit(ts: Timestamp, ts_col_unit: TimeUnit) -> Result<Expr> {
 #[cfg(test)]
 mod tests {
     use api::v1::Rows;
+    use common_recordbatch::RecordBatches;
+    use datatypes::arrow::array::AsArray;
+    use datatypes::arrow::datatypes::TimestampMillisecondType;
     use store_api::region_engine::RegionEngine;
-    use store_api::region_request::{RegionFlushRequest, RegionRequest};
-    use store_api::storage::RegionId;
+    use store_api::region_request::{
+        RegionCompactRequest, RegionCreateRequest, RegionFlushRequest, RegionRequest,
+    };
+    use store_api::storage::{RegionId, ScanRequest};
 
     use super::*;
     use crate::test_util::{
         CreateRequestBuilder, TestEnv, build_rows_for_key, put_rows, rows_schema,
     };
+
+    fn rename_time_index_column(
+        mut request: RegionCreateRequest,
+        name: &str,
+    ) -> RegionCreateRequest {
+        use api::v1::SemanticType;
+
+        request
+            .column_metadatas
+            .iter_mut()
+            .find(|column| column.semantic_type == SemanticType::Timestamp)
+            .unwrap()
+            .column_schema
+            .name = name.to_string();
+        request
+    }
+
+    /// One row per timestamp, all under tag `"a"`.
+    fn rows_at(timestamps_millis: &[i64]) -> Vec<api::v1::Row> {
+        use api::v1::helper::row;
+        use api::v1::value::ValueData;
+
+        timestamps_millis
+            .iter()
+            .map(|ts| {
+                row(vec![
+                    ValueData::StringValue("a".to_string()),
+                    ValueData::F64Value(1.0),
+                    ValueData::TimestampMillisecondValue(*ts),
+                ])
+            })
+            .collect()
+    }
+
+    /// Reads one flushed SST once per window and asserts each read returns only its window.
+    async fn assert_window_reads_split_by_ts_name(ts_name: &str) {
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(Default::default()).await;
+        let region_id = RegionId::new(1, 1);
+        let request = rename_time_index_column(CreateRequestBuilder::new().build(), ts_name);
+        let schema = rows_schema(&request);
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        // 3599s and 3600s, in one row group.
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema,
+                rows: rows_at(&[3_599_000, 3_600_000]),
+            },
+        )
+        .await;
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Flush(RegionFlushRequest::default()),
+            )
+            .await
+            .unwrap();
+
+        let region = engine.get_region(region_id).unwrap();
+        let version = region.version();
+        let inputs: Vec<_> = version.ssts.levels()[0].files().cloned().collect();
+        assert_eq!(1, inputs.len());
+        assert_eq!(1, inputs[0].meta_ref().num_row_groups);
+
+        for (window, expected) in [((0, 3_600), vec![3_599]), ((3_600, 7_200), vec![3_600])] {
+            let mut source = CompactionSstReaderBuilder {
+                metadata: version.metadata.clone(),
+                sst_layer: region.access_layer.clone(),
+                cache: engine.cache_manager(),
+                inputs: &inputs,
+                append_mode: false,
+                filter_deleted: true,
+                time_range: TimestampRange::new(
+                    Timestamp::new_second(window.0),
+                    Timestamp::new_second(window.1),
+                ),
+                merge_mode: MergeMode::LastRow,
+                read_parallelism: 1,
+                narthex_format: false,
+                ignore_file_not_found: false,
+            }
+            .build_flat_sst_reader()
+            .await
+            .unwrap();
+
+            let mut seconds = Vec::new();
+            while let Some(batch) = source.next_batch().await.unwrap() {
+                let ts_col = batch
+                    .column_by_name(ts_name)
+                    .unwrap()
+                    .as_primitive::<TimestampMillisecondType>();
+                seconds.extend(ts_col.values().iter().map(|value| value / 1_000));
+            }
+            assert_eq!(
+                expected, seconds,
+                "window {window:?} of a time index column named {ts_name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_compaction_reader_window_bounds_mixed_case_ts_name() {
+        assert_window_reads_split_by_ts_name("ARCHITeCTO").await;
+    }
+
+    #[tokio::test]
+    async fn test_strict_window_outputs_are_disjoint() {
+        const HOUR_MILLIS: i64 = 3_600_000;
+        let mut env = TestEnv::new().await;
+        let engine = env.create_engine(Default::default()).await;
+        let region_id = RegionId::new(1, 1);
+        let request = rename_time_index_column(
+            CreateRequestBuilder::new()
+                .insert_option("append_mode", "true")
+                .build(),
+            "ARCHITeCTO",
+        );
+        let schema = rows_schema(&request);
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        // 10:10, 11:10 and 12:10 UTC in one flushed SST.
+        let keys = [36_600_000_i64, 40_200_000, 43_800_000];
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema,
+                rows: rows_at(&keys),
+            },
+        )
+        .await;
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Flush(RegionFlushRequest::default()),
+            )
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        assert_eq!(1, region.version().ssts.levels()[0].files().count());
+
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Compact(RegionCompactRequest {
+                    options: api::v1::region::compact_request::Options::StrictWindow(
+                        api::v1::region::StrictWindow {
+                            window_seconds: 3_600,
+                        },
+                    ),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+
+        let version = region.version();
+        assert!(version.ssts.levels()[0].files.is_empty());
+        let outputs: Vec<_> = version.ssts.levels()[1].files().cloned().collect();
+        assert_eq!(3, outputs.len(), "{outputs:?}");
+        let mut hours = Vec::with_capacity(outputs.len());
+        let mut ranges = Vec::with_capacity(outputs.len());
+        for file in &outputs {
+            let (min, max) = file.time_range();
+            let min = min.convert_to(TimeUnit::Millisecond).unwrap().value();
+            let max = max.convert_to(TimeUnit::Millisecond).unwrap().value();
+            assert_eq!(
+                min.div_euclid(HOUR_MILLIS),
+                max.div_euclid(HOUR_MILLIS),
+                "{file:?} spans two window hours"
+            );
+            hours.push(min.div_euclid(HOUR_MILLIS));
+            ranges.push((min, max));
+        }
+        hours.sort_unstable();
+        assert_eq!(vec![10, 11, 12], hours, "each output holds one hour");
+        ranges.sort_unstable();
+        assert!(
+            ranges.windows(2).all(|pair| pair[0].1 <= pair[1].0),
+            "output windows overlap: {ranges:?}"
+        );
+
+        let stream = engine
+            .scan_to_stream(region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        let batches = RecordBatches::try_collect(stream).await.unwrap();
+        let mut read_back = Vec::new();
+        for batch in batches {
+            let tags = batch.column_by_name("tag_0").unwrap();
+            let ts_col = batch
+                .column_by_name("ARCHITeCTO")
+                .unwrap()
+                .as_primitive::<TimestampMillisecondType>();
+            for row in 0..batch.num_rows() {
+                read_back.push((
+                    datatypes::arrow_array::string_array_value_at_index(tags, row)
+                        .unwrap()
+                        .to_string(),
+                    ts_col.value(row),
+                ));
+            }
+        }
+        read_back.sort_unstable();
+        let mut expected: Vec<_> = keys.iter().map(|ts| ("a".to_string(), *ts)).collect();
+        expected.sort_unstable();
+        assert_eq!(expected, read_back, "each key must be read back once");
+    }
 
     #[tokio::test]
     async fn test_compaction_reader_keeps_short_series_batches_whole() {
@@ -372,6 +615,7 @@ mod tests {
             merge_mode: MergeMode::LastRow,
             read_parallelism: 1,
             narthex_format: false,
+            ignore_file_not_found: false,
         }
         .build_flat_sst_reader()
         .await
@@ -463,6 +707,7 @@ mod tests {
             merge_mode: MergeMode::LastRow,
             read_parallelism: 1,
             narthex_format: false,
+            ignore_file_not_found: false,
         }
         .build_flat_sst_reader_and_row_group_size(102_400)
         .await
@@ -498,5 +743,185 @@ mod tests {
             output.max_row_group_decoded_size >= 512 * 64 * 1024,
             "{output:?}"
         );
+    }
+
+    /// An input that disappears after its footer was read must fail the stream. The compaction
+    /// edit removes every input, so returning the remaining rows would delete this file's rows.
+    #[rstest::rstest]
+    #[case::primary_key(false)]
+    #[case::flat(true)]
+    #[tokio::test]
+    async fn test_compaction_reader_fails_when_input_disappears(#[case] flat_format: bool) {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(crate::config::MitoConfig {
+                default_flat_format: flat_format,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1, 1);
+        let request = CreateRequestBuilder::new().build();
+        let schema = rows_schema(&request);
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema,
+                rows: rows_at(&[1_000, 2_000]),
+            },
+        )
+        .await;
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Flush(RegionFlushRequest::default()),
+            )
+            .await
+            .unwrap();
+
+        let region = engine.get_region(region_id).unwrap();
+        let version = region.version();
+        let inputs: Vec<_> = version.ssts.levels()[0].files().cloned().collect();
+        assert_eq!(1, inputs.len());
+        let built = CompactionSstReaderBuilder {
+            metadata: version.metadata.clone(),
+            sst_layer: region.access_layer.clone(),
+            cache: engine.cache_manager(),
+            inputs: &inputs,
+            append_mode: false,
+            filter_deleted: true,
+            time_range: None,
+            merge_mode: MergeMode::LastRow,
+            read_parallelism: 1,
+            narthex_format: false,
+            ignore_file_not_found: false,
+        }
+        .build_flat_sst_reader()
+        .await;
+
+        // Remove the object once the footers are resolved; only the data ranges remain.
+        let path = inputs[0].file_path(
+            region.access_layer.table_dir(),
+            region.access_layer.path_type(),
+        );
+        region
+            .access_layer
+            .object_store()
+            .delete(&path)
+            .await
+            .unwrap();
+
+        let err = match built {
+            Err(e) => e,
+            Ok(mut source) => loop {
+                match source.next_batch().await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => panic!("reader finished without reporting the missing input"),
+                    Err(e) => break e,
+                }
+            },
+        };
+        assert!(err.is_object_not_found(), "{err:?}");
+    }
+
+    /// The emergency switch shared with the query path also applies to compaction: a missing
+    /// input is read as an empty range and the merge keeps going. The edit it then publishes
+    /// removes that input, so this is an accepted loss, not a repair.
+    #[rstest::rstest]
+    #[case::primary_key(false)]
+    #[case::flat(true)]
+    #[tokio::test]
+    async fn test_compaction_skips_missing_input_when_configured(#[case] flat_format: bool) {
+        use datatypes::arrow::array::AsArray;
+        use datatypes::arrow::datatypes::TimestampMillisecondType;
+
+        use crate::cache::CacheManager;
+
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(crate::config::MitoConfig {
+                default_flat_format: flat_format,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1, 1);
+        let request = CreateRequestBuilder::new().build();
+        let schema = rows_schema(&request);
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        for ts in [1_000, 3_000] {
+            put_rows(
+                &engine,
+                region_id,
+                Rows {
+                    schema: schema.clone(),
+                    rows: rows_at(&[ts]),
+                },
+            )
+            .await;
+            engine
+                .handle_request(
+                    region_id,
+                    RegionRequest::Flush(RegionFlushRequest::default()),
+                )
+                .await
+                .unwrap();
+        }
+
+        let region = engine.get_region(region_id).unwrap();
+        let version = region.version();
+        let mut inputs: Vec<_> = version.ssts.levels()[0].files().cloned().collect();
+        assert_eq!(2, inputs.len());
+        inputs.sort_unstable_by_key(|file| file.meta_ref().sequence);
+        let path = inputs[1].file_path(
+            region.access_layer.table_dir(),
+            region.access_layer.path_type(),
+        );
+        region
+            .access_layer
+            .object_store()
+            .delete(&path)
+            .await
+            .unwrap();
+
+        // A fresh cache reads the footer from the store instead of the one flush cached.
+        let mut source = CompactionSstReaderBuilder {
+            metadata: version.metadata.clone(),
+            sst_layer: region.access_layer.clone(),
+            cache: Arc::new(
+                CacheManager::builder()
+                    .sst_meta_cache_size(1024 * 1024)
+                    .build(),
+            ),
+            inputs: &inputs,
+            append_mode: false,
+            filter_deleted: true,
+            time_range: None,
+            merge_mode: MergeMode::LastRow,
+            read_parallelism: 1,
+            narthex_format: false,
+            ignore_file_not_found: true,
+        }
+        .build_flat_sst_reader()
+        .await
+        .unwrap();
+
+        let mut timestamps = Vec::new();
+        while let Some(batch) = source.next_batch().await.unwrap() {
+            timestamps.extend_from_slice(
+                batch
+                    .column_by_name("ts")
+                    .unwrap()
+                    .as_primitive::<TimestampMillisecondType>()
+                    .values(),
+            );
+        }
+        assert_eq!(vec![1_000], timestamps);
     }
 }

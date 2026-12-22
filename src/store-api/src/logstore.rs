@@ -18,13 +18,24 @@ pub mod entry;
 pub mod provider;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::pin::Pin;
 
 use common_error::ext::ErrorExt;
 use entry::Entry;
-use futures::Stream;
+use futures::{Stream, StreamExt, stream};
 
 pub type SendableEntryStream<'a, I, E> = Pin<Box<dyn Stream<Item = Result<Vec<I>, E>> + Send + 'a>>;
+
+/// The entries of several regions, see [`LogStore::read_regions`].
+pub type SendableRegionEntryStream<'a, I, E> =
+    Pin<Box<dyn Stream<Item = (RegionId, Result<Vec<I>, E>)> + Send + 'a>>;
+
+/// Completes with the outcome of a batch submitted through [`LogStore::submit_batch`].
+/// It is `Sync` so that a task can keep pending tickets in its state and borrow
+/// that state across an await while staying `Send`.
+pub type AppendTicket<E> =
+    Pin<Box<dyn Future<Output = Result<AppendBatchResponse, E>> + Send + Sync>>;
 
 pub use crate::logstore::entry::Id as EntryId;
 use crate::logstore::provider::Provider;
@@ -69,6 +80,39 @@ pub trait LogStore: Send + Sync + 'static + std::fmt::Debug {
     /// while the value is the id of the last successfully written entry of the region.
     async fn append_batch(&self, entries: Vec<Entry>) -> Result<AppendBatchResponse, Self::Error>;
 
+    /// Submits a batch of entries and returns a ticket, a handle to the
+    /// outcome of its append, so that the caller can submit more batches
+    /// before it awaits the ticket.
+    ///
+    /// A ticket completes with what [`Self::append_batch`] would return for
+    /// the batch, which may be a refusal. An error returned here means the
+    /// batch was refused before a ticket was issued.
+    ///
+    /// A caller that awaits each submission before it starts the next has its
+    /// batches taken in that order; it may leave the tickets pending. The
+    /// ticket of a batch with entries succeeds only after every earlier ticket
+    /// of the caller has completed, while it may fail before earlier ones
+    /// complete.
+    ///
+    /// The ticket of a batch without entries, once the store accepts the
+    /// submission, completes at once even while earlier tickets are pending,
+    /// so it is no barrier. A stopped store may still refuse such a batch.
+    ///
+    /// An implementation that returns a ticket before the append completes
+    /// must assign entry ids itself: the caller may submit its next batch
+    /// before the previous ticket completes, so ids the caller assigns could
+    /// repeat those of the previous batch.
+    ///
+    /// The default appends the batch and returns a ticket completed with the
+    /// outcome.
+    async fn submit_batch(
+        &self,
+        entries: Vec<Entry>,
+    ) -> Result<AppendTicket<Self::Error>, Self::Error> {
+        let result = self.append_batch(entries).await;
+        Ok(Box::pin(std::future::ready(result)))
+    }
+
     /// Creates a new `EntryStream` to asynchronously generates `Entry` with ids
     /// starting from `id`.
     async fn read(
@@ -76,6 +120,35 @@ pub trait LogStore: Send + Sync + 'static + std::fmt::Debug {
         provider: &Provider,
         id: EntryId,
     ) -> Result<SendableEntryStream<'static, Entry, Self::Error>, Self::Error>;
+
+    /// Reads distinct regions, each from its provider and the entry id next to it. An item holds
+    /// entries of the region it names, and the entries of a region come in id order. An error
+    /// concerns only the region it names. The region missed entries then, so the caller ignores
+    /// its later items.
+    ///
+    /// The default starts a [`LogStore::read`] for every region, then yields their entries one
+    /// region after another.
+    async fn read_regions(
+        &self,
+        regions: Vec<(RegionId, Provider, EntryId)>,
+    ) -> Result<SendableRegionEntryStream<'static, Entry, Self::Error>, Self::Error> {
+        let mut reads = Vec::with_capacity(regions.len());
+        for (region_id, provider, id) in regions {
+            let entries = match self.read(&provider, id).await {
+                Ok(entries) => entries,
+                Err(error) => stream::iter([Err(error)]).boxed(),
+            };
+            reads.push(entries.map(move |entries| {
+                // A log that regions share also yields the entries of the other regions.
+                let entries = entries.map(|mut entries| {
+                    entries.retain(|entry| entry.region_id() == region_id);
+                    entries
+                });
+                (region_id, entries)
+            }));
+        }
+        Ok(stream::iter(reads).flatten().boxed())
+    }
 
     /// Creates a new `Namespace` from the given ref.
     async fn create_namespace(&self, ns: &Provider) -> Result<(), Self::Error>;
@@ -216,6 +289,20 @@ pub trait LogStore: Send + Sync + 'static + std::fmt::Debug {
         entry_id: EntryId,
     ) -> Result<EntryId, Self::Error> {
         Ok(entry_id)
+    }
+
+    /// Lists the WAL of node `node_id`, which shares this log store's storage, without reading
+    /// any object, and returns a bound at or above every entry, of any region, in the listed
+    /// objects; entries in objects written later may not be covered. A WAL that holds no object
+    /// is an error. `region_id` only names the request in errors.
+    ///
+    /// The default returns `None`: the log store cannot list the WAL of another node.
+    async fn list_upper_bound(
+        &self,
+        _node_id: u64,
+        _region_id: RegionId,
+    ) -> Result<Option<EntryId>, Self::Error> {
+        Ok(None)
     }
 
     /// Streams the entries of `region_id` in `(after, upper]` from the WAL of node `node_id`,

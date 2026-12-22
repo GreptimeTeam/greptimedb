@@ -30,8 +30,17 @@ pub(crate) struct CancellableTaskState {
 
 impl CancellableTaskState {
     pub(crate) fn new() -> Self {
+        Self::with_token(CancellationToken::new())
+    }
+
+    /// Creates the state of a task that is also cancelled once `parent` is.
+    pub(crate) fn child_of(parent: &CancellationToken) -> Self {
+        Self::with_token(parent.child_token())
+    }
+
+    fn with_token(cancel_token: CancellationToken) -> Self {
         Self {
-            cancel_token: CancellationToken::new(),
+            cancel_token,
             commit_started: Arc::new(Mutex::new(false)),
             started: Arc::new(AtomicBool::new(false)),
         }
@@ -40,6 +49,11 @@ impl CancellableTaskState {
     /// Records that the executor has started this task.
     pub(crate) fn mark_started(&self) {
         self.started.store(true, Ordering::Relaxed);
+    }
+
+    /// A rejected remote submission is waiting for a local slot again.
+    pub(crate) fn mark_requeued(&self) {
+        self.started.store(false, Ordering::Relaxed);
     }
 
     /// Returns whether the executor has started this task.

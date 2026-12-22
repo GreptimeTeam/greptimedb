@@ -50,7 +50,6 @@ pub mod location;
 pub(crate) mod narthex;
 pub mod parquet;
 pub(crate) mod primary_key;
-pub mod range_index;
 pub(crate) mod upload;
 pub(crate) mod version;
 
@@ -72,6 +71,17 @@ pub enum FormatType {
     Flat,
     /// Narthex samples and optional series indexes.
     Narthex,
+}
+
+impl FormatType {
+    /// Returns the `sst_format` value that names this format, in every place it is reported.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PrimaryKey => "primary_key",
+            Self::Flat => "flat",
+            Self::Narthex => "narthex",
+        }
+    }
 }
 
 /// Iceberg-compatible column field ID key stored in Parquet column metadata.

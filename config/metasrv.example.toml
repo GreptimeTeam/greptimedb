@@ -1,3 +1,15 @@
+## User provider for admin authentication. Unset preserves anonymous admin access.
+## When set, all `/admin/*` requests on the HTTP listener require
+## valid credentials and permission for admin operations, including `/admin/health`.
+## Static and watched-file providers allow default, rw, and wo users; ro users are denied.
+## On the HTTP listener, /debug/* requires access to the selected database.
+## Example: "static_user_provider:cmd:operator:rw=CHANGE_ME"
+## Inline credentials are redacted in logs and serialized configuration.
+## Existing anonymous scripts/probes must send credentials after enabling a provider.
+## Protect admin credentials with TLS termination.
+## @toml2docs:none-default
+#+ user_provider = "static_user_provider:file:/path/to/users"
+
 ## The working home directory.
 data_home = "./greptimedb_data"
 
@@ -74,7 +86,8 @@ region_failure_detector_initialization_delay = '10m'
 ## **This option is not recommended to be set to true, because it may lead to data loss during failover.**
 allow_region_failover_on_local_wal = false
 
-## Max allowed idle time before removing node info from metasrv memory.
+## Maximum idle time before node registrations become eligible for cleanup.
+## For datanodes, the shorter of this duration and five datanode leases applies.
 node_max_idle_time = "24hours"
 
 ## Base heartbeat interval for calculating distributed time constants.
@@ -140,6 +153,48 @@ ca_cert_path = ""
 ## The connect timeout for backend client.
 #+ connect_timeout = "3s"
 
+## Connection pool options for the MySQL metadata backend.
+## Metasrv opens one pool for metadata and one for leader election, and both use these options,
+## so a metasrv holds up to twice `max_connections`.
+## Configuring this section with any other `backend` is rejected at startup.
+#+ [mysql_pool]
+## The maximum number of connections in each pool. At most 65535.
+#+ max_connections = 10
+## The minimum number of connections each pool keeps open.
+## It must not exceed `max_connections`.
+#+ min_connections = 0
+## The maximum time to wait for a connection from the pool.
+## `0s` is rejected: sqlx has no unlimited acquire, and a zero budget fails the first connection.
+#+ acquire_timeout = "30s"
+## The maximum time an idle connection stays in the pool before it is closed.
+## Set to `0s` to keep idle connections until `max_lifetime` retires them.
+#+ idle_timeout = "10m"
+## The maximum lifetime of a connection. An expired connection is closed when it returns to the pool.
+## Set to `0s` to keep connections until `idle_timeout` closes them.
+#+ max_lifetime = "30m"
+## Whether to ping a connection before the pool hands it out.
+#+ test_before_acquire = true
+
+## Connection pool options for the PostgreSQL metadata backend.
+## Metasrv opens one pool for metadata and one for leader election, and both use these options,
+## so a metasrv holds up to twice `max_size`.
+## Configuring this section with any other `backend` is rejected at startup.
+#+ [postgres_pool]
+## The maximum number of connections in each pool. At most 65535.
+## Defaults to the number of physical CPU cores × 4.
+## @toml2docs:none-default="Auto"
+#+ max_size = 16
+## The maximum time to wait for a free slot in the pool.
+## Checking or creating the connection afterwards is bounded by `recycle_timeout` and `create_timeout`.
+## Set to `0s` for no timeout.
+#+ wait_timeout = "0s"
+## The maximum time to create a new connection.
+## Set to `0s` for no timeout.
+#+ create_timeout = "0s"
+## The maximum time to check a connection before the pool hands it out.
+## Set to `0s` for no timeout.
+#+ recycle_timeout = "0s"
+
 ## The gRPC server options.
 [grpc]
 ## The address to bind the gRPC server.
@@ -171,6 +226,18 @@ timeout = "0s"
 ## Set to 0 to disable limit.
 body_limit = "64MB"
 
+## HTTP server TLS options, using the same mode semantics as gRPC.
+[http.tls]
+## TLS mode. `disable` and `prefer` serve plaintext; `require`, `verify_ca`, and
+## `verify_full` serve HTTPS only. As with gRPC, ca_cert_path is unused and client certificates are not verified.
+mode = "disable"
+## Certificate file path.
+## @toml2docs:none-default
+cert_path = ""
+## Private key file path.
+## @toml2docs:none-default
+key_path = ""
+
 ## Procedure storage options.
 [procedure]
 
@@ -200,6 +267,7 @@ max_running_procedures = 128
 threshold = 8.0
 ## The minimum standard deviation of the heartbeat intervals.
 ## So tiny variations don’t make φ explode. Prevents hypersensitivity when heartbeat intervals barely vary.
+## Must be at least `1ms` when `enable_region_failover` is enabled.
 min_std_deviation = "100ms"
 ## The acceptable pause duration between heartbeats.
 ## Additional extra grace period to the learned mean interval before φ rises, absorbing temporary network hiccups or GC pauses.

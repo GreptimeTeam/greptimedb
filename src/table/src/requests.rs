@@ -19,35 +19,42 @@ use std::fmt;
 use std::str::FromStr;
 
 use common_base::readable_size::ReadableSize;
-use common_datasource::object_store::oss::is_supported_in_oss;
-use common_datasource::object_store::s3::is_supported_in_s3;
 use common_query::AddColumnLocation;
 use common_time::TimeToLive;
 use common_time::range::TimestampRange;
 use datatypes::data_type::ConcreteDataType;
 use datatypes::json::JsonSettings;
 use datatypes::prelude::VectorRef;
-use datatypes::schema::{
-    ColumnDefaultConstraint, ColumnSchema, FulltextOptions, Schema, SkippingIndexOptions,
-};
+use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema, Schema};
 use greptime_proto::v1::region::{build_index_request, compact_request};
+use object_store::connection::{is_supported_in_oss, is_supported_in_s3};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
+pub use store_api::metric_engine_consts::LOGICAL_TABLE_METADATA_KEY;
 use store_api::metric_engine_consts::{
-    LOGICAL_TABLE_METADATA_KEY, PHYSICAL_TABLE_METADATA_KEY, is_metric_engine_option_key,
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
+    MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING, METRIC_INTERNAL_KLL_KEY,
+    PHYSICAL_TABLE_METADATA_KEY, PRIMARY_KEY_ENCODING, is_metric_engine_option_key,
 };
+#[cfg(feature = "enterprise")]
+pub use store_api::mito_engine_options::SketchWindow;
 use store_api::mito_engine_options::{
     APPEND_MODE_KEY, COMPACTION_TYPE, EXPERIMENTAL_SST_FLOAT_FIELD_ENCODING, FloatFieldEncoding,
     MEMTABLE_BULK_ENCODE_BYTES_THRESHOLD, MEMTABLE_BULK_ENCODE_ROW_THRESHOLD,
     MEMTABLE_BULK_MAX_MERGE_GROUPS, MEMTABLE_BULK_MERGE_THRESHOLD, MEMTABLE_TYPE, MERGE_MODE_KEY,
-    SST_FORMAT_KEY, TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER, TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM,
+    SKETCH_TIME_WINDOW, SST_FORMAT_KEY, TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER,
+    TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW,
     TWCS_FALLBACK_TO_LOCAL, TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER,
     TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_MAX_OUTPUT_FILE_SIZE, TWCS_TIME_WINDOW,
     TWCS_TRIGGER_FILE_NUM, is_mito_engine_option_key, normalize_twcs_trigger_options,
 };
+pub use store_api::region_request::{SetIndexOption, UnsetIndexOption};
 use store_api::region_request::{SetRegionOption, UnsetRegionOption};
 
-use crate::error::{ConflictingTableOptionsSnafu, ParseTableOptionSnafu, Result};
+use crate::error::{
+    ConflictingTableOptionsSnafu, ParseTableOptionSnafu, PhysicalTableOptionSnafu,
+    ReservedTableOptionSnafu, Result, UnsupportedSnafu,
+};
 use crate::metadata::{TableId, TableVersion};
 
 mod semantic;
@@ -203,6 +210,7 @@ static VALID_DB_OPT_KEYS: Lazy<HashSet<&str>> = Lazy::new(|| {
     set.insert(TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER);
     set.insert(TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM);
     set.insert(TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER);
+    set.insert(TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW);
     set.insert(TWCS_MAX_OUTPUT_FILE_SIZE);
     set.insert(SST_FORMAT_KEY);
     set.insert(INGEST_ROWS_RATE_LIMIT_KEY);
@@ -234,6 +242,9 @@ pub fn validate_database_option_value(
         TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER | TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER => {
             (2, "expected an integer greater than or equal to 2")
         }
+        TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW => {
+            (1, "expected a positive integer fitting in usize")
+        }
         _ => return Ok(()),
     };
     if value
@@ -246,8 +257,17 @@ pub fn validate_database_option_value(
     }
 }
 
+/// Region request markers that must never be accepted as table options.
+fn is_reserved_table_option(key: &str) -> bool {
+    matches!(key, METRIC_INTERNAL_KLL_KEY)
+}
+
 /// Returns true if the `key` is a valid key for any engine or storage.
 pub fn validate_table_option(key: &str) -> bool {
+    if is_reserved_table_option(key) {
+        return false;
+    }
+
     if is_supported_in_s3(key) {
         return true;
     }
@@ -292,7 +312,16 @@ pub const STORAGE_KEY: &str = "storage";
 pub const COMMENT_KEY: &str = "comment";
 pub const AUTO_CREATE_TABLE_KEY: &str = "auto_create_table";
 pub const SKIP_WAL_KEY: &str = store_api::mito_engine_options::SKIP_WAL_KEY;
+/// CREATE-only shorthand for hash partitioning a physical metric table by logical table ID.
+pub const METRIC_TABLE_PARTITIONS_KEY: &str = "metric_table_partitions";
+/// Ordered partition keys reserved for system-generated physical metric partitions.
+pub const METRIC_PARTITION_COLUMNS: [&str; 2] = [
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+    DATA_SCHEMA_TSID_COLUMN_NAME,
+];
 pub const TRACE_TABLE_PARTITIONS_HINT_KEY: &str = "trace_table_partitions";
+
+/// Ordered, comma-separated candidate columns for partitioning an unpartitioned table.
 pub const REPARTITION_COLUMN_HINT_KEY: &str = "repartition.column.hint";
 
 /// Table-level partition count hint consumed by the auto-repartition planner.
@@ -304,6 +333,21 @@ impl TableOptions {
         self.extra_options.get(TABLE_DATA_MODEL).map(String::as_str)
     }
 
+    /// Returns true when the table is the metric engine's physical table.
+    pub(crate) fn is_physical_table(&self) -> bool {
+        self.extra_options.contains_key(PHYSICAL_TABLE_METADATA_KEY)
+    }
+
+    /// Whether the metric engine stores this physical table in Narthex.
+    pub fn is_narthex_physical_table(&self) -> bool {
+        // Match the metric engine's exact format selection. Other values use flat Parquet.
+        self.is_physical_table()
+            && self
+                .extra_options
+                .get(SST_FORMAT_KEY)
+                .is_some_and(|format| format == "narthex")
+    }
+
     pub fn try_from_iter<T: ToString, U: IntoIterator<Item = (T, T)>>(
         iter: U,
     ) -> Result<TableOptions> {
@@ -313,6 +357,31 @@ impl TableOptions {
             .into_iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
+
+        // Direct gRPC CREATE bypasses the SQL allowlist. Keep accepting unknown
+        // extension options, but never forward internal markers from clients.
+        if let Some(key) = kvs.keys().find(|key| is_reserved_table_option(key)) {
+            return ReservedTableOptionSnafu { key }.fail();
+        }
+
+        if kvs.contains_key(SKETCH_TIME_WINDOW) && !validate_table_option(SKETCH_TIME_WINDOW) {
+            return UnsupportedSnafu {
+                operation: format!("Setting {SKETCH_TIME_WINDOW} requires enterprise support"),
+            }
+            .fail();
+        }
+
+        if kvs.contains_key(LOGICAL_TABLE_METADATA_KEY) {
+            for key in [
+                PRIMARY_KEY_ENCODING,
+                MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING,
+                SKETCH_TIME_WINDOW,
+            ] {
+                if kvs.contains_key(key) {
+                    return PhysicalTableOptionSnafu { key }.fail();
+                }
+            }
+        }
 
         normalize_twcs_trigger_options(&mut kvs).map_err(|conflict| {
             ConflictingTableOptionsSnafu {
@@ -605,7 +674,7 @@ pub fn validate_annotation_keys<'a>(
 
 /// Table shape an annotation option is validated against.
 pub struct AnnotationContext<'a> {
-    pub data_model: Option<&'a str>,
+    pub options: &'a TableOptions,
     pub schema: &'a Schema,
     pub partition_key_indices: &'a [usize],
 }
@@ -634,7 +703,8 @@ pub enum AnnotationValidationError {
     InvalidPartitionNumHint {
         value: String,
     },
-    NotSingleColumn,
+    InvalidColumnList,
+    NarthexMetricPhysicalTableConflict,
     PartitionMetadataConflict,
     TimeIndexConflict,
 }
@@ -656,9 +726,14 @@ impl fmt::Display for AnnotationValidationError {
                 f,
                 "{REPARTITION_PARTITION_NUM_HINT_KEY} expects a positive integer within u32 range, got `{value}`"
             ),
-            Self::NotSingleColumn => write!(
+            Self::InvalidColumnList => write!(
                 f,
-                "{REPARTITION_COLUMN_HINT_KEY} expects exactly one column name"
+                "{REPARTITION_COLUMN_HINT_KEY} expects distinct, non-empty column names"
+            ),
+            Self::NarthexMetricPhysicalTableConflict => write!(
+                f,
+                "cannot set {REPARTITION_COLUMN_HINT_KEY} on a Narthex metric physical table: \
+                 the system manages its partition columns"
             ),
             Self::PartitionMetadataConflict => write!(
                 f,
@@ -695,8 +770,9 @@ pub(crate) fn validate_and_normalize_annotation(
                 });
             }
             if parse_entity_option_key(key).is_some() {
+                let data_model = cx.options.data_model();
                 for column in parse_entity_columns(value) {
-                    if trace_v2_attribute(cx.schema, cx.data_model, &column).is_some() {
+                    if trace_v2_attribute(cx.schema, data_model, &column).is_some() {
                         continue;
                     }
                     let schema = cx.schema.column_schema_by_name(&column).ok_or_else(|| {
@@ -725,22 +801,29 @@ pub(crate) fn validate_and_normalize_annotation(
             Ok(value.to_string())
         }
         AnnotationFamily::RepartitionHint => {
-            let column_name = value.trim();
-            if column_name.is_empty() || column_name.contains(',') {
-                return Err(AnnotationValidationError::NotSingleColumn);
+            if cx.options.is_narthex_physical_table() {
+                return Err(AnnotationValidationError::NarthexMetricPhysicalTableConflict);
+            }
+            let columns: Vec<_> = value.split(',').map(str::trim).collect();
+            let mut seen = HashSet::new();
+            if columns.iter().any(|&c| c.is_empty() || !seen.insert(c)) {
+                return Err(AnnotationValidationError::InvalidColumnList);
             }
             if !cx.partition_key_indices.is_empty() {
                 return Err(AnnotationValidationError::PartitionMetadataConflict);
             }
-            let column_index = cx.schema.column_index_by_name(column_name).ok_or_else(|| {
-                AnnotationValidationError::ColumnNotFound {
-                    column: column_name.to_string(),
+            for &column_name in &columns {
+                let column_index =
+                    cx.schema.column_index_by_name(column_name).ok_or_else(|| {
+                        AnnotationValidationError::ColumnNotFound {
+                            column: column_name.to_string(),
+                        }
+                    })?;
+                if cx.schema.timestamp_index() == Some(column_index) {
+                    return Err(AnnotationValidationError::TimeIndexConflict);
                 }
-            })?;
-            if cx.schema.timestamp_index() == Some(column_index) {
-                return Err(AnnotationValidationError::TimeIndexConflict);
             }
-            Ok(column_name.to_string())
+            Ok(columns.join(","))
         }
     }
 }
@@ -753,7 +836,7 @@ pub fn validate_and_normalize_annotation_options(
     partition_key_indices: &[usize],
 ) -> std::result::Result<(), AnnotationValidationError> {
     let cx = AnnotationContext {
-        data_model: options.data_model(),
+        options,
         schema,
         partition_key_indices,
     };
@@ -822,50 +905,6 @@ pub enum AlterKind {
 pub struct SetDefaultRequest {
     pub column_name: String,
     pub default_constraint: Option<ColumnDefaultConstraint>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum SetIndexOption {
-    Fulltext {
-        column_name: String,
-        options: FulltextOptions,
-    },
-    Inverted {
-        column_name: String,
-    },
-    Skipping {
-        column_name: String,
-        options: SkippingIndexOptions,
-    },
-}
-
-impl SetIndexOption {
-    /// Returns the column name of the index option.
-    pub fn column_name(&self) -> &str {
-        match self {
-            SetIndexOption::Fulltext { column_name, .. } => column_name,
-            SetIndexOption::Inverted { column_name, .. } => column_name,
-            SetIndexOption::Skipping { column_name, .. } => column_name,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum UnsetIndexOption {
-    Fulltext { column_name: String },
-    Inverted { column_name: String },
-    Skipping { column_name: String },
-}
-
-impl UnsetIndexOption {
-    /// Returns the column name of the index option.
-    pub fn column_name(&self) -> &str {
-        match self {
-            UnsetIndexOption::Fulltext { column_name, .. } => column_name,
-            UnsetIndexOption::Inverted { column_name, .. } => column_name,
-            UnsetIndexOption::Skipping { column_name, .. } => column_name,
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -1151,9 +1190,67 @@ mod tests {
         assert!(validate_database_option(
             "compaction.twcs.inactive_window.l1_merge_trigger"
         ));
+        assert!(validate_database_option(
+            TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW
+        ));
         assert!(validate_database_option(INGEST_ROWS_RATE_LIMIT_KEY));
         assert!(validate_database_option("ingest_rows_rate_limit"));
         assert!(!validate_database_option("foo"));
+    }
+
+    #[test]
+    fn test_reserved_table_options() {
+        assert!(!validate_table_option(METRIC_INTERNAL_KLL_KEY));
+        let err = TableOptions::try_from_iter([(METRIC_INTERNAL_KLL_KEY, "")]).unwrap_err();
+        assert!(
+            matches!(err, crate::error::Error::ReservedTableOption { key, .. } if key == METRIC_INTERNAL_KLL_KEY)
+        );
+
+        let options = TableOptions::try_from_iter([("extension.key", "value")]).unwrap();
+        assert_eq!(options.extra_options["extension.key"], "value");
+    }
+
+    #[test]
+    fn test_sketch_window_create_feature_boundary() {
+        let physical = TableOptions::try_from_iter([
+            (PHYSICAL_TABLE_METADATA_KEY, ""),
+            (SKETCH_TIME_WINDOW, "10m"),
+        ]);
+        let logical = TableOptions::try_from_iter([
+            (LOGICAL_TABLE_METADATA_KEY, "metrics"),
+            (SKETCH_TIME_WINDOW, "10m"),
+        ]);
+
+        if cfg!(feature = "enterprise") {
+            assert_eq!(physical.unwrap().extra_options[SKETCH_TIME_WINDOW], "10m");
+            assert_eq!(
+                logical.unwrap_err().status_code(),
+                StatusCode::InvalidArguments
+            );
+        } else {
+            for error in [physical.unwrap_err(), logical.unwrap_err()] {
+                assert_eq!(error.status_code(), StatusCode::Unsupported);
+                assert!(error.to_string().contains(SKETCH_TIME_WINDOW));
+            }
+        }
+    }
+
+    #[test]
+    fn test_primary_key_encoding_on_metric_tables() {
+        for key in [
+            PRIMARY_KEY_ENCODING,
+            MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING,
+        ] {
+            let error = TableOptions::try_from_iter([
+                (LOGICAL_TABLE_METADATA_KEY, "metrics"),
+                (key, "sparse"),
+            ])
+            .unwrap_err();
+            assert_eq!(StatusCode::InvalidArguments, error.status_code());
+            assert!(error.to_string().contains(key));
+            TableOptions::try_from_iter([(PHYSICAL_TABLE_METADATA_KEY, ""), (key, "sparse")])
+                .unwrap();
+        }
     }
 
     #[test]
@@ -1185,6 +1282,7 @@ mod tests {
             (TWCS_INACTIVE_WINDOW_TRIGGER_FILE_NUM, 0),
             (TWCS_ACTIVE_WINDOW_L1_MERGE_TRIGGER, 2),
             (TWCS_INACTIVE_WINDOW_L1_MERGE_TRIGGER, 2),
+            (TWCS_EXPERIMENTAL_MAX_GROUPS_PER_WINDOW, 1),
         ] {
             for invalid in [
                 None,
@@ -1204,10 +1302,10 @@ mod tests {
                     "{key}: {valid}"
                 );
             }
-            for boundary in ["0", "1"] {
+            for (number, boundary) in [(0, "0"), (1, "1")] {
                 assert_eq!(
                     validate_database_option_value(key, Some(boundary)).is_ok(),
-                    minimum == 0,
+                    number >= minimum,
                     "{key}: {boundary}"
                 );
             }

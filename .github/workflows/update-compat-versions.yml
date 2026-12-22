@@ -18,6 +18,10 @@ concurrency:
   group: update-compat-versions
   cancel-in-progress: false
 
+# Least-privilege default for every job; jobs that need more grant it explicitly.
+permissions:
+  contents: read
+
 jobs:
   validate-release:
     if: ${{ github.repository == 'GreptimeTeam/greptimedb' }}

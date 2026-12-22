@@ -192,6 +192,30 @@ WHERE source_ip LIKE '%:%'
 GROUP BY ipv6_to_cidr(source_ip, arrow_cast(48,'UInt8'))
 ORDER BY total_bytes DESC;
 
+-- Subnet mask edge cases: 0 clears every bit, out-of-range and NULL masks yield NULL
+SELECT
+    ipv4_to_cidr('192.168.1.1', 0) AS v4_mask_0,
+    ipv4_to_cidr('192.168.1.1', 32) AS v4_mask_32,
+    ipv4_to_cidr('192.168.1.1', 33) AS v4_mask_33,
+    ipv4_to_cidr('192.168.1.1', 256) AS v4_mask_256,
+    ipv4_to_cidr('192.168.1.1', -1) AS v4_mask_neg,
+    ipv4_to_cidr('192.168.1.1', arrow_cast(NULL, 'UInt8')) AS v4_mask_null;
+
+SELECT
+    ipv6_to_cidr('2001:db8::1', arrow_cast(0, 'UInt8')) AS v6_mask_0,
+    ipv6_to_cidr('2001:db8::1', arrow_cast(128, 'UInt8')) AS v6_mask_128,
+    ipv6_to_cidr('2001:db8::1', arrow_cast(129, 'UInt8')) AS v6_mask_129,
+    ipv6_to_cidr('2001:db8::1', arrow_cast(NULL, 'UInt8')) AS v6_mask_null;
+
+-- Empty and invalid IP addresses yield NULL
+SELECT
+    ipv4_to_cidr('abc', 24) AS v4_invalid,
+    ipv4_to_cidr('', 24) AS v4_empty,
+    ipv4_to_cidr('abc') AS v4_invalid_auto,
+    ipv6_to_cidr('zzzz::ffff', arrow_cast(64, 'UInt8')) AS v6_invalid,
+    ipv6_to_cidr('', arrow_cast(64, 'UInt8')) AS v6_empty,
+    ipv6_to_cidr('') AS v6_empty_auto;
+
 drop table ip_v4_data;
 
 drop table ip_v6_data;

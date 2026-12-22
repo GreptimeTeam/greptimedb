@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::{Display, Formatter};
 
 use common_recordbatch::OrderOption;
@@ -21,7 +21,7 @@ use datatypes::types::json_type::JsonNativeType;
 use itertools::Itertools;
 use strum::Display;
 
-use crate::storage::SequenceNumber;
+use crate::storage::{ColumnId, SequenceNumber};
 
 /// A hint on how to select rows from a time-series.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display)]
@@ -45,8 +45,140 @@ pub enum TimeSeriesDistribution {
     PerSeries,
 }
 
+/// How a scan interacts with caches that only pay off when it is repeated.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ScanReadPolicy {
+    #[default]
+    Default,
+    /// A large scan that nothing is expected to repeat. The engine keeps its
+    /// results out of the result caches.
+    BulkOnce,
+}
+
+/// Builtin aggregate families that can be answered or merged from region
+/// metadata statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatAggrKind {
+    Count,
+    Min,
+    Max,
+}
+
+/// Column-level statistics requested by [`MetadataAggrHint`].
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColumnStatFlags {
+    /// Exact count of NULL values in the column.
+    pub null_count: bool,
+    /// Exact minimum non-null value of the column.
+    pub min: bool,
+    /// Exact maximum non-null value of the column.
+    pub max: bool,
+}
+
+impl ColumnStatFlags {
+    /// Requests the minimum value.
+    pub const fn min() -> Self {
+        Self {
+            null_count: false,
+            min: true,
+            max: false,
+        }
+    }
+
+    /// Requests the maximum value.
+    pub const fn max() -> Self {
+        Self {
+            null_count: false,
+            min: false,
+            max: true,
+        }
+    }
+
+    /// Merges two flag sets.
+    pub const fn union(self, other: Self) -> Self {
+        Self {
+            null_count: self.null_count || other.null_count,
+            min: self.min || other.min,
+            max: self.max || other.max,
+        }
+    }
+
+    /// Returns whether any column statistic is requested.
+    pub const fn any(self) -> bool {
+        self.null_count || self.min || self.max
+    }
+}
+
+/// Requests bounded metadata-statistics preparation for an aggregate directly
+/// over a region scan. This is an optimization hint; unsupported scans retain
+/// normal execution.
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub struct MetadataAggrHint {
+    /// Whether the aggregate requires an exact row count (e.g. `COUNT(*)`).
+    pub need_exact_rows: bool,
+    /// Requested statistics keyed by physical [`ColumnId`].
+    pub required_columns: BTreeMap<ColumnId, ColumnStatFlags>,
+}
+
+impl MetadataAggrHint {
+    /// Requests only an exact row count.
+    pub fn row_count() -> Self {
+        Self {
+            need_exact_rows: true,
+            required_columns: BTreeMap::new(),
+        }
+    }
+
+    /// Marks whether an exact row count is needed.
+    pub fn with_exact_rows(mut self, need_exact_rows: bool) -> Self {
+        self.need_exact_rows = need_exact_rows;
+        self
+    }
+
+    /// Adds `flags` for `column_id`.
+    pub fn with_column(mut self, column_id: ColumnId, flags: ColumnStatFlags) -> Self {
+        if flags.any() {
+            self.required_columns
+                .entry(column_id)
+                .and_modify(|existing| *existing = existing.union(flags))
+                .or_insert(flags);
+        }
+        self
+    }
+
+    /// Returns whether neither an exact row count nor any column statistic is
+    /// requested.
+    pub fn is_empty(&self) -> bool {
+        !self.need_exact_rows && self.required_columns.values().all(|flags| !flags.any())
+    }
+}
+
+/// Requests a metadata-only tag projection from live series metadata.
+///
+/// The engine derives the tag column ids from the scan's transformed
+/// projection and must not fall back to scanning samples when it cannot answer
+/// the request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MetadataTagScan {
+    /// A logical metric region; the value is its table id.
+    Logical(u32),
+    /// A physical metric region whose accepted filters carry a non-empty exact
+    /// UInt32 `__table_id` equality, `IN` list, or equality `OR` restriction.
+    ///
+    /// This is also the marker emitted before a scan enters the metric engine:
+    /// logical metric requests bind it to [`MetadataTagScan::Logical`] with the
+    /// logical region's table id, while physical requests keep it and require
+    /// the `__table_id` projection plus an exact `__table_id` filter.
+    Physical,
+}
+
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct ScanRequest {
+    /// Requests a metadata-only tag scan; see [`MetadataTagScan`].
+    pub metadata_tag_scan: Option<MetadataTagScan>,
+    /// Requests bounded asynchronous statistics preparation for metadata
+    /// aggregation. Unsupported scans retain normal execution.
+    pub metadata_aggr_hint: Option<MetadataAggrHint>,
     /// Optional projection information for the scan. `None` reads all root
     /// columns.
     pub projection: Option<Vec<usize>>,
@@ -93,6 +225,8 @@ pub struct ScanRequest {
     pub json_type_hint: HashMap<String, JsonNativeType>,
     /// Whether Mito should keep string primary-key columns dictionary encoded in its output.
     pub preserve_pk_dictionary_encoding: bool,
+    /// Optional hint on how the scan uses result caches. It never changes the returned rows.
+    pub read_policy: ScanReadPolicy,
 }
 
 impl Display for ScanRequest {
@@ -188,6 +322,14 @@ impl Display for ScanRequest {
                 delimiter.as_str()
             )?;
         }
+        if self.read_policy != ScanReadPolicy::Default {
+            write!(
+                f,
+                "{}read_policy: {:?}",
+                delimiter.as_str(),
+                self.read_policy
+            )?;
+        }
         if let Some(distribution) = &self.distribution {
             write!(f, "{}distribution: {}", delimiter.as_str(), distribution)?;
         }
@@ -279,5 +421,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(request.to_string(), "ScanRequest { skip_sst_files: true }");
+
+        let request = ScanRequest {
+            read_policy: ScanReadPolicy::BulkOnce,
+            ..Default::default()
+        };
+        assert_eq!(request.to_string(), "ScanRequest { read_policy: BulkOnce }");
     }
 }

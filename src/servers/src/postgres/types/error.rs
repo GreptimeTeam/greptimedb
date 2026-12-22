@@ -18,22 +18,15 @@ use snafu::Snafu;
 use strum::{AsRefStr, Display, EnumIter, EnumMessage};
 
 #[derive(Display, Debug, PartialEq)]
-#[allow(dead_code)]
 pub enum PgErrorSeverity {
     #[strum(serialize = "INFO")]
     Info,
-    #[strum(serialize = "DEBUG")]
-    Debug,
-    #[strum(serialize = "NOTICE")]
-    Notice,
     #[strum(serialize = "WARNING")]
     Warning,
     #[strum(serialize = "ERROR")]
     Error,
     #[strum(serialize = "FATAL")]
     Fatal,
-    #[strum(serialize = "PANIC")]
-    Panic,
 }
 
 // refer to: https://www.postgresql.org/docs/16/errcodes-appendix.html
@@ -388,10 +381,10 @@ impl From<StatusCode> for PgErrorCode {
             // ====== Begin of common status code ==============
             StatusCode::Success => PgErrorCode::Ec00000,
             StatusCode::Unsupported => PgErrorCode::Ec0A000,
-            StatusCode::InvalidArguments => PgErrorCode::Ec22023,
-            StatusCode::Cancelled => PgErrorCode::Ec57000,
-            StatusCode::Suspended => PgErrorCode::Ec57P03,
-            StatusCode::DeadlineExceeded => PgErrorCode::Ec57000,
+            StatusCode::InvalidArguments | StatusCode::SchemaTypeMismatch => PgErrorCode::Ec22023,
+            StatusCode::Cancelled => PgErrorCode::Ec57014,
+            StatusCode::Suspended | StatusCode::NotLeader => PgErrorCode::Ec57P03,
+            StatusCode::DeadlineExceeded => PgErrorCode::Ec57014,
             StatusCode::External => PgErrorCode::Ec58000,
 
             StatusCode::PartialFailure
@@ -418,7 +411,7 @@ impl From<StatusCode> for PgErrorCode {
 
             StatusCode::TableColumnNotFound => PgErrorCode::Ec42703,
             StatusCode::TableColumnExists => PgErrorCode::Ec42701,
-            StatusCode::DatabaseNotFound => PgErrorCode::Ec42704,
+            StatusCode::DatabaseNotFound | StatusCode::ResourceNotFound => PgErrorCode::Ec42704,
             StatusCode::DatabaseAlreadyExists => PgErrorCode::Ec42P04,
             StatusCode::RegionReadonly => PgErrorCode::Ec25006,
 
@@ -456,13 +449,10 @@ mod tests {
     fn test_error_severity() {
         // test for ErrorSeverity enum
         assert_eq!("INFO", PgErrorSeverity::Info.to_string());
-        assert_eq!("DEBUG", PgErrorSeverity::Debug.to_string());
-        assert_eq!("NOTICE", PgErrorSeverity::Notice.to_string());
         assert_eq!("WARNING", PgErrorSeverity::Warning.to_string());
 
         assert_eq!("ERROR", PgErrorSeverity::Error.to_string());
         assert_eq!("FATAL", PgErrorSeverity::Fatal.to_string());
-        assert_eq!("PANIC", PgErrorSeverity::Panic.to_string());
 
         // test for severity method
         for code in PgErrorCode::iter() {
@@ -534,5 +524,7 @@ mod tests {
         assert_status_code("undefined_table", StatusCode::TableNotFound);
         assert_status_code("internal_error", StatusCode::Unknown);
         assert_status_code("invalid_password", StatusCode::UserPasswordMismatch);
+        assert_status_code("cannot_connect_now", StatusCode::NotLeader);
+        assert_status_code("undefined_object", StatusCode::ResourceNotFound);
     }
 }

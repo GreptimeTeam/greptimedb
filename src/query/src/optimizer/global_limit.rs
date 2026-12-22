@@ -488,8 +488,9 @@ mod tests {
         let limit =
             Arc::new(GlobalLimitExec::new(projection, 0, Some(10))) as Arc<dyn ExecutionPlan>;
 
-        let optimized =
-            EnsureGlobalLimitForFetch::optimize_plan(limit, ParentContext::default()).unwrap();
+        let optimized = EnsureGlobalLimitForFetch
+            .optimize(limit, &ConfigOptions::default())
+            .unwrap();
         let projection = optimized.children()[0];
         let coalesce = projection.children()[0];
 

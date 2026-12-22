@@ -17,17 +17,20 @@ use std::collections::{HashMap, HashSet};
 
 use common_meta::rpc::router::RegionRoute;
 use common_procedure::{Context as ProcedureContext, Status};
-use common_telemetry::debug;
+use common_telemetry::{debug, info};
 use serde::{Deserialize, Serialize};
 use snafu::{OptionExt, ensure};
 
 use crate::error::{self, Result};
+use crate::procedure::repartition::group::repartition_end::RepartitionEnd;
 use crate::procedure::repartition::group::sync_region::SyncRegion;
 use crate::procedure::repartition::group::update_metadata::UpdateMetadata;
+use crate::procedure::repartition::group::utils::validate_merge_sources;
 use crate::procedure::repartition::group::{
     Context, GroupId, GroupPrepareResult, State, region_routes,
 };
 use crate::procedure::repartition::plan::{SourceRegionDescriptor, TargetRegionDescriptor};
+use crate::procedure::repartition::utils::is_group_committed;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RepartitionStart;
@@ -146,6 +149,9 @@ impl State for RepartitionStart {
         _procedure_ctx: &ProcedureContext,
     ) -> Result<(Box<dyn State>, Status)> {
         if ctx.persistent_ctx.group_prepare_result.is_some() {
+            // Refuse a merge whose sources still hold another region's files while the old
+            // routes are still the published ones.
+            validate_merge_sources(ctx).await?;
             return Ok((
                 Box::new(UpdateMetadata::ApplyStaging),
                 Status::executing(true),
@@ -155,6 +161,19 @@ impl State for RepartitionStart {
         let group_id = ctx.persistent_ctx.group_id;
         let table_route_value = ctx.get_table_route_value().await?.into_inner();
         let region_routes = region_routes(table_id, &table_route_value)?;
+        // ExitStaging records everything before its route update, so a committed group has
+        // nothing left to do; checking the old expressions below would fail it and make the
+        // parent roll it back after its retired sources are gone.
+        if is_group_committed(
+            region_routes,
+            &ctx.persistent_ctx.pending_deallocate_region_ids,
+        ) {
+            info!(
+                "Repartition group {} already finished before it was dispatched again, table_id: {}",
+                group_id, table_id
+            );
+            return Ok((Box::new(RepartitionEnd), Status::executing(false)));
+        }
         let group_prepare_result = Self::ensure_route_present(
             group_id,
             region_routes,
@@ -191,6 +210,9 @@ impl State for RepartitionStart {
             }
         }
 
+        // The last edge into `UpdateMetadata::ApplyStaging`: the routes are still the old ones
+        // here, so a refusal cannot strand an acknowledged write on an unpublished route.
+        validate_merge_sources(ctx).await?;
         Ok((
             Box::new(UpdateMetadata::ApplyStaging),
             Status::executing(true),
@@ -212,9 +234,14 @@ mod tests {
     use uuid::Uuid;
 
     use crate::error::Error;
+    use crate::procedure::repartition::group::State;
+    use crate::procedure::repartition::group::repartition_end::RepartitionEnd;
     use crate::procedure::repartition::group::repartition_start::RepartitionStart;
     use crate::procedure::repartition::plan::{SourceRegionDescriptor, TargetRegionDescriptor};
-    use crate::procedure::repartition::test_util::range_expr;
+    use crate::procedure::repartition::test_util::{
+        TestingEnv, new_persistent_context, range_expr, test_region_route,
+    };
+    use crate::procedure::repartition::utils::is_group_committed;
 
     #[test]
     fn test_ensure_route_present_missing_source_region() {
@@ -398,5 +425,46 @@ mod tests {
             &[target_region],
         );
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_next_ends_a_group_that_finished_before_it_was_dispatched_again() {
+        let env = TestingEnv::new();
+        let table_id = 1024;
+        let json = |start, end| range_expr("x", start, end).as_json_str().unwrap();
+        let sources = vec![
+            SourceRegionDescriptor::partitioned(RegionId::new(table_id, 3), range_expr("x", 0, 50)),
+            SourceRegionDescriptor::partitioned(
+                RegionId::new(table_id, 4),
+                range_expr("x", 50, 100),
+            ),
+        ];
+        let targets = vec![TargetRegionDescriptor {
+            region_id: RegionId::new(table_id, 3),
+            partition_expr: range_expr("x", 0, 100),
+        }];
+        // A migration ended staging on the merged route after ApplyStaging; the group has not
+        // committed while the retiring source is still routed.
+        let merged = test_region_route(RegionId::new(table_id, 3), &json(0, 100));
+        let mut retiring = test_region_route(RegionId::new(table_id, 4), &json(50, 100));
+        retiring.set_leader_staging();
+        let retiring_region_ids = [RegionId::new(table_id, 4)];
+        assert!(!is_group_committed(
+            &[merged.clone(), retiring],
+            &retiring_region_ids
+        ));
+
+        env.create_physical_table_metadata(table_id, vec![merged])
+            .await;
+        let mut persistent_ctx = new_persistent_context(table_id, sources, targets);
+        persistent_ctx.pending_deallocate_region_ids = retiring_region_ids.to_vec();
+        let mut ctx = env.create_context(persistent_ctx);
+
+        let (state, _) = RepartitionStart
+            .next(&mut ctx, &TestingEnv::procedure_context())
+            .await
+            .unwrap();
+
+        assert!(state.as_any().is::<RepartitionEnd>());
     }
 }

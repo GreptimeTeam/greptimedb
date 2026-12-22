@@ -51,13 +51,15 @@ pub struct PartitionRuleManager {
 #[derive(Debug, Clone)]
 pub struct PartitionInfo {
     pub id: RegionId,
-    pub partition_expr: Option<PartitionExpr>,
+    /// Parsed partition expression, shared with other views of the same route.
+    pub partition_expr: Option<Arc<PartitionExpr>>,
 }
 
 #[derive(Debug, Clone)]
 pub struct PartitionInfoWithVersion {
     pub id: RegionId,
-    pub partition_expr: Option<PartitionExpr>,
+    /// Parsed partition expression, shared with other views of the same route.
+    pub partition_expr: Option<Arc<PartitionExpr>>,
     pub partition_expr_version: Option<u64>,
 }
 
@@ -224,7 +226,7 @@ impl PartitionRuleManager {
                 partition
                     .partition_expr
                     .as_ref()
-                    .map(|expr| (partition.id.region_number(), expr.clone()))
+                    .map(|expr| (partition.id.region_number(), (**expr).clone()))
             })
             .unzip();
         // Empty expressions belong to the default region. Keep it after the
@@ -293,6 +295,14 @@ impl PartitionRuleManager {
         table_info: &TableInfo,
         exprs: &[PartitionExpr],
     ) -> Result<(Vec<String>, PartitionEvalContext)> {
+        let mut referenced = HashSet::new();
+        for expr in exprs {
+            expr.collect_column_names(&mut referenced);
+        }
+        let mut referenced: Vec<_> = referenced.into_iter().collect();
+        // Keep rule snapshots deterministic despite collecting names in a HashSet.
+        referenced.sort_unstable();
+
         if table_info.meta.engine != METRIC_ENGINE_NAME
             || !table_info
                 .meta
@@ -300,20 +310,28 @@ impl PartitionRuleManager {
                 .extra_options
                 .contains_key(LOGICAL_TABLE_METADATA_KEY)
         {
-            let columns = table_info.meta.partition_column_names().cloned().collect();
+            let mut columns: Vec<_> = table_info.meta.partition_column_names().cloned().collect();
+            for column in referenced {
+                if !(table_info.meta.engine == METRIC_ENGINE_NAME
+                    && column == DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                    && table_info
+                        .meta
+                        .schema
+                        .column_schema_by_name(&column)
+                        .is_none()
+                {
+                    return error::UndefinedColumnSnafu { column }.fail();
+                }
+                if !columns.contains(&column) {
+                    columns.push(column);
+                }
+            }
             return Ok((columns, PartitionEvalContext::FromPayload));
         }
 
         // Catalog maps only physical partition columns present in the logical schema.
         // The routing context can additionally supply __table_id.
-        let mut columns = HashSet::new();
-        for expr in exprs {
-            expr.collect_column_names(&mut columns);
-        }
-        let mut columns: Vec<_> = columns.into_iter().collect();
-        // Keep rule snapshots deterministic despite collecting names in a HashSet.
-        columns.sort_unstable();
-        for column in &columns {
+        for column in &referenced {
             if column != DATA_SCHEMA_TABLE_ID_COLUMN_NAME
                 && table_info
                     .meta
@@ -325,7 +343,7 @@ impl PartitionRuleManager {
             }
         }
         Ok((
-            columns,
+            referenced,
             PartitionEvalContext::WithTableId {
                 table_id: table_info.table_id(),
             },
@@ -340,7 +358,8 @@ pub fn create_partitions_from_region_routes(
 ) -> Result<Vec<PartitionInfo>> {
     let mut partitions = Vec::with_capacity(region_routes.len());
     for r in region_routes {
-        let partition_expr = PartitionExpr::from_json_str(&r.region.partition_expr())?;
+        let partition_expr =
+            PartitionExpr::from_json_str(&r.region.partition_expr())?.map(Arc::new);
 
         // The region routes belong to the physical table but are shared among all logical tables.
         // That it to say, the region id points to the physical table, so we need to use the actual

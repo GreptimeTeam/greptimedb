@@ -28,7 +28,7 @@ use table::table_reference::TableReference;
 
 use crate::cache_invalidator::Context;
 use crate::ddl::event::view::{CREATE_VIEW_EVENT_TYPE, CreateViewEventIntent, ViewDdlEvent};
-use crate::ddl::utils::map_to_procedure_error;
+use crate::ddl::utils::{ensure_schema_exists, map_to_procedure_error};
 use crate::ddl::{DdlContext, TableMetadata};
 use crate::error::{self, Result};
 use crate::instruction::CacheIdent;
@@ -81,7 +81,7 @@ impl CreateViewProcedure {
     }
 
     /// On the prepare step, it performs:
-    /// - Checks whether the view exists.
+    /// - Checks that the schema exists before looking up the view.
     /// - Allocates the view id.
     ///
     /// Abort(non-retry):
@@ -89,6 +89,12 @@ impl CreateViewProcedure {
     /// - Failed to allocate [ViewMetadata].
     pub(crate) async fn on_prepare(&mut self) -> Result<Status> {
         let expr = &self.data.task.create_view;
+        ensure_schema_exists(
+            &self.context.table_metadata_manager,
+            &expr.catalog_name,
+            &expr.schema_name,
+        )
+        .await?;
         let view_name_value = self
             .context
             .table_metadata_manager

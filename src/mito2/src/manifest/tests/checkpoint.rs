@@ -311,7 +311,7 @@ async fn checkpoint_with_different_compression_types() {
             ..Default::default()
         };
         let action = RegionMetaActionList::new(vec![RegionMetaAction::Edit(RegionEdit {
-            files_to_add: vec![file_meta],
+            files_to_add: vec![file_meta.into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: None,
@@ -378,7 +378,7 @@ fn generate_action_lists(num: usize) -> (Vec<FileId>, Vec<RegionMetaActionList>)
             ..Default::default()
         };
         let action = RegionMetaActionList::new(vec![RegionMetaAction::Edit(RegionEdit {
-            files_to_add: vec![file_meta],
+            files_to_add: vec![file_meta.into()],
             files_to_remove: vec![],
             timestamp_ms: None,
             compaction_time_window: None,
@@ -710,7 +710,7 @@ async fn install_preserves_listed_delta_not_found_retry_hint() {
         .unwrap();
     let mut store = manager.store();
     store
-        .save(1, &nop_action().encode().unwrap())
+        .save(1, nop_action().encode().unwrap().as_slice())
         .await
         .unwrap();
 
@@ -763,6 +763,37 @@ async fn cancelled_waiter_keeps_pending_checkpoint_handle() {
         .unwrap()
         .expect("checkpoint must be published");
     assert_eq!(1, version);
+}
+
+#[tokio::test]
+async fn cancelled_checkpoint_retries_from_last_published_version() {
+    let (env, mut manager) = build_manager(1, CompressionType::Gzip).await;
+    manager.update(nop_action(), false).await.unwrap();
+    manager.wait_for_pending_checkpoint().await;
+    let before_publish = manager.checkpointer().before_publish();
+    before_publish.arm();
+    manager.update(nop_action(), false).await.unwrap();
+    before_publish.wait_entered().await;
+
+    // A retry must still see the same task fenced off from publication.
+    manager.cancel_pending_checkpoint().await;
+    manager.cancel_pending_checkpoint().await;
+    assert!(manager.checkpointer().is_doing_checkpoint());
+    before_publish.release();
+    manager.wait_for_pending_checkpoint().await;
+    assert_eq!(1, manager.checkpointer().last_checkpoint_version());
+    let reopened = reopen_manager(&env, 1, CompressionType::Gzip).await;
+    assert_eq!(1, reopened.checkpointer().last_checkpoint_version());
+    assert_eq!(2, reopened.last_version());
+
+    manager.update(nop_action(), false).await.unwrap();
+    manager.wait_for_pending_checkpoint().await;
+    let checkpoint = RegionManifestManager::last_checkpoint(&mut manager.store())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(3, checkpoint.last_version);
+    assert_eq!(2, checkpoint.compacted_actions);
 }
 
 #[tokio::test]
@@ -819,7 +850,7 @@ async fn completed_checkpoint_is_reaped_before_scheduling_the_next_one() {
 
     // Do not explicitly wait/reap the completed handle. The next eligible
     // update must reap it before scheduling another checkpoint.
-    blocker.arm_next_close();
+    blocker.set_armed(true);
     manager.update(nop_action(), false).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), blocker.wait_until_blocked())
         .await

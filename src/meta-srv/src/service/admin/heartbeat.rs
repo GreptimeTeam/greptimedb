@@ -14,18 +14,13 @@
 
 use std::collections::HashMap;
 
-use axum::Json;
-use axum::extract::{Query, State};
-use axum::response::{IntoResponse, Response};
+use axum::extract::State;
 use common_meta::datanode::DatanodeStatValue;
 use serde::{Deserialize, Serialize};
-use snafu::ResultExt;
-use tonic::codegen::http;
 
 use crate::cluster::MetaPeerClientRef;
-use crate::error::{self, Result};
-use crate::service::admin::util::ErrorHandler;
-use crate::service::admin::{HttpHandler, util};
+use crate::error::Result;
+use crate::service::admin::util::{AdminQuery, AdminReply, AdminResult};
 
 #[derive(Clone)]
 pub struct HeartBeatHandler {
@@ -49,71 +44,36 @@ fn find_addr_filter_from_params(params: &HashMap<String, String>) -> Option<&str
 }
 
 /// Get the heartbeat handler.
-#[axum_macros::debug_handler]
 pub(crate) async fn get(
     State(handler): State<HeartBeatHandler>,
-    Query(params): Query<HashMap<String, String>>,
-) -> Response {
+    AdminQuery(params): AdminQuery<HashMap<String, String>>,
+) -> AdminResult {
     let filter = find_addr_filter_from_params(&params);
-    handler
-        .get_heartbeat(filter)
-        .await
-        .map_err(ErrorHandler::new)
-        .map(Json)
-        .into_response()
+    Ok(AdminReply::new(handler.get_heartbeat(filter).await?))
+}
+
+#[derive(Serialize)]
+struct HeartbeatHelpResponse {
+    examples: [&'static str; 2],
 }
 
 /// Get the heartbeat help handler.
-#[axum_macros::debug_handler]
-pub(crate) async fn help() -> Response {
-    r#"
-    - GET /heartbeat
-    - GET /heartbeat?addr=127.0.0.1:3001
-    "#
-    .into_response()
-}
-
-#[async_trait::async_trait]
-impl HttpHandler for HeartBeatHandler {
-    async fn handle(
-        &self,
-        path: &str,
-        _: http::Method,
-        params: &HashMap<String, String>,
-    ) -> Result<http::Response<String>> {
-        if path.ends_with("/help") {
-            return util::to_text_response(
-                r#"
-            - GET /heartbeat
-            - GET /heartbeat?addr=127.0.0.1:3001
-            "#,
-            );
-        }
-
-        let filter = find_addr_filter_from_params(params);
-        let result = self.get_heartbeat(filter).await?.try_into()?;
-
-        http::Response::builder()
-            .status(http::StatusCode::OK)
-            .body(result)
-            .context(error::InvalidHttpBodySnafu)
-    }
+pub(crate) async fn help() -> AdminReply {
+    AdminReply::with_text(
+        HeartbeatHelpResponse {
+            examples: [
+                "GET /admin/heartbeat",
+                "GET /admin/heartbeat?addr=127.0.0.1:3001",
+            ],
+        },
+        |_| "\n    - GET /heartbeat\n    - GET /heartbeat?addr=127.0.0.1:3001\n    ".into(),
+    )
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct StatValues {
     pub stat_vals: Vec<DatanodeStatValue>,
-}
-
-impl TryFrom<StatValues> for String {
-    type Error = error::Error;
-
-    fn try_from(vals: StatValues) -> Result<Self> {
-        serde_json::to_string(&vals).context(error::SerializeToJsonSnafu {
-            input: format!("{vals:?}"),
-        })
-    }
 }
 
 fn filter_by_addr(stat_vals: Vec<DatanodeStatValue>, addr: &str) -> Vec<DatanodeStatValue> {
@@ -232,6 +192,9 @@ mod tests {
         };
         let app = axum::Router::new()
             .route("/", axum::routing::get(heartbeat::get))
+            .layer(axum::middleware::map_response(
+                crate::service::admin::util::render_admin_reply,
+            ))
             .with_state(handler);
 
         let req = Request::builder()

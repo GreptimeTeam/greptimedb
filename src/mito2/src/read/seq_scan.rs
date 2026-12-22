@@ -30,20 +30,23 @@ use futures::{StreamExt, TryStreamExt};
 use snafu::ensure;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::{
-    PartitionRange, PrepareRequest, QueryScanContext, RegionScanner, ScannerProperties,
+    MetadataAggrStats, PartitionRange, PrepareRequest, QueryScanContext, RegionScanner,
+    RegionScannerRef, ScannerProperties, StatisticsSplit, TableScanProgress,
 };
 use store_api::storage::TimeSeriesRowSelector;
 use tokio::sync::Semaphore;
 
 use crate::error::{PartitionOutOfRangeSnafu, Result, TooManyFilesToReadSnafu};
-use crate::metrics::SCAN_MAX_CONCURRENT_FILES;
+use crate::metrics::{READ_SST_COUNT, SCAN_MAX_CONCURRENT_FILES};
 use crate::read::flat_dedup::{FlatDedupReader, FlatLastNonNull, FlatLastRow};
 use crate::read::flat_merge::FlatMergeReader;
+use crate::read::key_order::{KeyOrderedRanges, last_table};
 use crate::read::last_row::FlatLastRowReader;
 use crate::read::pruner::{PartitionPruner, Pruner};
 use crate::read::range::RangeMeta;
-use crate::read::range_cache::{CachedRangeReader, build_range_cache_key};
-use crate::read::scan_region::{ScanInput, StreamContext};
+use crate::read::range_cache::{CachedRangeReader, build_range_cache_key, may_cache_range_results};
+use crate::read::read_ahead::read_ahead_enabled;
+use crate::read::scan_region::{ScanInput, StatisticsSplitPlan, StreamContext};
 use crate::read::scan_util::{
     BATCH_SIZE_THRESHOLD, MIN_COMPACTION_SPLIT_ROWS, PartitionMetrics, PartitionMetricsList,
     SplitRecordBatchStream, compute_parallel_channel_size, prepare_flat_mem_stream,
@@ -72,6 +75,11 @@ pub(crate) enum FlatReadMode {
 pub struct SeqScan {
     /// Shares narthex candidate discovery across batch-output partitions.
     narthex_preparation: Option<Arc<crate::read::series_scan::prepared::Preparation>>,
+    /// Exact and residual sources prepared for a scalar COUNT, if any.
+    statistics_split: Option<StatisticsSplitPlan>,
+    /// Whether `prepare` replaced the ranges with ones that are not a regrouping of the
+    /// ranges the scanner was built with. Once set it stays set.
+    ranges_narrowed: bool,
     /// Properties of the scanner.
     properties: ScannerProperties,
     /// Context of streams.
@@ -87,14 +95,24 @@ impl SeqScan {
     /// Creates a new [SeqScan] with the given input.
     /// If `input.compaction` is true, the scanner will not attempt to split ranges.
     pub(crate) fn new(input: ScanInput) -> Self {
-        let mut properties = ScannerProperties::default()
-            .with_append_mode(input.append_mode)
-            .with_total_rows(input.total_rows())
-            .with_total_rows_is_exact(input.append_mode && input.total_rows_is_exact());
-        if let Some(counters) = input.query_stat_counters.clone() {
-            properties.set_query_stat_counters(counters);
-        }
-        let stream_ctx = Arc::new(StreamContext::seq_scan_ctx(input));
+        Self::with_stream_ctx(StreamContext::seq_scan_ctx(input))
+    }
+
+    /// Creates a new [SeqScan] that numbers its ranges in key order.
+    pub(crate) fn with_key_ordered_ranges(input: ScanInput, order: KeyOrderedRanges) -> Self {
+        let query_start = input.query_start.unwrap_or_else(Instant::now);
+        READ_SST_COUNT.observe(input.num_files() as f64);
+        let mut scan =
+            Self::with_stream_ctx(StreamContext::with_ranges(input, order.ranges, query_start));
+        let progress = Arc::new(TableScanProgress::new(order.first_tables));
+        scan.properties = scan.properties.with_table_progress(Some(progress));
+        scan
+    }
+
+    fn with_stream_ctx(mut stream_ctx: StreamContext) -> Self {
+        let statistics_split = stream_ctx.input.statistics_split.take();
+        let mut properties = stream_ctx.input.scanner_properties();
+        let stream_ctx = Arc::new(stream_ctx);
         properties.partitions = vec![stream_ctx.partition_ranges()];
 
         // Create the shared pruner with number of workers equal to CPU cores.
@@ -106,11 +124,51 @@ impl SeqScan {
                 .input
                 .requires_narthex_preparation()
                 .then(|| Arc::new(crate::read::series_scan::prepared::Preparation::default())),
+            statistics_split,
+            ranges_narrowed: false,
             properties,
             stream_ctx,
             pruner,
             metrics_list: PartitionMetricsList::default(),
         }
+    }
+
+    /// Keeps the original deduplication groups when removing exact files.
+    fn residual_scanner(&self, remaining_file_indices: &[usize]) -> Option<RegionScannerRef> {
+        let input = &self.stream_ctx.input;
+        let num_memtables = input.num_memtables();
+        let mut mapping: Vec<_> = (0..num_memtables).map(Some).collect();
+        mapping.resize(num_memtables + input.num_files(), None);
+        let files = remaining_file_indices
+            .iter()
+            .enumerate()
+            .map(|(new, &old)| {
+                mapping[num_memtables + old] = Some(num_memtables + new);
+                input.files[old].clone()
+            })
+            .collect();
+        let residual = input.with_sources(files, input.memtables.clone())?;
+        let ranges = self
+            .stream_ctx
+            .ranges
+            .iter()
+            .filter_map(|range| range.remap_sources(&mapping, &residual))
+            .collect();
+        let mut part = Self::with_stream_ctx(StreamContext::with_ranges(
+            residual,
+            ranges,
+            self.stream_ctx.query_start,
+        ));
+        part.properties = part
+            .properties
+            .with_total_rows_is_exact(false)
+            .with_metadata_aggr_stats(None);
+        part.properties
+            .set_logical_region(self.properties.is_logical_region());
+        if let Some(region_id) = self.properties.query_load_region_id() {
+            part.properties.set_query_load_region_id(region_id);
+        }
+        Some(Box::new(part))
     }
 
     /// Builds a stream for the query.
@@ -164,18 +222,14 @@ impl SeqScan {
         debug_assert_eq!(1, self.properties.partitions.len());
         let partition_ranges = &self.properties.partitions[0];
 
-        if let Some(preparation) = &self.narthex_preparation {
-            let source = preparation
-                .prepare_batches(
-                    self.stream_ctx.clone(),
-                    partition_ranges.clone(),
-                    part_metrics,
-                    QueryScanContext::default().memory_pool,
-                )
-                .await?;
-            return source.read_batches(
-                0..store_api::region_engine::PreparedSeriesSource::num_series(source.as_ref()),
-            );
+        if self.stream_ctx.input.requires_narthex_preparation() {
+            return crate::read::series_scan::prepared::compact_samples(
+                &self.stream_ctx,
+                partition_ranges,
+                &part_metrics,
+                QueryScanContext::default().memory_pool,
+            )
+            .await;
         }
 
         let reader = Self::merge_all_flat_ranges_for_compaction(
@@ -219,7 +273,7 @@ impl SeqScan {
             partition_ranges.len(),
             sources.len()
         );
-        let channel_size = compute_parallel_channel_size(DEFAULT_READ_BATCH_SIZE);
+        let channel_size = compaction_input_channel_size();
         let parallelism = stream_ctx.input.compaction_read_parallelism;
         if parallelism > 1 && sources.len() > 1 {
             // More permits than inputs cannot increase concurrency. Clamping also
@@ -341,6 +395,11 @@ impl SeqScan {
         file_scan_semaphore: Option<Arc<Semaphore>>,
         merge_semaphore: Option<Arc<Semaphore>>,
     ) -> Result<(BoxedRecordBatchStream, usize)> {
+        if may_cache_range_results(stream_ctx)
+            && partition_pruner.try_skip_pruned_partition_range(part_range, part_metrics)
+        {
+            return Ok((Box::pin(futures::stream::empty()), DEFAULT_READ_BATCH_SIZE));
+        }
         let cache_key =
             build_range_cache_key(stream_ctx, part_range, Some(&partition_pruner)).map(|key| {
                 if read_mode == FlatReadMode::CrossRangeMerge {
@@ -352,25 +411,34 @@ impl SeqScan {
         let ctx = stream_ctx.clone();
         let range = *part_range;
         let metrics = part_metrics.clone();
-        CachedRangeReader {
+        let pruner = partition_pruner.clone();
+        let mut built = false;
+        let source = CachedRangeReader {
             stream_ctx,
             part_range,
             key: cache_key,
             metrics: part_metrics,
         }
-        .build(move || async move {
-            Self::build_uncached_partition_range(
-                &ctx,
-                &range,
-                read_mode,
-                &metrics,
-                partition_pruner,
-                file_scan_semaphore,
-                merge_semaphore,
-            )
-            .await
+        .build(|| {
+            built = true;
+            async move {
+                Self::build_uncached_partition_range(
+                    &ctx,
+                    &range,
+                    read_mode,
+                    &metrics,
+                    pruner,
+                    file_scan_semaphore,
+                    merge_semaphore,
+                )
+                .await
+            }
         })
-        .await
+        .await?;
+        if !built {
+            partition_pruner.skip_partition_range(part_range, part_metrics);
+        }
+        Ok(source)
     }
 
     async fn build_uncached_partition_range(
@@ -488,13 +556,20 @@ impl SeqScan {
         let partition_ranges = self.properties.partitions[partition].clone();
         let compaction = self.stream_ctx.input.compaction;
         let file_scan_semaphore = if compaction { None } else { semaphore.clone() };
+        let table_progress = self.properties.table_progress().cloned();
         let pruner = self.pruner.clone();
         // Initializes ref counts for the pruner.
         // If we call scan_batch_in_partition() multiple times but don't read all batches from the stream,
         // then the ref count won't be decremented.
         // This is a rare case and keeping all remaining entries still uses less memory than a per partition cache.
         pruner.add_partition_ranges(&partition_ranges);
-        let partition_pruner = Arc::new(PartitionPruner::new(pruner, &partition_ranges));
+        let mut partition_pruner = PartitionPruner::new(pruner, &partition_ranges);
+        // Files built concurrently start their first reads together, so reading the
+        // next file ahead would hide no wait and mostly read bytes for files built first.
+        if file_scan_semaphore.is_none() && read_ahead_across_ranges(&stream_ctx) {
+            partition_pruner = partition_pruner.with_read_ahead(false);
+        }
+        let partition_pruner = Arc::new(partition_pruner);
 
         let stream = try_stream! {
             part_metrics.on_first_poll();
@@ -503,7 +578,8 @@ impl SeqScan {
             let mut fetch_start = Instant::now();
 
             // Scans each part.
-            for part_range in partition_ranges {
+            for (index, part_range) in partition_ranges.iter().copied().enumerate() {
+                let next_range = partition_ranges.get(index + 1).map(|range| range.identifier);
                 let (mut reader, _) = Self::build_flat_partition_range_read(
                     &stream_ctx,
                     &part_range,
@@ -534,6 +610,12 @@ impl SeqScan {
                     if record_batch.num_rows() == 0 {
                         fetch_start = Instant::now();
                         continue;
+                    }
+
+                    if let Some(progress) = &table_progress
+                        && let Some(table) = last_table(&record_batch)
+                    {
+                        progress.advance(partition, table, next_range);
                     }
 
                     let yield_start = Instant::now();
@@ -641,6 +723,26 @@ impl RegionScanner for SeqScan {
         "SeqScan"
     }
 
+    fn statistics_split_stats(&self) -> Option<&MetadataAggrStats> {
+        if self.properties.distinguish_partition_range {
+            return None;
+        }
+        self.statistics_split.as_ref().map(|plan| &plan.stats)
+    }
+
+    fn take_statistics_split(&mut self) -> Option<StatisticsSplit> {
+        if self.properties.distinguish_partition_range {
+            return None;
+        }
+        let residual =
+            self.residual_scanner(&self.statistics_split.as_ref()?.remaining_file_indices)?;
+        let plan = self.statistics_split.take()?;
+        Some(StatisticsSplit {
+            stats: plan.stats,
+            residual,
+        })
+    }
+
     fn properties(&self) -> &ScannerProperties {
         &self.properties
     }
@@ -667,7 +769,10 @@ impl RegionScanner for SeqScan {
         if let Some(preparation) = &mut self.narthex_preparation {
             *preparation = Arc::new(crate::read::series_scan::prepared::Preparation::default());
         }
-        self.properties.prepare(request);
+        if !self.properties.prepare(request) {
+            self.statistics_split = None;
+            self.ranges_narrowed = true;
+        }
 
         self.check_scan_limit().map_err(BoxedError::new)?;
 
@@ -683,6 +788,16 @@ impl RegionScanner for SeqScan {
         predicate.is_some()
     }
 
+    fn time_range_fingerprints(
+        &self,
+        ranges: &[(common_time::Timestamp, common_time::Timestamp)],
+    ) -> Vec<store_api::region_engine::TimeRangeRows> {
+        if self.ranges_narrowed {
+            return vec![store_api::region_engine::TimeRangeRows::Unknown; ranges.len()];
+        }
+        self.stream_ctx.time_range_fingerprints(ranges)
+    }
+
     fn add_dyn_filter_to_predicate(
         &mut self,
         filter_exprs: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
@@ -692,10 +807,17 @@ impl RegionScanner for SeqScan {
             // rather than claiming pushdown that discovery cannot honor.
             return vec![false; filter_exprs.len()];
         }
-        self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs)
+        let matched = self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs);
+        if matched.iter().copied().any(std::convert::identity) {
+            // Prepared counts did not see the dynamic predicate.
+            self.properties.mask_for_dyn_filters();
+            self.statistics_split = None;
+        }
+        matched
     }
 
     fn reset_state(&mut self) {
+        self.properties.clear_dyn_filters_mask();
         self.stream_ctx.input.predicate.clear_dyn_filters();
         let num_workers = common_stat::get_total_cpu_cores().max(1);
         self.pruner = Arc::new(Pruner::new(self.stream_ctx.clone(), num_workers));
@@ -717,21 +839,8 @@ impl RegionScanner for SeqScan {
 
 impl DisplayAs for SeqScan {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "SeqScan: region={}, ",
-            self.stream_ctx.input.mapper.metadata().region_id
-        )?;
-        match t {
-            // TODO(LFC): Implement all the "TreeRender" display format.
-            DisplayFormatType::Default | DisplayFormatType::TreeRender => {
-                self.stream_ctx.format_for_explain(false, f)
-            }
-            DisplayFormatType::Verbose => {
-                self.stream_ctx.format_for_explain(true, f)?;
-                self.metrics_list.format_verbose_metrics(f)
-            }
-        }
+        self.stream_ctx
+            .format_scan(self, &self.metrics_list, None, t, f)
     }
 }
 
@@ -741,6 +850,18 @@ impl fmt::Debug for SeqScan {
             .field("num_ranges", &self.stream_ctx.ranges.len())
             .finish()
     }
+}
+
+/// Channel capacity of each compaction input read in its own task.
+pub(crate) fn compaction_input_channel_size() -> usize {
+    compute_parallel_channel_size(DEFAULT_READ_BATCH_SIZE)
+}
+
+/// Returns whether a sequential scan reads row groups ahead across the partition
+/// ranges of a partition. Not when the range result cache may serve a range, whose
+/// row groups would be read for nothing.
+fn read_ahead_across_ranges(stream_ctx: &StreamContext) -> bool {
+    read_ahead_enabled(&stream_ctx.input) && !may_cache_range_results(stream_ctx)
 }
 
 /// Builds flat sources for the partition range and push them to the `sources` vector.

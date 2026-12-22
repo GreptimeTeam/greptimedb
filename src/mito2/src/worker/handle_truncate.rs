@@ -91,7 +91,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     timestamp_ms: None,
                 };
 
-                self.handle_manifest_truncate_action(region, truncate, sender);
+                self.handle_manifest_truncate_action(region, truncate, Vec::new(), sender);
             }
             RegionTruncateRequest::Unflushed => {
                 let memtables = &version_data.version.memtables;
@@ -114,8 +114,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 }
 
                 let discarded_rows = memtables.num_rows();
-                let discarded_bytes =
-                    (memtables.mutable_usage() + memtables.immutables_usage()) as u64;
+                let discarded_bytes = memtables.decoded_bytes() as u64;
                 warn!(
                     "Discarding unflushed data from region {}, entry_id: {}, sequence: {}, estimated rows: {}, estimated bytes: {}",
                     region_id,
@@ -162,7 +161,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 );
 
                 // this could happen if all files are not fully contained in the time ranges
-                if files_to_truncate.is_empty() {
+                if files_to_truncate.is_empty()
+                    && version_data.version.options.sst_format
+                        != Some(crate::sst::FormatType::Narthex)
+                {
                     info!("No files to truncate in region {}", region_id);
                     // directly send success back as no files to truncate
                     // and no background notify is needed
@@ -176,7 +178,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     },
                     timestamp_ms: None,
                 };
-                self.handle_manifest_truncate_action(region, truncate, sender);
+                self.handle_manifest_truncate_action(region, truncate, time_ranges, sender);
             }
         };
     }
@@ -198,11 +200,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         region.switch_state_to_writable(RegionLeaderState::Truncating);
 
         match truncate_result.result {
-            Ok(()) => {
+            Ok(indexes) => {
                 // Applies the truncate action to the region.
                 region
                     .version_control
-                    .truncate(truncate_result.kind.clone());
+                    .truncate(truncate_result.kind.clone(), indexes);
             }
             Err(e) => {
                 // Unable to truncate the region.

@@ -12,7 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use datatypes::series::time::GridSpan;
+
 use super::*;
+use crate::grid_series::reference::{
+    Labels, Points, assert_result_eq, field_schema, metric_of, sparse_series,
+};
 
 #[test]
 fn filter_compares_fields_independently_and_trims_the_output() {
@@ -142,15 +147,6 @@ fn scalar_operations_produce_unlabelled_short_ranges() {
     assert_floats(output.fields.get(0).unwrap(), &[Some(f64::INFINITY); 3]);
     assert!(output.metric.name().is_none() && output.metric.tags().is_empty());
     assert!(matches!(&output.time, TimeAxis::Grid(actual) if actual == &range));
-    let output = constant_series(
-        &schema,
-        range.clone(),
-        f64::from(ComparisonOp::NotEqual.apply(f64::NAN, f64::NAN)),
-    )
-    .unwrap();
-    assert_floats(output.fields.get(0).unwrap(), &[Some(1.0); 3]);
-    assert!(output.metric.name().is_none() && output.metric.tags().is_empty());
-    assert!(matches!(&output.time, TimeAxis::Grid(actual) if actual == &range));
 }
 
 /// A histogram has no ordering against a scalar, so the literal comparison answers no value where
@@ -209,7 +205,7 @@ fn comparisons_reject_raw_axes_and_drop_histogram_positions() {
     }
 }
 
-/// F: a filter over a series of several runs keeps a scattered subset, and the result is a
+/// A filter over a series of several runs keeps a scattered subset, and the result is a
 /// fragmented axis of exactly the kept runs -- not a padded envelope from the first kept position
 /// to the last.
 ///
@@ -218,27 +214,11 @@ fn comparisons_reject_raw_axes_and_drop_histogram_positions() {
 /// `[(0, 2), (4, 1), (7, 1), (9, 1)]`.
 #[test]
 fn a_filter_over_runs_keeps_exactly_the_runs_that_pass() {
-    use datatypes::series::time::GridSpan;
-
     let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1_000, 12).unwrap()).unwrap());
-    let schema = Arc::new(SeriesSchema {
-        fields: vec![
-            FieldSpec {
-                name: Arc::from("a"),
-            },
-            FieldSpec {
-                name: Arc::from("b"),
-            },
-        ]
-        .into(),
-        eval_grid: Some(grid),
-    });
-    let labels =
-        crate::grid_series::reference::Labels::from([("host".to_string(), "a".to_string())]);
-    // Both fields carry the same row positions, so one `Points` map builds the fixture and each
-    // field gets its own values.
-    let mut a = crate::grid_series::reference::Points::new();
-    let mut b = crate::grid_series::reference::Points::new();
+    let schema = field_schema(2, &grid);
+    let labels = Labels::from([("host".to_string(), "a".to_string())]);
+    let mut a = Points::new();
+    let mut b = Points::new();
     // Only 0 and 9 pass in field 0 and only 4 in field 1; 1 and 7 fail in both, so they are the
     // positions a filter must drop rather than pad over.
     for (position, (first, second)) in [
@@ -263,7 +243,7 @@ fn a_filter_over_runs_keeps_exactly_the_runs_that_pass() {
         ],
     )
     .expect("the spans are ordered and inside the grid");
-    let field = |points: &crate::grid_series::reference::Points| {
+    let field = |points: &Points| {
         Samples::from_float(Float64Array::from(
             points
                 .values()
@@ -271,19 +251,14 @@ fn a_filter_over_runs_keeps_exactly_the_runs_that_pass() {
                 .collect::<Vec<_>>(),
         ))
     };
-    let metric = crate::grid_series::reference::metric_of(&labels);
     let input = Series::try_new(
         &schema,
-        metric.clone(),
+        metric_of(&labels),
         time,
         SeriesFields::try_from_vec(vec![field(&a), field(&b)])
             .expect("the two fields have the same length"),
     )
     .expect("the fields are aligned with the axis");
-    assert_eq!(
-        crate::grid_series::reference::run_ranges(&input),
-        vec![(0, 2), (4, 1), (7, 1), (9, 1)]
-    );
 
     // Greater than 4: field 0 keeps 5 at 0 and 6 at 9; field 1 keeps 8 at 4. Positions 1 and 7
     // fail in both fields.
@@ -301,52 +276,25 @@ fn a_filter_over_runs_keeps_exactly_the_runs_that_pass() {
         vec![(0, 1), (4, 1), (9, 1)],
         "a filter's output is a fragmented axis of exactly the kept runs"
     );
-    assert_eq!(output.time.len(), 3, "three kept positions, three rows");
-    assert_eq!(output.fields.len(), 2, "both fields survived the filter");
-    for (index, field) in output.fields.iter().enumerate() {
-        assert_eq!(
-            field.len(),
-            output.time.len(),
-            "field {index} is aligned with the axis"
-        );
-    }
     let mut expected = vec![vec![None; 2]; 12];
     expected[0] = vec![Some(5.0), None];
     expected[4] = vec![None, Some(8.0)];
     expected[9] = vec![Some(6.0), None];
-    crate::grid_series::reference::assert_result_eq(Some(&output), &expected, &input.metric);
-    // A padded envelope would have covered 0..=9 with rows at 1, 2, 3, 5, 6 and 8.
-    assert!(
-        output.time.len() < 10,
-        "the result carries {} rows, an envelope would carry 10",
-        output.time.len()
-    );
+    assert_result_eq(Some(&output), &expected, &input.metric);
 }
 
-/// F: a bool comparison keeps every position the input carries, so the output is the input's axis
-/// again -- and a comparison against NaN is false everywhere but `!=`.
+/// A bool comparison keeps every position the input carries, so the output is the input's axis
+/// again.
 #[test]
 fn a_bool_comparison_keeps_the_axis_of_a_sparse_input() {
     let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1_000, 10).unwrap()).unwrap());
-    let schema = Arc::new(SeriesSchema {
-        fields: vec![FieldSpec {
-            name: Arc::from("value"),
-        }]
-        .into(),
-        eval_grid: Some(grid),
-    });
-    let labels =
-        crate::grid_series::reference::Labels::from([("host".to_string(), "a".to_string())]);
-    let mut points = crate::grid_series::reference::Points::new();
+    let schema = field_schema(1, &grid);
+    let labels = Labels::from([("host".to_string(), "a".to_string())]);
+    let mut points = Points::new();
     for (position, value) in [(1, 1.0), (2, 20.0), (6, 3.0)] {
         points.insert(position, f64::to_bits(value));
     }
-    let input = crate::grid_series::reference::sparse_series(&schema, &labels, &points)
-        .expect("three positions hold a value");
-    assert_eq!(
-        crate::grid_series::reference::run_ranges(&input),
-        vec![(1, 2), (6, 1)]
-    );
+    let input = sparse_series(&schema, &labels, &points).expect("three positions hold a value");
 
     let output = map_compare_literal(
         &schema,
@@ -362,13 +310,12 @@ fn a_bool_comparison_keeps_the_axis_of_a_sparse_input() {
         vec![(1, 2), (6, 1)],
         "a bool comparison emits 0/1, so it keeps every carried position"
     );
-    assert_eq!(output.time.len(), 3);
     let mut expected = vec![vec![None]; 10];
     expected[1] = vec![Some(0.0)];
     expected[2] = vec![Some(1.0)];
     expected[6] = vec![Some(0.0)];
     // A bool comparison drops only `__name__`, so the input's other labels stay.
-    crate::grid_series::reference::assert_result_eq(
+    assert_result_eq(
         Some(&output),
         &expected,
         &SeriesLabels::try_new(

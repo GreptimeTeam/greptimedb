@@ -100,6 +100,16 @@ pub enum Error {
     },
 
     #[snafu(display(
+        "{} location has no credentials, and query.allow_server_credentials is false; provide credentials in the connection options",
+        backend
+    ))]
+    ServerCredentialsDisallowed {
+        backend: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
         "Local filesystem path '{}' does not exist within the configured copy root",
         path
     ))]
@@ -272,6 +282,14 @@ pub enum Error {
         error: parquet::errors::ParquetError,
     },
 
+    #[snafu(display("Invalid Parquet row group, path: {}, reason: {}", path, reason))]
+    InvalidRowGroup {
+        path: String,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(transparent)]
     DataFusion {
         #[snafu(implicit)]
@@ -305,6 +323,7 @@ impl ErrorExt for Error {
             | InvalidUrl { .. }
             | LocalFileAccessDisabled { .. }
             | LocalFileAccessDenied { .. }
+            | ServerCredentialsDisallowed { .. }
             | LocalFilePathNotFound { .. }
             | MissingObjectName { .. }
             | InvalidLocalFileRoot { .. }
@@ -317,6 +336,7 @@ impl ErrorExt for Error {
             | MergeSchema { .. } => StatusCode::InvalidArguments,
 
             JoinHandle { .. }
+            | InvalidRowGroup { .. }
             | ReadRecordBatch { .. }
             | WriteRecordBatch { .. }
             | EncodeRecordBatch { .. }

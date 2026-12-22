@@ -488,3 +488,56 @@ DROP TABLE ts_bound_overflow;
 
 Affected Rows: 0
 
+-- Filters after a type change that does not keep the value order.
+CREATE TABLE change_order (ts TIMESTAMP TIME INDEX, n BIGINT NULL, s STRING NULL);
+
+Affected Rows: 0
+
+INSERT INTO change_order VALUES (1, 9, '10'), (2, 10, '9');
+
+Affected Rows: 2
+
+ADMIN flush_table('change_order');
+
++-----------------------------------+
+| ADMIN flush_table('change_order') |
++-----------------------------------+
+| 0                                 |
++-----------------------------------+
+
+ALTER TABLE change_order MODIFY COLUMN n STRING;
+
+Affected Rows: 0
+
+ALTER TABLE change_order MODIFY COLUMN s BIGINT;
+
+Affected Rows: 0
+
+SELECT ts, n FROM change_order WHERE n = '9';
+
++-------------------------+---+
+| ts                      | n |
++-------------------------+---+
+| 1970-01-01T00:00:00.001 | 9 |
++-------------------------+---+
+
+SELECT ts, n FROM change_order WHERE n < '5';
+
++-------------------------+----+
+| ts                      | n  |
++-------------------------+----+
+| 1970-01-01T00:00:00.002 | 10 |
++-------------------------+----+
+
+SELECT ts, s FROM change_order WHERE s = 9;
+
++-------------------------+---+
+| ts                      | s |
++-------------------------+---+
+| 1970-01-01T00:00:00.002 | 9 |
++-------------------------+---+
+
+DROP TABLE change_order;
+
+Affected Rows: 0
+

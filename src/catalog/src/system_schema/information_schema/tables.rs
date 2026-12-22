@@ -16,7 +16,13 @@ use core::pin::pin;
 use std::sync::{Arc, Weak};
 
 use arrow_schema::SchemaRef as ArrowSchemaRef;
-use common_catalog::consts::INFORMATION_SCHEMA_TABLES_TABLE_ID;
+pub use catalog_api::information_schema::tables::{
+    AUTO_INCREMENT, AVG_ROW_LENGTH, CHECK_TIME, CHECKSUM, CREATE_OPTIONS, CREATE_TIME, DATA_FREE,
+    DATA_LENGTH, ENGINE, INDEX_LENGTH, MAX_DATA_LENGTH, MAX_INDEX_LENGTH, ROW_FORMAT,
+    TABLE_CATALOG, TABLE_COLLATION, TABLE_COMMENT, TABLE_NAME, TABLE_ROWS, TABLE_SCHEMA,
+    TABLE_TYPE, TEMPORARY, UPDATE_TIME, VERSION,
+};
+use common_catalog::consts::{INFORMATION_SCHEMA_NAME, INFORMATION_SCHEMA_TABLES_TABLE_ID};
 use common_error::ext::BoxedError;
 use common_meta::datanode::RegionStat;
 use common_meta::rpc::router::RegionRoute;
@@ -34,6 +40,7 @@ use datatypes::vectors::{
 };
 use futures::StreamExt;
 use partition::manager::PartitionRuleManager;
+use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::{ScanRequest, TableId};
 use table::TableRef;
@@ -50,31 +57,9 @@ use crate::system_schema::information_schema::{
     InformationSchemaTableScope, InformationTable, Predicates, TABLES,
 };
 use crate::system_schema::utils;
+use crate::system_schema::visibility::{MetadataObject, RowVisibility};
 
-pub const TABLE_CATALOG: &str = "table_catalog";
-pub const TABLE_SCHEMA: &str = "table_schema";
-pub const TABLE_NAME: &str = "table_name";
-pub const TABLE_TYPE: &str = "table_type";
-pub const VERSION: &str = "version";
-pub const ROW_FORMAT: &str = "row_format";
-pub const TABLE_ROWS: &str = "table_rows";
-pub const DATA_LENGTH: &str = "data_length";
-pub const INDEX_LENGTH: &str = "index_length";
-pub const MAX_DATA_LENGTH: &str = "max_data_length";
-pub const AVG_ROW_LENGTH: &str = "avg_row_length";
-pub const DATA_FREE: &str = "data_free";
-pub const AUTO_INCREMENT: &str = "auto_increment";
-pub const CREATE_TIME: &str = "create_time";
-pub const UPDATE_TIME: &str = "update_time";
-pub const CHECK_TIME: &str = "check_time";
-pub const TABLE_COLLATION: &str = "table_collation";
-pub const CHECKSUM: &str = "checksum";
-pub const CREATE_OPTIONS: &str = "create_options";
-pub const TABLE_COMMENT: &str = "table_comment";
-pub const MAX_INDEX_LENGTH: &str = "max_index_length";
-pub const TEMPORARY: &str = "temporary";
 const TABLE_ID: &str = "table_id";
-pub const ENGINE: &str = "engine";
 const INIT_CAPACITY: usize = 42;
 
 #[derive(Debug)]
@@ -82,14 +67,23 @@ pub(super) struct InformationSchemaTables {
     schema: SchemaRef,
     catalog_name: String,
     catalog_manager: Weak<dyn CatalogManager>,
+    /// The resolving query's context, captured when a user request looks this
+    /// table up so the scan can filter rows by that user's grants. `None` for
+    /// the shared, context-free instance.
+    query_ctx: Option<QueryContextRef>,
 }
 
 impl InformationSchemaTables {
-    pub(super) fn new(catalog_name: String, catalog_manager: Weak<dyn CatalogManager>) -> Self {
+    pub(super) fn with_query_ctx(
+        catalog_name: String,
+        catalog_manager: Weak<dyn CatalogManager>,
+        query_ctx: Option<QueryContextRef>,
+    ) -> Self {
         Self {
             schema: Self::schema(),
             catalog_name,
             catalog_manager,
+            query_ctx,
         }
     }
 
@@ -139,6 +133,7 @@ impl InformationSchemaTables {
             self.schema.clone(),
             self.catalog_name.clone(),
             self.catalog_manager.clone(),
+            self.query_ctx.clone(),
         )
     }
 }
@@ -182,6 +177,7 @@ struct InformationSchemaTablesBuilder {
     schema: SchemaRef,
     catalog_name: String,
     catalog_manager: Weak<dyn CatalogManager>,
+    query_ctx: Option<QueryContextRef>,
 
     catalog_names: StringVectorBuilder,
     schema_names: StringVectorBuilder,
@@ -214,11 +210,13 @@ impl InformationSchemaTablesBuilder {
         schema: SchemaRef,
         catalog_name: String,
         catalog_manager: Weak<dyn CatalogManager>,
+        query_ctx: Option<QueryContextRef>,
     ) -> Self {
         Self {
             schema,
             catalog_name,
             catalog_manager,
+            query_ctx,
             catalog_names: StringVectorBuilder::with_capacity(INIT_CAPACITY),
             schema_names: StringVectorBuilder::with_capacity(INIT_CAPACITY),
             table_names: StringVectorBuilder::with_capacity(INIT_CAPACITY),
@@ -253,10 +251,17 @@ impl InformationSchemaTablesBuilder {
     ) -> impl futures::Stream<Item = Result<RecordBatch>> {
         async_stream::try_stream!({
             let catalog_name = self.catalog_name.clone();
+            let query_ctx = self.query_ctx.clone();
             let catalog_manager = self
                 .catalog_manager
                 .upgrade()
                 .context(UpgradeWeakCatalogManagerRefSnafu)?;
+            let visibility = RowVisibility::for_scan(
+                catalog_manager.as_ref(),
+                query_ctx.as_ref(),
+                &catalog_name,
+                INFORMATION_SCHEMA_NAME,
+            )?;
             let partition_manager = catalog_manager
                 .as_any()
                 .downcast_ref::<KvBackendCatalogManager>()
@@ -265,21 +270,41 @@ impl InformationSchemaTablesBuilder {
 
             let region_stats = Self::load_region_stats(&self.catalog_manager).await?;
 
-            for schema_name in catalog_manager.schema_names(&catalog_name, None).await? {
-                let table_stream = catalog_manager.tables(&catalog_name, &schema_name, None);
+            let schemas = catalog_manager
+                .schema_names(&catalog_name, query_ctx.as_deref())
+                .await?;
+            for schema_name in schemas {
+                let table_stream =
+                    catalog_manager.tables(&catalog_name, &schema_name, query_ctx.as_deref());
 
                 const BATCH_SIZE: usize = 128;
                 // Split tables into chunks
                 let mut table_chunks = pin!(table_stream.ready_chunks(BATCH_SIZE));
 
                 while let Some(tables) = table_chunks.next().await {
-                    let tables = tables.into_iter().collect::<Result<Vec<_>>>()?;
-                    if let Some(batch) = self
-                        .append_table_batch(
-                            tables,
+                    let mut visible = Vec::with_capacity(tables.len());
+                    for table in tables {
+                        let table = table?;
+                        let info = table.table_info();
+                        if Self::matches(
+                            &predicates,
                             &catalog_name,
                             &schema_name,
-                            &predicates,
+                            &info,
+                            table.table_type(),
+                        ) && visibility.is_visible(MetadataObject::table(
+                            &catalog_name,
+                            &schema_name,
+                            &info,
+                        ))? {
+                            visible.push(table);
+                        }
+                    }
+                    if let Some(batch) = self
+                        .append_table_batch(
+                            visible,
+                            &catalog_name,
+                            &schema_name,
                             partition_manager.as_deref(),
                             &region_stats,
                         )
@@ -305,22 +330,12 @@ impl InformationSchemaTablesBuilder {
 
     async fn append_table_batch(
         &mut self,
-        mut tables: Vec<TableRef>,
+        tables: Vec<TableRef>,
         catalog_name: &str,
         schema_name: &str,
-        predicates: &Predicates,
         partition_manager: Option<&PartitionRuleManager>,
         sorted_stats: &[RegionStat],
     ) -> Result<Option<RecordBatch>> {
-        tables.retain(|table| {
-            Self::matches(
-                predicates,
-                catalog_name,
-                schema_name,
-                &table.table_info(),
-                table.table_type(),
-            )
-        });
         if tables.is_empty() {
             return Ok(None);
         }

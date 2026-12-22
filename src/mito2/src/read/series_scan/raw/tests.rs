@@ -31,8 +31,8 @@ use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_common::ScalarValue;
 use datafusion_expr::{ColumnarValue, Operator};
 use datatypes::arrow::array::{
-    ArrayRef, BinaryArray, Int64Array, StructArray, TimestampMillisecondArray, UInt8Array,
-    UInt64Array,
+    Array, ArrayRef, BinaryArray, Int64Array, StructArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, UInt8Array, UInt64Array,
 };
 use datatypes::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use datatypes::arrow::record_batch::RecordBatch;
@@ -52,7 +52,7 @@ use crate::error::{Error, InvalidRecordBatchSnafu, Result};
 use crate::read::scan_util::PartitionMetrics;
 use crate::read::series_scan::{FlatSeriesBatch, SeriesBatch};
 use crate::read::stream::{ScanBatch, ScanBatchStream};
-use crate::sst::parquet::flat_format::wrap_pk_binary_to_dict;
+use crate::sst::parquet::flat_format::{time_index_column_index, wrap_pk_binary_to_dict};
 use crate::sst::parquet::format::PrimaryKeyArray;
 
 fn metrics() -> PartitionMetrics {
@@ -125,6 +125,56 @@ fn dictionary_batch(keys: &[&[u8]], times: &[i64], values: &[Option<i64>]) -> Re
             .collect::<Vec<_>>(),
     ));
     wrap_pk_binary_to_dict(binary, &schema).unwrap()
+}
+
+/// The same record with a nanosecond time index, as a nanosecond table's scan produces.
+fn nanosecond_dictionary_batch(
+    keys: &[&[u8]],
+    times: &[i64],
+    values: &[Option<i64>],
+) -> RecordBatch {
+    let millisecond = dictionary_batch(keys, times, values);
+    let schema = Arc::new(Schema::new(
+        millisecond
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| match field.data_type() {
+                DataType::Timestamp(TimeUnit::Millisecond, _) => Field::new(
+                    field.name(),
+                    DataType::Timestamp(TimeUnit::Nanosecond, None),
+                    field.is_nullable(),
+                ),
+                _ => field.as_ref().clone(),
+            })
+            .collect::<Vec<_>>(),
+    ));
+    let mut columns = millisecond.columns().to_vec();
+    columns[time_index_column_index(millisecond.num_columns())] =
+        Arc::new(TimestampNanosecondArray::from(times.to_vec()));
+    RecordBatch::try_new(schema, columns).unwrap()
+}
+
+/// The `(timestamp tick, value)` pairs of a record, in row order.
+fn tick_rows(record: &RecordBatch) -> Vec<(i64, Option<i64>)> {
+    let values = record
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    let timestamps = record
+        .column(time_index_column_index(record.num_columns()))
+        .as_any()
+        .downcast_ref::<TimestampNanosecondArray>()
+        .unwrap();
+    (0..record.num_rows())
+        .map(|row| {
+            (
+                timestamps.value(row),
+                values.is_valid(row).then(|| values.value(row)),
+            )
+        })
+        .collect()
 }
 
 fn histogram_input() -> (RecordBatch, Vec<NativeHistogram>) {
@@ -252,6 +302,21 @@ fn convert_with_source(
         metrics(),
         vec![],
         ordering,
+        false,
+    )
+}
+
+/// A stream over an append-mode region's rows, which keeps one row per write.
+fn convert_append(inner: ScanBatchStream, schema: Arc<SeriesSchema>) -> SendableRawSeriesStream {
+    make_stream(
+        inner,
+        schema,
+        primary_key_source(metadata()),
+        vec![(0, ConcreteDataType::int64_datatype())],
+        metrics(),
+        vec![],
+        SeriesOrdering::KeyThenTime,
+        true,
     )
 }
 
@@ -308,6 +373,7 @@ fn convert_with_predicate_ordering(
         metrics(),
         vec![predicate],
         ordering,
+        false,
     )
 }
 
@@ -439,7 +505,7 @@ async fn collect_chunks(mut output: SendableRawSeriesStream) -> Vec<ChunkSummary
     while let Some(chunk) = output.next().await {
         let chunk = chunk.unwrap();
         chunks.push((
-            chunk.primary_key.as_slice().to_vec(),
+            chunk.identity.primary_key().unwrap().as_slice().to_vec(),
             (0..chunk.time.len())
                 .map(|i| chunk.time.timestamp(i).unwrap())
                 .collect(),
@@ -489,7 +555,7 @@ async fn chunks_preserve_keys_values_times_and_final_flags_for_both_input_shapes
         assert_eq!(
             chunks
                 .iter()
-                .map(|c| c.primary_key.as_slice())
+                .map(|c| c.identity.primary_key().unwrap().as_slice())
                 .collect::<Vec<_>>(),
             vec![
                 b"prefix-full-key-a".as_slice(),
@@ -564,11 +630,27 @@ async fn raw_stream_reports_and_enforces_declared_ordering() {
         schema(),
     );
     assert_eq!(
-        output.next().await.unwrap().unwrap().primary_key.as_slice(),
+        output
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .identity
+            .primary_key()
+            .unwrap()
+            .as_slice(),
         b"z"
     );
     assert_eq!(
-        output.next().await.unwrap().unwrap().primary_key.as_slice(),
+        output
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .identity
+            .primary_key()
+            .unwrap()
+            .as_slice(),
         b"a"
     );
     assert!(output.next().await.is_none());
@@ -600,15 +682,16 @@ async fn typed_predicate_filters_before_numeric_samples_are_cast() {
         metrics(),
         vec![predicate],
         SeriesOrdering::Contiguous,
+        false,
     );
     let chunk = output.next().await.unwrap().unwrap();
     assert!(chunk.is_last);
-    assert_eq!(chunk.primary_key.as_slice(), b"a");
+    assert_eq!(chunk.identity.primary_key().unwrap().as_slice(), b"a");
     assert_eq!(chunk.time.len(), 1);
     assert_eq!(chunk.time.timestamp(0), Some(3));
     assert_eq!(values(&chunk), vec![Some((threshold + 1) as f64)]);
     let chunk = output.next().await.unwrap().unwrap();
-    assert_eq!(chunk.primary_key.as_slice(), b"c");
+    assert_eq!(chunk.identity.primary_key().unwrap().as_slice(), b"c");
     assert!(chunk.is_last);
     assert_eq!(chunk.time.timestamp(0), Some(1));
     assert_eq!(values(&chunk), vec![Some((threshold + 1) as f64)]);
@@ -630,6 +713,7 @@ async fn predicate_error_is_terminal() {
         metrics(),
         vec![predicate],
         SeriesOrdering::Contiguous,
+        false,
     );
     assert!(output.next().await.unwrap().is_err());
     assert!(output.next().await.is_none());
@@ -663,13 +747,13 @@ async fn upstream_error_is_terminal_after_yielded_prefix_without_flushing_pendin
         schema(),
     );
     let first = output.next().await.unwrap().unwrap();
-    assert_eq!(first.primary_key.as_slice(), b"a");
+    assert_eq!(first.identity.primary_key().unwrap().as_slice(), b"a");
     assert_eq!(first.time.timestamp(0), Some(1));
     assert_eq!(values(&first), vec![Some(1.0)]);
     assert!(first.metric.is_none());
     assert!(!first.is_last);
     let second = output.next().await.unwrap().unwrap();
-    assert_eq!(second.primary_key.as_slice(), b"a");
+    assert_eq!(second.identity.primary_key().unwrap().as_slice(), b"a");
     assert_eq!(second.time.timestamp(0), Some(2));
     assert_eq!(values(&second), vec![Some(2.0)]);
     assert!(second.metric.is_none());
@@ -681,6 +765,113 @@ async fn upstream_error_is_terminal_after_yielded_prefix_without_flushing_pendin
     };
     assert_eq!(reason, "upstream injected failure");
     assert!(output.next().await.is_none());
+}
+
+/// A repeated `(key, timestamp)` answers as the row written last, in and across a record.
+#[tokio::test]
+async fn append_mode_collapses_repeated_timestamps_to_the_newest_row() {
+    let mut output = convert_append(
+        input(vec![
+            Ok(ScanBatch::RecordBatch(dictionary_batch(
+                // Two rows for timestamp 2: the newest write comes first, so 22 is the sample.
+                &[b"a", b"a", b"a", b"b"],
+                &[1, 2, 2, 1],
+                &[Some(11), Some(22), Some(33), Some(44)],
+            ))),
+            Ok(ScanBatch::RecordBatch(dictionary_batch(
+                // A tie split over two records, and a repeated tie inside the second one.
+                &[b"b", b"c", b"c", b"c"],
+                &[1, 5, 5, 6],
+                &[Some(55), Some(66), Some(77), Some(88)],
+            ))),
+        ]),
+        schema(),
+    );
+    let first = output.next().await.unwrap().unwrap();
+    assert_eq!(first.identity.primary_key().unwrap().as_slice(), b"a");
+    assert_eq!(first.time.len(), 2);
+    assert_eq!(first.time.timestamp(0), Some(1));
+    assert_eq!(first.time.timestamp(1), Some(2));
+    assert_eq!(values(&first), vec![Some(11.0), Some(22.0)]);
+    // A series ends where the next one starts, so this chunk closes it.
+    assert!(first.is_last);
+
+    let second = output.next().await.unwrap().unwrap();
+    assert_eq!(second.identity.primary_key().unwrap().as_slice(), b"b");
+    assert_eq!(second.time.len(), 1);
+    assert_eq!(second.time.timestamp(0), Some(1));
+    assert_eq!(values(&second), vec![Some(44.0)]);
+    assert!(second.is_last);
+
+    let third = output.next().await.unwrap().unwrap();
+    assert_eq!(third.identity.primary_key().unwrap().as_slice(), b"c");
+    assert_eq!(third.time.len(), 2);
+    assert_eq!(third.time.timestamp(0), Some(5));
+    assert_eq!(third.time.timestamp(1), Some(6));
+    assert_eq!(values(&third), vec![Some(66.0), Some(88.0)]);
+    assert!(third.is_last);
+    assert!(output.next().await.is_none());
+}
+
+/// A nanosecond time index collapses an exact repeat of a stored tick and keeps every other tick.
+///
+/// The raw series path serves millisecond tables only today: the region preflight rejects another
+/// time index before a record reaches the collapse. The comparison is written against the stored
+/// ticks, so a nanosecond table collapsing here keeps the samples a coarser comparison would fuse.
+#[test]
+fn append_mode_collapses_repeated_nanosecond_ticks_to_the_newest_row() {
+    let mut last_kept = None;
+    let collapsed = super::collapse_repeated_samples(
+        nanosecond_dictionary_batch(
+            // Two rows for tick 1000: the newest write comes first, so 11 is the sample.
+            &[b"a", b"a", b"a"],
+            &[1_000, 1_000, 2_000],
+            &[Some(11), Some(22), Some(33)],
+        ),
+        &mut last_kept,
+    )
+    .unwrap();
+    assert_eq!(
+        tick_rows(&collapsed),
+        vec![(1_000, Some(11)), (2_000, Some(33))]
+    );
+    assert_eq!(
+        last_kept
+            .as_ref()
+            .map(|(key, tick)| (key.as_slice(), *tick)),
+        Some((b"a".as_slice(), 2_000))
+    );
+
+    // The carried tick collapses the tie a record boundary splits.
+    let collapsed = super::collapse_repeated_samples(
+        nanosecond_dictionary_batch(&[b"a", b"a"], &[2_000, 2_001], &[Some(44), Some(55)]),
+        &mut last_kept,
+    )
+    .unwrap();
+    assert_eq!(tick_rows(&collapsed), vec![(2_001, Some(55))]);
+    assert_eq!(
+        last_kept
+            .as_ref()
+            .map(|(key, tick)| (key.as_slice(), *tick)),
+        Some((b"a".as_slice(), 2_001))
+    );
+}
+
+/// Two nanosecond ticks of the same millisecond are distinct samples, not a tie.
+#[test]
+fn append_mode_collapse_keeps_distinct_nanosecond_ticks_within_one_millisecond() {
+    let mut last_kept = None;
+    let collapsed = super::collapse_repeated_samples(
+        // Both ticks lie in the first millisecond, which a millisecond comparison would fuse.
+        nanosecond_dictionary_batch(&[b"a", b"a"], &[1_000, 1_001], &[Some(11), Some(22)]),
+        &mut last_kept,
+    )
+    .unwrap();
+    assert_eq!(collapsed.num_rows(), 2);
+    assert_eq!(
+        tick_rows(&collapsed),
+        vec![(1_000, Some(11)), (1_001, Some(22))]
+    );
 }
 
 #[tokio::test]
@@ -709,7 +900,14 @@ async fn dropping_raw_stream_drops_unfinished_input() {
     };
     let mut raw = convert(Box::pin(spy), schema());
     assert_eq!(
-        raw.next().await.unwrap().unwrap().primary_key.as_slice(),
+        raw.next()
+            .await
+            .unwrap()
+            .unwrap()
+            .identity
+            .primary_key()
+            .unwrap()
+            .as_slice(),
         b"a"
     );
     drop(raw);
@@ -741,7 +939,7 @@ async fn legacy_series_requires_increasing_keys_but_record_batches_do_not() {
         schema(),
     );
     let prefix = output.next().await.unwrap().unwrap();
-    assert_eq!(prefix.primary_key.as_slice(), b"a");
+    assert_eq!(prefix.identity.primary_key().unwrap().as_slice(), b"a");
     assert_eq!(values(&prefix), vec![Some(1.0)]);
     assert_eq!(prefix.time.timestamp(0), Some(1));
     assert!(prefix.is_last);
@@ -758,12 +956,12 @@ async fn legacy_series_requires_increasing_keys_but_record_batches_do_not() {
         schema(),
     );
     let first = output.next().await.unwrap().unwrap();
-    assert_eq!(first.primary_key.as_slice(), b"a");
+    assert_eq!(first.identity.primary_key().unwrap().as_slice(), b"a");
     assert_eq!(values(&first), vec![Some(1.0)]);
     assert_eq!(first.time.timestamp(0), Some(1));
     assert!(first.is_last);
     let second = output.next().await.unwrap().unwrap();
-    assert_eq!(second.primary_key.as_slice(), b"b");
+    assert_eq!(second.identity.primary_key().unwrap().as_slice(), b"b");
     assert_eq!(values(&second), vec![Some(2.0)]);
     assert_eq!(second.time.timestamp(0), Some(1));
     assert!(second.is_last);
@@ -785,12 +983,12 @@ async fn legacy_series_requires_increasing_keys_but_record_batches_do_not() {
         schema(),
     );
     let first = output.next().await.unwrap().unwrap();
-    assert_eq!(first.primary_key.as_slice(), b"b");
+    assert_eq!(first.identity.primary_key().unwrap().as_slice(), b"b");
     assert_eq!(values(&first), vec![Some(1.0)]);
     assert_eq!(first.time.timestamp(0), Some(1));
     assert!(first.is_last);
     let second = output.next().await.unwrap().unwrap();
-    assert_eq!(second.primary_key.as_slice(), b"a");
+    assert_eq!(second.identity.primary_key().unwrap().as_slice(), b"a");
     assert_eq!(values(&second), vec![Some(2.0)]);
     assert_eq!(second.time.timestamp(0), Some(1));
     assert!(second.is_last);
@@ -814,10 +1012,16 @@ async fn raw_key_shares_dictionary_values_and_survives_batch_drop() {
     let expected_ptr = values.value(1).as_ptr();
     let mut output = convert(input(vec![Ok(ScanBatch::RecordBatch(record))]), schema());
     let chunk = output.next().await.unwrap().unwrap();
-    assert_eq!(chunk.primary_key.as_slice(), b"prefix-key");
-    assert_eq!(chunk.primary_key.as_ptr(), expected_ptr);
+    assert_eq!(
+        chunk.identity.primary_key().unwrap().as_slice(),
+        b"prefix-key"
+    );
+    assert_eq!(chunk.identity.primary_key().unwrap().as_ptr(), expected_ptr);
     drop(output);
-    assert_eq!(chunk.primary_key.as_slice(), b"prefix-key");
+    assert_eq!(
+        chunk.identity.primary_key().unwrap().as_slice(),
+        b"prefix-key"
+    );
 }
 
 #[tokio::test]
@@ -1199,11 +1403,11 @@ async fn a_complete_package_closes_its_last_series_without_the_next_package() {
     // `a` is closed by the primary-key change and `b` ends the package, so both are complete and
     // arrive before the producer asks for anything else.
     let first = next_within(&mut output).await;
-    assert_eq!(first.primary_key.as_slice(), b"a");
+    assert_eq!(first.identity.primary_key().unwrap().as_slice(), b"a");
     assert_eq!(values(&first), vec![Some(1.0)]);
     assert!(first.is_last);
     let second = next_within(&mut output).await;
-    assert_eq!(second.primary_key.as_slice(), b"b");
+    assert_eq!(second.identity.primary_key().unwrap().as_slice(), b"b");
     assert_eq!(values(&second), vec![Some(2.0), Some(3.0)]);
     assert!(second.is_last);
     assert_waits_for_input(&mut output).await;
@@ -1234,7 +1438,10 @@ async fn multiple_ready_packages_close_before_pending_with_predicate() {
     );
     for i in 0..3 {
         let chunk = next_within(&mut output).await;
-        assert_eq!(chunk.primary_key.as_slice(), format!("{i}").as_bytes());
+        assert_eq!(
+            chunk.identity.primary_key().unwrap().as_slice(),
+            format!("{i}").as_bytes()
+        );
         assert_eq!(values(&chunk), vec![Some(1.0), Some(2.0)]);
         assert!(chunk.is_last);
     }
@@ -1263,7 +1470,7 @@ async fn filtered_package_tails_do_not_close_an_incomplete_ordinary_tail() {
         SeriesOrdering::KeyThenTime,
     );
     let first = next_within(&mut output).await;
-    assert_eq!(first.primary_key.as_slice(), b"a");
+    assert_eq!(first.identity.primary_key().unwrap().as_slice(), b"a");
     assert_eq!(values(&first), vec![Some(1.0)]);
     assert!(first.is_last);
     assert_waits_for_input(&mut output).await;
@@ -1301,12 +1508,18 @@ async fn record_batches_separated_by_pending_share_one_predicate_pass() {
 
     for i in 0..100 {
         let chunk = next_within(&mut output).await;
-        assert_eq!(chunk.primary_key.as_slice(), format!("{i:03}").as_bytes());
+        assert_eq!(
+            chunk.identity.primary_key().unwrap().as_slice(),
+            format!("{i:03}").as_bytes()
+        );
         assert_eq!(chunk.time.len(), 2);
         assert!(chunk.is_last);
     }
     let package_tail = next_within(&mut output).await;
-    assert_eq!(package_tail.primary_key.as_slice(), b"b");
+    assert_eq!(
+        package_tail.identity.primary_key().unwrap().as_slice(),
+        b"b"
+    );
     assert!(package_tail.is_last);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
@@ -1334,7 +1547,7 @@ async fn key_then_time_filtered_tail_closes_package_but_not_later_ordinary_tail(
         SeriesOrdering::KeyThenTime,
     );
     let first = next_within(&mut output).await;
-    assert_eq!(first.primary_key.as_slice(), b"a");
+    assert_eq!(first.identity.primary_key().unwrap().as_slice(), b"a");
     assert_eq!(values(&first), vec![Some(1.0)]);
     assert!(first.is_last);
     // `c` remains pending: the ordinary RecordBatch boundary does not close it, and upstream
@@ -1359,7 +1572,7 @@ async fn filtered_package_tail_closes_earlier_surviving_series() {
         SeriesOrdering::KeyThenTime,
     );
     let chunk = next_within(&mut output).await;
-    assert_eq!(chunk.primary_key.as_slice(), b"a");
+    assert_eq!(chunk.identity.primary_key().unwrap().as_slice(), b"a");
     assert_eq!(values(&chunk), vec![Some(1.0)]);
     assert!(chunk.is_last);
     assert_waits_for_input(&mut output).await;
@@ -1419,7 +1632,7 @@ async fn a_package_end_closes_the_series_whose_tail_run_the_predicate_dropped() 
     // The second record holds the rest of `a` and ends the package; the predicate empties it, so the
     // chunk built from the first record is the one the package end has to close.
     let chunk = next_within(&mut output).await;
-    assert_eq!(chunk.primary_key.as_slice(), b"a");
+    assert_eq!(chunk.identity.primary_key().unwrap().as_slice(), b"a");
     assert_eq!(values(&chunk), vec![Some(1.0), Some(2.0)]);
     assert!(chunk.is_last);
     assert_waits_for_input(&mut output).await;
@@ -1462,7 +1675,7 @@ async fn a_key_closed_by_a_package_must_not_continue_in_a_later_one() {
     );
 
     let first = output.next().await.unwrap().unwrap();
-    assert_eq!(first.primary_key.as_slice(), b"a");
+    assert_eq!(first.identity.primary_key().unwrap().as_slice(), b"a");
     assert_eq!(values(&first), vec![Some(1.0)]);
     assert!(first.is_last);
     let error = output.next().await.unwrap().unwrap_err();
@@ -1493,10 +1706,10 @@ async fn a_series_continued_after_its_package_is_terminal() {
     );
 
     let first = output.next().await.unwrap().unwrap();
-    assert_eq!(first.primary_key.as_slice(), b"a");
+    assert_eq!(first.identity.primary_key().unwrap().as_slice(), b"a");
     assert!(first.is_last);
     let second = output.next().await.unwrap().unwrap();
-    assert_eq!(second.primary_key.as_slice(), b"b");
+    assert_eq!(second.identity.primary_key().unwrap().as_slice(), b"b");
     assert!(second.is_last);
     let error = output.next().await.unwrap().unwrap_err();
     let Some(Error::InvalidRecordBatch { reason, .. }) = error.as_any().downcast_ref::<Error>()
@@ -1540,7 +1753,7 @@ async fn record_batch_boundaries_do_not_close_a_series() {
 
     // `a` is closed by the primary-key change as usual.
     let first = next_within(&mut output).await;
-    assert_eq!(first.primary_key.as_slice(), b"a");
+    assert_eq!(first.identity.primary_key().unwrap().as_slice(), b"a");
     assert!(first.is_last);
     // `b` has no package end behind it, so it is still open here.
     assert_waits_for_input(&mut output).await;

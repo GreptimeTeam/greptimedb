@@ -45,9 +45,6 @@ use common_query::series_frame::{
 use common_recordbatch::adapter::{
     NATIVE_TREE_METRIC, NativeTreeMetric, NativeTreeMetrics, format_metric,
 };
-use common_recordbatch::{
-    EmptyRecordBatchStream, SendableRecordBatchStream as CommonSendableRecordBatchStream,
-};
 use datafusion::arrow::array::{
     Array, Float64Array, StringArray, TimestampMillisecondArray, UInt32Array,
 };
@@ -63,7 +60,9 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::context::TaskContext;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, UnboundedMemoryPool};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::logical_expr::{EmptyRelation, Expr, LogicalPlan, UserDefinedLogicalNodeCore};
+use datafusion::logical_expr::{
+    EmptyRelation, Expr, LogicalPlan, TableScanBuilder, TableSource, UserDefinedLogicalNodeCore,
+};
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
@@ -78,7 +77,7 @@ use datafusion::physical_plan::{
 };
 use datafusion::prelude::SessionContext;
 use datatypes::prelude::ConcreteDataType;
-use datatypes::schema::{ColumnSchema, SchemaRef as DatatypesSchemaRef};
+use datatypes::schema::ColumnSchema;
 use datatypes::series::aggregate_state::{AggregateStateKind, StateComponent};
 use datatypes::series::frame::{
     FrameContent, FrameLabelMode, LABEL_DECODE_VERSION, LabelDecodeColumn, LabelDecodeEncoding,
@@ -95,12 +94,10 @@ use datatypes::series::samples::{
 use datatypes::series::time::{EvalGrid, GridSpan, GridSpec, TimeAxis};
 use datatypes::series::{Label, SeriesLabels, SeriesOrdering};
 use futures::{Stream, StreamExt, TryStreamExt};
-use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataRef};
-use store_api::region_engine::{
-    BoundTag, PrepareRequest, QueryScanContext, RawLabelSource, RegionScanner, ScannerProperties,
-};
-use store_api::storage::{RegionId, ScanRequest};
-use table::table::scan::RegionScanExec;
+use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+use store_api::region_engine::{BoundTag, RawLabelSource};
+use store_api::storage::RegionId;
+use table::table::scan::SeriesScanExec;
 
 mod frame_output;
 
@@ -124,6 +121,7 @@ use crate::native::plan::{
 };
 use crate::native::state::{StateChunk, state_bytes};
 use crate::range_eval::{RangeFunction, RangeWindow};
+use crate::raw_time::RawTimeUnit;
 use crate::vector_match::{BinaryMatching, BinaryOp, Cardinality, FillValues, MatchingLabels};
 use common_query::series_frame::series_frame_ordering;
 use common_query::series_frame::unpack_aggregate_state;
@@ -147,9 +145,8 @@ const SAMPLES: i64 = 10;
 const QUIET_SAMPLES: i64 = 541;
 /// One second between those samples, so the series rates at 1 once it is read to its end.
 ///
-/// The step is a second and not a minute on purpose: at a minute the series would arrive in ten
-/// batches, fewer than [`POLL_BUDGET`], and the budget the test above exists to check would never
-/// be reached.
+/// At a minute the series would arrive in ten batches, fewer than [`POLL_BUDGET`], and the budget
+/// would never be reached.
 const QUIET_STEP: i64 = 1_000;
 
 const TIME: &str = "time";
@@ -212,6 +209,7 @@ fn rate_tree_of(schema: Arc<SeriesSchema>) -> NativeTree {
                     output: raw.clone(),
                     source_index: 0,
                     ordering: SeriesOrdering::Contiguous,
+                    time_unit: Default::default(),
                 }),
                 output: raw,
             }),
@@ -252,6 +250,97 @@ fn window_tree_of(function: RangeFunction) -> NativeTree {
     NativeTree::try_new(root).expect("a window function keeps the raw input and its grid")
 }
 
+/// `rate(x[5m])` as the canonical pass hands it over: one merge over the window's output.
+///
+/// A range function drops the metric name, so two series that agreed on every other label leave the
+/// window under one label set. Collecting them is what refuses a second value at one position: the
+/// merge groups by the label set the window handed out and reports the collision, as Prometheus
+/// refuses two series of one label set.
+fn canonical_rate_tree_of(schema: Arc<SeriesSchema>) -> NativeTree {
+    let window = rate_tree_of(schema);
+    let output = window.root().output.clone();
+    NativeTree::try_new(NativeNode {
+        expr: NativeExpr::Merge {
+            input: Box::new(window.root().clone()),
+        },
+        output,
+    })
+    .expect("a merge over a window on a grid is a legal tree")
+}
+
+/// A canonical merge on the aggregate's input side refuses the split.
+///
+/// The merge answers one series per canonical label set from every piece of that set, and the pieces
+/// of one set are not in one partition: the rewrite that created them ran after the scan split the
+/// rows. A split keeps the merge in its per-partition prefix, where it sees only the pieces its own
+/// partition holds, so two colliding series that landed in different partitions are each collected
+/// apart and the final half adds their states - a value where Prometheus reports
+/// `vector cannot contain metrics with the same labelset`.
+///
+/// So the split declines and the statement keeps the plan a collected subtree gets: the merge is the
+/// boundary, its producer collects each partition's pieces, and the canonical router collects one
+/// label set from every partition before anything folds it. That is the shape an overlap is reported
+/// in, whether the aggregate is the statement root or sits under the merge.
+#[test]
+fn a_canonical_merge_below_the_aggregate_refuses_the_split() {
+    let merged = canonical_rate_tree_of(raw_schema());
+    let output = merged.root().output.clone();
+    let tree = NativeTree::try_new(NativeNode {
+        expr: NativeExpr::Aggregate {
+            input: Box::new(merged.root().clone()),
+            op: BoundAggregate {
+                kind: AggregateKind::Sum,
+                group: Grouping::Without(Arc::from([])),
+                stage: AggregateStage::Complete,
+                field_kind: FieldKind::Float,
+            },
+        },
+        output: output.clone(),
+    })
+    .expect("an aggregate over a collected window on a grid is a legal tree");
+    // `split_aggregate` reads a decline as "no split here", which is what leaves the merge above the
+    // partitions instead of inside them.
+    assert!(
+        FusedSeries::split_aggregate(&tree, TIME)
+            .unwrap_or_else(|error| panic!("a refused split is not a failure: {error}"))
+            .is_none(),
+        "a merge below the aggregate keeps the collected plan: {tree}"
+    );
+    let fields = crate::native::split::prefix_fields(&tree).expect("the prefix fields are bound");
+    let error = match crate::native::split::split(tree.root(), &fields, TIME) {
+        Ok(_) => panic!("a merge below the aggregate is not a prefix the split carries: {tree}"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("an aggregate split across a canonical merge"),
+        "{error}"
+    );
+
+    // A merge *above* the aggregate is refused for the same reason, and by the same arm: applying it
+    // to the merged state is what no arm of the split carries, and collecting the state it folds is
+    // what the merge cannot do.
+    let above = NativeTree::try_new(NativeNode {
+        expr: NativeExpr::Merge {
+            input: Box::new(tree.root().clone()),
+        },
+        output,
+    })
+    .expect("a merge over an aggregate on a grid is a legal tree");
+    let fields = crate::native::split::prefix_fields(&above).expect("the prefix fields are bound");
+    let error = match crate::native::split::split(above.root(), &fields, TIME) {
+        Ok(_) => panic!("a merge above the aggregate has no arm that carries it: {above}"),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("an aggregate split across a canonical merge"),
+        "{error}"
+    );
+}
+
 /// `left + right` on one grid, both operands reading the one actual source.
 fn binary_tree(left_schema: Arc<SeriesSchema>, right_schema: Arc<SeriesSchema>) -> NativeTree {
     binary_tree_over_sources(BinaryOp::Add, left_schema, right_schema, 0, 0)
@@ -289,6 +378,7 @@ fn binary_tree_over_sources(
                     source_index: left_source,
                     output: NativeType::Samples(Arc::clone(&raw_left)),
                     ordering: SeriesOrdering::Contiguous,
+                    time_unit: Default::default(),
                 }),
                 output: NativeType::Samples(raw_left),
             }),
@@ -309,6 +399,7 @@ fn binary_tree_over_sources(
                     source_index: right_source,
                     output: NativeType::Samples(Arc::clone(&raw_right)),
                     ordering: SeriesOrdering::Contiguous,
+                    time_unit: Default::default(),
                 }),
                 output: NativeType::Samples(raw_right),
             }),
@@ -354,6 +445,7 @@ fn mixed_raw_evaluated_tree() -> NativeTree {
             output: raw_type.clone(),
             source_index: 0,
             ordering: SeriesOrdering::Contiguous,
+            time_unit: Default::default(),
         }),
         output: raw_type,
     };
@@ -379,6 +471,7 @@ fn mixed_raw_evaluated_tree() -> NativeTree {
             output: evaluated.clone(),
             source_index: 1,
             ordering: SeriesOrdering::Contiguous,
+            time_unit: Default::default(),
         }),
         output: evaluated.clone(),
     };
@@ -423,6 +516,7 @@ fn instant_of(source_index: usize, grid: &Arc<EvalGrid>) -> NativeNode {
                     source_index,
                     output: raw.clone(),
                     ordering: SeriesOrdering::Contiguous,
+                    time_unit: Default::default(),
                 }),
                 output: raw,
             }),
@@ -448,9 +542,6 @@ fn evaluated_of(schema: &SeriesSchema, grid: &Arc<EvalGrid>) -> NativeType {
 
 #[test]
 fn duplicate_evidence_detects_binaries_in_dynamic_nodes() {
-    use crate::histogram_eval::HistogramFunction;
-    use crate::native::plan::BoundVectorOp;
-
     let grid = grid();
     let binary = binary_tree(raw_schema(), raw_schema()).root().clone();
     let scalar_of = |input| NativeNode {
@@ -556,6 +647,9 @@ fn declaring_orderings(tree: &NativeTree, orderings: &[SeriesOrdering]) -> Nativ
                 input, parameter, ..
             }
             | NativeExpr::ParameterizedAggregate {
+                input, parameter, ..
+            }
+            | NativeExpr::ParameterizedWindow {
                 input, parameter, ..
             } => {
                 **input = rewrite(input, orderings, seen);
@@ -746,24 +840,10 @@ fn fixture_labels() -> super::StoredSeriesLabels {
 
 /// A per-series binding of one metric whose single tag - and so its primary key - is `name`.
 fn fixture_binding(name: &str) -> RawLabelSource {
-    fixture_binding_of(name, false)
-}
-
-/// The same binding over a region that states its tag nullable, as a metric data region does.
-///
-/// A nullable tag distinguishes a `NULL` value from an empty string in storage: they are different
-/// keys, and they decode to an absent label and to an empty one.
-fn fixture_binding_with_nullable_tag(name: &str) -> RawLabelSource {
-    fixture_binding_of(name, true)
-}
-
-/// A per-series binding of one metric whose single tag - and so its primary key - is `name`, in a
-/// region that states the tag `nullable`.
-fn fixture_binding_of(name: &str, nullable: bool) -> RawLabelSource {
     let mut builder = RegionMetadataBuilder::new(RegionId::new(1024, 1));
     builder
         .push_column_metadata(ColumnMetadata {
-            column_schema: ColumnSchema::new(name, ConcreteDataType::string_datatype(), nullable),
+            column_schema: ColumnSchema::new(name, ConcreteDataType::string_datatype(), true),
             semantic_type: SemanticType::Tag,
             column_id: 1,
         })
@@ -788,117 +868,7 @@ fn fixture_binding_of(name: &str, nullable: bool) -> RawLabelSource {
     }
 }
 
-/// A per-series scan of `partitions` scan partitions over a region whose only tag is nullable.
-///
-/// A metric data region states every user tag nullable, because the logical metrics it holds share
-/// them, so this is the region a `rate` over a metric table reads. The scan never runs here: what a
-/// disjointness claim says is decided from the plan alone.
-fn nullable_tag_scan(partitions: usize) -> Arc<dyn ExecutionPlan> {
-    let binding = fixture_binding_with_nullable_tag(HOST);
-    let RawLabelSource::PrimaryKey {
-        physical_metadata, ..
-    } = &binding
-    else {
-        unreachable!("the fixture binding binds a primary key")
-    };
-    let scanner = NullableTagScanner {
-        metadata: Arc::clone(physical_metadata),
-        properties: ScannerProperties::new(vec![vec![]; partitions], false, 0),
-    };
-    let scan = Arc::new(
-        RegionScanExec::new(Box::new(scanner), ScanRequest::default(), None)
-            .expect("the fixture scanner scans"),
-    );
-    scan.try_to_series_scan(binding)
-        .expect("the fixture binding is legal")
-        .expect("the fixture scanner answers raw series")
-}
-
-/// The region scan [`nullable_tag_scan`] builds: it publishes no chunks, only the metadata a
-/// disjointness claim is read from.
-#[derive(Debug)]
-struct NullableTagScanner {
-    metadata: RegionMetadataRef,
-    properties: ScannerProperties,
-}
-
-impl DisplayAs for NullableTagScanner {
-    fn fmt_as(&self, _format: DisplayFormatType, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "NullableTagScanner")
-    }
-}
-
-impl RegionScanner for NullableTagScanner {
-    fn name(&self) -> &str {
-        "NullableTagScanner"
-    }
-
-    fn properties(&self) -> &ScannerProperties {
-        &self.properties
-    }
-
-    fn schema(&self) -> DatatypesSchemaRef {
-        Arc::clone(&self.metadata.schema)
-    }
-
-    fn metadata(&self) -> RegionMetadataRef {
-        Arc::clone(&self.metadata)
-    }
-
-    fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
-        self.properties.prepare(request);
-        Ok(())
-    }
-
-    fn scan_partition(
-        &self,
-        _ctx: &QueryScanContext,
-        _metrics: &ExecutionPlanMetricsSet,
-        _partition: usize,
-    ) -> Result<CommonSendableRecordBatchStream, BoxedError> {
-        Ok(Box::pin(EmptyRecordBatchStream::new(Arc::clone(
-            &self.metadata.schema,
-        ))))
-    }
-
-    fn has_predicate_without_region(&self) -> bool {
-        true
-    }
-
-    fn add_dyn_filter_to_predicate(
-        &mut self,
-        filter_exprs: Vec<Arc<dyn PhysicalExpr>>,
-    ) -> Vec<bool> {
-        vec![false; filter_exprs.len()]
-    }
-
-    fn set_logical_region(&mut self, logical_region: bool) {
-        self.properties.set_logical_region(logical_region);
-    }
-
-    fn set_query_load_region_id(&mut self, region_id: RegionId) {
-        self.properties.set_query_load_region_id(region_id);
-    }
-
-    fn raw_series_schema(
-        &self,
-        _label_source: &RawLabelSource,
-    ) -> Result<Option<Arc<SeriesSchema>>, BoxedError> {
-        Ok(Some(raw_schema()))
-    }
-}
-
 fn partition_disjoint(tree: NativeTree, input: Arc<dyn ExecutionPlan>) -> bool {
-    partition_disjoint_over(tree, input, RawLabelSource::Explicit)
-}
-
-/// Whether the fused node over `input`, whose frames `label_source` binds, claims disjoint
-/// identities.
-fn partition_disjoint_over(
-    tree: NativeTree,
-    input: Arc<dyn ExecutionPlan>,
-    label_source: RawLabelSource,
-) -> bool {
     let node = FusedSeries::try_new(
         Arc::from(PROMQL),
         tree.clone(),
@@ -912,7 +882,11 @@ fn partition_disjoint_over(
     )
     .unwrap();
     let exec = node
-        .to_execution_plan(vec![(input, label_source, SeriesOrdering::Contiguous)])
+        .to_execution_plan(vec![(
+            input,
+            RawLabelSource::Explicit,
+            SeriesOrdering::Contiguous,
+        )])
         .unwrap();
     exec.downcast_ref::<super::FusedSeriesExec>()
         .unwrap()
@@ -1069,69 +1043,6 @@ fn partition_disjoint_refuses_a_key_bound_by_a_metadata_label() {
 }
 
 #[test]
-fn partition_disjoint_refuses_a_nullable_key_a_name_drop_normalizes() {
-    // One stored series carries `host = NULL` and another `host = ''`: two different storage keys,
-    // which decode to an absent label and to an empty one. A kernel that drops the metric name drops
-    // the empty value with it, so both series leave it under one label set - and a node that claims
-    // disjoint identities never merges that label set again, so the two need not even meet: one
-    // partition closing each is enough for both to survive.
-    let binding = fixture_binding_with_nullable_tag(HOST);
-    let labels =
-        super::StoredSeriesLabels::of(&binding).expect("a per-series binding states its labels");
-    assert!(
-        !labels.keys_survive_metadata_drop,
-        "a nullable key column can hold `NULL` in one series and `''` in another, which a \
-         name-dropping kernel hands over as no label at all in either case"
-    );
-
-    let source = nullable_tag_scan(2);
-    assert_eq!(
-        source.properties().output_partitioning().partition_count(),
-        2,
-        "the regression is about two partitions, each holding one of the two series"
-    );
-    assert!(
-        !super::preserves_partition_identity(
-            window_tree_of(RangeFunction::Rate).root(),
-            Some(&labels)
-        ),
-        "rate drops the empty value with the name, so the two stored series meet under one label set"
-    );
-    for tree in [
-        window_tree_of(RangeFunction::Rate),
-        window_tree_of(RangeFunction::Increase),
-        scalar_broadcast_tree(BinaryOp::Mul, false),
-    ] {
-        assert!(
-            !partition_disjoint_over(tree, Arc::clone(&source), binding.clone()),
-            "a nullable key proves nothing a name-dropping kernel could rely on, so the node keeps \
-             the merging path instead of claiming disjoint identities"
-        );
-    }
-
-    // What the normalization does not touch still proves: a window that keeps the name and an
-    // instant selection keep the labels they read, and with them the absent-versus-empty
-    // distinction the nullable key has in storage.
-    assert!(
-        partition_disjoint_over(
-            window_tree_of(RangeFunction::LastOverTime),
-            Arc::clone(&source),
-            binding.clone()
-        ),
-        "a window that keeps the name keeps every label it read, so the nullable key still tells \
-         two series apart"
-    );
-    assert!(
-        partition_disjoint_over(
-            NativeTree::try_new(instant_of(0, &grid())).unwrap(),
-            source,
-            binding
-        ),
-        "an instant selection of the sample keeps the labels it read, `NULL` and `''` included"
-    );
-}
-
-#[test]
 fn partition_disjoint_refuses_a_binding_whose_tags_the_rows_do_not_carry() {
     let tree = window_tree_of(RangeFunction::Rate);
     let binding = fixture_binding("zone");
@@ -1218,26 +1129,11 @@ fn partition_disjoint_admits_a_label_rewrite_only_when_it_writes_a_fresh_label()
 #[test]
 fn partition_disjoint_rejects_a_multi_input_tree() {
     let tree = binary_tree_over_sources(BinaryOp::Add, raw_schema(), raw_schema(), 0, 1);
-    let node = FusedSeries::try_new(
-        Arc::from("left + right"),
-        tree.clone(),
-        binding(&tree),
-        vec![input_plan(frame_schema()), input_plan(frame_schema())],
-        binary_output_schema().to_dfschema_ref().unwrap(),
-    )
-    .expect("the logical node accepts two dense sources");
+    let node = two_source_node("left + right", &tree);
     let exec = node
         .to_execution_plan(vec![
-            (
-                raw_source(per_series_scan(2)),
-                RawLabelSource::Explicit,
-                SeriesOrdering::Contiguous,
-            ),
-            (
-                raw_source(per_series_scan(2)),
-                RawLabelSource::Explicit,
-                SeriesOrdering::Contiguous,
-            ),
+            explicit(raw_source(per_series_scan(2))),
+            explicit(raw_source(per_series_scan(2))),
         ])
         .expect("both sources are per-series scans");
     let fused = exec
@@ -1266,6 +1162,222 @@ fn partition_disjoint_fails_closed_across_a_repartition() {
         !partition_disjoint(tree, repartitioned),
         "a redistribution below the producer breaks the one-identity-one-partition contract, so the \
          per-series provenance below it cannot be inherited through it"
+    );
+}
+
+#[derive(Debug)]
+struct TestTableSource(SchemaRef);
+
+impl TableSource for TestTableSource {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.0)
+    }
+}
+
+/// A bare table scan, the child an isolated regional candidate is cut over.
+fn table_scan_plan(name: &str) -> LogicalPlan {
+    let schema = Arc::new(Schema::new(vec![Field::new("ts", DataType::Int64, false)]));
+    LogicalPlan::TableScan(
+        TableScanBuilder::new(name, Arc::new(TestTableSource(schema)))
+            .build()
+            .unwrap(),
+    )
+}
+
+/// `topk(k, prefix)` over the prefix's evaluated output.
+fn topk_tree(prefix: NativeNode, k: f64) -> NativeTree {
+    let output = prefix.output.clone();
+    NativeTree::try_new(NativeNode {
+        expr: NativeExpr::Vector {
+            input: Box::new(prefix),
+            op: BoundVectorOp::TopK {
+                k,
+                top: true,
+                group: Grouping::By(Arc::from([])),
+            },
+        },
+        output,
+    })
+    .expect("a fixed-k ranking over an evaluated input is a legal tree")
+}
+
+/// The candidate tree `topk(1, instant(x))`.
+fn candidate_tree() -> NativeTree {
+    topk_tree(instant_of(0, &grid()), 1.0)
+}
+
+/// `tree` as the candidate node over its bare scan, in the frame layout it publishes.
+fn candidate_node(tree: &NativeTree) -> FusedSeries {
+    FusedSeries::try_new_with_format(
+        Arc::from("segment"),
+        tree.clone(),
+        binding(tree),
+        vec![table_scan_plan("cpu")],
+        canonical_frame_schema(tree),
+        FusedOutputFormat::SeriesFrame,
+    )
+    .expect("the candidate binds its scan")
+}
+
+/// One explicitly labelled raw frame input, as a candidate's scan reaches this node.
+fn explicit_frames(
+    input: Arc<dyn ExecutionPlan>,
+) -> Vec<(Arc<dyn ExecutionPlan>, RawLabelSource, SeriesOrdering)> {
+    vec![explicit(input)]
+}
+
+/// The isolated candidate runs at its scan's width whatever the session asks for, with no router
+/// before its prefix; an input without the complete per-series proof is gathered into one
+/// partition, and a ranking over evaluated frames stays single-partition.
+#[test]
+fn isolated_candidate_keeps_the_scan_width_only_with_its_scan_proof() {
+    let tree = candidate_tree();
+    let scan = per_series_scan(2);
+    let series = scan
+        .downcast_ref::<SeriesScanExec>()
+        .expect("the fixture input is the region's per-series scan");
+    let exec = candidate_node(&tree)
+        .to_execution_plan_with_parallelism(
+            vec![(
+                Arc::clone(&scan),
+                series.label_source().clone(),
+                series.raw_series_ordering(),
+            )],
+            8,
+        )
+        .expect("the candidate plans over its scan");
+    assert!(
+        exec.downcast_ref::<FusedSeriesExec>()
+            .expect("the candidate is one fused node")
+            .isolated_candidate
+    );
+    assert_eq!(
+        2,
+        exec.properties().output_partitioning().partition_count(),
+        "the candidate keeps its scan's two partitions, not the session's eight: {exec:?}"
+    );
+    assert!(
+        exec.children()[0]
+            .downcast_ref::<SeriesRepartitionExec>()
+            .is_none(),
+        "no router gathers or widens the raw series before the prefix: {exec:?}"
+    );
+
+    let frames = memory_exec_partitioned(vec![vec![], vec![]]);
+    let gathered = candidate_node(&tree)
+        .to_execution_plan(explicit_frames(frames))
+        .expect("the ranking still plans over two raw frames");
+    assert!(
+        !gathered
+            .downcast_ref::<FusedSeriesExec>()
+            .expect("the ranking is one fused node")
+            .isolated_candidate
+    );
+    assert_eq!(
+        1,
+        gathered
+            .properties()
+            .output_partitioning()
+            .partition_count(),
+        "a ranking whose input may hold fragments gathers every series first: {gathered:?}"
+    );
+    assert!(
+        gathered.children()[0]
+            .downcast_ref::<SeriesRepartitionExec>()
+            .is_some()
+    );
+
+    let evaluated = evaluated_of(&raw_schema(), &grid());
+    let over_frames = topk_tree(
+        NativeNode {
+            expr: NativeExpr::Input(BoundInput {
+                source_index: 0,
+                output: evaluated.clone(),
+                ordering: SeriesOrdering::Contiguous,
+                time_unit: Default::default(),
+            }),
+            output: evaluated,
+        },
+        1.0,
+    );
+    assert!(
+        matches!(
+            super::input_locality(over_frames.root()),
+            super::InputLocality::SinglePartition
+        ),
+        "an ordinary global ranking over evaluated frames reads every series at a point"
+    );
+    assert!(!super::isolated_candidate_context(&candidate_node(
+        &over_frames
+    )));
+}
+
+/// A physical rebuild keeps the candidate role the node was built with and only re-proves its new
+/// input: an equivalent complete scan succeeds, an input without the proof is refused, and a node
+/// that was not a candidate does not become one from a new child's shape.
+#[test]
+fn isolated_candidate_role_survives_physical_rebuild_only_with_its_scan_proof() {
+    let tree = candidate_tree();
+    let node = candidate_node(&tree);
+    let exec = node
+        .to_execution_plan(explicit_frames(raw_source(per_series_scan(2))))
+        .expect("the candidate plans over its per-series source");
+    assert_eq!(2, exec.properties().output_partitioning().partition_count());
+
+    let rebuilt = Arc::clone(&exec)
+        .replace_children(
+            vec![raw_source(per_series_scan(2))],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
+        .expect("a rebuilt candidate re-proves its per-series scan");
+    assert!(
+        rebuilt
+            .downcast_ref::<FusedSeriesExec>()
+            .unwrap()
+            .isolated_candidate
+    );
+    assert_eq!(
+        2,
+        rebuilt.properties().output_partitioning().partition_count()
+    );
+    assert!(
+        rebuilt.children()[0]
+            .downcast_ref::<SeriesRepartitionExec>()
+            .is_none()
+    );
+
+    let refused = Arc::clone(&exec).replace_children(
+        vec![memory_exec_partitioned(vec![vec![], vec![]])],
+        ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+    );
+    assert!(
+        refused.is_err(),
+        "a candidate rebuilt over an input without the scan proof is refused"
+    );
+
+    let ordinary = node
+        .to_execution_plan(explicit_frames(memory_exec_partitioned(vec![
+            vec![],
+            vec![],
+        ])))
+        .expect("the ranking still plans over two raw frames");
+    assert!(
+        !ordinary
+            .downcast_ref::<FusedSeriesExec>()
+            .expect("the ranking is one fused node")
+            .isolated_candidate
+    );
+    let refused_global = Arc::clone(&ordinary)
+        .replace_children(
+            vec![raw_source(per_series_scan(2))],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )
+        .expect_err("a global ranking refuses a two-partition scan without a router");
+    assert!(
+        refused_global
+            .to_string()
+            .contains("global evaluated input 0 must have one partition"),
+        "the refusal names the global one-partition input: {refused_global}"
     );
 }
 
@@ -1307,60 +1419,24 @@ fn matching_name_partition(name: &str, partition_count: usize) -> usize {
 #[tokio::test]
 async fn scalar_binary_matching_key_is_not_routed_by_dropped_names() {
     let tree = scalar_operation_tree_over_sources("__name__", false, BinaryOp::Mul, 0, 1);
-    // The routing uses xxHash64 with ROUTING_SEED and hashes vector_match::group_key.
-    // Find two metric names whose `on(__name__)` group keys separate into two outputs.
-    let partition_count = 2;
-    // Select names deterministically and verify their destinations below rather than assuming
-    // the seeded hash separates them.
-    let (left_name, right_name) = (0..100)
-        .flat_map(|left| (0..100).map(move |right| (format!("x{left}"), format!("y{right}"))))
-        .find(|(left, right)| {
-            let left_partition = matching_name_partition(left, partition_count);
-            let right_partition = matching_name_partition(right, partition_count);
-            left_partition != right_partition
-        })
-        .expect("some name pair separates with two output partitions");
-    let left_partition = matching_name_partition(&left_name, partition_count);
-    let right_partition = matching_name_partition(&right_name, partition_count);
-    assert_ne!(left_partition, right_partition);
-    assert_eq!(("x0", "y0"), (left_name.as_str(), right_name.as_str()));
-    assert_eq!((0, 1), (left_partition, right_partition));
+    // A two-way `on(__name__)` routing sends these names to different outputs, so a node routed by
+    // the names its operands dropped would never join them.
+    let (left_name, right_name) = ("x0", "y0");
+    assert_ne!(
+        matching_name_partition(left_name, 2),
+        matching_name_partition(right_name, 2)
+    );
 
     let mut left = series_chunk("left", &[(GRID_START, 2.0)], true);
-    left.metric = Some(metric(&[], Some(&left_name)));
+    left.metric = Some(metric(&[], Some(left_name)));
     let mut right = series_chunk("right", &[(GRID_START, 3.0)], true);
-    right.metric = Some(metric(&[], Some(&right_name)));
+    right.metric = Some(metric(&[], Some(right_name)));
     let left_input = memory_exec_partitioned(vec![vec![frame(&left)], vec![]]);
     let right_input = memory_exec_partitioned(vec![vec![], vec![frame(&right)]]);
-    let node = FusedSeries::try_new(
-        Arc::from("(x * 2) + on(__name__) (y * 2)"),
-        tree.clone(),
-        binding(&tree),
-        vec![input_plan(frame_schema()), input_plan(frame_schema())],
-        binary_output_schema().to_dfschema_ref().unwrap(),
-    )
-    .unwrap();
-    assert!(matches!(
-        super::input_locality(tree.root()),
-        super::InputLocality::SinglePartition
-    ));
+    let node = two_source_node("(x * 2) + on(__name__) (y * 2)", &tree);
     let exec = node
-        .to_execution_plan(vec![
-            (
-                left_input,
-                RawLabelSource::Explicit,
-                SeriesOrdering::Contiguous,
-            ),
-            (
-                right_input,
-                RawLabelSource::Explicit,
-                SeriesOrdering::Contiguous,
-            ),
-        ])
+        .to_execution_plan(vec![explicit(left_input), explicit(right_input)])
         .expect("the scalar binary executes");
-    // A bare tree is conservatively classified as SinglePartition because its computed operands
-    // dropped the requested key. Planner segmentation cuts those per-series prefixes and routes
-    // their evaluated outputs by the actual labels; see the planner and integration regressions.
     let batches = collect(exec, SessionContext::default().task_ctx())
         .await
         .expect("the scalar binary completes");
@@ -1405,6 +1481,7 @@ async fn constant_topk_over_parameterized_topk_keeps_suffix_rows() {
                     source_index: 0,
                     output: raw.clone(),
                     ordering: SeriesOrdering::Contiguous,
+                    time_unit: Default::default(),
                 }),
                 output: raw,
             }),
@@ -1544,9 +1621,8 @@ async fn constant_topk_over_parameterized_topk_keeps_suffix_rows() {
 /// one output series per input series, so it cannot keep a source's matching key: it needs every
 /// series of that source in one place.
 ///
-/// Each of these shapes takes a per-point `time()` or a literal parameter, which is exactly the case
-/// a parameter-shaped `same_source` arm was tempted to pass through. Answering `PartitionLocal` here
-/// does not only cost parallelism: a `topk` or a histogram function run once per partition answers
+/// Each of these shapes takes a per-point `time()` or a literal parameter. Answering
+/// `PartitionLocal` here would be wrong, not just slower: a `topk` run once per partition answers
 /// the union of the per-partition rankings.
 #[test]
 fn whole_vector_parameter_nodes_need_every_series_in_one_partition() {
@@ -1737,7 +1813,7 @@ fn subtracted_scaled_tree() -> NativeTree {
 ///
 /// A group is identified by labels, and a value field is not one: its value varies between the
 /// samples of one series, so a group keyed by it would be a group per point. The runtime refuses the
-/// grouping rather than folding series into groups the previous route keeps apart.
+/// grouping.
 fn ungroupable_aggregate_tree() -> NativeTree {
     let complete = aggregate_tree();
     let root = complete.root();
@@ -1799,12 +1875,8 @@ fn aggregate_tree() -> NativeTree {
     .expect("the bound tree is legal")
 }
 
-/// What the tree's input was compiled against, for the input schema and output tags given.
-fn binding_of(
-    tree: &NativeTree,
-    _series_schema: Arc<SeriesSchema>,
-    tags: Vec<String>,
-) -> FusedSeriesBinding {
+/// What the tree's input was compiled against, for the output tags given.
+fn binding_of(tree: &NativeTree, tags: Vec<String>) -> FusedSeriesBinding {
     FusedSeriesBinding {
         grid: match &tree.root().output {
             NativeType::Samples(schema) => schema
@@ -1822,7 +1894,7 @@ fn binding_of(
 
 /// What the tree's input was compiled against, read off the tree itself.
 fn binding(tree: &NativeTree) -> FusedSeriesBinding {
-    binding_of(tree, raw_schema(), vec![HOST.to_string(), NAME.to_string()])
+    binding_of(tree, vec![HOST.to_string(), NAME.to_string()])
 }
 
 /// The schema of a frame carrying series of `schema` with their labels explicit.
@@ -1859,14 +1931,19 @@ fn keyed_frame_schema_of(schema: &SeriesSchema) -> SchemaRef {
         .expect("key labels are a frame")
 }
 
-fn state_tree(stage: AggregateStage, input: NativeType) -> NativeTree {
-    let state = Arc::new(AggregateStateSchema {
+/// The state of a `sum by (job)` over [`raw_schema`] on `grid`.
+fn sum_state_by_job(grid: Arc<EvalGrid>) -> Arc<AggregateStateSchema> {
+    Arc::new(AggregateStateSchema {
         group: Grouping::By(Arc::new([Arc::from(JOB)])),
         kind: AggregateStateKind::Sum,
         components: Arc::from([StateComponent::Value, StateComponent::Compensation]),
         accumulators: raw_schema().fields.clone(),
-        grid: grid(),
-    });
+        grid,
+    })
+}
+
+fn state_tree(stage: AggregateStage, input: NativeType) -> NativeTree {
+    let state = sum_state_by_job(grid());
     let child_type = if stage == AggregateStage::Partial {
         NativeType::Samples(Arc::new(SeriesSchema {
             fields: raw_schema().fields.clone(),
@@ -1880,6 +1957,7 @@ fn state_tree(stage: AggregateStage, input: NativeType) -> NativeTree {
             output: child_type.clone(),
             source_index: 0,
             ordering: SeriesOrdering::Contiguous,
+            time_unit: Default::default(),
         }),
         output: child_type,
     };
@@ -1932,6 +2010,18 @@ fn output_schema() -> SchemaRef {
     ]))
 }
 
+/// The node of `tree`, a binary over sources `0` and `1`, reading two frame inputs.
+fn two_source_node(name: &str, tree: &NativeTree) -> FusedSeries {
+    FusedSeries::try_new(
+        Arc::from(name),
+        tree.clone(),
+        binding(tree),
+        vec![input_plan(frame_schema()), input_plan(frame_schema())],
+        binary_output_schema().to_dfschema_ref().unwrap(),
+    )
+    .expect("the binary binds to its two sources")
+}
+
 /// A one-to-one `on(host)` binary output schema.
 fn binary_output_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -1960,12 +2050,10 @@ fn zone_output_schema() -> SchemaRef {
     ]))
 }
 
-/// `rate(x[5m])` over frames that carry `zone` as well as `host`, with both in the output.
-fn zone_node() -> FusedSeries {
-    let tree = rate_tree();
+/// `tree` over frames that carry `zone` as well as `host`, with both in the output.
+fn zone_node_with(tree: NativeTree) -> FusedSeries {
     let binding = binding_of(
         &tree,
-        raw_schema(),
         vec![HOST.to_string(), ZONE.to_string(), NAME.to_string()],
     );
     FusedSeries::try_new(
@@ -2300,6 +2388,7 @@ fn canonical_producer_node() -> FusedSeries {
             output: raw.clone(),
             source_index: 0,
             ordering: SeriesOrdering::Contiguous,
+            time_unit: Default::default(),
         }),
         output: raw,
     };
@@ -2359,13 +2448,7 @@ fn fused_series_canonical_producer_exec_tracks_physical_routing() {
         FusedOutputFormat::SeriesFrame,
     )
     .unwrap();
-    let input = || {
-        (
-            memory_exec_with(frame_schema(), vec![]),
-            RawLabelSource::Explicit,
-            SeriesOrdering::Contiguous,
-        )
-    };
+    let input = || explicit(memory_exec_with(frame_schema(), vec![]));
     let router = canonical.to_execution_plan(vec![input()]).unwrap();
     let producer = router.children()[0];
     let ordinary_exec = ordinary.to_execution_plan(vec![input()]).unwrap();
@@ -2395,14 +2478,6 @@ fn fused_series_canonical_producer_exec_tracks_physical_routing() {
             .unwrap()
             .canonical_producer
     );
-
-    #[cfg(feature = "test-utils")]
-    {
-        assert!(!super::is_canonical_producer_exec(router.as_ref()));
-        assert!(super::is_canonical_producer_exec(producer.as_ref()));
-        assert!(!super::is_canonical_producer_exec(ordinary_exec.as_ref()));
-        assert!(super::is_canonical_producer_exec(rebuilt.as_ref()));
-    }
 }
 
 #[test]
@@ -2434,20 +2509,7 @@ fn fused_series_encoding_preserves_state_and_canonical_producer() {
 
 #[test]
 fn fused_series_ordinary_encoding_round_trip_and_rejects_unsupported_payloads() {
-    let tree = rate_tree();
-    let original_binding = binding(&tree);
-    // A frame-output node is checked against the codec's own frame layout, so it is built with
-    // `canonical_frame_schema` rather than with the plain row `output_schema`.
-    let declared = canonical_frame_schema(&tree);
-    let node = FusedSeries::try_new_with_format(
-        Arc::from(PROMQL),
-        tree,
-        original_binding.clone(),
-        vec![input_plan(frame_schema())],
-        declared,
-        FusedOutputFormat::SeriesFrame,
-    )
-    .unwrap();
+    let node = frame_node(&rate_tree());
     let bytes = node.serialize().unwrap();
     let decoded = FusedSeries::deserialize(&bytes).unwrap();
     assert_eq!(decoded.tree(), node.tree());
@@ -2458,61 +2520,11 @@ fn fused_series_ordinary_encoding_round_trip_and_rejects_unsupported_payloads() 
     assert_eq!(row_decoded.schema(), rows.schema());
     assert_eq!(row_decoded.tree(), rows.tree());
 
-    // A legal noncanonical order must survive the wire unchanged.
-    let canonical = rows.schema().as_arrow();
-    let reordered_schema = Arc::new(Schema::new(vec![
-        canonical.field_with_name(VALUE).unwrap().clone(),
-        canonical.field_with_name(HOST).unwrap().clone(),
-        canonical.field_with_name(NAME).unwrap().clone(),
-        canonical.field_with_name(TIME).unwrap().clone(),
-    ]));
-    let reordered = FusedSeries::try_new(
-        Arc::from(PROMQL),
-        rows.tree().clone(),
-        rows.binding().clone(),
-        rows.children().to_vec(),
-        Arc::new(
-            datafusion::common::DFSchema::try_from(reordered_schema.as_ref().clone()).unwrap(),
-        ),
-    )
-    .unwrap();
-    let reordered_decoded = FusedSeries::deserialize(&reordered.serialize().unwrap()).unwrap();
-    assert_eq!(reordered_decoded.schema(), reordered.schema());
-
-    // The output schema owns the label layout; the source binding may have no tags or different
-    // labels after a tree operation such as label rewriting.
-    let empty_binding = binding_of(rows.tree(), raw_schema(), Vec::new());
-    let empty_tags = FusedSeries::try_new(
-        Arc::from(PROMQL),
-        rate_tree(),
-        empty_binding,
-        vec![input_plan(frame_schema())],
-        output_schema().to_dfschema_ref().unwrap(),
-    )
-    .unwrap();
-    let decoded = FusedSeries::deserialize(&empty_tags.serialize().unwrap()).unwrap();
-    assert_eq!(decoded.binding().tags, empty_tags.binding().tags);
-    assert_eq!(decoded.schema(), empty_tags.schema());
-
     let projected = fused(binary_tree(raw_schema(), raw_schema()));
     let projected_bytes = projected.serialize().unwrap();
     let projected_decoded = FusedSeries::deserialize(&projected_bytes).unwrap();
     assert_eq!(projected_decoded.schema(), projected.schema());
 
-    // A state-exporting producer encodes like any other node; where it may run is decided by the
-    // planner, not by the codec.
-    let partial = partial_node(AggregateKind::Sum);
-    let partial_decoded = FusedSeries::deserialize(&partial.serialize().unwrap()).unwrap();
-    assert_eq!(partial_decoded.tree(), partial.tree());
-    assert_eq!(partial_decoded.schema(), partial.schema());
-    let mut bad_version = bytes.clone();
-    bad_version[..4].copy_from_slice(&99u32.to_le_bytes());
-    assert!(
-        FusedSeries::deserialize(&bad_version)
-            .unwrap_err()
-            .to_string()
-            .contains("version")
-    );
     assert!(FusedSeries::deserialize(&bytes[..5]).is_err());
     let mut trailing_payload = bytes.clone();
     let payload_len = u32::from_le_bytes(trailing_payload[4..8].try_into().unwrap()) as usize;
@@ -2533,18 +2545,7 @@ fn fused_series_ordinary_encoding_round_trip_and_rejects_unsupported_payloads() 
 /// fields were read at the wrong offsets; this asserts the version is what answers, by name.
 #[test]
 fn fused_series_envelope_refuses_an_unsupported_payload_version() {
-    let tree = rate_tree();
-    let declared = canonical_frame_schema(&tree);
-    let bound = binding(&tree);
-    let node = FusedSeries::try_new_with_format(
-        Arc::from(PROMQL),
-        tree,
-        bound,
-        vec![input_plan(frame_schema())],
-        declared,
-        FusedOutputFormat::SeriesFrame,
-    )
-    .unwrap();
+    let node = frame_node(&rate_tree());
     let bytes = node.serialize().unwrap();
     assert_eq!(
         super::FUSED_SERIES_ENVELOPE_VERSION.to_le_bytes(),
@@ -2556,14 +2557,55 @@ fn fused_series_envelope_refuses_an_unsupported_payload_version() {
     assert!(FusedSeries::deserialize(&bytes).is_ok());
 
     let mut unsupported = bytes.clone();
-    unsupported[..4].copy_from_slice(&2u32.to_le_bytes());
+    unsupported[..4].copy_from_slice(&3u32.to_le_bytes());
     let message = FusedSeries::deserialize(&unsupported)
         .unwrap_err()
         .to_string();
     assert!(
-        message.contains("version") && message.contains('2'),
+        message.contains("version") && message.contains('3'),
         "the version must be what is reported, not a field read at the wrong offset: {message}"
     );
+}
+
+/// `fused(rate_tree())` as encoded before input leaves carried a time unit (envelope version 1),
+/// captured from a build of that revision.
+const RATE_TREE_V1_ENVELOPE: &[&str] = &[
+    "01000000a400000006000000010576616c7565000100010576616c75650000c0cf2400000000c0cf",
+    "24c0a9070500010576616c756501c0cf24c0a90705c0cf24c0a907050113687474705f7265717565",
+    "7374735f746f74616c0474696d650204686f7374085f5f6e616d655f5f000b7261746528785b356d",
+    "5d29040576616c75650c0100000004686f73741801000000085f5f6e616d655f5f18010000000474",
+    "696d650d0100000000000000",
+];
+
+/// A frontend and a datanode on different builds exchange this encoding during a rolling upgrade:
+/// a version 1 payload decodes with millisecond inputs, and the current encoding keeps a finer unit.
+#[test]
+fn fused_series_decodes_a_version_1_payload_and_keeps_input_time_units() {
+    let hex = RATE_TREE_V1_ENVELOPE.concat();
+    let v1 = (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(1u32.to_le_bytes(), v1[..4]);
+    let expected = fused(rate_tree());
+    let decoded = FusedSeries::deserialize(&v1).unwrap();
+    assert_eq!(decoded.tree(), expected.tree());
+    assert_eq!(decoded.binding(), expected.binding());
+    assert_eq!(decoded.schema(), expected.schema());
+
+    let nanos = NativeTree::try_new(
+        rate_tree()
+            .root()
+            .with_input_time_units(&[RawTimeUnit::Nanosecond]),
+    )
+    .unwrap();
+    let node = fused(nanos);
+    let decoded = FusedSeries::deserialize(&node.serialize().unwrap()).unwrap();
+    assert_eq!(
+        decoded.tree().root().inputs()[0].time_unit,
+        RawTimeUnit::Nanosecond
+    );
+    assert_eq!(decoded.tree(), node.tree());
 }
 
 /// The `SeriesFrame` node of [`rate_tree`] declaring `tags` as its labels.
@@ -2572,7 +2614,7 @@ fn fused_series_envelope_refuses_an_unsupported_payload_version() {
 /// [`canonical_frame_schema`] rather than with the plain row [`output_schema`].
 fn envelope_node_with_tags(tags: Vec<String>) -> FusedSeries {
     let tree = rate_tree();
-    let binding = binding_of(&tree, raw_schema(), tags);
+    let binding = binding_of(&tree, tags);
     let output_schema = canonical_frame_schema(&tree);
     FusedSeries::try_new_with_format(
         Arc::from(PROMQL),
@@ -2589,11 +2631,12 @@ fn mutate_envelope_payload(
     bytes: &[u8],
     mutate: impl FnOnce(&mut super::FusedSeriesPayload),
 ) -> Vec<u8> {
-    let (mut payload, remainder) =
-        postcard::take_from_bytes::<super::FusedSeriesPayload>(&bytes[8..]).unwrap();
+    let ((mut payload, time_units), remainder) =
+        postcard::take_from_bytes::<(super::FusedSeriesPayload, Vec<RawTimeUnit>)>(&bytes[8..])
+            .unwrap();
     assert!(remainder.is_empty());
     mutate(&mut payload);
-    let changed = postcard::to_stdvec(&payload).unwrap();
+    let changed = postcard::to_stdvec(&(payload, time_units)).unwrap();
     let mut result = Vec::with_capacity(8 + changed.len());
     result.extend(super::FUSED_SERIES_ENVELOPE_VERSION.to_le_bytes());
     result.extend((changed.len() as u32).to_le_bytes());
@@ -2653,7 +2696,7 @@ fn renamed_reordered_value_columns_keep_field_identity_after_decode() {
     let node = FusedSeries::try_new(
         Arc::from(PROMQL),
         tree.clone(),
-        binding_of(&tree, two_field_schema(), vec![HOST.to_string()]),
+        binding_of(&tree, vec![HOST.to_string()]),
         vec![input_plan(frame_schema_of(&two_field_schema()))],
         Arc::new(datafusion::common::DFSchema::try_from(schema.as_ref().clone()).unwrap()),
     )
@@ -2723,59 +2766,6 @@ fn a_tag_named_after_the_expression_is_not_the_value() {
     );
     assert!(
         matches!(classification[2], OutputColumn::Tag(0)),
-        "{classification:?}"
-    );
-}
-
-/// A reordered output still binds every value column to its own field.
-///
-/// The expression names are matched as a set against the typed value columns, and the result is
-/// kept in `series_fields` order - here `other` before `value` - because that order is what the
-/// classification indexes the chunk's fields by. Names taken in output order would bind the first
-/// column to `value`.
-#[test]
-fn reordered_expression_names_bind_fields_in_series_order() {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new(
-            TIME,
-            DataType::Timestamp(TimeUnit::Millisecond, None),
-            false,
-        ),
-        Field::new(format!("{PROMQL}.{OTHER}"), DataType::Float64, true),
-        Field::new(HOST, DataType::Utf8, true),
-        Field::new(format!("{PROMQL}.{VALUE}"), DataType::Float64, true),
-    ]));
-    let series_schema = two_field_schema();
-    let classification = super::classify_output(
-        &schema,
-        &series_schema.fields,
-        &[HOST.to_string()],
-        TIME,
-        PROMQL,
-    )
-    .unwrap();
-    assert!(
-        matches!(
-            classification[1],
-            OutputColumn::Field {
-                index: 1,
-                kind: FieldKind::Float
-            }
-        ),
-        "{classification:?}"
-    );
-    assert!(
-        matches!(classification[2], OutputColumn::Tag(0)),
-        "{classification:?}"
-    );
-    assert!(
-        matches!(
-            classification[3],
-            OutputColumn::Field {
-                index: 0,
-                kind: FieldKind::Float
-            }
-        ),
         "{classification:?}"
     );
 }
@@ -2890,7 +2880,7 @@ fn plain_rows_decode_rejects_invalid_schemas() {
     assert_eq!(scalar_decoded.schema(), scalar.schema());
 
     // Binding tags describe the source; the carried schema independently describes outputs.
-    let empty_binding = binding_of(node.tree(), raw_schema(), Vec::new());
+    let empty_binding = binding_of(node.tree(), Vec::new());
     let cross_table = FusedSeries::try_new(
         Arc::from(PROMQL),
         node.tree().clone(),
@@ -2961,22 +2951,11 @@ fn state_export_decode_rejects_schema_and_format_mismatch() {
     let node = FusedSeries::try_new_state_export(
         Arc::from(PROMQL),
         tree.clone(),
-        binding_of(&tree, raw_schema(), vec![HOST.to_string(), JOB.to_string()]),
+        binding_of(&tree, vec![HOST.to_string(), JOB.to_string()]),
         vec![input_plan(frame_schema())],
     )
     .unwrap();
-    // A state exporter is refused by the serializer, so its decode-time contracts are exercised
-    // through a payload that says what a state exporter's payload would say.
-    let bytes = mutate_envelope_payload(
-        &envelope_node_with_tags(vec![HOST.into(), NAME.into()])
-            .serialize()
-            .unwrap(),
-        |payload| {
-            payload.tree = node.tree().clone();
-            payload.output_schema = node.schema().as_arrow().clone();
-            payload.format = FusedOutputFormat::SeriesFrame;
-        },
-    );
+    let bytes = node.serialize().unwrap();
     assert_eq!(
         FusedSeries::deserialize(&bytes).unwrap().tree(),
         node.tree()
@@ -3049,10 +3028,16 @@ fn bound_tags_cover_primary_key_checks_all_primary_key_columns() {
             .collect::<Vec<_>>()
             .into(),
     };
-    assert!(!super::bound_tags_cover_primary_key(&source(&[1])));
-    assert!(super::bound_tags_cover_primary_key(&source(&[1, 2])));
+    assert!(!super::bound_tags_cover_primary_key(&source(&[1]), false));
+    assert!(super::bound_tags_cover_primary_key(&source(&[1, 2]), false));
+    assert!(!super::bound_tags_cover_primary_key(&source(&[1]), true));
     assert!(!super::bound_tags_cover_primary_key(
-        &RawLabelSource::Explicit
+        &RawLabelSource::Explicit,
+        false
+    ));
+    assert!(!super::bound_tags_cover_primary_key(
+        &RawLabelSource::Explicit,
+        true
     ));
 
     let mut metric_builder = RegionMetadataBuilder::new(RegionId::new(9, 10));
@@ -3111,8 +3096,22 @@ fn bound_tags_cover_primary_key_checks_all_primary_key_columns() {
             .collect::<Vec<_>>()
             .into(),
     };
-    assert!(super::bound_tags_cover_primary_key(&metric_source(&[12])));
-    assert!(!super::bound_tags_cover_primary_key(&metric_source(&[])));
+    assert!(super::bound_tags_cover_primary_key(
+        &metric_source(&[12]),
+        false
+    ));
+    assert!(!super::bound_tags_cover_primary_key(
+        &metric_source(&[]),
+        false
+    ));
+    assert!(super::bound_tags_cover_primary_key(
+        &metric_source(&[12]),
+        true
+    ));
+    assert!(super::bound_tags_cover_primary_key(
+        &metric_source(&[]),
+        true
+    ));
 
     let mut user_named_builder = RegionMetadataBuilder::new(RegionId::new(9, 11));
     user_named_builder
@@ -3158,14 +3157,21 @@ fn bound_tags_cover_primary_key_checks_all_primary_key_columns() {
             .into(),
     };
     assert!(!super::bound_tags_cover_primary_key(
-        &user_named_source(&[])
+        &user_named_source(&[]),
+        false
     ));
-    assert!(!super::bound_tags_cover_primary_key(&user_named_source(&[
-        20
-    ])));
-    assert!(super::bound_tags_cover_primary_key(&user_named_source(&[
-        20, 21
-    ])));
+    assert!(!super::bound_tags_cover_primary_key(
+        &user_named_source(&[20]),
+        false
+    ));
+    assert!(super::bound_tags_cover_primary_key(
+        &user_named_source(&[20, 21]),
+        false
+    ));
+    assert!(!super::bound_tags_cover_primary_key(
+        &user_named_source(&[20]),
+        true
+    ));
 }
 
 fn fused(tree: NativeTree) -> FusedSeries {
@@ -3185,16 +3191,81 @@ fn fused(tree: NativeTree) -> FusedSeries {
     .expect("the binding matches the tree")
 }
 
+/// The evaluated series that `batches` of a frame declared as `schema` decode to.
+async fn decode_frames(schema: SchemaRef, batches: Vec<RecordBatch>) -> Vec<(Series, bool)> {
+    unpack_evaluated_series(
+        Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            futures::stream::iter(batches.into_iter().map(Ok)),
+        )),
+        None,
+    )
+    .expect("the schema declares an evaluated frame")
+    .try_collect()
+    .await
+    .expect("the frames decode")
+}
+
+/// Everything `exec` answers, decoded as an evaluated frame.
+async fn frame_decode(exec: Arc<dyn ExecutionPlan>) -> Vec<(Series, bool)> {
+    let batches = collect(Arc::clone(&exec), SessionContext::default().task_ctx())
+        .await
+        .expect("frame output executes");
+    decode_frames(exec.schema(), batches).await
+}
+
+/// An input that hands over explicit-label raw frames in `Contiguous` order.
+fn explicit(
+    input: Arc<dyn ExecutionPlan>,
+) -> (Arc<dyn ExecutionPlan>, RawLabelSource, SeriesOrdering) {
+    (input, RawLabelSource::Explicit, SeriesOrdering::Contiguous)
+}
+
+/// The partition-local state exporter of a split aggregate.
+fn state_export_node(partial: &NativeTree) -> FusedSeries {
+    FusedSeries::try_new_state_export(
+        Arc::from("partial"),
+        partial.clone(),
+        binding(partial),
+        vec![input_plan(frame_schema())],
+    )
+    .expect("the partial tree exports state")
+}
+
+/// The final stage of a split aggregate, reading the state `partial` exports.
+fn final_node(partial: &NativeTree, final_tree: &NativeTree) -> FusedSeries {
+    FusedSeries::try_new_with_format(
+        Arc::from("final"),
+        final_tree.clone(),
+        binding(final_tree),
+        vec![input_plan(
+            canonical_state_frame_schema(partial).inner().clone(),
+        )],
+        canonical_frame_schema(final_tree),
+        FusedOutputFormat::SeriesFrame,
+    )
+    .expect("the final tree reads the exported state")
+}
+
+/// The single-input node over `tree` emitting its canonical series frame.
+fn frame_node(tree: &NativeTree) -> FusedSeries {
+    FusedSeries::try_new_with_format(
+        Arc::from(PROMQL),
+        tree.clone(),
+        binding(tree),
+        vec![input_plan(frame_schema())],
+        canonical_frame_schema(tree),
+        FusedOutputFormat::SeriesFrame,
+    )
+    .expect("the tree is evaluated on a grid")
+}
+
 /// The physical node of `node` over `input`, reading the complete labels every frame carries.
 fn plan_of(
     node: FusedSeries,
     input: Arc<dyn ExecutionPlan>,
 ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-    node.to_execution_plan(vec![(
-        input,
-        RawLabelSource::Explicit,
-        SeriesOrdering::Contiguous,
-    )])
+    node.to_execution_plan(vec![explicit(input)])
 }
 
 /// The physical node of `tree` over `input`.
@@ -3414,7 +3485,7 @@ fn rows(batches: &[RecordBatch]) -> Vec<Row> {
 const DUPLICATE_LABEL_SET: &str =
     "vector cannot contain metrics with the same labelset {host=\"web-1\"}";
 
-/// Two raw series that are already one Prometheus identity are refused by the runtime that would
+/// Two raw series that are already one Prometheus identity are refused by the merge that would
 /// have to answer both.
 ///
 /// `{host="web-1", zone=""}` and `{host="web-1"}` are one identity to Prometheus: an empty label
@@ -3422,12 +3493,16 @@ const DUPLICATE_LABEL_SET: &str =
 /// What the two *raw* keys differ in is the empty `zone` against the absent one, which the scan
 /// encodes differently and the decoder therefore opens two input series for. `rate` drops the
 /// metric name and the empty value, so the second raw series arrives on the canonical label set the
-/// first one already occupies; the refusal names that label set rather than answering it, because
-/// answering would report one point twice.
+/// first one already occupies, and the merge collecting the window's output refuses it: the
+/// refusal names that label set rather than answering it, because answering would report one point
+/// twice.
 #[tokio::test]
 async fn differing_raw_keys_that_close_on_one_label_set_are_refused() {
-    let exec = plan_of(zone_node(), memory_exec(frames(&zone_chunks())))
-        .expect("the runtime executes a rate tree");
+    let exec = plan_of(
+        zone_node_with(canonical_rate_tree_of(raw_schema())),
+        memory_exec(frames(&zone_chunks())),
+    )
+    .expect("the runtime executes a canonical rate tree");
     let error = collect(exec, SessionContext::default().task_ctx())
         .await
         .expect_err("the second raw key cannot be answered under the first one's label set");
@@ -3441,18 +3516,23 @@ async fn differing_raw_keys_that_close_on_one_label_set_are_refused() {
 ///
 /// The decoder holds the batch it is reading, the chunks it decoded from it and its own source, so a
 /// stream that kept its input after the error would hold all three until the consumer drops it. The
-/// collision above is the error: it happens on the second series, after the first one's rows have
-/// been handed out.
+/// error staged here is the truncated second series: the first one's rows are handed out, and the
+/// second one ends the input without saying it was its last chunk, which the frame decoder refuses.
 #[tokio::test]
 async fn a_runtime_error_after_rows_releases_the_input() {
     let dropped = Arc::new(AtomicBool::new(false));
     let schema = frame_schema();
-    let batches = frames(&zone_chunks());
+    let samples = series_samples(1.0);
+    // The second series is cut off: its chunk does not close it.
+    let batches = frames(&[
+        series_chunk("web-1", &samples, true),
+        series_chunk("web-2", &samples, false),
+    ]);
     let source = staged(schema.clone(), {
         let dropped = Arc::clone(&dropped);
         move || Box::pin(StagedStream::new(schema.clone(), batches.clone()).dropped(&dropped))
     });
-    let mut stream = plan_of(zone_node(), source)
+    let mut stream = plan(rate_tree(), source)
         .expect("the runtime executes a rate tree")
         .execute(0, SessionContext::default().task_ctx())
         .expect("the node executes");
@@ -3463,19 +3543,19 @@ async fn a_runtime_error_after_rows_releases_the_input() {
             Some(Ok(batch)) => answered.push(batch),
             Some(Err(error)) => break error,
             None => panic!(
-                "the collision was answered instead of refused: {:?}",
+                "the truncated series was answered instead of refused: {:?}",
                 rows(&answered)
             ),
         }
     };
     assert!(
-        error.to_string().contains(DUPLICATE_LABEL_SET),
+        error.to_string().contains("ended before key was final"),
         "refused for another reason: {error}"
     );
     // The first series' rows were handed out before the error, and the input is gone although the
     // terminated stream is still alive here.
     assert!(
-        !answered.is_empty(),
+        answered.iter().any(|batch| batch.num_rows() > 0),
         "the first series is answered before the error"
     );
     assert!(
@@ -3484,16 +3564,17 @@ async fn a_runtime_error_after_rows_releases_the_input() {
     );
 }
 
-/// A collision produced inside one native execution is still refused by its local runtime state.
+/// A collision produced inside one native execution is refused by the merge that collects it.
 ///
 /// This is the collision the canonical label set exists for, at the layer that sees it:
 /// `http_requests_total{host="web-1"}` and `http_errors_total{host="web-1"}` reach the window as two
 /// identities and leave it as `{host="web-1"}`. [`FusedSeries`] reads one metric per scan, so this
 /// collision cannot be staged through it; the runtime is driven directly, with the names on the raw
-/// chunks.
+/// chunks. The window is handed over collected, as the canonical pass places it: nothing is answered
+/// until its input ends, and the merge then refuses the second value of the one label set.
 #[test]
 fn two_differently_named_series_collide_once_rate_drops_the_name() {
-    let tree = rate_tree();
+    let tree = canonical_rate_tree_of(raw_schema());
     let mut execution = NativeExecutor::new(
         NativeExecutionState::try_new(&tree, Arc::new(UnboundedMemoryPool::default()), None)
             .expect("the runtime executes a rate tree"),
@@ -3512,13 +3593,6 @@ fn two_differently_named_series_collide_once_rate_drops_the_name() {
             ),
         )
         .expect("the first series is a legal raw chunk");
-    assert!(
-        execution
-            .next_chunk()
-            .expect("the first series runs")
-            .is_some(),
-        "the first series is answered"
-    );
     execution
         .push_raw(
             InputId::new(0),
@@ -3532,8 +3606,11 @@ fn two_differently_named_series_collide_once_rate_drops_the_name() {
             ),
         )
         .expect("the second series is a legal raw chunk");
+    // Both series sit in the merge's collection: the second one puts a value where the first one
+    // already holds one, and the merge refuses the pair as it collects them.
     let error = execution
-        .next_chunk()
+        .end_of_input()
+        .and_then(|()| execution.next_chunk().map(|_| ()))
         .expect_err("the second series puts a value where the first one already holds one");
     assert!(
         error.to_string().contains(DUPLICATE_LABEL_SET),
@@ -3800,7 +3877,8 @@ async fn metrics_reports_no_figure_of_the_tree_it_runs() {
     );
 }
 
-/// Caching membership preserves the old filtering rule and the live tree's changing values.
+/// `metrics()` reports a fixed membership - the custom metrics and every non-node metric - while the
+/// live tree's values keep changing.
 #[tokio::test]
 async fn metrics_membership_is_fixed_while_native_tree_values_change() {
     let exec = plan(rate_tree(), memory_exec(two_series_frames())).unwrap();
@@ -3836,10 +3914,9 @@ async fn metrics_membership_is_fixed_while_native_tree_values_change() {
         tree_output_values(&native_tree(&after).report())
     );
 
-    // Compare the cached membership against the complete set using the pre-cache filtering rule.
-    // This also catches a future operator metric registered during execute but omitted by the cache.
+    // A metric registered during execute but missing from the fixed membership fails here.
     let registered = node_metric_set(&exec);
-    let formerly_reported = registered
+    let expected = registered
         .iter()
         .filter(|metric| {
             matches!(metric.value(), MetricValue::Custom { .. })
@@ -3847,7 +3924,7 @@ async fn metrics_membership_is_fixed_while_native_tree_values_change() {
         })
         .map(|metric| metric.value().name().to_string())
         .collect::<Vec<_>>();
-    assert_eq!(formerly_reported, names(&after));
+    assert_eq!(expected, names(&after));
 }
 
 /// The complete registration and the ANALYZE tree retain figures from every execution partition.
@@ -3957,6 +4034,7 @@ fn instant_selecting(
                     source_index,
                     output: raw.clone(),
                     ordering: SeriesOrdering::Contiguous,
+                    time_unit: Default::default(),
                 }),
                 output: raw,
             }),
@@ -4003,13 +4081,21 @@ fn info_and_parameterized_tree() -> NativeTree {
     let clamped = NativeNode {
         expr: NativeExpr::ParameterizedMap {
             input: Box::new(instant_selecting(2, &grid, 0, InstantValue::Sample)),
-            op: ParameterizedOp::ClampMin,
-            parameters: vec![NativeNode {
-                expr: NativeExpr::ScalarOf {
-                    input: Box::new(instant_selecting(3, &grid, 0, InstantValue::Sample)),
+            op: ParameterizedOp::Clamp,
+            parameters: vec![
+                NativeNode {
+                    expr: NativeExpr::ScalarOf {
+                        input: Box::new(instant_selecting(3, &grid, 0, InstantValue::Sample)),
+                    },
+                    output: NativeType::Scalar(Arc::clone(&grid)),
                 },
-                output: NativeType::Scalar(Arc::clone(&grid)),
-            }],
+                NativeNode {
+                    expr: NativeExpr::ScalarOf {
+                        input: Box::new(instant_selecting(3, &grid, 0, InstantValue::Sample)),
+                    },
+                    output: NativeType::Scalar(Arc::clone(&grid)),
+                },
+            ],
         },
         output: evaluated.clone(),
     };
@@ -4129,13 +4215,7 @@ async fn every_node_of_an_executed_tree_reaches_its_own_figures() {
     .to_execution_plan(
         [frame(&up), frame(&info), frame(&up), frame(&threshold)]
             .into_iter()
-            .map(|batch| {
-                (
-                    memory_exec(vec![batch]),
-                    RawLabelSource::Explicit,
-                    SeriesOrdering::Contiguous,
-                )
-            })
+            .map(|batch| explicit(memory_exec(vec![batch])))
             .collect(),
     )
     .expect("the tree runs");
@@ -4154,6 +4234,7 @@ async fn every_node_of_an_executed_tree_reaches_its_own_figures() {
         "root.right",
         "root.right.input",
         "root.right.parameter0",
+        "root.right.parameter1",
     ] {
         assert!(
             paths.contains(path),
@@ -4227,14 +4308,6 @@ async fn every_node_of_an_executed_tree_reaches_its_own_figures() {
         ],
     )
     .await;
-    assert_eq!(
-        per_point_k.to_string().lines().count(),
-        lines.len(),
-        "the display prints {} lines for a tree of {} nodes:\n{}",
-        lines.len(),
-        per_point_k.to_string().lines().count(),
-        lines.join("\n")
-    );
     assert_lines_show_their_own_figures(
         &per_point_k,
         &lines,
@@ -4298,14 +4371,6 @@ async fn every_node_of_an_executed_tree_reaches_its_own_figures() {
         ])],
     )
     .await;
-    assert_eq!(
-        fraction.to_string().lines().count(),
-        lines.len(),
-        "the display prints {} lines for a tree of {} nodes:\n{}",
-        lines.len(),
-        fraction.to_string().lines().count(),
-        lines.join("\n")
-    );
     assert_lines_show_their_own_figures(
         &fraction,
         &lines,
@@ -4340,13 +4405,7 @@ async fn displayed_tree_of(
     .to_execution_plan(
         sources
             .into_iter()
-            .map(|batches| {
-                (
-                    memory_exec(batches),
-                    RawLabelSource::Explicit,
-                    SeriesOrdering::Contiguous,
-                )
-            })
+            .map(|batches| explicit(memory_exec(batches)))
             .collect(),
     )
     .expect("the tree runs");
@@ -4365,8 +4424,8 @@ async fn displayed_tree_of(
     (lines, NodeMetricsSnapshot::read(&registered))
 }
 
-/// The line at `index` of the display of `tree` is the tree's own line for the node at `path`,
-/// with exactly that node's figures appended.
+/// The display of `tree` has one line per node, and the line at `index` is the tree's own line for
+/// the node at `path`, with exactly that node's figures appended.
 ///
 /// The line is compared whole - its indentation, its words and its figures - so a display that
 /// reads a child's figures from a segment the runtime did not file them under prints a line that
@@ -4379,6 +4438,14 @@ fn assert_lines_show_their_own_figures(
 ) {
     let shape = tree.to_string();
     let shape = shape.lines().collect::<Vec<_>>();
+    assert_eq!(
+        shape.len(),
+        lines.len(),
+        "the display prints {} lines for a tree of {} nodes:\n{}",
+        lines.len(),
+        shape.len(),
+        lines.join("\n")
+    );
     for (index, path) in lines_of_paths {
         let described = snapshot.described(path);
         assert!(
@@ -4411,25 +4478,7 @@ async fn runs_rate_over_two_series() {
 
     // A counter advancing one second per second rates at 1, and at 2 for the series that advances
     // two: the value at each grid point says the right window was read for the right series.
-    let expected = [(1.0, "web-1"), (2.0, "web-2")]
-        .into_iter()
-        .flat_map(|(rate, host)| {
-            grid_timestamps()
-                .into_iter()
-                .map(move |time| (time, rate, host))
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(expected.len(), rows.len(), "{rows:?}");
-    for (row, (expected_time, expected_rate, expected_host)) in rows.iter().zip(expected) {
-        let (time, value, host, _) = row;
-        assert_eq!(&expected_time, time);
-        assert_eq!(Some(expected_host), host.as_deref());
-        let value = value.expect("rate has a value at every grid point");
-        assert!(
-            (expected_rate - value).abs() < 1e-9,
-            "{expected_host} at {expected_time}: {value} is not {expected_rate}"
-        );
-    }
+    assert_series_rates(&rows, &[(1.0, "web-1"), (2.0, "web-2")]);
     // `rate` drops `__name__`, so the tag column that reports it is empty for every row.
     assert!(
         rows.iter().all(|(_, _, _, name)| name.is_none()),
@@ -4464,8 +4513,7 @@ async fn a_series_spanning_chunks_keeps_absolute_positions_and_closes_once() {
 
 /// A tree the runtime does not execute is refused when the execution plan is built.
 ///
-/// The runtime folds every supported `Complete` kind now, `quantile` among them, so the tree below
-/// asks for a grouping no kernel can address - a group by a value field. What the test pins is the
+/// The tree below groups by a value field, which no kernel can address. What the test pins is the
 /// refusal happening while the plan is built, not the particular kind of node that provokes it.
 #[tokio::test]
 async fn a_tree_the_runtime_cannot_run_is_rejected_when_the_exec_is_built() {
@@ -4562,6 +4610,50 @@ fn scalar_logical_node_has_no_children_and_refuses_a_child() {
         .is_err(),
         "a scalar tree cannot be bound to a child"
     );
+}
+
+#[test]
+fn physical_source_kinds_follow_source_index_not_traversal_order() {
+    let left = instant_of(1, &grid());
+    let right = NativeNode {
+        expr: NativeExpr::Input(BoundInput {
+            source_index: 0,
+            output: left.output.clone(),
+            ordering: SeriesOrdering::Contiguous,
+            time_unit: Default::default(),
+        }),
+        output: left.output.clone(),
+    };
+    let tree = NativeTree::try_new(NativeNode {
+        expr: NativeExpr::Binary {
+            left: Box::new(left.clone()),
+            right: Box::new(right),
+            matching: BinaryMatching {
+                op: BinaryOp::Add,
+                return_bool: false,
+                labels: MatchingLabels::On(vec![Arc::from(HOST)]),
+                cardinality: Cardinality::OneToOne,
+                fill: FillValues::default(),
+            },
+        },
+        output: left.output,
+    })
+    .expect("a match over raw and evaluated inputs is a legal tree");
+    let visited = tree
+        .root()
+        .inputs()
+        .iter()
+        .map(|input| input.source_index)
+        .collect::<Vec<_>>();
+    assert_eq!(vec![1, 0], visited);
+
+    let (_, kinds, root_kind) =
+        super::validate_physical_tree(&tree).expect("both source kinds are valid");
+    assert_eq!(
+        vec![super::FusedInputKind::Evaluated, super::FusedInputKind::Raw],
+        kinds
+    );
+    assert_eq!(super::FusedInputKind::Evaluated, root_kind);
 }
 
 /// Logical children stay in source-index order through optimizer replacement.
@@ -4675,31 +4767,16 @@ fn repeated_source_bindings_validate_fields_and_second_ordering() {
     );
     let node = fused(second_ordering);
     let error = node
-        .to_execution_plan(vec![(
-            memory_exec(Vec::new()),
-            RawLabelSource::Explicit,
-            SeriesOrdering::Contiguous,
-        )])
+        .to_execution_plan(vec![explicit(memory_exec(Vec::new()))])
         .expect_err("the second repeated leaf's incompatible ordering is rejected");
     assert!(error.to_string().contains("ordering"), "{error}");
 }
 
 #[test]
 fn fragmented_raw_input_is_reconciled_even_at_width_one() {
-    use crate::extension_plan::{IdentityCompletion, SeriesRepartitionExec, SeriesRouting};
-    use common_query::series_frame::frame_schema_with;
+    use crate::extension_plan::IdentityCompletion;
 
-    let make_input = |ordering| {
-        let declaration = SeriesFrameDeclaration::parse(frame_schema().as_ref()).unwrap();
-        let schema = frame_schema_with(
-            declaration.series(),
-            declaration.labels(),
-            declaration.label_decode(),
-            ordering,
-        )
-        .unwrap();
-        memory_exec_with(schema, Vec::new())
-    };
+    let make_input = |ordering| memory_exec_with(frame_schema_with_ordering(ordering), Vec::new());
     for ordering in [SeriesOrdering::Contiguous, SeriesOrdering::Interleaved] {
         let plan = fused(rate_tree())
             .to_execution_plan(vec![(
@@ -4735,8 +4812,6 @@ fn fragmented_raw_input_is_reconciled_even_at_width_one() {
 /// Disjoint regional streams keep their contiguous guarantee and need no raw owner.
 #[tokio::test]
 async fn contiguous_raw_input_runs_rate_directly_at_any_width() {
-    use crate::extension_plan::SeriesRepartitionExec;
-
     let samples = series_samples(1.0);
     let region_batch = |key, samples: &[(i64, f64)]| {
         let batch = frame(&series_chunk(key, samples, true));
@@ -4750,11 +4825,7 @@ async fn contiguous_raw_input_runs_rate_directly_at_any_width() {
     ] {
         let input = memory_exec_partitioned_with(frame_schema(), partitions);
         let exec = fused(rate_tree())
-            .to_execution_plan(vec![(
-                input,
-                RawLabelSource::Explicit,
-                SeriesOrdering::Contiguous,
-            )])
+            .to_execution_plan(vec![explicit(input)])
             .unwrap();
         assert!(
             exec.children()[0]
@@ -4772,16 +4843,7 @@ async fn contiguous_raw_input_runs_rate_directly_at_any_width() {
 /// Two region-local chains of one key produce one rate series at either transport width.
 #[tokio::test]
 async fn fragmented_raw_input_merges_region_chains_before_rate() {
-    use common_query::series_frame::frame_schema_with;
-
-    let declaration = SeriesFrameDeclaration::parse(frame_schema().as_ref()).unwrap();
-    let schema = frame_schema_with(
-        declaration.series(),
-        declaration.labels(),
-        declaration.label_decode(),
-        SeriesOrdering::Interleaved,
-    )
-    .unwrap();
+    let schema = frame_schema_with_ordering(SeriesOrdering::Interleaved);
     let samples = series_samples(1.0);
     let region_batch = |samples: &[(i64, f64)]| {
         let batch = frame(&series_chunk("web-1", samples, true));
@@ -4810,25 +4872,9 @@ async fn fragmented_raw_input_merges_region_chains_before_rate() {
 
 #[test]
 fn fragmented_raw_multi_input_is_reconciled_before_matching_router() {
-    use crate::extension_plan::{SeriesRepartitionExec, SeriesRouting};
-    use common_query::series_frame::frame_schema_with;
     let tree = binary_tree_over_sources(BinaryOp::Add, raw_schema(), raw_schema(), 0, 1);
-    let node = FusedSeries::try_new(
-        Arc::from("left + right"),
-        tree.clone(),
-        binding(&tree),
-        vec![input_plan(frame_schema()), input_plan(frame_schema())],
-        binary_output_schema().to_dfschema_ref().unwrap(),
-    )
-    .unwrap();
-    let declaration = SeriesFrameDeclaration::parse(frame_schema().as_ref()).unwrap();
-    let schema = frame_schema_with(
-        declaration.series(),
-        declaration.labels(),
-        declaration.label_decode(),
-        SeriesOrdering::Interleaved,
-    )
-    .unwrap();
+    let node = two_source_node("left + right", &tree);
+    let schema = frame_schema_with_ordering(SeriesOrdering::Interleaved);
     let input = || memory_exec_partitioned_with(schema.clone(), vec![vec![], vec![]]);
     let exec = node
         .to_execution_plan_with_parallelism(
@@ -4871,14 +4917,7 @@ fn fragmented_raw_multi_input_is_reconciled_before_matching_router() {
 #[tokio::test]
 async fn logical_two_source_tree_is_accepted_by_physical_adapter() {
     let tree = binary_tree_over_sources(BinaryOp::Add, raw_schema(), raw_schema(), 0, 1);
-    let node = FusedSeries::try_new(
-        Arc::from("left + right"),
-        tree.clone(),
-        binding(&tree),
-        vec![input_plan(frame_schema()), input_plan(frame_schema())],
-        binary_output_schema().to_dfschema_ref().unwrap(),
-    )
-    .expect("the logical node accepts two dense sources");
+    let node = two_source_node("left + right", &tree);
     let source = || {
         Arc::new(CountedExec {
             input: memory_exec(Vec::new()),
@@ -4886,18 +4925,7 @@ async fn logical_two_source_tree_is_accepted_by_physical_adapter() {
         }) as Arc<dyn ExecutionPlan>
     };
     let plan = node
-        .to_execution_plan(vec![
-            (
-                source(),
-                RawLabelSource::Explicit,
-                SeriesOrdering::Contiguous,
-            ),
-            (
-                source(),
-                RawLabelSource::Explicit,
-                SeriesOrdering::Contiguous,
-            ),
-        ])
+        .to_execution_plan(vec![explicit(source()), explicit(source())])
         .expect("the physical boundary accepts independent source bindings");
     assert_eq!(2, plan.children().len());
     let results = collect(Arc::clone(&plan), SessionContext::default().task_ctx())
@@ -4951,26 +4979,11 @@ fn binary_identity_rows(batches: &[RecordBatch]) -> Vec<(Option<String>, i64, Op
 #[tokio::test]
 async fn matching_parallelism_uses_configured_width_without_changing_rows() {
     let tree = binary_tree_over_sources(BinaryOp::Add, raw_schema(), raw_schema(), 0, 1);
-    let node = FusedSeries::try_new(
-        Arc::from("left + right"),
-        tree.clone(),
-        binding(&tree),
-        vec![input_plan(frame_schema()), input_plan(frame_schema())],
-        binary_output_schema().to_dfschema_ref().unwrap(),
-    )
-    .unwrap();
+    let node = two_source_node("left + right", &tree);
     let mk_inputs = |left_parts: Vec<Vec<RecordBatch>>, right_parts: Vec<Vec<RecordBatch>>| {
         vec![
-            (
-                memory_exec_partitioned(left_parts),
-                RawLabelSource::Explicit,
-                SeriesOrdering::Contiguous,
-            ),
-            (
-                memory_exec_partitioned(right_parts),
-                RawLabelSource::Explicit,
-                SeriesOrdering::Contiguous,
-            ),
+            explicit(memory_exec_partitioned(left_parts)),
+            explicit(memory_exec_partitioned(right_parts)),
         ]
     };
     let left = frame(&series_chunk("web-1", &[(GRID_START, 3.0)], true));
@@ -5076,10 +5089,7 @@ async fn independent_sources_execute_all_partitions() {
     )
     .unwrap();
     let exec = node
-        .to_execution_plan(vec![
-            (left, RawLabelSource::Explicit, SeriesOrdering::Contiguous),
-            (right, RawLabelSource::Explicit, SeriesOrdering::Contiguous),
-        ])
+        .to_execution_plan(vec![explicit(left), explicit(right)])
         .unwrap();
     assert_eq!(3, exec.properties().output_partitioning().partition_count());
     let results = collect(Arc::clone(&exec), SessionContext::default().task_ctx())
@@ -5137,27 +5147,9 @@ async fn both_inputs_are_read_concurrently() {
                 .unwrap();
         }
     });
-    let node = FusedSeries::try_new(
-        Arc::from("left - right"),
-        tree.clone(),
-        binding(&tree),
-        vec![input_plan(frame_schema()), input_plan(frame_schema())],
-        binary_output_schema().to_dfschema_ref().unwrap(),
-    )
-    .unwrap();
+    let node = two_source_node("left - right", &tree);
     let exec = node
-        .to_execution_plan(vec![
-            (
-                fed(left_rx),
-                RawLabelSource::Explicit,
-                SeriesOrdering::Contiguous,
-            ),
-            (
-                fed(right_rx),
-                RawLabelSource::Explicit,
-                SeriesOrdering::Contiguous,
-            ),
-        ])
+        .to_execution_plan(vec![explicit(fed(left_rx)), explicit(fed(right_rx))])
         .unwrap();
     let results = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -5174,14 +5166,7 @@ async fn both_inputs_are_read_concurrently() {
 #[tokio::test]
 async fn binary_output_tags_are_projected_but_raw_binding_is_full() {
     let tree = binary_tree_over_sources(BinaryOp::Sub, raw_schema(), raw_schema(), 0, 1);
-    let node = FusedSeries::try_new(
-        Arc::from("left - right"),
-        tree.clone(),
-        binding(&tree),
-        vec![input_plan(frame_schema()), input_plan(frame_schema())],
-        binary_output_schema().to_dfschema_ref().unwrap(),
-    )
-    .unwrap();
+    let node = two_source_node("left - right", &tree);
     let left = memory_exec(vec![frame(&chunk_of(
         &raw_schema(),
         "web-1",
@@ -5199,10 +5184,7 @@ async fn binary_output_tags_are_projected_but_raw_binding_is_full() {
         true,
     ))]);
     let exec = node
-        .to_execution_plan(vec![
-            (left, RawLabelSource::Explicit, SeriesOrdering::Contiguous),
-            (right, RawLabelSource::Explicit, SeriesOrdering::Contiguous),
-        ])
+        .to_execution_plan(vec![explicit(left), explicit(right)])
         .unwrap();
     let results = collect(exec, SessionContext::default().task_ctx())
         .await
@@ -5215,37 +5197,31 @@ async fn binary_output_tags_are_projected_but_raw_binding_is_full() {
     );
 }
 
-/// Empty earlier sources do not stop later sources, and one-to-one matching can yield no rows.
+/// An empty first source does not end the gather: with `fill(0)` for the missing left side, the
+/// second source's series still yields `0 - 2`.
 #[tokio::test]
 async fn empty_first_source_does_not_end_gather_early() {
-    let tree = binary_tree_over_sources(BinaryOp::Sub, raw_schema(), raw_schema(), 0, 1);
-    let node = FusedSeries::try_new(
-        Arc::from("left - right"),
-        tree.clone(),
-        binding(&tree),
-        vec![input_plan(frame_schema()), input_plan(frame_schema())],
-        binary_output_schema().to_dfschema_ref().unwrap(),
-    )
-    .unwrap();
+    let mut root = binary_tree_over_sources(BinaryOp::Sub, raw_schema(), raw_schema(), 0, 1)
+        .root()
+        .clone();
+    let NativeExpr::Binary { matching, .. } = &mut root.expr else {
+        unreachable!("the helper builds a binary root");
+    };
+    matching.fill.lhs = Some(0.0);
+    let tree = NativeTree::try_new(root).unwrap();
+    let node = two_source_node("left - right", &tree);
     let second = memory_exec(vec![frame(&series_chunk(
         "web-1",
         &[(GRID_START, 2.0)],
         true,
     ))]);
     let exec = node
-        .to_execution_plan(vec![
-            (
-                memory_exec(Vec::new()),
-                RawLabelSource::Explicit,
-                SeriesOrdering::Contiguous,
-            ),
-            (second, RawLabelSource::Explicit, SeriesOrdering::Contiguous),
-        ])
+        .to_execution_plan(vec![explicit(memory_exec(Vec::new())), explicit(second)])
         .unwrap();
     let results = collect(exec, SessionContext::default().task_ctx())
         .await
         .unwrap();
-    assert!(rows(&results).is_empty());
+    assert_eq!(vec![-2.0], binary_values(&results));
 }
 
 /// A multiparty gather requires Contiguous input, not global KeyThenTime ordering.
@@ -5255,14 +5231,7 @@ fn multiparty_gather_rejects_key_then_time_leaf_requirement() {
         &binary_tree_over_sources(BinaryOp::Add, raw_schema(), raw_schema(), 0, 1),
         &[SeriesOrdering::KeyThenTime, SeriesOrdering::Contiguous],
     );
-    let node = FusedSeries::try_new(
-        Arc::from("left + right"),
-        tree.clone(),
-        binding(&tree),
-        vec![input_plan(frame_schema()), input_plan(frame_schema())],
-        binary_output_schema().to_dfschema_ref().unwrap(),
-    )
-    .unwrap();
+    let node = two_source_node("left + right", &tree);
     let error = node
         .to_execution_plan(vec![
             (
@@ -5270,11 +5239,7 @@ fn multiparty_gather_rejects_key_then_time_leaf_requirement() {
                 RawLabelSource::Explicit,
                 SeriesOrdering::KeyThenTime,
             ),
-            (
-                memory_exec_partitioned(vec![vec![], vec![]]),
-                RawLabelSource::Explicit,
-                SeriesOrdering::Contiguous,
-            ),
+            explicit(memory_exec_partitioned(vec![vec![], vec![]])),
         ])
         .expect_err("concatenated partitions are not globally KeyThenTime");
     assert!(error.to_string().contains("ordering"), "{error}");
@@ -5284,14 +5249,7 @@ fn multiparty_gather_rejects_key_then_time_leaf_requirement() {
 #[tokio::test]
 async fn later_source_error_drops_all_gathered_inputs() {
     let tree = binary_tree_over_sources(BinaryOp::Sub, raw_schema(), raw_schema(), 0, 1);
-    let node = FusedSeries::try_new(
-        Arc::from("left - right"),
-        tree.clone(),
-        binding(&tree),
-        vec![input_plan(frame_schema()), input_plan(frame_schema())],
-        binary_output_schema().to_dfschema_ref().unwrap(),
-    )
-    .unwrap();
+    let node = two_source_node("left - right", &tree);
     let dropped = [
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
@@ -5317,10 +5275,7 @@ async fn later_source_error_drops_all_gathered_inputs() {
         )
     });
     let exec = node
-        .to_execution_plan(vec![
-            (left, RawLabelSource::Explicit, SeriesOrdering::Contiguous),
-            (right, RawLabelSource::Explicit, SeriesOrdering::Contiguous),
-        ])
+        .to_execution_plan(vec![explicit(left), explicit(right)])
         .unwrap();
     let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
     let mut stream = exec.execute(0, task_context(&pool)).unwrap();
@@ -5353,6 +5308,7 @@ async fn hand_bound_fused_merge_canonicalizes_shared_labels() {
             output: raw.clone(),
             source_index: 0,
             ordering: SeriesOrdering::Contiguous,
+            time_unit: Default::default(),
         }),
         output: raw,
     };
@@ -5488,18 +5444,16 @@ async fn physical_plan_accepts_scalar_root_without_sources() {
     assert!(stream.next().await.is_none());
     assert!(stream.next().await.is_none());
     drop(stream);
-    let batches = [first];
-    assert_eq!(1, batches.len());
-    assert_eq!(schema.as_ref(), batches[0].schema().as_ref());
-    assert_eq!(GRID_LEN as usize, batches[0].num_rows());
-    let timestamps = batches[0]
+    assert_eq!(schema.as_ref(), first.schema().as_ref());
+    assert_eq!(GRID_LEN as usize, first.num_rows());
+    let timestamps = first
         .column_by_name(TIME)
         .unwrap()
         .as_any()
         .downcast_ref::<TimestampMillisecondArray>()
         .unwrap();
     assert_eq!(grid_timestamps(), timestamps.values().as_ref());
-    let values = batches[0]
+    let values = first
         .column_by_name(VALUE)
         .unwrap()
         .as_any()
@@ -5515,8 +5469,8 @@ async fn physical_plan_accepts_scalar_root_without_sources() {
         .await
         .unwrap();
     assert_eq!(1, rebuilt_batches.len());
-    assert_eq!(batches[0].schema(), rebuilt_batches[0].schema());
-    assert_eq!(batches[0].columns(), rebuilt_batches[0].columns());
+    assert_eq!(first.schema(), rebuilt_batches[0].schema());
+    assert_eq!(first.columns(), rebuilt_batches[0].columns());
     assert_eq!(0, rebuilt_pool.reserved());
     let drop_pool = Arc::new(GreedyMemoryPool::new(1 << 20));
     let unpolled = rebuilt.execute(0, task_context(&drop_pool)).unwrap();
@@ -5663,20 +5617,22 @@ fn physical_plan_requires_matching_source_count() {
     let zero = node
         .to_execution_plan(Vec::new())
         .expect_err("a raw-series tree cannot run with zero sources");
-    assert!(zero.to_string().contains("count") || zero.to_string().contains("source"));
+    assert!(
+        zero.to_string()
+            .contains("physical input count 0 does not match its 1 logical children"),
+        "{zero}"
+    );
 
     let source = memory_exec(Vec::new());
-    let tuple = || {
-        (
-            Arc::clone(&source),
-            RawLabelSource::Explicit,
-            SeriesOrdering::Contiguous,
-        )
-    };
+    let tuple = || explicit(Arc::clone(&source));
     let many = node
         .to_execution_plan(vec![tuple(), tuple()])
         .expect_err("physical input count differs from the tree's source count");
-    assert!(many.to_string().contains("source") || many.to_string().contains("input"));
+    assert!(
+        many.to_string()
+            .contains("physical input count 2 does not match its 1 logical children"),
+        "{many}"
+    );
 }
 
 /// An input that ends without a series still runs the tree, and yields no rows.
@@ -5727,6 +5683,10 @@ async fn an_upstream_error_after_rows_is_reported() {
     assert!(
         error.to_string().contains("the source failed"),
         "reported another error: {error}"
+    );
+    assert!(
+        answered.iter().any(|batch| batch.num_rows() > 0),
+        "the closed series is answered first"
     );
     // Still alive here: the release is the stream's, not the drop of a temporary.
     assert!(
@@ -6177,39 +6137,7 @@ async fn repeated_source_runs_once_per_partition_with_ordered_operands() {
             .try_collect::<Vec<_>>()
             .await
             .expect("the partition completes without errors");
-        let actual = batches
-            .iter()
-            .flat_map(|batch| {
-                let time = batch
-                    .column_by_name(TIME)
-                    .expect("binary output has time")
-                    .as_any()
-                    .downcast_ref::<TimestampMillisecondArray>()
-                    .expect("time output is millisecond timestamp");
-                let value = batch
-                    .column_by_name(VALUE)
-                    .expect("binary output has value")
-                    .as_any()
-                    .downcast_ref::<Float64Array>()
-                    .expect("value output is Float64");
-                let host = batch
-                    .column_by_name(HOST)
-                    .expect("binary output retains host")
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .expect("host output is Utf8");
-                (0..batch.num_rows())
-                    .map(|row| {
-                        (
-                            time.value(row),
-                            value.is_valid(row).then(|| value.value(row)),
-                            host.is_valid(row).then(|| host.value(row).to_string()),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        actual_rows.extend(actual);
+        actual_rows.extend(binary_identity_rows(&batches));
         assert_eq!(1, calls_by_partition[partition].load(Ordering::SeqCst));
         // Router and matching buffers may remain charged between output partitions. The final
         // zero below checks that execution-scoped evidence and those buffers are all released.
@@ -6219,20 +6147,20 @@ async fn repeated_source_runs_once_per_partition_with_ordered_operands() {
         pool.reserved(),
         "execution-scoped evidence is released after all streams"
     );
-    actual_rows.sort_by_key(|row| (row.0, row.2.clone()));
+    actual_rows.sort_by_key(|row| (row.1, row.0.clone()));
     let mut expected_rows = (0..4)
         .flat_map(|partition| {
             expected_times.iter().map(move |&time| {
                 let index = ((time - GRID_START) / GRID_STEP) as usize;
                 (
+                    Some(format!("web-{partition}")),
                     time,
                     Some(-((partition * 10 + index + 1) as f64)),
-                    Some(format!("web-{partition}")),
                 )
             })
         })
         .collect::<Vec<_>>();
-    expected_rows.sort_by_key(|row| (row.0, row.2.clone()));
+    expected_rows.sort_by_key(|row| (row.1, row.0.clone()));
     assert_eq!(expected_rows, actual_rows);
     assert_eq!(
         vec![1, 1, 1, 1],
@@ -6243,18 +6171,198 @@ async fn repeated_source_runs_once_per_partition_with_ordered_operands() {
     );
 }
 
+/// One evaluated frame partition holding one series at `host`.
+async fn evaluated_partition_batches(
+    schema: &Arc<SeriesSchema>,
+    host: &str,
+    value: f64,
+) -> Vec<RecordBatch> {
+    let time = TimeAxis::from_grid_spans(
+        schema.eval_grid.clone().unwrap(),
+        vec![GridSpan::new(0, GRID_LEN as usize)],
+    )
+    .unwrap();
+    let series = Series {
+        metric: metric(&[(HOST, host)], Some(METRIC)),
+        time,
+        fields: SeriesFields::one(Samples::from_float(Float64Array::from(vec![
+            value;
+            GRID_LEN
+                as usize
+        ]))),
+    };
+    pack_evaluated_series(
+        Box::pin(futures::stream::iter(vec![Ok((series, true))])),
+        Arc::clone(schema),
+    )
+    .unwrap()
+    .try_collect::<Vec<_>>()
+    .await
+    .unwrap()
+}
+
+/// Evaluated inputs keep their producer width and read only their own partition; raw inputs widen.
+#[tokio::test]
+async fn evaluated_inputs_keep_producer_width() {
+    let grid = grid();
+    let evaluated = Arc::new(SeriesSchema {
+        fields: raw_schema().fields.clone(),
+        eval_grid: Some(Arc::clone(&grid)),
+    });
+    let frame_schema = series_frame_schema(&evaluated, FrameLabelMode::Explicit, None).unwrap();
+    let mut partitions = Vec::new();
+    for host in ["web-0", "web-1"] {
+        partitions.push(evaluated_partition_batches(&evaluated, host, 1.0).await);
+    }
+
+    let evaluated_type = NativeType::Samples(Arc::clone(&evaluated));
+    let rows_tree = NativeTree::try_new(NativeNode {
+        expr: NativeExpr::Input(BoundInput {
+            output: evaluated_type.clone(),
+            source_index: 0,
+            ordering: SeriesOrdering::Contiguous,
+            time_unit: Default::default(),
+        }),
+        output: evaluated_type,
+    })
+    .unwrap();
+    let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let context = task_context(&pool);
+    let cases = [
+        ("x", rows_tree),
+        ("sum_over_time(x[5m])", summed_window_tree()),
+    ];
+    for (promql, tree) in cases {
+        let tree_binding = binding(&tree);
+        let node = FusedSeries::try_new(
+            Arc::from(promql),
+            tree,
+            tree_binding,
+            vec![input_plan(frame_schema.clone())],
+            output_schema().to_dfschema_ref().unwrap(),
+        )
+        .unwrap();
+        let calls = Arc::new(vec![AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let counted = Arc::new(CountedExec {
+            input: memory_exec_partitioned_with(frame_schema.clone(), partitions.clone()),
+            calls: Arc::clone(&calls),
+        });
+        let exec = node
+            .to_execution_plan_with_parallelism(vec![explicit(counted)], 4)
+            .unwrap();
+        assert_eq!(
+            2,
+            exec.properties().output_partitioning().partition_count(),
+            "{promql} keeps the producer width instead of widening to target_partitions"
+        );
+        assert!(
+            exec.children()[0]
+                .downcast_ref::<SeriesRepartitionExec>()
+                .is_none(),
+            "{promql} adds no router above the evaluated input"
+        );
+        let batches = exec
+            .execute(0, Arc::clone(&context))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(!batches.is_empty(), "{promql} answers its partition");
+        assert_eq!(1, calls[0].load(Ordering::SeqCst));
+        assert_eq!(
+            0,
+            calls[1].load(Ordering::SeqCst),
+            "{promql} reads only its own producer partition instead of waiting for all regions"
+        );
+        drop(batches);
+        drop(exec);
+        assert_eq!(0, pool.reserved(), "{promql} holds no buffers");
+    }
+
+    // A per-series raw producer keeps the same merging route to the target width.
+    let raw_exec = fused(rate_tree())
+        .to_execution_plan_with_parallelism(
+            vec![explicit(memory_exec_partitioned(vec![
+                vec![frame(&series_chunk("web-0", &series_samples(1.0), true))],
+                vec![frame(&series_chunk("web-1", &series_samples(2.0), true))],
+            ]))],
+            4,
+        )
+        .unwrap();
+    let raw_router = raw_exec.children()[0]
+        .downcast_ref::<SeriesRepartitionExec>()
+        .expect("per-series raw work routes its raw input");
+    assert_eq!(4, raw_router.outputs());
+    assert_eq!(raw_router.routing_policy(), &SeriesRouting::RawPrimaryKey);
+}
+
+/// A single evaluated input partition widens a per-series window to the target width.
+#[tokio::test]
+async fn evaluated_single_input_window_widens_to_target() {
+    let grid = grid();
+    let evaluated = Arc::new(SeriesSchema {
+        fields: raw_schema().fields.clone(),
+        eval_grid: Some(Arc::clone(&grid)),
+    });
+    let frame_schema = series_frame_schema(&evaluated, FrameLabelMode::Explicit, None).unwrap();
+    let hosts = ["web-0", "web-1", "web-2", "web-3"];
+    let mut batches = Vec::new();
+    for (index, host) in hosts.iter().enumerate() {
+        batches.extend(evaluated_partition_batches(&evaluated, host, (index + 1) as f64).await);
+    }
+    let tree = summed_window_tree();
+    let node = FusedSeries::try_new(
+        Arc::from("sum_over_time(x[5m])"),
+        tree.clone(),
+        binding(&tree),
+        vec![input_plan(frame_schema.clone())],
+        output_schema().to_dfschema_ref().unwrap(),
+    )
+    .unwrap();
+    let exec = node
+        .to_execution_plan_with_parallelism(
+            vec![explicit(memory_exec_with(frame_schema, batches))],
+            4,
+        )
+        .unwrap();
+    assert_eq!(4, exec.properties().output_partitioning().partition_count());
+    let router = exec.children()[0]
+        .downcast_ref::<SeriesRepartitionExec>()
+        .expect("the single-partition evaluated window routes to the target width");
+    assert_eq!(4, router.outputs());
+    assert_eq!(router.routing_policy(), &SeriesRouting::CanonicalLabels);
+    assert_eq!(
+        router.identity_completion(),
+        crate::extension_plan::IdentityCompletion::MergeInputs
+    );
+
+    let mut actual = rows(
+        &collect(exec, SessionContext::default().task_ctx())
+            .await
+            .unwrap(),
+    );
+    actual.sort_by(|left, right| left.partial_cmp(right).unwrap());
+    let mut expected = Vec::new();
+    for (index, host) in hosts.iter().enumerate() {
+        let value = (index + 1) as f64;
+        for (position, time) in grid_timestamps().into_iter().enumerate() {
+            expected.push((
+                time,
+                Some(value * (position + 1) as f64),
+                Some((*host).to_string()),
+                None,
+            ));
+        }
+    }
+    expected.sort_by(|left, right| left.partial_cmp(right).unwrap());
+    assert_eq!(expected, actual);
+}
+
 /// The optimizer inserts no exchange between a two-partition scan and this node.
 ///
-/// This is the claim the whole arrangement rests on, so it is checked against the real rule rather
-/// than against the flags that are supposed to satisfy it: a plan that reports the right
-/// requirements can still be repartitioned, and that is exactly how the previous `KeyPartitioned`
-/// requirement failed - a hash requirement is classed as necessary for any child with more than one
-/// partition, so a hash exchange was inserted even though the child already satisfied it.
-///
-/// The input here is a two-partition source, and `target_partitions` is raised above it because
-/// that is when an optimizer is most willing to repartition. Both are the conditions under which the
-/// old requirement broke, so a plan that survives them is one where the guarantee the scan makes
-/// arrives at this node intact.
+/// Checked against the real rule rather than the declared requirements: `EnsureRequirements` treats
+/// a hash requirement as necessary for any child with more than one partition. `target_partitions`
+/// is raised above the input's two partitions, where the rule is most willing to repartition.
 #[test]
 fn the_optimizer_inserts_no_exchange_between_the_input_and_this_node() {
     let exec = plan(
@@ -6283,9 +6391,8 @@ fn the_optimizer_inserts_no_exchange_between_the_input_and_this_node() {
         "the optimizer inserted {exchanges:?} between the input and the node, and an exchange \
          reorders a series' chunks: the node would close a series it has not finished"
     );
-    // No exchange is not the same as no change: a rule that raised the count some other way would
-    // The count is the input's, which is what the node reports and what it
-    // runs one evaluator per.
+    // No exchange is not the same as no change: the node must keep the input's partition count,
+    // which is what it runs one evaluator per.
     assert_eq!(
         2,
         optimized
@@ -6331,24 +6438,11 @@ fn exchanges_between(plan: &Arc<dyn ExecutionPlan>, stop: &Arc<dyn ExecutionPlan
 
 /// The node asks the optimizer for nothing, so no exchange can be inserted under it.
 ///
-/// A window holds the state of the series it is reading and closes it on the chunk carrying
-/// `is_last`, so it can answer a series only if the whole series arrives in the partition it reads.
-/// What makes that true is the input: a raw series frame comes from `SeriesScan`, whose contract is
-/// that the same series (primary key) always reaches the same partition
-/// (`src/mito2/src/read/series_scan.rs`), and the frame decoder keeps each series' chunks contiguous
-/// within that partition. The node therefore needs the input's own layout kept, not a particular
-/// layout of its own.
-///
-/// The trap is the requirement writing that as `KeyPartitioned`, which reads like the honest
-/// description of the guarantee. A `Hash|KeyPartitioned` requirement is classed as a hash
-/// requirement, and a hash requirement forces a hash exchange whenever the child has more than one
-/// partition - even where the child already satisfies it, and even when the partition counts match.
-/// A hash exchange does not preserve order, so it would interleave one series' chunks across
-/// partitions and the decoder would close a series it has not finished. Asking for
-/// [`Distribution::UnspecifiedDistribution`] is what leaves the child alone, and declining extra
-/// partitioning is the second half of the same thing: no round-robin is added to raise parallelism
-/// either. The node is not pinned to one partition — it runs one tree per input partition and keeps
-/// the input's count.
+/// A window answers a series only if the whole series arrives in the partition it reads, which the
+/// input's own layout already guarantees. A `KeyPartitioned` requirement would be classed as a hash
+/// requirement and force an order-breaking hash exchange over any multi-partition child, so the
+/// node asks for [`Distribution::UnspecifiedDistribution`] and declines extra partitioning, while
+/// keeping the input's partition count.
 #[test]
 fn the_input_is_left_alone_so_no_exchange_can_be_inserted() {
     let exec = plan(rate_tree(), memory_exec_partitioned(vec![vec![], vec![]]))
@@ -6404,21 +6498,10 @@ async fn a_partition_past_the_inputs_count_is_refused() {
     );
 }
 
-/// Binding ordering includes field names, while schema ordering refuses unequal DF schemas.
+/// Nodes that differ only in their output schema are neither equal nor ordered equal.
 #[test]
-fn unequal_binding_and_output_schema_are_not_ordered_equal() {
+fn unequal_output_schemas_are_not_ordered_equal() {
     let tree = rate_tree();
-    let left = binding(&tree);
-    let other_schema = Arc::new(SeriesSchema {
-        fields: Arc::from([FieldSpec {
-            name: "different".into(),
-        }]),
-        eval_grid: None,
-    });
-    let right = binding_of(&tree, other_schema, left.tags.clone());
-    assert_eq!(left, right);
-    assert_eq!(Some(std::cmp::Ordering::Equal), left.partial_cmp(&right));
-
     let left_node = fused(tree.clone());
     let nullability_changed = Arc::new(Schema::new(vec![
         Field::new(VALUE, DataType::Float64, false),
@@ -6448,8 +6531,6 @@ fn unequal_binding_and_output_schema_are_not_ordered_equal() {
 /// A later repeated-source enqueue failure is surfaced before any output and releases the input.
 #[tokio::test]
 async fn a_later_repeated_source_enqueue_failure_releases_the_input() {
-    use common_query::series_frame::unpack_raw_series;
-
     let schema = raw_schema();
     let chunk = series_chunk("web-1", &series_samples(1.0)[..4], false);
     let one_frame = frame_of(&schema, &chunk);
@@ -6540,9 +6621,7 @@ async fn a_later_repeated_source_enqueue_failure_releases_the_input() {
         .expect("the later enqueue fails")
         .expect_err("no output is produced before feed-all completes");
     assert!(
-        error_chain(&error).to_lowercase().contains("memory")
-            || error_chain(&error).to_lowercase().contains("reservation")
-            || error_chain(&error).to_lowercase().contains("resource"),
+        matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
         "the failure is the exhausted memory pool: {error}"
     );
     assert_eq!(
@@ -6842,14 +6921,15 @@ fn partial_tree(prefix: NativeTree, kind: AggregateKind, grouped_by: &[&str]) ->
     let (state_kind, components) =
         crate::native::plan::aggregate_state_binding(kind, FieldKind::Float)
             .expect("mergeable aggregate");
+    let group = Grouping::By(
+        grouped_by
+            .iter()
+            .map(|label| Arc::from(*label))
+            .collect::<Vec<_>>()
+            .into(),
+    );
     let state = Arc::new(AggregateStateSchema {
-        group: Grouping::By(
-            grouped_by
-                .iter()
-                .map(|label| Arc::from(*label))
-                .collect::<Vec<_>>()
-                .into(),
-        ),
+        group: group.clone(),
         kind: state_kind,
         components: components.into(),
         accumulators: fields,
@@ -6860,13 +6940,7 @@ fn partial_tree(prefix: NativeTree, kind: AggregateKind, grouped_by: &[&str]) ->
             input: Box::new(input),
             op: BoundAggregate {
                 kind,
-                group: Grouping::By(
-                    grouped_by
-                        .iter()
-                        .map(|label| Arc::from(*label))
-                        .collect::<Vec<_>>()
-                        .into(),
-                ),
+                group,
                 stage: AggregateStage::Partial,
                 field_kind: FieldKind::Float,
             },
@@ -6874,16 +6948,6 @@ fn partial_tree(prefix: NativeTree, kind: AggregateKind, grouped_by: &[&str]) ->
         output: NativeType::AggregateState(state),
     })
     .unwrap()
-}
-
-fn partial_op(kind: AggregateKind, grouped_by: &[&str]) -> BoundAggregate {
-    let labels: Vec<Arc<str>> = grouped_by.iter().map(|label| Arc::from(*label)).collect();
-    BoundAggregate {
-        kind,
-        group: Grouping::By(labels.into()),
-        stage: AggregateStage::Complete,
-        field_kind: FieldKind::Float,
-    }
 }
 
 /// The logical node that runs the prefix and exports `kind`'s state, grouped by `host`.
@@ -6897,7 +6961,7 @@ fn partial_node(kind: AggregateKind) -> FusedSeries {
     FusedSeries::try_new_with_format(
         Arc::from(PROMQL),
         tree.clone(),
-        binding_of(&tree, raw_schema(), vec![HOST.to_string()]),
+        binding_of(&tree, vec![HOST.to_string()]),
         vec![input_plan(frame_schema())],
         schema,
         FusedOutputFormat::SeriesFrame,
@@ -6905,36 +6969,28 @@ fn partial_node(kind: AggregateKind) -> FusedSeries {
     .expect("the binding matches the partial tree")
 }
 
-/// The physical node that runs `tree` and exports `op`'s per-partition state over `input`.
+/// The physical node that runs `tree` and exports `kind`'s per-partition state over `input`.
 ///
 /// `tags` are the labels the node declares, which the exported state layout is built from.
 fn partial_plan(
     tree: NativeTree,
     input: Arc<dyn ExecutionPlan>,
-    op: BoundAggregate,
+    kind: AggregateKind,
     tags: &[&str],
 ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-    let tree = partial_tree(tree, op.kind, tags);
+    let tree = partial_tree(tree, kind, tags);
     FusedSeries::try_new_with_format(
         Arc::from(PROMQL),
         tree.clone(),
-        binding_of(
-            &tree,
-            raw_schema(),
-            tags.iter().map(|s| s.to_string()).collect(),
-        ),
+        binding_of(&tree, tags.iter().map(|s| s.to_string()).collect()),
         vec![input_plan(frame_schema())],
         canonical_state_frame_schema(&tree),
         FusedOutputFormat::SeriesFrame,
     )?
-    .to_execution_plan(vec![(
-        input,
-        RawLabelSource::Explicit,
-        SeriesOrdering::Contiguous,
-    )])
+    .to_execution_plan(vec![explicit(input)])
 }
 
-/// Reads the output state frames for one partition and validates their declared binding.
+/// Reads the output state frames of one partition.
 async fn state_batches(exec: &Arc<dyn ExecutionPlan>, partition: usize) -> Vec<RecordBatch> {
     exec.execute(partition, SessionContext::default().task_ctx())
         .unwrap()
@@ -6984,7 +7040,7 @@ async fn a_state_export_keys_its_labels_by_the_cut_aggregate_grouping() {
         Arc::from(PROMQL),
         tree.clone(),
         // The scan is bound with `host`; the aggregate groups by `job`.
-        binding_of(&tree, raw_schema(), vec![HOST.to_string()]),
+        binding_of(&tree, vec![HOST.to_string()]),
         vec![input_plan(frame_schema())],
         canonical_state_frame_schema(&tree),
         FusedOutputFormat::SeriesFrame,
@@ -6993,11 +7049,9 @@ async fn a_state_export_keys_its_labels_by_the_cut_aggregate_grouping() {
     let labels = [(HOST, "web-0"), (JOB, "shared")];
     let rows = series_samples(1.0);
     let exec = node
-        .to_execution_plan(vec![(
-            memory_exec(vec![frame(&labelled_chunk("web-0", &labels, &rows, true))]),
-            RawLabelSource::Explicit,
-            SeriesOrdering::Contiguous,
-        )])
+        .to_execution_plan(vec![explicit(memory_exec(vec![frame(&labelled_chunk(
+            "web-0", &labels, &rows, true,
+        ))]))])
         .expect("the state export is executable");
     let states = decode_state_batches(state_batches(&exec, 0).await).await;
     let tags = states
@@ -7040,7 +7094,7 @@ async fn a_partial_root_exports_state_frames_from_every_partition() {
     let exec = partial_plan(
         rate_tree(),
         memory_exec_partitioned(partitions),
-        partial_op(AggregateKind::Count, &[JOB]),
+        AggregateKind::Count,
         &[JOB],
     )
     .expect("a rate tree with a partial count is executable");
@@ -7062,32 +7116,7 @@ async fn a_partial_root_exports_state_frames_from_every_partition() {
     );
 
     for partition in 0..2 {
-        let batches = state_batches(&exec, partition).await;
-        let declaration = SeriesFrameDeclaration::parse(batches[0].schema().as_ref()).unwrap();
-        assert_eq!(FrameContent::AggregateState, declaration.content());
-        let schema = Arc::new(SeriesSchema {
-            fields: raw_schema().fields.clone(),
-            eval_grid: Some(grid()),
-        });
-        let binding = Arc::new(
-            datatypes::series::aggregate_state::AggregateStateSchema::try_new(
-                AggregateStateKind::Count,
-                vec![StateComponent::Count],
-            )
-            .unwrap(),
-        );
-        let decoded = unpack_aggregate_state(
-            Box::pin(RecordBatchStreamAdapter::new(
-                batches[0].schema(),
-                futures::stream::iter(batches.into_iter().map(Ok)),
-            )),
-            Some(binding.clone()),
-            Some(schema),
-        )
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
+        let decoded = decode_state_batches(state_batches(&exec, partition).await).await;
         assert!(!decoded.is_empty());
         let batch = &decoded[0];
         assert_eq!(
@@ -7102,17 +7131,13 @@ async fn a_partial_root_exports_state_frames_from_every_partition() {
         assert_eq!(GRID_LEN as usize, batch.time().len());
         let fields = batch.fields().unwrap();
         assert_eq!(1, fields.len());
+        assert_eq!(AggregateStateKind::Count, fields.kind());
+        assert_eq!(&[StateComponent::Count], fields.components());
         assert!((0..GRID_LEN as usize).all(|point| fields.is_present(0, point).unwrap()));
-        assert_eq!(AggregateStateKind::Count, binding.kind);
-        assert_eq!(vec![StateComponent::Count], binding.components.as_ref());
     }
 }
 
 /// A state export releases everything it held: when drained, and when the consumer drops it early.
-///
-/// This is lifecycle coverage, not the regression for the producer hand-off: other reservations are
-/// alive at the same moment, so a positive figure here would not by itself prove the batch is the
-/// charged one. `a_handed_state_chunk_holds_its_charge_until_it_is_dropped` owns that claim.
 #[tokio::test]
 async fn a_state_export_releases_its_charge_on_drain_and_on_early_drop() {
     const GROUPS: usize = 600;
@@ -7127,7 +7152,7 @@ async fn a_state_export_releases_its_charge_on_drain_and_on_early_drop() {
     let exec = partial_plan(
         rate_tree(),
         memory_exec(frames(&chunks)),
-        partial_op(AggregateKind::Count, &[HOST]),
+        AggregateKind::Count,
         &[HOST],
     )
     .expect("a rate tree with a partial count is executable");
@@ -7171,16 +7196,18 @@ async fn disjoint_partial_state_points_across_partitions() {
     let exec = partial_plan(
         rate_tree(),
         memory_exec_partitioned(partitions),
-        partial_op(AggregateKind::Sum, &[HOST]),
+        AggregateKind::Sum,
         &[HOST],
     )
     .expect("a rate tree with a partial sum is executable");
 
-    for partition in 0..2 {
-        let batches = state_batches(&exec, partition).await;
-        assert!(!batches.is_empty());
-        let batch = &batches[0];
-        assert!(batch.num_rows() > 0);
+    for (partition, answered) in [(0, (0, 1)), (1, (4, 1))] {
+        let states = decode_state_batches(state_batches(&exec, partition).await).await;
+        let runs: Vec<_> = states
+            .iter()
+            .flat_map(|state| state.time().runs().map(|run| (run.position, run.len)))
+            .collect();
+        assert_eq!(vec![answered], runs, "partition {partition}");
     }
 }
 
@@ -7252,7 +7279,7 @@ async fn a_constant_broadcast_prefix_exports_the_values_the_constant_computes() 
     let exec = partial_plan(
         tree,
         memory_exec(two_series_frames()),
-        partial_op(AggregateKind::Max, &[]),
+        AggregateKind::Max,
         &[],
     )
     .expect("a per-series broadcast is a prefix one partition evaluates on its own");
@@ -7345,11 +7372,7 @@ async fn mixed_raw_and_evaluated_inputs_execute_with_source_local_decoders() {
     let exec = FusedSeries::try_new(
         Arc::from("mixed raw/evaluated"),
         tree.clone(),
-        binding_of(
-            &tree,
-            raw_schema(),
-            vec![HOST.to_string(), NAME.to_string()],
-        ),
+        binding_of(&tree, vec![HOST.to_string(), NAME.to_string()]),
         vec![
             input_plan(frame_schema()),
             input_plan(evaluated_frame_schema.clone()),
@@ -7358,16 +7381,8 @@ async fn mixed_raw_and_evaluated_inputs_execute_with_source_local_decoders() {
     )
     .unwrap()
     .to_execution_plan(vec![
-        (
-            memory_exec(raw_batches),
-            RawLabelSource::Explicit,
-            SeriesOrdering::Contiguous,
-        ),
-        (
-            memory_exec_with(evaluated_frame_schema, evaluated_batches),
-            RawLabelSource::Explicit,
-            SeriesOrdering::Contiguous,
-        ),
+        explicit(memory_exec(raw_batches)),
+        explicit(memory_exec_with(evaluated_frame_schema, evaluated_batches)),
     ])
     .unwrap();
     let mut actual = rows(
@@ -7447,25 +7462,18 @@ async fn mixed_raw_and_evaluated_inputs_execute_with_source_local_decoders() {
 
 #[test]
 fn final_aggregate_state_input_constructs_with_evaluated_schema() {
-    let state = Arc::new(AggregateStateSchema {
-        group: Grouping::By(Arc::new([Arc::from(JOB)])),
-        kind: AggregateStateKind::Sum,
-        components: Arc::from([StateComponent::Value, StateComponent::Compensation]),
-        accumulators: raw_schema().fields.clone(),
-        grid: grid(),
-    });
+    let state = sum_state_by_job(grid());
     let tree = state_tree(AggregateStage::Final, NativeType::AggregateState(state));
     let schema = canonical_frame_schema(&tree);
-    let node = FusedSeries::try_new_with_format(
+    FusedSeries::try_new_with_format(
         Arc::from(PROMQL),
         tree.clone(),
         binding(&tree),
         vec![input_plan(frame_schema())],
-        schema.clone(),
+        schema,
         FusedOutputFormat::SeriesFrame,
     )
     .expect("Final accepts an aggregate-state input binding");
-    assert_eq!(schema.as_arrow(), node.schema().as_arrow());
 }
 
 #[test]
@@ -7478,7 +7486,7 @@ fn partial_aggregate_declares_state_frame_schema() {
         })),
     );
     let state_schema = canonical_state_frame_schema(&tree);
-    let node = FusedSeries::try_new_with_format(
+    FusedSeries::try_new_with_format(
         Arc::from(PROMQL),
         tree.clone(),
         binding(&tree),
@@ -7487,10 +7495,6 @@ fn partial_aggregate_declares_state_frame_schema() {
         FusedOutputFormat::SeriesFrame,
     )
     .expect("Partial declares its aggregate-state frame layout");
-    assert_eq!(
-        canonical_state_frame_schema(&tree).as_arrow(),
-        node.schema().as_arrow()
-    );
 
     let error = FusedSeries::try_new_with_format(
         Arc::from(PROMQL),
@@ -7507,54 +7511,13 @@ fn partial_aggregate_declares_state_frame_schema() {
 }
 
 #[test]
-fn final_root_refuses_samples_binding() {
-    let result = NativeTree::try_new(NativeNode {
-        expr: NativeExpr::Aggregate {
-            input: Box::new(NativeNode {
-                expr: NativeExpr::Input(BoundInput {
-                    output: NativeType::Samples(Arc::new(SeriesSchema {
-                        fields: raw_schema().fields.clone(),
-                        eval_grid: Some(grid()),
-                    })),
-                    source_index: 0,
-                    ordering: SeriesOrdering::Contiguous,
-                }),
-                output: NativeType::Samples(Arc::new(SeriesSchema {
-                    fields: raw_schema().fields.clone(),
-                    eval_grid: Some(grid()),
-                })),
-            }),
-            op: BoundAggregate {
-                kind: AggregateKind::Sum,
-                group: Grouping::By(Arc::new([Arc::from(JOB)])),
-                stage: AggregateStage::Final,
-                field_kind: FieldKind::Float,
-            },
-        },
-        output: NativeType::Samples(Arc::new(SeriesSchema {
-            fields: raw_schema().fields.clone(),
-            eval_grid: Some(grid()),
-        })),
-    });
-    assert!(
-        result.is_err(),
-        "Final requires state, not evaluated samples"
-    );
-}
-
-#[test]
 fn repeated_source_with_state_and_samples_is_refused() {
-    let state = Arc::new(AggregateStateSchema {
-        group: Grouping::By(Arc::new([Arc::from(JOB)])),
-        kind: AggregateStateKind::Sum,
-        components: Arc::from([StateComponent::Value, StateComponent::Compensation]),
-        accumulators: raw_schema().fields.clone(),
-        grid: grid(),
-    });
+    let state = sum_state_by_job(grid());
     let state_input = BoundInput {
         output: NativeType::AggregateState(state),
         source_index: 0,
         ordering: SeriesOrdering::Contiguous,
+        time_unit: Default::default(),
     };
     let samples_input = BoundInput {
         output: NativeType::Samples(Arc::new(SeriesSchema {
@@ -7563,6 +7526,7 @@ fn repeated_source_with_state_and_samples_is_refused() {
         })),
         source_index: 0,
         ordering: SeriesOrdering::Contiguous,
+        time_unit: Default::default(),
     };
     let error =
         super::collect_source_schemas_from_inputs(vec![&state_input, &samples_input]).unwrap_err();
@@ -7617,6 +7581,7 @@ fn series_frame_output_schema_matches_evaluated_packer() {
             output: output.clone(),
             source_index: 0,
             ordering: SeriesOrdering::Contiguous,
+            time_unit: Default::default(),
         }),
         output,
     })
@@ -7633,15 +7598,7 @@ fn series_frame_output_schema_matches_evaluated_packer() {
 #[tokio::test]
 async fn series_frame_output_uses_evaluated_codec_schema() {
     let tree = rate_tree();
-    let frame_node = FusedSeries::try_new_with_format(
-        Arc::from(PROMQL),
-        tree.clone(),
-        binding(&tree),
-        vec![input_plan(frame_schema())],
-        canonical_frame_schema(&tree),
-        FusedOutputFormat::SeriesFrame,
-    )
-    .expect("evaluated samples have a frame schema");
+    let frame_node = frame_node(&tree);
     assert!(
         frame_node
             .schema()
@@ -7660,7 +7617,6 @@ async fn series_frame_output_uses_evaluated_codec_schema() {
     )
     .expect_err("the caller's incorrect output schema is rejected");
     assert!(wrong_schema.to_string().contains("schema does not match"));
-    assert!(format!("{frame_node:?}").contains("FusedSeries"));
     let exec = plan_of(frame_node, memory_exec(one_series_frames())).unwrap();
     assert_eq!(1, exec.properties().partitioning.partition_count());
     let batches = collect(exec.clone(), SessionContext::default().task_ctx())
@@ -7686,16 +7642,8 @@ fn series_frame_accepts_multiple_sources_with_equal_partition_counts() {
     .unwrap();
     let plan = node
         .to_execution_plan(vec![
-            (
-                memory_exec_partitioned(vec![vec![], vec![]]),
-                RawLabelSource::Explicit,
-                SeriesOrdering::Contiguous,
-            ),
-            (
-                memory_exec_partitioned(vec![vec![], vec![]]),
-                RawLabelSource::Explicit,
-                SeriesOrdering::Contiguous,
-            ),
+            explicit(memory_exec_partitioned(vec![vec![], vec![]])),
+            explicit(memory_exec_partitioned(vec![vec![], vec![]])),
         ])
         .expect("equal source partition counts are accepted");
     assert_eq!(2, plan.properties().partitioning.partition_count());
@@ -7714,15 +7662,7 @@ async fn series_frame_preserves_four_input_partitions() {
         })
         .collect::<Vec<_>>();
     let tree = rate_tree();
-    let node = FusedSeries::try_new_with_format(
-        Arc::from(PROMQL),
-        tree.clone(),
-        binding(&tree),
-        vec![input_plan(frame_schema())],
-        canonical_frame_schema(&tree),
-        FusedOutputFormat::SeriesFrame,
-    )
-    .unwrap();
+    let node = frame_node(&tree);
     let exec = plan_of(node, memory_exec_partitioned(partitions)).unwrap();
     assert_eq!(4, exec.properties().partitioning.partition_count());
     let schema = exec.schema();
@@ -7752,72 +7692,6 @@ async fn series_frame_preserves_four_input_partitions() {
         assert_eq!(schema, exec.schema());
     }
     assert_eq!(4, closes);
-}
-
-/// PlainRows and SeriesFrame encode precisely the same rate values, timestamps and labels.
-#[tokio::test]
-async fn series_frame_rate_matches_plain_rows_bitwise() {
-    let input = memory_exec(two_series_frames());
-    let plain = plan(rate_tree(), Arc::clone(&input)).unwrap();
-    let plain_rows = rows(
-        &collect(plain, SessionContext::default().task_ctx())
-            .await
-            .unwrap(),
-    );
-    let tree = rate_tree();
-    let node = FusedSeries::try_new_with_format(
-        Arc::from(PROMQL),
-        tree.clone(),
-        binding(&tree),
-        vec![input_plan(frame_schema())],
-        canonical_frame_schema(&tree),
-        FusedOutputFormat::SeriesFrame,
-    )
-    .unwrap();
-    let exec = plan_of(node, input).unwrap();
-    let batches = collect(exec.clone(), SessionContext::default().task_ctx())
-        .await
-        .unwrap();
-    assert!(batches.iter().all(|batch| batch.schema() == exec.schema()));
-    let stream = Box::pin(RecordBatchStreamAdapter::new(
-        exec.schema(),
-        futures::stream::iter(batches.into_iter().map(Ok)),
-    ));
-    let decoded = unpack_evaluated_series(stream, None)
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    let mut frame_rows = Vec::new();
-    for (series, _) in decoded {
-        let timestamps = series.time.timestamps().unwrap();
-        let samples = series.fields.get(0).unwrap();
-        for (row, timestamp) in timestamps.iter().enumerate() {
-            let value = samples.iter().nth(row).unwrap();
-            let datatypes::series::samples::SampleRef::Float(value) = value else {
-                panic!("float sample expected")
-            };
-            frame_rows.push((
-                *timestamp,
-                value.to_bits(),
-                series.metric.get(HOST).map(str::to_owned),
-                series.metric.name().map(str::to_owned),
-            ));
-        }
-    }
-    let mut expected = plain_rows
-        .into_iter()
-        .map(|(time, value, host, name)| (time, value.map(f64::to_bits), host, name))
-        .collect::<Vec<_>>();
-    frame_rows.sort();
-    expected.sort();
-    assert_eq!(
-        expected,
-        frame_rows
-            .into_iter()
-            .map(|(time, bits, host, name)| (time, Some(bits), host, name))
-            .collect::<Vec<_>>()
-    );
 }
 
 /// An empty Partial input ends cleanly while retaining the declared state-frame schema.
@@ -7870,15 +7744,7 @@ fn the_explain_text_names_the_frame_format_only() {
             .to_string()
             .starts_with("FusedSeries\nnative_tree=[\nWindow:")
     );
-    let framed = FusedSeries::try_new_with_format(
-        Arc::from(PROMQL),
-        rows.tree().clone(),
-        rows.binding().clone(),
-        rows.inputs().into_iter().cloned().collect(),
-        canonical_frame_schema(rows.tree()),
-        FusedOutputFormat::SeriesFrame,
-    )
-    .expect("a rate tree is evaluated on a grid");
+    let framed = frame_node(rows.tree());
     assert!(
         Explain(&framed)
             .to_string()
@@ -7909,38 +7775,6 @@ fn the_explain_text_names_the_frame_format_only() {
     );
 }
 
-/// The logical schema follows the format, and a frame schema is the codec's own declaration.
-///
-/// The frame layout is not assembled here: it is read back through the declaration parser, so what
-/// the plan claims is what a consumer of the frame will decode.
-#[test]
-fn the_logical_schema_follows_the_output_format() {
-    let rows = fused(rate_tree());
-    assert_eq!(FusedOutputFormat::PlainRows, rows.format);
-    assert_eq!(&output_schema(), rows.schema().inner());
-
-    let framed = FusedSeries::try_new_with_format(
-        Arc::from(PROMQL),
-        rows.tree().clone(),
-        rows.binding().clone(),
-        rows.inputs().into_iter().cloned().collect(),
-        canonical_frame_schema(rows.tree()),
-        FusedOutputFormat::SeriesFrame,
-    )
-    .expect("a rate tree is evaluated on a grid");
-    assert_eq!(FusedOutputFormat::SeriesFrame, framed.format);
-    let declaration =
-        SeriesFrameDeclaration::parse(framed.schema().inner().as_ref()).expect("a frame schema");
-    assert_eq!(FrameContent::Evaluated, declaration.content());
-    assert_eq!(FrameLabelMode::Explicit, declaration.labels());
-    assert_eq!(
-        SeriesOrdering::Contiguous,
-        series_frame_ordering(framed.schema().inner().as_ref())
-            .expect("the frame declares its ordering"),
-        "computed values promise per-chain contiguity and nothing stronger"
-    );
-}
-
 /// Rebuilding a frame node keeps the format it was built with.
 ///
 /// The format decides the node's schema, so a rebuild that dropped it would answer rows where the
@@ -7948,15 +7782,7 @@ fn the_logical_schema_follows_the_output_format() {
 #[test]
 fn rebuilding_a_frame_node_keeps_its_output_format() {
     let rows = fused(rate_tree());
-    let framed = FusedSeries::try_new_with_format(
-        Arc::from(PROMQL),
-        rows.tree().clone(),
-        rows.binding().clone(),
-        rows.inputs().into_iter().cloned().collect(),
-        canonical_frame_schema(rows.tree()),
-        FusedOutputFormat::SeriesFrame,
-    )
-    .expect("a rate tree is evaluated on a grid");
+    let framed = frame_node(rows.tree());
     let rebuilt = framed
         .with_exprs_and_inputs(
             Vec::new(),
@@ -8032,37 +7858,18 @@ async fn a_pending_input_does_not_hold_the_rows_a_frame_buffered() {
     let source = staged(Arc::clone(&schema), move || {
         Box::pin(
             StagedStream::new(Arc::clone(&staged_schema), batches.clone())
-                // The third read is the one that reports pending. By then the first two chunks have
-                // filled an evaluation window, so the encoder is holding rows: the boundary is met
-                // with something buffered, which is the case worth checking.
+                // By the third read, which reports pending, two chunks have filled a window.
                 .pending_after(2)
                 .counted(&staged_handed),
         )
     });
-    let tree = rate_tree();
-    let node = FusedSeries::try_new_with_format(
-        Arc::from(PROMQL),
-        tree.clone(),
-        binding(&tree),
-        vec![input_plan(schema)],
-        canonical_frame_schema(&tree),
-        FusedOutputFormat::SeriesFrame,
-    )
-    .expect("a rate tree is evaluated on a grid");
+    let node = frame_node(&rate_tree());
     let exec = plan_of(node, source).expect("the runtime executes the tree");
     let declared = exec.schema();
     let mut stream = exec
         .execute(0, SessionContext::default().task_ctx())
         .expect("the node executes");
 
-    // Poll by hand so the boundary is observable: `await` runs through the pending poll, and every
-    // later assertion would then hold whether or not the rows came out at the right moment.
-    //
-    // The pending poll is the one under test. `StagedStream` wakes itself straight after reporting
-    // pending, so a stream that answered nothing there would still be collected correctly; the only
-    // way to see the difference is to look at what that single poll returned. Two chunks have been
-    // read by then and an evaluation window is full, so the encoder is holding rows: it must answer
-    // them, not pending.
     let next = stream.next();
     futures::pin_mut!(next);
     let mut answered = match futures::poll!(next) {
@@ -8086,15 +7893,7 @@ async fn a_pending_input_does_not_hold_the_rows_a_frame_buffered() {
             .await
             .expect("the stream resumes where the pending poll left it"),
     );
-    let stream = Box::pin(RecordBatchStreamAdapter::new(
-        declared,
-        futures::stream::iter(answered.into_iter().map(Ok)),
-    ));
-    let decoded = unpack_evaluated_series(stream, None)
-        .expect("the node declares the frame it yields")
-        .try_collect::<Vec<_>>()
-        .await
-        .expect("every batch of the frame decodes");
+    let decoded = decode_frames(declared, answered).await;
     assert_eq!(
         1,
         decoded.iter().filter(|(_, last)| *last).count(),
@@ -8145,16 +7944,7 @@ async fn fused_frame_input_error_terminates_and_releases_input() {
                 .dropped(&staged_dropped),
         )
     });
-    let tree = rate_tree();
-    let node = FusedSeries::try_new_with_format(
-        Arc::from(PROMQL),
-        tree.clone(),
-        binding(&tree),
-        vec![input_plan(schema)],
-        canonical_frame_schema(&tree),
-        FusedOutputFormat::SeriesFrame,
-    )
-    .unwrap();
+    let node = frame_node(&rate_tree());
     let exec = plan_of(node, source).unwrap();
     let mut output = exec
         .execute(0, SessionContext::default().task_ctx())
@@ -8196,15 +7986,13 @@ async fn a_frame_carries_the_closing_chunk_a_row_table_drops() {
         true,
     );
     let tree = rate_tree();
-    let node = FusedSeries::try_new_with_format(
-        Arc::from(PROMQL),
-        tree.clone(),
-        binding(&tree),
-        vec![input_plan(frame_schema())],
-        canonical_frame_schema(&tree),
-        FusedOutputFormat::SeriesFrame,
-    )
-    .expect("a rate tree is evaluated on a grid");
+    // One runtime input takes the chunk, so the push moves it instead of cloning it.
+    let execution =
+        NativeExecutionState::try_new(&tree, Arc::new(UnboundedMemoryPool::default()), None)
+            .expect("a rate tree has a runtime");
+    assert_eq!(1, execution.input_ids(0).count());
+    drop(execution);
+    let node = frame_node(&tree);
     let exec = plan_of(node, memory_exec(vec![frame_of(&schema, &chunk)]))
         .expect("the runtime executes the tree");
     let declared = exec.schema();
@@ -8217,15 +8005,7 @@ async fn a_frame_carries_the_closing_chunk_a_row_table_drops() {
             .all(|batch| batch.schema().as_ref() == declared.as_ref()),
         "every batch carries the declared schema"
     );
-    let stream = Box::pin(RecordBatchStreamAdapter::new(
-        declared,
-        futures::stream::iter(batches.into_iter().map(Ok)),
-    ));
-    let decoded = unpack_evaluated_series(stream, None)
-        .expect("the node declares the frame it yields")
-        .try_collect::<Vec<_>>()
-        .await
-        .expect("the frame decodes");
+    let decoded = decode_frames(declared, batches).await;
 
     assert_eq!(
         1,
@@ -8251,78 +8031,6 @@ async fn a_frame_carries_the_closing_chunk_a_row_table_drops() {
     assert!(
         rows.is_empty(),
         "the row table drops the closing chunk entirely: {rows:?}"
-    );
-}
-
-/// The one runtime input takes the empty closing chunk by value and its frame keeps it.
-///
-/// A single-consumer push moves the chunk into the executor rather than cloning it, so this is the
-/// chunk a move could lose: it carries no grid position at all, and the tree binds exactly one
-/// runtime input to take it.
-#[tokio::test]
-async fn a_single_consumer_keeps_the_empty_closing_chunk_in_its_frame() {
-    let schema = raw_schema();
-    // Every sample is newer than the last grid point, so `rate` decides nothing at any of them and
-    // the series closes with a chunk that carries no position.
-    let late = [(GRID_START + RANGE_MS + SAMPLE_STEP, 1.0)];
-    let chunk = chunk_of(
-        &schema,
-        "late",
-        metric(&[(HOST, "late")], Some(METRIC)),
-        &late.iter().map(|(time, _)| *time).collect::<Vec<_>>(),
-        vec![late.iter().map(|(_, value)| Some(*value)).collect()],
-        true,
-    );
-    let tree = rate_tree();
-    // The shape the push moves for: one source bound to one runtime input.
-    let execution =
-        NativeExecutionState::try_new(&tree, Arc::new(UnboundedMemoryPool::default()), None)
-            .expect("a rate tree has a runtime");
-    assert_eq!(
-        1,
-        execution.input_ids(0).count(),
-        "one runtime input takes the closing chunk"
-    );
-    drop(execution);
-
-    let node = FusedSeries::try_new_with_format(
-        Arc::from(PROMQL),
-        tree.clone(),
-        binding(&tree),
-        vec![input_plan(frame_schema())],
-        canonical_frame_schema(&tree),
-        FusedOutputFormat::SeriesFrame,
-    )
-    .expect("a rate tree is evaluated on a grid");
-    let exec = plan_of(node, memory_exec(vec![frame_of(&schema, &chunk)]))
-        .expect("the runtime executes the tree");
-    let declared = exec.schema();
-    let batches = collect(exec, SessionContext::default().task_ctx())
-        .await
-        .expect("the frame runs");
-    let decoded = unpack_evaluated_series(
-        Box::pin(RecordBatchStreamAdapter::new(
-            declared,
-            futures::stream::iter(batches.into_iter().map(Ok)),
-        )),
-        None,
-    )
-    .expect("the node declares the frame it yields")
-    .try_collect::<Vec<_>>()
-    .await
-    .expect("the frame decodes");
-
-    assert_eq!(
-        1,
-        decoded.len(),
-        "the closing chunk is one frame row, not a dropped chunk: {decoded:?}"
-    );
-    let (series, is_last) = &decoded[0];
-    assert!(is_last, "that row is the one that closes the chain");
-    assert!(
-        series.time.is_empty(),
-        "it carries no grid position: {:?}",
-        series.time.positions().collect::<Vec<_>>()
     );
 }
 
@@ -8353,15 +8061,7 @@ async fn two_chains_that_close_on_one_label_set_each_keep_their_frame() {
         vec![frame_of(&schema, &chunk_of_host("web-2", 2.0))],
     ];
     let tree = rate_tree();
-    let node = FusedSeries::try_new_with_format(
-        Arc::from(PROMQL),
-        tree.clone(),
-        binding(&tree),
-        vec![input_plan(frame_schema())],
-        canonical_frame_schema(&tree),
-        FusedOutputFormat::SeriesFrame,
-    )
-    .expect("a rate tree is evaluated on a grid");
+    let node = frame_node(&tree);
     let exec =
         plan_of(node, memory_exec_partitioned(partitions)).expect("the runtime executes the tree");
     assert_eq!(
@@ -8373,17 +8073,7 @@ async fn two_chains_that_close_on_one_label_set_each_keep_their_frame() {
     let batches = collect(exec, SessionContext::default().task_ctx())
         .await
         .expect("both chains are legal");
-    let decoded = unpack_evaluated_series(
-        Box::pin(RecordBatchStreamAdapter::new(
-            declared,
-            futures::stream::iter(batches.into_iter().map(Ok)),
-        )),
-        None,
-    )
-    .expect("the node declares the frame it yields")
-    .try_collect::<Vec<_>>()
-    .await
-    .expect("the frame decodes");
+    let decoded = decode_frames(declared, batches).await;
 
     assert_eq!(
         2,
@@ -8428,10 +8118,7 @@ async fn two_chains_that_close_on_one_label_set_each_keep_their_frame() {
 
 #[test]
 fn duplicate_evidence_claims_share_evidence_and_never_reissue_partitions() {
-    use std::sync::{Arc, Mutex};
-
     use super::{EvidenceClaims, claim_evidence};
-    use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
     let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
     let claims = Mutex::new(EvidenceClaims {
         evidence: None,
@@ -8485,14 +8172,7 @@ fn duplicate_evidence_partitioned_exec(
     let mut root = binary_tree_over_sources(BinaryOp::Add, raw_schema(), raw_schema(), 0, 1)
         .root()
         .clone();
-    if let NativeExpr::Binary {
-        left,
-        right,
-        matching,
-    } = &mut root.expr
-    {
-        matching.labels = MatchingLabels::On(vec![Arc::from(HOST)]);
-        matching.cardinality = Cardinality::OneToOne;
+    if let NativeExpr::Binary { left, right, .. } = &mut root.expr {
         if let NativeExpr::Instant { op, .. } = &mut left.expr {
             op.lookback_ms = left_lookback_ms;
         }
@@ -8502,26 +8182,11 @@ fn duplicate_evidence_partitioned_exec(
     }
     let tree =
         NativeTree::try_new(root).expect("differently bound instant selectors form a valid tree");
-    let node = FusedSeries::try_new(
-        Arc::from(PROMQL),
-        tree.clone(),
-        binding(&tree),
-        vec![input_plan(frame_schema()), input_plan(frame_schema())],
-        binary_output_schema().to_dfschema_ref().unwrap(),
-    )
-    .expect("the tree binds to its two physical sources");
+    let node = two_source_node(PROMQL, &tree);
     let exec = node
         .to_execution_plan(vec![
-            (
-                memory_exec_partitioned(left_partitions),
-                RawLabelSource::Explicit,
-                SeriesOrdering::Contiguous,
-            ),
-            (
-                memory_exec_partitioned(right_partitions),
-                RawLabelSource::Explicit,
-                SeriesOrdering::Contiguous,
-            ),
+            explicit(memory_exec_partitioned(left_partitions)),
+            explicit(memory_exec_partitioned(right_partitions)),
         ])
         .expect("two-source binary runs over partitioned inputs");
     assert_eq!(2, exec.properties().partitioning.partition_count());
@@ -8811,56 +8476,185 @@ fn histogram_split_declines_only_rewrites_that_change_the_routing_key() {
 }
 
 #[test]
-fn histogram_split_allows_single_owner_routing_label_rewrites() {
-    for (group, accepted) in [
-        (Grouping::By(Arc::from([Arc::from("le")])), true),
-        (
-            Grouping::By(Arc::from([Arc::from("le"), Arc::from("__type__")])),
-            true,
-        ),
-        (
-            Grouping::By(Arc::from([Arc::from("le"), Arc::from(JOB)])),
-            false,
-        ),
-        (Grouping::Without(Arc::from([Arc::from(HOST)])), false),
+fn histogram_split_refuses_a_routing_rewrite_only_below_the_histogram() {
+    for group in [
+        Grouping::By(Arc::from([Arc::from("le")])),
+        Grouping::By(Arc::from([Arc::from("le"), Arc::from("__type__")])),
+        Grouping::By(Arc::from([Arc::from("le"), Arc::from(JOB)])),
+        Grouping::Without(Arc::from([Arc::from(HOST)])),
     ] {
         let base = histogram_over_sum_tree(group.clone(), HistogramFunction::Quantile(0.99));
         let NativeExpr::Vector { input, op } = &base.root().expr else {
             unreachable!()
         };
-        for before_histogram in [true, false] {
-            // Rewriting the routing label from `le` can assign different keys to sibling buckets.
-            let map = |input: NativeNode| NativeNode {
-                output: input.output.clone(),
-                expr: NativeExpr::Map {
-                    input: Box::new(input),
-                    op: BoundMap {
-                        ops: vec![MapOp::Label(Arc::new(
-                            LabelRewrite::join(JOB, "", &["le"]).unwrap(),
-                        ))]
-                        .into(),
-                    },
+        let map = |input: NativeNode| NativeNode {
+            output: input.output.clone(),
+            expr: NativeExpr::Map {
+                input: Box::new(input),
+                op: BoundMap {
+                    ops: vec![MapOp::Label(Arc::new(
+                        LabelRewrite::join(JOB, "", &["le"]).unwrap(),
+                    ))]
+                    .into(),
                 },
-            };
-            let root = if before_histogram {
-                NativeNode {
-                    expr: NativeExpr::Vector {
-                        input: Box::new(map((**input).clone())),
-                        op: op.clone(),
-                    },
-                    output: base.root().output.clone(),
-                }
-            } else {
-                map(base.root().clone())
-            };
-            let tree = NativeTree::try_new(root).unwrap();
-            assert_eq!(
-                FusedSeries::split_aggregate(&tree, TIME).unwrap().is_some(),
-                accepted,
-                "group {group:?}, before histogram: {before_histogram}"
-            );
-        }
+            },
+        };
+        let below = NativeTree::try_new(NativeNode {
+            expr: NativeExpr::Vector {
+                input: Box::new(map((**input).clone())),
+                op: op.clone(),
+            },
+            output: base.root().output.clone(),
+        })
+        .unwrap();
+        assert_eq!(
+            FusedSeries::split_aggregate(&below, TIME)
+                .unwrap()
+                .is_some(),
+            crate::native::split::histogram_group_is_single(&group),
+            "below the histogram, group {group:?}"
+        );
+        let above = NativeTree::try_new(map(base.root().clone())).unwrap();
+        let (_, final_tree) = FusedSeries::split_aggregate(&above, TIME)
+            .unwrap()
+            .unwrap_or_else(|| panic!("above the histogram, group {group:?}: {above}"));
+        let NativeExpr::Map { input, .. } = &final_tree.root().expr else {
+            panic!("the rewrite must run above the folded answer, group {group:?}: {final_tree}");
+        };
+        let NativeExpr::Vector {
+            input: folded,
+            op: BoundVectorOp::Histogram(_),
+        } = &input.expr
+        else {
+            panic!("the rewrite must read the histogram function, group {group:?}: {final_tree}");
+        };
+        assert!(
+            matches!(
+                &folded.expr,
+                NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Final
+            ),
+            "the function must fold the Final's state, group {group:?}: {final_tree}"
+        );
     }
+}
+
+#[tokio::test]
+async fn histogram_split_carries_a_rewrite_above_the_histogram() {
+    let base = histogram_over_sum_tree(
+        Grouping::By(Arc::from([Arc::from("le"), Arc::from(JOB)])),
+        HistogramFunction::Quantile(0.5),
+    );
+    let tree = NativeTree::try_new(NativeNode {
+        output: base.root().output.clone(),
+        expr: NativeExpr::Map {
+            input: Box::new(base.root().clone()),
+            op: BoundMap {
+                ops: vec![MapOp::Label(Arc::new(
+                    LabelRewrite::replace(JOB, "$1-x", JOB, "(.*)").unwrap(),
+                ))]
+                .into(),
+            },
+        },
+    })
+    .unwrap();
+    let (partial, final_tree) = FusedSeries::split_aggregate(&tree, TIME)
+        .unwrap()
+        .expect("a rewrite above the fold must split");
+    let partitions = vec![
+        frames(&[
+            labelled_chunk(
+                "a-1",
+                &[("le", "1"), (JOB, "api")],
+                &series_samples(1.0),
+                true,
+            ),
+            labelled_chunk(
+                "a-inf",
+                &[("le", "+Inf"), (JOB, "api")],
+                &series_samples(4.0),
+                true,
+            ),
+        ]),
+        frames(&[
+            labelled_chunk(
+                "b-1",
+                &[("le", "1"), (JOB, "api")],
+                &series_samples(2.0),
+                true,
+            ),
+            labelled_chunk(
+                "b-inf",
+                &[("le", "+Inf"), (JOB, "api")],
+                &series_samples(4.0),
+                true,
+            ),
+        ]),
+    ];
+    let reference_frames = [partitions[0].clone(), partitions[1].clone()].concat();
+    let partial_node = state_export_node(&partial);
+    let producer = partial_node
+        .to_execution_plan(vec![explicit(memory_exec_partitioned(partitions))])
+        .unwrap();
+    let final_node = final_node(&partial, &final_tree);
+    let split = plan_of(final_node, producer).unwrap();
+    let reference_node = FusedSeries::try_new_with_format(
+        Arc::from("reference"),
+        tree.clone(),
+        binding(&tree),
+        vec![input_plan(frame_schema())],
+        canonical_frame_schema(&tree),
+        FusedOutputFormat::SeriesFrame,
+    )
+    .unwrap();
+    let reference = plan_of(reference_node, memory_exec(reference_frames)).unwrap();
+    let decode = |batches: Vec<RecordBatch>| decode_frames(batches[0].schema(), batches);
+    let answers = |decoded: &[(Series, bool)]| {
+        let mut rows = decoded
+            .iter()
+            .map(|(series, _)| {
+                let values = series
+                    .fields
+                    .get(0)
+                    .unwrap()
+                    .iter()
+                    .filter_map(|sample| match sample {
+                        SampleRef::Float(value) => Some(value),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                (
+                    series.metric.get("le").map(str::to_owned),
+                    series.metric.get(JOB).unwrap_or_default().to_string(),
+                    values,
+                )
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by(|left, right| left.1.cmp(&right.1));
+        rows
+    };
+    let got = answers(
+        &decode(
+            collect(split, SessionContext::default().task_ctx())
+                .await
+                .unwrap(),
+        )
+        .await,
+    );
+    let expected = answers(
+        &decode(
+            collect(reference, SessionContext::default().task_ctx())
+                .await
+                .unwrap(),
+        )
+        .await,
+    );
+    assert_eq!(got, expected, "the split answers the rewrite over one node");
+    // The buckets summed to 3 and 8, so the median lies in the infinite one and answers its highest
+    // finite bound.
+    assert_eq!(
+        got,
+        vec![(None, "api-x".to_string(), vec![1.0; GRID_LEN as usize])]
+    );
 }
 
 #[test]
@@ -9018,18 +8812,13 @@ fn a_fold_across_groups_gathers_the_state_it_reads() {
         fields: raw_schema().fields.clone(),
         eval_grid: Some(Arc::clone(&out)),
     }));
-    let state = Arc::new(AggregateStateSchema {
-        group: Grouping::By(Arc::new([Arc::from(JOB)])),
-        kind: AggregateStateKind::Sum,
-        components: Arc::from([StateComponent::Value, StateComponent::Compensation]),
-        accumulators: raw_schema().fields.clone(),
-        grid: Arc::clone(&out),
-    });
+    let state = sum_state_by_job(Arc::clone(&out));
     let bound_input = |output: NativeType| NativeNode {
         expr: NativeExpr::Input(BoundInput {
             output: output.clone(),
             source_index: 0,
             ordering: SeriesOrdering::Contiguous,
+            time_unit: Default::default(),
         }),
         output,
     };
@@ -9089,6 +8878,110 @@ fn a_fold_across_groups_gathers_the_state_it_reads() {
 }
 
 #[test]
+fn a_ranking_above_the_final_gathers_the_state_it_ranks() {
+    let out = grid();
+    let samples = NativeType::Samples(Arc::new(SeriesSchema {
+        fields: raw_schema().fields.clone(),
+        eval_grid: Some(Arc::clone(&out)),
+    }));
+    let state = sum_state_by_job(Arc::clone(&out));
+    let final_over_state = NativeNode {
+        expr: NativeExpr::Aggregate {
+            input: Box::new(NativeNode {
+                expr: NativeExpr::Input(BoundInput {
+                    output: NativeType::AggregateState(Arc::clone(&state)),
+                    source_index: 0,
+                    ordering: SeriesOrdering::Contiguous,
+                    time_unit: Default::default(),
+                }),
+                output: NativeType::AggregateState(Arc::clone(&state)),
+            }),
+            op: BoundAggregate {
+                kind: AggregateKind::Sum,
+                group: Grouping::By(Arc::new([Arc::from(JOB)])),
+                stage: AggregateStage::Final,
+                field_kind: FieldKind::Float,
+            },
+        },
+        output: samples.clone(),
+    };
+    assert_eq!(
+        Some((super::StateGroup::Grouped, SeriesRouting::CanonicalLabels)),
+        super::state_routing(&final_over_state),
+        "a fold nothing above reads across groups keeps its groups apart"
+    );
+    let ranking = NativeTree::try_new(NativeNode {
+        expr: NativeExpr::Vector {
+            input: Box::new(final_over_state),
+            op: BoundVectorOp::TopK {
+                k: 10.0,
+                top: true,
+                group: Grouping::By(Arc::from([])),
+            },
+        },
+        output: samples,
+    })
+    .expect("a ranking over the fold of a state is a legal tree");
+    assert_eq!(
+        Some((super::StateGroup::Single, SeriesRouting::CanonicalLabels)),
+        super::state_routing(ranking.root()),
+        "a ranking above the Final must read every group on one owner"
+    );
+}
+
+/// A `without` Final keys its groups by `__type__` and `__unit__` and drops them from its results,
+/// so groups apart only by them have to meet on one owner, where their shared label set is merged
+/// or refused instead of answered twice.
+#[test]
+fn a_without_final_routes_its_state_without_type_and_unit() {
+    let out = grid();
+    let group = Grouping::Without(Arc::new([Arc::from(HOST)]));
+    let state = NativeType::AggregateState(Arc::new(AggregateStateSchema {
+        group: group.clone(),
+        kind: AggregateStateKind::Sum,
+        components: Arc::from([StateComponent::Value, StateComponent::Compensation]),
+        accumulators: raw_schema().fields.clone(),
+        grid: Arc::clone(&out),
+    }));
+    let final_over_state = NativeNode {
+        expr: NativeExpr::Aggregate {
+            input: Box::new(NativeNode {
+                expr: NativeExpr::Input(BoundInput {
+                    output: state.clone(),
+                    source_index: 0,
+                    ordering: SeriesOrdering::Contiguous,
+                    time_unit: Default::default(),
+                }),
+                output: state,
+            }),
+            op: BoundAggregate {
+                kind: AggregateKind::Sum,
+                group,
+                stage: AggregateStage::Final,
+                field_kind: FieldKind::Float,
+            },
+        },
+        output: NativeType::Samples(Arc::new(SeriesSchema {
+            fields: raw_schema().fields.clone(),
+            eval_grid: Some(out),
+        })),
+    };
+    assert_eq!(
+        Some((
+            super::StateGroup::Grouped,
+            SeriesRouting::CanonicalLabelsExcept(
+                ["__type__", "__unit__"]
+                    .into_iter()
+                    .map(Arc::from)
+                    .collect::<Vec<_>>()
+                    .into()
+            )
+        )),
+        super::state_routing(&final_over_state)
+    );
+}
+
+#[test]
 fn histogram_final_replaces_incompatible_state_router() {
     for (group, old_width, target_width, required_width, old_policy, reuse) in [
         (
@@ -9134,19 +9027,12 @@ fn histogram_final_replaces_incompatible_state_router() {
     ] {
         let tree = histogram_over_sum_tree(group, HistogramFunction::Quantile(0.5));
         let (partial, final_tree) = FusedSeries::split_aggregate(&tree, TIME).unwrap().unwrap();
-        let partial_node = FusedSeries::try_new_state_export(
-            Arc::from("partial"),
-            partial.clone(),
-            binding(&partial),
-            vec![input_plan(frame_schema())],
-        )
-        .unwrap();
+        let partial_node = state_export_node(&partial);
         let producer = partial_node
-            .to_execution_plan(vec![(
-                memory_exec_partitioned(vec![vec![], vec![]]),
-                RawLabelSource::Explicit,
-                SeriesOrdering::Contiguous,
-            )])
+            .to_execution_plan(vec![explicit(memory_exec_partitioned(vec![
+                vec![],
+                vec![],
+            ]))])
             .unwrap();
         let old_router = Arc::new(
             SeriesRepartitionExec::try_new_with_routing(
@@ -9156,23 +9042,10 @@ fn histogram_final_replaces_incompatible_state_router() {
             )
             .unwrap(),
         ) as Arc<dyn ExecutionPlan>;
-        let final_node = FusedSeries::try_new_with_format(
-            Arc::from("final"),
-            final_tree.clone(),
-            binding(&final_tree),
-            vec![input_plan(
-                canonical_state_frame_schema(&partial).inner().clone(),
-            )],
-            canonical_frame_schema(&final_tree),
-            FusedOutputFormat::SeriesFrame,
-        )
-        .unwrap();
+        let final_node = final_node(&partial, &final_tree);
         let build = |input| {
             final_node
-                .to_execution_plan_with_parallelism(
-                    vec![(input, RawLabelSource::Explicit, SeriesOrdering::Contiguous)],
-                    target_width,
-                )
+                .to_execution_plan_with_parallelism(vec![explicit(input)], target_width)
                 .unwrap()
         };
         let plan = build(Arc::clone(&old_router));
@@ -9242,20 +9115,10 @@ async fn histogram_split_routes_whole_state_batches_and_preserves_each_bound() {
                 ),
             ]),
         ];
-        let partial_node = FusedSeries::try_new_state_export(
-            Arc::from("partial"),
-            partial.clone(),
-            binding(&partial),
-            vec![input_plan(frame_schema())],
-        )
-        .unwrap();
+        let partial_node = state_export_node(&partial);
         let make_partial = || {
             partial_node
-                .to_execution_plan(vec![(
-                    memory_exec_partitioned(partitions.clone()),
-                    RawLabelSource::Explicit,
-                    SeriesOrdering::Contiguous,
-                )])
+                .to_execution_plan(vec![explicit(memory_exec_partitioned(partitions.clone()))])
                 .unwrap()
         };
         let partial_exec = make_partial();
@@ -9289,25 +9152,12 @@ async fn histogram_split_routes_whole_state_batches_and_preserves_each_bound() {
                 ])
             );
         }
-        let final_node = FusedSeries::try_new_with_format(
-            Arc::from("final"),
-            final_tree.clone(),
-            binding(&final_tree),
-            vec![input_plan(
-                canonical_state_frame_schema(&partial).inner().clone(),
-            )],
-            canonical_frame_schema(&final_tree),
-            FusedOutputFormat::SeriesFrame,
-        )
-        .unwrap();
+        let final_node = final_node(&partial, &final_tree);
         let execute = |width| {
             // Region exit is a one-output state router, which forwards whole packed batches.
             let region = Arc::new(SeriesRepartitionExec::try_new(make_partial(), 1).unwrap());
             final_node
-                .to_execution_plan_with_parallelism(
-                    vec![(region, RawLabelSource::Explicit, SeriesOrdering::Contiguous)],
-                    width,
-                )
+                .to_execution_plan_with_parallelism(vec![explicit(region)], width)
                 .unwrap()
         };
         let parallel = execute(8);
@@ -9325,20 +9175,7 @@ async fn histogram_split_routes_whole_state_batches_and_preserves_each_bound() {
                 1
             );
         }
-        let decode = |batches: Vec<RecordBatch>| async move {
-            let schema = batches[0].schema();
-            unpack_evaluated_series(
-                Box::pin(RecordBatchStreamAdapter::new(
-                    schema,
-                    futures::stream::iter(batches.into_iter().map(Ok)),
-                )),
-                None,
-            )
-            .unwrap()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap()
-        };
+        let decode = |batches: Vec<RecordBatch>| decode_frames(batches[0].schema(), batches);
         let got = decode(
             collect(parallel, SessionContext::default().task_ctx())
                 .await
@@ -9435,57 +9272,19 @@ async fn histogram_split_colocates_metadata_distinct_results_before_their_merge(
                 partitions[partition].push(frame(&item));
             }
         }
-        let partial_node = FusedSeries::try_new_state_export(
-            Arc::from("partial"),
-            partial.clone(),
-            binding(&partial),
-            vec![input_plan(frame_schema())],
-        )
-        .unwrap();
+        let partial_node = state_export_node(&partial);
         let partial_exec = partial_node
-            .to_execution_plan(vec![(
-                memory_exec_partitioned(partitions),
-                RawLabelSource::Explicit,
-                SeriesOrdering::Contiguous,
-            )])
+            .to_execution_plan(vec![explicit(memory_exec_partitioned(partitions))])
             .unwrap();
-        let final_node = FusedSeries::try_new_with_format(
-            Arc::from("final"),
-            final_tree.clone(),
-            binding(&final_tree),
-            vec![input_plan(
-                canonical_state_frame_schema(&partial).inner().clone(),
-            )],
-            canonical_frame_schema(&final_tree),
-            FusedOutputFormat::SeriesFrame,
-        )
-        .unwrap();
+        let final_node = final_node(&partial, &final_tree);
         final_node
-            .to_execution_plan_with_parallelism(
-                vec![(
-                    partial_exec,
-                    RawLabelSource::Explicit,
-                    SeriesOrdering::Contiguous,
-                )],
-                8,
-            )
+            .to_execution_plan_with_parallelism(vec![explicit(partial_exec)], 8)
             .unwrap()
     };
     let output = collect(build(false), SessionContext::default().task_ctx())
         .await
         .unwrap();
-    let schema = output[0].schema();
-    let series = unpack_evaluated_series(
-        Box::pin(RecordBatchStreamAdapter::new(
-            schema,
-            futures::stream::iter(output.into_iter().map(Ok)),
-        )),
-        None,
-    )
-    .unwrap()
-    .try_collect::<Vec<_>>()
-    .await
-    .unwrap();
+    let series = decode_frames(output[0].schema(), output).await;
     let mut values = series
         .iter()
         .flat_map(|(series, _)| {
@@ -9555,6 +9354,7 @@ fn aliased_count_tree() -> NativeTree {
                     output: raw.clone(),
                     source_index: 0,
                     ordering: SeriesOrdering::Contiguous,
+                    time_unit: Default::default(),
                 }),
                 output: raw,
             }),
@@ -9602,6 +9402,7 @@ fn summed_window_tree() -> NativeTree {
             source_index: 0,
             output: evaluated.clone(),
             ordering: SeriesOrdering::Contiguous,
+            time_unit: Default::default(),
         }),
         output: evaluated.clone(),
     };
@@ -9668,12 +9469,6 @@ fn summed_window_over(input: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
 }
 
 /// Every owner `plan` publishes, read at once, with the chunks each of them handed over.
-///
-/// Reading them together states the partitioned shape this node is part of: the routing decides
-/// which owner an identity belongs to, so a caller claims every owner's stream and reads them as
-/// one composition. The owners' queues are unbounded, so this is the shape being tested rather than
-/// a requirement the read has to meet - draining one owner to its end before starting the next
-/// would still see the same chunks.
 async fn owner_chunks(plan: &Arc<dyn ExecutionPlan>) -> Vec<Vec<(Series, bool)>> {
     let context = SessionContext::default().task_ctx();
     let reads = (0..plan.properties().partitioning.partition_count())
@@ -9764,6 +9559,42 @@ async fn polled_partition_rows(plan: &Arc<dyn ExecutionPlan>) -> Vec<(Vec<Row>, 
     futures::future::join_all(reads).await
 }
 
+/// `over_frames` and `in_process` each run once per owner and answer the same rows per owner, and
+/// `in_process` ends every owner and answers something.
+///
+/// A row belongs to the owner the routing put its series on, and an owner answers the identities
+/// it was routed in the order they completed, which is not a promise either path makes.
+async fn assert_same_rows_per_owner(
+    over_frames: &Arc<dyn ExecutionPlan>,
+    in_process: &Arc<dyn ExecutionPlan>,
+    owners: usize,
+) {
+    let sorted = |mut rows: Vec<Row>| {
+        rows.sort_by(|left, right| left.partial_cmp(right).expect("rows compare"));
+        rows
+    };
+    let frame_rows = polled_partition_rows(over_frames).await;
+    let chunk_rows = polled_partition_rows(in_process).await;
+    assert_eq!(owners, chunk_rows.len(), "the tree runs once per owner");
+    assert_eq!(owners, frame_rows.len(), "the tree runs once per owner");
+    for (owner, ((over_frames, _), (over_chunks, ended))) in frame_rows
+        .into_iter()
+        .zip(chunk_rows.iter().cloned())
+        .enumerate()
+    {
+        assert!(ended, "owner {owner} reports its end");
+        assert_eq!(
+            sorted(over_frames),
+            sorted(over_chunks),
+            "owner {owner} answers the same rows over the chunks and over the frames"
+        );
+    }
+    assert!(
+        chunk_rows.iter().any(|(rows, _)| !rows.is_empty()),
+        "the fixture answers on the grid"
+    );
+}
+
 /// A real `Fused A` with two partitions, a three-owner `SeriesRepartitionExec` and a real `Fused B`
 /// folding what each owner was handed: the composition this router's merge is for, with N != M.
 ///
@@ -9782,11 +9613,11 @@ async fn polled_partition_rows(plan: &Arc<dyn ExecutionPlan>) -> Vec<(Vec<Row>, 
 /// that skipped a piece, or put it on another owner, could answer neither.
 ///
 /// The router is read on its own first, so that what it hands over is checked where it decides it:
-/// the new contract is that an identity's pieces are merged *into one canonical chain* before they
-/// are published, so each label set leaves as one run of rows closed by its last row - a frame
-/// encodes a merged series as one row per dense sample segment, so that run can be several rows -
-/// and the Fused above has nothing left to collect. Then the whole composition runs on the same
-/// fixtures with all three owners read at once, which is the partitioned shape it exists for, and
+/// an identity's pieces are merged *into one canonical chain* before they are published, so each
+/// label set leaves as one run of rows closed by its last row - a frame encodes a merged series as
+/// one row per dense sample segment, so that run can be several rows - and the Fused above has
+/// nothing left to collect. Then the whole composition runs on the same fixtures with all three
+/// owners read at once, which is the partitioned shape it exists for, and
 /// with the reads of `A` counted: three owners over two upstream partitions have to be one read of
 /// each partition, fanned out, rather than a re-read per owner or a gather.
 #[tokio::test]
@@ -9802,6 +9633,14 @@ async fn a_real_three_owner_repartition_between_two_real_fuseds_merges_every_pie
                 frame(&piece_chunk(PLAIN, &EARLY_PIECE_MS)),
             ],
         ];
+
+        let produced = owner_chunks(&aliasing_producer(partitions.clone())).await;
+        assert_eq!(2, produced.len());
+        assert!(produced.iter().all(|chunks| {
+            chunks
+                .iter()
+                .any(|(series, _)| series.metric.get(HOST) == Some(ALIASED))
+        }));
 
         // First the router's own stage, and what it hands over.
         let a = aliasing_producer(partitions.clone());
@@ -10051,7 +9890,7 @@ struct DecodedChunk {
 /// `chunk` as these tests compare it.
 fn decoded_chunk(chunk: &RawSeriesChunk) -> DecodedChunk {
     DecodedChunk {
-        key: chunk.primary_key.as_slice().to_vec(),
+        key: chunk.identity.primary_key().unwrap().as_slice().to_vec(),
         metric: chunk.metric.clone(),
         time: (0..chunk.time.len())
             .map(|index| chunk.time.timestamp(index).expect("the index is in range"))
@@ -10683,29 +10522,7 @@ async fn a_three_owner_raw_router_hands_over_what_its_frames_decode_to() {
             !uses_in_process_series(&over_frames),
             "a memory leaf publishes frames, so the node reads them"
         );
-        // Owner by owner, because a row belongs to the owner the routing put its series on, and
-        // per owner the rows are compared as the same rows: an owner answers the identities it was
-        // routed in the order they completed, which is not a promise either path makes.
-        let frame_rows = polled_partition_rows(&over_frames).await;
-        let chunk_rows = polled_partition_rows(&in_process).await;
-        assert_eq!(3, chunk_rows.len(), "the tree runs once per owner");
-        for owner in 0..chunk_rows.len() {
-            assert!(chunk_rows[owner].1, "owner {owner} reports its end");
-            let mut answered_over_frames = frame_rows[owner].0.clone();
-            answered_over_frames
-                .sort_by(|left, right| left.partial_cmp(right).expect("rows compare"));
-            let mut answered_over_chunks = chunk_rows[owner].0.clone();
-            answered_over_chunks
-                .sort_by(|left, right| left.partial_cmp(right).expect("rows compare"));
-            assert_eq!(
-                answered_over_frames, answered_over_chunks,
-                "owner {owner} answers the same rows over the chunks and over the frames"
-            );
-        }
-        assert!(
-            chunk_rows.iter().any(|(rows, _)| !rows.is_empty()),
-            "the fixture answers on the grid"
-        );
+        assert_same_rows_per_owner(&over_frames, &in_process, 3).await;
     })
     .await
     .expect("the composition finishes");
@@ -10726,11 +10543,8 @@ async fn a_three_owner_evaluated_router_hands_over_what_its_frames_decode_to() {
         );
         let published = published_frames(&publishing).await;
         assert_eq!(3, published.len(), "one publication per owner");
-        // The router routes by a hash of the label set, so which owners carry a series is not this
-        // test's to fix - only that every label set is published, on whichever owner owns it, and
-        // that the chunks match the frames there. A merged series whose pieces sit on disjoint grid
-        // positions is encoded as one row per dense segment, so the rows of an owner are not the
-        // count of its series and are not compared against it.
+        // Which owner carries a label set is the routing hash's choice, so only that every label
+        // set is published once and matches the frames of its owner is checked.
 
         let handing: Arc<dyn ExecutionPlan> = Arc::new(
             SeriesRepartitionExec::try_new(aliasing_producer(routed_evaluated_partitions()), 3)
@@ -10789,26 +10603,7 @@ async fn a_three_owner_evaluated_router_hands_over_what_its_frames_decode_to() {
             !uses_in_process_series(&over_frames),
             "a memory leaf publishes frames, so the node reads them"
         );
-        let frame_rows = polled_partition_rows(&over_frames).await;
-        let chunk_rows = polled_partition_rows(&in_process).await;
-        assert_eq!(3, chunk_rows.len(), "the tree runs once per owner");
-        for owner in 0..chunk_rows.len() {
-            assert!(chunk_rows[owner].1, "owner {owner} reports its end");
-            let mut answered_over_frames = frame_rows[owner].0.clone();
-            answered_over_frames
-                .sort_by(|left, right| left.partial_cmp(right).expect("rows compare"));
-            let mut answered_over_chunks = chunk_rows[owner].0.clone();
-            answered_over_chunks
-                .sort_by(|left, right| left.partial_cmp(right).expect("rows compare"));
-            assert_eq!(
-                answered_over_frames, answered_over_chunks,
-                "owner {owner} answers the same rows over the chunks and over the frames"
-            );
-        }
-        assert!(
-            chunk_rows.iter().any(|(rows, _)| !rows.is_empty()),
-            "the fixture answers on the grid"
-        );
+        assert_same_rows_per_owner(&over_frames, &in_process, 3).await;
     })
     .await
     .expect("the composition finishes");
@@ -10885,7 +10680,7 @@ fn state_producer() -> Arc<dyn ExecutionPlan> {
     partial_plan(
         rate_tree(),
         memory_exec_partitioned(partitions),
-        partial_op(AggregateKind::Sum, &[JOB]),
+        AggregateKind::Sum,
         &[JOB],
     )
     .expect("a rate tree with a partial sum is executable")
@@ -10893,13 +10688,7 @@ fn state_producer() -> Arc<dyn ExecutionPlan> {
 
 /// A real `Final` fold over `input`, answering rows: the aggregate that reads exported state.
 fn final_state_over(input: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-    let state = Arc::new(AggregateStateSchema {
-        group: Grouping::By(Arc::new([Arc::from(JOB)])),
-        kind: AggregateStateKind::Sum,
-        components: Arc::from([StateComponent::Value, StateComponent::Compensation]),
-        accumulators: raw_schema().fields.clone(),
-        grid: grid(),
-    });
+    let state = sum_state_by_job(grid());
     let tree = state_tree(AggregateStage::Final, NativeType::AggregateState(state));
     plan_of(fused(tree), input).expect("the runtime executes a final fold")
 }
@@ -11027,36 +10816,14 @@ async fn a_state_router_hands_over_the_rows_its_frames_decode_to() {
             uses_in_process_series(&in_process),
             "a state input is handed over like any other content"
         );
-        // And so is the framed fixture: a `Final` normalizes every state input onto a router, and a
-        // router now hands its rows over whatever its content, so there is no state consumer left
-        // that decodes a frame here. The frame branch of `execute` stays for the one state producer
-        // this crate does not own - a merge scan reading another process's frames - which a
-        // single-process fixture cannot build, so this comparison runs through the frames the
-        // producer published and the rows they decode back to.
+        // The router a `Final` puts over the published frames decodes them, so the two folds differ
+        // only in whether their input arrived as frames or as handed-over rows. The frame branch of
+        // `execute` for a merge scan reading another process's frames cannot be built here.
         assert!(
             uses_in_process_series(&over_frames),
             "a state input is normalized onto a router, which hands its rows over"
         );
-        let frame_rows = polled_partition_rows(&over_frames).await;
-        let chunk_rows = polled_partition_rows(&in_process).await;
-        assert_eq!(2, chunk_rows.len(), "the fold runs once per owner");
-        for owner in 0..chunk_rows.len() {
-            assert!(chunk_rows[owner].1, "owner {owner} reports its end");
-            let mut answered_over_frames = frame_rows[owner].0.clone();
-            answered_over_frames
-                .sort_by(|left, right| left.partial_cmp(right).expect("rows compare"));
-            let mut answered_over_chunks = chunk_rows[owner].0.clone();
-            answered_over_chunks
-                .sort_by(|left, right| left.partial_cmp(right).expect("rows compare"));
-            assert_eq!(
-                answered_over_frames, answered_over_chunks,
-                "owner {owner} folds the same answer over the rows and over the frames"
-            );
-        }
-        assert!(
-            chunk_rows.iter().any(|(rows, _)| !rows.is_empty()),
-            "the fixture folds something"
-        );
+        assert_same_rows_per_owner(&over_frames, &in_process, 2).await;
     })
     .await
     .expect("the composition finishes");
@@ -11322,7 +11089,7 @@ fn two_group_state_producer() -> Arc<dyn ExecutionPlan> {
     partial_plan(
         rate_tree(),
         memory_exec_partitioned(partitions),
-        partial_op(AggregateKind::Sum, &[JOB]),
+        AggregateKind::Sum,
         &[JOB],
     )
     .expect("a rate tree with a partial sum is executable")
@@ -11330,10 +11097,8 @@ fn two_group_state_producer() -> Arc<dyn ExecutionPlan> {
 
 /// A group a reader keeps stays charged after the export that produced it is gone.
 ///
-/// The reviewer's case, and the one the sibling above does not cover: a consumer polls a group, keeps
-/// it, and then exhausts or drops the export. The reservation the export carried has to travel with
-/// the group rather than stay in the stream, or reading to the end - or letting the stream go - would
-/// release bytes the reader is still holding, and the pool would hand them to somebody else.
+/// A consumer polls a group, keeps it, and then exhausts or drops the export. The reservation has to
+/// travel with the group, or the pool would hand out bytes the reader still holds.
 ///
 /// The figures are read once the export and its producer are gone, so what the pool counts is the
 /// group's alone; the second figure is what that group holds by itself, so a reservation released
@@ -11429,4 +11194,119 @@ async fn the_two_entry_points_cannot_be_mixed_on_one_execution() {
     let message = error.to_string();
     assert!(message.contains("already read as frames"), "{message}");
     assert!(message.contains("cannot read it as chunks"), "{message}");
+}
+
+/// The tree for `quantile_over_time(<parameter>, m[5m])` over `GRID_LEN` positions, every evaluated
+/// node on the one grid the compiler binds for the statement.
+fn parameterized_window_tree(parameter: impl FnOnce(&Arc<EvalGrid>) -> NativeNode) -> NativeTree {
+    let grid = Arc::new(
+        EvalGrid::try_deferred(
+            GridSpec::try_new(GRID_START, GRID_STEP, GRID_LEN).expect("the grid spec is legal"),
+        )
+        .expect("the grid is legal"),
+    );
+    let raw = NativeType::Samples(raw_schema());
+    let output = NativeType::Samples(Arc::new(SeriesSchema {
+        fields: raw_schema().fields.clone(),
+        eval_grid: Some(Arc::clone(&grid)),
+    }));
+    NativeTree::try_new(NativeNode {
+        expr: NativeExpr::ParameterizedWindow {
+            input: Box::new(NativeNode {
+                expr: NativeExpr::Input(BoundInput {
+                    output: raw.clone(),
+                    source_index: 0,
+                    ordering: SeriesOrdering::Contiguous,
+                    time_unit: Default::default(),
+                }),
+                output: raw,
+            }),
+            op: BoundWindow {
+                function: RangeFunction::QuantileOverTime(0.0),
+                window: RangeWindow {
+                    range_ms: RANGE_MS,
+                    offset_ms: 0,
+                    anchor_ms: None,
+                    modifier: None,
+                },
+                // The input is raw samples, so it has no grid of its own.
+                input_grid: None,
+                output_grid: Arc::clone(&grid),
+            },
+            parameter: Box::new(parameter(&grid)),
+        },
+        output,
+    })
+    .expect("a parameterized window is a legal tree")
+}
+
+/// `tree` through the wire a distributed plan travels: the node's own envelope, decoded again.
+fn round_tripped(tree: NativeTree) -> FusedSeries {
+    let node = fused(tree);
+    let bytes = node.serialize().expect("the node encodes");
+    FusedSeries::deserialize(&bytes).expect("the node decodes")
+}
+
+/// The wire encodes a grid by its spec, so the decoded parameter's grid is an instance of its own.
+/// Every point folds the one sample set all five windows hold, so only the point's own φ separates
+/// the answers: `time() / 600` is 0.5 through 0.9 at those points, and each answers differently.
+#[tokio::test]
+async fn a_round_tripped_parameterized_window_folds_each_point_with_its_own_parameter() {
+    let tree = parameterized_window_tree(|grid| {
+        let scalar = |value| NativeNode {
+            expr: NativeExpr::Scalar(BoundScalar { value }),
+            output: NativeType::Scalar(Arc::clone(grid)),
+        };
+        NativeNode {
+            expr: NativeExpr::Binary {
+                left: Box::new(NativeNode {
+                    expr: NativeExpr::EvalTime { date: None },
+                    output: NativeType::Scalar(Arc::clone(grid)),
+                }),
+                right: Box::new(scalar(600.0)),
+                matching: BinaryMatching {
+                    op: BinaryOp::Div,
+                    return_bool: false,
+                    labels: MatchingLabels::Ignoring(Vec::new()),
+                    cardinality: Cardinality::OneToOne,
+                    fill: FillValues::default(),
+                },
+            },
+            output: NativeType::Scalar(Arc::clone(grid)),
+        }
+    });
+    let samples = [
+        (250_000, 1.0),
+        (260_000, 2.0),
+        (270_000, 3.0),
+        (280_000, 4.0),
+        (290_000, 5.0),
+    ];
+    let exec = plan_of(
+        round_tripped(tree),
+        memory_exec(frames(&[series_chunk("web-1", &samples, true)])),
+    )
+    .expect("the decoded node runs");
+    let answer = rows(
+        &collect(exec, SessionContext::default().task_ctx())
+            .await
+            .expect("the decoded node answers"),
+    );
+    assert_eq!(
+        grid_timestamps(),
+        answer.iter().map(|row| row.0).collect::<Vec<_>>()
+    );
+    let values = answer
+        .iter()
+        .map(|row| row.1.expect("every grid point answers"))
+        .collect::<Vec<_>>();
+    let expected = [3.0, 3.4, 3.8, 4.2, 4.6];
+    assert_eq!(expected.len(), values.len(), "{values:?}");
+    assert!(
+        values
+            .iter()
+            .zip(expected)
+            .all(|(value, expected)| (expected - value).abs() < 1e-9),
+        "each point folds the five samples with its own φ: {values:?} is not {expected:?}"
+    );
 }

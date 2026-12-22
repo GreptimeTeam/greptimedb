@@ -15,7 +15,7 @@
 use std::error::Error;
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 mod direct;
 mod materialize;
@@ -97,8 +97,21 @@ struct RenderRemoteConfigArgs {
     case: PathBuf,
     #[arg(long, value_name = "PATH")]
     fixture_generator: PathBuf,
+    /// Which target's frontend configuration to render: only the candidate side
+    /// gets the case's `candidate_promql_rollup_cache`. The default is the base
+    /// side, because a candidate rendered without its cache fails its thresholds
+    /// loudly while the opposite mistake passes quietly.
+    #[arg(long, value_enum, default_value_t = RemoteTarget::Base)]
+    target: RemoteTarget,
     #[arg(long, value_name = "PATH")]
     output: PathBuf,
+}
+
+/// The cluster a rendered frontend configuration belongs to.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum RemoteTarget {
+    Base,
+    Candidate,
 }
 
 #[derive(Debug, Parser)]

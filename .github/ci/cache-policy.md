@@ -16,6 +16,12 @@ A manual Rust CI run on main can warm the compilation caches sooner. These jobs
 keep their separate keys and existing runner types; no extra warmup job is added.
 Coverage caches are not warmed by these schedules.
 PR, merge-group, and non-main manual runs restore caches without saving them.
+The same applies to Rust build caches in every other workflow and composite
+action. Release builds save the macOS and Windows caches only from main (the
+scheduled nightly release or a manual run on main); tag builds restore them.
+GitHub lets a run restore only caches saved by its own ref or the default
+branch, so a Rust cache saved by a tag or PR cannot be reused elsewhere and only
+evicts main's caches.
 Fuzz binaries still flow to downstream jobs through workflow artifacts on every
 run; only the persistent binary cache is main-written. Re-running a PR cannot
 reuse a newly saved PR-specific binary cache under this policy.

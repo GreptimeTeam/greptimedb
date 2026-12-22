@@ -14,9 +14,6 @@
 
 //! Cooperative byte transfer for SST uploads. Callers own close, abort, and file cleanup.
 
-#[cfg(feature = "enterprise")]
-pub(crate) mod buffered;
-
 use futures::{Stream, StreamExt};
 use object_store::{Buffer, Error as ObjectStoreError, Result as ObjectStoreResult, Writer};
 use snafu::Snafu;

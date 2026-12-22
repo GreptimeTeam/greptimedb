@@ -24,8 +24,8 @@ pub use opendal::raw::{
     RpCreateDir, RpPresign, RpRead, RpRename, RpStat, Service, Servicer, Timestamp, oio,
 };
 pub use opendal::{
-    Buffer, BytesRange, Capability, Error, ErrorKind, Metadata, MetadataBuilder, OperationContext,
-    Result,
+    Buffer, BytesRange, Capability, Error, ErrorKind, Hints, Metadata, MetadataBuilder,
+    OperationContext, Result,
 };
 
 pub type MockWriterFactory = Arc<dyn Fn(&str, OpWrite, oio::Writer) -> oio::Writer + Send + Sync>;
@@ -34,6 +34,9 @@ pub type MockListerFactory = Arc<dyn Fn(&str, OpList, oio::Lister) -> oio::Liste
 pub type MockDeleterFactory = Arc<dyn Fn(oio::Deleter) -> oio::Deleter + Send + Sync>;
 pub type StatInterceptor =
     Arc<dyn Fn(&str) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+pub type TryListerFactory =
+    Arc<dyn Fn(&str, OpList, oio::Lister) -> Result<oio::Lister> + Send + Sync>;
 
 pub type CopyInterceptor = Arc<dyn Fn(&str, &str, OpCopy) -> Option<Result<()>> + Send + Sync>;
 
@@ -45,6 +48,8 @@ pub struct MockLayer {
     reader_factory: Option<MockReaderFactory>,
     #[builder(setter(strip_option), default)]
     lister_factory: Option<MockListerFactory>,
+    #[builder(setter(strip_option), default)]
+    try_lister_factory: Option<TryListerFactory>,
     #[builder(setter(strip_option), default)]
     deleter_factory: Option<MockDeleterFactory>,
     #[builder(setter(strip_option), default)]
@@ -59,6 +64,7 @@ impl Clone for MockLayer {
             writer_factory: self.writer_factory.clone(),
             reader_factory: self.reader_factory.clone(),
             lister_factory: self.lister_factory.clone(),
+            try_lister_factory: self.try_lister_factory.clone(),
             deleter_factory: self.deleter_factory.clone(),
             copy_interceptor: self.copy_interceptor.clone(),
             stat_interceptor: self.stat_interceptor.clone(),
@@ -79,6 +85,7 @@ impl Layer for MockLayer {
             writer_factory: self.writer_factory.clone(),
             reader_factory: self.reader_factory.clone(),
             lister_factory: self.lister_factory.clone(),
+            try_lister_factory: self.try_lister_factory.clone(),
             deleter_factory: self.deleter_factory.clone(),
             copy_interceptor: self.copy_interceptor.clone(),
             stat_interceptor: self.stat_interceptor.clone(),
@@ -91,6 +98,7 @@ struct MockService {
     writer_factory: Option<MockWriterFactory>,
     reader_factory: Option<MockReaderFactory>,
     lister_factory: Option<MockListerFactory>,
+    try_lister_factory: Option<TryListerFactory>,
     deleter_factory: Option<MockDeleterFactory>,
     copy_interceptor: Option<CopyInterceptor>,
     stat_interceptor: Option<StatInterceptor>,
@@ -118,6 +126,10 @@ impl Service for MockService {
 
     fn capability(&self) -> opendal::Capability {
         self.inner.capability()
+    }
+
+    fn hints(&self) -> Hints {
+        self.inner.hints()
     }
 
     async fn create_dir(
@@ -170,6 +182,9 @@ impl Service for MockService {
 
     fn list(&self, ctx: &OperationContext, path: &str, args: OpList) -> Result<Self::Lister> {
         let lister = self.inner.list(ctx, path, args.clone())?;
+        if let Some(factory) = &self.try_lister_factory {
+            return factory(path, args, lister);
+        }
         if let Some(lister_factory) = self.lister_factory.as_ref() {
             Ok(lister_factory(path, args, lister))
         } else {
@@ -215,6 +230,15 @@ impl Service for MockService {
         self.inner.rename(ctx, from, to, args).await
     }
 
+    async fn restore(
+        &self,
+        ctx: &OperationContext,
+        path: &str,
+        args: opendal::raw::OpRestore,
+    ) -> Result<opendal::raw::RpRestore> {
+        self.inner.restore(ctx, path, args).await
+    }
+
     async fn presign(
         &self,
         ctx: &OperationContext,
@@ -230,6 +254,10 @@ pub struct MockReader {
 }
 
 impl oio::Read for MockReader {
+    fn check_range(&self, range: BytesRange) -> Result<()> {
+        self.inner.check_range(range)
+    }
+
     async fn open(
         &self,
         range: opendal::BytesRange,
@@ -275,6 +303,10 @@ impl oio::Write for ObservedWriter {
         self.inner.write(bytes).await
     }
 
+    async fn copy_from(&mut self, path: &str, args: OpRead, range: BytesRange) -> Result<()> {
+        self.inner.copy_from(path, args, range).await
+    }
+
     async fn close(&mut self) -> Result<Metadata> {
         self.observations.lock().unwrap().close_calls += 1;
         self.inner.close().await
@@ -293,6 +325,10 @@ pub struct MockWriter {
 impl oio::Write for MockWriter {
     async fn write(&mut self, bs: Buffer) -> Result<()> {
         self.inner.write(bs).await
+    }
+
+    async fn copy_from(&mut self, path: &str, args: OpRead, range: BytesRange) -> Result<()> {
+        self.inner.copy_from(path, args, range).await
     }
 
     async fn close(&mut self) -> Result<Metadata> {

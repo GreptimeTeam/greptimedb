@@ -17,6 +17,7 @@ mod cluster;
 mod config;
 pub mod heartbeat;
 mod load_balance;
+mod metrics;
 mod procedure;
 mod store;
 mod util;
@@ -62,7 +63,7 @@ use common_meta::rpc::store::{
     BatchPutResponse, CompareAndPutRequest, CompareAndPutResponse, DeleteRangeRequest,
     DeleteRangeResponse, PutRequest, PutResponse, RangeRequest, RangeResponse,
 };
-use common_options::plugin_options::PluginOptionsDeserializer;
+use common_plugins::PluginOptionsDeserializer;
 use common_telemetry::info;
 use common_time::util::DefaultSystemTimer;
 use config::Client as ConfigClient;

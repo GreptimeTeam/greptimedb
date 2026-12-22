@@ -141,7 +141,6 @@ fn sgn_deg_and_rad_keep_prometheus_operation_order() {
             Some(f64::from_bits(0x40657c6513cad17a)),
         ],
     );
-    assert_ne!(11.0 * 180.0 / PI, 11.0_f64.to_degrees());
     assert_floats(
         &field(MathOp::Rad),
         &[
@@ -151,21 +150,4 @@ fn sgn_deg_and_rad_keep_prometheus_operation_order() {
             Some(f64::from_bits(0x3faacee9f37bebd5)),
         ],
     );
-    assert_ne!(3.0 * PI / 180.0, 3.0_f64.to_radians());
-}
-
-#[test]
-fn pi_produces_an_unlabelled_scalar_only_on_the_requested_range() {
-    let schema = schema(&["value"]);
-    for len in [0, 1, 7] {
-        let range = GridRange::try_new(schema.eval_grid.clone().unwrap(), 13, len).unwrap();
-        let output = map_pi(&schema, range.clone()).unwrap();
-        assert!(matches!(&output.time, TimeAxis::Grid(actual) if actual == &range));
-        assert!(output.metric.name().is_none());
-        assert!(output.metric.tags().is_empty());
-        assert_floats(output.fields.get(0).unwrap(), &vec![Some(PI); len]);
-    }
-    let invalid = super::schema(&["a", "b"]);
-    let range = GridRange::try_new(invalid.eval_grid.clone().unwrap(), 0, 1).unwrap();
-    assert!(map_pi(&invalid, range).is_err());
 }

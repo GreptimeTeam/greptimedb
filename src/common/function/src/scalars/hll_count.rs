@@ -18,13 +18,13 @@ use std::fmt;
 use std::fmt::Display;
 use std::sync::Arc;
 
+use common_sketch::SketchState;
+use common_sketch::hll::HllState;
 use datafusion_common::DataFusionError;
 use datafusion_common::arrow::array::{Array, AsArray, UInt64Builder};
 use datafusion_expr::{ColumnarValue, ScalarFunctionArgs, Signature, Volatility};
 use datatypes::arrow::datatypes::DataType;
-use hyperloglogplus::HyperLogLog;
 
-use crate::aggrs::approximate::hll::HllStateType;
 use crate::function::{Function, extract_args};
 use crate::function_registry::FunctionRegistry;
 
@@ -101,7 +101,7 @@ impl Function for HllCalcFunction {
             let hll_bytes = hll_opt.unwrap();
 
             // Deserialize the HyperLogLogPlus from its bincode representation
-            let mut hll: HllStateType = match bincode::deserialize(hll_bytes) {
+            let mut hll = match HllState::decode(hll_bytes) {
                 Ok(h) => h,
                 Err(e) => {
                     common_telemetry::trace!("Failed to deserialize HyperLogLogPlus: {}", e);
@@ -110,7 +110,7 @@ impl Function for HllCalcFunction {
                 }
             };
 
-            builder.append_value(hll.count().round() as u64);
+            builder.append_value(hll.estimate().round() as u64);
         }
 
         Ok(ColumnarValue::Array(Arc::new(builder.finish())))
@@ -126,7 +126,9 @@ mod tests {
     use datafusion_common::arrow::datatypes::UInt64Type;
 
     use super::*;
+    use crate::aggrs::approximate::hll::HllStateType;
     use crate::utils::FixedRandomState;
+    use hyperloglogplus::HyperLogLog;
 
     #[test]
     fn test_hll_count_function() {
@@ -137,22 +139,21 @@ mod tests {
             function.return_type(&[DataType::UInt64]).unwrap()
         );
 
-        // Create a test HLL
-        let mut hll = HllStateType::new(14, FixedRandomState::new()).unwrap();
-        for i in 1..=10 {
-            hll.insert(&i.to_string());
-        }
-
-        let serialized_bytes = bincode::serialize(&hll).unwrap();
+        let states = [10, 14].map(|precision| {
+            let mut hll = HllStateType::new(precision, FixedRandomState::new()).unwrap();
+            for i in 1..=10 {
+                hll.insert(&i.to_string());
+            }
+            Some(bincode::serialize(&hll).unwrap())
+        });
         let args = vec![ColumnarValue::Array(Arc::new(BinaryArray::from_iter(
-            vec![Some(serialized_bytes)],
+            states,
         )))];
-
         let result = function
             .invoke_with_args(ScalarFunctionArgs {
                 args,
                 arg_fields: vec![],
-                number_rows: 1,
+                number_rows: 2,
                 return_field: Arc::new(Field::new("x", DataType::UInt64, false)),
                 config_options: Arc::new(Default::default()),
             })
@@ -161,10 +162,7 @@ mod tests {
             unreachable!()
         };
         let result = result.as_primitive::<UInt64Type>();
-        assert_eq!(result.len(), 1);
-
-        // Test cardinality estimate
-        assert_eq!(result.value(0), 10);
+        assert_eq!(result.values().as_ref(), &[10, 10]);
     }
 
     #[test]

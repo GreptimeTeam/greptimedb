@@ -18,7 +18,7 @@ use common_error::ext::{BoxedError, ErrorExt};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use common_query::error::datafusion_status_code;
-use datafusion::error::DataFusionError;
+use datafusion_common::DataFusionError;
 use datatypes::arrow::error::ArrowError;
 use snafu::{Location, Snafu};
 
@@ -121,11 +121,25 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to operate table"))]
-    TableOperation { source: BoxedError },
-
     #[snafu(display("Unsupported operation: {}", operation))]
     Unsupported { operation: String },
+
+    #[snafu(display(
+        "Cannot set {} on a logical table; configure it on the physical table",
+        key
+    ))]
+    PhysicalTableOption {
+        key: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Table option '{}' is reserved for internal use", key))]
+    ReservedTableOption {
+        key: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
 
     #[snafu(display("Failed to parse table option, key: {}, value: {}", key, value))]
     ParseTableOption {
@@ -157,6 +171,18 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
         err: String,
+    },
+
+    #[snafu(display(
+        "Non-NULL default is not allowed on primary key column `{}` of sparse Mito table `{}`; omit the default or use DEFAULT NULL",
+        column,
+        table
+    ))]
+    SparseMitoTagDefault {
+        table: String,
+        column: String,
+        #[snafu(implicit)]
+        location: Location,
     },
 
     #[snafu(display("Missing time index column in table: {}", table_name))]
@@ -208,13 +234,6 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
     },
-
-    #[snafu(display("Sql common error"))]
-    SqlCommon {
-        source: common_sql::error::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
 }
 
 impl ErrorExt for Error {
@@ -227,21 +246,21 @@ impl ErrorExt for Error {
             Error::RemoveColumnInIndex { .. }
             | Error::RemovePartitionColumn { .. }
             | Error::BuildColumnDescriptor { .. }
-            | Error::InvalidAlterRequest { .. } => StatusCode::InvalidArguments,
+            | Error::InvalidAlterRequest { .. }
+            | Error::SparseMitoTagDefault { .. } => StatusCode::InvalidArguments,
             Error::CastDefaultValue { source, .. } => source.status_code(),
             Error::TablesRecordBatch { .. } => StatusCode::Unexpected,
             Error::ColumnExists { .. } => StatusCode::TableColumnExists,
-            Error::SqlCommon { source, .. } => source.status_code(),
             Error::SchemaBuild { source, .. } | Error::SetFulltextOptions { source, .. } => {
                 source.status_code()
             }
-            Error::TableOperation { source } => source.status_code(),
             Error::InvalidColumnOption { .. } => StatusCode::InvalidArguments,
             Error::ColumnNotExists { .. } => StatusCode::TableColumnNotFound,
             Error::Unsupported { .. } => StatusCode::Unsupported,
-            Error::ParseTableOption { .. } | Error::ConflictingTableOptions { .. } => {
-                StatusCode::InvalidArguments
-            }
+            Error::PhysicalTableOption { .. }
+            | Error::ReservedTableOption { .. }
+            | Error::ParseTableOption { .. }
+            | Error::ConflictingTableOptions { .. } => StatusCode::InvalidArguments,
             Error::MissingTimeIndexColumn { .. } => StatusCode::IllegalState,
             Error::SetSkippingOptions { .. }
             | Error::UnsetSkippingOptions { .. }

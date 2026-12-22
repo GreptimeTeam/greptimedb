@@ -16,10 +16,9 @@ use std::fmt::{self, Debug};
 use std::path::Path;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use clap::Parser;
 use common_base::Plugins;
-use common_config::Configurable;
+use common_base::secrets::SecretString;
 use common_meta::distributed_time_constants::init_distributed_time_constants;
 use common_telemetry::logging::{DEFAULT_LOGGING_DIR, TracingOptions};
 use common_telemetry::{info, warn};
@@ -29,9 +28,10 @@ use meta_srv::metasrv::BackendImpl;
 use snafu::ResultExt;
 use tracing_appender::non_blocking::WorkerGuard;
 
-use crate::error::{self, LoadLayeredConfigSnafu, Result, StartMetaServerSnafu};
+use crate::config::load_server_options;
+use crate::error::{self, Result, StartMetaServerSnafu};
 use crate::options::{GlobalOptions, GreptimeOptions};
-use crate::{App, create_resource_limit_metrics, log_versions, maybe_activate_heap_profile};
+use crate::{BuiltinApp, create_resource_limit_metrics, log_versions, maybe_activate_heap_profile};
 
 type MetasrvOptions = GreptimeOptions<meta_srv::metasrv::MetasrvOptions>;
 
@@ -61,8 +61,7 @@ impl Instance {
     }
 }
 
-#[async_trait]
-impl App for Instance {
+impl BuiltinApp for Instance {
     fn name(&self) -> &str {
         APP_NAME
     }
@@ -164,6 +163,9 @@ pub struct StartCommand {
     http_addr: Option<String>,
     #[clap(long)]
     http_timeout: Option<u64>,
+    /// User provider for admin authentication; authenticated users must have permission for admin operations.
+    #[clap(long)]
+    user_provider: Option<SecretString>,
     #[clap(long, default_value = "GREPTIMEDB_METASRV")]
     env_prefix: String,
     /// The working home directory of this metasrv instance.
@@ -191,6 +193,7 @@ impl Debug for StartCommand {
             .field("enable_region_failover", &self.enable_region_failover)
             .field("http_addr", &self.http_addr)
             .field("http_timeout", &self.http_timeout)
+            .field("user_provider", &self.user_provider)
             .field("env_prefix", &self.env_prefix)
             .field("data_home", &self.data_home)
             .field("store_key_prefix", &self.store_key_prefix)
@@ -202,11 +205,11 @@ impl Debug for StartCommand {
 
 impl StartCommand {
     pub fn load_options(&self, global_options: &GlobalOptions) -> Result<MetasrvOptions> {
-        let mut opts = MetasrvOptions::load_layered_options(
+        let mut opts = load_server_options(
             self.config_file.as_deref(),
-            self.env_prefix.as_ref(),
-        )
-        .context(LoadLayeredConfigSnafu)?;
+            &self.env_prefix,
+            global_options.strict,
+        )?;
 
         self.merge_with_cli_options(global_options, &mut opts)?;
 
@@ -279,6 +282,10 @@ impl StartCommand {
             opts.enable_region_failover = enable_region_failover;
         }
 
+        if let Some(user_provider) = &self.user_provider {
+            opts.user_provider = Some(user_provider.clone());
+        }
+
         if let Some(http_addr) = &self.http_addr {
             opts.http.addr.clone_from(http_addr);
         }
@@ -329,7 +336,7 @@ impl StartCommand {
 
         common_runtime::init_global_runtimes(&opts.runtime);
 
-        crate::options::flush_dropped_plugin_warnings();
+        crate::options::flush_deferred_config_diagnostics();
         log_versions(verbose_version(), short_version(), APP_NAME);
         maybe_activate_heap_profile(&opts.component.memory);
         create_resource_limit_metrics(APP_NAME);
@@ -404,7 +411,7 @@ mod tests {
         let toml_str = r#"
             bind_addr = "127.0.0.1:3002"
             server_addr = "127.0.0.1:3002"
-            store_addr = "127.0.0.1:2379"
+            store_addrs = ["127.0.0.1:12379"]
             selector = "LeaseBased"
 
             [logging]
@@ -426,7 +433,7 @@ mod tests {
         let options = cmd.load_options(&Default::default()).unwrap().component;
         assert_eq!("127.0.0.1:3002".to_string(), options.grpc.bind_addr);
         assert_eq!("127.0.0.1:3002".to_string(), options.grpc.server_addr);
-        assert_eq!(vec!["127.0.0.1:2379".to_string()], options.store_addrs);
+        assert_eq!(vec!["127.0.0.1:12379".to_string()], options.store_addrs);
         assert_eq!(SelectorType::LeaseBased, options.selector);
         assert_eq!("debug", options.logging.level.as_ref().unwrap());
         assert_eq!(
@@ -452,6 +459,35 @@ mod tests {
     }
 
     #[test]
+    fn test_admin_user_provider_cli_redaction_and_precedence() {
+        use common_base::secrets::ExposeSecret;
+        let cmd = StartCommand::try_parse_from([
+            "metasrv",
+            "--user-provider",
+            "static_user_provider:cmd:operator:rw=cli-secret",
+        ])
+        .unwrap();
+        assert!(!format!("{cmd:?}").contains("cli-secret"));
+        let mut opts = MetasrvOptions::default();
+        opts.component.user_provider = Some(
+            "static_user_provider:cmd:operator:rw=file-secret"
+                .to_string()
+                .into(),
+        );
+        cmd.merge_with_cli_options(&GlobalOptions::default(), &mut opts)
+            .unwrap();
+        assert_eq!(
+            opts.component
+                .user_provider
+                .as_ref()
+                .unwrap()
+                .expose_secret(),
+            "static_user_provider:cmd:operator:rw=cli-secret"
+        );
+        assert!(!toml::to_string(&opts).unwrap().contains("cli-secret"));
+    }
+
+    #[test]
     fn test_load_log_options_from_cli() {
         let cmd = StartCommand {
             grpc_bind_addr: Some("127.0.0.1:3002".to_string()),
@@ -468,6 +504,7 @@ mod tests {
 
                 #[cfg(feature = "tokio-console")]
                 tokio_console_addr: None,
+                strict: false,
             })
             .unwrap()
             .component;
@@ -482,7 +519,6 @@ mod tests {
         let mut file = create_named_temp_file();
         let toml_str = r#"
             server_addr = "127.0.0.1:3002"
-            datanode_lease_secs = 15
             selector = "LeaseBased"
 
             [http]

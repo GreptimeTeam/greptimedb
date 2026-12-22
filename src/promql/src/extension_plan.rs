@@ -21,6 +21,7 @@ mod normalize;
 mod planner;
 mod range_manipulate;
 mod raw_series_source;
+mod row_series_source;
 mod scalar_calculate;
 mod series_divide;
 mod series_execution;
@@ -29,7 +30,7 @@ mod series_repartition;
 mod test_util;
 mod union_distinct_on;
 
-pub use absent::{Absent, AbsentExec, AbsentStream};
+pub use absent::Absent;
 use common_query::native_histogram::{SUM_FIELD, native_histogram_value_type};
 use common_query::prometheus::is_prometheus_stale_nan;
 use datafusion::arrow::array::{Array, Float64Array, StructArray};
@@ -40,30 +41,24 @@ use datafusion::common::{Column, DFSchemaRef};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::logical_expr::{Expr, Extension, LogicalPlan};
 use datatypes::data_type::DataType as _;
-pub use empty_metric::{EmptyMetric, EmptyMetricExec, EmptyMetricStream, build_special_time_expr};
+pub use empty_metric::{EmptyMetric, build_special_time_expr};
 #[cfg(feature = "test-utils")]
 pub use fused_series::is_canonical_producer_exec;
 pub use fused_series::{
-    FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, FusedSeriesExec,
-    FusedSeriesStream, InputLocality, input_locality, matching_operands_drop_key,
-    tree_source_fields,
+    FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, FusedSeriesExec, InputLocality,
+    input_locality, keys_survive_metadata_drop, matching_operands_drop_key, tree_source_fields,
 };
-pub use histogram_fold::{
-    HistogramFold, HistogramFoldExec, HistogramFoldOperation, HistogramFoldStream,
-};
-pub use instant_manipulate::{InstantManipulate, InstantManipulateExec, InstantManipulateStream};
-pub use normalize::{SeriesNormalize, SeriesNormalizeExec, SeriesNormalizeStream};
+pub use histogram_fold::{HistogramFold, HistogramFoldOperation};
+pub use instant_manipulate::InstantManipulate;
+pub use normalize::SeriesNormalize;
 pub use planner::PromExtensionPlanner;
-pub use range_manipulate::{RangeManipulate, RangeManipulateExec, RangeManipulateStream};
+pub use range_manipulate::{RangeManipulate, RangeManipulateStream};
 pub use raw_series_source::{RawSeriesSource, RawSeriesSourceExec};
+pub use row_series_source::{RowSeriesSource, RowSeriesSourceExec};
 pub use scalar_calculate::ScalarCalculate;
-pub use series_divide::{SeriesDivide, SeriesDivideExec, SeriesDivideStream};
-pub use series_execution::{
-    HandedSeriesChunk, SendableSeriesStream, SeriesCharge, SeriesChunk, SeriesExecutionPlan,
-    checked_series_stream, series_execution_plan,
-};
+pub use series_divide::SeriesDivide;
 pub use series_repartition::{IdentityCompletion, SeriesRepartitionExec, SeriesRouting};
-pub use union_distinct_on::{UnionDistinctOn, UnionDistinctOnExec, UnionDistinctOnStream};
+pub use union_distinct_on::UnionDistinctOn;
 
 pub type Millisecond = <TimestampMillisecondType as ArrowPrimitiveType>::Native;
 
@@ -163,7 +158,7 @@ fn is_prometheus_stale_sample((column, values): (&dyn Array, &Float64Array), row
 
 /// Utilities for handling unfix logic in extension plans
 /// Convert column name to index for serialization
-pub fn serialize_column_index(schema: &DFSchemaRef, column_name: &str) -> u64 {
+pub(crate) fn serialize_column_index(schema: &DFSchemaRef, column_name: &str) -> u64 {
     schema
         .index_of_column_by_name(None, column_name)
         .map(|idx| idx as u64)
@@ -171,7 +166,7 @@ pub fn serialize_column_index(schema: &DFSchemaRef, column_name: &str) -> u64 {
 }
 
 /// Convert index back to column name for deserialization
-pub fn resolve_column_name(
+pub(crate) fn resolve_column_name(
     index: u64,
     schema: &DFSchemaRef,
     context: &str,
@@ -187,19 +182,6 @@ pub fn resolve_column_name(
             ))
         })
         .map(|field| field.name().to_string())
-}
-
-/// Batch process multiple column indices
-pub fn resolve_column_names(
-    indices: &[u64],
-    schema: &DFSchemaRef,
-    context: &str,
-    column_type: &str,
-) -> DataFusionResult<Vec<String>> {
-    indices
-        .iter()
-        .map(|idx| resolve_column_name(*idx, schema, context, column_type))
-        .collect()
 }
 
 #[cfg(test)]
