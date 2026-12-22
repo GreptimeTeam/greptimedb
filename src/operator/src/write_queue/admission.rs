@@ -29,9 +29,9 @@
 //! those steps.
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use parking_lot::Mutex;
+use tokio::time::Instant;
 
 use crate::write_queue::completion::{CompletionEntry, CompletionHandle};
 use crate::write_queue::ledger::{ChargeGuard, MemoryBudget, RejectReason};
@@ -103,64 +103,54 @@ pub(crate) struct Admission {
 ///
 /// # Charge ownership
 ///
-/// The four reserved charge components have three ownership holders:
+/// The four reserved charge components have three owners:
 ///
 /// - the request charge (the caller's exclusive request-payload estimate plus
-///   [`REQUEST_HANDLE_ALLOWANCE`]) belongs to the retained-request handle and
-///   is released only when the last handle is dropped;
+///   [`REQUEST_HANDLE_ALLOWANCE`]) belongs to the [`RetainedRequest`] handle
+///   and is released only when the last handle is dropped;
 /// - the record charge (the caller's record-metadata estimate plus
-///   [`RECORD_STATE_ALLOWANCE`]) belongs to this value and is released when
-///   the admitted record is settled or dropped;
-/// - the completion charge and the record slot belong to the completion entry
-///   and are released only when its last owner — this value or a retained
-///   [`CompletionHandle`] — is dropped.
+///   [`RECORD_STATE_ALLOWANCE`]) belongs to this value and is released when it
+///   is settled or dropped;
+/// - the completion charge and the record slot belong to the
+///   [`CompletionEntry`] and are released only when its last owner — this
+///   value or a retained [`CompletionHandle`] — is dropped.
 ///
-/// Shared charges attached to the record are not reserved again here. The
-/// record and its [`RetainedRequest`] handle each hold clones of the same
-/// shared guard: `Record::retain_request` clones the record's guards into the
-/// handle while the record keeps its own. Dropping the record releases only
-/// the record's clones; the allocation stays charged until the last guard
-/// clone is dropped.
+/// Shared charges are not reserved again here: the record and its
+/// [`RetainedRequest`] handle each hold clones of the same guard, so a shared
+/// charge stays accounted until the last clone is dropped.
 ///
 /// # Drop fallback
 ///
 /// Dropping this value publishes [`FinalSettlement::ReplayNotSent`]
 /// unconditionally unless [`Self::settle`] already published the owner's
-/// outcome; the explicit-settlement and drop-fallback paths cannot both
-/// publish. The fallback runs only after the record, its charge and the
-/// retained-request handle have been released, because
-/// [`CompletionOwner`] is declared after those fields and Rust drops fields in
-/// declaration order. The completion observer is declared after the owner and
-/// is dropped afterward.
+/// outcome, so explicit settlement and drop fallback cannot both publish. The
+/// fallback runs only after the record, its charge and the retained-request
+/// handle have been released: [`CompletionOwner`] is declared after those
+/// fields and Rust drops fields in declaration order.
 ///
-/// That fallback is valid only for this pre-replay core. The queue core starts
-/// no replay, tracks no authorization, invocation phase or submission state,
-/// and this value exposes no production access to the retained request. A
-/// future replay integration must keep this owner alive for the whole replay
-/// lifecycle and settle [`FinalSettlement::IssueUnknown`] once an invocation
-/// may have entered the transport boundary or an abnormal exit leaves it
-/// unprovable whether the invocation started. Evidence-based settlement goes
-/// through [`FinalSettlement::from_evidence`] and never relies on this
-/// fallback. See the settlement contract in [`crate::write_queue`] for when
+/// That fallback is valid only for this replay-free core, which starts no
+/// replay and tracks no authorization, invocation phase or submission state.
+/// A future replay integration must keep this owner alive for the whole replay
+/// lifecycle and, once an invocation may have crossed the transport boundary
+/// or an abnormal exit leaves it unprovable whether the invocation started,
+/// settle [`FinalSettlement::IssueUnknown`] through evidence-based settlement
+/// ([`FinalSettlement::from_evidence`]), never this unconditional fallback.
+/// See the settlement contract in [`crate::write_queue`] for when
 /// `ReplayNotSent` is valid.
 #[must_use = "dropping without settling publishes ReplayNotSent; call settle when the outcome is known"]
 pub(crate) struct AdmittedRecord {
-    /// The record accepted by admission. Present for as long as this value is
-    /// reachable: only the consuming [`Self::settle`] and the drop path
-    /// release it.
+    /// The record accepted by admission.
     record: Record,
     /// Keeps the admitted record's retained state charged until settlement.
     record_charge: ChargeGuard,
-    /// The retained-request handle. Dropping it releases this value's request
-    /// reference and its clones of the shared guards.
+    /// The retained-request handle and its clones of the shared guards.
     retained_request: Arc<RetainedRequest>,
     /// Entry id assigned by the accepting admission.
     entry_id: EntryId,
-    /// Absolute retry deadline sampled at acceptance.
+    /// Absolute retry deadline sampled at acceptance on the Tokio clock.
     retry_deadline: Instant,
-    /// Publishes the drop fallback. Declared after the fields it must outlive,
-    /// so an implicit drop releases the record, its charge and the request
-    /// handle before publishing the fallback settlement.
+    /// Publishes the drop fallback; must remain declared after the resource
+    /// fields above.
     owner: CompletionOwner,
     /// The observer handed to the caller; it shares the owner's entry.
     completion: Option<CompletionHandle>,
@@ -168,10 +158,8 @@ pub(crate) struct AdmittedRecord {
 
 /// Publishes the drop fallback for an [`AdmittedRecord`].
 ///
-/// This field is declared after the record, its charge and the request handle,
-/// so dropping an unsettled value releases those siblings before this field
-/// publishes. [`AdmittedRecord::settle`] takes the entry out before
-/// publishing an explicit settlement, so the two paths cannot both publish.
+/// Declared after the resource fields so implicit drop releases them before
+/// this field publishes the fallback.
 struct CompletionOwner {
     entry: Option<Arc<CompletionEntry>>,
 }
@@ -189,9 +177,8 @@ impl Drop for CompletionOwner {
             // An explicit settlement already published the terminal state.
             return;
         };
-        // The drop fallback publishes `ReplayNotSent` regardless of the
-        // first-round disposition; see the `AdmittedRecord` drop fallback
-        // contract.
+        // Drop fallback for an unsettled record; see the `AdmittedRecord`
+        // drop fallback contract.
         let _ = entry.settle(FinalSettlement::ReplayNotSent);
     }
 }
@@ -382,7 +369,7 @@ impl Admission {
     /// its first write RPC, and only eligible calls may reach admission.
     ///
     /// The retry window starts at acceptance: the absolute
-    /// [`std::time::Instant`] deadline is sampled from the record's relative
+    /// [`tokio::time::Instant`] deadline is sampled from the record's relative
     /// retry budget only after the reservation succeeds, so time spent waiting
     /// for the budget lock does not consume the retry budget. The deadline is
     /// stored on the returned [`AdmittedRecord`]; retries must compare against
@@ -512,11 +499,9 @@ impl AdmittedRecord {
     /// Moves the completion handle out of this value; later calls return
     /// `None`.
     ///
-    /// The returned handle shares the completion entry, which owns both the
-    /// completion charge and the record-slot charge, so both stay accounted
-    /// until this value and the handle are released. It does not take over
-    /// settlement; see [`Self::settle`] and the type documentation for the drop
-    /// fallback.
+    /// The handle shares the completion entry and does not take over
+    /// settlement. Charge ownership and the drop fallback are documented on
+    /// [`AdmittedRecord`].
     pub(crate) fn take_completion(&mut self) -> Option<CompletionHandle> {
         self.completion.take()
     }
@@ -532,45 +517,21 @@ impl AdmittedRecord {
         Arc::clone(&self.retained_request)
     }
 
-    /// Settles once with the owner's outcome, releasing the record, the
-    /// admitted record's retained state and this value's request handle before
-    /// publishing the terminal completion state.
+    /// Consumes this value and publishes `settlement` after releasing the
+    /// record and this value's resource references.
     ///
-    /// The record is dropped before its charge and this value's request
-    /// handle. The record and the request handle each hold their own clones of
-    /// the shared guards: dropping the record releases only the record's
-    /// clones, while the handle's clones remain until its last owner drops.
-    /// The request handle also releases this value's request reference and its
-    /// request charge; handles cloned by a future integration keep the request
-    /// allocation, their shared-guard clones and their request charge alive
-    /// independently, so this method does not necessarily release them. The
-    /// completion entry owns the completion charge and the record slot,
-    /// released with its last reference; a retained completion handle keeps
-    /// both accounted after settlement.
+    /// Those releases happen before the completion entry is taken and the
+    /// explicit settlement is published. External retained-request clones and
+    /// retained completion handles may hold their own resources independently.
+    /// Publication does not depend on the drop fallback.
     ///
-    /// The completion entry is taken only after the record-owned resources
-    /// have been released. Dropping without an explicit settlement follows the
-    /// same release-before-publication order through the field drop order, so
-    /// the explicit-settlement and drop-fallback paths cannot both publish, and
-    /// a panic while dropping an earlier field still unwinds the remaining
-    /// fields in declaration order before the owner publishes. Normal cleanup
-    /// runs no user callbacks: dropping owned data and reference counts does
-    /// not invoke them, and a charge guard drop only takes the budget lock and
-    /// updates one counter. Publication and waiter notification follow the
-    /// completion contract in [`crate::write_queue`].
-    ///
-    /// Bounded metadata is extracted with [`Self::record`] before settlement.
+    /// Extract bounded metadata with [`Self::record`] before settlement.
     pub(crate) fn settle(mut self, settlement: FinalSettlement) {
-        // Release before taking the entry. The fields are moved out one at a
-        // time rather than bound together, so a panic here unwinds the
-        // remaining fields in declaration order; the owner field still
-        // publishes only after the record, its charge and the request handle
-        // are released.
-        //
-        // The record is dropped before its charge and the request handle.
-        // The record keeps its own clones of shared guards while the handle
-        // keeps separate clones, so dropping the record here does not release a
-        // shared charge that a retained handle can still reach.
+        // Release before taking the entry. Moving the fields out one at a
+        // time lets a panic here unwind the remaining fields in declaration
+        // order before the owner publishes. The record's shared-guard clones
+        // are separate from the request handle's, so dropping the record does
+        // not release a charge that a retained handle can still reach.
         drop(self.record);
         drop(self.record_charge);
         drop(self.retained_request);
@@ -625,8 +586,8 @@ mod tests {
         assert_eq!(budget.retained_records(), 0);
     }
 
-    #[test]
-    fn test_admission_assigns_entry_id_and_retry_deadline() {
+    #[tokio::test(start_paused = true)]
+    async fn test_admission_assigns_entry_id_and_retry_deadline() {
         let (budget, admission) = admission(u64::MAX, 4);
         let before = Instant::now();
 

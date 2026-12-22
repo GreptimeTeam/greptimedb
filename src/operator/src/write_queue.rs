@@ -68,11 +68,9 @@
 //! wait operation and leaves the entry's settlement state unchanged for other
 //! or later waiters.
 //!
-//! The completion entry owns the completion charge and the record-slot charge
-//! passed when it is created and releases them when its last owner is dropped.
-//! A retained [`CompletionHandle`](completion::CompletionHandle) keeps both
-//! accounted after the record itself is settled. Waiting does not change this
-//! ownership or resource lifetime; charge lifetimes across admission are
+//! Waiting does not change resource ownership or lifetime. Charge ownership
+//! for admitted records, completion entries and retained
+//! [`CompletionHandle`](completion::CompletionHandle) references is
 //! documented on [`AdmittedRecord`](admission::AdmittedRecord).
 //!
 //! # Admission

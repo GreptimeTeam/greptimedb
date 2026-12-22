@@ -20,7 +20,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use api::v1::SemanticType;
 use api::v1::region::region_request::Body;
@@ -177,8 +177,7 @@ fn admitted_bytes(exclusive_bytes: u64) -> u64 {
     admitted_bytes_with_record(exclusive_bytes, 0)
 }
 
-/// Completion observers use tokio's clock, distinct from the std clock used by
-/// admission retry deadlines.
+/// Completion observers and admission retry deadlines use the Tokio clock.
 fn completion_deadline(after: Duration) -> tokio::time::Instant {
     tokio::time::Instant::now() + after
 }
@@ -343,8 +342,8 @@ fn test_admission_rejection_releases_the_consumed_records_last_shared_charge() {
     assert_eq!(budget.retained_records(), 0);
 }
 
-#[test]
-fn test_zero_retry_budget_closes_window_at_admission() {
+#[tokio::test(start_paused = true)]
+async fn test_zero_retry_budget_closes_window_at_admission() {
     let budget = MemoryBudget::new(u64::MAX, 4);
     let admission = Admission::new(budget.clone());
     let record = record_with(
@@ -363,11 +362,11 @@ fn test_zero_retry_budget_closes_window_at_admission() {
     // the stored deadline itself is not strictly before the deadline.
     let deadline = admitted.retry_deadline();
     assert!(!admitted.is_before_retry_deadline_at(deadline));
-    assert!(!admitted.is_before_retry_deadline_at(Instant::now()));
+    assert!(!admitted.is_before_retry_deadline_at(tokio::time::Instant::now()));
 }
 
-#[test]
-fn test_retry_deadline_is_absolute_and_boundary_is_exclusive() {
+#[tokio::test(start_paused = true)]
+async fn test_retry_deadline_is_absolute_and_boundary_is_exclusive() {
     let budget = MemoryBudget::new(u64::MAX, 4);
     let admission = Admission::new(budget.clone());
     let record = record_with(
@@ -392,9 +391,26 @@ fn test_retry_deadline_is_absolute_and_boundary_is_exclusive() {
     assert!(!admitted.is_before_retry_deadline_at(at));
     assert!(!admitted.is_before_retry_deadline_at(after));
     assert_eq!(admitted.retry_deadline(), deadline);
+
+    // Virtual time inside the window keeps the admission deadline fixed.
+    tokio::time::advance(Duration::from_secs(29)).await;
+    assert_eq!(admitted.retry_deadline(), deadline);
+    assert!(tokio::time::Instant::now() < deadline);
+    assert!(admitted.is_before_retry_deadline_at(tokio::time::Instant::now()));
+
+    // Advancing to the deadline closes the window without recomputing it.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(admitted.retry_deadline(), deadline);
+    assert_eq!(tokio::time::Instant::now(), deadline);
+    assert!(!admitted.is_before_retry_deadline_at(tokio::time::Instant::now()));
+
+    // Advancing past the deadline leaves the window closed.
+    tokio::time::advance(Duration::from_nanos(1)).await;
+    assert_eq!(admitted.retry_deadline(), deadline);
+    assert!(!admitted.is_before_retry_deadline_at(tokio::time::Instant::now()));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_retry_deadline_and_completion_deadline_are_independent() {
     let budget = MemoryBudget::new(u64::MAX, 1);
     let admission = Admission::new(budget.clone());
@@ -404,16 +420,14 @@ async fn test_retry_deadline_and_completion_deadline_are_independent() {
 
     // An already-expired completion deadline times out without settling or
     // cancelling the record and without touching its retry deadline.
-    let expired = tokio::time::Instant::from_std(Instant::now());
+    let expired = tokio::time::Instant::now();
     assert_eq!(completion.wait(expired).await, CompletionWait::Timeout);
     assert_eq!(admitted.retry_deadline(), retry_deadline);
-    assert!(admitted.is_before_retry_deadline_at(Instant::now()));
+    assert!(admitted.is_before_retry_deadline_at(tokio::time::Instant::now()));
 
     // Settling publishes completion independently of the retry deadline.
     admitted.settle(FinalSettlement::Applied);
-    let later = tokio::time::Instant::from_std(
-        retry_deadline.checked_add(Duration::from_secs(60)).unwrap(),
-    );
+    let later = retry_deadline.checked_add(Duration::from_secs(60)).unwrap();
     assert_eq!(
         completion.wait(later).await,
         CompletionWait::Settled(FinalSettlement::Applied)
@@ -801,34 +815,6 @@ fn test_real_shared_payload_and_charge_lifetimes() {
     // Dropping the last completion owners restores the budget exactly.
     drop(first_completion);
     drop(second_completion);
-    assert_eq!(budget.retained_bytes(), 0);
-    assert_eq!(budget.retained_records(), 0);
-}
-
-#[tokio::test]
-async fn test_completion_timeout_does_not_settle_or_cancel_the_record() {
-    let budget = MemoryBudget::new(u64::MAX, 1);
-    let admission = Admission::new(budget.clone());
-    let mut admitted = admission.admit(record(10)).unwrap();
-    let completion = admitted.take_completion().unwrap();
-
-    // No settlement is published, so an already-passed deadline times out.
-    assert_eq!(
-        completion.wait(tokio::time::Instant::now()).await,
-        CompletionWait::Timeout
-    );
-
-    // The timeout did not cancel or settle the record; the owner can still
-    // publish its outcome and a later wait observes it.
-    admitted.settle(FinalSettlement::Applied);
-    assert_eq!(
-        completion
-            .wait(completion_deadline(Duration::from_secs(60)))
-            .await,
-        CompletionWait::Settled(FinalSettlement::Applied)
-    );
-
-    drop(completion);
     assert_eq!(budget.retained_bytes(), 0);
     assert_eq!(budget.retained_records(), 0);
 }
