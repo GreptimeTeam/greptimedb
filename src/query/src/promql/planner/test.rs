@@ -2988,15 +2988,16 @@ async fn native_named_selector_with_an_absent_label_that_rejects_empty_skips_the
         }
     }
 
-    // `absent` still reports its one row and `count` still reports none.
+    // `absent` still reports its row per grid point and `count` still reports none.
     let state = build_query_engine_state();
     let absent = r#"absent(some_metric{absent=~".+"})"#;
     let plan =
         build_native_fused_plan_with_provider(absent, true, native_two_tag_provider().await).await;
     let (_, batches) = execute(plan, &state).await;
-    assert_eq!(1, batch_rows(&batches), "{batches:?}");
+    let points = 100_000 / 5 + 1;
+    assert_eq!(points, batch_rows(&batches), "{batches:?}");
     assert_eq!(
-        vec![1.0],
+        vec![1.0; points],
         numeric_values(&batches, &parser::parse(absent).unwrap().to_string()),
         "{batches:?}"
     );
