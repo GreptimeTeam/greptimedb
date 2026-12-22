@@ -409,7 +409,7 @@ fn index_bucket(file: &FileHandle) -> Option<i64> {
     (first == last).then_some(first)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct MergeRank {
     total_bytes: u128,
     file_ids: [FileId; MERGE_FAN_IN],
@@ -935,6 +935,19 @@ impl SeriesIndexTask {
                         // of parking a driver that holds neither permit, so the node-wide
                         // dispatch permit still bounds the attempts in flight. The driver
                         // holding the slot reports its completion, which resumes the queue.
+                        //
+                        // No attempt started, so the rotation point this pass took has to
+                        // go back: otherwise the next pass rotates past the same group again
+                        // and the group after it never runs while the slot stays busy.
+                        if let Some(rank) = after {
+                            self.failed_merge.insert(
+                                region_id,
+                                FailedMerge {
+                                    origin: Arc::downgrade(&region),
+                                    rank,
+                                },
+                            );
+                        }
                         drop(dispatch_permit);
                         self.requeue(region_id, wake);
                         self.waits_for_local_slot = true;
@@ -2223,13 +2236,16 @@ mod tests {
 
     /// Creates a Narthex region whose manifest already holds [`MERGE_FAN_IN`]
     /// mergeable series-index entries.
-    ///
-    /// The edit is published through the manifest context directly, so the worker
-    /// never wakes its own maintenance task and the seeded indexes stay untouched.
     async fn create_mergeable_series_region(
         engine: &MitoEngine,
         region_id: RegionId,
     ) -> MitoRegionRef {
+        let region = create_empty_series_region(engine, region_id).await;
+        seed_series_indexes(&region, region_id, (0..MERGE_FAN_IN).map(|_| (0, 0, 1024))).await;
+        region
+    }
+
+    async fn create_empty_series_region(engine: &MitoEngine, region_id: RegionId) -> MitoRegionRef {
         engine
             .handle_request(
                 region_id,
@@ -2237,17 +2253,29 @@ mod tests {
             )
             .await
             .unwrap();
-        let region = engine.get_region(region_id).unwrap();
+        engine.get_region(region_id).unwrap()
+    }
+
+    /// Publishes one series-index entry per `(start, end, size)` in seconds and bytes.
+    ///
+    /// The edit goes through the manifest context directly, so the worker never wakes
+    /// its own maintenance task and the seeded indexes stay untouched.
+    async fn seed_series_indexes(
+        region: &MitoRegionRef,
+        region_id: RegionId,
+        indexes: impl IntoIterator<Item = (i64, i64, u64)>,
+    ) {
         let edit = RegionEdit {
-            series_indexes_to_add: (0..MERGE_FAN_IN)
-                .map(|_| {
+            series_indexes_to_add: indexes
+                .into_iter()
+                .map(|(start, end, file_size)| {
                     FileMeta {
                         region_id,
                         file_id: FileId::random(),
-                        file_size: 1024,
+                        file_size,
                         time_range: (
-                            common_time::Timestamp::new_second(0),
-                            common_time::Timestamp::new_second(0),
+                            common_time::Timestamp::new_second(start),
+                            common_time::Timestamp::new_second(end),
                         ),
                         ..Default::default()
                     }
@@ -2266,7 +2294,6 @@ mod tests {
             .await
             .unwrap();
         region.apply_published_edit(edit, &[]).await;
-        region
     }
 
     async fn flush_sample(
@@ -2603,6 +2630,104 @@ mod tests {
             task.drivers.len() + task.ready.len(),
             QUEUED_REGIONS as usize,
             "every ready region is still either dispatched or queued"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(10), task.drivers.next()).await;
+        engine.stop().await.unwrap();
+    }
+
+    /// A region postponed on the local slot must keep the group its failed attempt
+    /// rotated past, so the next pass still selects the following group.
+    #[tokio::test]
+    async fn test_busy_local_slot_keeps_the_failed_merge_rotation() {
+        let bucket = INDEX_BUCKET_SECONDS;
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        let region = create_empty_series_region(&engine, region_id).await;
+        // Two buckets, the older one smaller, so the second rank sorts after the first
+        // regardless of the random file IDs.
+        seed_series_indexes(
+            &region,
+            region_id,
+            (0..MERGE_FAN_IN)
+                .map(|_| (-1, -1, 1024))
+                .chain((0..MERGE_FAN_IN).map(|_| (bucket, bucket + 1, 2048))),
+        )
+        .await;
+
+        let files: Vec<_> = region
+            .version()
+            .ssts
+            .series_indexes()
+            .values()
+            .cloned()
+            .collect();
+        let partition_expr = region.version().metadata.partition_expr.clone();
+        let (failed, _) = pick_index_merge(files.iter(), partition_expr.as_deref(), None)
+            .unwrap()
+            .expect("the older bucket is mergeable");
+        let (next, _) = pick_index_merge(files.iter(), partition_expr.as_deref(), Some(failed))
+            .unwrap()
+            .expect("the newer bucket is mergeable");
+        assert_ne!(failed, next);
+
+        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
+        let regions = Arc::new(RegionMap::default());
+        regions.insert_region(region.clone());
+        let resources = Arc::new(SeriesTaskResources {
+            worker_id: 0,
+            write_cache: None,
+            regions,
+            schema_metadata_manager: env.get_schema_metadata_manager(),
+            state: Arc::new(state),
+            registry: Arc::new(IndexRegistry::from_config(&MitoConfig::default(), None).unwrap()),
+            plugins: Plugins::new(),
+            unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
+            local_semaphore: Arc::new(Semaphore::new(1)),
+            periodic_maintenance_runs: AtomicUsize::new(0),
+        });
+        let mut task =
+            test_series_index_task(resources.clone(), receiver, Duration::from_secs(3600));
+        task.failed_merge.insert(
+            region_id,
+            FailedMerge {
+                origin: Arc::downgrade(&region),
+                rank: failed,
+            },
+        );
+
+        let busy = resources
+            .local_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
+        task.try_schedule_ready(None);
+        assert!(task.drivers.is_empty());
+        assert_eq!(
+            task.failed_merge.get(&region_id).map(|merge| merge.rank),
+            Some(failed),
+            "a region postponed on the local slot keeps the group its failure rotated past"
+        );
+
+        drop(busy);
+        task.try_schedule_ready(None);
+        assert_eq!(task.drivers.len(), 1);
+        assert!(
+            !task.failed_merge.contains_key(&region_id),
+            "a dispatched attempt consumes the rotation point"
+        );
+        assert_eq!(
+            task.attempts.values().next().unwrap().rank,
+            Some(next),
+            "the pass still rotates past the failed group"
         );
         let _ = tokio::time::timeout(Duration::from_secs(10), task.drivers.next()).await;
         engine.stop().await.unwrap();
