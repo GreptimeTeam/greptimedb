@@ -953,6 +953,18 @@ impl SeriesScanExec {
     pub fn label_source(&self) -> &RawLabelSource {
         &self.label_source
     }
+
+    /// Returns true if the underlying scan reads one logical metric region, including a
+    /// physical metric region constrained by a table-ID filter.
+    pub fn is_logical_region(&self) -> bool {
+        self.scan
+            .scanner
+            .lock()
+            .unwrap()
+            .properties()
+            .is_logical_region()
+    }
+
     pub fn series_schema(&self) -> &Arc<SeriesSchema> {
         &self.series_schema
     }

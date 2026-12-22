@@ -10238,8 +10238,7 @@ fn a_histogram_function_maps_the_histogram_positions() {
 }
 
 /// A histogram function over a closing float chunk empties it, and the closing chunk is named as
-/// Prometheus' `simpleHistogramFunc` names its output: without `__name__` but with `__type__`,
-/// which math functions drop.
+/// Prometheus' `simpleHistogramFunc` names its output: without `__name__` and `__type__`.
 #[test]
 fn a_histogram_function_names_an_emptied_closing_chunk_like_its_kernel() {
     let grid = grid(0, 60_000, 2);
@@ -10271,7 +10270,7 @@ fn a_histogram_function_names_an_emptied_closing_chunk_like_its_kernel() {
     assert!(closing.is_last);
     assert_eq!(closing.series.time.len(), 0);
     assert_eq!(closing.series.metric.name(), None);
-    assert_eq!(closing.series.metric.get("__type__"), Some("histogram"));
+    assert_eq!(closing.series.metric.get("__type__"), None);
 }
 
 /// A filter that passes nothing on a series' closing chunk still hands over an empty closing chunk
@@ -14611,6 +14610,56 @@ fn count_values_reserves_a_group_per_field_sample() {
         vector_workspace_bytes(&op, &schema, &[series])
     };
     assert!(estimate(4) >= 4 * estimate(1));
+}
+
+/// Under `without`, two series apart only by `__unit__` at disjoint points, each with `F` distinct
+/// field values, count into `2F` one-row results that merge once `__unit__` is dropped. The
+/// estimate must cover merging that many results and rows, not the two input rows.
+#[test]
+fn count_values_without_reserves_the_merge_per_sample() {
+    const FIELDS: usize = 4;
+    let grid = grid(0, 60_000, 2);
+    let schema = SeriesSchema {
+        fields: field_count(FIELDS),
+        eval_grid: Some(Arc::clone(&grid)),
+    };
+    let series = |unit: &str, point: usize, offset: f64| {
+        let samples = (0..FIELDS)
+            .map(|field| Samples::from_float(Float64Array::from(vec![offset + field as f64])))
+            .collect();
+        Series::try_new(
+            &schema,
+            SeriesLabels::try_new(
+                Some("m".into()),
+                vec![
+                    Label {
+                        name: "__unit__".into(),
+                        value: unit.into(),
+                    },
+                    Label {
+                        name: "instance".into(),
+                        value: "a".into(),
+                    },
+                ],
+            )
+            .unwrap(),
+            TimeAxis::Grid(GridRange::try_new(Arc::clone(&grid), point, 1).unwrap()),
+            SeriesFields::try_from_vec(samples).unwrap(),
+        )
+        .unwrap()
+    };
+    let inputs = [series("seconds", 0, 0.0), series("bytes", 1, 100.0)];
+    let estimate = |group| {
+        let op = BoundVectorOp::CountValues {
+            label: "v".into(),
+            group,
+        };
+        vector_workspace_bytes(&op, &schema, &inputs)
+    };
+    let merge = estimate(Grouping::Without(Arc::from([Arc::from("instance")])))
+        - estimate(Grouping::By(Arc::from([])));
+    let results = 2 * FIELDS;
+    assert!(merge >= crate::native::execute::merge_workspace_bytes(results, results, FIELDS));
 }
 
 /// `label_replace` relabels each series as it passes, and two series it puts under one label set

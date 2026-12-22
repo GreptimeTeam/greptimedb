@@ -200,7 +200,7 @@ impl<'a> ParserContext<'a> {
             validate_time_index(&columns, &constraints)?;
         }
 
-        let options = self.parse_create_table_options()?;
+        let options = parse_with_options(&mut self.parser)?;
         Ok(Statement::CreateExternalTable(CreateExternalTable {
             name: table_name,
             columns,
@@ -288,7 +288,7 @@ impl<'a> ParserContext<'a> {
         }
 
         let engine = self.parse_table_engine(default_engine())?;
-        let options = self.parse_create_table_options()?;
+        let options = utils::parse_create_options(&mut self.parser)?;
         let create_table = CreateTable {
             if_not_exists,
             name: table_name,
@@ -580,10 +580,6 @@ impl<'a> ParserContext<'a> {
         }
 
         Ok(false)
-    }
-
-    fn parse_create_table_options(&mut self) -> Result<OptionMap> {
-        parse_with_options(&mut self.parser)
     }
 
     /// "PARTITION ON COLUMNS (...)" clause

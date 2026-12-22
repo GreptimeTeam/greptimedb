@@ -93,13 +93,16 @@ use sql::statements::create::trigger::CreateTrigger;
 use sql::statements::create::{
     CreateExternalTable, CreateFlow, CreateTable, CreateTableLike, CreateView, Partitions,
 };
+#[cfg(feature = "enterprise")]
+use sql::statements::drop::UndropTable;
 use sql::statements::statement::Statement;
 use sqlparser::ast::{
     Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, Ident, UnaryOperator,
     Value as ParserValue,
 };
 use store_api::metric_engine_consts::{
-    LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
+    METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
 };
 use store_api::mito_engine_options::{APPEND_MODE_KEY, TTL_KEY};
 use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
@@ -127,8 +130,27 @@ use crate::error::{
 };
 use crate::expr_helper::{self, RepartitionRequest, RepartitionSource};
 use crate::statement::StatementExecutor;
-use crate::statement::show::create_partitions_stmt;
+pub use crate::statement::partition::parse_partitions;
+use crate::statement::partition::{
+    catalog_columns, create_partitions_stmt, prepare_table_partitions, validate_create_like,
+    validate_logical_create,
+};
 use crate::utils::{to_executor_context, to_executor_context_with_origin_frontend};
+
+/// A validated tombstone whose identity cannot change between authorization and submission.
+#[cfg(feature = "enterprise")]
+#[derive(Debug)]
+pub struct PreparedUndropTable {
+    info: TableInfo,
+}
+
+#[cfg(feature = "enterprise")]
+impl PreparedUndropTable {
+    /// Returns the dropped table's original metadata for authorization.
+    pub fn table_info(&self) -> &TableInfo {
+        &self.info
+    }
+}
 
 /// Options shared by SQL DDL submission paths.
 #[derive(Debug, Clone, Copy)]
@@ -478,6 +500,7 @@ impl StatementExecutor {
         ctx: &QueryContextRef,
     ) -> Result<()> {
         ensure_table_definition_writable(&expr.schema_name, &expr.table_name)?;
+        validate_logical_create(expr)?;
         if let Some(partitions) = partitions
             && !partitions.exprs.is_empty()
         {
@@ -521,23 +544,17 @@ impl StatementExecutor {
             .map(|v| v.into_inner());
 
         let quote_style = ctx.quote_style();
-        let mut create_stmt =
-            create_table_stmt(&table_ref.table_info(), schema_options, quote_style)
-                .context(error::ParseQuerySnafu)?;
+        let mut table_info = table_ref.table_info();
+        let mut partitions = create_partitions_stmt(&mut table_info, &partition_info.partitions)?
+            .filter(|p| !p.column_list.is_empty());
+        if let Some(partitions) = &mut partitions {
+            validate_create_like(&table_info, partitions)?;
+            partitions.set_quote(quote_style);
+        }
+        let mut create_stmt = create_table_stmt(&table_info, schema_options, quote_style)
+            .context(error::ParseQuerySnafu)?;
         create_stmt.name = stmt.table_name;
         create_stmt.if_not_exists = stmt.if_not_exists;
-
-        let table_info = table_ref.table_info();
-        let partitions = create_partitions_stmt(&table_info, &partition_info.partitions)?.and_then(
-            |mut partitions| {
-                if !partitions.column_list.is_empty() {
-                    partitions.set_quote(quote_style);
-                    Some(partitions)
-                } else {
-                    None
-                }
-            },
-        );
 
         let create_expr = &mut expr_helper::create_to_expr(&create_stmt, &ctx)?;
         self.create_table_inner(create_expr, partitions, ctx, TriggerReason::Manual)
@@ -691,9 +708,8 @@ impl StatementExecutor {
             &create_table.table_name,
         );
 
-        let (partitions, partition_cols) = parse_partitions(create_table, partitions, &query_ctx)?;
-        validate_new_table_partition_columns(create_table, &partition_cols)?;
-        let mut table_info = create_table_info(create_table, partition_cols)?;
+        let (partitions, mut table_info) =
+            prepare_table_partitions(create_table, partitions, &query_ctx)?;
 
         let resp = self
             .create_table_procedure(
@@ -1100,19 +1116,15 @@ impl StatementExecutor {
             }
         }
 
-        if let Some(flow_type) = determine_flow_type_for_source_state(
+        let source_type = determine_flow_type_for_source_state(
             &expr.flow_name,
             &expr.flow_options,
             has_missing_source_table,
             has_instant_ttl_source_table,
-        )? {
-            return Ok(flow_type);
-        }
-
-        // A flow with `EVAL INTERVAL` (and therefore possibly `EVAL OFFSET`) already runs as an
-        // explicit full-query batching flow, whatever its SQL shape, so there is no schedule-less
-        // request-local shape left to reject here.
-        if expr.eval_interval.is_some() {
+        )?;
+        let skip_planning = source_type.is_some() || expr.eval_interval.is_some();
+        let binder = self.query_engine.engine_state().table_function_binder();
+        if skip_planning && binder.is_none() {
             return Ok(FlowType::Batching);
         }
 
@@ -1132,6 +1144,19 @@ impl StatementExecutor {
             }
         );
         let stmt = &stmts[0];
+        // Flownodes replan the SQL without frontend binders. Scheduled and deferred flows
+        // skip logical planning, but must still reject these calls before DDL submission.
+        if let (Some(binder), Statement::Query(query)) = (binder, stmt) {
+            ensure!(
+                !binder.contains_call(&query.inner),
+                NotSupportedSnafu {
+                    feat: "catalog-bound table functions in CREATE FLOW"
+                }
+            );
+        }
+        if skip_planning {
+            return Ok(FlowType::Batching);
+        }
 
         let is_tql_query = is_tql(query_ctx.sql_dialect(), &expr.sql)
             .map_err(BoxedError::new)
@@ -1210,6 +1235,13 @@ impl StatementExecutor {
                 return InvalidViewStmtSnafu {}.fail();
             }
         };
+        ensure!(
+            !query::plan::contains_bound_table_scan(&logical_plan)
+                .context(BuildDfLogicalPlanSnafu)?,
+            NotSupportedSnafu {
+                feat: "catalog-bound table functions in CREATE VIEW"
+            }
+        );
         // Save the definition for `show create view`.
         let definition = create_view.to_string();
 
@@ -1723,18 +1755,35 @@ impl StatementExecutor {
         Ok(Output::new_with_affected_rows(0))
     }
 
+    /// Resolves the dropped table before the frontend checks its permissions.
+    #[cfg(feature = "enterprise")]
+    pub async fn prepare_undrop_table(
+        &self,
+        stmt: &UndropTable,
+        query_ctx: &QueryContextRef,
+    ) -> Result<PreparedUndropTable> {
+        let (catalog, schema, table) = table_idents_to_full_name(stmt.table_name(), query_ctx)
+            .map_err(BoxedError::new)
+            .context(ExternalSnafu)?;
+        resolve_dropped_table(
+            &self.table_metadata_manager,
+            &TableName::new(catalog, schema, table),
+        )
+        .await
+    }
+
+    /// Submits the authorized table ID without resolving its name again.
     #[cfg(feature = "enterprise")]
     #[tracing::instrument(skip_all)]
     pub async fn undrop_table(
         &self,
-        table_name: TableName,
+        prepared: PreparedUndropTable,
         query_context: QueryContextRef,
     ) -> Result<Output> {
         execute_undrop_table(
-            &self.table_metadata_manager,
             &self.procedure_executor,
             &self.cache_invalidator,
-            table_name,
+            prepared,
             query_context,
         )
         .await
@@ -2644,7 +2693,7 @@ fn validate_partition_columns_in_dedup_key(
 }
 
 /// CREATE-side entry: validates the partition columns of a table that does not exist yet.
-fn validate_new_table_partition_columns(
+pub(crate) fn validate_new_table_partition_columns(
     create_table: &CreateTableExpr,
     partition_cols: &[String],
 ) -> Result<()> {
@@ -2681,6 +2730,23 @@ fn validate_table_partition_columns(
     partition_cols: &[String],
 ) -> Result<()> {
     let meta = &table_info.meta;
+    if meta.engine == METRIC_ENGINE_NAME && meta.options.is_narthex_physical_table() {
+        ensure!(
+            partition_cols == [DATA_SCHEMA_TABLE_ID_COLUMN_NAME]
+                || partition_cols
+                    == [
+                        DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+                        DATA_SCHEMA_TSID_COLUMN_NAME
+                    ],
+            InvalidPartitionColumnsSnafu {
+                table: &table_info.name,
+                reason: format!(
+                    "Narthex requires (__table_id) or (__table_id, __tsid), got ({})",
+                    partition_cols.join(", ")
+                ),
+            }
+        );
+    }
     let append_mode = meta.options.extra_options.get(APPEND_MODE_KEY);
     if keeps_duplicate_rows(&meta.engine, append_mode.map(String::as_str)) {
         return Ok(());
@@ -2714,26 +2780,6 @@ fn validate_table_partition_columns(
 /// Returns whether the table keeps duplicate rows instead of deduplicating them.
 fn keeps_duplicate_rows(engine: &str, append_mode: Option<&str>) -> bool {
     engine == FILE_ENGINE || append_mode.is_some_and(|mode| mode == "true")
-}
-
-/// Parse partition statement [Partitions] into [PartitionExpr] and partition columns.
-pub fn parse_partitions(
-    create_table: &CreateTableExpr,
-    partitions: Option<Partitions>,
-    query_ctx: &QueryContextRef,
-) -> Result<(Vec<PartitionExpr>, Vec<String>)> {
-    // If partitions are not defined by user, use the timestamp column (which has to be existed) as
-    // the partition column, and create only one partition.
-    let partition_columns = find_partition_columns(&partitions)?;
-    let partition_exprs =
-        find_partition_entries(create_table, &partitions, &partition_columns, query_ctx)?;
-
-    // Validates partition
-    let exprs = partition_exprs.clone();
-    MultiDimPartitionRule::try_new(partition_columns.clone(), vec![], exprs, true)
-        .context(InvalidPartitionSnafu)?;
-
-    Ok((partition_exprs, partition_columns))
 }
 
 fn parse_partitions_for_logical_validation(
@@ -2869,9 +2915,15 @@ pub fn create_table_info(
     }
 
     let next_column_id = column_schemas.len() as u32;
+    if let Some(columns) = catalog_columns(create_table, &partition_columns) {
+        for column in columns {
+            column_name_to_index_map.insert(column.name.clone(), column_schemas.len());
+            column_schemas.push(column);
+        }
+    }
     let schema = Arc::new(Schema::try_new(column_schemas).context(ConvertSchemaSnafu)?);
 
-    let primary_key_indices = create_table
+    let mut primary_key_indices = create_table
         .primary_keys
         .iter()
         .map(|name| {
@@ -2891,6 +2943,8 @@ pub fn create_table_info(
                 .context(ColumnNotFoundSnafu { msg: col_name })
         })
         .collect::<Result<Vec<_>>>()?;
+
+    primary_key_indices.extend(create_table.column_defs.len()..schema.column_schemas().len());
 
     let mut table_options = TableOptions::try_from_iter(&create_table.table_options)
         .context(UnrecognizedTableOptionSnafu)?;
@@ -3002,7 +3056,7 @@ fn validate_and_normalize_annotations(
         }
         .build(),
         e @ (CheckError::InvalidColumnList
-        | CheckError::MetricPhysicalTableConflict
+        | CheckError::NarthexMetricPhysicalTableConflict
         | CheckError::PartitionMetadataConflict
         | CheckError::TimeIndexConflict) => InvalidPartitionRuleSnafu {
             reason: e.to_string(),
@@ -3011,62 +3065,6 @@ fn validate_and_normalize_annotations(
     };
     validate_and_normalize_annotation_options(options, schema, partition_key_indices)
         .map_err(handle_error)
-}
-
-fn find_partition_columns(partitions: &Option<Partitions>) -> Result<Vec<String>> {
-    let columns = if let Some(partitions) = partitions {
-        partitions
-            .column_list
-            .iter()
-            .map(|x| x.value.clone())
-            .collect::<Vec<_>>()
-    } else {
-        vec![]
-    };
-    Ok(columns)
-}
-
-/// Parse [Partitions] into a group of partition entries.
-///
-/// Returns a list of [PartitionExpr], each of which defines a partition.
-fn find_partition_entries(
-    create_table: &CreateTableExpr,
-    partitions: &Option<Partitions>,
-    partition_columns: &[String],
-    query_ctx: &QueryContextRef,
-) -> Result<Vec<PartitionExpr>> {
-    let Some(partitions) = partitions else {
-        return Ok(vec![]);
-    };
-
-    // extract concrete data type of partition columns
-    let column_name_and_type = partition_columns
-        .iter()
-        .map(|pc| {
-            let column = create_table
-                .column_defs
-                .iter()
-                .find(|c| &c.name == pc)
-                // unwrap is safe here because we have checked that partition columns are defined
-                .unwrap();
-            let column_name = &column.name;
-            let data_type =
-                ColumnDataTypeWrapper::try_new(column.data_type, column.datatype_extension.clone())
-                    .and_then(ConcreteDataType::try_from)
-                    .context(ColumnDataTypeSnafu)?;
-            Ok((column_name, data_type))
-        })
-        .collect::<Result<HashMap<_, _>>>()?;
-
-    // Transform parser expr to partition expr
-    let mut partition_exprs = Vec::with_capacity(partitions.exprs.len());
-    for partition in &partitions.exprs {
-        let partition_expr =
-            convert_one_expr(partition, &column_name_and_type, &query_ctx.timezone())?;
-        partition_exprs.push(partition_expr);
-    }
-
-    Ok(partition_exprs)
 }
 
 fn column_name_and_type<'a>(
@@ -3145,7 +3143,7 @@ fn ensure_partition_operand_columns_in_target(
     Ok(())
 }
 
-fn convert_one_expr(
+pub(crate) fn convert_one_expr(
     expr: &Expr,
     column_name_and_type: &HashMap<&String, ConcreteDataType>,
     timezone: &Timezone,
@@ -3316,27 +3314,45 @@ fn convert_value(
 }
 
 #[cfg(feature = "enterprise")]
-async fn execute_undrop_table(
+async fn resolve_dropped_table(
     table_metadata_manager: &TableMetadataManagerRef,
-    procedure_executor: &ProcedureExecutorRef,
-    cache_invalidator: &CacheInvalidatorRef,
-    table_name: TableName,
-    query_context: QueryContextRef,
-) -> Result<Output> {
+    table_name: &TableName,
+) -> Result<PreparedUndropTable> {
     // Undropping restores a table definition and could resurrect a
     // pre-canonical shape of a DDL-reserved table; rejected like CREATE.
     ensure_table_definition_writable(&table_name.schema_name, &table_name.table_name)?;
 
     let dropped = table_metadata_manager
-        .get_dropped_table(&table_name)
+        .get_dropped_table(table_name)
         .await
         .context(TableMetadataManagerSnafu)?
         .with_context(|| TableNotFoundSnafu {
             table_name: table_name.to_string(),
         })?;
+    let info = dropped.table_info_value.table_info;
+    ensure!(
+        info.table_id() == dropped.table_id && info.table_ref() == table_name.table_ref(),
+        error::UnexpectedSnafu {
+            violated: format!(
+                "Inconsistent tombstone for table '{table_name}' (id={})",
+                dropped.table_id
+            ),
+        }
+    );
+    Ok(PreparedUndropTable { info })
+}
 
+#[cfg(feature = "enterprise")]
+async fn execute_undrop_table(
+    procedure_executor: &ProcedureExecutorRef,
+    cache_invalidator: &CacheInvalidatorRef,
+    prepared: PreparedUndropTable,
+    query_context: QueryContextRef,
+) -> Result<Output> {
+    let info = prepared.info;
+    let table_id = info.table_id();
     let executor_context = to_executor_context(query_context, TriggerReason::Manual);
-    let request = SubmitDdlTaskRequest::new(DdlTask::new_undrop_table(dropped.table_id));
+    let request = SubmitDdlTaskRequest::new(DdlTask::new_undrop_table(table_id));
     procedure_executor
         .submit_ddl_task(executor_context, request)
         .await
@@ -3346,15 +3362,17 @@ async fn execute_undrop_table(
         .invalidate(
             &Context::default(),
             &[
-                CacheIdent::TableId(dropped.table_id),
-                CacheIdent::TableName(table_name),
+                CacheIdent::TableId(table_id),
+                CacheIdent::TableName(info.table_ref().into()),
             ],
         )
         .await
     {
         warn!(
             "Failed to invalidate cache after restoring table '{}' (id={}): {}",
-            dropped.table_name, dropped.table_id, err
+            info.table_ref(),
+            table_id,
+            err
         );
     }
 
@@ -3400,7 +3418,8 @@ mod test {
     use sql::parser::{ParseOptions, ParserContext};
     use sql::statements::statement::Statement;
     use sqlparser::parser::Parser;
-    use table::requests::REPARTITION_COLUMN_HINT_KEY;
+    use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
+    use table::requests::{METRIC_TABLE_PARTITIONS_KEY, REPARTITION_COLUMN_HINT_KEY};
 
     use super::*;
     use crate::expr_helper;
@@ -3738,11 +3757,12 @@ mod test {
         let procedure = Arc::new(RecordingProcedureExecutor::default());
         let cache = Arc::new(RecordingCacheInvalidator::default());
 
+        let prepared = resolve_dropped_table(&manager, &name).await.unwrap();
+        assert_eq!(prepared.table_info().table_id(), 42);
         execute_undrop_table(
-            &manager,
             &(procedure.clone() as ProcedureExecutorRef),
             &(cache.clone() as CacheInvalidatorRef),
-            name.clone(),
+            prepared,
             QueryContext::arc(),
         )
         .await
@@ -3764,20 +3784,18 @@ mod test {
     #[cfg(feature = "enterprise")]
     #[tokio::test]
     async fn test_undrop_table_missing_tombstone_submits_nothing() {
-        let manager = Arc::new(TableMetadataManager::new(Arc::new(
-            MemoryKvBackend::default(),
-        )));
-        let procedure = Arc::new(RecordingProcedureExecutor::default());
-        let cache = Arc::new(RecordingCacheInvalidator::default());
-        let err = execute_undrop_table(
-            &manager,
-            &(procedure.clone() as ProcedureExecutorRef),
-            &(cache as CacheInvalidatorRef),
-            TableName::new("greptime", "public", "missing"),
-            QueryContext::arc(),
+        let (executor, _, procedure) = database_ddl_fixture().await;
+        let stmt = ParserContext::create_with_dialect(
+            "UNDROP TABLE missing",
+            &GreptimeDbDialect {},
+            ParseOptions::default(),
         )
-        .await
-        .unwrap_err();
+        .unwrap()
+        .remove(0);
+        let err = executor
+            .execute_sql(stmt, QueryContext::arc())
+            .await
+            .unwrap_err();
         assert!(matches!(err, crate::error::Error::TableNotFound { .. }));
         assert!(procedure.requests.lock().unwrap().is_empty());
     }
@@ -3793,10 +3811,9 @@ mod test {
         });
         let cache = Arc::new(RecordingCacheInvalidator::default());
         execute_undrop_table(
-            &manager,
             &(procedure as ProcedureExecutorRef),
             &(cache.clone() as CacheInvalidatorRef),
-            name,
+            resolve_dropped_table(&manager, &name).await.unwrap(),
             QueryContext::arc(),
         )
         .await
@@ -3815,10 +3832,9 @@ mod test {
             ..Default::default()
         });
         execute_undrop_table(
-            &manager,
             &(procedure.clone() as ProcedureExecutorRef),
             &(cache.clone() as CacheInvalidatorRef),
-            name.clone(),
+            resolve_dropped_table(&manager, &name).await.unwrap(),
             QueryContext::arc(),
         )
         .await
@@ -4437,6 +4453,61 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
     }
 
     #[test]
+    fn test_parse_partitions_missing_column() {
+        let create = create_expr_from_sql("CREATE TABLE t (ts TIMESTAMP TIME INDEX, val DOUBLE)");
+        let partitions = Partitions {
+            column_list: vec![Ident::new("missing")],
+            exprs: vec![],
+        };
+        let err = parse_partitions(&create, Some(partitions), &QueryContext::arc()).unwrap_err();
+        assert!(matches!(err, error::Error::ColumnNotFound { msg, .. } if msg == "missing"));
+    }
+
+    #[test]
+    fn test_metric_table_partitions() {
+        let ctx = QueryContext::arc();
+        let create = |value: &str| {
+            create_expr_from_sql(&format!(
+                "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
+             ENGINE=metric WITH (physical_metric_table='true', metric_table_partitions='{value}')"
+            ))
+        };
+        let mut expr = create("2");
+        let (rules, info) = prepare_table_partitions(&mut expr, None, &ctx).unwrap();
+        let hash = Operand::IcebergHash(IcebergHash::new(DATA_SCHEMA_TABLE_ID_COLUMN_NAME));
+        assert_eq!(
+            rules,
+            [
+                hash.clone().lt(Value::Int32(0)),
+                hash.gt_eq(Value::Int32(0))
+            ]
+        );
+        assert_eq!(info.meta.partition_key_indices, [2, 3]);
+        assert_eq!(expr.column_defs.len(), 2);
+        assert!(!expr.table_options.contains_key(METRIC_TABLE_PARTITIONS_KEY));
+        assert!(
+            !info
+                .meta
+                .options
+                .extra_options
+                .contains_key(METRIC_TABLE_PARTITIONS_KEY)
+        );
+
+        for value in ["-1", "abc", "0", "1", "1025"] {
+            assert!(prepare_table_partitions(&mut create(value), None, &ctx).is_err());
+        }
+        let explicit = Partitions {
+            column_list: vec![Ident::new("ts")],
+            exprs: vec![],
+        };
+        assert!(prepare_table_partitions(&mut create("2"), Some(explicit), &ctx).is_err());
+        let mut ordinary = create_expr_from_sql(
+            "CREATE TABLE t (ts TIMESTAMP TIME INDEX) WITH (metric_table_partitions='4')",
+        );
+        assert!(prepare_table_partitions(&mut ordinary, None, &ctx).is_err());
+    }
+
+    #[test]
     fn test_validate_new_table_partition_columns() {
         let create_table = CreateTableExpr {
             table_name: "my_table".to_string(),
@@ -4482,6 +4553,30 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
         file_engine.engine = FILE_ENGINE.to_string();
         assert!(keeps_duplicate_rows(&file_engine.engine, None));
         validate_new_table_partition_columns(&file_engine, &["c".to_string()]).unwrap();
+    }
+
+    #[test]
+    fn test_narthex_partition_targets() {
+        let create = create_expr_from_sql(
+            "CREATE TABLE phy (ts TIMESTAMP TIME INDEX, host STRING PRIMARY KEY, val DOUBLE)
+             ENGINE=metric WITH (physical_metric_table='true', sst_format='narthex', append_mode='true')",
+        );
+        let info = create_table_info(&create, vec![]).unwrap();
+        for (columns, allowed) in [
+            (vec!["__table_id"], true),
+            (vec!["__table_id", "__tsid"], true),
+            (vec!["__tsid"], false),
+            (vec!["__tsid", "__table_id"], false),
+            (vec!["host"], false),
+            (vec!["__table_id", "host"], false),
+            (vec!["__table_id", "__tsid", "host"], false),
+            (vec!["ts"], false),
+            (vec!["val"], false),
+        ] {
+            let keys = columns.into_iter().map(String::from).collect::<Vec<_>>();
+            let result = validate_table_partition_columns(&info, &keys);
+            assert_eq!(result.is_ok(), allowed, "{keys:?}: {result:?}");
+        }
     }
 
     #[test]
@@ -4552,24 +4647,51 @@ SELECT max(c1), min(c2) FROM schema_2.table_2;";
 
     #[test]
     fn test_create_metric_physical_table_repartition_hints() {
+        use store_api::mito_engine_options::SST_FORMAT_KEY;
+
         let count = table::requests::REPARTITION_PARTITION_NUM_HINT_KEY;
-        let mut expr = create_expr_from_sql(&format!(
+        let expr = create_expr_from_sql(&format!(
             "CREATE TABLE metrics (host STRING, ts TIMESTAMP TIME INDEX, PRIMARY KEY(host))
              ENGINE=metric WITH ('physical_metric_table' = '', '{count}' = '8')"
         ));
-        let info = create_table_info(&expr, vec![]).unwrap();
-        assert_eq!(info.meta.options.extra_options[count], "8");
+        for format in [None, Some("flat"), Some("narthex")] {
+            let mut expr = expr.clone();
+            if let Some(format) = format {
+                expr.table_options
+                    .insert(SST_FORMAT_KEY.into(), format.into());
+            }
+            let info = create_table_info(&expr, vec![]).unwrap();
+            assert_eq!(info.meta.options.extra_options[count], "8");
 
-        for hint in ["host", "__table_id", "__tsid", "__table_id,__tsid"] {
-            expr.table_options
-                .insert(REPARTITION_COLUMN_HINT_KEY.into(), hint.into());
-            let err = create_table_info(&expr, vec![]).unwrap_err();
-            assert!(matches!(err, error::Error::InvalidPartitionRule { .. }));
-            assert_eq!(
-                common_error::status_code::StatusCode::InvalidArguments,
-                common_error::ext::ErrorExt::status_code(&err)
-            );
-            assert!(err.to_string().contains("the system manages"), "{err}");
+            if format != Some("narthex") {
+                expr.table_options
+                    .insert(REPARTITION_COLUMN_HINT_KEY.into(), " host ".into());
+                let info = create_table_info(&expr, vec![]).unwrap();
+                assert_eq!(
+                    info.meta.options.extra_options[REPARTITION_COLUMN_HINT_KEY],
+                    "host"
+                );
+                expr.table_options
+                    .insert(REPARTITION_COLUMN_HINT_KEY.into(), "missing".into());
+                let err = create_table_info(&expr, vec![]).unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("Cannot find column by name: missing"),
+                    "{err}"
+                );
+                continue;
+            }
+            for hint in ["host", "__table_id", "__tsid", "__table_id,__tsid"] {
+                expr.table_options
+                    .insert(REPARTITION_COLUMN_HINT_KEY.into(), hint.into());
+                let err = create_table_info(&expr, vec![]).unwrap_err();
+                assert!(matches!(err, error::Error::InvalidPartitionRule { .. }));
+                assert_eq!(
+                    common_error::status_code::StatusCode::InvalidArguments,
+                    common_error::ext::ErrorExt::status_code(&err)
+                );
+                assert!(err.to_string().contains("the system manages"), "{err}");
+            }
         }
     }
 

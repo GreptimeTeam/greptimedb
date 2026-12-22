@@ -21,7 +21,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use arrow_schema::DataType;
-use catalog::information_schema::{InformationExtensionRef, SSTS_MANIFEST};
+use catalog_api::information_schema::{InformationExtensionRef, table_names::SSTS_MANIFEST};
 use common_catalog::consts;
 use common_function::aggrs::aggr_wrapper::{StateMergeHelper, get_aggr_func};
 use common_query::logical_plan::is_lossless_substrait_type;

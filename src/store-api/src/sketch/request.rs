@@ -114,12 +114,17 @@ impl SketchRequest {
         {
             return Err(invalid("sketch sample file limit must be positive"));
         }
-        if self.items.is_empty() {
+        Self::validate_items(&self.items)
+    }
+
+    /// Checks column queries before an execution-relative time range is available.
+    pub fn validate_items(items: &[ColumnSketchQuery]) -> Result<(), BoxedError> {
+        if items.is_empty() {
             return Err(invalid(
                 "sketch request must contain at least one column query",
             ));
         }
-        for item in &self.items {
+        for item in items {
             if item.column_name.is_empty() {
                 return Err(invalid("missing sketch column name"));
             }
