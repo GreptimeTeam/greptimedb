@@ -250,7 +250,10 @@ struct SamplesWriteOptions<'a> {
     samples_id: FileId,
     series_id: Option<FileId>,
     index_build: Option<SampleIndexBuild<'a>>,
-    /// Replaces the engine-owned sidecar builder for a caller that wrote its own sidecar.
+    /// Receives every batch the writer accepts, for a caller that builds the index itself.
+    ///
+    /// Set it only when the caller owns the index; this module then builds no sidecar and
+    /// reports no descriptors for the file.
     row_observer: Option<&'a mut dyn SamplesRowObserver>,
     op_type: OperationType,
     override_sequence: Option<SequenceNumber>,
@@ -407,11 +410,12 @@ pub async fn write_narthex_pair(
         .await
 }
 
-/// Writes one nonempty, sorted flat source with a caller-owned sidecar builder.
+/// Writes one nonempty, sorted flat source with a caller-owned row observer.
 ///
-/// `row_observer` replaces the engine's own sidecar for the samples file, so a caller
-/// outside the engine can build a sketch over exactly the rows the file stores.
-/// The returned samples info carries no index descriptors when an observer is used.
+/// `row_observer` receives every batch `SamplesWriter::write_with_index` accepts, so a
+/// caller outside the engine can build an index over exactly the rows the file stores.
+/// This helper builds no samples sidecar, so the returned samples info carries no index
+/// descriptors whether or not an observer is used.
 pub async fn write_narthex_pair_with_observer(
     store: &ObjectStore,
     region_dir: &str,
