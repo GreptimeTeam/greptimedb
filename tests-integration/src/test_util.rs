@@ -762,7 +762,7 @@ pub async fn setup_test_http_app_with_frontend_and_custom_options(
     });
 
     // The memory limiter must be wired before the handlers: routes capture
-    // the builder's limiter at wiring time (mirrors `frontend::server`).
+    // the builder's limiter at wiring time (mirrors `FrontendServerBuilder`).
     let mut http_server = HttpServerBuilder::new(http_opts);
     if let Some(limiter) = memory_limiter {
         http_server = http_server.with_memory_limiter(limiter);
@@ -890,7 +890,7 @@ async fn setup_test_prom_app_with_frontend_inner(
 
 /// Builds Prometheus HTTP routes for either a standalone or distributed frontend.
 /// `memory_limiter` must be set before the handlers are wired (handlers capture
-/// the limiter at wiring time, mirroring production in `frontend::server`).
+/// the limiter at wiring time, mirroring production in `FrontendServerBuilder`).
 pub fn build_test_prom_server(
     frontend_ref: Arc<Instance>,
     enable_batcher: bool,
@@ -910,7 +910,7 @@ pub fn build_test_prom_server_with_exemplars(
         addr: format!("127.0.0.1:{}", ports::get_port()),
         ..Default::default()
     };
-    // Mirror the production wiring at `frontend::server`: build the batcher from the
+    // Mirror the production wiring at `FrontendServerBuilder`: build the batcher from the
     // instance's managers. A short flush interval keeps the test responsive.
     let pending_rows_batcher = if enable_batcher {
         LogicalTablePendingRowsBatcher::try_new(
@@ -1336,6 +1336,38 @@ async fn prepare_another_catalog_and_schema_with_manager(
             None,
             true,
         )
+        .await
+        .unwrap();
+}
+
+/// Replays a physical CREATE from an older frontend so readers still exercise
+/// Narthex layouts that new SQL statements can no longer create.
+pub async fn create_legacy_narthex_table(instance: &Instance, sql: &str, ctx: Arc<QueryContext>) {
+    use common_meta::rpc::ddl::{DdlTask, SubmitDdlTaskRequest};
+    use operator::statement::ddl::{create_table_info, parse_partitions};
+    use query::parser::{QueryLanguageParser, QueryStatement};
+    use sql::statements::statement::Statement;
+
+    let QueryStatement::Sql(Statement::CreateTable(stmt)) =
+        QueryLanguageParser::parse_sql(sql, &ctx).unwrap()
+    else {
+        panic!("expected CREATE TABLE");
+    };
+    let create = operator::expr_helper::create_to_expr(&stmt, &ctx).unwrap();
+    let (rules, keys) = parse_partitions(&create, stmt.partitions, &ctx).unwrap();
+    let info = create_table_info(&create, keys).unwrap();
+    let partitions = rules
+        .iter()
+        .map(|rule| rule.as_pb_partition().unwrap())
+        .collect();
+    let task = DdlTask::new_create_table(create, partitions, info);
+    let executor_ctx = common_meta::procedure_executor::ExecutorContext {
+        query_context: Some(operator::utils::to_meta_query_context(ctx)),
+        ..Default::default()
+    };
+    instance
+        .procedure_executor()
+        .submit_ddl_task(executor_ctx, SubmitDdlTaskRequest::new(task))
         .await
         .unwrap();
 }

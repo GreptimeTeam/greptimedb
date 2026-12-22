@@ -68,11 +68,11 @@ fn invalid(reason: impl Into<String>) -> BoxedError {
     )
 }
 
-fn chunk(
+pub(super) fn chunk(
     batch: &RecordBatch,
     start: usize,
     end: usize,
-    key: Buffer,
+    key: impl Into<datatypes::series::raw::SeriesIdentity>,
     schema: &SeriesSchema,
     fields: &[(usize, ConcreteDataType)],
 ) -> Result<RawSeriesChunk, BoxedError> {
@@ -126,6 +126,7 @@ fn chunk(
 }
 
 struct RawStream {
+    identity: datatypes::series::frame::SeriesIdentityEncoding,
     schema: Arc<SeriesSchema>,
     label_source: RawLabelSource,
     /// The label decode description this stream declares, derived from `label_source` once.
@@ -147,6 +148,9 @@ impl Stream for RawStream {
 }
 
 impl RawSeriesStream for RawStream {
+    fn identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        self.identity
+    }
     fn schema(&self) -> &Arc<SeriesSchema> {
         &self.schema
     }
@@ -161,30 +165,6 @@ impl RawSeriesStream for RawStream {
     fn ordering(&self) -> SeriesOrdering {
         self.ordering
     }
-}
-
-/// Attaches shared labels after the identity-only merge establishes ordering and finality.
-/// The resolver must preserve identity and key ordering; output keys are opaque identities.
-pub(crate) fn with_series_labels(
-    stream: SendableRawSeriesStream,
-    mut resolve: impl FnMut(&[u8]) -> Result<(Buffer, datatypes::series::SeriesLabels), BoxedError>
-    + Send
-    + Sync
-    + 'static,
-) -> SendableRawSeriesStream {
-    Box::pin(RawStream {
-        schema: stream.schema().clone(),
-        label_source: stream.label_source().clone(),
-        label_decode_spec: None,
-        ordering: stream.ordering(),
-        inner: Box::pin(stream.map(move |result| {
-            let mut chunk = result?;
-            let (key, labels) = resolve(chunk.primary_key.as_slice())?;
-            chunk.primary_key = key;
-            chunk.metric = Some(labels);
-            Ok(chunk)
-        })),
-    })
 }
 
 /// Rows accumulated before the residual predicates are evaluated over one record.
@@ -536,13 +516,13 @@ pub(crate) fn make_stream(
                     record_conversion(begun.elapsed());
                     if let Some(old) = pending.as_ref()
                         && ordering == SeriesOrdering::KeyThenTime
-                        && old.primary_key.as_slice() != current.primary_key.as_slice()
-                        && current.primary_key.as_slice() <= old.primary_key.as_slice()
+                        && old.identity != current.identity
+                        && current.identity <= old.identity
                     {
                         yield Err(invalid("raw series primary keys are not strictly increasing")); return;
                     }
                     if let Some(old) = pending.as_ref()
-                        && old.primary_key.as_slice() == current.primary_key.as_slice()
+                        && old.identity == current.identity
                         && current.time.timestamp(0).zip(old.time.timestamp(old.time.len() - 1))
                             .is_some_and(|(next, previous)| next <= previous)
                     {
@@ -551,7 +531,7 @@ pub(crate) fn make_stream(
                     // Legacy flat producers declare `KeyThenTime`; the ordered-key comparison
                     // rejects a key that reopens after a package has completed it.
                     if let Some(mut old) = pending.take() {
-                        if old.primary_key.as_slice() != current.primary_key.as_slice() {
+                        if old.identity != current.identity {
                             old.is_last = true;
                         }
                         yield Ok(old);
@@ -561,7 +541,7 @@ pub(crate) fn make_stream(
                 }
             }
             if let Some(package_last_key) = group_last_package_key
-                && pending.as_ref().is_some_and(|last| last.primary_key.as_slice() <= package_last_key.as_slice())
+                && pending.as_ref().is_some_and(|last| last.identity.primary_key().is_some_and(|key| key.as_slice() <= package_last_key.as_slice()))
                 && let Some(mut last) = pending.take()
             {
                 last.is_last = true;
@@ -575,6 +555,7 @@ pub(crate) fn make_stream(
         schema,
         label_source,
         label_decode_spec,
+        identity: Default::default(),
         ordering,
         inner: Box::pin(stream),
     })
@@ -585,16 +566,12 @@ pub(crate) fn from_stream(
     schema: Arc<SeriesSchema>,
     label_source: RawLabelSource,
     ordering: SeriesOrdering,
-    explicit_labels: bool,
     inner: BoxStream<'static, Result<RawSeriesChunk, BoxedError>>,
 ) -> SendableRawSeriesStream {
     Box::pin(RawStream {
         schema,
-        label_decode_spec: if explicit_labels {
-            None
-        } else {
-            label_decode_spec(&label_source)
-        },
+        identity: datatypes::series::frame::SeriesIdentityEncoding::MetricId,
+        label_decode_spec: None,
         label_source,
         ordering,
         inner,

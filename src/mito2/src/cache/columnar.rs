@@ -116,6 +116,8 @@ pub(crate) struct MetadataCache {
     memory: Option<CacheManagerRef>,
     disk: Option<WriteCacheRef>,
     download_on_miss: bool,
+    /// Whether Narthex payload page, prefilter, and series-index result caches are enabled.
+    data_caches: bool,
 }
 impl CacheStrategy {
     pub(crate) fn columnar_metadata(&self) -> Option<MetadataCache> {
@@ -124,6 +126,13 @@ impl CacheStrategy {
                 memory: Some(manager.clone()),
                 disk: manager.write_cache().cloned(),
                 download_on_miss: true,
+                data_caches: true,
+            }),
+            Self::BulkOnce(manager) => Some(MetadataCache {
+                memory: Some(manager.clone()),
+                disk: manager.write_cache().cloned(),
+                download_on_miss: false,
+                data_caches: false,
             }),
             Self::Compaction(manager) => MetadataCache::maintenance(manager.write_cache()),
             Self::Disabled => None,
@@ -137,6 +146,7 @@ impl MetadataCache {
             memory: None,
             disk: Some(disk?.clone()),
             download_on_miss: false,
+            data_caches: false,
         })
     }
 
@@ -149,6 +159,7 @@ impl MetadataCache {
             memory: Some(manager.clone()),
             disk: manager.write_cache().cloned(),
             download_on_miss: false,
+            data_caches: true,
         })
     }
 }
@@ -313,7 +324,7 @@ impl PartArea {
         block_offset: u64,
         exprs: &Arc<[datafusion::logical_expr::Expr]>,
     ) -> Option<(&CacheManagerRef, PrefilterKey)> {
-        let context = self.cache.as_ref()?;
+        let context = self.cache.as_ref().filter(|c| c.data_caches)?;
         let manager = context.memory.as_ref()?;
         manager.prefilter_result_cache.as_ref()?;
         let mut key = PrefilterKey::new(self.part.generation, 0, None, 0, Default::default());
@@ -327,7 +338,13 @@ impl PartArea {
 
     /// Returns the index result cache and the location of a series payload.
     pub(crate) fn series_index(&self, offset: u64) -> Option<(&IndexResultCache, SeriesIndexKey)> {
-        let cache = self.cache.as_ref()?.memory.as_ref()?.index_result_cache()?;
+        let cache = self
+            .cache
+            .as_ref()
+            .filter(|c| c.data_caches)?
+            .memory
+            .as_ref()?
+            .index_result_cache()?;
         Some((
             cache,
             SeriesIndexKey {
@@ -385,7 +402,14 @@ impl PartArea {
 
     /// Peak temporary bytes for aligned pages and slices of ranges sorted by start.
     pub(crate) fn sorted_page_fetch_bytes(&self, ranges: &[Range<u64>]) -> Option<usize> {
-        let pages = self.cache.as_ref()?.memory.as_ref()?.page_cache.as_ref()?;
+        let pages = self
+            .cache
+            .as_ref()
+            .filter(|c| c.data_caches)?
+            .memory
+            .as_ref()?
+            .page_cache
+            .as_ref()?;
         aligned_page_fetch_bytes(&self.bounds, pages.page_size(), ranges)
     }
 
@@ -395,7 +419,7 @@ impl PartArea {
         ranges: &[std::ops::Range<u64>],
         guard: Option<Arc<dyn Send + Sync>>,
     ) -> Result<Option<(Vec<bytes::Bytes>, common_cache::paged::PageFetchStats)>> {
-        let Some((manager, pages)) = self.cache.as_ref().and_then(|c| {
+        let Some((manager, pages)) = self.cache.as_ref().filter(|c| c.data_caches).and_then(|c| {
             let manager = c.memory.as_ref()?;
             Some((manager, manager.page_cache.as_ref()?))
         }) else {
@@ -865,5 +889,100 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(Arc::ptr_eq(&first.await.unwrap(), &other));
+    }
+
+    #[tokio::test]
+    async fn bulk_once_reuses_warmed_columnar_metadata_without_data_caches_or_downloads() {
+        let manager = Arc::new(
+            CacheManager::builder()
+                .sst_meta_cache_size(8192)
+                .page_cache_size(1024 * 1024)
+                .index_result_cache_size(4096)
+                .prefilter_result_cache_size(4096)
+                .build(),
+        );
+        let enable_all = CacheStrategy::EnableAll(manager.clone());
+        let bulk = CacheStrategy::BulkOnce(manager);
+        let warm_cache = enable_all.columnar_metadata().unwrap();
+        let bulk_cache = bulk.columnar_metadata().unwrap();
+        assert!(!bulk_cache.download_on_miss);
+        assert!(!bulk_cache.data_caches);
+
+        let store =
+            object_store::ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        let reader = ObjectReader::open(
+            Some(&bulk_cache),
+            None,
+            FileType::Samples(0),
+            &store,
+            "samples",
+            128,
+        )
+        .await
+        .unwrap();
+        assert!(reader.refill.is_none());
+
+        let part_meta = MetadataPart {
+            samples_location: None,
+            generation: FileId::random(),
+            part_id: 0,
+        };
+        let warmed_dir = load(
+            Some(&warm_cache),
+            MetadataIdentity::SamplesDirectory(part_meta.clone()),
+            |_| 1,
+            || async { Ok(Vec::<samples::Group>::with_capacity(3)) },
+        )
+        .await
+        .unwrap();
+        let reused_dir = load(
+            Some(&bulk_cache),
+            MetadataIdentity::SamplesDirectory(part_meta.clone()),
+            |_| 1,
+            || async {
+                Err::<Vec<samples::Group>, _>(crate::series_index::columnar::invalid(
+                    "bulk-once scan should reuse warmed columnar metadata",
+                ))
+            },
+        )
+        .await
+        .unwrap();
+        assert!(Arc::ptr_eq(&warmed_dir, &reused_dir));
+
+        let warm_part = PartArea::new(reader.clone(), Some(warm_cache), part_meta.clone(), 0..128);
+        let bulk_part = PartArea::new(reader, Some(bulk_cache), part_meta, 0..128);
+        let frame = bytes::Bytes::from_static(b"warmed-key-frame");
+        assert_eq!(
+            warm_part
+                .load_sample_key_frame(0..8, frame.len(), async { Ok(frame.clone()) })
+                .await
+                .unwrap(),
+            frame,
+        );
+        assert_eq!(
+            bulk_part
+                .load_sample_key_frame(0..8, frame.len(), async {
+                    panic!("bulk-once scan should reuse warmed sample key frame")
+                })
+                .await
+                .unwrap(),
+            frame,
+        );
+
+        let exprs: Arc<[datafusion::logical_expr::Expr]> = Arc::from([]);
+        let ranges = [0..8, 8..16];
+        assert!(warm_part.prefilter(0, &exprs).is_some());
+        assert!(bulk_part.prefilter(0, &exprs).is_none());
+        assert!(warm_part.series_index(0).is_some());
+        assert!(bulk_part.series_index(0).is_none());
+        assert!(warm_part.sorted_page_fetch_bytes(&ranges).is_some());
+        assert!(bulk_part.sorted_page_fetch_bytes(&ranges).is_none());
+        assert!(
+            bulk_part
+                .cached_ranges(&ranges, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

@@ -33,6 +33,8 @@ use store_api::storage::RegionId;
 use crate::compaction::CompactionOutput;
 use crate::compaction::buckets::infer_time_bucket;
 use crate::compaction::compactor::CompactionRegion;
+#[cfg(test)]
+use crate::compaction::compactor::CompactionRegionBase;
 use crate::compaction::picker::{Picker, PickerOutput, get_expired_ssts};
 use crate::compaction::run::{
     Ranged, SortedRun, files_overlap, files_overlap_inclusive, find_sorted_runs,
@@ -2027,13 +2029,16 @@ mod tests {
             }),
         );
         let compaction_region = CompactionRegion {
-            region_id: metadata.region_id,
-            region_options: RegionOptions::default(),
-            engine_config: Arc::new(MitoConfig::default()),
-            region_metadata: metadata.clone(),
+            base: CompactionRegionBase {
+                region_id: metadata.region_id,
+                region_options: RegionOptions::default(),
+                engine_config: Arc::new(MitoConfig::default()),
+                region_metadata: metadata.clone(),
+                access_layer: env.access_layer,
+                manifest_ctx,
+                plugins: Plugins::new(),
+            },
             cache_manager: Arc::new(CacheManager::default()),
-            access_layer: env.access_layer,
-            manifest_ctx,
             current_version: CompactionVersion {
                 metadata,
                 options: RegionOptions::default(),
@@ -2045,7 +2050,6 @@ mod tests {
             ttl: None,
             remote_publication: None,
             max_parallelism: 1,
-            plugins: Plugins::new(),
         };
         let picker = TwcsPicker {
             trigger_file_num: 4,

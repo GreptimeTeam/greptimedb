@@ -33,15 +33,16 @@ use datatypes::arrow::array::{
     Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, StringArray, UInt32Array,
     UInt64Array,
 };
-use datatypes::arrow::buffer::OffsetBuffer;
+
 use datatypes::arrow::compute::{cast, filter_record_batch, max, min, take_record_batch};
 use datatypes::arrow::datatypes::{DataType, Schema, SchemaRef, TimeUnit, UInt32Type};
 use datatypes::arrow::record_batch::RecordBatch;
-use datatypes::series::raw::RawSeriesChunk;
+use datatypes::series::raw::{RawSeriesChunk, SeriesIdentity};
 use datatypes::series::{SeriesLabelBatch, SeriesLabels, SeriesOrdering};
-use datatypes::value::{Value, ValueRef};
+use datatypes::value::Value;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
+#[cfg(test)]
 use mito_codec::row_converter::SparsePrimaryKeyCodec;
 use snafu::{IntoError, ResultExt};
 use store_api::metric_engine_consts::{
@@ -71,10 +72,10 @@ use crate::read::stream::ScanBatch;
 use crate::read::{BoxedRecordBatchStream, ScannerMetrics};
 use crate::region::options::MergeMode;
 use crate::series_index::format::{
-    self, FormatReader, MergeSamples, SampleKeySelection, SamplesBatch, SamplesFormatReader,
+    self, FormatReader, MergeSamples, SampleSelection, SamplesBatch, SamplesFormatReader,
     SamplesReadRequest, SeriesReadRequest,
 };
-use crate::series_index::identity::ExactSeriesKey;
+use crate::series_index::samples::{SampleIds, encode_metric_prefix};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN};
 use crate::sst::file::FileTimeRange;
 
@@ -290,11 +291,8 @@ fn scan_range_implies_time_conjuncts(context: &StreamContext, conjuncts: &[&Expr
 }
 
 struct Candidate {
-    /// The canonical sparse key: the identity every comparison, sample attribution and output
-    /// chunk uses. It must not be qualified by region: every region holding a fragment of one
-    /// series has to report the same identity, or the fragments never meet in one owner above
-    /// the regions.
-    key: ExactSeriesKey,
+    /// Stable across every region containing this series.
+    key: MetricSeriesId,
     tags: HashMap<u32, Option<String>>,
     metric: Option<SeriesLabels>,
 }
@@ -302,8 +300,7 @@ struct Candidate {
 impl Candidate {
     /// Bytes this candidate owns outside its slot in a candidate vector.
     fn heap_bytes(&self) -> usize {
-        self.key.bytes().len()
-            + self.tags.values().flatten().map(String::len).sum::<usize>()
+        self.tags.values().flatten().map(String::len).sum::<usize>()
             + self.tags.capacity() * (size_of::<(u32, Option<String>)>() + 16)
             + 64
     }
@@ -338,13 +335,8 @@ pub(crate) struct PreparedSamplesSource {
     file_id: Option<crate::sst::file::RegionFileId>,
 }
 
-/// Only Narthex index readers carry index time bounds. A failed index read can
-/// schedule discovery from the corresponding pinned samples once per scan.
-#[derive(Default)]
-pub(crate) struct SeriesDiscovery {
-    readers: VecDeque<(Box<dyn FormatReader>, Option<FileTimeRange>)>,
-    covered_samples: Vec<(FileTimeRange, usize)>,
-}
+/// Index readers carry time bounds and precede memtable readers.
+pub(crate) type SeriesDiscovery = VecDeque<(Box<dyn FormatReader>, Option<FileTimeRange>)>;
 
 impl PreparedData {
     async fn prepare(
@@ -380,41 +372,35 @@ impl PreparedData {
         let input = &context.input;
         let metadata = input.region_metadata();
         let (samples, mut series) =
-            narthex::open_sources(&context, &ranges, &metrics, &scan_pool).await?;
+            narthex::open_sources(&context, &ranges, Some(&metrics), &scan_pool).await?;
         let preparation_start = started;
         preparation_metrics.columnar_prepare_coverage += started.elapsed();
         preparation_metrics.prepare_sample_readers = samples.len() as u64;
-        preparation_metrics.prepare_series_indexes = series.readers.len() as u64;
+        preparation_metrics.prepare_series_indexes = series.len() as u64;
         let reservation = MemoryConsumer::new("ColumnarPreparedSource").register(&scan_pool);
         let started = Instant::now();
         let mut raw = raw;
         let batch_output = matches!(labels, RawLabelSource::Explicit);
         let dedup_append_raw = input.append_mode && !batch_output;
         let sample_schema = if batch_output {
-            Some(input.mapper.input_arrow_schema(input.compaction))
+            Some(input.mapper.input_arrow_schema(false))
         } else {
             sample_merge_schema(&context, &mut raw)?
         };
-        // Sparse compaction omits tag columns, unlike the mapper's query batch.
-        // Derive the offset from the schema that actually reaches the dedup reader.
-        let merge_field_start = sample_schema.as_ref().map_or_else(
-            || input.mapper.field_column_start(),
-            |schema| {
-                schema
-                    .fields()
-                    .iter()
-                    .position(|field| {
-                        metadata
-                            .column_by_name(field.name())
-                            .is_some_and(|column| column.semantic_type == SemanticType::Field)
-                    })
-                    .unwrap_or(0)
-            },
-        );
+        // Raw sample projection strips all tags before merging.
+        let merge_field_start = if !batch_output && sample_schema.is_some() {
+            0
+        } else {
+            input.mapper.field_column_start()
+        };
         preparation_metrics.columnar_prepare_schema += started.elapsed();
-        let direct_labels = !batch_output && sample_schema.is_some();
+        let direct_labels = !batch_output;
         let conjuncts = predicate_conjuncts(input.predicate_group().predicate());
         let partition = narthex_partition_filter(metadata.partition_expr.as_deref(), None)?;
+        let mut required = HashSet::new();
+        if let Some(rule) = &partition {
+            rule.collect_column_names(&mut required);
+        }
         // Series rows carry tags only, so a rule over any other column, such as the time index,
         // filters sample rows instead.
         let (series_partition, sample_partition) = match partition {
@@ -422,18 +408,43 @@ impl PreparedData {
             Some(rule) => (None, Some(SamplePartitionFilter::try_new(&rule, metadata)?)),
             None => (None, None),
         };
+        // Only retain columns used for output, residual predicates, or partition routing.
+        // Pushed predicates may still read other columns inside the series reader.
+        let output = input.mapper.input_arrow_schema(false);
+        if batch_output || sample_schema.is_none() {
+            required.extend(output.fields().iter().map(|field| field.name().clone()));
+        }
+        if let RawLabelSource::PrimaryKey { logical_tags, .. } = &labels {
+            for tag in logical_tags.iter() {
+                if let Some(column) = metadata.column_by_id(tag.column_id) {
+                    required.insert(column.column_schema.name.clone());
+                }
+            }
+        }
         let mut retained_rows = 0_usize;
         let mut candidates = candidates::CandidateRuns::default();
         let prepare_reader = |reader: &dyn FormatReader,
                               index_range: Option<FileTimeRange>,
-                              discovered_keys: Option<Arc<[ExactSeriesKey]>>|
+                              discovered_ids: Option<Arc<[MetricSeriesId]>>|
          -> Result<_> {
             let started = Instant::now();
             let schema = reader.schema();
             format::validate_series_schema(&schema, metadata)?;
             let (mut request, accepted) = series_read_request(&schema, &conjuncts);
             request.metrics = Some(metrics.clone());
-            request.discovered_keys = discovered_keys;
+            let mut projected = required.clone();
+            for (expr, pushed) in conjuncts.iter().zip(&accepted) {
+                if !pushed {
+                    projected.extend(expr.column_refs().iter().map(|column| column.name.clone()));
+                }
+            }
+            request.projection.retain(|name| {
+                matches!(
+                    name.as_str(),
+                    DATA_SCHEMA_TABLE_ID_COLUMN_NAME | DATA_SCHEMA_TSID_COLUMN_NAME
+                ) || projected.contains(name)
+            });
+            request.discovered_ids = discovered_ids;
             // Every row of an index lies inside its time range, so an index the scan range
             // covers cannot prune anything and its bounds are not read.
             request.time_range = index_range.and_then(|(first, last)| {
@@ -458,7 +469,7 @@ impl PreparedData {
                     .map_err(|e| invalid(e.to_string()))?,
             );
             let projected_positions = format::column_positions(&projected_schema);
-            let mut tag_fields = schema.fields().iter().skip(3).collect::<Vec<_>>();
+            let mut tag_fields = projected_schema.fields().iter().skip(2).collect::<Vec<_>>();
             tag_fields.sort_unstable_by(|a, b| a.name().cmp(b.name()));
             let tags = tag_fields
                 .into_iter()
@@ -497,10 +508,10 @@ impl PreparedData {
             Ok((tags, filters, reader.read(request)?, elapsed))
         };
         let mut prefetched = None;
-        let discovered_key_reservation = reservation.new_empty();
-        let mut discovered_keys: Option<Arc<[ExactSeriesKey]>> = None;
-        let mut first_sample_reader = true;
-        while let Some((reader, index_range)) = series.readers.pop_front() {
+        let discovered_id_reservation = reservation.new_empty();
+        let mut discovered_ids: Option<Arc<[MetricSeriesId]>> = None;
+        let mut first_memtable_reader = true;
+        while let Some((reader, index_range)) = series.pop_front() {
             if index_range.is_some() {
                 preparation_metrics.prepare_index_readers += 1;
             }
@@ -508,80 +519,58 @@ impl PreparedData {
             candidates.finish_run(&reservation)?;
             preparation_metrics.columnar_prepare_merge += started.elapsed();
             if index_range.is_none()
-                && std::mem::take(&mut first_sample_reader)
+                && std::mem::take(&mut first_memtable_reader)
                 && !candidates.is_empty()
             {
                 // Snapshot the selected keys when the index readers have finished. The
-                // snapshot shares key bytes with the candidates. Merge first so the merge
+                // snapshot contains only numeric IDs. Merge first so the merge
                 // buffer is released before the optional snapshot is charged.
                 candidates.collapse(&reservation)?;
                 let bytes = candidates
                     .len()
-                    .saturating_mul(2 * std::mem::size_of::<ExactSeriesKey>());
-                if discovered_key_reservation
+                    .saturating_mul(2 * std::mem::size_of::<MetricSeriesId>());
+                if discovered_id_reservation
                     .try_grow(bytes.saturating_add(64))
                     .is_ok()
                 {
-                    discovered_keys = Some(candidates.keys());
+                    discovered_ids = Some(candidates.keys());
                 }
             }
-            let (prepared, mut head) = match prefetched.take() {
+            let (tags, filters, mut batches, elapsed, mut head) = match prefetched.take() {
                 Some(prefetched) => prefetched,
-                None => (
-                    prepare_reader(
+                None => {
+                    let (tags, filters, stream, elapsed) = prepare_reader(
                         reader.as_ref(),
                         index_range,
-                        discovered_keys
+                        discovered_ids
                             .as_ref()
                             .filter(|_| index_range.is_none())
                             .cloned(),
-                    )
-                    .map(|(tags, filters, stream, elapsed)| (tags, filters, Some(stream), elapsed)),
-                    None,
-                ),
-            };
-            let (tags, filters, mut batches, elapsed) = match (prepared, index_range) {
-                (Ok(prepared), _) => prepared,
-                (Err(error), Some(range)) => {
-                    common_telemetry::warn!(?error, ?range, "Failed to prepare series index");
-                    series.fallback_to_samples(range, &samples, metadata, &scan_pool)?;
-                    continue;
+                    )?;
+                    (tags, filters, Some(stream), elapsed, None)
                 }
-                (Err(error), None) => return Err(error),
             };
             preparation_metrics.columnar_prepare_compile += elapsed;
             if index_range.is_some()
-                && let Some((next, next_range @ Some(_))) = series.readers.front()
+                && let Some((next, next_range @ Some(_))) = series.front()
             {
-                let (prepared, task) = match prepare_reader(next.as_ref(), *next_range, None) {
-                    Ok((next_tags, next_filters, mut next_batches, elapsed)) => {
-                        // The worker reads the next index's first batch while this index is
-                        // consumed. It retains only one prefetched batch.
-                        let task = common_runtime::spawn_query(async move {
-                            let batch = next_batches.try_next().await;
-                            (batch, next_batches)
-                        });
-                        let abort = crate::read::stream::AbortOnDrop(task.abort_handle());
-                        (
-                            Ok((next_tags, next_filters, None, elapsed)),
-                            Some((task, abort)),
-                        )
-                    }
-                    Err(error) => (Err(error), None),
-                };
-                prefetched = Some((prepared, task));
+                let (next_tags, next_filters, mut next_batches, elapsed) =
+                    prepare_reader(next.as_ref(), *next_range, None)?;
+                // Read one batch ahead while consuming the current index.
+                let task = common_runtime::spawn_query(async move {
+                    let batch = next_batches.try_next().await;
+                    (batch, next_batches)
+                });
+                let abort = crate::read::stream::AbortOnDrop(task.abort_handle());
+                prefetched = Some((next_tags, next_filters, None, elapsed, Some((task, abort))));
             }
             loop {
                 let timer =
                     columnar_timer(&mut preparation_metrics.columnar_prepare_discovery_wall);
                 let batch = if let Some((task, _abort)) = head.take() {
-                    match task.await.context(crate::error::JoinSnafu) {
-                        Ok((batch, stream)) => {
-                            batches = Some(stream);
-                            batch
-                        }
-                        Err(error) => Err(error),
-                    }
+                    let (batch, stream) = task.await.context(crate::error::JoinSnafu)?;
+                    batches = Some(stream);
+                    batch
                 } else {
                     batches
                         .as_mut()
@@ -590,20 +579,7 @@ impl PreparedData {
                         .await
                 };
                 drop(timer);
-                let batch = match (batch, index_range) {
-                    (Ok(batch), _) => batch,
-                    (Err(error), Some(range)) => {
-                        common_telemetry::warn!(
-                            ?error,
-                            ?range,
-                            "Series index read failed, discovering keys from samples"
-                        );
-                        series.fallback_to_samples(range, &samples, metadata, &scan_pool)?;
-                        break;
-                    }
-                    (Err(error), None) => return Err(error),
-                };
-                let Some(mut batch) = batch else {
+                let Some(mut batch) = batch? else {
                     break;
                 };
                 preparation_metrics.prepare_discovered_rows += batch.num_rows() as u64;
@@ -642,44 +618,17 @@ impl PreparedData {
                         Ok((*id, strings))
                     })
                     .collect::<Result<Vec<_>>>()?;
-                // Identity is the exact canonical sparse key. `tsid` is a hash, so rows
-                // that differ only in labels are different series and must both survive.
-                // Re-encoding the stored tags reconstructs keys within the sparse key limit.
-                let codec = SparsePrimaryKeyCodec::schemaless();
-                let mut identity = Vec::new();
-                let mut fresh = Vec::<(ExactSeriesKey, usize)>::new();
-                let mut encoded_key_bytes = 0_u64;
+                let mut fresh = Vec::new();
                 for row in 0..batch.num_rows() {
-                    identity.clear();
-                    codec
-                        .encode_internal(table.value(row), tsid.value(row), &mut identity)
-                        .map_err(|e| invalid(e.to_string()))?;
-                    codec
-                        .encode_to_vec(
-                            tag_arrays.iter().map(|(id, strings)| {
-                                (
-                                    *id,
-                                    if strings.is_null(row) {
-                                        ValueRef::Null
-                                    } else {
-                                        ValueRef::String(strings.value(row))
-                                    },
-                                )
-                            }),
-                            &mut identity,
-                        )
-                        .map_err(|e| invalid(e.to_string()))?;
-                    encoded_key_bytes += identity.len() as u64;
-                    // Duplicates are the common case and never allocate a key.
-                    if candidates.contains(&identity) {
+                    let id = MetricSeriesId {
+                        table_id: table.value(row),
+                        tsid: tsid.value(row),
+                    };
+                    if candidates.contains(id) {
                         duplicate_rows += 1;
-                        continue;
+                    } else {
+                        fresh.push((id, row));
                     }
-                    // `validate_series_schema` rejected duplicate and reserved tag IDs, so the
-                    // codec output is a well-formed sparse key.
-                    let key = ExactSeriesKey::from_prevalidated_sparse_key(&identity)
-                        .ok_or_else(|| invalid("re-encoded series key lacks its prefix"))?;
-                    fresh.push((key, row));
                 }
                 // Retain only rows that introduce a new identity; the retained batch backs
                 // both explicit labels and the metadata rows of direct-label candidates.
@@ -723,9 +672,9 @@ impl PreparedData {
                 };
                 let mut tag_values = 0_u64;
                 let mut batch_series = 0_u64;
-                for (retained_row, (exact, row)) in fresh.into_iter().enumerate() {
+                for (retained_row, (id, row)) in fresh.into_iter().enumerate() {
                     let mut values = HashMap::new();
-                    if !direct_labels && (!batch_output || !input.compaction) {
+                    if sample_schema.is_none() || batch_output {
                         values.reserve(tag_arrays.len());
                         for (column_id, strings) in &tag_arrays {
                             values.insert(
@@ -764,13 +713,12 @@ impl PreparedData {
                         None
                     };
                     let candidate = Candidate {
-                        key: exact,
+                        key: id,
                         tags: values,
                         metric,
                     };
                     candidates.push(candidate, &reservation)?;
                 }
-                preparation_metrics.prepare_encoded_keys_bytes += encoded_key_bytes;
                 preparation_metrics.prepare_tag_values += tag_values;
                 preparation_metrics.prepare_duplicate_rows += duplicate_rows;
                 preparation_metrics.prepare_batch_series += batch_series;
@@ -778,8 +726,8 @@ impl PreparedData {
             }
         }
         // Every reader is done, so release the snapshot before the last merges are charged.
-        drop(discovered_keys);
-        drop(discovered_key_reservation);
+        drop(discovered_ids);
+        drop(discovered_id_reservation);
         let started = Instant::now();
         candidates.finish_run(&reservation)?;
         preparation_metrics.prepare_unsorted_runs = candidates.unsorted_runs();
@@ -787,13 +735,6 @@ impl PreparedData {
         preparation_metrics.prepare_retained_rows = retained_rows as u64;
         let candidates = candidates.into_sorted(&reservation)?;
         preparation_metrics.columnar_prepare_sort += started.elapsed();
-        // Each uncovered SST contributes one key reader, even if several indexes failed.
-        let files = samples
-            .iter()
-            .filter(|source| source.file_id.is_some())
-            .count();
-        preparation_metrics.prepare_fallback_readers =
-            (files - series.covered_samples.len()) as u64;
         metrics.record_prepared_discovery(preparation_start.elapsed());
         Ok(Self {
             context,
@@ -896,7 +837,7 @@ impl PreparedData {
         let mut filters = Vec::new();
         let mut time_conjuncts = Vec::new();
         let mut time_filters = Vec::new();
-        if !matches!(self.labels, RawLabelSource::Explicit) || context.input.compaction {
+        if !matches!(self.labels, RawLabelSource::Explicit) {
             return Ok((time_filters, filters));
         }
         // Batch output keeps this schema before and after the merge.
@@ -937,7 +878,10 @@ impl PreparedData {
             return Err(invalid("series range out of bounds"));
         }
         let context = self.context.clone();
-        let sample_schema = self.sample_schema.clone();
+        let sample_schema = self
+            .sample_schema
+            .clone()
+            .unwrap_or_else(|| context.input.mapper.input_arrow_schema(false));
         let candidates = self.candidates.clone();
         let samples = self.samples.clone();
         let reservation = self.reservation.clone();
@@ -956,17 +900,13 @@ impl PreparedData {
         let stream = async_stream::try_stream! {
             let _reservation = reservation;
             if range.is_empty() { return; }
-            // The candidate reservation covers the shared key bytes. Charge the selection
-            // tree once for all sample readers in this range.
-            let selection = MemoryConsumer::new("ColumnarSamplesSelection").register(&scan_pool);
+            // Slicing the result of CandidateRuns::into_sorted preserves strict ID order.
+            let reservation = MemoryConsumer::new("ColumnarSamplesSelection").register(&scan_pool);
             let sample_candidates = if samples.is_empty() { &[] } else { &candidates[range.clone()] };
             let selection_bytes = sample_candidates.len()
-                * (std::mem::size_of::<ExactSeriesKey>() + std::mem::size_of::<MetricSeriesId>() + 64);
-            selection.try_grow(selection_bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
-            let keys = Arc::new(sample_candidates
-                .iter()
-                .map(|candidate| candidate.key.clone())
-                .collect::<SampleKeySelection>());
+                * std::mem::size_of::<MetricSeriesId>();
+            reservation.try_grow(selection_bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
+            let selection = SampleSelection::from_sorted_ids(sample_candidates.iter().map(|candidate| candidate.key));
             let mut sources = Vec::<RawInputStream>::new();
             for source in samples.iter() {
                 let candidates = candidates.clone();
@@ -979,51 +919,31 @@ impl PreparedData {
                 let scan_pool = scan_pool.clone();
                 let sample_partition = sample_partition.clone();
                 let time_filters = time_filters.clone();
-                let keys = keys.clone();
+                let selection = selection.clone();
                 sources.push(Box::pin(async_stream::try_stream! {
                     let reservation = MemoryConsumer::new("ColumnarSamplesRead").register(&scan_pool);
                     let mut reporter = SamplesReadMetrics::for_scan(Some(&partition));
                     let stage_metrics = &mut reporter.data;
                     let schema = reader.schema();
                     let metadata = context.input.region_metadata();
-                    let name = &metadata.time_index_column().column_schema.name;
-                    let field = schema.field_with_name(name).map_err(|err| invalid(err.to_string()))?;
-                    let unit = match field.data_type() {
-                        datatypes::arrow::datatypes::DataType::Timestamp(unit, _) => Ok(common_time::timestamp::TimeUnit::from(unit)),
-                        _ => Err(invalid(format!("sample time index {name} must be a timestamp"))),
-                    }?;
-                    let bounds = context.input.time_range.as_ref();
-                    let start = bounds.and_then(|r| *r.start()).and_then(|t| t.convert_to_ceil(unit)).map(|t| t.value());
-                    let end = bounds.and_then(|r| *r.end()).and_then(|t| t.convert_to_ceil(unit)).map(|t| t.value());
-                    // A failed conversion leaves a bound unset. Keep the original
-                    // check in that case and when the adapter casts the time index.
-                    let time_range_applied = file_id.is_some()
-                        && unit == metadata.time_index_type().unit()
-                        && bounds.is_none_or(|range| {
-                            (range.start().is_none() || start.is_some())
-                                && (range.end().is_none() || end.is_some())
-                        });
+                    let (start, end, exact_bounds) = sample_bounds(&schema, &context)?;
+                    let time_range_applied = file_id.is_some() && exact_bounds;
                     let page_batches = reader.supports_page_batches() && sample_partition.is_none()
-                        && sample_schema.as_ref().is_some_and(|schema| schema.fields().iter().all(|field| {
+                        && sample_schema.fields().iter().all(|field| {
                             metadata.column_by_name(field.name()).is_none_or(|column| column.semantic_type != SemanticType::Tag)
-                        }));
+                        });
                     let mut projection = sample_projection(&schema, &context);
-                    if page_batches && let Some(merge_schema) = &sample_schema {
-                        projection.retain(|name| merge_schema.index_of(name).is_ok());
+                    if page_batches {
+                        projection.retain(|name| sample_schema.index_of(name).is_ok());
                     }
-                    let bounds_applied = bounds.is_none_or(|range| {
-                        range.start().is_none_or(|_| start.is_some())
-                            && range.end().is_none_or(|_| end.is_some())
-                    });
                     let direct_columns = if direct_raw
-                        && bounds_applied
-                        && unit == metadata.time_index_type().unit()
+                        && exact_bounds
                         && context.input.snapshot_sequence.is_none()
                         && context.input.sequence_range.is_none()
                     {
-                        sample_schema.as_ref().and_then(|target| {
+                        {
                             let slots = [0, 1, 3, 4].map(|i| {
-                                let field = target.field(i);
+                                let field = sample_schema.field(i);
                                 let index = projection.iter().position(|name| name == field.name())?;
                                 let source = schema.field_with_name(field.name()).ok()?;
                                 (source.data_type() == field.data_type()).then_some(index)
@@ -1032,7 +952,7 @@ impl PreparedData {
                                 [Some(value), Some(time), Some(sequence), Some(operation)] => Some([value, time, sequence, operation]),
                                 _ => None,
                             }
-                        })
+                        }
                     } else {
                         None
                     };
@@ -1041,7 +961,7 @@ impl PreparedData {
                         projection,
                         page_batches,
                         memory_pool: Some(scan_pool.clone()),
-                        keys: Some(keys),
+                        selection,
                         start,
                         end,
                         ..Default::default()
@@ -1076,15 +996,13 @@ impl PreparedData {
                                     batch.num_rows()
                                 }
                                 MergeSamples::FloatPut { block, .. } => block.values.len(),
-                                MergeSamples::Key(_) => 0,
                             };
                         }
                         let samples = match samples {
                             MergeSamples::Batch(batch) => batch,
-                            MergeSamples::Key(_) => Err(invalid("unexpected discovery key"))?,
-                            MergeSamples::FloatPut { key, block } => {
+                            MergeSamples::FloatPut { id, block } => {
                                 let ordinal = candidates[range.clone()]
-                                    .binary_search_by(|candidate| candidate.key.bytes().cmp(key.bytes()))
+                                    .binary_search_by(|candidate| candidate.key.cmp(&id))
                                     .map_err(|_| invalid("sample contains an unselected series"))?
                                     + range.start;
                                 let sequence_bytes = match &block.sequence {
@@ -1095,7 +1013,7 @@ impl PreparedData {
                                     .saturating_add(block.values.inner().capacity())
                                     .saturating_add(sequence_bytes);
                                 reservation.try_grow(bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
-                                yield RawInput::FloatPut { key: candidates[ordinal].key.buffer(), block };
+                                yield RawInput::FloatPut { key: candidates[ordinal].key, block };
                                 reservation.shrink(bytes);
                                 continue;
                             }
@@ -1104,11 +1022,12 @@ impl PreparedData {
                         let flat = match samples {
                             SamplesBatch::Page(batch) => sample_page_to_flat(
                                 batch,
-                                sample_schema.as_ref().ok_or_else(|| invalid("missing page merge schema"))?,
+                                &sample_schema,
                             )?,
-                            SamplesBatch::Series { batch, key } => {
+                            SamplesBatch::Series { .. } => Err(invalid("expected ID-selected samples"))?,
+                            SamplesBatch::Metric { batch, id: key } => {
                                 let ordinal = candidates[range.clone()]
-                                    .binary_search_by(|candidate| candidate.key.bytes().cmp(key.bytes()))
+                                    .binary_search_by(|candidate| candidate.key.cmp(&key))
                                     .map_err(|_| invalid("sample contains an unselected series"))?
                                     + range.start;
                                 if let Some(columns) = direct_columns
@@ -1119,13 +1038,14 @@ impl PreparedData {
                                     if batch.num_rows() == 0 { continue; }
                                     let bytes = batch.get_array_memory_size();
                                     reservation.try_grow(bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
-                                    yield RawInput::Dense { batch, key: candidates[ordinal].key.buffer(), columns };
+                                    yield RawInput::Dense { batch, key: candidates[ordinal].key, columns };
                                     reservation.shrink(bytes);
                                     continue;
                                 }
-                                let flat = sample_to_flat(batch, &candidates[ordinal], &context, sample_schema.as_ref())?;
+                                let candidate = &candidates[ordinal];
+                                let flat = sample_to_flat(batch, key, &candidate.tags, &context, &sample_schema)?;
                                 match &sample_partition {
-                                    Some(filter) => filter.filter(flat, &candidates[ordinal])?,
+                                    Some(filter) => filter.filter(flat, key, &candidate.tags)?,
                                     None => flat,
                                 }
                             }
@@ -1158,11 +1078,9 @@ impl PreparedData {
                 .map(|stream| Box::pin(stream.and_then(|page| async move { page.into_flat() })) as BoxedRecordBatchStream)
                 .collect();
             let build_start = Instant::now();
-            let mut merged = if let Some(schema) = sample_schema {
-                SeqScan::merge_flat_sources(&context, sources, Some(&metrics), false, schema, field_column_start).await?
-            } else {
-                SeqScan::build_flat_reader_from_sources(&context, sources, None, Some(&metrics), false, 1).await?
-            };
+            let mut merged = SeqScan::merge_flat_sources(
+                &context, sources, Some(&metrics), false, sample_schema, field_column_start,
+            ).await?;
             // Append mode skips dedup in the merge reader, but raw series reads
             // require unique timestamps. Non-append reads use the configured merge
             // mode above; batch reads retain append semantics.
@@ -1202,7 +1120,7 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
             .get(ordinal)
             .ok_or_else(|| BoxedError::new(invalid("series ordinal out of bounds")))?;
         Ok(SeriesInfo {
-            primary_key: candidate.key.buffer(),
+            identity: SeriesIdentity::Metric(candidate.key),
             metric: candidate.metric.clone(),
         })
     }
@@ -1213,73 +1131,70 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
         let direct = self.data.direct_raw_output();
         let mut output = self
             .data
-            .read_output(range, direct, self.metrics.clone())
+            .read_output(range.clone(), direct, self.metrics.clone())
             .map_err(BoxedError::new)?;
-        let stream = if direct {
-            let chunks = output.map(|item| match item.map_err(BoxedError::new)? {
-                PreparedOutput::Raw(chunk) => Ok(chunk),
-                PreparedOutput::Flat(_) => {
-                    Err(BoxedError::new(invalid("expected prepared raw output")))
+        let candidates = self.data.candidates.clone();
+        let reservation = self.data.reservation.clone();
+        let raw = self.data.raw.clone();
+        let convert_cost = self.metrics.convert_cost();
+        let chunks = async_stream::try_stream! {
+            let _reservation = reservation;
+            let mut pending: Option<RawSeriesChunk> = None;
+            // Output is ordered by ID. Some candidates have no visible samples.
+            let mut remaining = &candidates[range];
+            let mut attach = |mut chunk: RawSeriesChunk| {
+                let SeriesIdentity::Metric(id) = chunk.identity else {
+                    return Err(BoxedError::new(invalid("expected metric identity")));
+                };
+                while remaining.first().is_some_and(|c| c.key < id) {
+                    remaining = &remaining[1..];
                 }
-            });
-            raw::from_stream(
-                self.data.raw.schema.clone(),
-                self.data.labels.clone(),
-                SeriesOrdering::KeyThenTime,
-                false,
-                Box::pin(chunks),
-            )
-        } else {
-            let stream = async_stream::try_stream! {
-                while let Some(item) = output.try_next().await? {
-                    match item {
-                        PreparedOutput::Flat(batch) => yield ScanBatch::RecordBatch(batch),
-                        PreparedOutput::Raw(_) => Err(invalid("expected prepared flat output"))?,
-                    }
-                }
+                let candidate = remaining.first().filter(|c| c.key == id)
+                    .ok_or_else(|| BoxedError::new(invalid("unknown merged series identity")))?;
+                chunk.metric = Some(candidate.metric.clone()
+                    .ok_or_else(|| BoxedError::new(invalid("missing series labels")))?);
+                Ok(chunk)
             };
-            let convert_cost = self.metrics.convert_cost();
-            raw::make_stream(
-                Box::pin(stream),
-                self.data.raw.schema.clone(),
-                self.data.labels.clone(),
-                self.data.raw.fields.clone(),
-                move |cost| convert_cost.add_duration(cost),
-                self.data.raw.predicates.clone(),
-                SeriesOrdering::KeyThenTime,
-                self.data.context.input.append_mode,
-            )
+            while let Some(item) = output.try_next().await.map_err(BoxedError::new)? {
+                let mut batch = match item {
+                    PreparedOutput::Raw(chunk) => { yield attach(chunk)?; continue; }
+                    PreparedOutput::Flat(batch) => batch,
+                };
+                for predicate in &raw.predicates {
+                    batch = common_recordbatch::filter::batch_filter(&batch, predicate)
+                        .map_err(|e| BoxedError::new(invalid(e.to_string())))?;
+                }
+                let index = crate::sst::parquet::flat_format::primary_key_column_index(batch.num_columns());
+                let ids = SampleIds::new(batch.column(index).as_ref()).map_err(BoxedError::new)?;
+                let mut start = 0;
+                while start < batch.num_rows() {
+                    let (id, end) = ids.run(start, batch.num_rows()).map_err(BoxedError::new)?;
+                    let identity = SeriesIdentity::Metric(id);
+                    if let Some(mut previous) = pending.take() {
+                        previous.is_last = previous.identity != identity;
+                        yield attach(previous)?;
+                    }
+                    let started = Instant::now();
+                    pending = Some(raw::chunk(&batch, start, end, identity, &raw.schema, &raw.fields)?);
+                    convert_cost.add_duration(started.elapsed());
+                    start = end;
+                }
+            }
+            if let Some(mut last) = pending {
+                last.is_last = true;
+                yield attach(last)?;
+            }
         };
-        let stream = raw::from_stream(
+        Ok(raw::from_stream(
             self.data.raw.schema.clone(),
             self.data.labels.clone(),
             SeriesOrdering::KeyThenTime,
-            self.data.sample_schema.is_some(),
             measure_output(
-                std::future::ready(Ok(stream)),
+                std::future::ready(Ok(Box::pin(chunks))),
                 self.metrics.clone(),
                 |chunk| chunk.time.len(),
             ),
-        );
-        if self.data.sample_schema.is_none() {
-            return Ok(stream);
-        }
-        let candidates = self.data.candidates.clone();
-        let reservation = self.data.reservation.clone();
-        Ok(raw::with_series_labels(stream, move |key| {
-            // The resolver can outlive the exhausted sample stream.
-            let _reservation = &reservation;
-            let ordinal = candidates
-                .binary_search_by(|candidate| candidate.key.bytes().cmp(key))
-                .map_err(|_| BoxedError::new(invalid("unknown merged series identity")))?;
-            Ok((
-                candidates[ordinal].key.buffer(),
-                candidates[ordinal]
-                    .metric
-                    .clone()
-                    .ok_or_else(|| BoxedError::new(invalid("identity merge is missing labels")))?,
-            ))
-        }))
+        ))
     }
 }
 
@@ -1343,6 +1258,97 @@ pub(crate) fn sample_merge_schema(
     Ok(Some(schema))
 }
 
+/// Converts the half-open scan window into the file's timestamp unit. A missing
+/// conversion or a cast requires rechecking visibility after adapting the batch.
+fn sample_bounds(
+    schema: &Schema,
+    context: &StreamContext,
+) -> Result<(Option<i64>, Option<i64>, bool)> {
+    let metadata = context.input.region_metadata();
+    let name = &metadata.time_index_column().column_schema.name;
+    let field = schema
+        .field_with_name(name)
+        .map_err(|err| invalid(err.to_string()))?;
+    let DataType::Timestamp(unit, _) = field.data_type() else {
+        return Err(invalid(format!(
+            "sample time index {name} must be a timestamp"
+        )));
+    };
+    let unit = common_time::timestamp::TimeUnit::from(unit);
+    let bounds = context.input.time_range.as_ref();
+    let start = bounds
+        .and_then(|r| *r.start())
+        .and_then(|t| t.convert_to_ceil(unit))
+        .map(|t| t.value());
+    let end = bounds
+        .and_then(|r| *r.end())
+        .and_then(|t| t.convert_to_ceil(unit))
+        .map(|t| t.value());
+    let exact = unit == metadata.time_index_type().unit()
+        && bounds.is_none_or(|range| {
+            (range.start().is_none() || start.is_some()) && (range.end().is_none() || end.is_some())
+        });
+    Ok((start, end, exact))
+}
+
+/// Compaction reads all sample IDs directly. Series files have an independent
+/// lifetime and are unnecessary for the sparse flat merge.
+pub(crate) async fn compact_samples(
+    context: &Arc<StreamContext>,
+    ranges: &[PartitionRange],
+    metrics: &PartitionMetrics,
+    pool: Arc<dyn MemoryPool>,
+) -> Result<BoxedRecordBatchStream> {
+    let metadata = context.input.region_metadata();
+    let schema = context.input.mapper.input_arrow_schema(true);
+    let mut sources = Vec::<BoxedRecordBatchStream>::new();
+    for index in narthex::file_indices(context, ranges)? {
+        let file = &context.input.files[index];
+        let partition = narthex_partition_filter(
+            metadata.partition_expr.as_deref(),
+            file.meta_ref().partition_expr.as_deref(),
+        )?
+        .map(|rule| SamplePartitionFilter::try_new(&rule, metadata))
+        .transpose()?;
+        let reader = narthex::open_samples(context, file, None).await?;
+        let input = reader.schema();
+        let (start, end, exact) = sample_bounds(&input, context)?;
+        let mut batches = reader.read(SamplesReadRequest {
+            projection: sample_projection(&input, context),
+            page_batches: reader.supports_page_batches() && partition.is_none(),
+            selection: SampleSelection::AllIds,
+            memory_pool: Some(pool.clone()),
+            start,
+            end,
+            ..Default::default()
+        })?;
+        let context = context.clone();
+        let schema = schema.clone();
+        sources.push(Box::pin(async_stream::try_stream! {
+            let tags = HashMap::new();
+            while let Some(batch) = batches.try_next().await? {
+                let flat = match batch {
+                    SamplesBatch::Page(batch) => sample_page_to_flat(batch, &schema)?,
+                    SamplesBatch::Metric { batch, id } => {
+                        let flat = sample_to_flat(batch, id, &tags, &context, &schema)?;
+                        match &partition {
+                            Some(filter) => filter.filter(flat, id, &tags)?,
+                            None => flat,
+                        }
+                    }
+                    SamplesBatch::Series { .. } => Err(invalid("expected sample IDs during compaction"))?,
+                };
+                let flat = filter_visibility(flat, &context, exact)?;
+                if flat.num_rows() > 0 {
+                    yield flat;
+                }
+            }
+        }));
+    }
+    // Sparse compaction omits tag columns, so fields start at column zero.
+    SeqScan::merge_flat_sources(context, sources, Some(metrics), false, schema, 0).await
+}
+
 fn sample_page_to_flat(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     let columns = schema
         .fields()
@@ -1394,37 +1400,26 @@ fn constant_tag_array(value: Option<&str>, rows: usize, data_type: &DataType) ->
 
 fn sample_to_flat(
     batch: RecordBatch,
-    candidate: &Candidate,
+    key: MetricSeriesId,
+    tags: &HashMap<u32, Option<String>>,
     context: &StreamContext,
-    sample_schema: Option<&SchemaRef>,
+    schema: &SchemaRef,
 ) -> Result<RecordBatch> {
-    let schema = sample_schema
-        .cloned()
-        .unwrap_or_else(|| context.input.mapper.input_arrow_schema(false));
-    let key = &candidate.key;
+    let schema = schema.clone();
     let metadata = context.input.region_metadata();
     let mut arrays = Vec::<ArrayRef>::new();
     for field in schema.fields() {
         let array: ArrayRef = match field.name().as_str() {
-            "__primary_key" => Arc::new(
-                DictionaryArray::<UInt32Type>::try_new(
-                    UInt32Array::from(vec![0; batch.num_rows()]),
-                    Arc::new(BinaryArray::new(
-                        OffsetBuffer::new(
-                            vec![
-                                0,
-                                i32::try_from(key.bytes().len()).map_err(|_| {
-                                    invalid("series key exceeds Arrow offset limit")
-                                })?,
-                            ]
-                            .into(),
-                        ),
-                        key.buffer(),
-                        None,
-                    )),
+            "__primary_key" => {
+                let prefix = encode_metric_prefix(key);
+                Arc::new(
+                    DictionaryArray::<UInt32Type>::try_new(
+                        UInt32Array::from_value(0, batch.num_rows()),
+                        Arc::new(BinaryArray::from_iter_values([prefix])),
+                    )
+                    .context(ComputeArrowSnafu)?,
                 )
-                .context(ComputeArrowSnafu)?,
-            ),
+            }
             "__sequence" | "__op_type" => batch
                 .column_by_name(field.name())
                 .ok_or_else(|| invalid("missing sample internal column"))?
@@ -1435,18 +1430,11 @@ fn sample_to_flat(
                     .ok_or_else(|| invalid("unknown flat column"))?;
                 if column.semantic_type == SemanticType::Tag {
                     if column.column_id == ReservedColumnId::table_id() {
-                        Arc::new(UInt32Array::from(vec![
-                            candidate.key.id().table_id;
-                            batch.num_rows()
-                        ]))
+                        Arc::new(UInt32Array::from(vec![key.table_id; batch.num_rows()]))
                     } else if column.column_id == ReservedColumnId::tsid() {
-                        Arc::new(UInt64Array::from(vec![
-                            candidate.key.id().tsid;
-                            batch.num_rows()
-                        ]))
+                        Arc::new(UInt64Array::from(vec![key.tsid; batch.num_rows()]))
                     } else {
-                        let value = candidate
-                            .tags
+                        let value = tags
                             .get(&column.column_id)
                             .ok_or_else(|| invalid("missing series tag"))?;
                         constant_tag_array(value.as_deref(), batch.num_rows(), field.data_type())?
@@ -1576,9 +1564,8 @@ fn filter_visibility(
     filter_record_batch(&batch, &filter).context(ComputeArrowSnafu)
 }
 
-/// The mapper includes projected and residual-filter columns. Identity/time and
-/// merge visibility columns are always needed by the narthex source adapter. The exact
-/// series key is not projected: the samples reader returns it once per batch.
+/// Read the projected values, time, and visibility columns. The reader supplies
+/// numeric series IDs separately and discovery supplies all tag values.
 fn sample_projection(
     schema: &datatypes::arrow::datatypes::Schema,
     context: &StreamContext,
@@ -1590,6 +1577,11 @@ fn sample_projection(
         .enumerate()
         .filter(|(index, field)| {
             field.name() != store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME
+                && context
+                    .input
+                    .region_metadata()
+                    .column_by_name(field.name())
+                    .is_none_or(|column| column.semantic_type != SemanticType::Tag)
                 && (*index < 5 || input.index_of(field.name()).is_ok())
         })
         .map(|(_, field)| field.name().clone())
@@ -1640,6 +1632,7 @@ enum PartitionInput {
     /// Logical table ID of the series. Repartitioning a metric table may route on it, and the
     /// series index keeps it outside the tag columns.
     TableId,
+    Tsid,
     /// A tag column, by column ID, valued from the series.
     Tag(u32),
     /// A column the sample rows carry.
@@ -1668,6 +1661,8 @@ impl SamplePartitionFilter {
             ));
             inputs.push(if column.column_id == ReservedColumnId::table_id() {
                 PartitionInput::TableId
+            } else if column.column_id == ReservedColumnId::tsid() {
+                PartitionInput::Tsid
             } else if column.semantic_type == SemanticType::Tag {
                 PartitionInput::Tag(column.column_id)
             } else {
@@ -1692,8 +1687,13 @@ impl SamplePartitionFilter {
         })
     }
 
-    /// Keeps the rows of `flat`, all of `candidate`, that the rule assigns to this region.
-    fn filter(&self, flat: RecordBatch, candidate: &Candidate) -> Result<RecordBatch> {
+    /// Keeps the rows of `flat`, all of one series, that the rule assigns to this region.
+    fn filter(
+        &self,
+        flat: RecordBatch,
+        key: MetricSeriesId,
+        tags: &HashMap<u32, Option<String>>,
+    ) -> Result<RecordBatch> {
         let rows = flat.num_rows();
         let columns = self
             .schema
@@ -1702,14 +1702,13 @@ impl SamplePartitionFilter {
             .zip(&self.inputs)
             .map(|(field, input)| match input {
                 PartitionInput::TableId => {
-                    Ok(
-                        Arc::new(UInt32Array::from(vec![candidate.key.id().table_id; rows]))
-                            as ArrayRef,
-                    )
+                    Ok(Arc::new(UInt32Array::from(vec![key.table_id; rows])) as ArrayRef)
+                }
+                PartitionInput::Tsid => {
+                    Ok(Arc::new(UInt64Array::from(vec![key.tsid; rows])) as ArrayRef)
                 }
                 PartitionInput::Tag(column_id) => {
-                    let value = candidate
-                        .tags
+                    let value = tags
                         .get(column_id)
                         .ok_or_else(|| invalid("missing partition tag"))?;
                     Ok(Arc::new(StringArray::from(vec![value.as_deref(); rows])) as ArrayRef)

@@ -314,13 +314,24 @@ mod tests {
     use std::time::Duration;
 
     use clap::Parser;
+    use common_error::ext::ErrorExt;
+    use common_error::status_code::StatusCode;
     use common_meta::kv_backend::KvBackend;
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_meta::rpc::store::PutRequest;
+    use log_store::raft_engine::RaftEngineBackend;
     use object_store::ObjectStore;
 
     use super::*;
     use crate::metadata::snapshot::RestoreCommand;
+
+    fn raft_engine_test_dir() -> (tempfile::TempDir, String) {
+        // Url::path() preserves percent escapes, so keep the parent path out of the URL.
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let name = dir.path().file_name().unwrap().to_str().unwrap();
+        let url = format!("raftengine:{name}/metadata");
+        (dir, url)
+    }
 
     fn create_raftengine_url(path: &std::path::Path) -> String {
         let mut path = path.to_string_lossy().replace('\\', "/");
@@ -503,9 +514,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_raft_engine_store_errors() {
+        let (dir, file_url) = raft_engine_test_dir();
+        std::fs::write(dir.path().join("metadata"), b"").unwrap();
+        for (url, status) in [
+            ("not a URL", StatusCode::InvalidArguments),
+            ("http://localhost/metadata", StatusCode::InvalidArguments),
+            (file_url.as_str(), StatusCode::StorageUnavailable),
+        ] {
+            let store = StoreConfig::parse_from([
+                "store",
+                "--backend",
+                "raft-engine-store",
+                "--store-addrs",
+                url,
+            ]);
+            let err = store.build().await.err().unwrap();
+            assert_eq!(err.status_code(), status, "{url}");
+        }
+    }
+
+    #[tokio::test]
     async fn test_restore_raft_engine_store() {
         common_telemetry::init_default_ut_logging();
-        let temp_dir = tempfile::tempdir().unwrap();
+        let (temp_dir, metadata_url) = raft_engine_test_dir();
         let root = temp_dir.path().display().to_string();
         let object_store = new_fs_object_store(&root).unwrap();
         setup_backup_file(object_store, "/backup/metadata_snapshot.metadata.fb").await;
@@ -523,16 +555,16 @@ mod tests {
                 "--backend",
                 "raft-engine-store",
                 "--store-addrs",
-                &create_raftengine_url(&metadata_path),
+                &metadata_url,
             ]);
             let tool = cmd.build().await.unwrap();
             tool.do_work().await.unwrap();
         }
         // Waits for the raft engine release the file lock.
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let kv = standalone::build_metadata_kvbackend(
+        let kv = RaftEngineBackend::try_open_with_cfg(
             metadata_path.display().to_string(),
-            Default::default(),
+            &Default::default(),
         )
         .unwrap();
 
@@ -543,13 +575,13 @@ mod tests {
     #[tokio::test]
     async fn test_save_raft_engine_store() {
         common_telemetry::init_default_ut_logging();
-        let temp_dir = tempfile::tempdir().unwrap();
+        let (temp_dir, metadata_url) = raft_engine_test_dir();
         let root = temp_dir.path().display().to_string();
         let metadata_path = temp_dir.path().join("metadata");
         {
-            let kv = standalone::build_metadata_kvbackend(
+            let kv = RaftEngineBackend::try_open_with_cfg(
                 metadata_path.to_string_lossy().to_string(),
-                Default::default(),
+                &Default::default(),
             )
             .unwrap();
             kv.put(
@@ -575,7 +607,7 @@ mod tests {
                 "--backend",
                 "raft-engine-store",
                 "--store-addrs",
-                &create_raftengine_url(&metadata_path),
+                &metadata_url,
             ]);
             let tool = cmd.build().await.unwrap();
             tool.do_work().await.unwrap();

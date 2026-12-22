@@ -26,12 +26,14 @@ use datatypes::error::time_index_not_widening_error;
 pub use datatypes::error::{Error as ConvertError, Result as ConvertResult};
 use datatypes::extension::json::json2_metadata_with_updated_settings;
 use datatypes::schema::{
-    ColumnSchema, FulltextOptions, Schema, SchemaBuilder, SchemaRef, SkippingIndexOptions,
+    ColumnDefaultConstraint, ColumnSchema, FulltextOptions, Schema, SchemaBuilder, SchemaRef,
+    SkippingIndexOptions,
 };
+use datatypes::value::Value;
 use derive_builder::Builder;
 use serde::{Deserialize, Deserializer, Serialize};
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::metric_engine_consts::{PHYSICAL_TABLE_METADATA_KEY, PRIMARY_KEY_ENCODING};
+use store_api::metric_engine_consts::{METRIC_ENGINE_NAME, PRIMARY_KEY_ENCODING};
 use store_api::mito_engine_options::{
     APPEND_MODE_KEY, AUTO_FLUSH_INTERVAL_KEY, COMPACTION_EXPERIMENTAL_OUTPUT_PARALLELISM,
     COMPACTION_TYPE, COMPACTION_TYPE_TWCS, MAX_ROW_GROUP_ROW_COUNT, MERGE_MODE_KEY,
@@ -44,10 +46,10 @@ use store_api::storage::{ColumnDescriptor, ColumnDescriptorBuilder, ColumnId};
 use crate::error::{self, Result};
 use crate::requests::{
     AddColumnRequest, AlterKind, AnnotationContext, AnnotationFamily, AnnotationValidationError,
-    ModifyColumnTypeRequest, REPARTITION_COLUMN_HINT_KEY, REPARTITION_PARTITION_NUM_HINT_KEY,
-    SetDefaultRequest, SetIndexOption, SetJsonSettingsRequest, TableOptions, UnsetIndexOption,
-    has_stable_string_form, parse_entity_columns, parse_entity_option_key,
-    validate_and_normalize_annotation, validate_annotation_keys,
+    METRIC_PARTITION_COLUMNS, ModifyColumnTypeRequest, REPARTITION_COLUMN_HINT_KEY,
+    REPARTITION_PARTITION_NUM_HINT_KEY, SetDefaultRequest, SetIndexOption, SetJsonSettingsRequest,
+    TableOptions, UnsetIndexOption, has_stable_string_form, parse_entity_columns,
+    parse_entity_option_key, validate_and_normalize_annotation, validate_annotation_keys,
 };
 use crate::table_reference::TableReference;
 
@@ -501,7 +503,7 @@ impl TableMeta {
             .build()
         })?;
         let cx = AnnotationContext {
-            data_model: self.options.data_model(),
+            options: &self.options,
             schema: &self.schema,
             partition_key_indices: &self.partition_key_indices,
         };
@@ -1507,10 +1509,19 @@ impl TableInfo {
 
     /// Returns true when the table is the metric engine's physical table.
     pub fn is_physical_table(&self) -> bool {
-        self.meta
-            .options
-            .extra_options
-            .contains_key(PHYSICAL_TABLE_METADATA_KEY)
+        self.meta.options.is_physical_table()
+    }
+
+    /// Whether a physical metric table declares the ordered identity keys.
+    /// The current routing expressions can reference only a subset of them.
+    pub fn has_metric_partition_keys(&self) -> bool {
+        self.meta.engine == METRIC_ENGINE_NAME
+            && self.is_physical_table()
+            && self
+                .meta
+                .partition_column_names()
+                .map(String::as_str)
+                .eq(METRIC_PARTITION_COLUMNS)
     }
 
     /// Ordinary Mito tables accept sparse keys directly. The metric engine encodes its own keys.
@@ -1526,6 +1537,90 @@ impl TableInfo {
             .extra_options
             .get(PRIMARY_KEY_ENCODING)
             .is_some_and(|encoding| encoding.eq_ignore_ascii_case("sparse"))
+    }
+
+    /// Checks that an explicitly sparse Mito table does not define non-NULL
+    /// defaults on primary-key columns.
+    ///
+    /// Sparse keys encode the tag values into `__primary_key`. A writer using
+    /// stale table metadata can omit a tag whose default was added later, and
+    /// the default is not backfilled when reading the encoded key. Rejecting
+    /// non-NULL tag defaults keeps those keys valid without a wire-format
+    /// version check.
+    pub fn check_sparse_mito_tag_defaults(&self) -> Result<()> {
+        if !self.is_sparse_mito_table() {
+            return Ok(());
+        }
+        for &index in &self.meta.primary_key_indices {
+            let column = &self.meta.schema.column_schemas()[index];
+            self.check_sparse_mito_tag_default(&column.name, column.default_constraint())?;
+        }
+        Ok(())
+    }
+
+    /// Checks only the tag-default changes introduced by an ALTER request.
+    ///
+    /// Existing sparse tables may contain legacy tag defaults; unrelated
+    /// ALTERs must remain possible. Newly added key columns and explicit
+    /// `SET DEFAULT` operations are rejected unless they use NULL.
+    pub fn check_sparse_mito_alter_tag_defaults(&self, alter_kind: &AlterKind) -> Result<()> {
+        if !self.is_sparse_mito_table() {
+            return Ok(());
+        }
+        match alter_kind {
+            AlterKind::AddColumns { columns } => {
+                for column in columns {
+                    if column.is_key
+                        && self
+                            .meta
+                            .schema
+                            .column_schema_by_name(&column.column_schema.name)
+                            .is_none()
+                    {
+                        self.check_sparse_mito_tag_default(
+                            &column.column_schema.name,
+                            column.column_schema.default_constraint(),
+                        )?;
+                    }
+                }
+            }
+            AlterKind::SetDefaults { defaults } => {
+                let primary_keys: HashSet<&str> = self
+                    .meta
+                    .primary_key_indices
+                    .iter()
+                    .map(|&index| self.meta.schema.column_schemas()[index].name.as_str())
+                    .collect();
+                for default in defaults {
+                    if primary_keys.contains(default.column_name.as_str()) {
+                        self.check_sparse_mito_tag_default(
+                            &default.column_name,
+                            default.default_constraint.as_ref(),
+                        )?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn check_sparse_mito_tag_default(
+        &self,
+        column: &str,
+        default: Option<&ColumnDefaultConstraint>,
+    ) -> Result<()> {
+        ensure!(
+            matches!(
+                default,
+                None | Some(ColumnDefaultConstraint::Value(Value::Null))
+            ),
+            error::SparseMitoTagDefaultSnafu {
+                table: self.full_table_name(),
+                column,
+            }
+        );
+        Ok(())
     }
 
     /// Return true if the table's TTL is `instant`.
@@ -1756,6 +1851,7 @@ mod tests {
         ColumnSchema, FulltextAnalyzer, FulltextBackend, Schema, SchemaBuilder,
     };
     use datatypes::types::JsonType;
+    use store_api::metric_engine_consts::{METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY};
 
     use super::*;
     use crate::Error;
@@ -2468,6 +2564,80 @@ mod tests {
                 .get(REPARTITION_COLUMN_HINT_KEY)
                 .map(String::as_str)
         );
+    }
+
+    #[test]
+    fn test_metric_physical_table_repartition_hints() {
+        let column = REPARTITION_COLUMN_HINT_KEY;
+        let count = REPARTITION_PARTITION_NUM_HINT_KEY;
+        for format in [None, Some("flat"), Some("narthex")] {
+            // Older tables may already carry a column hint.
+            let mut options =
+                TableOptions::try_from_iter([(PHYSICAL_TABLE_METADATA_KEY, ""), (column, "col1")])
+                    .unwrap();
+            if let Some(format) = format {
+                options
+                    .extra_options
+                    .insert(SST_FORMAT_KEY.into(), format.into());
+            }
+            let meta = TableMetaBuilder::empty()
+                .schema(Arc::new(new_test_schema()))
+                .primary_key_indices(vec![0])
+                .engine(METRIC_ENGINE_NAME)
+                .next_column_id(3)
+                .options(options)
+                .build()
+                .unwrap();
+
+            let set = |key: &str, value: &str| AlterKind::SetAnnotations {
+                family: AnnotationFamily::RepartitionHint,
+                options: vec![(key.to_string(), value.to_string())],
+            };
+            if format == Some("narthex") {
+                for hint in ["col1", "__table_id", "__tsid", "__table_id,__tsid"] {
+                    let err = meta
+                        .builder_with_alter_kind("t", &set(column, hint))
+                        .err()
+                        .unwrap();
+                    assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+                    assert!(err.to_string().contains("the system manages"), "{err}");
+                }
+            } else {
+                let changed = meta
+                    .builder_with_alter_kind("t", &set(column, " col2 "))
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                assert_eq!(changed.options.extra_options[column], "col2");
+                let err = meta
+                    .builder_with_alter_kind("t", &set(column, "missing"))
+                    .err()
+                    .unwrap();
+                assert!(
+                    err.to_string().contains("Column missing not exists"),
+                    "{err}"
+                );
+            }
+
+            let updated = meta
+                .builder_with_alter_kind("t", &set(count, "8"))
+                .unwrap()
+                .build()
+                .unwrap();
+            assert_eq!(updated.options.extra_options[column], "col1");
+
+            let unset = AlterKind::UnsetAnnotations {
+                family: AnnotationFamily::RepartitionHint,
+                keys: vec![column.to_string()],
+            };
+            let cleaned = updated
+                .builder_with_alter_kind("t", &unset)
+                .unwrap()
+                .build()
+                .unwrap();
+            assert!(!cleaned.options.extra_options.contains_key(column));
+            assert_eq!(cleaned.options.extra_options[count], "8");
+        }
     }
 
     #[test]

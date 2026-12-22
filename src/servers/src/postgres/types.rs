@@ -50,11 +50,11 @@ use postgres_types::{IsNull, ToSql};
 use query::planner::DfLogicalPlanner;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+use servers_api::error::{self as server_error, InferParameterTypesSnafu, Result};
 use session::context::QueryContextRef;
 use snafu::ResultExt;
 
 pub use self::error::{PgErrorCode, PgErrorSeverity};
-use crate::error::{self as server_error, InferParameterTypesSnafu, Result};
 use crate::postgres::handler::PgSqlPlan;
 use crate::postgres::utils::convert_err;
 
@@ -245,7 +245,6 @@ impl ToSqlText for OidAliasValue<'_> {
 /// records: there is no support for include keys
 /// arrays: element in array must be the same type
 fn encode_struct<S: Encoder>(
-    _query_ctx: &QueryContextRef,
     value: Value,
     builder: &mut S,
     pg_field: &FieldInfo,
@@ -265,14 +264,13 @@ fn encode_struct<S: Encoder>(
 /// (e.g. `Decimal256`) instead of panicking, so the client receives a proper
 /// error response.
 fn encode_structured_json<S: Encoder>(
-    query_ctx: &QueryContextRef,
     column: &ArrayRef,
     i: usize,
     encoder: &mut S,
     pg_field: &FieldInfo,
 ) -> PgWireResult<()> {
     let value = try_value_from_array(column.as_ref(), i).map_err(convert_err)?;
-    encode_struct(query_ctx, value, encoder, pg_field)
+    encode_struct(value, encoder, pg_field)
 }
 
 pub(crate) struct RecordBatchRowStream<S, B>
@@ -280,7 +278,6 @@ where
     S: Encoder,
     B: Stream<Item = RecordBatchResult<RecordBatch>>,
 {
-    query_ctx: QueryContextRef,
     pg_schema: Arc<Vec<FieldInfo>>,
     schema: SchemaRef,
     record_batches: Pin<Box<B>>,
@@ -313,14 +310,12 @@ where
                     .arrow_schema_override
                     .clone()
                     .unwrap_or_else(|| record_batch.schema());
-                let query_ctx = self.query_ctx.clone();
                 let pg_schema = self.pg_schema.clone();
                 let schema = self.schema.clone();
                 let mut results = Vec::with_capacity(num_rows);
 
                 for i in 0..num_rows {
                     if let Err(e) = Self::encode_row(
-                        &query_ctx,
                         &pg_schema,
                         &schema,
                         arrow_schema.as_ref(),
@@ -348,14 +343,12 @@ where
     B: Stream<Item = RecordBatchResult<RecordBatch>>,
 {
     pub(crate) fn new(
-        query_ctx: QueryContextRef,
         pg_schema: Arc<Vec<FieldInfo>>,
         schema: SchemaRef,
         record_batches: B,
         encoder: S,
     ) -> Self {
         Self {
-            query_ctx,
             pg_schema,
             schema,
             record_batches: Box::pin(record_batches),
@@ -374,7 +367,6 @@ where
     }
 
     fn encode_row(
-        query_ctx: &QueryContextRef,
         pg_schema: &Arc<Vec<FieldInfo>>,
         schema: &SchemaRef,
         arrow_schema: &arrow::datatypes::Schema,
@@ -408,7 +400,7 @@ where
                 DataType::List(list_field)
                     if matches!(list_field.data_type(), DataType::Struct(_)) =>
                 {
-                    encode_structured_json(query_ctx, column, i, encoder, pg_field)?;
+                    encode_structured_json(column, i, encoder, pg_field)?;
                 }
                 DataType::List(_) => {
                     let array = column.as_list::<i32>();
@@ -417,7 +409,7 @@ where
                     encode_list(encoder, items, pg_field)?;
                 }
                 DataType::Struct(_) => {
-                    encode_structured_json(query_ctx, column, i, encoder, pg_field)?;
+                    encode_structured_json(column, i, encoder, pg_field)?;
                 }
                 DataType::Utf8 => {
                     let arrow_field = arrow_schema.field(j);
@@ -1041,7 +1033,6 @@ mod test {
     };
     use pgwire::api::stmt::StoredStatement;
     use pgwire::messages::extendedquery::Bind;
-    use session::context::QueryContextBuilder;
 
     use super::*;
     use crate::SqlPlan;
@@ -1465,17 +1456,12 @@ mod test {
         let record_batch =
             RecordBatch::new(Arc::new(arrow_schema.try_into().unwrap()), values).unwrap();
 
-        let query_context = QueryContextBuilder::default()
-            .configuration_parameter(Default::default())
-            .build()
-            .into();
         let schema = record_batch.schema.clone();
         let pg_schema_ref = Arc::new(pg_schema);
 
         let encoder = DataRowEncoder::new(pg_schema_ref.clone());
 
         let row_stream = RecordBatchRowStream::new(
-            query_context,
             pg_schema_ref.clone(),
             schema,
             stream::once(async { Ok(record_batch) }),
@@ -1543,13 +1529,8 @@ mod test {
         )]);
         assert_eq!(pg_schema[0].datatype(), &Type::JSON);
 
-        let query_context = QueryContextBuilder::default()
-            .configuration_parameter(Default::default())
-            .build()
-            .into();
         let encoder = DataRowEncoder::new(pg_schema.clone());
         let row_stream = RecordBatchRowStream::new(
-            query_context,
             pg_schema.clone(),
             schema,
             stream::once(async { Ok(record_batch) }),
@@ -1682,13 +1663,8 @@ mod test {
             FieldFormat::Text,
         )]);
 
-        let query_context = QueryContextBuilder::default()
-            .configuration_parameter(Default::default())
-            .build()
-            .into();
         let encoder = DataRowEncoder::new(pg_schema.clone());
         let row_stream = RecordBatchRowStream::new(
-            query_context,
             pg_schema.clone(),
             schema,
             stream::once(async { Ok(record_batch) }),
@@ -1812,12 +1788,7 @@ mod test {
         let pg_schema =
             Arc::new(schema_to_pg(&schema, &Format::Individual(formats), None).unwrap());
         let record_batch = RecordBatch::new(schema.clone(), values).unwrap();
-        let query_context = QueryContextBuilder::default()
-            .configuration_parameter(Default::default())
-            .build()
-            .into();
         let row_stream = RecordBatchRowStream::new(
-            query_context,
             pg_schema.clone(),
             schema,
             stream::once(async { Ok(record_batch) }),
@@ -1876,12 +1847,7 @@ mod test {
         let schema = Arc::new(Schema::new(columns));
         let pg_schema = Arc::new(schema_to_pg(&schema, &Format::UnifiedBinary, None).unwrap());
         let record_batch = RecordBatch::new(schema.clone(), values).unwrap();
-        let query_context = QueryContextBuilder::default()
-            .configuration_parameter(Default::default())
-            .build()
-            .into();
         let row_stream = RecordBatchRowStream::new(
-            query_context,
             pg_schema.clone(),
             schema,
             stream::once(async { Ok(record_batch) }),
@@ -1917,12 +1883,7 @@ mod test {
                 vec![Arc::new(StringVector::from(vec![Some(value)])) as VectorRef],
             )
             .unwrap();
-            let query_context = QueryContextBuilder::default()
-                .configuration_parameter(Default::default())
-                .build()
-                .into();
             let row_stream = RecordBatchRowStream::new(
-                query_context,
                 pg_schema.clone(),
                 schema,
                 stream::once(async { Ok(record_batch) }),
@@ -1952,12 +1913,7 @@ mod test {
             vec![Arc::new(StringVector::from(vec![Some("unknown")])) as VectorRef],
         )
         .unwrap();
-        let query_context = QueryContextBuilder::default()
-            .configuration_parameter(Default::default())
-            .build()
-            .into();
         let row_stream = RecordBatchRowStream::new(
-            query_context,
             pg_schema.clone(),
             schema,
             stream::once(async { Ok(record_batch) }),
@@ -2049,7 +2005,7 @@ mod test {
         let statement = Arc::new(StoredStatement::new(
             String::new(),
             PgSqlPlan {
-                plan: SqlPlan::Empty,
+                plan: SqlPlan::Shortcut(String::new()),
                 copy_to_stdout_format: None,
                 copy_from_stdin: None,
             },

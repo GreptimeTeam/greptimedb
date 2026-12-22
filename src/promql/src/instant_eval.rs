@@ -23,6 +23,7 @@ use datatypes::series::samples::{DenseSamplesRef, SampleRef, Series, SeriesField
 
 use crate::grid_series::{GridSeriesBuilder, label_set, render_label_set};
 use crate::map::drop_metric_name;
+use crate::source::is_stale_sample;
 
 #[cfg(test)]
 mod tests;
@@ -172,9 +173,7 @@ pub fn select_instants(
             let mut stale = false;
             for samples in &mut sample_iters {
                 stale |= match samples.next() {
-                    Some(SampleRef::Float(value)) => is_prometheus_stale_nan(value),
-                    Some(SampleRef::Histogram(histogram)) => is_prometheus_stale_nan(histogram.sum),
-                    Some(SampleRef::Missing) => false,
+                    Some(sample) => is_stale_sample(&sample),
                     None => {
                         return Err(DataFusionError::Execution(
                             "series sample iterator ended before the time axis".into(),

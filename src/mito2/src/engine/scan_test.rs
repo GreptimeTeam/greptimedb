@@ -61,10 +61,11 @@ use store_api::region_request::{
 };
 use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 use store_api::storage::{
-    FileId, RegionId, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector,
+    FileId, RegionId, ScanReadPolicy, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector,
 };
 use table::table::scan::RegionScanExec;
 
+use crate::cache::CacheStrategy;
 use crate::config::MitoConfig;
 use crate::error::Error;
 use crate::manifest::action::RegionEdit;
@@ -357,7 +358,7 @@ async fn test_narthex_series_index_survives_added_label() -> WhateverResult<()> 
             }),
         )
         .await?;
-    let new = new_sparse_primary_key(&["new", "west"], &region.metadata(), 42, 7);
+    let new = new_sparse_primary_key(&["new", "west"], &region.metadata(), 42, 8);
     engine
         .handle_request(id, test_util::sparse_metric_put(new, 2000, Some(2.0)))
         .await?;
@@ -712,16 +713,24 @@ async fn test_narthex_sample_compaction_preserves_series_files() -> WhateverResu
         .handle_request(id, RegionRequest::Create(request))
         .await?;
     let region = engine.get_region(id).unwrap();
+    // The first IPC page assigns TSID 7 dictionary index 1. The next assigns it 0.
+    // Compaction must keep TSID 6 and resolve the duplicate by sequence for TSID 7.
+    let other = new_sparse_primary_key(&["web"], &region.metadata(), 42, 6);
     let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
-    for value in [1.0, 2.0] {
-        engine
-            .handle_request(
-                id,
-                test_util::sparse_metric_put(key.clone(), 1000, Some(value)),
-            )
-            .await?;
-        test_util::flush_region(&engine, id, None).await;
-    }
+    let RegionRequest::Put(mut first) = test_util::sparse_metric_put(other, 1000, Some(3.0)) else {
+        unreachable!()
+    };
+    let RegionRequest::Put(second) = test_util::sparse_metric_put(key.clone(), 1000, Some(1.0))
+    else {
+        unreachable!()
+    };
+    first.rows.rows.extend(second.rows.rows);
+    engine.handle_request(id, RegionRequest::Put(first)).await?;
+    test_util::flush_region(&engine, id, None).await;
+    engine
+        .handle_request(id, test_util::sparse_metric_put(key, 1000, Some(2.0)))
+        .await?;
+    test_util::flush_region(&engine, id, None).await;
     let snapshot = region.version();
     assert_eq!(snapshot.ssts.series_indexes().len(), 2);
     crate::engine::compaction_test::compact(&engine, id).await;
@@ -742,9 +751,17 @@ async fn test_narthex_sample_compaction_preserves_series_files() -> WhateverResu
             .await?;
     assert_eq!(
         batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
-        1
+        2
     );
-    assert!(batches.pretty_print()?.contains("2.0"));
+    let output = batches.pretty_print()?;
+    for (label, value) in [("api", "2.0"), ("web", "3.0")] {
+        assert!(
+            output
+                .lines()
+                .any(|line| line.contains(label) && line.contains(value)),
+            "{output}"
+        );
+    }
     engine.stop().await?;
     Ok(())
 }
@@ -3342,28 +3359,31 @@ async fn test_exact_sequence_range_unsupported_when_legacy_file() {
     let edit = RegionEdit {
         series_indexes_to_add: Vec::new(),
         series_indexes_to_remove: Vec::new(),
-        files_to_add: vec![FileMeta {
-            region_id,
-            file_id: FileId::random(),
-            time_range: (
-                Timestamp::new_millisecond(0),
-                Timestamp::new_millisecond(1000),
-            ),
-            level: 0,
-            file_size: 0,
-            max_row_group_uncompressed_size: 0,
-            available_indexes: Default::default(),
-            indexes: vec![],
-            index_file_size: 0,
-            index_version: 0,
-            num_rows: 0,
-            num_row_groups: 0,
-            sequence: None,
-            partition_expr: None,
-            num_series: 0,
-            preserve_row_sequence: false,
-            ..Default::default()
-        }],
+        files_to_add: vec![
+            FileMeta {
+                region_id,
+                file_id: FileId::random(),
+                time_range: (
+                    Timestamp::new_millisecond(0),
+                    Timestamp::new_millisecond(1000),
+                ),
+                level: 0,
+                file_size: 0,
+                max_row_group_uncompressed_size: 0,
+                available_indexes: Default::default(),
+                indexes: vec![],
+                index_file_size: 0,
+                index_version: 0,
+                num_rows: 0,
+                num_row_groups: 0,
+                sequence: None,
+                partition_expr: None,
+                num_series: 0,
+                preserve_row_sequence: false,
+                ..Default::default()
+            }
+            .into(),
+        ],
         files_to_remove: vec![],
         timestamp_ms: None,
         compaction_time_window: None,
@@ -3432,28 +3452,31 @@ async fn test_exact_sequence_range_accepts_foreign_file_with_target_barrier() {
             RegionEdit {
                 series_indexes_to_add: Vec::new(),
                 series_indexes_to_remove: Vec::new(),
-                files_to_add: vec![FileMeta {
-                    region_id: RegionId::new(1, 2),
-                    file_id: FileId::random(),
-                    time_range: (
-                        Timestamp::new_millisecond(0),
-                        Timestamp::new_millisecond(1000),
-                    ),
-                    level: 0,
-                    file_size: 0,
-                    max_row_group_uncompressed_size: 0,
-                    available_indexes: Default::default(),
-                    indexes: vec![],
-                    index_file_size: 0,
-                    index_version: 0,
-                    num_rows: 0,
-                    num_row_groups: 0,
-                    sequence: None,
-                    partition_expr: None,
-                    num_series: 0,
-                    preserve_row_sequence: true,
-                    ..Default::default()
-                }],
+                files_to_add: vec![
+                    FileMeta {
+                        region_id: RegionId::new(1, 2),
+                        file_id: FileId::random(),
+                        time_range: (
+                            Timestamp::new_millisecond(0),
+                            Timestamp::new_millisecond(1000),
+                        ),
+                        level: 0,
+                        file_size: 0,
+                        max_row_group_uncompressed_size: 0,
+                        available_indexes: Default::default(),
+                        indexes: vec![],
+                        index_file_size: 0,
+                        index_version: 0,
+                        num_rows: 0,
+                        num_row_groups: 0,
+                        sequence: None,
+                        partition_expr: None,
+                        num_series: 0,
+                        preserve_row_sequence: true,
+                        ..Default::default()
+                    }
+                    .into(),
+                ],
                 files_to_remove: vec![],
                 timestamp_ms: None,
                 compaction_time_window: None,
@@ -4556,7 +4579,7 @@ async fn test_compaction_output_non_preserve_not_laundered_from_legacy_input(
             RegionEdit {
                 series_indexes_to_add: Vec::new(),
                 series_indexes_to_remove: Vec::new(),
-                files_to_add: vec![unmarked],
+                files_to_add: vec![unmarked.into()],
                 files_to_remove: vec![],
                 timestamp_ms: None,
                 compaction_time_window: None,
@@ -5408,6 +5431,79 @@ async fn test_range_cache_key_separates_sequence_ranges() {
 }
 
 #[tokio::test]
+async fn test_bulk_once_scan_leaves_range_and_page_caches_untouched() {
+    for distribution in [None, Some(TimeSeriesDistribution::PerSeries)] {
+        check_bulk_once_scan_leaves_range_and_page_caches_untouched(distribution).await;
+    }
+}
+
+async fn check_bulk_once_scan_leaves_range_and_page_caches_untouched(
+    distribution: Option<TimeSeriesDistribution>,
+) {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            default_flat_format: true,
+            range_result_cache_size: ReadableSize::mb(64),
+            page_cache_size: ReadableSize::mb(64),
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let schema = test_util::rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let rows = test_util::build_rows(0, 6);
+    test_util::put_rows(&engine, region_id, Rows { schema, rows }).await;
+    test_util::flush_region(&engine, region_id, None).await;
+    let cache = CacheStrategy::EnableAll(engine.cache_manager());
+    let version = engine.get_region(region_id).unwrap().version();
+    let file_id = version.ssts.levels()[0]
+        .files
+        .values()
+        .next()
+        .unwrap()
+        .file_id();
+    // The first page holds the first column chunk, which every scan here reads.
+    let first_page = 4..5;
+
+    // Returns the rows, how many scans and results the range cache has seen so far,
+    // and whether the page cache holds the first page of the file.
+    let scan = async |read_policy| {
+        let request = ScanRequest {
+            filters: vec![col("tag_0").gt_eq(lit("2"))],
+            read_policy,
+            distribution,
+            ..Default::default()
+        };
+        let scanner = engine.scanner(region_id, request).await.unwrap();
+        assert!(!matches!(scanner, Scanner::Unordered(_)));
+        let stream = scanner.scan().await.unwrap();
+        let batches = RecordBatches::try_collect(stream).await.unwrap();
+        let pages = cache.parquet_page_cache().unwrap();
+        (
+            batches.pretty_print().unwrap(),
+            cache.range_result_cache().unwrap().generation(),
+            pages
+                .known_file_size(file_id, std::slice::from_ref(&first_page))
+                .await
+                .is_some(),
+        )
+    };
+
+    let (bulk_rows, generation, cached) = scan(ScanReadPolicy::BulkOnce).await;
+    assert_eq!(0, generation);
+    assert!(!cached);
+    let (rows, generation, cached) = scan(ScanReadPolicy::Default).await;
+    assert!(generation > 0);
+    assert!(cached);
+    assert_eq!(rows, bulk_rows);
+}
+
+#[tokio::test]
 async fn test_single_source_ranges_preserve_batches() {
     for (file_count, row_group_size) in [(1, 64), (1, 16), (2, 16)] {
         let mut env = TestEnv::new().await;
@@ -5833,7 +5929,7 @@ async fn test_mito_handle_query_raw_series_candidate_projection_and_mvcc() {
         while let Some(chunk) = stream.try_next().await.unwrap() {
             assert!(chunk.metric.is_none());
             assert!(
-                !closed_keys.contains(chunk.primary_key.as_slice()),
+                !closed_keys.contains(chunk.identity.primary_key().unwrap().as_slice()),
                 "no chunk may follow a key's is_last chunk"
             );
             let times = chunk.time.as_buffer();
@@ -5849,7 +5945,7 @@ async fn test_mito_handle_query_raw_series_candidate_projection_and_mvcc() {
                     SampleRef::Missing => None,
                     _ => panic!("f0 type"),
                 };
-                let key = chunk.primary_key.to_vec();
+                let key = chunk.identity.primary_key().unwrap().to_vec();
                 if let Some(previous) = previous_times.insert(key.clone(), *time) {
                     assert!(
                         previous < *time,
@@ -5857,10 +5953,10 @@ async fn test_mito_handle_query_raw_series_candidate_projection_and_mvcc() {
                     );
                 }
                 if chunk.is_last {
-                    closed_keys.insert(chunk.primary_key.to_vec());
+                    closed_keys.insert(chunk.identity.primary_key().unwrap().to_vec());
                 }
                 raw.push((
-                    chunk.primary_key.clone(),
+                    chunk.identity.primary_key().unwrap().clone(),
                     *time,
                     f1,
                     f0,
@@ -6056,7 +6152,7 @@ async fn test_mito_handle_query_raw_series_candidate_projection_and_mvcc() {
     let mut native_visible = native
         .drain(..)
         .flat_map(|chunk| {
-            let key = chunk.primary_key.to_vec();
+            let key = chunk.identity.primary_key().unwrap().to_vec();
             // The frame binding is the raw primary key, so decode it back to the fixture tag to
             // keep the raw rows comparable with the legacy path.
             let tag = if key == expected_keys[0] {
@@ -6380,7 +6476,10 @@ async fn test_raw_partition_out_of_range_keeps_scanner_usable() {
             let SampleRef::Float(value) = chunk.fields.get(0).unwrap().sample(index) else {
                 panic!("raw fields are converted to float samples");
             };
-            actual.insert((chunk.primary_key.to_vec(), *time), value);
+            actual.insert(
+                (chunk.identity.primary_key().unwrap().to_vec(), *time),
+                value,
+            );
         }
     }
     assert_eq!(
@@ -6579,7 +6678,9 @@ fn decode_declared_labels(
                 chunk.metric.is_none(),
                 "a key-encoded chunk leaves its labels undecoded"
             );
-            decoder.decode(chunk.primary_key.as_slice()).unwrap()
+            decoder
+                .decode(chunk.identity.primary_key().unwrap().as_slice())
+                .unwrap()
         })
         .collect()
 }
