@@ -408,13 +408,11 @@ impl SeriesNormalizeStream {
     pub fn normalize(&self, input: RecordBatch) -> DataFusionResult<RecordBatch> {
         // Native sample timestamps remain raw. Manipulators apply the selector offset
         // in wide nanosecond arithmetic, avoiding overflow in native Arrow storage.
-        let result_batch = if self.offset == 0 {
-            input
-        } else {
-            let mut columns = input.columns().to_vec();
+        let mut columns = input.columns().to_vec();
 
-            // Offset selectors move native histogram start timestamps onto the evaluation
-            // timeline for rate and reset calculations. These payloads are milliseconds.
+        // Offset selectors move native histogram start timestamps onto the evaluation
+        // timeline for rate and reset calculations. These payloads are milliseconds.
+        if self.offset != 0 {
             let native_histogram_type = native_histogram_arrow_type();
             for column in &mut columns {
                 let Some((histograms, start_timestamp_index, start_timestamps)) = column
@@ -457,31 +455,26 @@ impl SeriesNormalizeStream {
                     histograms.nulls().cloned(),
                 ));
             }
+        }
 
-            RecordBatch::try_new(input.schema(), columns)?
-        };
+        let result_batch = RecordBatch::try_new(input.schema(), columns)?;
         if !self.filter_stale_markers {
             return Ok(result_batch);
         }
 
-        // Filter out Prometheus stale markers, building the row mask only once a stale
-        // marker is found.
-        let num_rows = result_batch.num_rows();
-        let mut stale_marker_filter: Option<Vec<bool>> = None;
+        // Filter out Prometheus stale markers.
+        let mut stale_marker_filter = vec![true; input.num_rows()];
         for column in result_batch.columns() {
             let Some(stale_sample_column) = prometheus_stale_sample_column(column.as_ref()) else {
                 continue;
             };
-            for i in 0..num_rows {
+            for (i, flag) in stale_marker_filter.iter_mut().enumerate() {
                 if is_prometheus_stale_sample(stale_sample_column, i) {
-                    stale_marker_filter.get_or_insert_with(|| vec![true; num_rows])[i] = false;
+                    *flag = false;
                 }
             }
         }
 
-        let Some(stale_marker_filter) = stale_marker_filter else {
-            return Ok(result_batch);
-        };
         let result =
             compute::filter_record_batch(&result_batch, &BooleanArray::from(stale_marker_filter))
                 .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
