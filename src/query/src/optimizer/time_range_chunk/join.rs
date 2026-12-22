@@ -945,7 +945,6 @@ impl ExecutionPlan for TimeRangeJoinChunkExec {
         let right_leaf = Arc::clone(&self.right_leaf);
         let segments = self.segments.clone();
         let segment_count = segments.len();
-        let elapsed_compute = MetricBuilder::new(&self.metrics).elapsed_compute(0);
         let segments_total = MetricBuilder::new(&self.metrics).global_counter("chunk_segments");
         let segments_released =
             MetricBuilder::new(&self.metrics).global_counter("chunk_segments_released");
@@ -998,14 +997,13 @@ impl ExecutionPlan for TimeRangeJoinChunkExec {
                 let memory_pool_after = context.memory_pool().reserved();
                 segments_released.add(1);
                 info!(
-                    "TimeRangeChunkExec join segment {}/{} span=[{}, {}) released streams_dropped=1 memory_pool_reserved={} output_rows={} elapsed_compute={}",
+                    "TimeRangeChunkExec join segment {}/{} span=[{}, {}) released streams_dropped=1 memory_pool_reserved={} output_rows={}",
                     segment + 1,
                     segment_count,
                     segment_spec.lo,
                     segment_spec.hi,
                     memory_pool_after,
-                    segment_output_rows,
-                    elapsed_compute.value()
+                    segment_output_rows
                 );
             }
         };
