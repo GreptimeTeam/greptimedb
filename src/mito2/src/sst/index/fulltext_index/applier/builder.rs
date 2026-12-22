@@ -35,10 +35,9 @@ use crate::sst::index::puffin_manager::PuffinManagerFactory;
 
 /// A request for fulltext index.
 ///
-/// It contains all the queries and terms for a column.
+/// It contains all the terms and patterns for a column.
 #[derive(Default, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FulltextRequest {
-    pub queries: Vec<FulltextQuery>,
     pub terms: Vec<FulltextTerm>,
     pub likes: Vec<FulltextLike>,
     pub regexes: Vec<FulltextRegex>,
@@ -48,12 +47,6 @@ pub struct FulltextRequest {
     /// and with `terms`/`likes`.
     pub or_groups: Vec<Vec<OrBranch>>,
 }
-
-/// A query to be matched in fulltext index.
-///
-/// `query` is the query to be matched, e.g. "+foo -bar" in `SELECT * FROM t WHERE matches(text, "+foo -bar")`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct FulltextQuery(pub String);
 
 /// A term to be matched in fulltext index.
 ///
@@ -318,12 +311,6 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         let Some((target, leaf)) = leaf else {
             return Ok(None);
         };
-        let Some(options) = fulltext_target_options(metadata, &target)? else {
-            return Ok(None);
-        };
-        if options.backend != FulltextBackend::Bloom {
-            return Ok(None);
-        }
         Ok(Some((target, OrBranch { leaves: vec![leaf] })))
     }
 
@@ -350,43 +337,13 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
                 }
             }
             Expr::ScalarFunction(func) => {
-                if let Some((target, query)) = Self::expr_to_query(metadata, func)? {
-                    requests.entry(target).or_default().queries.push(query);
-                } else if let Some((target, term)) = Self::expr_to_term(metadata, func)? {
+                if let Some((target, term)) = Self::expr_to_term(metadata, func)? {
                     requests.entry(target).or_default().terms.push(term);
                 }
             }
             _ => {}
         }
         Ok(())
-    }
-
-    fn expr_to_query(
-        metadata: &RegionMetadata,
-        f: &ScalarFunction,
-    ) -> Result<Option<(IndexTarget, FulltextQuery)>> {
-        if f.name() != "matches" {
-            return Ok(None);
-        }
-        if f.args.len() != 2 {
-            return Ok(None);
-        }
-
-        let Some(target) = Self::index_target_from_expr(metadata, &f.args[0])? else {
-            return Ok(None);
-        };
-
-        let Expr::Literal(
-            ScalarValue::Utf8(Some(query))
-            | ScalarValue::LargeUtf8(Some(query))
-            | ScalarValue::Utf8View(Some(query)),
-            _,
-        ) = &f.args[1]
-        else {
-            return Ok(None);
-        };
-
-        Ok(Some((target, FulltextQuery(query.clone()))))
     }
 
     fn expr_to_term(
@@ -404,6 +361,12 @@ impl<'a> FulltextIndexApplierBuilder<'a> {
         let Some(target) = Self::index_target_from_expr(metadata, expr)? else {
             return Ok(None);
         };
+        let Some(options) = fulltext_target_options(metadata, &target)? else {
+            return Ok(None);
+        };
+        if options.backend != FulltextBackend::Bloom {
+            return Ok(None);
+        }
 
         let Expr::Literal(
             ScalarValue::Utf8(Some(term))
@@ -599,14 +562,6 @@ mod tests {
             ScalarValue::Utf8View(Some("error timeout".into())),
         ] {
             let expr = json_expr("$.message", Some(ScalarValue::Utf8View(None)));
-            let query = ScalarFunction::new_udf(
-                matches_func(),
-                vec![expr.clone(), Expr::Literal(literal.clone(), None)],
-            );
-            assert_eq!(
-                FulltextIndexApplierBuilder::expr_to_query(&metadata, &query).unwrap(),
-                Some((target.clone(), FulltextQuery("error timeout".into())))
-            );
             for lowered in [false, true] {
                 let expr = if lowered {
                     lower().call(vec![expr.clone()])
@@ -823,7 +778,6 @@ mod tests {
                 ..Default::default()
             }),
         ] {
-            let enabled = options.as_ref().is_some_and(|options| options.enable);
             let bloom_enabled = options
                 .as_ref()
                 .is_some_and(|options| options.enable && options.backend == FulltextBackend::Bloom);
@@ -836,18 +790,20 @@ mod tests {
             }
             let column = datafusion_expr::col("text");
             let expressions = [
+                // `matches` reaches the index only after it is simplified into
+                // `matches_term` predicates.
                 (
                     matches_func().call(vec![column.clone(), "error".lit()]),
-                    enabled,
+                    false,
                 ),
                 (
                     matches_term_func().call(vec![column.clone(), "error".lit()]),
-                    enabled,
+                    bloom_enabled,
                 ),
                 (
                     matches_term_func()
                         .call(vec![lower().call(vec![column.clone()]), "error".lit()]),
-                    enabled,
+                    bloom_enabled,
                 ),
                 (column.like("%error timeout retry%".lit()), bloom_enabled),
             ];
@@ -857,89 +813,6 @@ mod tests {
                 assert_eq!(!requests.is_empty(), expected, "{expr}");
             }
         }
-    }
-
-    #[test]
-    fn test_expr_to_query_basic() {
-        let metadata = mock_metadata();
-        for literal in [
-            ScalarValue::Utf8(Some("foo".into())),
-            ScalarValue::LargeUtf8(Some("foo".into())),
-            ScalarValue::Utf8View(Some("foo".into())),
-        ] {
-            let func = ScalarFunction::new_udf(
-                matches_func(),
-                vec![datafusion_expr::col("text"), Expr::Literal(literal, None)],
-            );
-            assert_eq!(
-                FulltextIndexApplierBuilder::expr_to_query(&metadata, &func).unwrap(),
-                Some((IndexTarget::ColumnId(1), FulltextQuery("foo".into())))
-            );
-        }
-    }
-
-    #[test]
-    fn test_expr_to_query_wrong_num_args() {
-        let metadata = mock_metadata();
-
-        let func = ScalarFunction {
-            args: vec![Expr::Column(Column::from_name("text"))],
-            func: matches_func(),
-        };
-
-        assert!(
-            FulltextIndexApplierBuilder::expr_to_query(&metadata, &func)
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn test_expr_to_query_not_found_column() {
-        let metadata = mock_metadata();
-
-        let func = ScalarFunction {
-            args: vec![Expr::Column(Column::from_name("not_found")), "foo".lit()],
-            func: matches_func(),
-        };
-
-        assert!(
-            FulltextIndexApplierBuilder::expr_to_query(&metadata, &func)
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn test_expr_to_query_column_wrong_data_type() {
-        let metadata = mock_metadata();
-
-        let func = ScalarFunction {
-            args: vec![Expr::Column(Column::from_name("ts")), "foo".lit()],
-            func: matches_func(),
-        };
-
-        assert!(
-            FulltextIndexApplierBuilder::expr_to_query(&metadata, &func)
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn test_expr_to_query_pattern_not_string() {
-        let metadata = mock_metadata();
-
-        let func = ScalarFunction {
-            args: vec![Expr::Column(Column::from_name("text")), 42.lit()],
-            func: matches_func(),
-        };
-
-        assert!(
-            FulltextIndexApplierBuilder::expr_to_query(&metadata, &func)
-                .unwrap()
-                .is_none()
-        );
     }
 
     #[test]
@@ -1053,26 +926,6 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_requests() {
-        let metadata = mock_metadata();
-
-        // Create a matches expression
-        let matches_expr = Expr::ScalarFunction(ScalarFunction {
-            args: vec![Expr::Column(Column::from_name("text")), "foo".lit()],
-            func: matches_func(),
-        });
-
-        let mut requests = BTreeMap::new();
-        FulltextIndexApplierBuilder::extract_requests(&matches_expr, &metadata, &mut requests);
-
-        assert_eq!(requests.len(), 1);
-        let request = requests.get(&IndexTarget::ColumnId(1)).unwrap();
-        assert_eq!(request.queries.len(), 1);
-        assert_eq!(request.terms.len(), 0);
-        assert_eq!(request.queries[0], FulltextQuery("foo".to_string()));
-    }
-
-    #[test]
     fn test_expr_to_like() {
         let like = |negated, case_insensitive, escape_char, pattern: &str| Like {
             negated,
@@ -1151,7 +1004,7 @@ mod tests {
             enable: true,
             ..Default::default()
         }));
-        let ordinary = matches_func().call(vec![datafusion_expr::col("text"), "error".lit()]);
+        let ordinary = matches_term_func().call(vec![datafusion_expr::col("text"), "error".lit()]);
         let json = matches_term_func().call(vec![json_expr("$.message", None), "error".lit()]);
         let ordinary_target = IndexTarget::ColumnId(1);
         let json_target = IndexTarget::new_json_path(3, vec!["message".into()]).unwrap();
@@ -1203,7 +1056,6 @@ mod tests {
             },
         )]);
         for invalid in [
-            matches_func().call(vec![column.clone(), "error".lit()]),
             matches_term_func().call(vec![column.clone(), "error".lit()]),
             column.like("%error timeout%".lit()),
         ] {
@@ -1222,46 +1074,6 @@ mod tests {
                 requests.clear();
             }
         }
-    }
-
-    #[test]
-    fn test_extract_multiple_requests() {
-        let metadata = mock_metadata();
-
-        // Create a matches expression
-        let matches_expr = Expr::ScalarFunction(ScalarFunction {
-            args: vec![Expr::Column(Column::from_name("text")), "foo".lit()],
-            func: matches_func(),
-        });
-
-        // Create a matches_term expression
-        let matches_term_expr = Expr::ScalarFunction(ScalarFunction {
-            args: vec![Expr::Column(Column::from_name("text")), "bar".lit()],
-            func: matches_term_func(),
-        });
-
-        // Create a binary expression combining both
-        let binary_expr = Expr::BinaryExpr(BinaryExpr {
-            left: Box::new(matches_expr),
-            op: Operator::And,
-            right: Box::new(matches_term_expr),
-        });
-
-        let mut requests = BTreeMap::new();
-        FulltextIndexApplierBuilder::extract_requests(&binary_expr, &metadata, &mut requests);
-
-        assert_eq!(requests.len(), 1);
-        let request = requests.get(&IndexTarget::ColumnId(1)).unwrap();
-        assert_eq!(request.queries.len(), 1);
-        assert_eq!(request.terms.len(), 1);
-        assert_eq!(request.queries[0], FulltextQuery("foo".to_string()));
-        assert_eq!(
-            request.terms[0],
-            FulltextTerm {
-                col_lowered: false,
-                term: "bar".to_string(),
-            }
-        );
     }
 
     fn term(text: &str, col_lowered: bool) -> Expr {
