@@ -764,19 +764,25 @@ impl LeafRead {
                 request,
                 children: children.iter(),
             },
-            Self::Merge => LeafCursor::Merge(children.iter()),
+            Self::Merge => LeafCursor::Merge {
+                children,
+                pages: Default::default(),
+            },
         }
     }
 }
 
-/// Only queries can skip leaves. A merge consumes every leaf in order.
+/// Only cached reads can skip leaves. A merge consumes each window in order.
 enum LeafCursor<'a> {
     Root(Option<Arc<Page>>),
     Cached {
         request: &'a SeriesReadRequest,
         children: std::slice::Iter<'a, PageReference>,
     },
-    Merge(std::slice::Iter<'a, PageReference>),
+    Merge {
+        children: &'a [PageReference],
+        pages: std::vec::IntoIter<bytes::Bytes>,
+    },
 }
 
 impl LeafCursor<'_> {
@@ -787,29 +793,69 @@ impl LeafCursor<'_> {
         metrics: &mut ColumnarReadMetrics,
     ) -> Result<Option<Arc<Page>>> {
         let payload_end = part.area.bounds().end;
-        let child = match self {
-            Self::Root(page) => return Ok(page.take()),
+        match self {
+            Self::Root(page) => Ok(page.take()),
             Self::Cached { request, children } => {
-                children.find(|child| matches_range(child.first, child.last, request))
+                let Some(child) =
+                    children.find(|child| matches_range(child.first, child.last, request))
+                else {
+                    return Ok(None);
+                };
+                let _timer = metrics.timer("columnar_series_metadata_wall");
+                load_metadata_page(
+                    reader.cache.as_ref(),
+                    &part.reader,
+                    part.object.clone(),
+                    child,
+                    1,
+                    payload_end,
+                    &reader.manifest,
+                )
+                .await
+                .map(Some)
             }
-            Self::Merge(children) => children.next(),
-        };
-        let Some(child) = child else {
-            return Ok(None);
-        };
-        let _timer = metrics.timer("columnar_series_metadata_wall");
-        load_metadata_page(
-            reader.cache.as_ref(),
-            &part.reader,
-            part.object.clone(),
-            child,
-            1,
-            payload_end,
-            &reader.manifest,
-        )
-        .await
-        .map(Some)
+            Self::Merge { children, pages } => {
+                let Some((child, rest)) = children.split_first() else {
+                    return Ok(None);
+                };
+                let _timer = metrics.timer("columnar_series_metadata_wall");
+                check_metadata_encoding(child)?;
+                if pages.len() == 0 {
+                    *pages = fetch_leaf_pages(&part.reader, child, rest)
+                        .await?
+                        .into_iter();
+                }
+                let page = pages
+                    .next()
+                    .ok_or_else(|| invalid("missing series metadata leaf"))?;
+                *children = rest;
+                decode_metadata_page(child, &page, 1, payload_end, &reader.manifest)
+                    .map(Arc::new)
+                    .map(Some)
+            }
+        }
     }
+}
+
+/// Maximum span of a merge batch. A leaf larger than the window is fetched alone.
+pub(crate) const MERGE_LEAF_READ_WINDOW: u64 = 2 * 1024 * 1024;
+
+async fn fetch_leaf_pages(
+    reader: &ObjectReader,
+    first: &PageReference,
+    rest: &[PageReference],
+) -> Result<Vec<bytes::Bytes>> {
+    let start = first.payload.offset;
+    let mut ranges = Vec::new();
+    ranges.push(start..first.payload.end()?);
+    for child in rest {
+        let end = child.payload.end()?;
+        if end - start > MERGE_LEAF_READ_WINDOW {
+            break;
+        }
+        ranges.push(child.payload.offset..end);
+    }
+    reader.fetch(ranges).await.context(OpenDalSnafu)
 }
 
 fn matches_range(first: MetricSeriesId, last: MetricSeriesId, request: &SeriesReadRequest) -> bool {
