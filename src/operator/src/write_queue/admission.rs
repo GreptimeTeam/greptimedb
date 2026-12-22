@@ -126,8 +126,9 @@ pub(crate) struct Admission {
 ///
 /// Dropping this value publishes [`FinalSettlement::ReplayNotSent`]
 /// unconditionally unless [`Self::settle`] already published the owner's
-/// outcome; both paths cannot publish. The fallback runs only after the record,
-/// its charge and the retained-request handle have been released, because
+/// outcome; the explicit-settlement and drop-fallback paths cannot both
+/// publish. The fallback runs only after the record, its charge and the
+/// retained-request handle have been released, because
 /// [`CompletionOwner`] is declared after those fields and Rust drops fields in
 /// declaration order. The completion observer is declared after the owner and
 /// is dropped afterward.
@@ -462,12 +463,12 @@ impl Admission {
             .map_err(|_| AdmissionError::InvalidRecord)?;
         let retained_request = Arc::new(retained_request);
 
+        state.next_entry_id = entry_id.checked_add(1);
+
         #[cfg(test)]
         if let Some(hook) = &self.inner.admit_hook {
             hook();
         }
-
-        state.next_entry_id = entry_id.checked_add(1);
 
         Ok(AdmittedRecord {
             record,
@@ -969,8 +970,7 @@ mod tests {
         };
         admit_entered_rx.recv().unwrap();
         // Admission is paused inside its state-lock critical section, after
-        // validation, reservation and ownership transfer, before committing
-        // the entry id.
+        // validation, reservation, ownership transfer and the entry-id commit.
         let paused_bytes = budget.retained_bytes();
         let paused_records = budget.retained_records();
 
@@ -1026,18 +1026,26 @@ mod tests {
                 let barrier = Arc::clone(&barrier);
                 thread::spawn(move || {
                     barrier.wait();
-                    admission.admit(record(10)).ok()
+                    admission.admit(record(10))
                 })
             })
             .collect();
-        let mut admitted: Vec<AdmittedRecord> = threads
-            .into_iter()
-            .filter_map(|thread| thread.join().unwrap())
-            .collect();
+        let mut admitted = Vec::new();
+        let mut rejected = 0;
+        for result in threads.into_iter().map(|thread| thread.join().unwrap()) {
+            match result {
+                Ok(record) => admitted.push(record),
+                Err(AdmissionError::Budget(
+                    RejectReason::FullBytes | RejectReason::FullRecords,
+                )) => rejected += 1,
+                Err(error) => panic!("unexpected admission rejection: {error:?}"),
+            }
+        }
 
-        // Exactly two records fit the byte and slot budget, and no rejected
-        // call left a partial charge behind.
+        // Exactly two records fit the byte and slot budget, and the remaining
+        // candidates were rejected for capacity rather than another error.
         assert_eq!(admitted.len(), 2);
+        assert_eq!(rejected, 6);
         assert_eq!(budget.retained_bytes(), per_record * 2);
         assert_eq!(budget.retained_records(), 2);
 

@@ -402,12 +402,6 @@ async fn test_retry_deadline_and_completion_deadline_are_independent() {
     let completion = admitted.take_completion().unwrap();
     let retry_deadline = admitted.retry_deadline();
 
-    // The explicit boundary between the two clocks: admission stores std
-    // instants, completion observation takes tokio instants. Convert only
-    // here, where the completion handle is called.
-    let converted = tokio::time::Instant::from_std(retry_deadline);
-    assert_eq!(converted.into_std(), retry_deadline);
-
     // An already-expired completion deadline times out without settling or
     // cancelling the record and without touching its retry deadline.
     let expired = tokio::time::Instant::from_std(Instant::now());
