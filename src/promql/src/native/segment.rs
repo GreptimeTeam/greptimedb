@@ -45,7 +45,7 @@ use crate::native::plan::isolated_candidate_ranking;
 use crate::native::plan::native_tree_supported;
 use crate::native::plan::{
     BoundInput, InstantValue, METRIC_NAME, MapOp, NativeExpr, NativeNode, NativeTree, NativeType,
-    map_writes_only_fresh_ordinary_labels, pointwise_input, reads_across_series,
+    map_writes_only_fresh_ordinary_labels, pointwise_input, reads_across_series, samples_side,
 };
 
 /// The planner's output tag columns for a node, given each source's tag columns.
@@ -171,19 +171,11 @@ fn chain_child_mut(node: &mut NativeNode) -> &mut NativeNode {
         | NativeExpr::Map { input, .. }
         | NativeExpr::Timestamp { input }
         | NativeExpr::ParameterizedMap { input, .. } => input,
-        NativeExpr::Binary { left, right, .. } => {
-            if matches!(&left.output, NativeType::Samples(_))
-                && matches!(&right.output, NativeType::Scalar(_))
-            {
-                left
-            } else if matches!(&right.output, NativeType::Samples(_))
-                && matches!(&left.output, NativeType::Scalar(_))
-            {
-                right
-            } else {
-                panic!("a placed boundary lies on the per-series chain");
-            }
-        }
+        NativeExpr::Binary { left, right, .. } => match samples_side(&left.output, &right.output) {
+            Some(0) => left,
+            Some(1) => right,
+            _ => panic!("a placed boundary lies on the per-series chain"),
+        },
         _ => panic!("a placed boundary lies on the per-series chain"),
     }
 }
