@@ -92,7 +92,7 @@ use servers_api::error::{self as server_error, AuthSnafu, ExecuteQuerySnafu};
 use servers_api::interceptor::{
     PromQueryInterceptor, PromQueryInterceptorRef, SqlQueryInterceptor, SqlQueryInterceptorRef,
 };
-use servers_api::prometheus;
+use servers_api::prometheus::MAX_METRICS_NUM;
 use servers_api::prometheus_handler::{
     MetadataPurpose, MetadataQueryResult, MetadataQueryTime, MetadataSelector, ParsedPromQuery,
     PrometheusHandler, resolve_schema_from_matchers,
@@ -2227,7 +2227,7 @@ impl PrometheusHandler for Instance {
         schema: &str,
         ctx: &QueryContextRef,
     ) -> server_error::Result<Vec<String>> {
-        self.handle_query_metric_names(matchers, schema, ctx, Some(prometheus::MAX_METRICS_NUM))
+        self.handle_query_metric_names(matchers, schema, ctx, Some(MAX_METRICS_NUM))
             .await
             .map_err(BoxedError::new)
             .context(ExecuteQuerySnafu)
