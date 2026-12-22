@@ -291,6 +291,7 @@ pub(crate) fn spawn_series_index_tasks(
             max_remote_merges,
             resources,
             failed_merge: HashMap::new(),
+            planned: HashMap::new(),
             suppressed: HashMap::new(),
             ready: VecDeque::new(),
             ready_triggers: HashMap::new(),
@@ -337,6 +338,7 @@ struct SeriesIndexTask {
     max_remote_merges: usize,
     resources: Arc<SeriesTaskResources>,
     failed_merge: HashMap<RegionId, FailedMerge>,
+    planned: HashMap<RegionId, PlannedMerges>,
     suppressed: HashMap<RegionId, Weak<MitoRegion>>,
     ready: VecDeque<RegionId>,
     ready_triggers: HashMap<RegionId, MaintenanceTrigger>,
@@ -388,7 +390,38 @@ fn pick_expired_indexes<'a>(
         .collect()
 }
 
-/// Picks the lowest-ranked mergeable window, wrapping around after a failed rank.
+type IndexGroup = (MergeRank, [FileHandle; MERGE_FAN_IN]);
+
+/// Candidates are hints, never reservations. Only retain the chosen inputs,
+/// not the full version or the sorted list of all files in the region.
+#[derive(Default)]
+struct PlannedMerges {
+    metadata: Weak<store_api::metadata::RegionMetadata>,
+    groups: VecDeque<IndexGroup>,
+}
+
+impl PlannedMerges {
+    fn pop_current(
+        &mut self,
+        files: &HashMap<FileId, FileHandle>,
+        reserved: &HashSet<FileId>,
+    ) -> Option<IndexGroup> {
+        let group = self.groups.pop_front()?;
+        if group.1.iter().all(|input| {
+            let id = &input.meta_ref().file_id;
+            !reserved.contains(id)
+                && files
+                    .get(id)
+                    .is_some_and(|live| std::ptr::eq(live.meta_ref(), input.meta_ref()))
+        }) {
+            return Some(group);
+        }
+        self.groups.clear();
+        None
+    }
+}
+
+#[cfg(test)]
 /// `partition_expr` is the region's current partition expression as JSON.
 /// Current indexed files must share index coverage; inherited and unindexed
 /// files form a separate group.
@@ -396,14 +429,58 @@ fn pick_index_merge<'a>(
     files: impl Iterator<Item = &'a FileHandle>,
     partition_expr: Option<&str>,
     after: Option<MergeRank>,
-) -> Result<Option<(MergeRank, [FileHandle; MERGE_FAN_IN])>> {
+) -> Result<Option<IndexGroup>> {
+    Ok(pick_index_merges(files, partition_expr, after, 1)?.pop_front())
+}
+
+/// Pick exactly as if each preceding group were already reserved. Removing
+/// inputs preserves the bucket/size/id ordering, including across size ties.
+fn pick_index_merges<'a>(
+    files: impl Iterator<Item = &'a FileHandle>,
+    partition_expr: Option<&str>,
+    after: Option<MergeRank>,
+    limit: usize,
+) -> Result<VecDeque<IndexGroup>> {
     let mut files = files
         .filter_map(|file| index_bucket(file).map(|bucket| (bucket, file)))
         .collect::<Vec<_>>();
     files.sort_unstable_by_key(|(bucket, file)| (*bucket, file.size(), file.meta_ref().file_id));
+    let mut groups = VecDeque::new();
+    let mut start = 0;
+    while groups.len() < limit {
+        let Some((rank, inputs)) = pick_sorted(&files[start..], partition_expr, after)? else {
+            break;
+        };
+        if after.is_some() || groups.len() + 1 == limit {
+            groups.push_back((rank, inputs));
+            break;
+        }
+        if files[start..]
+            .iter()
+            .zip(&inputs)
+            .all(|((_, f), input)| f.meta_ref().file_id == input.meta_ref().file_id)
+        {
+            start += inputs.len();
+        } else {
+            // A balanced or coverage-compatible group may skip smaller files.
+            let used: HashSet<_> = inputs.iter().map(|f| f.meta_ref().file_id).collect();
+            files.retain(|(_, f)| !used.contains(&f.meta_ref().file_id));
+        }
+        groups.push_back((rank, inputs));
+    }
+    Ok(groups)
+}
+
+/// Picks the lowest-ranked mergeable window, wrapping around after a failed rank.
+/// Input is sorted by bucket, size and file ID.
+fn pick_sorted(
+    files: &[(i64, &FileHandle)],
+    partition_expr: Option<&str>,
+    after: Option<MergeRank>,
+) -> Result<Option<IndexGroup>> {
     // Retries need all groups, including those interleaved in size order.
     if after.is_none() {
-        let Some((rank, inputs)) = pick_group(&files, None) else {
+        let Some((rank, inputs)) = pick_group(files, None) else {
             return Ok(None);
         };
         let first = inputs[0].meta_ref();
@@ -422,7 +499,7 @@ fn pick_index_merge<'a>(
     // Each group retains the original bucket, size and file ID order.
     let expected_partition_expr = crate::region::parse_partition_expr(partition_expr)?;
     let mut groups = BTreeMap::new();
-    for (bucket, file) in files {
+    for &(bucket, file) in files {
         let meta = file.meta_ref();
         let coverage = (meta.exists_index()
             && meta.partition_expr.as_deref() == expected_partition_expr.as_ref())
@@ -443,25 +520,29 @@ fn pick_group<'a>(
     files: &[(i64, &'a FileHandle)],
     after: Option<MergeRank>,
 ) -> Option<(MergeRank, [&'a FileHandle; MERGE_FAN_IN])> {
-    files
-        .windows(MERGE_FAN_IN)
-        .filter_map(|inputs| {
-            let (bucket, largest) = inputs.last()?;
-            if inputs[0].0 != *bucket {
-                return None;
-            }
-            let total_bytes = inputs.iter().map(|(_, file)| u128::from(file.size())).sum();
-            if !crate::compaction::bytes_balanced(u128::from(largest.size()), total_bytes) {
-                return None;
-            }
-            let rank = MergeRank {
-                total_bytes,
-                file_ids: std::array::from_fn(|i| inputs[i].1.meta_ref().file_id),
-            };
-            Some((rank, inputs))
-        })
-        .min_by_key(|(rank, _)| (after.is_some_and(|last| *rank <= last), *rank))
-        .map(|(rank, inputs)| (rank, std::array::from_fn(|i| inputs[i].1)))
+    let mut candidates = files.windows(MERGE_FAN_IN).filter_map(|inputs| {
+        let (bucket, largest) = inputs.last()?;
+        if inputs[0].0 != *bucket {
+            return None;
+        }
+        let total_bytes = inputs.iter().map(|(_, file)| u128::from(file.size())).sum();
+        if !crate::compaction::bytes_balanced(u128::from(largest.size()), total_bytes) {
+            return None;
+        }
+        let rank = MergeRank {
+            total_bytes,
+            file_ids: std::array::from_fn(|i| inputs[i].1.meta_ref().file_id),
+        };
+        Some((rank, inputs))
+    });
+    // Within one bucket the sorted sizes make each window sum nondecreasing.
+    // With equal sums every file in the slide has the same size, so IDs break ties.
+    let best = if after.is_none() && files.first().map(|f| f.0) == files.last().map(|f| f.0) {
+        candidates.next()
+    } else {
+        candidates.min_by_key(|(rank, _)| (after.is_some_and(|last| *rank <= last), *rank))
+    };
+    best.map(|(rank, inputs)| (rank, std::array::from_fn(|i| inputs[i].1)))
 }
 
 struct SelectedMerge {
@@ -570,6 +651,8 @@ fn select_merge(
     trigger: MaintenanceTrigger,
     after: Option<MergeRank>,
     reserved: &HashSet<FileId>,
+    planned: &mut PlannedMerges,
+    limit: usize,
 ) -> Result<Option<SelectedMerge>> {
     let version = region.version();
     let ssts = version.ssts.clone();
@@ -580,14 +663,26 @@ fn select_merge(
     drop(version);
     let region_id = region.region_id;
     let files = ssts.series_indexes();
-    let picked = if files.len() >= MERGE_FAN_IN {
-        pick_index_merge(
+    let single = trigger == MaintenanceTrigger::Manual
+        || after.is_some()
+        || !options.compaction_override
+        || !options.compaction.remote_compaction();
+    if single || planned.metadata.as_ptr() != Arc::as_ptr(&metadata) {
+        planned.groups.clear();
+    }
+    let picked = if let Some(group) = planned.pop_current(files, reserved) {
+        Some(group)
+    } else if files.len() >= MERGE_FAN_IN {
+        planned.metadata = Arc::downgrade(&metadata);
+        planned.groups = pick_index_merges(
             files
                 .values()
                 .filter(|file| !reserved.contains(&file.meta_ref().file_id)),
             metadata.partition_expr.as_deref(),
             after,
-        )?
+            if single { 1 } else { limit },
+        )?;
+        planned.groups.pop_front()
     } else {
         None
     };
@@ -787,6 +882,7 @@ impl SeriesIndexTask {
             };
             let Some(region) = self.resources.regions.get_region(region_id) else {
                 self.failed_merge.remove(&region_id);
+                self.planned.remove(&region_id);
                 self.fail_pending_manual(region_id, RegionNotFoundSnafu { region_id }.build());
                 continue;
             };
@@ -834,7 +930,16 @@ impl SeriesIndexTask {
                 },
             };
             let after = self.take_failed_merge(&region);
-            let selected = match select_merge(&self.resources, &region, trigger, after, &reserved) {
+            let active = self.active_by_region.get(&region_id).map_or(0, Vec::len);
+            let selected = match select_merge(
+                &self.resources,
+                &region,
+                trigger,
+                after,
+                &reserved,
+                self.planned.entry(region_id).or_default(),
+                self.max_remote_merges.saturating_sub(active).max(1),
+            ) {
                 Ok(Some(selected)) => selected,
                 Ok(None) => {
                     drop(dispatch_permit);
@@ -844,6 +949,7 @@ impl SeriesIndexTask {
                 }
                 Err(error) => {
                     drop(dispatch_permit);
+                    self.planned.remove(&region_id);
                     warn!(error; "Failed to compact series indexes in region {region_id}");
                     self.fail_pending_manual(region_id, error);
                     continue;
@@ -858,6 +964,9 @@ impl SeriesIndexTask {
                     .plugins
                     .get::<RemoteJobSchedulerRef>()
                     .is_some_and(|scheduler| scheduler.series_index_merger().is_some());
+            if !parallel {
+                self.planned.remove(&region_id);
+            }
             if !reserved.is_empty() && !parallel {
                 continue;
             }
@@ -1113,6 +1222,7 @@ impl SeriesIndexTask {
                 self.resources.state.wake(region_id);
             }
             OutcomeKind::Failed => {
+                self.planned.remove(&region_id);
                 if current_same {
                     let origin = record.origin.clone();
                     if let Some(rank) = record.rank {
@@ -1274,6 +1384,7 @@ impl SeriesIndexTask {
                 .is_some_and(|(origin, current)| Arc::ptr_eq(&origin, &current))
         });
         self.suppressed.clear();
+        self.planned.clear();
         for region in self.resources.regions.list_regions() {
             if !self.resources.state.is_running() {
                 break;
@@ -1950,6 +2061,7 @@ mod tests {
             max_remote_merges: 8,
             resources,
             failed_merge: HashMap::new(),
+            planned: HashMap::new(),
             suppressed: HashMap::new(),
             ready: VecDeque::new(),
             ready_triggers: HashMap::new(),
@@ -2053,6 +2165,74 @@ mod tests {
             ..Default::default()
         };
         FileHandle::new(meta, crate::test_util::new_noop_file_purger())
+    }
+
+    #[test]
+    fn test_many_series_groups_match_repeated_picks() {
+        for mixed in [false, true] {
+            let files: Vec<_> = (1..=117u8)
+                .rev()
+                .map(|id| {
+                    let start = if mixed && id % 3 == 0 { 864000 } else { 0 };
+                    let mut meta = timed_file(id, start, start + 1).meta_ref().clone();
+                    meta.file_size = 1024 * (1 + u64::from(id % 7));
+                    FileHandle::new(meta, crate::test_util::new_noop_file_purger())
+                })
+                .collect();
+            let mut reserved = HashSet::from([files[0].meta_ref().file_id]);
+            let groups = pick_index_merges(
+                files
+                    .iter()
+                    .filter(|f| !reserved.contains(&f.meta_ref().file_id)),
+                None,
+                None,
+                5,
+            )
+            .unwrap();
+            assert_eq!(groups.len(), 5);
+            for (rank, inputs) in groups {
+                let (expected, single) = pick_index_merge(
+                    files
+                        .iter()
+                        .filter(|f| !reserved.contains(&f.meta_ref().file_id)),
+                    None,
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+                assert!(rank == expected);
+                assert_eq!(inputs.len(), single.len());
+                for (f, other) in inputs.iter().zip(single) {
+                    assert_eq!(f.meta_ref().file_id, other.meta_ref().file_id);
+                    assert!(reserved.insert(f.meta_ref().file_id));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_planned_series_group_rechecks_files() {
+        let mut files: HashMap<_, _> = (1..=64)
+            .map(|id| timed_file(id, 1, 2))
+            .map(|f| (f.meta_ref().file_id, f))
+            .collect();
+        let groups = pick_index_merges(files.values(), None, None, 4).unwrap();
+        assert_eq!(groups.len(), 4);
+        let id = groups[0].1[0].meta_ref().file_id;
+        let mut planned = PlannedMerges {
+            groups: groups.clone(),
+            ..Default::default()
+        };
+        assert!(planned.pop_current(&files, &HashSet::from([id])).is_none());
+        assert!(planned.groups.is_empty());
+        planned.groups = groups.clone();
+        assert!(planned.pop_current(&files, &HashSet::new()).is_some());
+        files.remove(&id);
+        planned.groups = groups.clone();
+        assert!(planned.pop_current(&files, &HashSet::new()).is_none());
+        files.insert(id, timed_file(1, 1, 2));
+        planned.groups = groups;
+        assert!(planned.pop_current(&files, &HashSet::new()).is_none());
     }
 
     #[test]
