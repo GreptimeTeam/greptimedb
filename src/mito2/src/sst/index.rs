@@ -207,7 +207,7 @@ impl CompletedEntry {
     }
 }
 
-/// Completed indexes and skipped JSON paths published together for one SST.
+/// Completed indexes and skipped targets published together for one SST.
 /// A rebuild that only records skips produces no Puffin file.
 #[derive(Debug, Clone, Default)]
 pub struct IndexOutput {
@@ -217,7 +217,8 @@ pub struct IndexOutput {
     pub version: u64,
     /// Successfully written column indexes.
     pub entries: Vec<CompletedEntry>,
-    /// Configured JSON path indexes unsupported by this SST during rebuild.
+    /// Configured indexes this SST does not have: JSON paths it does not support,
+    /// and whole-column native full-text targets over the native index limits.
     pub json_path_index_skips: Vec<JsonPathIndexSkip>,
 }
 
@@ -1301,9 +1302,9 @@ impl IndexBuildTask {
         if output.file_size == 0 {
             return Ok(ControlFlow::Break(self.aborted("No index was created")));
         }
-        // Creators only report built indexes. Publish this rebuild's skips alongside them
-        // so the manifest replaces both parts of the previous generation together.
-        output.json_path_index_skips = json_path_index_skips;
+        // Publish this rebuild's skips alongside the built indexes so the manifest
+        // replaces both parts of the previous generation together.
+        output.json_path_index_skips.extend(json_path_index_skips);
         Ok(ControlFlow::Continue((indexer, output)))
     }
 
