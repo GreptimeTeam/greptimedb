@@ -154,12 +154,15 @@ pub struct SeriesScan {
 
 impl SeriesScan {
     /// Creates a new [SeriesScan].
-    pub(crate) fn new(input: ScanInput) -> Self {
+    pub(crate) fn new(mut input: ScanInput) -> Self {
         let mode = if input.requires_narthex_preparation() {
             SeriesScanMode::Prepared
         } else {
             SeriesScanMode::Legacy
         };
+        if Self::is_range_cache_capable_legacy(mode, &input) && !input.memtables.is_empty() {
+            input.predicate.preserve_memtable_predicate();
+        }
         let mut properties = input.scanner_properties();
         let stream_ctx = Arc::new(StreamContext::seq_scan_ctx(input));
         properties.partitions = vec![stream_ctx.partition_ranges()];
@@ -181,6 +184,12 @@ impl SeriesScan {
             #[cfg(test)]
             preflight_runs: AtomicUsize::new(0),
         }
+    }
+
+    fn is_range_cache_capable_legacy(mode: SeriesScanMode, input: &ScanInput) -> bool {
+        matches!(mode, SeriesScanMode::Legacy)
+            && input.cache_strategy.has_range_result_cache()
+            && input.scan_fingerprint().is_some()
     }
 
     /// Pauses the next legacy series range loader after static cache admission.
@@ -995,15 +1004,10 @@ impl RegionScanner for SeriesScan {
         self.prepared = Arc::new(prepared::Preparation::default());
         self.clear_preflight_cache();
         // A filter accepted by the previous execution must not prune the next one, and
-        // reused memtable ranges must not keep it either. A cache-capable legacy scan
-        // retires the old group even before admission so a detached loader cannot admit
-        // a static key after the reset.
-        let retire = matches!(self.mode, SeriesScanMode::Legacy)
-            && self
-                .stream_ctx
-                .input
-                .cache_strategy
-                .has_range_result_cache();
+        // reused memtable ranges must not keep it either. A cache-capable legacy scan with
+        // a cache fingerprint retires the old group even before admission so a detached
+        // loader cannot admit a static key after the reset.
+        let retire = Self::is_range_cache_capable_legacy(self.mode, &self.stream_ctx.input);
         if let Some(predicate) = self
             .stream_ctx
             .input

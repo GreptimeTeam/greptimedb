@@ -3023,6 +3023,8 @@ pub struct PredicateGroup {
     region_partition_expr: Option<PartitionExpr>,
     /// Serializes cache admission against dynamic-filter installation.
     dynamic_install_state: Arc<Mutex<DynamicInstallState>>,
+    /// Captured predicate shared with reused memtable ranges; never read by SST pruners.
+    memtable_predicate: Option<Predicate>,
 }
 
 impl PredicateGroup {
@@ -3087,6 +3089,7 @@ impl PredicateGroup {
             predicate_without_region,
             region_partition_expr,
             dynamic_install_state: Arc::new(Mutex::new(DynamicInstallState::Open)),
+            memtable_predicate: None,
         })
     }
 
@@ -3113,6 +3116,35 @@ impl PredicateGroup {
         }
     }
 
+    /// Keeps the original all-predicate live for captured memtable ranges while
+    /// giving SST pruning an independent predicate handle with the same filters.
+    pub(crate) fn preserve_memtable_predicate(&mut self) {
+        let memtable_predicate = self.predicate_all.clone();
+        let dyn_filters = memtable_predicate.dyn_filters();
+        self.predicate_all = Predicate::with_dyn_filters(
+            memtable_predicate.exprs().to_vec(),
+            dyn_filters.as_ref().clone(),
+        );
+        self.memtable_predicate = Some(memtable_predicate);
+    }
+
+    fn add_dyn_filter_handles(&self, dyn_filters: Vec<Arc<DynamicFilterPhysicalExpr>>) {
+        self.predicate_all.add_dyn_filters(dyn_filters.clone());
+        self.predicate_without_region
+            .add_dyn_filters(dyn_filters.clone());
+        if let Some(memtable_predicate) = &self.memtable_predicate {
+            memtable_predicate.add_dyn_filters(dyn_filters);
+        }
+    }
+
+    fn clear_dyn_filter_handles(&self) {
+        self.predicate_all.clear_dyn_filters();
+        self.predicate_without_region.clear_dyn_filters();
+        if let Some(memtable_predicate) = &self.memtable_predicate {
+            memtable_predicate.clear_dyn_filters();
+        }
+    }
+
     /// Install atomically with static range-cache admission. A rejected filter remains
     /// the responsibility of the residual filter above the scan.
     pub(crate) fn add_dyn_filters(&self, dyn_filters: Vec<Arc<DynamicFilterPhysicalExpr>>) -> bool {
@@ -3131,8 +3163,7 @@ impl PredicateGroup {
             }
             return false;
         }
-        self.predicate_all.add_dyn_filters(dyn_filters.clone());
-        self.predicate_without_region.add_dyn_filters(dyn_filters);
+        self.add_dyn_filter_handles(dyn_filters);
         true
     }
 
@@ -3157,7 +3188,8 @@ impl PredicateGroup {
     /// Clears dynamic filters for reused memtable ranges. Returns a fresh execution
     /// predicate and retires the old group when `retire` is set or the previous execution
     /// may have admitted a static range-cache key, so detached loaders can never admit
-    /// one or see the next execution's filters.
+    /// one or see the next execution's filters. The fresh group keeps publishing to the
+    /// same captured memtable predicate so reused ranges keep live pruning.
     pub(crate) fn reset_series_execution(&self, retire: bool) -> Option<Self> {
         let mut state = self.dynamic_install_state.lock().unwrap();
         let isolate = retire
@@ -3165,8 +3197,7 @@ impl PredicateGroup {
                 *state,
                 DynamicInstallState::CacheClosed | DynamicInstallState::Retired
             );
-        self.predicate_all.clear_dyn_filters();
-        self.predicate_without_region.clear_dyn_filters();
+        self.clear_dyn_filter_handles();
         if !isolate {
             return None;
         }
@@ -3179,14 +3210,14 @@ impl PredicateGroup {
             ),
             region_partition_expr: self.region_partition_expr.clone(),
             dynamic_install_state: Arc::new(Mutex::new(DynamicInstallState::Open)),
+            memtable_predicate: self.memtable_predicate.clone(),
         })
     }
 
     /// Reset a sequential or unordered execution after its streams have been dropped.
     pub(crate) fn clear_dyn_filters(&self) {
         let mut state = self.dynamic_install_state.lock().unwrap();
-        self.predicate_all.clear_dyn_filters();
-        self.predicate_without_region.clear_dyn_filters();
+        self.clear_dyn_filter_handles();
         if *state == DynamicInstallState::CacheClosed {
             *state = DynamicInstallState::Open;
         }

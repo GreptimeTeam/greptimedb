@@ -5941,104 +5941,172 @@ async fn test_dynamic_index_reset_pruner_wiring() {
     }
 }
 
-/// A dynamic reset retires the old group and clears filters shared by reused memtable
-/// ranges, so the next static execution still reads mixed SST and memtable rows.
+/// A dynamic reset clears filters shared by reused memtable ranges. A mixed execution
+/// still reads its static SST and memtable rows, then a disjoint hint prunes the captured
+/// memtable parts; a memtable-only scan takes the same path without retirement.
 #[tokio::test]
 async fn test_series_scan_dynamic_reset_clears_reused_memtable_predicate() {
-    let mut env = TestEnv::with_prefix("test_series_scan_dynamic_reset_memtable").await;
-    let engine = env
-        .create_engine(MitoConfig {
-            default_flat_format: true,
-            ..Default::default()
+    for memtable_only in [false, true] {
+        let mut env = TestEnv::with_prefix(if memtable_only {
+            "test_series_scan_dynamic_reset_memtable_only"
+        } else {
+            "test_series_scan_dynamic_reset_memtable"
         })
         .await;
-    let region_id = RegionId::new(1, 2);
-    let request = CreateRequestBuilder::new().build();
-    let schema = test_util::rows_schema(&request);
-    engine
-        .handle_request(region_id, RegionRequest::Create(request))
-        .await
-        .unwrap();
-    test_util::put_rows(
-        &engine,
-        region_id,
-        Rows {
-            schema: schema.clone(),
-            rows: test_util::build_rows(0, 3),
-        },
-    )
-    .await;
-    test_util::flush_region(&engine, region_id, None).await;
-    test_util::put_rows(
-        &engine,
-        region_id,
-        Rows {
-            schema,
-            rows: test_util::build_rows(3, 6),
-        },
-    )
-    .await;
-
-    let scanner = engine
-        .scanner(
-            region_id,
-            ScanRequest {
-                filters: vec![col("tag_0").gt_eq(lit("0"))],
-                distribution: Some(TimeSeriesDistribution::PerSeries),
+        let engine = env
+            .create_engine(MitoConfig {
+                default_flat_format: true,
                 ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let Scanner::Series(mut scanner) = scanner else {
-        panic!("expected series scan");
-    };
-    assert_eq!("legacy", scanner.mode());
-    let old_group = scanner.input().predicate_group().clone();
-    let tag = Arc::new(Column::new("tag_0", 0));
-    let dynamic = Arc::new(DynamicFilterPhysicalExpr::new(
-        vec![tag.clone()],
-        physical_lit(true),
-    ));
-    assert_eq!(
-        vec![true],
-        scanner.add_dyn_filter_to_predicate(vec![dynamic.clone()])
-    );
-    dynamic
-        .update(Arc::new(BinaryExpr::new(
-            tag.clone(),
-            Operator::Eq,
-            physical_lit("9"),
-        )))
-        .unwrap();
+            })
+            .await;
+        let region_id = RegionId::new(1, u32::from(memtable_only) + 2);
+        let request = CreateRequestBuilder::new()
+            .insert_option("memtable.type", "bulk")
+            .insert_option("memtable.bulk.merge_threshold", "16")
+            .insert_option("memtable.bulk.encode_bytes_threshold", "1")
+            .build();
+        let schema = test_util::rows_schema(&request);
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        if !memtable_only {
+            test_util::put_rows(
+                &engine,
+                region_id,
+                Rows {
+                    schema: schema.clone(),
+                    rows: test_util::build_rows(0, 3),
+                },
+            )
+            .await;
+            test_util::flush_region(&engine, region_id, None).await;
+        }
+        for i in (if memtable_only { 0 } else { 3 })..6 {
+            test_util::put_rows(
+                &engine,
+                region_id,
+                Rows {
+                    schema: schema.clone(),
+                    rows: test_util::build_rows(i, i + 1),
+                },
+            )
+            .await;
+        }
 
-    scanner.reset_state();
-    assert!(
-        old_group.predicate().unwrap().dyn_filters().is_empty(),
-        "reused memtable ranges must not retain the previous dynamic filter"
-    );
-    assert!(
-        !old_group.close_dynamic_install_for_cache(),
-        "the retired group must not admit a static range-cache key"
-    );
+        let scanner = engine
+            .scanner(
+                region_id,
+                ScanRequest {
+                    filters: vec![col("tag_0").gt_eq(lit("0"))],
+                    distribution: Some(TimeSeriesDistribution::PerSeries),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let Scanner::Series(mut scanner) = scanner else {
+            panic!("expected series scan");
+        };
+        assert_eq!("legacy", scanner.mode());
+        assert_eq!(memtable_only, scanner.input().files.is_empty());
+        assert!(!scanner.input().memtables.is_empty());
+        assert_eq!(!memtable_only, scanner.input().scan_fingerprint().is_some());
+        let old_group = scanner.input().predicate_group().clone();
+        let tag = Arc::new(Column::new("tag_0", 0));
+        let field = Arc::new(Column::new("field_0", 1));
+        let first = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![tag.clone()],
+            physical_lit(true),
+        ));
+        assert_eq!(
+            vec![true],
+            scanner.add_dyn_filter_to_predicate(vec![first.clone()])
+        );
+        first
+            .update(Arc::new(BinaryExpr::new(
+                tag.clone(),
+                Operator::Eq,
+                physical_lit("9"),
+            )))
+            .unwrap();
 
-    let ctx = store_api::region_engine::QueryScanContext::default();
-    let batches = scanner
-        .scan_partition(&ctx, &ExecutionPlanMetricsSet::default(), 0)
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    let mut values = scan_field_values(&batches);
-    values.sort_by(f64::total_cmp);
-    assert_eq!(vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0], values);
+        scanner.reset_state();
+        assert!(
+            old_group.predicate().unwrap().dyn_filters().is_empty(),
+            "reused memtable ranges must not retain the previous dynamic filter"
+        );
+        if !memtable_only {
+            assert!(
+                !old_group.close_dynamic_install_for_cache(),
+                "the retired group must not admit a static range-cache key"
+            );
+        }
 
-    let late = Arc::new(DynamicFilterPhysicalExpr::new(
-        vec![tag],
-        physical_lit(true),
-    ));
-    assert!(!old_group.add_dyn_filters(vec![late]));
-    assert!(old_group.predicate().unwrap().dyn_filters().is_empty());
+        let ctx = store_api::region_engine::QueryScanContext::default();
+        let batches = scanner
+            .scan_partition(&ctx, &ExecutionPlanMetricsSet::default(), 0)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let mut values = scan_field_values(&batches);
+        values.sort_by(f64::total_cmp);
+        assert_eq!(vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0], values);
+
+        scanner.reset_state();
+        let tag_second = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![tag.clone()],
+            physical_lit(true),
+        ));
+        let field_second = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![field.clone()],
+            physical_lit(true),
+        ));
+        assert_eq!(
+            vec![true, true],
+            scanner.add_dyn_filter_to_predicate(vec![tag_second.clone(), field_second.clone(),])
+        );
+        tag_second
+            .update(Arc::new(BinaryExpr::new(
+                tag.clone(),
+                Operator::Eq,
+                physical_lit("4"),
+            )))
+            .unwrap();
+        field_second
+            .update(Arc::new(BinaryExpr::new(
+                field,
+                Operator::Eq,
+                physical_lit(4.0_f64),
+            )))
+            .unwrap();
+        let batches = scanner
+            .scan_partition(&ctx, &ExecutionPlanMetricsSet::default(), 0)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let mut values = scan_field_values(&batches);
+        values.sort_by(f64::total_cmp);
+        assert_eq!(
+            vec![4.0],
+            values,
+            "the next disjoint hint must prune reused memtable parts"
+        );
+        if !memtable_only {
+            assert!(
+                old_group.predicate().unwrap().dyn_filters().is_empty(),
+                "the retired SST pruner must not see the next hint"
+            );
+            let late = Arc::new(DynamicFilterPhysicalExpr::new(
+                vec![tag],
+                physical_lit(true),
+            ));
+            assert!(!old_group.add_dyn_filters(vec![late]));
+            assert!(old_group.predicate().unwrap().dyn_filters().is_empty());
+        }
+    }
 }
 
 fn scan_field_values(batches: &[common_recordbatch::RecordBatch]) -> Vec<f64> {
