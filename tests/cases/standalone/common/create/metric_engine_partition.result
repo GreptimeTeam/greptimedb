@@ -104,7 +104,8 @@ show create table logical_table_2;
 |                 | )                                                                             |
 |                 | ENGINE=metric                                                                 |
 |                 | WITH(                                                                         |
-|                 |   on_physical_table = 'metric_engine_partition'                               |
+|                 |   on_physical_table = 'metric_engine_partition',                              |
+|                 |   sst_format = 'flat'                                                         |
 |                 | )                                                                             |
 +-----------------+-------------------------------------------------------------------------------+
 
@@ -233,7 +234,8 @@ show create table logical_table_3;
 |                 | )                                                                              |
 |                 | ENGINE=metric                                                                  |
 |                 | WITH(                                                                          |
-|                 |   on_physical_table = 'metric_engine_partition'                                |
+|                 |   on_physical_table = 'metric_engine_partition',                               |
+|                 |   sst_format = 'flat'                                                          |
 |                 | )                                                                              |
 +-----------------+--------------------------------------------------------------------------------+
 
@@ -325,7 +327,8 @@ show create table logical_table_4;
 |                 | )                                                                             |
 |                 | ENGINE=metric                                                                 |
 |                 | WITH(                                                                         |
-|                 |   on_physical_table = 'metric_engine_partition'                               |
+|                 |   on_physical_table = 'metric_engine_partition',                              |
+|                 |   sst_format = 'flat'                                                         |
 |                 | )                                                                             |
 +-----------------+-------------------------------------------------------------------------------+
 

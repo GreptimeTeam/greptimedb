@@ -348,6 +348,25 @@ impl TableOptions {
                 .is_some_and(|format| format == "narthex")
     }
 
+    /// Returns the `sst_format` option declared by a metric physical table's DDL.
+    ///
+    /// This reflects the physical table's DDL option rather than its data region
+    /// manifest: a physical table created with `sst_format = 'primary_key'` retains
+    /// that option even though the metric engine normalizes its new data region to
+    /// flat, and the options alone cannot distinguish that case from a later ALTER
+    /// to `primary_key`. An absent option defaults to `flat`; only the exact
+    /// lowercase `narthex` names Narthex, matching the metric engine's selection.
+    pub fn physical_sst_format(&self) -> &'static str {
+        if !self.is_physical_table() {
+            return "flat";
+        }
+        match self.extra_options.get(SST_FORMAT_KEY).map(String::as_str) {
+            Some("narthex") => "narthex",
+            Some("primary_key") => "primary_key",
+            _ => "flat",
+        }
+    }
+
     pub fn try_from_iter<T: ToString, U: IntoIterator<Item = (T, T)>>(
         iter: U,
     ) -> Result<TableOptions> {

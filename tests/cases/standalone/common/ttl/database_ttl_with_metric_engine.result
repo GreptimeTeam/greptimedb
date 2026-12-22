@@ -31,7 +31,8 @@ SHOW CREATE TABLE test_ttl;
 |          |                                         |
 |          | ENGINE=metric                           |
 |          | WITH(                                   |
-|          |   on_physical_table = 'phy'             |
+|          |   on_physical_table = 'phy',            |
+|          |   sst_format = 'flat'                   |
 |          | )                                       |
 +----------+-----------------------------------------+
 
@@ -42,11 +43,11 @@ Affected Rows: 0
 
 SELECT table_name, create_options FROM information_schema.tables WHERE table_schema = 'test_ttl_db' AND table_name = 'legacy_ttl';
 
-+------------+-----------------------+
-| table_name | create_options        |
-+------------+-----------------------+
-| legacy_ttl | on_physical_table=phy |
-+------------+-----------------------+
++------------+---------------------------------------+
+| table_name | create_options                        |
++------------+---------------------------------------+
+| legacy_ttl | on_physical_table=phy sst_format=flat |
++------------+---------------------------------------+
 
 -- Instant TTL is preserved on logical tables
 CREATE TABLE instant_ttl (ts timestamp time index, val double) engine=metric with ("on_physical_table" = "phy", "ttl" = "instant");
@@ -67,17 +68,18 @@ SHOW CREATE TABLE instant_ttl;
 |             | ENGINE=metric                              |
 |             | WITH(                                      |
 |             |   on_physical_table = 'phy',               |
+|             |   sst_format = 'flat',                     |
 |             |   ttl = 'instant'                          |
 |             | )                                          |
 +-------------+--------------------------------------------+
 
 SELECT table_name, create_options FROM information_schema.tables WHERE table_schema = 'test_ttl_db' AND table_name = 'instant_ttl';
 
-+-------------+-----------------------------------+
-| table_name  | create_options                    |
-+-------------+-----------------------------------+
-| instant_ttl | ttl=instant on_physical_table=phy |
-+-------------+-----------------------------------+
++-------------+---------------------------------------------------+
+| table_name  | create_options                                    |
++-------------+---------------------------------------------------+
+| instant_ttl | ttl=instant on_physical_table=phy sst_format=flat |
++-------------+---------------------------------------------------+
 
 DROP TABLE legacy_ttl;
 

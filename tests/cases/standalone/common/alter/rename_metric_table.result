@@ -25,7 +25,8 @@ SHOW CREATE TABLE logical_tbl;
 |             |                                            |
 |             | ENGINE=metric                              |
 |             | WITH(                                      |
-|             |   on_physical_table = 'phy'                |
+|             |   on_physical_table = 'phy',               |
+|             |   sst_format = 'flat'                      |
 |             | )                                          |
 +-------------+--------------------------------------------+
 
@@ -48,7 +49,8 @@ SHOW CREATE TABLE logical_tbl;
 |             |                                            |
 |             | ENGINE=metric                              |
 |             | WITH(                                      |
-|             |   on_physical_table = 'phy_new'            |
+|             |   on_physical_table = 'phy_new',           |
+|             |   sst_format = 'flat'                      |
 |             | )                                          |
 +-------------+--------------------------------------------+
 
@@ -98,7 +100,8 @@ SHOW CREATE TABLE logical_copy;
 |              |                                             |
 |              | ENGINE=metric                               |
 |              | WITH(                                       |
-|              |   on_physical_table = 'phy_new'             |
+|              |   on_physical_table = 'phy_new',            |
+|              |   sst_format = 'flat'                       |
 |              | )                                           |
 +--------------+---------------------------------------------+
 
@@ -113,6 +116,46 @@ SELECT host, val FROM logical_copy;
 +------+-----+
 | b    | 2.0 |
 +------+-----+
+
+-- Replay the displayed DDL against the same physical table under a fresh logical name.
+CREATE TABLE IF NOT EXISTS "logical_replayed_flat" (
+  "host" STRING NULL,
+  "ts" TIMESTAMP(3) NOT NULL,
+  "val" DOUBLE NULL,
+  TIME INDEX ("ts"),
+  PRIMARY KEY ("host")
+)
+ENGINE=metric
+WITH(
+  on_physical_table = 'phy_new',
+  sst_format = 'flat'
+);
+
+Affected Rows: 0
+
+SHOW CREATE TABLE logical_replayed_flat;
+
++-----------------------+------------------------------------------------------+
+| Table                 | Create Table                                         |
++-----------------------+------------------------------------------------------+
+| logical_replayed_flat | CREATE TABLE IF NOT EXISTS "logical_replayed_flat" ( |
+|                       |   "host" STRING NULL,                                |
+|                       |   "ts" TIMESTAMP(3) NOT NULL,                        |
+|                       |   "val" DOUBLE NULL,                                 |
+|                       |   TIME INDEX ("ts"),                                 |
+|                       |   PRIMARY KEY ("host")                               |
+|                       | )                                                    |
+|                       |                                                      |
+|                       | ENGINE=metric                                        |
+|                       | WITH(                                                |
+|                       |   on_physical_table = 'phy_new',                     |
+|                       |   sst_format = 'flat'                                |
+|                       | )                                                    |
++-----------------------+------------------------------------------------------+
+
+DROP TABLE logical_replayed_flat;
+
+Affected Rows: 0
 
 -- Reusing the old physical table name must not re-bind the existing logical table.
 CREATE TABLE phy (ts timestamp time index, val double) engine=metric with ("physical_metric_table" = "");
@@ -142,7 +185,8 @@ SHOW CREATE TABLE logical_tbl;
 |             |                                            |
 |             | ENGINE=metric                              |
 |             | WITH(                                      |
-|             |   on_physical_table = 'phy_new'            |
+|             |   on_physical_table = 'phy_new',           |
+|             |   sst_format = 'flat'                      |
 |             | )                                          |
 +-------------+--------------------------------------------+
 
@@ -178,6 +222,14 @@ CREATE TABLE nlogical (
 
 Affected Rows: 0
 
+CREATE TABLE nlogical_stale_hint (
+  ts TIMESTAMP TIME INDEX,
+  host STRING PRIMARY KEY,
+  cpu DOUBLE
+) ENGINE=metric WITH (on_physical_table='nphy', sst_format='flat');
+
+Affected Rows: 0
+
 INSERT INTO nlogical (ts, host, cpu) VALUES (1000, 'a', 1.5);
 
 Affected Rows: 1
@@ -197,7 +249,8 @@ SHOW CREATE TABLE nlogical;
 |          |                                         |
 |          | ENGINE=metric                           |
 |          | WITH(                                   |
-|          |   on_physical_table = 'nphy'            |
+|          |   on_physical_table = 'nphy',           |
+|          |   sst_format = 'narthex'                |
 |          | )                                       |
 +----------+-----------------------------------------+
 
@@ -220,9 +273,30 @@ SHOW CREATE TABLE nlogical;
 |          |                                         |
 |          | ENGINE=metric                           |
 |          | WITH(                                   |
-|          |   on_physical_table = 'nphy_new'        |
+|          |   on_physical_table = 'nphy_new',       |
+|          |   sst_format = 'narthex'                |
 |          | )                                       |
 +----------+-----------------------------------------+
+
+SHOW CREATE TABLE nlogical_stale_hint;
+
++---------------------+----------------------------------------------------+
+| Table               | Create Table                                       |
++---------------------+----------------------------------------------------+
+| nlogical_stale_hint | CREATE TABLE IF NOT EXISTS "nlogical_stale_hint" ( |
+|                     |   "cpu" DOUBLE NULL,                               |
+|                     |   "host" STRING NULL,                              |
+|                     |   "ts" TIMESTAMP(3) NOT NULL,                      |
+|                     |   TIME INDEX ("ts"),                               |
+|                     |   PRIMARY KEY ("host")                             |
+|                     | )                                                  |
+|                     |                                                    |
+|                     | ENGINE=metric                                      |
+|                     | WITH(                                              |
+|                     |   on_physical_table = 'nphy_new',                  |
+|                     |   sst_format = 'narthex'                           |
+|                     | )                                                  |
++---------------------+----------------------------------------------------+
 
 SELECT host, cpu FROM nlogical;
 
@@ -231,6 +305,46 @@ SELECT host, cpu FROM nlogical;
 +------+-----+
 | a    | 1.5 |
 +------+-----+
+
+-- Replay the displayed DDL against the same physical table under a fresh logical name.
+CREATE TABLE IF NOT EXISTS "nlogical_replayed_narthex" (
+  "cpu" DOUBLE NULL,
+  "host" STRING NULL,
+  "ts" TIMESTAMP(3) NOT NULL,
+  TIME INDEX ("ts"),
+  PRIMARY KEY ("host")
+)
+ENGINE=metric
+WITH(
+  on_physical_table = 'nphy_new',
+  sst_format = 'narthex'
+);
+
+Affected Rows: 0
+
+SHOW CREATE TABLE nlogical_replayed_narthex;
+
++---------------------------+----------------------------------------------------------+
+| Table                     | Create Table                                             |
++---------------------------+----------------------------------------------------------+
+| nlogical_replayed_narthex | CREATE TABLE IF NOT EXISTS "nlogical_replayed_narthex" ( |
+|                           |   "cpu" DOUBLE NULL,                                     |
+|                           |   "host" STRING NULL,                                    |
+|                           |   "ts" TIMESTAMP(3) NOT NULL,                            |
+|                           |   TIME INDEX ("ts"),                                     |
+|                           |   PRIMARY KEY ("host")                                   |
+|                           | )                                                        |
+|                           |                                                          |
+|                           | ENGINE=metric                                            |
+|                           | WITH(                                                    |
+|                           |   on_physical_table = 'nphy_new',                        |
+|                           |   sst_format = 'narthex'                                 |
+|                           | )                                                        |
++---------------------------+----------------------------------------------------------+
+
+DROP TABLE nlogical_replayed_narthex;
+
+Affected Rows: 0
 
 -- SQLNESS ARG restart=true
 SHOW CREATE TABLE logical_tbl;
@@ -248,7 +362,8 @@ SHOW CREATE TABLE logical_tbl;
 |             |                                            |
 |             | ENGINE=metric                              |
 |             | WITH(                                      |
-|             |   on_physical_table = 'phy_new'            |
+|             |   on_physical_table = 'phy_new',           |
+|             |   sst_format = 'flat'                      |
 |             | )                                          |
 +-------------+--------------------------------------------+
 
@@ -267,7 +382,8 @@ SHOW CREATE TABLE nlogical;
 |          |                                         |
 |          | ENGINE=metric                           |
 |          | WITH(                                   |
-|          |   on_physical_table = 'nphy_new'        |
+|          |   on_physical_table = 'nphy_new',       |
+|          |   sst_format = 'narthex'                |
 |          | )                                       |
 +----------+-----------------------------------------+
 
@@ -308,6 +424,10 @@ DROP TABLE phy_new;
 Affected Rows: 0
 
 DROP TABLE nlogical;
+
+Affected Rows: 0
+
+DROP TABLE nlogical_stale_hint;
 
 Affected Rows: 0
 

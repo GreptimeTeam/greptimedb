@@ -29,6 +29,7 @@ use sql::statements::show::{
     ShowViews,
 };
 use store_api::metric_engine_consts::{LOGICAL_TABLE_METADATA_KEY, is_metric_engine};
+use store_api::mito_engine_options::SST_FORMAT_KEY;
 use table::TableRef;
 use table::metadata::{TableInfoRef, TableType};
 use table::table_name::TableName;
@@ -149,7 +150,7 @@ impl StatementExecutor {
         }
 
         table_info = self
-            .with_current_physical_table_name(&table_name, table_info)
+            .with_current_physical_table_info(&table_name, table_info)
             .await?;
 
         if table_info.table_type != TableType::Base {
@@ -188,12 +189,19 @@ impl StatementExecutor {
     /// `show_create_table` receives `table` from the catalog view (which already carries
     /// the current physical table name), but re-reading the latest `TableInfo` replaces
     /// `table_info` wholesale and drops that refresh. Re-resolve the physical table by
-    /// route and return a copy of `table_info` with `on_physical_table` set to the
-    /// current physical table name.
-    async fn with_current_physical_table_name(
+    /// route and return a display copy of `table_info` with `on_physical_table` set to
+    /// the current physical table name and `sst_format` copied from the physical table's
+    /// DDL option, dropping a stale `sst_format` when the physical table is gone.
+    ///
+    /// That `sst_format` is the physical table's declared option, not a read of its data
+    /// region manifest: a physical table created with an explicit `primary_key` retains
+    /// that option even though the metric engine normalizes its new data region to flat,
+    /// and the options alone cannot distinguish that case from a later ALTER to
+    /// `primary_key`.
+    async fn with_current_physical_table_info(
         &self,
         table_name: &TableName,
-        table_info: TableInfoRef,
+        mut table_info: TableInfoRef,
     ) -> Result<TableInfoRef> {
         if !is_metric_engine(&table_info.meta.engine)
             || !table_info
@@ -220,27 +228,31 @@ impl StatementExecutor {
             .await
             .context(TableMetadataManagerSnafu)?
         else {
+            if table_info
+                .meta
+                .options
+                .extra_options
+                .contains_key(SST_FORMAT_KEY)
+            {
+                Arc::make_mut(&mut table_info)
+                    .meta
+                    .options
+                    .extra_options
+                    .remove(SST_FORMAT_KEY);
+            }
             return Ok(table_info);
         };
 
-        let physical_name = physical.into_inner().table_info.name;
-        if table_info
-            .meta
-            .options
-            .extra_options
-            .get(LOGICAL_TABLE_METADATA_KEY)
-            == Some(&physical_name)
-        {
-            return Ok(table_info);
-        }
+        let physical_table_info = physical.into_inner().table_info;
+        let sst_format = physical_table_info.meta.options.physical_sst_format();
 
-        let mut new_table_info = table_info.as_ref().clone();
-        new_table_info
-            .meta
-            .options
-            .extra_options
-            .insert(LOGICAL_TABLE_METADATA_KEY.to_string(), physical_name);
-        Ok(Arc::new(new_table_info))
+        let extra_options = &mut Arc::make_mut(&mut table_info).meta.options.extra_options;
+        extra_options.insert(
+            LOGICAL_TABLE_METADATA_KEY.to_string(),
+            physical_table_info.name,
+        );
+        extra_options.insert(SST_FORMAT_KEY.to_string(), sst_format.to_string());
+        Ok(table_info)
     }
 
     #[tracing::instrument(skip_all)]

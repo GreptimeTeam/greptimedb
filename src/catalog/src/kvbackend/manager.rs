@@ -42,6 +42,7 @@ use partition::manager::PartitionRuleManagerRef;
 use session::context::{Channel, QueryContext, QueryContextRef};
 use snafu::prelude::*;
 use store_api::metric_engine_consts::{LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME};
+use store_api::mito_engine_options::SST_FORMAT_KEY;
 use table::TableRef;
 use table::dist_table::DistTable;
 use table::metadata::{TableId, TableInfo, TableInfoRef};
@@ -244,8 +245,9 @@ impl KvBackendCatalogManager {
     }
 
     // Rebuild the logical table view with the physical table's current info: override
-    // its partition key indices from the physical table, and refresh its stored
-    // `on_physical_table` option to the physical table's current name.
+    // its partition key indices from the physical table, refresh its stored
+    // `on_physical_table` option to the physical table's current name, and derive its
+    // `sst_format` from the physical table.
     async fn override_logical_table_with_physical_info(
         table_route_cache: &TableRouteCacheRef,
         table_info_cache: &TableInfoCacheRef,
@@ -339,6 +341,14 @@ impl KvBackendCatalogManager {
         {
             *physical_table_name = physical_table_info.name.clone();
         }
+        new_table_info.meta.options.extra_options.insert(
+            SST_FORMAT_KEY.to_string(),
+            physical_table_info
+                .meta
+                .options
+                .physical_sst_format()
+                .to_string(),
+        );
 
         let mut phy_part_cols_not_in_logical_table = vec![];
 
@@ -1638,6 +1648,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_logical_table_uses_cached_physical_table_info() {
+        use store_api::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY;
+
         const LOGICAL_TABLE_ID: TableId = 1;
         const PHYSICAL_TABLE_ID: TableId = 2;
 
@@ -1656,8 +1668,18 @@ mod tests {
         ));
 
         let load_count = Arc::new(AtomicUsize::new(0));
-        let physical_table_info =
-            Arc::new(metric_table_info(PHYSICAL_TABLE_ID, "physical", vec![1]));
+        let mut physical_info = metric_table_info(PHYSICAL_TABLE_ID, "physical", vec![1]);
+        physical_info
+            .meta
+            .options
+            .extra_options
+            .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new());
+        physical_info
+            .meta
+            .options
+            .extra_options
+            .insert(SST_FORMAT_KEY.to_string(), "narthex".to_string());
+        let physical_table_info = Arc::new(physical_info);
         let table_info_initializer: Initializer<TableId, Arc<TableInfo>> = {
             let load_count = load_count.clone();
             let table_info = physical_table_info.clone();
@@ -1674,31 +1696,50 @@ mod tests {
             CacheIdent::table_id_key,
         ));
 
-        let mut logical_info = metric_table_info(LOGICAL_TABLE_ID, "logical", vec![]);
-        logical_info.meta.options.extra_options.insert(
-            LOGICAL_TABLE_METADATA_KEY.to_string(),
-            "stale_physical".to_string(),
-        );
-        let logical_table = DistTable::table(Arc::new(logical_info));
-        for _ in 0..2 {
-            let table = KvBackendCatalogManager::override_logical_table_with_physical_info(
-                &table_route_cache,
-                &table_info_cache,
-                logical_table.clone(),
-            )
-            .await
-            .unwrap();
-            assert_eq!(table.table_info().meta.partition_key_indices, vec![1]);
-            assert_eq!(
-                table
-                    .table_info()
+        for logical_format in [None, Some("flat")] {
+            let mut logical_info = metric_table_info(LOGICAL_TABLE_ID, "logical", vec![]);
+            logical_info.meta.options.extra_options.insert(
+                LOGICAL_TABLE_METADATA_KEY.to_string(),
+                "stale_physical".to_string(),
+            );
+            if let Some(format) = logical_format {
+                logical_info
                     .meta
                     .options
                     .extra_options
-                    .get(LOGICAL_TABLE_METADATA_KEY)
-                    .map(String::as_str),
-                Some("physical")
-            );
+                    .insert(SST_FORMAT_KEY.to_string(), format.to_string());
+            }
+            let logical_table = DistTable::table(Arc::new(logical_info));
+            for _ in 0..2 {
+                let table = KvBackendCatalogManager::override_logical_table_with_physical_info(
+                    &table_route_cache,
+                    &table_info_cache,
+                    logical_table.clone(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(table.table_info().meta.partition_key_indices, vec![1]);
+                assert_eq!(
+                    table
+                        .table_info()
+                        .meta
+                        .options
+                        .extra_options
+                        .get(LOGICAL_TABLE_METADATA_KEY)
+                        .map(String::as_str),
+                    Some("physical")
+                );
+                assert_eq!(
+                    table
+                        .table_info()
+                        .meta
+                        .options
+                        .extra_options
+                        .get(SST_FORMAT_KEY)
+                        .map(String::as_str),
+                    Some("narthex")
+                );
+            }
         }
         assert_eq!(load_count.load(Ordering::Relaxed), 1);
     }

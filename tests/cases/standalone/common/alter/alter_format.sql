@@ -77,6 +77,8 @@ ALTER TABLE alt_format_phy SET 'sst_format' = 'flat';
 
 SHOW CREATE TABLE alt_format_phy;
 
+SHOW CREATE TABLE t1;
+
 SELECT * FROM t1 ORDER BY ts ASC;
 
 SELECT host, ts, val FROM t1 where host = 'example.com' ORDER BY ts ASC;
@@ -91,6 +93,8 @@ SELECT host, ts, val FROM t1 where host = 'example.com' ORDER BY ts ASC;
 ALTER TABLE alt_format_phy SET 'sst_format' = 'primary_key';
 
 SHOW CREATE TABLE alt_format_phy;
+
+SHOW CREATE TABLE t1;
 
 INSERT INTO t1 (ts, val, host) VALUES
   ('2022-01-01 00:00:02', 5.0, 'example.com');

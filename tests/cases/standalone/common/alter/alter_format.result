@@ -265,6 +265,27 @@ SHOW CREATE TABLE alt_format_phy;
 |                | )                                             |
 +----------------+-----------------------------------------------+
 
+SHOW CREATE TABLE t1;
+
++-------+-----------------------------------------+
+| Table | Create Table                            |
++-------+-----------------------------------------+
+| t1    | CREATE TABLE IF NOT EXISTS "t1" (       |
+|       |   "host" STRING NULL,                   |
+|       |   "k" STRING NULL,                      |
+|       |   "ts" TIMESTAMP(3) NOT NULL,           |
+|       |   "val" DOUBLE NULL,                    |
+|       |   TIME INDEX ("ts"),                    |
+|       |   PRIMARY KEY ("host", "k")             |
+|       | )                                       |
+|       |                                         |
+|       | ENGINE=metric                           |
+|       | WITH(                                   |
+|       |   on_physical_table = 'alt_format_phy', |
+|       |   sst_format = 'flat'                   |
+|       | )                                       |
++-------+-----------------------------------------+
+
 SELECT * FROM t1 ORDER BY ts ASC;
 
 +-------------+---+---------------------+------+
@@ -325,6 +346,27 @@ SHOW CREATE TABLE alt_format_phy;
 |                |   sst_format = 'primary_key'                  |
 |                | )                                             |
 +----------------+-----------------------------------------------+
+
+SHOW CREATE TABLE t1;
+
++-------+-----------------------------------------+
+| Table | Create Table                            |
++-------+-----------------------------------------+
+| t1    | CREATE TABLE IF NOT EXISTS "t1" (       |
+|       |   "host" STRING NULL,                   |
+|       |   "k" STRING NULL,                      |
+|       |   "ts" TIMESTAMP(3) NOT NULL,           |
+|       |   "val" DOUBLE NULL,                    |
+|       |   TIME INDEX ("ts"),                    |
+|       |   PRIMARY KEY ("host", "k")             |
+|       | )                                       |
+|       |                                         |
+|       | ENGINE=metric                           |
+|       | WITH(                                   |
+|       |   on_physical_table = 'alt_format_phy', |
+|       |   sst_format = 'primary_key'            |
+|       | )                                       |
++-------+-----------------------------------------+
 
 INSERT INTO t1 (ts, val, host) VALUES
   ('2022-01-01 00:00:02', 5.0, 'example.com');
