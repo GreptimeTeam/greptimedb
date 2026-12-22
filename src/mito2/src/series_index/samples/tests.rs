@@ -3536,6 +3536,73 @@ async fn aligned_payload_cache_reuses_gap_bytes_across_readers() {
     assert_eq!(0, pool.reserved());
 }
 
+/// Scan partitions select different series from the same small IPC page.
+#[tokio::test]
+async fn concurrent_ipc_reads_share_cached_pages() {
+    use crate::cache::{CacheManager, CacheStrategy};
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    let store = store();
+    let m = metadata();
+    let input = (0..16)
+        .flat_map(|id| (0..3).map(move |t| (1, id, t, 1, 1, Some(t as u64))))
+        .collect::<Vec<_>>();
+    let format = ColumnarSamplesFormat {
+        ipc_pages: true,
+        ..Default::default()
+    };
+    let handle = build(&format, &store, m.clone(), &[batch(&m, &input, false)]).await;
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let store = store.layer(
+        MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |path, _, inner| {
+                Box::new(RecordingRead {
+                    inner,
+                    path: path.into(),
+                    reads: observed.clone(),
+                })
+            }))
+            .build()
+            .unwrap(),
+    );
+    let strategy = CacheStrategy::EnableAll(Arc::new(
+        CacheManager::builder()
+            .page_cache_size(1024 * 1024)
+            .sst_meta_cache_size(1024 * 1024)
+            .build(),
+    ));
+    let reader =
+        reader::SamplesReader::open_cached(store, handle, REGION_DIR, strategy.columnar_metadata())
+            .await
+            .unwrap();
+    reads.lock().unwrap().clear();
+    let pool = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+    for expected_reads in [1, 0] {
+        let partitions = (0..4).map(|partition| {
+            let mut request = full_request();
+            request.selection = select_ids(1, [partition, partition + 8]);
+            request.start = Some(1);
+            request.memory_pool = Some(pool.clone());
+            let rows = reader.read(request).unwrap().try_collect::<Vec<_>>();
+            async move { (partition, rows.await.unwrap()) }
+        });
+        for (partition, rows) in futures::future::join_all(partitions).await {
+            assert_eq!(
+                collect_rows(&rows),
+                input
+                    .iter()
+                    .copied()
+                    .filter(|r| r.1 % 8 == partition && r.1 / 8 < 2 && r.2 >= 1)
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(expected_reads, reads.lock().unwrap().len());
+        reads.lock().unwrap().clear();
+    }
+    assert_eq!(0, pool.reserved());
+}
+
 mod keys;
 
 /// Narthex readers pin the samples SST until the stream is dropped.

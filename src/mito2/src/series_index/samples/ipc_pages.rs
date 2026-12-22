@@ -35,13 +35,13 @@ use mito_codec::row_converter::sparse::MAX_SPARSE_KEY_BYTES;
 use snafu::ResultExt;
 use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 
-use crate::cache::columnar::ObjectReader;
+use crate::cache::columnar::PartArea;
 use crate::error::{OpenDalSnafu, Result};
 use crate::read::scan_util::SamplesReadMetrics;
 use crate::series_index::format::{SamplesBatch, SamplesReadRequest};
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::metadata::{self, Bounds, Group, PageReference};
-use crate::series_index::samples::reader::reserve_scan;
+use crate::series_index::samples::reader::{fetch_cached, reserve_scan};
 use crate::series_index::samples::{
     Manifest, MetricSeriesId, codec, encode_metric_prefix, invalid, require, series_id,
 };
@@ -368,6 +368,26 @@ pub(super) fn record_group_io(
     metrics.ipc_group_range_wall += started.elapsed();
 }
 
+/// Reads one range of a group. Partitions of a scan often share a page, so the page cache serves
+/// the repeats. Returns the bytes this call loaded, which is zero on a hit.
+async fn read_range(
+    area: &PartArea,
+    range: Range<u64>,
+    reservation: Option<&MemoryReservation>,
+) -> Result<(Bytes, usize)> {
+    if let Some((mut buffers, stats)) =
+        fetch_cached(area, std::slice::from_ref(&range), reservation).await?
+    {
+        let bytes = buffers
+            .pop()
+            .ok_or_else(|| invalid("missing cached IPC range"))?;
+        return Ok((bytes, stats.loaded_bytes as usize));
+    }
+    let bytes = area.reader.read(range).await.context(OpenDalSnafu)?;
+    let loaded = bytes.len();
+    Ok((bytes, loaded))
+}
+
 struct ReadChunk {
     rows: Range<usize>,
     first: usize,
@@ -396,7 +416,7 @@ impl Decoder {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn read_group(
         &mut self,
-        reader: &ObjectReader,
+        reader: &PartArea,
         group: &Group,
         prefetched: Option<Bytes>,
         request: &SamplesReadRequest,
@@ -451,9 +471,9 @@ impl Decoder {
             bytes
         } else {
             let read_started = Instant::now();
-            let window = reader.read(window_start..end).await.context(OpenDalSnafu)?;
-            record_group_io(metrics, 1, window.len(), read_started);
-            if whole {
+            let (window, loaded) = read_range(reader, window_start..end, reservation).await?;
+            record_group_io(metrics, u64::from(loaded > 0), loaded, read_started);
+            if whole && loaded > 0 {
                 metrics.payload_reads += 1;
             }
             window
@@ -543,17 +563,15 @@ impl Decoder {
         {
             reserve_scan(reservation, (group.key_end - start) as usize)?;
             let started = Instant::now();
-            let bytes = reader
-                .read(start..group.key_end)
-                .await
-                .context(OpenDalSnafu)?;
+            let (bytes, loaded) = read_range(reader, start..group.key_end, reservation).await?;
             require(
                 bytes.len() as u64 == group.key_end - start,
                 "truncated IPC payload window",
             )?;
-            record_group_io(metrics, 1, bytes.len(), started);
-            metrics.fetched_bytes += bytes.len() as u64;
-            metrics.payload_reads += 1;
+            let reads = u64::from(loaded > 0);
+            record_group_io(metrics, reads, loaded, started);
+            metrics.fetched_bytes += loaded as u64;
+            metrics.payload_reads += reads;
             metrics.columnar_payload_fetch_wall += started.elapsed();
             Some(bytes)
         } else {
@@ -665,32 +683,31 @@ impl Decoder {
             let payload = if let Some(bytes) = payload_window {
                 bytes.slice(..len as usize)
             } else if by_id {
-                let payload = reader
-                    .read(group.start..group.payload_end)
-                    .await
-                    .context(OpenDalSnafu)?;
-                metrics.fetched_bytes += payload.len() as u64;
-                metrics.payload_reads += 1;
-                record_group_io(metrics, 1, payload.len(), sample_started);
+                let (payload, loaded) =
+                    read_range(reader, group.start..group.payload_end, reservation).await?;
+                let reads = u64::from(loaded > 0);
+                metrics.fetched_bytes += loaded as u64;
+                metrics.payload_reads += reads;
+                record_group_io(metrics, reads, loaded, sample_started);
                 payload
             } else {
                 // The directory already selected these key bytes. Both reads are required
                 // and charged before either starts, even when a time bound clips all rows.
                 key_range = key_window_range(&chunks);
-                let (payload, keys) = futures::try_join!(
-                    reader.read(group.start..group.payload_end),
-                    reader.read(key_range.clone()),
-                )
-                .context(OpenDalSnafu)?;
+                let ((payload, payload_loaded), (keys, keys_loaded)) = futures::try_join!(
+                    read_range(reader, group.start..group.payload_end, reservation),
+                    read_range(reader, key_range.clone(), reservation),
+                )?;
                 require(
                     keys.len() as u64 == key_range.end - key_range.start,
                     "truncated IPC key window",
                 )?;
                 key_window = keys;
-                let bytes = payload.len() + key_window.len();
-                metrics.fetched_bytes += bytes as u64;
-                metrics.payload_reads += 2;
-                record_group_io(metrics, 2, bytes, sample_started);
+                let loaded = payload_loaded + keys_loaded;
+                let reads = u64::from(payload_loaded > 0) + u64::from(keys_loaded > 0);
+                metrics.fetched_bytes += loaded as u64;
+                metrics.payload_reads += reads;
+                record_group_io(metrics, reads, loaded, sample_started);
                 payload
             };
             metrics.columnar_payload_fetch_wall += sample_started.elapsed();
@@ -810,14 +827,17 @@ impl Decoder {
             } else {
                 if range.start < key_range.start || range.end > key_range.end {
                     key_range = key_window_range(&chunks[index..]);
-                    key_window = reader.read(key_range.clone()).await.context(OpenDalSnafu)?;
+                    let loaded;
+                    (key_window, loaded) =
+                        read_range(reader, key_range.clone(), reservation).await?;
                     require(
                         key_window.len() as u64 == key_range.end - key_range.start,
                         "truncated IPC key window",
                     )?;
-                    metrics.fetched_bytes += key_window.len() as u64;
-                    metrics.payload_reads += 1;
-                    record_group_io(metrics, 1, key_window.len(), key_started);
+                    let reads = u64::from(loaded > 0);
+                    metrics.fetched_bytes += loaded as u64;
+                    metrics.payload_reads += reads;
+                    record_group_io(metrics, reads, loaded, key_started);
                 }
                 key_window.slice(
                     (range.start - key_range.start) as usize
