@@ -567,6 +567,9 @@ pub struct ColumnIndexMetadata {
 }
 
 /// A configured JSON path index that could not be built for this SST.
+///
+/// An empty `path` marks a whole-column native full-text index skipped because the
+/// SST's data exceeded the native index limits in effect when it was indexed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JsonPathIndexSkip {
     pub column_id: ColumnId,
@@ -777,6 +780,7 @@ impl FileMeta {
     ///   for the same column, path, and index type.
     /// - When the configuration requires Bloom full-text indexing, a built index must meet the
     ///   minimum Bloom format version, even if the SST also records a skip for that target.
+    /// - A whole-column skip satisfies only a native full-text index.
     /// - A built JSON path index whose configuration was removed makes the SST inconsistent.
     ///   A skip left over from a removed configuration is harmless.
     pub fn is_index_consistent_with_region(
@@ -811,6 +815,8 @@ impl FileMeta {
                                    inverted: bool,
                                    fulltext: Option<&FulltextOptions>,
                                    skipping: bool| {
+                let native = fulltext
+                    .is_some_and(|opts| opts.enable && opts.backend != FulltextBackend::Bloom);
                 let fulltext_version = fulltext.filter(|opts| opts.enable).map(|opts| {
                     if opts.backend == FulltextBackend::Bloom {
                         FULLTEXT_BLOOM_VERSION
@@ -836,6 +842,13 @@ impl FileMeta {
                     match version {
                         Some(version) if version >= required => continue,
                         None if path.is_some_and(|path| skipped.contains(&(id, path, kind))) => {
+                            continue;
+                        }
+                        None if path.is_none()
+                            && native
+                            && kind == IndexType::FulltextIndex
+                            && skipped.contains(&(id, &[], kind)) =>
+                        {
                             continue;
                         }
                         _ => {}
@@ -2418,5 +2431,16 @@ mod tests {
         // Tantivy indexes carry no bloom version.
         let tantivy = fulltext_column(FulltextBackend::Tantivy);
         assert!(file_meta(0).is_index_consistent_with_region(&tantivy, &IndexOptions::default()));
+
+        let skipped = FileMeta {
+            json_path_index_skips: vec![JsonPathIndexSkip {
+                column_id: 1,
+                path: Vec::new(),
+                index_type: IndexType::FulltextIndex,
+            }],
+            ..Default::default()
+        };
+        assert!(skipped.is_index_consistent_with_region(&tantivy, &IndexOptions::default()));
+        assert!(!skipped.is_index_consistent_with_region(&bloom, &IndexOptions::default()));
     }
 }
