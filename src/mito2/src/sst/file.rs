@@ -780,6 +780,7 @@ impl FileMeta {
     ///   for the same column, path, and index type.
     /// - When the configuration requires Bloom full-text indexing, a built index must meet the
     ///   minimum Bloom format version, even if the SST also records a skip for that target.
+    /// - A native full-text index is not satisfied by a Bloom index that records its version.
     /// - A whole-column skip satisfies only a native full-text index.
     /// - A built JSON path index whose configuration was removed makes the SST inconsistent.
     ///   A skip left over from a removed configuration is harmless.
@@ -840,7 +841,13 @@ impl FileMeta {
                             .map(|index| index.fulltext_bloom_version),
                     };
                     match version {
-                        Some(version) if version >= required => continue,
+                        // Only Bloom indexes record a version; the native reader cannot use them.
+                        Some(version)
+                            if version >= required
+                                && !(native && kind == IndexType::FulltextIndex && version > 0) =>
+                        {
+                            continue;
+                        }
                         None if path.is_some_and(|path| skipped.contains(&(id, path, kind))) => {
                             continue;
                         }
@@ -2441,6 +2448,11 @@ mod tests {
         // Tantivy indexes carry no bloom version.
         let tantivy = fulltext_column(FulltextBackend::Tantivy);
         assert!(file_meta(0).is_index_consistent_with_region(&tantivy, &IndexOptions::default()));
+        // A column switched from Bloom to native needs a rebuild.
+        assert!(
+            !file_meta(FULLTEXT_BLOOM_VERSION)
+                .is_index_consistent_with_region(&tantivy, &IndexOptions::default())
+        );
 
         let skipped = FileMeta {
             json_path_index_skips: vec![JsonPathIndexSkip {
