@@ -935,9 +935,9 @@ macro_rules! columnar_metrics {
                 })*
             }
 
-            fn fmt_bytes(&self, map: &mut std::fmt::DebugMap<'_, '_>) {
+            fn fmt_bytes(&self, _map: &mut std::fmt::DebugMap<'_, '_>) {
                 $(if self.$bytes != 0 {
-                    map.entry(&$label, &self.$bytes);
+                    _map.entry(&$label, &self.$bytes);
                 })*
             }
 
@@ -983,7 +983,6 @@ columnar_metrics! {
             prepare_duplicate_rows,
             prepare_executions,
             prepare_fallback_duplicate_keys,
-            prepare_fallback_readers,
             prepare_index_readers,
             prepare_retained_rows,
             prepare_sample_readers,
@@ -993,9 +992,7 @@ columnar_metrics! {
             prepare_unique_series,
             prepare_unsorted_runs,
         ],
-        bytes: [
-            prepare_encoded_keys_bytes => "prepare_encoded_keys",
-        ],
+        bytes: [],
         elapsed: [
             columnar_prepare_acquire_wall,
             columnar_prepare_candidates,
@@ -1018,9 +1015,7 @@ impl PreparationMetrics {
             "prepare_fallback_duplicate_keys",
             self.prepare_fallback_duplicate_keys,
         );
-        observe_count("prepare_fallback_readers", self.prepare_fallback_readers);
         observe_count("prepare_unique_series", self.prepare_unique_series);
-        observe_bytes("prepare_encoded_keys", self.prepare_encoded_keys_bytes);
         observe_elapsed(
             "columnar_prepare_acquire_wall",
             self.columnar_prepare_acquire_wall,
