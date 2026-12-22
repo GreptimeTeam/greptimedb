@@ -115,6 +115,7 @@ impl FileScanMetrics {
 /// Verbose scan metrics for a partition.
 #[derive(Default)]
 pub(crate) struct ScanMetricsSet {
+    /// Narthex stage totals allocated on the first verbose report.
     narthex_metrics: Option<Box<NarthexMetrics>>,
     /// Duration to prepare the scan task.
     prepare_scan_cost: Duration,
@@ -230,6 +231,7 @@ pub(crate) struct ScanMetricsSet {
 
     /// Independent prepared readers share this partition, including disjoint ordinal ranges.
     active_outputs: usize,
+    /// Stays true once any prepared reader ends without reaching EOF.
     incomplete_output: bool,
     /// The stream reached EOF
     stream_eof: bool,
@@ -900,14 +902,15 @@ impl std::fmt::Debug for NarthexMetrics {
     }
 }
 
-// Keep field declarations, partition sums and verbose output in sync.
-// Byte labels are explicit because ipc_group_read is also a count.
+/// Keeps field declarations, partition sums and verbose output in sync.
+/// Byte labels are explicit because `ipc_group_read` is also a count.
 macro_rules! columnar_metrics {
     ($name:ident, $reporter:ident, $group:ident {
         counts: [$($count:ident),* $(,)?],
         bytes: [$($bytes:ident => $label:literal),* $(,)?],
         elapsed: [$($time:ident),* $(,)?],
     }) => {
+        #[doc = concat!("Accumulates Narthex ", stringify!($group), " measurements. Verbose output omits zeros.")]
         #[derive(Default)]
         pub(crate) struct $name {
             $(pub(crate) $count: u64,)*
@@ -916,6 +919,7 @@ macro_rules! columnar_metrics {
         }
 
         impl $name {
+            /// Collects Prometheus measurements for every scan and partition totals for verbose scans.
             pub(crate) fn for_scan(metrics: Option<&PartitionMetrics>) -> $reporter {
                 $reporter {
                     data: Self::default(),
@@ -948,7 +952,9 @@ macro_rules! columnar_metrics {
             }
         }
 
+        /// Merges local measurements into verbose totals and publishes selected metrics on drop.
         pub(crate) struct $reporter {
+            /// Measurements accumulated by this reader.
             pub(crate) data: $name,
             partition: Option<PartitionMetrics>,
         }
@@ -1349,6 +1355,8 @@ impl PartitionMetrics {
         update(set.narthex_metrics.get_or_insert_default());
     }
 
+    /// Adds SST totals and retains per-file detail for verbose scans.
+    /// Direct `FloatPut` blocks count as batches but do not produce Arrow record batches.
     pub(crate) fn report_narthex_file(
         &self,
         id: RegionFileId,
@@ -1371,6 +1379,7 @@ impl PartitionMetrics {
         }
     }
 
+    /// Charges shared discovery once to the initializing partition, excluding other callers' waits.
     pub(crate) fn record_prepared_discovery(&self, cost: Duration) {
         self.0.build_parts_cost.add_duration(cost);
         self.0.scan_cost.add_duration(cost);
@@ -1391,13 +1400,14 @@ impl PartitionMetrics {
         metrics.mem_prefilter_rows_filtered += data.prefilter_rows_filtered;
     }
 
-    /// Register at stream creation so a pending reader prevents premature EOF.
+    /// Registers a reader at stream creation so a pending reader prevents premature EOF.
     pub(crate) fn start_prepared_output(&self) {
         let mut set = self.0.metrics.lock().unwrap();
         set.active_outputs += 1;
         set.stream_eof = false;
     }
 
+    /// Records elapsed time even on early drop. The partition reaches EOF only if all readers drain.
     pub(crate) fn finish_prepared_output(&self, metrics: &ScannerMetrics, eof: bool) {
         self.record_scan_times(metrics);
         let mut set = self.0.metrics.lock().unwrap();
@@ -1416,6 +1426,7 @@ impl PartitionMetrics {
         self.record_elapsed_compute(metrics.yield_cost);
     }
 
+    /// Merges [ScannerMetrics] and charges scan and yield time to elapsed compute.
     pub(crate) fn merge_metrics(&self, metrics: &ScannerMetrics) {
         self.record_scan_times(metrics);
         let mut metrics_set = self.0.metrics.lock().unwrap();

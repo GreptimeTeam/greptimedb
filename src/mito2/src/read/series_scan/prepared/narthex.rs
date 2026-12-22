@@ -16,6 +16,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use datatypes::arrow::array::{ArrayRef, StringBuilder, UInt32Array, UInt64Array};
 use datatypes::arrow::compute::filter_record_batch;
@@ -466,6 +467,34 @@ impl Drop for MemReport {
     }
 }
 
+/// Encoded blocks bypass the ordinary memtable iterator. Local totals survive early stream drops.
+struct EncodedMemIter<I> {
+    batches: I,
+    partition: crate::read::scan_util::PartitionMetrics,
+    data: crate::memtable::MemScanMetricsData,
+}
+
+impl<I: Iterator<Item = Result<SamplesBatch>>> Iterator for EncodedMemIter<I> {
+    type Item = Result<SamplesBatch>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let start = Instant::now();
+        let next = self.batches.next();
+        self.data.scan_cost += start.elapsed();
+        if let Some(Ok(batch)) = &next {
+            self.data.num_rows += batch.num_rows();
+            self.data.num_batches += 1;
+        }
+        next
+    }
+}
+
+impl<I> Drop for EncodedMemIter<I> {
+    fn drop(&mut self) {
+        self.partition.report_mem_scan_metrics(&self.data);
+    }
+}
+
 impl NarthexMemtableReader {
     /// Reads candidate series keys without applying sample row visibility.
     fn read_series_keys(
@@ -496,7 +525,7 @@ impl SamplesFormatReader for NarthexMemtableReader {
 
     fn read(
         &self,
-        request: SamplesReadRequest,
+        mut request: SamplesReadRequest,
     ) -> Result<BoxStream<'static, Result<SamplesBatch>>> {
         if let Some(part) = &self.encoded {
             let projection = projection_indices(&self.schema, &request.projection)?;
@@ -505,10 +534,20 @@ impl SamplesFormatReader for NarthexMemtableReader {
                     .project(&projection)
                     .context(ComputeArrowSnafu)?,
             );
-            return Ok(Box::pin(futures::stream::iter(
-                part.selected(schema, request),
-            )));
+            let partition = request.metrics.take();
+            let batches = part.selected(schema, request);
+            let Some(partition) = partition else {
+                return Ok(Box::pin(stream::iter(batches)));
+            };
+            let measured = EncodedMemIter {
+                batches,
+                partition,
+                data: Default::default(),
+            };
+            return Ok(Box::pin(stream::iter(measured)));
         }
+        // This shortcut emits synthetic rows for series identities, so it contributes
+        // to discovery time without counting them as memtable samples.
         if request.projection.is_empty()
             && let Some(keys) = self.range.primary_keys()
         {

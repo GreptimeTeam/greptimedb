@@ -752,19 +752,19 @@ impl PreparedData {
     }
 }
 
-/// Accumulate locally across yields, including streams stopped by a limit.
-struct SampleReadMetrics {
+/// Accumulates SST work across yields and reports it even when a limit stops the stream.
+struct SampleFileReporter {
     partition: PartitionMetrics,
     id: crate::sst::file::RegionFileId,
     data: FileScanMetrics,
     batches: usize,
-    records: usize,
+    record_batches: usize,
 }
 
-impl Drop for SampleReadMetrics {
+impl Drop for SampleFileReporter {
     fn drop(&mut self) {
         self.partition
-            .report_narthex_file(self.id, &self.data, self.batches, self.records);
+            .report_narthex_file(self.id, &self.data, self.batches, self.record_batches);
     }
 }
 
@@ -971,12 +971,12 @@ impl PreparedData {
                     let mut batches = reader.read_for_merge(request, allow_float_put)?;
                     let build_reader_cost = start.elapsed();
                     partition.inc_build_reader_cost(build_reader_cost);
-                    let mut file = file_id.map(|id| SampleReadMetrics {
+                    let mut file = file_id.map(|id| SampleFileReporter {
                         partition: partition.clone(),
                         id,
                         data: FileScanMetrics { build_reader_cost, num_ranges: 1, ..Default::default() },
                         batches: 0,
-                        records: 0,
+                        record_batches: 0,
                     });
                     if file.is_none() {
                         partition.inc_num_mem_ranges(1);
@@ -992,7 +992,7 @@ impl PreparedData {
                             file.batches += 1;
                             file.data.num_rows += match &samples {
                                 MergeSamples::Batch(batch) => {
-                                    file.records += 1;
+                                    file.record_batches += 1;
                                     batch.num_rows()
                                 }
                                 MergeSamples::FloatPut { block, .. } => block.values.len(),

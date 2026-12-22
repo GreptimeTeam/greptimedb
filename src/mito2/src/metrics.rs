@@ -924,6 +924,7 @@ impl Drop for ColumnarStageTimer<'_> {
     }
 }
 
+/// Adds a nonzero columnar event count to its Prometheus counter.
 pub(crate) fn observe_count(label: &str, value: u64) {
     if value != 0 {
         COLUMNAR_READ_COUNT
@@ -932,6 +933,7 @@ pub(crate) fn observe_count(label: &str, value: u64) {
     }
 }
 
+/// Adds a nonzero columnar byte count to its Prometheus counter.
 pub(crate) fn observe_bytes(label: &str, value: u64) {
     if value != 0 {
         COLUMNAR_READ_BYTES
@@ -940,6 +942,7 @@ pub(crate) fn observe_bytes(label: &str, value: u64) {
     }
 }
 
+/// Observes a nonzero stage duration in seconds in the Prometheus histogram.
 pub(crate) fn observe_elapsed(label: &str, value: Duration) {
     if !value.is_zero() {
         READ_STAGE_ELAPSED

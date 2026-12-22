@@ -1852,6 +1852,14 @@ async fn authoritative_narthex_preparation_without_sidecars(
         return;
     }
     write_with_tags(&engine, &region, 8, 1000, Some(20.0), &["b", "x"]).await;
+    // Synchronous compaction makes the encoded reader independent of background scheduling.
+    let memtable = region.version().memtables.list_memtables().pop().unwrap();
+    memtable.compact(false).unwrap();
+    let ranges = memtable.ranges(None, Default::default()).unwrap();
+    assert!(ranges.ranges.values().any(|range| matches!(
+        range.encoded().map(|range| range.data),
+        Some(crate::memtable::EncodedData::Narthex(_))
+    )));
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     let pool = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
     let ctx = QueryScanContext {
@@ -1950,6 +1958,15 @@ async fn authoritative_narthex_preparation_without_sidecars(
         };
         assert_eq!(rows as u64, sum("num_rows"));
         assert_eq!(stage != 1, sum("num_mem_ranges") > 0);
+        if stage == 0 {
+            assert_eq!(sum("mem_rows"), 2);
+            assert!(sum("mem_batches") > 0);
+            assert!(
+                reported
+                    .iter()
+                    .any(|p| p["metrics"]["mem_scan_cost"].is_string())
+            );
+        }
         assert_eq!(stage != 0, sum("num_sst_rows") > 0);
     }
     assert_eq!(pool.reserved(), 0);
