@@ -519,7 +519,8 @@ def run_remote_case(
             "--candidate-http-port", str(targets[1].http_port),
             "--output", str(report), "--http-timeout", str(args.http_timeout),
         ]
-        with measure_context if measure_context is not None else nullcontext():
+        context = measure_context(targets) if measure_context is not None else nullcontext()
+        with context:
             measure_status = subprocess.run(measure, check=False).returncode
         if measure_status != 0 and not report.exists():
             return measure_status

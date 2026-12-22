@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import sys
 import tempfile
@@ -39,6 +40,22 @@ M = MINUTE + 57
 PRIME_START, MEASURED_START = M - 3600, M - 3540
 START_CLOCK = MINUTE + 58.312
 EXIT_CLOCK = MINUTE + 63.0
+FIRST_RAW = ((M - 3900 + 59) // 60) * 60
+LAST_RAW = (M // 60) * 60
+TARGETS = [types.SimpleNamespace(name="base", datanode_http_port=4001),
+           types.SimpleNamespace(name="candidate", datanode_http_port=4002)]
+NORMAL_METRICS = (0, 0, 393216, 280576)
+
+
+def metric_streams(*values):
+    streams = []
+    for value in values:
+        if isinstance(value, Exception):
+            streams.append(value)
+        else:
+            body = value if isinstance(value, str) else f"# TYPE {driver.METRIC} counter\n{driver.METRIC} {value}\n"
+            streams.append(io.BytesIO(body.encode()))
+    return streams
 
 
 def make_prepare_report(base_value: object = "true", candidate_value: object = "true") -> dict:
@@ -135,8 +152,7 @@ class RealTailSlideCaseTest(unittest.TestCase):
                 driver.validate_report(bad, M)
 
     def test_measure_window_phase_and_off_grid_fixture_coverage(self) -> None:
-        first_raw = ((M - 3900 + 59) // 60) * 60
-        last_raw = (M // 60) * 60
+        first_raw, last_raw = FIRST_RAW, LAST_RAW
         self.assertLess(last_raw, M)
         with tempfile.TemporaryDirectory() as tmp:
             runtime, report_path = Path(tmp) / "case.runtime.toml", Path(tmp) / "report.json"
@@ -144,11 +160,12 @@ class RealTailSlideCaseTest(unittest.TestCase):
 
             def run(wall, mono, body, raw_start=first_raw, raw_end=last_raw) -> None:
                 ticks, mono_ticks = iter(wall), iter(mono)
-                with driver.measure_window(
-                    runtime, template, raw_start, raw_end, report_path,
-                    lambda: next(ticks), monotonic=lambda: next(mono_ticks),
-                ):
-                    report_path.write_text(json.dumps(body), encoding="utf-8")
+                with patch.object(driver.urllib.request, "urlopen", side_effect=metric_streams(*NORMAL_METRICS)):
+                    with driver.measure_window(
+                        TARGETS, runtime, template, raw_start, raw_end, report_path,
+                        lambda: next(ticks), monotonic=lambda: next(mono_ticks),
+                    ):
+                        report_path.write_text(json.dumps(body), encoding="utf-8")
 
             elapsed = EXIT_CLOCK - START_CLOCK
             run([START_CLOCK, EXIT_CLOCK], [10.0, 10.0 + elapsed], self.report)
@@ -171,14 +188,109 @@ class RealTailSlideCaseTest(unittest.TestCase):
                 run([START_CLOCK], [10.0], {"status": "ok"}, raw_end=last_raw - 60)
             self.assertEqual(json.loads(report_path.read_text(encoding="utf-8"))["status"], "failed")
             with self.assertRaises(KeyError):
-                with driver.measure_window(
-                    runtime, template, MINUTE - 3960, MINUTE - 3960 + 119 * 60, report_path,
-                    lambda: float(MINUTE), monotonic=lambda: 0.0,
-                ):
-                    raise KeyError("entered")
+                with patch.object(driver.urllib.request, "urlopen", side_effect=metric_streams(*NORMAL_METRICS)):
+                    with driver.measure_window(
+                        TARGETS, runtime, template, MINUTE - 3960, MINUTE - 3960 + 119 * 60, report_path,
+                        lambda: float(MINUTE), monotonic=lambda: 0.0,
+                    ):
+                        raise KeyError("entered")
             self.assertIn(f'start = "{MINUTE - 1 - 3600}"', runtime.read_text(encoding="utf-8"))
             rendered = tomllib.loads(runtime.read_text(encoding="utf-8"))
             self.assertEqual(rendered["scenario"]["queries"][2]["query"], driver.probe_query(MINUTE - 1))
+
+    def test_validate_report_failure_uses_short_error_or_status(self) -> None:
+        for report, message in (
+            ({"status": "failed", "error": "boom", "targets": [{"detail": "x" * 100}]}, "measure report is not successful: boom"),
+            ({"status": "failed"}, "measure report is not successful: failed"),
+            (None, "measure report is not successful: NoneType"),
+        ):
+            with self.subTest(message=message), self.assertRaises(ValueError) as context:
+                driver.validate_report(report, M)
+            self.assertEqual(str(context.exception), message)
+
+    def test_metric_scrape_requires_single_finite_unlabeled_sample(self) -> None:
+        target = types.SimpleNamespace(name="base", datanode_http_port=4321)
+        with patch.object(driver.urllib.request, "urlopen",
+                          side_effect=[io.BytesIO(f"{driver.METRIC} 42\n".encode())]) as urlopen:
+            self.assertEqual(driver.read_rows_return(target), 42.0)
+        self.assertEqual(urlopen.call_args.args[0], "http://127.0.0.1:4321/metrics")
+        self.assertTrue(0 < urlopen.call_args.kwargs["timeout"] <= 10)
+        labeled = f'{driver.METRIC}{{host="a"}} 1\n# TYPE {driver.METRIC} counter\n'
+        for body, message in (
+            ("", "missing"),
+            (labeled, "missing"),
+            (f"{driver.METRIC} nan\n", "non-finite"),
+            (f"{driver.METRIC} +Inf\n", "non-finite"),
+            (f"{driver.METRIC} nope\n", "malformed"),
+            (f"{driver.METRIC} 1\n{driver.METRIC} 2\n", "expected one"),
+            (f"{driver.METRIC} -1\n", "negative"),
+        ):
+            with self.subTest(message=message), \
+                    patch.object(driver.urllib.request, "urlopen", side_effect=[io.BytesIO(body.encode())]), \
+                    self.assertRaisesRegex(ValueError, message):
+                driver.read_rows_return(target)
+        with patch.object(driver.urllib.request, "urlopen", side_effect=OSError("refused")), \
+                self.assertRaisesRegex(ValueError, "cannot read"):
+            driver.read_rows_return(target)
+
+    def test_scan_witness_accepts_savings_and_rejects_full_recompute_or_partial_counts(self) -> None:
+        before = {"base": 0, "candidate": 0}
+        self.assertEqual(driver.validate_scan_witness(before, {"base": 393216, "candidate": 280576}),
+                         {"base": 393216.0, "candidate": 280576.0})
+        for accepted in ({"base": 393216, "candidate": 262145}, {"base": 393216, "candidate": 336896}):
+            driver.validate_scan_witness(before, accepted)
+        for before_values, after_values, message in (
+            (before, {"base": 393216, "candidate": 393216}, "saving below 56320"),
+            (before, {"base": 393216, "candidate": 336897}, "saving below 56320"),
+            (before, {"base": 393216, "candidate": 262144}, r"candidate <= 262144"),
+            (before, {"base": 393216, "candidate": 196608}, r"candidate <= 262144"),
+            (before, {"base": 449536, "candidate": 393216}, "candidate > 336896"),
+            (before, {"base": 449536, "candidate": 336897}, "candidate > 336896"),
+            ({"base": 100, "candidate": 100}, {"base": 90, "candidate": 200}, "reset"),
+            ({"base": 100, "candidate": 100}, {"base": 100, "candidate": 200}, "non-positive delta"),
+            ({"base": float("nan"), "candidate": 0}, {"base": 393216, "candidate": 280576}, "non-finite"),
+            (before, {"base": 393216, "candidate": float("inf")}, "non-finite"),
+        ):
+            with self.subTest(after=after_values, message=message), self.assertRaisesRegex(ValueError, message):
+                driver.validate_scan_witness(before_values, after_values)
+
+    def test_measure_window_wraps_measure_with_scan_witness(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime, report_path = Path(tmp) / "case.runtime.toml", Path(tmp) / "report.json"
+            template = driver.TEMPLATE.read_text(encoding="utf-8")
+
+            def run(body, streams, calls=None) -> None:
+                ticks, mono = iter([START_CLOCK, EXIT_CLOCK]), iter([10.0, 10.0 + EXIT_CLOCK - START_CLOCK])
+                with patch.object(driver.urllib.request, "urlopen", side_effect=metric_streams(*streams)) as urlopen:
+                    try:
+                        with driver.measure_window(
+                            TARGETS, runtime, template, FIRST_RAW, LAST_RAW, report_path,
+                            lambda: next(ticks), monotonic=lambda: next(mono),
+                        ):
+                            report_path.write_text(json.dumps(body), encoding="utf-8")
+                    finally:
+                        if calls is not None:
+                            calls.extend((call.args[0], call.kwargs["timeout"]) for call in urlopen.call_args_list)
+
+            calls = []
+            with self.assertRaisesRegex(RuntimeError, "saving below 56320"):
+                run(self.report, (0, 0, 393216, 393216), calls)
+            self.assertEqual([url for url, _ in calls],
+                             ["http://127.0.0.1:4001/metrics", "http://127.0.0.1:4002/metrics"] * 2)
+            self.assertTrue(all(0 < timeout <= 10 for _, timeout in calls))
+            failed = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(failed["status"], "failed")
+            for needle in ("before=0/0", "after=393216/393216", "candidate=393216", "saving=0"):
+                self.assertIn(needle, failed["error"])
+
+            with self.assertRaisesRegex(RuntimeError, "cannot read"):
+                run(self.report, (0, 0, 393216, OSError("timeout")))
+            self.assertEqual(json.loads(report_path.read_text(encoding="utf-8"))["status"], "failed")
+
+            original = {"status": "failed", "error": "measurement exploded"}
+            with self.assertRaisesRegex(RuntimeError, "measurement exploded"):
+                run(original, NORMAL_METRICS)
+            self.assertEqual(json.loads(report_path.read_text(encoding="utf-8"))["error"], "measurement exploded")
 
     def test_native_default_and_plan_probe_are_verified_before_measure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -203,7 +315,7 @@ class RealTailSlideCaseTest(unittest.TestCase):
             entered = False
             with self.assertRaisesRegex(RuntimeError, "native|Native PromQL"):
                 with driver.measure_window(
-                    runtime, template, ((M - 3900 + 59) // 60) * 60, (M // 60) * 60, report_path,
+                    TARGETS, runtime, template, FIRST_RAW, LAST_RAW, report_path,
                     lambda: float(START_CLOCK), monotonic=lambda: 10.0, prepare_path=prepare,
                 ):
                     entered = True
@@ -212,18 +324,22 @@ class RealTailSlideCaseTest(unittest.TestCase):
             prepare.unlink()
             with self.assertRaisesRegex(RuntimeError, "cannot read native-route prepare report"):
                 with driver.measure_window(
-                    runtime, template, ((M - 3900 + 59) // 60) * 60, (M // 60) * 60, report_path,
+                    TARGETS, runtime, template, FIRST_RAW, LAST_RAW, report_path,
                     lambda: float(START_CLOCK), monotonic=lambda: 10.0, prepare_path=prepare,
                 ):
                     entered = True
             self.assertFalse(entered)
 
     def test_outer_hooks_only_the_measure_subprocess(self) -> None:
-        outer, events = driver.load_outer(), []
+        outer, events, seen = driver.load_outer(), [], []
 
         class Hook:
             def __enter__(self): events.append("hook-enter")
             def __exit__(self, *_): events.append("hook-exit")
+
+        def factory(targets):
+            seen.append(targets)
+            return Hook()
 
         def run(command, **kwargs):
             phase = command[1]
@@ -234,8 +350,9 @@ class RealTailSlideCaseTest(unittest.TestCase):
 
         with (tempfile.TemporaryDirectory() as tmp, patch.object(outer, "allocate_ports", return_value=list(range(10000, 10016))),
               patch.object(outer, "start_component"), patch.object(outer, "stop_component"), patch.object(outer.subprocess, "run", side_effect=run)):
-            status = outer.run_remote_case(types.SimpleNamespace(http_timeout="1"), Path("case.toml"), Path(tmp), Path("base"), Path("candidate"), Path("fixture"), Path("runner"), measure_context=Hook())
+            status = outer.run_remote_case(types.SimpleNamespace(http_timeout="1"), Path("case.toml"), Path(tmp), Path("base"), Path("candidate"), Path("fixture"), Path("runner"), measure_context=factory)
         self.assertEqual(status, 0)
+        self.assertEqual([(t.name, t.datanode_http_port) for t in seen[0]], [("base", 10003), ("candidate", 10011)])
         measure = events.index("measure")
         self.assertEqual(events[measure - 1 : measure + 2], ["hook-enter", "measure", "hook-exit"])
         self.assertNotIn("hook-enter", events[: measure - 1])
@@ -275,7 +392,7 @@ class RealTailSlideCaseTest(unittest.TestCase):
             case_path, work = Path(case), Path(work_dir)
             test.assertEqual(case_path.read_text(encoding="utf-8").count("__PRIME_START__"), 1)
             (work / "prepare-remote.json").write_text(json.dumps(make_prepare_report()), encoding="utf-8")
-            with measure_context:
+            with measure_context(TARGETS):
                 (work / "query-regression-report.json").write_text(json.dumps({"status": "ok", "targets": [], "thresholds": []}), encoding="utf-8")
                 now[0] = float(MINUTE + 118.0)
             return 0
@@ -285,7 +402,8 @@ class RealTailSlideCaseTest(unittest.TestCase):
             args = types.SimpleNamespace(work_dir=Path(tmp), http_timeout="300", base_bin=Path("base"),
                                          candidate_bin=Path("candidate"), fixture_generator=Path("fixture"), runner=Path("runner"),
                                          summary_script=Path(tmp) / "missing.py", summary_output=None)
-            self.assertEqual(driver.run_case(args, outer, clock=lambda: float(now[0])), 1)
+            with patch.object(driver.urllib.request, "urlopen", side_effect=metric_streams(*NORMAL_METRICS)):
+                self.assertEqual(driver.run_case(args, outer, clock=lambda: float(now[0])), 1)
             failed = json.loads((Path(tmp) / "query-regression-report.json").read_text(encoding="utf-8"))
             self.assertEqual(failed["status"], "failed")
             self.assertIn("phase window", failed["error"])

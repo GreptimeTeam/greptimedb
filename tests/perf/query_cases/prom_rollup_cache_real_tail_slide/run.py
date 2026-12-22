@@ -25,6 +25,7 @@ import os
 import subprocess
 import sys
 import time
+import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -41,6 +42,13 @@ NATIVE_FRONTEND_CONFIG = "[query]\nexperimental_native_promql = true\n"
 PRIME_NAME, MEASURED_NAME, PROBE_NAME = "prime_prev_step", "slide_refresh_real_tail", "native_route_plan_probe"
 STEP_S, POINTS, SERIES = 60, 60, 2048
 RAW_PAST_S, RAW_SAMPLES = 3960, 120
+METRIC = "greptime_mito_read_rows_return_sum"
+METRIC_TIMEOUT_S = 5.0
+EXPECTED_SAVING_ROWS = 55 * SERIES
+MIN_SAVING_ROWS = EXPECTED_SAVING_ROWS // 2
+FULL_READ_ROWS = (POINTS + 5 - 1) * SERIES
+TWO_READ_ROWS = 2 * FULL_READ_ROWS
+MAX_CANDIDATE_ROWS = 3 * FULL_READ_ROWS - MIN_SAVING_ROWS
 
 
 def probe_query(m_s: int) -> str:
@@ -74,12 +82,82 @@ def mark_failed(report_path: Path, error: object, report: object = None) -> None
         except (OSError, ValueError):
             loaded = {}
         report = loaded if isinstance(loaded, dict) else {}
+    if report.get("status") == "failed" and report.get("error"):
+        return
     report.update(status="failed", error=str(error))
     report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def _fail(report_path: Path, error: object, report: object = None) -> RuntimeError:
+    mark_failed(report_path, error, report)
+    return RuntimeError(str(error))
+
+
 def _positive(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+
+
+def read_rows_return(target: object) -> float:
+    port = target.datanode_http_port
+    url = f"http://127.0.0.1:{port}/metrics"
+    try:
+        with urllib.request.urlopen(url, timeout=METRIC_TIMEOUT_S) as response:
+            text = response.read().decode("utf-8", errors="replace")
+    except Exception as error:
+        raise ValueError(f"cannot read {METRIC} from {getattr(target, 'name', port)} ({url}): {error}") from error
+    values = []
+    for raw in text.splitlines():
+        fields = raw.split()
+        if len(fields) < 2 or fields[0] != METRIC:
+            continue
+        try:
+            value = float(fields[1])
+        except ValueError as error:
+            raise ValueError(f"malformed {METRIC} sample {raw!r}") from error
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite {METRIC} sample {raw!r}")
+        values.append(value)
+    if not values:
+        raise ValueError(f"missing unlabeled {METRIC} in {url}")
+    if len(values) != 1:
+        raise ValueError(f"expected one unlabeled {METRIC} in {url}, got {len(values)}")
+    if values[0] < 0:
+        raise ValueError(f"negative {METRIC} in {url}: {values[0]:g}")
+    return values[0]
+
+
+def _scan_summary(before: dict[str, float], after: dict[str, float], deltas: dict[str, float]) -> str:
+    return (
+        f"before={float(before['base']):g}/{float(before['candidate']):g} "
+        f"after={float(after['base']):g}/{float(after['candidate']):g} "
+        f"base={deltas['base']:g} candidate={deltas['candidate']:g} "
+        f"saving={deltas['base'] - deltas['candidate']:g}"
+    )
+
+
+def validate_scan_witness(before: dict[str, float], after: dict[str, float]) -> dict[str, float]:
+    deltas = {}
+    for name in ("base", "candidate"):
+        _require(name in before and name in after, f"scan witness lacks {name} {METRIC} sample")
+        start, end = float(before[name]), float(after[name])
+        _require(math.isfinite(start) and math.isfinite(end),
+                 f"{name} {METRIC} non-finite: {start} -> {end}")
+        if end < start:
+            raise ValueError(f"{name} {METRIC} reset: {start:g} -> {end:g}")
+        delta = end - start
+        if not math.isfinite(delta) or delta <= 0:
+            raise ValueError(f"{name} {METRIC} non-positive delta: {start:g} -> {end:g}, delta={delta:g}")
+        deltas[name] = delta
+    saving = deltas["base"] - deltas["candidate"]
+    candidate = deltas["candidate"]
+    summary = _scan_summary(before, after, deltas)
+    if saving < MIN_SAVING_ROWS:
+        raise ValueError(f"scan witness saving below {MIN_SAVING_ROWS}: {summary}")
+    if candidate <= TWO_READ_ROWS:
+        raise ValueError(f"scan witness candidate <= {TWO_READ_ROWS} (third full read missing): {summary}")
+    if candidate > MAX_CANDIDATE_ROWS:
+        raise ValueError(f"scan witness candidate > {MAX_CANDIDATE_ROWS} (saving not observed): {summary}")
+    return deltas
 
 
 def _normalize(response: object, start_s: int) -> dict:
@@ -134,7 +212,11 @@ def validate_native_default(prepare_path: Path) -> None:
 
 
 def validate_report(report: object, m_s: int) -> None:
-    _require(isinstance(report, dict) and report.get("status") == "ok", "measure report is not successful")
+    if not isinstance(report, dict) or report.get("status") != "ok":
+        detail = report.get("status") if isinstance(report, dict) else type(report).__name__
+        if isinstance(report, dict) and report.get("error"):
+            detail = report["error"]
+        raise ValueError(f"measure report is not successful: {detail}")
     prime_start, prime_end, measured_start, measured_end = m_s - 3600, m_s - 60, m_s - 3540, m_s
     expected = [
         (PRIME_NAME, "prom_http", QUERY, str(prime_start), str(prime_end), "60s", 0, 0, False),
@@ -178,32 +260,31 @@ def validate_report(report: object, m_s: int) -> None:
 
 @contextmanager
 def measure_window(
-    runtime_case: Path, template: str, raw_start_s: int, raw_end_s: int, report_path: Path, clock,
+    targets, runtime_case: Path, template: str, raw_start_s: int, raw_end_s: int, report_path: Path, clock,
     monotonic=None, prepare_path: Path | None = None,
 ):
     monotonic = monotonic or time.monotonic
+    targets = list(targets)
     started = clock()
     started_mono = monotonic()
     m_s = int(started) - 1
     first_raw_s = ((m_s - 3900 + 59) // 60) * 60
     last_raw_s = (m_s // 60) * 60
     start_phase = started - m_s
-    if (
-        not 0 < start_phase < 60
-        or raw_start_s % 60 != 0
-        or raw_end_s % 60 != 0
-        or raw_start_s > first_raw_s
-        or raw_end_s < last_raw_s
-    ):
-        error = f"fixture [{raw_start_s}, {raw_end_s}] does not cover the window from M={m_s}"
-        mark_failed(report_path, error)
-        raise RuntimeError(error)
-    if prepare_path is not None:
-        try:
+    try:
+        if (
+            not 0 < start_phase < 60
+            or raw_start_s % 60 != 0
+            or raw_end_s % 60 != 0
+            or raw_start_s > first_raw_s
+            or raw_end_s < last_raw_s
+        ):
+            raise ValueError(f"fixture [{raw_start_s}, {raw_end_s}] does not cover the window from M={m_s}")
+        if prepare_path is not None:
             validate_native_default(Path(prepare_path))
-        except Exception as error:
-            mark_failed(report_path, error)
-            raise RuntimeError(str(error)) from error
+        before = {target.name: read_rows_return(target) for target in targets}
+    except Exception as error:
+        raise _fail(report_path, error) from error
     runtime_case.write_text(render_case(template, raw_start_s, m_s), encoding="utf-8")
     yield
     report = None
@@ -214,9 +295,11 @@ def measure_window(
             raise ValueError(f"measurement left the 60s phase window from M={m_s}")
         report = json.loads(report_path.read_text(encoding="utf-8"))
         validate_report(report, m_s)
+        after = {target.name: read_rows_return(target) for target in targets}
+        deltas = validate_scan_witness(before, after)
+        print(f"scan witness {METRIC}: {_scan_summary(before, after, deltas)}", flush=True)
     except Exception as error:
-        mark_failed(report_path, error, report)
-        raise RuntimeError(str(error)) from error
+        raise _fail(report_path, error, report) from error
 
 
 def load_outer(path: Path = OUTER_SCRIPT):
@@ -227,15 +310,6 @@ def load_outer(path: Path = OUTER_SCRIPT):
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
-
-
-def _mark_failed_if_needed(report_path: Path, error: object) -> None:
-    try:
-        existing = json.loads(report_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        existing = None
-    if not isinstance(existing, dict) or existing.get("status") != "failed":
-        mark_failed(report_path, error, existing)
 
 
 def run_case(args: argparse.Namespace, outer, *, clock=time.time) -> int:
@@ -258,8 +332,8 @@ def run_case(args: argparse.Namespace, outer, *, clock=time.time) -> int:
         status = outer.run_remote_case(
             args, runtime_case, work_dir,
             Path(args.base_bin), Path(args.candidate_bin), Path(args.fixture_generator), Path(args.runner),
-            measure_context=measure_window(
-                runtime_case, template, raw_start_s, raw_end_s, report_path, clock,
+            measure_context=lambda targets: measure_window(
+                targets, runtime_case, template, raw_start_s, raw_end_s, report_path, clock,
                 prepare_path=work_dir / "prepare-remote.json",
             ),
         )
@@ -267,7 +341,7 @@ def run_case(args: argparse.Namespace, outer, *, clock=time.time) -> int:
         print(f"error: {exc}", flush=True)
         error = exc
     if status != 0:
-        _mark_failed_if_needed(report_path, f"query regression failed with status {status}" if error is None else error)
+        mark_failed(report_path, error if error is not None else f"query regression failed with status {status}")
     summary = Path(args.summary_script)
     if status == 0 and report_path.exists() and summary.exists():
         output = Path(args.summary_output) if args.summary_output else work_dir / "query-regression-summary.md"

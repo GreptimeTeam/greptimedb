@@ -342,36 +342,54 @@ A separate untimed plan probe (`native_route_plan_probe`) adds an existing
 runner's existing probe sends the native-route hint once per target and requires
 a `FusedSeries`/`FusedSeriesExec` node in that JSON plan tree, failing closed when
 the native planner declines. This is a route probe only: it runs through
-`/v1/sql`, does not time or observe the `prom_http` requests, does not prove cache
-reuse or a cache hit, and is not a scan witness. The pipeline still relies on the
-verified engine default plus successful `prom_http` responses and matrix
-comparison; no fallback path is reported as native.
+`/v1/sql`, does not time or observe the `prom_http` requests, and does not prove
+cache reuse or a cache hit. The pipeline still relies on the verified engine
+default plus successful `prom_http` responses and matrix comparison; no fallback
+path is reported as native.
 
-The outer driver exposes an optional context manager around only the
-`query_regression_runner measure` invocation. Immediately before measurement the
-case hook validates the prepare report's native-default results and anchors the
-output end at `M = int(wall_time) - 1`, checks the minute-aligned raw fixture
-covers the actual required first sample `ceil((M-3900)/60)*60` through the last
-sample `floor(M/60)*60`, and writes the 60-point prime window `[M-3600s, M-60s]`
-and measured slide `[M-3540s, M]`. Both windows share one output phase one step
-apart; `M` need not lie on the minute-aligned raw grid. The first query is
-validated once by the runner and is untimed (`iterations = 0`); the measured
-slide query has `warmup = 0` and `iterations = 1` so validation or warmup cannot
-turn the timed slide into an exact repeat. The plan probe after it is untimed
+The outer driver accepts an optional `measure_context(targets)` factory and
+enters the context it returns around only the `query_regression_runner measure`
+invocation. Immediately before measurement the case hook validates the prepare
+report's native-default results and anchors the output end at
+`M = int(wall_time) - 1`, checks the minute-aligned raw fixture covers the actual
+required first sample `ceil((M-3900)/60)*60` through the last sample
+`floor(M/60)*60`, and writes the 60-point prime window `[M-3600s, M-60s]` and
+measured slide `[M-3540s, M]`. Both windows share one output phase one step apart;
+`M` need not lie on the minute-aligned raw grid. The first query is validated
+once by the runner and is untimed (`iterations = 0`); the measured slide query
+has `warmup = 0` and `iterations = 1` so validation or warmup cannot turn the
+timed slide into an exact repeat. The plan probe after it is untimed
 (`iterations = 0`) and adds no timed sample.
 
 Using wall and monotonic clocks, the hook enforces `0 < wall_time - M < 60s` at
 measurement start and immediately after measurement, before teardown, so the
 entire measurement stays within the phase window that leaves exactly five real
 tail points; crossing a wall-clock minute inside that window is allowed, while
-leaving a 60-second phase window fails closed. The report is then validated:
-successful base/candidate targets with no validation errors, one actual prime
-validation, exactly one measured slide per target, one untimed native-route plan
-probe per target, positive finite timings, and 2048 unique label sets × 60 finite
-timestamps for both windows, with the full normalized base and candidate results
-equal. Mismatches mark the report failed and return nonzero. No speedup or
-latency threshold is asserted, and there is no sleep or polling. This case does
-not replace `prom_rollup_cache_warm_range`.
+leaving a 60-second phase window fails closed.
+
+The hook also reads each target's local datanode `/metrics` with a bounded
+5-second timeout before and after measurement, parsing the unlabeled
+`greptime_mito_read_rows_return_sum` counter. Missing, non-finite, reset, or
+non-positive counter deltas fail closed. This is aggregated scan-row evidence
+for this case, not a cache-hit counter: each complete read over the fixture is
+`(60 + 5 - 1) * 2048 = 131072` rows, and the measurement aggregate includes the
+prime, untimed TQL probe, and measured slide, or up to three complete reads.
+With the cache working the expected counts are 393216 for base and 280576 for
+candidate (saving `55 * 2048`); a disabled cache reads 393216 on both. The
+witness requires `base - candidate >= 55 * 2048 / 2`, a candidate delta strictly
+greater than `2 * 131072` to reject a missing third read, and a candidate delta
+at most `3 * 131072 - 55 * 2048 / 2 = 336896` to reject full recomputation or
+missing savings. Success prints both targets' before/after values and saving;
+failures report the same values with the reason without overwriting an existing
+measurement error.
+
+The report is then validated: successful base/candidate targets with no
+validation errors, one actual prime validation, exactly one measured slide per
+target, one untimed native-route plan probe per target, positive finite timings,
+and 2048 unique label sets × 60 finite timestamps for both windows, with the full
+normalized base and candidate results equal. Mismatches mark the report failed
+and return nonzero. No latency or speedup threshold is asserted, and there is no
+sleep or polling. This case does not replace `prom_rollup_cache_warm_range`.
 
 ## OTLP trace load scenario
 
