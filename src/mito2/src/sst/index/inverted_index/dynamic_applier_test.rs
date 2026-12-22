@@ -534,6 +534,89 @@ fn test_dynamic_index_admission_matrix() {
     assert_eq!(None, admit(vec![two_columns]));
 }
 
+#[test]
+fn test_dynamic_index_extracts_membership_under_bounds_and_skips_unsupported_siblings() {
+    let metadata = test_metadata();
+    let indexed = indexed_column_ids(&metadata);
+    let admit =
+        |exprs: Vec<Arc<dyn PhysicalExpr>>| admit_dynamic_filters(&metadata, &indexed, &exprs);
+
+    // The producer's flat `bounds AND lookup` shape, with the lookup represented as a
+    // positive `IN` list: bounds are skipped and the membership alone is admitted.
+    let bounds = phys_combine(
+        phys_cmp("tag", Operator::GtEq, ScalarValue::Int64(Some(1))),
+        Operator::And,
+        phys_cmp("tag", Operator::LtEq, ScalarValue::Int64(Some(9))),
+    );
+    let in_list = phys_in_list("tag", int64_list(&[2, 4, 6]), false);
+    for filter in [
+        phys_combine(bounds.clone(), Operator::And, in_list.clone()),
+        phys_combine(in_list, Operator::And, bounds.clone()),
+    ] {
+        let admitted = admit(vec![filter]).expect("membership under bounds is admitted");
+        assert_eq!("tag", admitted.column.name);
+        assert_eq!(TAG_COLUMN_ID, admitted.column.column_id);
+        assert_eq!(1, admitted.atoms.len());
+        assert_eq!(
+            logical_atom("tag", int64_list(&[2, 4, 6])),
+            admitted.atoms[0]
+        );
+    }
+
+    // The same producer shape with an equality atom.
+    let equality = phys_combine(
+        bounds.clone(),
+        Operator::And,
+        phys_eq("tag", ScalarValue::Int64(Some(5))),
+    );
+    let admitted = admit(vec![equality]).expect("equality under bounds is admitted");
+    assert_eq!(1, admitted.atoms.len());
+    assert_eq!(
+        col("tag").eq(Expr::Literal(ScalarValue::Int64(Some(5)), None)),
+        admitted.atoms[0]
+    );
+    // A bounds-only filter still declines.
+    assert!(admit(vec![bounds.clone()]).is_none());
+
+    // No descent through OR, CASE or NOT: a positive IN inside them is not extracted.
+    let in_or = phys_combine(
+        phys_in_list("tag", int64_list(&[1]), false),
+        Operator::Or,
+        phys_in_list("tag", int64_list(&[2]), false),
+    );
+    assert!(admit(vec![in_or.clone()]).is_none());
+    assert!(admit(vec![phys_combine(bounds.clone(), Operator::And, in_or)]).is_none());
+    let not_in: Arc<dyn PhysicalExpr> =
+        Arc::new(NotExpr::new(phys_in_list("tag", int64_list(&[1]), false)));
+    assert!(admit(vec![phys_combine(bounds.clone(), Operator::And, not_in)]).is_none());
+    let case_in: Arc<dyn PhysicalExpr> = Arc::new(
+        CaseExpr::try_new(
+            None,
+            vec![(
+                phys_in_list("tag", int64_list(&[1]), false),
+                lit(ScalarValue::Boolean(Some(true))),
+            )],
+            Some(lit(ScalarValue::Boolean(Some(false)))),
+        )
+        .unwrap(),
+    );
+    assert!(admit(vec![phys_combine(bounds.clone(), Operator::And, case_in)]).is_none());
+
+    // A malformed membership next to bounds still declines instead of being partially
+    // translated: a NULL literal is not dropped, and a mismatched literal type is refused.
+    for bad_in in [
+        phys_in_list(
+            "tag",
+            vec![ScalarValue::Int64(Some(1)), ScalarValue::Int64(None)],
+            false,
+        ),
+        phys_in_list("tag", vec![ScalarValue::Float64(Some(1.5))], false),
+    ] {
+        let filter = phys_combine(bounds.clone(), Operator::And, bad_in);
+        assert!(admit(vec![filter]).is_none());
+    }
+}
+
 // ---------------------------------------------------------------------------
 // NULL guards
 // ---------------------------------------------------------------------------

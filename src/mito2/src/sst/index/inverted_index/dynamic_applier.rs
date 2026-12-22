@@ -20,10 +20,12 @@
 //! inverted-index predicates through the ordinary [`InvertedIndexApplierBuilder`]. Its
 //! row selection is intersected with, and never replaces, the static selection.
 //!
-//! Only positive `IN`/`=` atoms on one directly indexed tag are admitted. Range
-//! predicates and unsupported shapes decline; there is no membership-size gate. Each
-//! translation is a pruning hint, intersected with the static selection and never cached
-//! in the shared result cache. Nullable tags require per-file zero-NULL statistics.
+//! Positive `IN`/`=` conjuncts on one directly indexed tag are extracted from the
+//! top-level `AND`; unsupported conjuncts such as bounds are skipped and `OR`, `CASE` and
+//! `NOT` are never entered. When no conjunct is admitted the translation declines; there
+//! is no membership-size gate. Each translation is a pruning hint, intersected with the
+//! static selection and never cached in the shared result cache. Nullable tags require
+//! per-file zero-NULL statistics.
 //!
 //! A clear invalidates the applier for the rest of its execution, including when another
 //! filter is published before the next file. The next execution owns a fresh applier.
@@ -584,23 +586,27 @@ fn declared_column_name(handle: &DynamicFilterPhysicalExpr) -> Option<String> {
     column_name
 }
 
-/// Splits top-level conjunctions and translates each atom.
-fn collect_atoms(expr: &Arc<dyn PhysicalExpr>, out: &mut Vec<(String, Expr)>) -> Option<()> {
+/// Collects the positive `IN`/`=` atoms among the top-level `AND` conjuncts.
+///
+/// Unsupported conjuncts are skipped whole, so every admitted atom is a necessary condition
+/// of the full conjunctive filter. The traversal does not descend into them.
+fn collect_atoms(expr: &Arc<dyn PhysicalExpr>, out: &mut Vec<(String, Expr)>) {
     if let Some(binary) = expr.downcast_ref::<BinaryExpr>()
         && *binary.op() == Operator::And
     {
-        collect_atoms(binary.left(), out)?;
-        collect_atoms(binary.right(), out)?;
-        return Some(());
+        collect_atoms(binary.left(), out);
+        collect_atoms(binary.right(), out);
+        return;
     }
-    out.push(translate_conjunct(expr)?);
-    Some(())
+    if let Some(atom) = translate_conjunct(expr) {
+        out.push(atom);
+    }
 }
 
 /// Translates one admitted physical atom back to the equivalent logical expression.
 ///
-/// Returns the referenced column name and the logical atom. Every other shape is rejected:
-/// this is the phase-1 admission matrix of the prototype.
+/// Returns the referenced column name and the logical atom. Every other shape is
+/// unsupported.
 fn translate_conjunct(expr: &Arc<dyn PhysicalExpr>) -> Option<(String, Expr)> {
     if let Some(in_list) = expr.downcast_ref::<InListExpr>() {
         if in_list.negated() || in_list.list().is_empty() {
@@ -667,9 +673,11 @@ fn nonnull_literal(expr: &Arc<dyn PhysicalExpr>) -> Option<ScalarValue> {
 
 /// Admits the dynamic filters of phase 1 and translates them to logical atoms.
 ///
-/// Rejects everything but positive, top-level-conjunct, single-column `IN` lists and
-/// equalities over one direct tag column, and rejects a literal whose concrete type is not
-/// exactly the column's declared `String`/`Int64` type.
+/// Extracts positive, top-level-conjunct, single-column `IN` lists and equalities over one
+/// direct tag column. Unsupported conjuncts are skipped whole and `OR`/`CASE`/`NOT` are
+/// never entered. A publication with no admitted conjunct, atoms on more than one column,
+/// or a literal whose concrete type is not exactly the column's declared `String`/`Int64`
+/// type declines.
 pub(crate) fn admit_dynamic_filters(
     metadata: &RegionMetadata,
     indexed_column_ids: &HashSet<ColumnId>,
@@ -677,7 +685,7 @@ pub(crate) fn admit_dynamic_filters(
 ) -> Option<AdmittedFilters> {
     let mut pairs = Vec::new();
     for filter in filters {
-        collect_atoms(filter, &mut pairs)?;
+        collect_atoms(filter, &mut pairs);
     }
 
     let mut column_name: Option<String> = None;
