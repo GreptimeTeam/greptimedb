@@ -110,6 +110,17 @@ fn narthex_object_dir<'a>(region_dir: &str, file_id: FileId, path: &'a str) -> O
     is_canonical.then_some(parent)
 }
 
+/// Returns true if the entry belongs to a registered Narthex artifact or Puffin index.
+fn is_write_guarded_entry(entry: &Entry, active_ids: &HashSet<FileId>) -> bool {
+    if let Some(file_id) = location::parse_narthex_file_id(entry.path()) {
+        return active_ids.contains(&file_id);
+    }
+    matches!(
+        location::parse_sst_object_path(entry.name()),
+        Ok((file_id, SstObjectType::Puffin(_))) if active_ids.contains(&file_id)
+    )
+}
+
 /// Whether an unknown (untracked) entry is withheld only by the young-object
 /// rule. Such objects must be revisited later; a dropped region depends on its
 /// meta tombstone to be discovered by a later GC pass at all.
@@ -535,8 +546,12 @@ impl LocalGcWorker {
             }
             // SSTs written for pending tails but not committed yet, and SSTs of a newer
             // manifest, are not in this snapshot, so a full listing would take them for orphans.
+            // A lost manifest response leaves the installed snapshot possibly behind storage even
+            // when `has_update` misses the delta, so it is not safe to list from either.
             if self.full_file_listing {
-                let skip_reason = if !manifest.pending_tails.is_empty() {
+                let skip_reason = if manager.committed_manifest_if_certain().is_none() {
+                    Some("uncertain_manifest")
+                } else if !manifest.pending_tails.is_empty() {
                     Some("pending_tails")
                 } else {
                     match manager.has_update().await {
@@ -568,7 +583,7 @@ impl LocalGcWorker {
             None
         };
 
-        let all_entries = if let Some(manifest) = &manifest
+        let mut all_entries = if let Some(manifest) = &manifest
             && self.full_file_listing
         {
             // do the time consuming listing only when full_file_listing is true(and region is open)
@@ -584,6 +599,14 @@ impl LocalGcWorker {
         } else {
             vec![]
         };
+        if let Some(region) = &region
+            && !all_entries.is_empty()
+        {
+            let active_ids = region.manifest_ctx.write_guard_registry.active_file_ids();
+            if !active_ids.is_empty() {
+                all_entries.retain(|entry| !is_write_guarded_entry(entry, &active_ids));
+            }
+        }
         let mode = if self.full_file_listing {
             "full_listing"
         } else {
@@ -673,8 +696,9 @@ impl LocalGcWorker {
         let snapshot_changed = !deletable_files.is_empty()
             && if let (Some(region), Some(snapshot)) = (&region, &manifest) {
                 let manifest_guard = region.manifest_ctx.manifest_manager.read().await;
-                manifest_guard.is_stopped()
-                    || manifest_guard.manifest().manifest_version != snapshot.manifest_version
+                manifest_guard
+                    .committed_manifest_if_certain()
+                    .is_none_or(|committed| committed.manifest_version != snapshot.manifest_version)
                     || !matches!(region.state(), RegionRoleState::Leader(_))
             } else {
                 false

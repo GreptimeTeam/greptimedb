@@ -1412,13 +1412,19 @@ async fn run_local(resources: Arc<SeriesTaskResources>, attempt: MergeAttempt) -
         drop(local_permit);
         return classify_live_error(error);
     }
+    let id = RegionFileId::new(attempt.region.region_id, FileId::random());
+    let _write_guard = attempt
+        .region
+        .manifest_ctx
+        .write_guard_registry
+        .guard(id.file_id());
     let result = tokio::select! {
         biased;
         _ = cancellation.cancelled() => {
             drop(local_permit);
             return AttemptOutcome::Skipped(CompactionCancelledSnafu.build());
         }
-        result = merge_local_series(&resources, &attempt) => result,
+        result = merge_local_series(&resources, &attempt, id) => result,
     };
     drop(local_permit);
     let additions = match result {
@@ -1431,10 +1437,9 @@ async fn run_local(resources: Arc<SeriesTaskResources>, attempt: MergeAttempt) -
 async fn merge_local_series(
     resources: &SeriesTaskResources,
     attempt: &MergeAttempt,
+    id: RegionFileId,
 ) -> Result<Vec<FileMeta>> {
-    let region_id = attempt.region.region_id;
     let layer = &attempt.region.access_layer;
-    let id = RegionFileId::new(region_id, FileId::random());
     let result = narthex::merge_series(
         layer,
         resources.write_cache.as_ref(),
@@ -2988,6 +2993,67 @@ mod tests {
         assert!(
             crate::series_index::remote::validate_merge_input(&manifest, region_id, &collision)
                 .is_err()
+        );
+        engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_local_merge_releases_its_write_guard_after_publish() {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                schedule_compaction_after_edit: false,
+                experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                ..Default::default()
+            })
+            .await;
+        let id = RegionId::new(1024, 0);
+        create_series_region(&engine, id, None).await;
+        let region = engine.get_region(id).unwrap();
+        for (tag, timestamp) in [("a", 1_000), ("b", 2_000), ("c", 3_000), ("d", 4_000)] {
+            flush_sample(&engine, &region, tag, 7, timestamp).await;
+        }
+        let registry = region.manifest_ctx.write_guard_registry.clone();
+        crate::test_util::reconcile_series_indexes(&engine, id).await;
+
+        let merged = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let indexes = region
+                    .version()
+                    .ssts
+                    .series_indexes()
+                    .keys()
+                    .copied()
+                    .collect::<Vec<_>>();
+                if let [only] = indexes[..]
+                    && !registry.is_registered(only)
+                {
+                    break only;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the merge must publish one index and release its write guard");
+        let index = region.version().ssts.series_indexes()[&merged].clone();
+        let path = index
+            .meta_ref()
+            .file_path(region.access_layer.table_dir(), region.path_type());
+        assert!(
+            region
+                .access_layer
+                .object_store()
+                .exists(&path)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            (
+                common_time::Timestamp::new_millisecond(1_000),
+                common_time::Timestamp::new_millisecond(4_000)
+            ),
+            index.time_range(),
+            "the surviving index covers every merged input"
         );
         engine.stop().await.unwrap();
     }
