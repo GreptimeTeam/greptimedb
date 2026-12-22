@@ -35,7 +35,7 @@ use crate::json::value::decode_json_variant;
 use crate::json::{JsonSettings, TypeHintMismatchPolicy, coerce_json_value_to_type};
 use crate::vectors::MutableVector;
 use crate::vectors::json::builder::{JsonVectorBuilder, json2_physical_data_type};
-use crate::vectors::json::variant::variant_to_json_values;
+use crate::vectors::json::variant::project_variant_values;
 
 pub struct JsonArray<'a> {
     inner: &'a ArrayRef,
@@ -164,13 +164,27 @@ impl JsonArray<'_> {
         Ok(builder.to_vector().to_arrow_array())
     }
 
+    /// Reconstruct only the requested top-level member as a binary JSON object.
+    /// Older layouts do not have a separate remainder; use their normal projection.
+    pub fn project_json2_member(&self, field: &Field, member: &str) -> Result<ArrayRef> {
+        if json2_remainder_field(field)?.is_some() {
+            project_json_values(self.json2_values_for(Some(member))?, &DataType::Binary)
+        } else {
+            self.project_to(&DataType::Binary)
+        }
+    }
+
     fn json2_values(&self) -> Result<Vec<Value>> {
+        self.json2_values_for(None)
+    }
+
+    fn json2_values_for(&self, member: Option<&str>) -> Result<Vec<Value>> {
         let structs = self.inner.as_struct_opt().context(AlignJsonArraySnafu {
             reason: "JSON2 layout v2 root array must be a struct",
         })?;
         let remainder = structs.column_by_name(JSON2_REMAINDER_FIELD_NAME);
         let mut remainders = if let Some(remainder) = remainder {
-            variant_to_json_values(remainder)?
+            project_variant_values(remainder, member)?
         } else {
             vec![None; structs.len()]
         };
@@ -195,7 +209,9 @@ impl JsonArray<'_> {
             };
 
             for (child, column) in structs.fields().iter().zip(structs.columns()) {
-                if child.name() == JSON2_REMAINDER_FIELD_NAME {
+                if child.name() == JSON2_REMAINDER_FIELD_NAME
+                    || member.is_some_and(|key| child.name() != key)
+                {
                     continue;
                 }
                 let mut value = JsonArray::from(column).try_get_value(i)?;
@@ -362,7 +378,9 @@ mod test {
     use super::*;
     use crate::extension::json::{Json2ExtensionType, JsonMetadata};
     use crate::json::{JsonSettings, JsonTypeHint};
-    use crate::vectors::json::variant::{json_values_to_variant, variant_field};
+    use crate::vectors::json::variant::{
+        json_values_to_variant, variant_field, variant_to_json_values,
+    };
 
     #[test]
     fn test_try_get_value() -> Result<()> {
@@ -617,6 +635,22 @@ mod test {
             }),
             JsonArray::from(&array).json2_values()?[1]
         );
+        let full = JsonArray::from(&array).json2_values()?;
+        for key in [
+            "cold",
+            "count",
+            "nested",
+            "missing",
+            JSON2_REMAINDER_FIELD_NAME,
+        ] {
+            let partial = JsonArray::from(&array).project_json2_member(&field, key)?;
+            for (row, doc) in full.iter().enumerate() {
+                let expected = doc
+                    .get(key)
+                    .map_or_else(|| json!({}), |v| json!({(key): v}));
+                assert_eq!(expected, JsonArray::from(&partial).try_get_value(row)?);
+            }
+        }
         let target = DataType::Struct(
             vec![
                 Arc::new(Field::new("cold", DataType::UInt64, true)),

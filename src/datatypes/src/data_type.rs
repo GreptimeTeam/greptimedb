@@ -708,6 +708,11 @@ impl ConcreteDataType {
     }
 
     pub fn json2(native_type: JsonNativeType) -> ConcreteDataType {
+        // Projection keys belong to scan requests, not output schemas.
+        let native_type = match native_type {
+            JsonNativeType::ProjectedVariant(_) => JsonNativeType::Variant,
+            other => other,
+        };
         ConcreteDataType::Json(JsonType::json2(Arc::new(native_type)))
     }
 }

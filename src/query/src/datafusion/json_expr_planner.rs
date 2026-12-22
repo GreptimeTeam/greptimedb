@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use arrow_schema::Field;
 use arrow_schema::extension::ExtensionType;
+use common_function::scalars::json::JSON_PATH_QUERY;
 use common_function::scalars::json::json_get::{JsonGetWithType, parse_json_get_path};
 use datafusion_common::arrow::datatypes::DataType;
 use datafusion_common::{
@@ -40,6 +41,7 @@ use sqlparser::ast::BinaryOperator;
 /// Rewrites JSON-aware SQL expressions into DataFusion expressions.
 ///
 /// This planner handles the following cases:
+/// - Expands `json_path_query` into one SQL row per matching JSON item.
 /// - Rewrites compound identifiers on JSON extension columns into `json_get` function.
 ///   For example, `select a.b.c` => `select json_get(a, '$.b.c')`.
 /// - Extends a JSON path with list indexes and fields following an index.
@@ -163,15 +165,20 @@ impl ExprPlanner for JsonExprPlanner {
         )))
     }
 
-    /// Rewrites JSON2 arguments without taking over the final function planning.
-    ///
-    /// `Original` carries the possibly modified raw expression to subsequent planners and then
-    /// DataFusion's default function construction. Returning `Planned` would short-circuit both.
+    /// Plan set-returning JSON queries here, before DataFusion extracts UNNEST
+    /// expressions from the SELECT list. Leave scalar calls to subsequent planners.
     fn plan_scalar(
         &self,
         mut expr: RawScalarExpr,
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
+        if expr.func.name() == JSON_PATH_QUERY {
+            // Non-outer UNNEST skips null and empty lists but preserves JSON null,
+            // which is a non-null binary item. Nested JSON arrays stay single items.
+            return Ok(PlannerResult::Planned(datafusion_expr::unnest(
+                expr.func.call(expr.args),
+            )));
+        }
         if expr.func.name().eq_ignore_ascii_case(JsonGetWithType::NAME) && expr.args.len() == 2 {
             let field = match &expr.args[0] {
                 // Resolving an unqualified column may require JOIN USING information unavailable
@@ -530,6 +537,43 @@ mod tests {
                 Expr::Literal(ScalarValue::Utf8(Some(path.to_string())), None),
             ],
         ))
+    }
+
+    #[test]
+    fn test_plan_json_path_query() -> Result<()> {
+        let field = Field::new("doc", DataType::Struct(Fields::empty()), true)
+            .with_extension_type(Json2ExtensionType::default());
+        let schema =
+            DFSchema::from_unqualified_fields(Fields::from(vec![field]), Default::default())?;
+        let plan = |name: &str| {
+            let func = common_function::function_registry::FUNCTION_REGISTRY
+                .get_function(name)
+                .unwrap()
+                .provide(Default::default());
+            JsonExprPlanner.plan_scalar(
+                RawScalarExpr {
+                    func: Arc::new(func),
+                    args: vec![datafusion_expr::col("doc"), datafusion_expr::lit("$[*]")],
+                },
+                &schema,
+            )
+        };
+        let PlannerResult::Planned(rows) = plan(JSON_PATH_QUERY)? else {
+            panic!("expected row expansion");
+        };
+        assert_eq!(rows.get_type(&schema)?, DataType::BinaryView);
+        let Expr::Unnest(unnest) = rows else {
+            panic!("expected UNNEST");
+        };
+        assert!(!unnest.outer);
+        assert_eq!(
+            unnest.expr.get_type(&schema)?,
+            DataType::new_list(DataType::BinaryView, true)
+        );
+        for name in ["json_path_query_array", "json_path_query_first"] {
+            assert!(matches!(plan(name)?, PlannerResult::Original(_)));
+        }
+        Ok(())
     }
 
     #[test]

@@ -2469,6 +2469,7 @@ fn explain_json_type(target: &JsonNativeType) -> JsonValue {
             .collect(),
         JsonNativeType::Array(item) => JsonValue::Array(vec![explain_json_type(item)]),
         JsonNativeType::Number(number) => json!(number),
+        JsonNativeType::ProjectedVariant(key) => json!({"ProjectedVariant": key}),
         JsonNativeType::Null
         | JsonNativeType::Bool
         | JsonNativeType::String

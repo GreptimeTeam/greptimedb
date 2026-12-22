@@ -27,16 +27,19 @@ use datatypes::arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::extension::json::{JsonMetadata, is_json2_extension_type};
 use datatypes::json::{JsonSettings, TypeHintMismatchPolicy};
+use datatypes::types::json_type::JsonNativeType;
 use datatypes::vectors::json::array::JsonArray;
 use datatypes::vectors::json::json2_physical_data_type;
 use futures::Stream;
 use futures::stream::BoxStream;
 use serde_json::from_str;
 use snafu::{ResultExt, ensure};
+use store_api::metadata::RegionMetadata;
 
 use crate::error::{
     CastColumnSnafu, DataTypeMismatchSnafu, NewRecordBatchSnafu, Result, UnexpectedSnafu,
 };
+use crate::read::read_columns::JsonTargetTypes;
 use crate::sst::parquet::Json2TargetLayout;
 
 pub(crate) type ProjectedRecordBatchStream = BoxStream<'static, Result<RecordBatch>>;
@@ -91,6 +94,8 @@ pub struct JsonSchemaAligner<S> {
     all_roots_present: bool,
     /// Alignment mode with parsed and validated rewrite settings.
     mode: ResolvedAlignMode,
+    /// Optional top-level member per JSON2 column, for binary query targets only.
+    projected_members: Arc<HashMap<String, String>>,
     /// The cache for whether incoming batches already match output schema.
     is_schema_matched: Option<bool>,
 }
@@ -132,9 +137,32 @@ where
             expected_input_col_num,
             all_roots_present,
             mode,
+            projected_members: Arc::default(),
             is_schema_matched: None,
         })
     }
+
+    pub(crate) fn with_projected_members(mut self, members: Arc<HashMap<String, String>>) -> Self {
+        self.projected_members = members;
+        self
+    }
+}
+
+/// Resolve scan column IDs against the input layout, which may predate a rename.
+pub(crate) fn projected_members(
+    metadata: &RegionMetadata,
+    targets: &JsonTargetTypes,
+) -> HashMap<String, String> {
+    targets
+        .iter()
+        .filter_map(|(id, target)| {
+            let JsonNativeType::ProjectedVariant(key) = target else {
+                return None;
+            };
+            let name = &metadata.column_by_id(*id)?.column_schema.name;
+            Some((name.clone(), key.clone()))
+        })
+        .collect()
 }
 
 impl<S> Stream for JsonSchemaAligner<S>
@@ -163,6 +191,7 @@ where
                         &this.projected_root_presence,
                         this.expected_input_col_num,
                         &this.mode,
+                        &this.projected_members,
                     )))
                 }
             }
@@ -179,6 +208,7 @@ where
 pub(crate) fn align_query_batch(
     batch: RecordBatch,
     query_schema: &SchemaRef,
+    members: &HashMap<String, String>,
 ) -> Result<RecordBatch> {
     let mut aligned = None;
     for target in query_schema
@@ -191,7 +221,7 @@ pub(crate) fn align_query_batch(
         };
         let source = batch.schema_ref().field(index);
         if source.data_type() != target.data_type() {
-            let array = align_array(batch.column(index), source, target)?;
+            let array = align_array(batch.column(index), source, target, members)?;
             let (fields, columns) = aligned.get_or_insert_with(|| {
                 (
                     batch.schema_ref().fields().to_vec(),
@@ -218,6 +248,7 @@ fn align_projected_batch(
     projected_root_presence: &[bool],
     expected_input_col_num: usize,
     mode: &ResolvedAlignMode,
+    members: &HashMap<String, String>,
 ) -> Result<RecordBatch> {
     ensure!(
         rb.columns().len() == expected_input_col_num,
@@ -242,7 +273,7 @@ fn align_projected_batch(
 
         let array = match mode {
             ResolvedAlignMode::AlignToSchema => {
-                align_array(rb.column(idx), input_schema.field(idx), field)?
+                align_array(rb.column(idx), input_schema.field(idx), field, members)?
             }
             ResolvedAlignMode::Rewrite { columns } => match columns.get(field.name()) {
                 Some(settings) => rewrite_array(rb.column(idx), input_schema.field(idx), settings)?,
@@ -260,6 +291,7 @@ fn align_array(
     source_array: &ArrayRef,
     source_field: &Field,
     target_field: &FieldRef,
+    members: &HashMap<String, String>,
 ) -> Result<ArrayRef> {
     if source_array.data_type() == target_field.data_type() {
         return Ok(source_array.clone());
@@ -267,7 +299,13 @@ fn align_array(
 
     if is_json2_extension_type(target_field) {
         if is_json2_extension_type(source_field) {
-            return JsonArray::from(source_array)
+            let json = JsonArray::from(source_array);
+            if let Some(member) = members.get(target_field.name()) {
+                return json
+                    .project_json2_member(source_field, member)
+                    .context(DataTypeMismatchSnafu);
+            }
+            return json
                 .project_to_v2(source_field, target_field.data_type())
                 .context(DataTypeMismatchSnafu);
         }
@@ -1018,13 +1056,13 @@ mod tests {
                 .with_extension_type(Json2ExtensionType::default()),
             Field::new("value", DataType::Int64, true),
         ]);
-        let aligned = align_query_batch(input, &target)?;
+        let aligned = align_query_batch(input, &target, &HashMap::new())?;
         assert_eq!(batch.num_columns() + 1, aligned.num_columns());
         assert_eq!("value", aligned.schema_ref().field(0).name());
         assert!(Arc::ptr_eq(&values, aligned.column(0)));
         assert_eq!("j", aligned.schema_ref().field(1).name());
         assert_eq!(&DataType::Binary, aligned.column(1).data_type());
-        let repeated = align_query_batch(aligned.clone(), &target)?;
+        let repeated = align_query_batch(aligned.clone(), &target, &HashMap::new())?;
         assert!(Arc::ptr_eq(aligned.column(1), repeated.column(1)));
         Ok(())
     }
