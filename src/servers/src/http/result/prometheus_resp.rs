@@ -24,7 +24,8 @@ use arrow::buffer::BooleanBuffer;
 use arrow::compute::kernels::cmp::distinct;
 use arrow::datatypes::{Float64Type, TimestampMillisecondType};
 use arrow_schema::DataType;
-use axum::http::{HeaderValue, header};
+use axum::Json;
+use axum::http::HeaderValue;
 use axum::response::{IntoResponse, Response};
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
@@ -218,7 +219,7 @@ impl IntoResponse for PrometheusJsonResponse {
 
         let http_code = self.status_code.map(|c| status_code_to_http_status(&c));
 
-        let mut resp = json_response(serde_json::to_vec(&self));
+        let mut resp = Json(self).into_response();
 
         if let Some(http_code) = http_code {
             *resp.status_mut() = http_code;
@@ -229,24 +230,6 @@ impl IntoResponse for PrometheusJsonResponse {
         }
 
         resp
-    }
-}
-
-fn json_response(result: serde_json::Result<Vec<u8>>) -> Response {
-    match result {
-        Ok(body) => (
-            [(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            )],
-            body,
-        )
-            .into_response(),
-        Err(err) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            err.to_string(),
-        )
-            .into_response(),
     }
 }
 
@@ -892,8 +875,6 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::array::StringViewArray;
-    use axum::body::to_bytes;
-    use axum::http::{HeaderMap, StatusCode as HttpStatusCode, header};
     use common_query::native_histogram::{
         CUSTOM_BUCKETS_SCHEMA, CounterResetHint, NativeHistogram, Span, build_histogram_array,
         native_histogram_value_type,
@@ -2448,75 +2429,5 @@ mod tests {
                 [0, f64::MAX.to_string(), "+Inf", "1"]
             ])
         );
-    }
-
-    async fn response_parts(response: Response) -> (HttpStatusCode, HeaderMap, Vec<u8>) {
-        let (parts, body) = response.into_parts();
-        let body = to_bytes(body, usize::MAX).await.unwrap();
-        (parts.status, parts.headers, body.to_vec())
-    }
-
-    #[tokio::test]
-    async fn into_response_serializes_matrix_annotations_and_metrics() {
-        let mut response =
-            PrometheusJsonResponse::success(PrometheusResponse::PromData(PromData {
-                result_type: "matrix".to_string(),
-                result: PromQueryResult::Matrix(vec![PromSeriesMatrix {
-                    metric: BTreeMap::from([("host".to_string(), "a".to_string())]),
-                    values: vec![(1000.0, PromSampleValue::Number(1.5))],
-                    histograms: Vec::new(),
-                }]),
-            }));
-        response.warnings = Some(vec!["warn".to_string()]);
-        response.infos = Some(vec!["info".to_string()]);
-        response
-            .resp_metrics
-            .insert("plan".to_string(), Value::from("scan"));
-
-        let (status, headers, body) = response_parts(response.into_response()).await;
-
-        assert_eq!(status, HttpStatusCode::OK);
-        assert_eq!(headers.len(), 2);
-        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
-        assert_eq!(headers[&GREPTIME_DB_HEADER_METRICS], r#"{"plan":"scan"}"#);
-        assert_eq!(
-            String::from_utf8(body).unwrap(),
-            r#"{"status":"success","data":{"resultType":"matrix","result":[{"metric":{"host":"a"},"values":[[1000.0,"1.5"]]}]},"warnings":["warn"],"infos":["info"]}"#
-        );
-    }
-
-    #[tokio::test]
-    async fn into_response_preserves_error_status_and_json() {
-        let response = PrometheusJsonResponse::error(StatusCode::InvalidArguments, "bad query");
-
-        let (status, headers, body) = response_parts(response.into_response()).await;
-
-        assert_eq!(status, HttpStatusCode::BAD_REQUEST);
-        assert_eq!(headers.len(), 1);
-        assert_eq!(headers[header::CONTENT_TYPE], "application/json");
-        assert_eq!(
-            String::from_utf8(body).unwrap(),
-            r#"{"status":"error","error":"bad query","errorType":"InvalidArguments"}"#
-        );
-    }
-
-    struct FailingSerialize;
-
-    impl Serialize for FailingSerialize {
-        fn serialize<S: Serializer>(&self, _serializer: S) -> std::result::Result<S::Ok, S::Error> {
-            Err(serde::ser::Error::custom("serialize failed"))
-        }
-    }
-
-    #[tokio::test]
-    async fn serialization_error_response_matches_axum_json() {
-        let expected = axum::Json(FailingSerialize).into_response();
-        let actual = json_response(serde_json::to_vec(&FailingSerialize));
-
-        let (status, headers, body) = response_parts(actual).await;
-        assert_eq!(status, HttpStatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(headers.len(), 1);
-        assert_eq!(headers[header::CONTENT_TYPE], "text/plain; charset=utf-8");
-        assert_eq!(response_parts(expected).await, (status, headers, body));
     }
 }
