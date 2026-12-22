@@ -71,26 +71,28 @@ pub(crate) enum StagingCommitOutcome {
     Fenced,
 }
 
-impl StagingCommitOutcome {
-    fn next_state(self, downgrade_started: bool, lease_expired: bool) -> RegionState {
-        match self {
-            Self::Fenced => RegionState::Follower,
-            _ if downgrade_started => RegionState::Leader(LeaderState::DOWNGRADING),
-            _ if lease_expired => RegionState::Follower,
-            Self::Committed => RegionState::Leader(LeaderState::NORMAL),
-            Self::Retryable => RegionState::Leader(LeaderState::STAGING),
-        }
-    }
-}
-
 /// Result of applying a role grant to this instance. The engine delivers worker notifications.
 pub(crate) struct LeaseOutcome {
-    /// An accepted grant may leave the current state unchanged.
+    /// Whether [RegionLeadership::apply_lease] accepted the grant.
+    /// An accepted grant may leave the region's role unchanged.
     pub(crate) applied: bool,
     /// Time spent waiting for the Leader lease if this grant ended the wait.
     pub(crate) ended_wait: Option<Duration>,
     /// The state replaced by the grant, if any.
     pub(crate) replaced: Option<RegionState>,
+}
+
+/// Whether a catchup that began on a region repeats the catchup whose promotion's Leader lease
+/// the region awaits, see [RegionLeadership::begin_catchup].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AwaitedPromotion {
+    /// The region awaits no Leader lease.
+    NoPendingPromotion,
+    /// The catchup carries the candidate lease id recorded by the pending promotion.
+    SameMigration,
+    /// The catchup carries another id or none: one of a migration after a rolled-back one, or of
+    /// a migration recovered after a metasrv leader change, which registers a new id.
+    OtherOrUnknownMigration,
 }
 
 /// What [RegionLeadership::promote_unless_reload_pending] did.
@@ -133,19 +135,6 @@ struct PromotionFence {
     promoted_by: Option<u64>,
 }
 
-/// Whether a catchup that began on a region repeats the catchup whose promotion's Leader lease
-/// the region awaits, see [RegionLeadership::begin_catchup].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AwaitedPromotion {
-    /// The region awaits no Leader lease.
-    NoPendingPromotion,
-    /// The catchup carries the candidate lease id recorded by the pending promotion.
-    SameMigration,
-    /// The catchup carries another id or none: one of a migration after a rolled-back one, or of
-    /// a migration recovered after a metasrv leader change, which registers a new id.
-    OtherOrUnknownMigration,
-}
-
 impl RegionLeadership {
     /// Initializes leadership for a newly opened instance.
     pub(crate) fn new(region_id: RegionId, state: RegionState, node_lease: Arc<NodeLease>) -> Self {
@@ -173,30 +162,6 @@ impl RegionLeadership {
         let fence = self.promotion_fence.lock().unwrap();
         (self.current_state() == RegionState::Leader(LeaderState::STAGING) && !fence.stopped)
             .then_some(fence.staging_session)
-    }
-
-    /// Only edits and drops can start in staging. An edit publishes to the staged
-    /// manifest, and a failed drop marker write must preserve the staging session.
-    fn begin_operation(&self, operation: RegionOperation) -> Result<LeaderState> {
-        let expected = match operation {
-            RegionOperation::Edit | RegionOperation::Drop => {
-                if self.current_state() == RegionState::Leader(LeaderState::STAGING) {
-                    LeaderState::STAGING
-                } else {
-                    LeaderState::NORMAL
-                }
-            }
-            RegionOperation::Alter | RegionOperation::Truncate => LeaderState::NORMAL,
-            RegionOperation::EnterStaging | RegionOperation::EndStaging => {
-                return UnexpectedSnafu {
-                    reason: format!("{operation:?} requires a staging transition"),
-                }
-                .fail();
-            }
-        };
-        let active = expected.with_operation(operation);
-        self.compare_exchange_state(expected, RegionState::Leader(active))?;
-        Ok(active)
     }
 
     /// Starts an alter on an idle normal leader.
@@ -305,23 +270,6 @@ impl RegionLeadership {
         .inspect_err(|_| self.clear_staging_partition_info())
     }
 
-    /// Sets the state of the region to given state if the current state equals to
-    /// the expected.
-    fn compare_exchange_state(&self, expect: LeaderState, state: RegionState) -> Result<()> {
-        let expected = RegionState::Leader(expect);
-        self.state
-            .compare_exchange(expected, state)
-            .map_err(|actual| {
-                RegionStateSnafu {
-                    region_id: self.region_id,
-                    state: actual,
-                    expect: expected,
-                }
-                .build()
-            })?;
-        Ok(())
-    }
-
     /// Enters staging after the old staging manifest has been cleared.
     pub(crate) fn enter_staging(&self) -> Result<()> {
         let mut fence = self.promotion_fence.lock().unwrap();
@@ -332,6 +280,7 @@ impl RegionLeadership {
         fence.staging_session += 1;
         Ok(())
     }
+
     /// Returns the current region role state.
     pub(crate) fn current_state(&self) -> RegionState {
         self.state.load()
@@ -353,10 +302,6 @@ impl RegionLeadership {
         let mut current = self.staging_partition_info.lock().unwrap();
         debug_assert!(current.is_none());
         *current = Some(staging_partition_info);
-    }
-
-    fn clear_staging_partition_info(&self) {
-        *self.staging_partition_info.lock().unwrap() = None;
     }
 
     /// Leaves an idle staging leader and clears its partition information.
@@ -383,8 +328,15 @@ impl RegionLeadership {
         Ok(Instant::now())
     }
 
-    /// Resolves the commit against downgrades and lease expiry under the promotion fence.
-    /// Only a return to staging retains the partition information for a retry.
+    /// Leaves [LeaderState::ENDING_STAGING] under the promotion fence.
+    /// The first matching rule determines the next state.
+    ///
+    /// 1. [RegionState::Follower] if the commit failed because of a manifest version conflict
+    ///    or an expired lease.
+    /// 2. [LeaderState::DOWNGRADING] if a downgrade began after `ending_started_at`.
+    /// 3. [RegionState::Follower] if the leader lease has expired.
+    /// 4. [LeaderState::NORMAL] (writable) if the commit succeeded.
+    /// 5. [LeaderState::STAGING] otherwise. Only this case retains the partition info for a retry.
     pub(crate) fn leave_ending_staging(
         &self,
         ending_started_at: Instant,
@@ -423,6 +375,7 @@ impl RegionLeadership {
     pub(crate) fn is_leader_lease_expired(&self) -> bool {
         self.node_lease.now() >= self.leader_deadline.get()
     }
+
     /// Returns whether the region waits for a reload, see [crate::region::ManifestContext::fence_for_reload].
     pub(crate) fn is_reload_pending(&self) -> bool {
         self.promotion_fence.lock().unwrap().reload_pending
@@ -505,41 +458,6 @@ impl RegionLeadership {
         }
     }
 
-    /// A grant predating a downgrade or staging entry, or received during catchup,
-    /// cannot promote the region or end its wait.
-    fn apply_leader_lease(&self, issued_at: Instant) -> LeaseOutcome {
-        // A writable leader that received its Leader lease needs no change and takes no lock. One
-        // that awaits it takes the lock, so a catchup either demotes it first or finds the wait
-        // ended, see `begin_catchup`; a staging leader is promoted below.
-        if self.current_state() == RegionState::Leader(LeaderState::NORMAL)
-            && self.leader_lease_received()
-        {
-            return LeaseOutcome {
-                applied: true,
-                ended_wait: None,
-                replaced: None,
-            };
-        }
-        let fence = self.promotion_fence.lock().unwrap();
-        if issued_at < fence.downgrade_started_at
-            || issued_at < fence.staging_started_at
-            || fence.catching_up
-        {
-            return LeaseOutcome {
-                applied: false,
-                ended_wait: None,
-                replaced: None,
-            };
-        }
-        let ended_wait = self.record_leader_lease(issued_at);
-        let promotion = self.promote_unless_reload_pending(&fence, false);
-        LeaseOutcome {
-            applied: promotion.promoted,
-            ended_wait,
-            replaced: promotion.replaced,
-        }
-    }
-
     /// Promotes a region that caught up to a writable leader and ends its catchup, recording the
     /// catchup's `candidate_lease_id`. Returns false if the region waits for a reload or was
     /// stopped.
@@ -593,33 +511,6 @@ impl RegionLeadership {
         })
     }
 
-    /// Records a StagingLeader lease as [Self::record_leader_lease] does, unless a catchup runs on
-    /// the region.
-    fn record_staging_leader_lease(&self, issued_at: Instant) -> Option<Duration> {
-        let fence = self.promotion_fence.lock().unwrap();
-        if fence.catching_up {
-            return None;
-        }
-        self.record_leader_lease(issued_at)
-    }
-
-    /// Demotes the region to a follower for a lease the metasrv granted to it as the candidate of
-    /// a migration, unless the region [awaits its Leader lease](Self::awaits_leader_lease) (a
-    /// catchup of the migration promoted it, and the route switch that follows grants that lease;
-    /// after a rollback, the lease may belong to the next migration, whose catchup carries its
-    /// own candidate lease id, see [Self::begin_catchup]). Returns the state this call replaced,
-    /// None if it left the state unchanged.
-    ///
-    /// It holds the lock of [Self::promote_after_catchup], so a promotion is either seen or
-    /// happens after the demotion.
-    fn demote_candidate(&self) -> Option<RegionState> {
-        let _fence = self.promotion_fence.lock().unwrap();
-        if self.awaits_leader_lease() {
-            return None;
-        }
-        self.set_role(RegionRole::Follower)
-    }
-
     /// Ends a catchup that does not promote the region, so the next Leader lease promotes it.
     pub(crate) fn end_catchup(&self) {
         self.promotion_fence.lock().unwrap().catching_up = false;
@@ -637,26 +528,6 @@ impl RegionLeadership {
         assert!(self.awaits_leader_lease());
     }
 
-    /// Promotes the region unless it waits for a reload or was stopped. The caller holds the fence
-    /// lock.
-    fn promote_unless_reload_pending(&self, fence: &PromotionFence, by_catchup: bool) -> Promotion {
-        if fence.reload_pending || fence.stopped {
-            return Promotion {
-                promoted: false,
-                replaced: None,
-            };
-        }
-        if by_catchup {
-            // Before the role, so a lease that finds the region writable compares with it.
-            self.catchup_promoted_at
-                .store(lease_nanos(Instant::now()).max(1), Ordering::Relaxed);
-        }
-        Promotion {
-            promoted: true,
-            replaced: self.set_role(RegionRole::Leader),
-        }
-    }
-
     /// Counts an applied Leader lease (or StagingLeader lease, on a node whose writes need a lease)
     /// of a heartbeat sent at `issued_at` as received since the
     /// last catchup promotion. A heartbeat sent before the promotion does not count: its lease
@@ -671,17 +542,6 @@ impl RegionLeadership {
             return None;
         }
         self.end_leader_lease_wait(promoted_at)
-    }
-
-    /// Ends the wait of the catchup promotion at `promoted_at` if no other lease ended it since
-    /// it was read, and returns what [Self::record_leader_lease] returns for the lease that ends it.
-    fn end_leader_lease_wait(&self, promoted_at: u64) -> Option<Duration> {
-        self.catchup_promoted_at
-            .compare_exchange(promoted_at, 0, Ordering::Relaxed, Ordering::Relaxed)
-            .ok()?;
-        self.node_lease
-            .is_enabled()
-            .then(|| Duration::from_nanos(lease_nanos(Instant::now()).saturating_sub(promoted_at)))
     }
 
     /// Returns whether the region is a leader that no longer awaits its Leader lease. It reads both
@@ -778,6 +638,156 @@ impl RegionLeadership {
     /// Prevents further promotions before replay cancellation.
     pub(crate) fn mark_stopped(&self) {
         self.promotion_fence.lock().unwrap().stopped = true;
+    }
+
+    /// Only edits and drops can start in staging. An edit publishes to the staged
+    /// manifest, and a failed drop marker write must preserve the staging session.
+    fn begin_operation(&self, operation: RegionOperation) -> Result<LeaderState> {
+        let expected = match operation {
+            RegionOperation::Edit | RegionOperation::Drop => {
+                if self.current_state() == RegionState::Leader(LeaderState::STAGING) {
+                    LeaderState::STAGING
+                } else {
+                    LeaderState::NORMAL
+                }
+            }
+            RegionOperation::Alter | RegionOperation::Truncate => LeaderState::NORMAL,
+            RegionOperation::EnterStaging | RegionOperation::EndStaging => {
+                return UnexpectedSnafu {
+                    reason: format!("{operation:?} requires a staging transition"),
+                }
+                .fail();
+            }
+        };
+        let active = expected.with_operation(operation);
+        self.compare_exchange_state(expected, RegionState::Leader(active))?;
+        Ok(active)
+    }
+
+    /// Sets the state of the region to given state if the current state equals to
+    /// the expected.
+    fn compare_exchange_state(&self, expect: LeaderState, state: RegionState) -> Result<()> {
+        let expected = RegionState::Leader(expect);
+        self.state
+            .compare_exchange(expected, state)
+            .map_err(|actual| {
+                RegionStateSnafu {
+                    region_id: self.region_id,
+                    state: actual,
+                    expect: expected,
+                }
+                .build()
+            })?;
+        Ok(())
+    }
+
+    fn clear_staging_partition_info(&self) {
+        *self.staging_partition_info.lock().unwrap() = None;
+    }
+
+    /// A grant predating a downgrade or staging entry, or received during catchup,
+    /// cannot promote the region or end its wait.
+    fn apply_leader_lease(&self, issued_at: Instant) -> LeaseOutcome {
+        // A writable leader that received its Leader lease needs no change and takes no lock. One
+        // that awaits it takes the lock, so a catchup either demotes it first or finds the wait
+        // ended, see `begin_catchup`; a staging leader is promoted below.
+        if self.current_state() == RegionState::Leader(LeaderState::NORMAL)
+            && self.leader_lease_received()
+        {
+            return LeaseOutcome {
+                applied: true,
+                ended_wait: None,
+                replaced: None,
+            };
+        }
+        let fence = self.promotion_fence.lock().unwrap();
+        if issued_at < fence.downgrade_started_at
+            || issued_at < fence.staging_started_at
+            || fence.catching_up
+        {
+            return LeaseOutcome {
+                applied: false,
+                ended_wait: None,
+                replaced: None,
+            };
+        }
+        let ended_wait = self.record_leader_lease(issued_at);
+        let promotion = self.promote_unless_reload_pending(&fence, false);
+        LeaseOutcome {
+            applied: promotion.promoted,
+            ended_wait,
+            replaced: promotion.replaced,
+        }
+    }
+
+    /// Records a StagingLeader lease as [Self::record_leader_lease] does, unless a catchup runs on
+    /// the region.
+    fn record_staging_leader_lease(&self, issued_at: Instant) -> Option<Duration> {
+        let fence = self.promotion_fence.lock().unwrap();
+        if fence.catching_up {
+            return None;
+        }
+        self.record_leader_lease(issued_at)
+    }
+
+    /// Demotes the region to a follower for a lease the metasrv granted to it as the candidate of
+    /// a migration, unless the region [awaits its Leader lease](Self::awaits_leader_lease) (a
+    /// catchup of the migration promoted it, and the route switch that follows grants that lease;
+    /// after a rollback, the lease may belong to the next migration, whose catchup carries its
+    /// own candidate lease id, see [Self::begin_catchup]). Returns the state this call replaced,
+    /// None if it left the state unchanged.
+    ///
+    /// It holds the lock of [Self::promote_after_catchup], so a promotion is either seen or
+    /// happens after the demotion.
+    fn demote_candidate(&self) -> Option<RegionState> {
+        let _fence = self.promotion_fence.lock().unwrap();
+        if self.awaits_leader_lease() {
+            return None;
+        }
+        self.set_role(RegionRole::Follower)
+    }
+
+    /// Promotes the region unless it waits for a reload or was stopped. The caller holds the fence
+    /// lock.
+    fn promote_unless_reload_pending(&self, fence: &PromotionFence, by_catchup: bool) -> Promotion {
+        if fence.reload_pending || fence.stopped {
+            return Promotion {
+                promoted: false,
+                replaced: None,
+            };
+        }
+        if by_catchup {
+            // Before the role, so a lease that finds the region writable compares with it.
+            self.catchup_promoted_at
+                .store(lease_nanos(Instant::now()).max(1), Ordering::Relaxed);
+        }
+        Promotion {
+            promoted: true,
+            replaced: self.set_role(RegionRole::Leader),
+        }
+    }
+
+    /// Ends the wait of the catchup promotion at `promoted_at` if no other lease ended it since
+    /// it was read, and returns what [Self::record_leader_lease] returns for the lease that ends it.
+    fn end_leader_lease_wait(&self, promoted_at: u64) -> Option<Duration> {
+        self.catchup_promoted_at
+            .compare_exchange(promoted_at, 0, Ordering::Relaxed, Ordering::Relaxed)
+            .ok()?;
+        self.node_lease
+            .is_enabled()
+            .then(|| Duration::from_nanos(lease_nanos(Instant::now()).saturating_sub(promoted_at)))
+    }
+}
+
+impl StagingCommitOutcome {
+    fn next_state(self, downgrade_started: bool, lease_expired: bool) -> RegionState {
+        match self {
+            Self::Fenced => RegionState::Follower,
+            _ if downgrade_started => RegionState::Leader(LeaderState::DOWNGRADING),
+            _ if lease_expired => RegionState::Follower,
+            Self::Committed => RegionState::Leader(LeaderState::NORMAL),
+            Self::Retryable => RegionState::Leader(LeaderState::STAGING),
+        }
     }
 }
 
