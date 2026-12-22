@@ -44,6 +44,8 @@ use crate::cache::write_cache::{NarthexUpload, WriteCacheRef};
 use crate::error::{ComputeArrowSnafu, InvalidRecordBatchSnafu, NewRecordBatchSnafu, Result};
 use crate::metrics::SERIES_INDEX_BUILD_ELAPSED;
 use crate::read::FlatSource;
+use crate::series_index::MetricSeriesId;
+use crate::series_index::artifact_writer::PairWriteMetrics;
 use crate::series_index::columnar::reader::ColumnarReader;
 use crate::series_index::columnar::writer::MergeCursor;
 use crate::series_index::columnar::{ColumnarSeriesFormat, invalid, require};
@@ -51,7 +53,6 @@ use crate::series_index::format::FormatWriter;
 use crate::series_index::format::{SampleSelection, SamplesBatch, SamplesReadRequest};
 use crate::series_index::samples::ColumnarSamplesFormat;
 use crate::series_index::samples::bulk::NarthexBulkPart;
-use crate::series_index::{MetricSeriesId, artifact_writer};
 use crate::sst::file::{
     FileFormat, FileHandle, FileMeta, FileTimeRange, NarthexFileKind, RegionFileId, RegionIndexId,
 };
@@ -247,6 +248,7 @@ impl NarthexTarget<'_> {
 }
 
 struct SamplesWriteOptions<'a> {
+    pair_metrics: Option<Arc<PairWriteMetrics>>,
     samples_id: FileId,
     series_id: Option<FileId>,
     index_build: Option<SampleIndexBuild<'a>>,
@@ -282,6 +284,7 @@ pub async fn write_narthex_samples(
         cache: None,
     };
     let options = SamplesWriteOptions {
+        pair_metrics: None,
         samples_id: FileId::random(),
         series_id: None,
         index_build: None,
@@ -412,6 +415,11 @@ pub async fn write_narthex_pair(
 
 /// Writes one nonempty, sorted flat source with a caller-owned row observer.
 ///
+/// The enterprise bulk Remote Write frontend calls this API directly or via
+/// [`write_narthex_pair`]. The frontend exports `greptime_mito_narthex_pair_stage_seconds`.
+/// Ordinary engine flush and compaction use a different entry point and do not
+/// contribute to this histogram.
+///
 /// `row_observer` receives every batch `SamplesWriter::write_with_index` accepts, so a
 /// caller outside the engine can build an index over exactly the rows the file stores.
 /// This helper builds no samples sidecar, so the returned samples info carries no index
@@ -432,7 +440,9 @@ pub async fn write_narthex_pair_with_observer(
         region_dir,
         cache: None,
     };
+    let metrics = Arc::new(PairWriteMetrics::default());
     let options = SamplesWriteOptions {
+        pair_metrics: Some(metrics.clone()),
         samples_id,
         series_id: Some(series_id),
         index_build: None,
@@ -442,9 +452,10 @@ pub async fn write_narthex_pair_with_observer(
         use_file_sequence,
         context: SstWriteContext::default(),
     };
-    match artifact_writer::measure_pair(write_samples_inner(target, metadata, source, options))
-        .await
-    {
+    let start = Instant::now();
+    let result = write_samples_inner(target, metadata, source, options).await;
+    metrics.observe(start.elapsed());
+    match result {
         Ok((mut samples, Some(index))) if samples.len() == 1 => Ok((samples.remove(0), index)),
         Ok(_) => crate::error::InvalidRequestSnafu {
             region_id,
@@ -488,6 +499,7 @@ pub(crate) async fn write_samples(
         cache: request.cache_manager.write_cache(),
     };
     let options = SamplesWriteOptions {
+        pair_metrics: None,
         samples_id: FileId::random(),
         series_id: build_series.then(FileId::random),
         op_type: request.op_type,
@@ -590,6 +602,12 @@ async fn write_samples_inner(
     } else {
         None
     };
+    if let Some(metrics) = &options.pair_metrics {
+        writer.set_pair_metrics(metrics.clone());
+        if let Some(index) = &mut index {
+            index.writer.set_pair_metrics(metrics.clone());
+        }
+    }
     let (index_layer, mut sample_indexes) = match options.index_build {
         Some(SampleIndexBuild {
             layer,
@@ -635,7 +653,7 @@ async fn write_samples_inner(
                 None => batch,
             };
             let batch = {
-                let _timer = artifact_writer::timer(artifact_writer::SAMPLES);
+                let _timer = options.pair_metrics.as_ref().map(|m| m.samples());
                 writer
                     .write_with_index(&batch, index.as_mut().map(|index| index.writer.as_mut()))
                     .await?
@@ -681,7 +699,7 @@ async fn write_samples_inner(
     }
     let series = writer.num_series();
     let finished = {
-        let _timer = artifact_writer::timer(artifact_writer::SAMPLES);
+        let _timer = options.pair_metrics.as_ref().map(|m| m.samples());
         writer.finish().await
     };
     let (file_size, meta) = match finished {
@@ -727,7 +745,7 @@ async fn write_samples_inner(
     }
     let index = match index {
         Some(index) => {
-            let _timer = artifact_writer::timer(artifact_writer::SERIES);
+            let _timer = options.pair_metrics.as_ref().map(|m| m.series());
             Some(index.finish(time_range).await?)
         }
         None => None,
@@ -1437,6 +1455,7 @@ mod sidecar_tests {
             metadata,
             source,
             SamplesWriteOptions {
+                pair_metrics: None,
                 samples_id: store_api::storage::FileId::random(),
                 series_id: None,
                 index_build: Some(SampleIndexBuild {

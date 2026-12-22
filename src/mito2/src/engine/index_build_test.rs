@@ -3783,15 +3783,13 @@ async fn test_narthex_series_merge_leaves_sample_sketches() {
     let mut env = TestEnv::new().await;
     let (mut request, plugins, _, _) =
         narthex_sketch_setup(store_api::storage::consts::ReservedColumnId::table_id());
-    // Keep the four samples files stable while the series indexes merge.
-    request
-        .options
-        .insert("compaction.type".into(), "twcs".into());
-    for window in ["active_window", "inactive_window"] {
-        request.options.insert(
-            format!("compaction.twcs.{window}.trigger_file_num"),
-            "100".into(),
-        );
+    // The fourth flush triggers a series merge. Keep TWCS from merging the samples files too.
+    for (key, value) in [
+        ("compaction.type", "twcs"),
+        ("compaction.twcs.active_window.trigger_file_num", "100"),
+        ("compaction.twcs.inactive_window.trigger_file_num", "100"),
+    ] {
+        request.options.insert(key.to_string(), value.to_string());
     }
     let engine = env
         .create_engine_with_plugins(MitoConfig::default(), plugins)
