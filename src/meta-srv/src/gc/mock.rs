@@ -66,11 +66,16 @@ pub fn new_empty_report_with(region_ids: impl IntoIterator<Item = RegionId>) -> 
     }
 }
 
+/// A recorded [`SchedulerCtx::gc_regions`] call.
 #[derive(Debug, Clone)]
 pub struct GcRegionsCall {
+    /// The region IDs requested by the call.
     pub region_ids: Vec<RegionId>,
+    /// Whether the call requests a full file listing to find orphan files.
     pub full_file_listing: bool,
+    /// The mailbox timeout for datanode RPCs issued by the call.
     pub timeout: Duration,
+    /// Route overrides for regions without an active table route, such as dropped regions.
     pub region_routes_override: Region2Peers,
 }
 
@@ -101,6 +106,10 @@ pub struct MockSchedulerCtx {
 }
 
 impl MockSchedulerCtx {
+    /// Replaces the mocked routes returned by [`SchedulerCtx::get_table_route`] and
+    /// [`SchedulerCtx::batch_get_table_route`].
+    ///
+    /// Each entry maps a table ID to its physical table ID and its region-to-leader-peer pairs.
     pub fn set_table_routes(
         &self,
         table_routes: HashMap<TableId, (TableId, Vec<(RegionId, Peer)>)>,
@@ -425,6 +434,7 @@ impl TestEnv {
         self
     }
 
+    /// Sets the mocked table routes via [`MockSchedulerCtx::set_table_routes`] and returns `self`.
     pub fn with_table_routes(
         self,
         table_routes: HashMap<TableId, (TableId, Vec<(RegionId, Peer)>)>,
