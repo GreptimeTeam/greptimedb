@@ -64,8 +64,9 @@ use crate::memtable::stats::WriteMetrics;
 use crate::memtable::{
     AllocTracker, BoxedBatchIterator, BoxedRecordBatchIterator, EncodedBulkPart, EncodedRange,
     IterBuilder, KeyValues, MemScanMetrics, MemoryCharge, Memtable, MemtableBuilder, MemtableId,
-    MemtableRange, MemtableRangeContext, MemtableRanges, MemtableRef, MemtableStats, RangesOptions,
-    group_by_sequence, partition_expr_references_column, region_partition_holds,
+    MemtableMemory, MemtableRange, MemtableRangeContext, MemtableRanges, MemtableRef,
+    MemtableStats, RangesOptions, group_by_sequence, partition_expr_references_column,
+    region_partition_holds,
 };
 use crate::read::flat_dedup::{FlatDedupIterator, FlatLastNonNull, FlatLastRow};
 use crate::read::flat_merge::FlatMergeIterator;
@@ -212,21 +213,15 @@ impl SharedViewCharges {
         tracker: &Arc<AllocTracker>,
         batches: &[RecordBatch],
     ) -> Arc<MemoryCharge> {
-        let mut private = 0;
-        let mut shared = Vec::new();
-        for batch in batches {
-            let (size, buffers) = batch_memory(batch);
-            private += size;
-            for (address, bytes) in buffers {
-                let charge = self
-                    .0
-                    .entry(address)
-                    .or_insert_with(|| Arc::new(tracker.charge(bytes)));
-                shared.push((address, charge.clone()));
-            }
-        }
+        let (private, buffers) = batch_memory(batches);
         let mut charge = tracker.charge(private);
-        charge.shared = shared;
+        for (address, bytes) in buffers {
+            let shared = self
+                .0
+                .entry(address)
+                .or_insert_with(|| Arc::new(tracker.charge(bytes)));
+            charge.shared.push((address, shared.clone()));
+        }
         Arc::new(charge)
     }
 }
@@ -249,11 +244,13 @@ impl BulkParts {
         self.parts.len() + unordered_count
     }
 
-    /// Returns the charged bytes of the parts this memtable holds.
-    fn held_bytes(&self) -> usize {
-        let unordered: usize = self.unordered_charges.iter().map(|c| c.bytes()).sum();
-        let parts: usize = self.parts.iter().map(|w| w.charge.bytes()).sum();
-        unordered + parts
+    fn accumulate_memory(&self, usage: &mut MemtableMemory) {
+        for charge in &self.unordered_charges {
+            usage.add(charge);
+        }
+        for part in &self.parts {
+            usage.add(&part.charge);
+        }
     }
 
     /// Returns true if there is no part.
@@ -590,7 +587,6 @@ impl Memtable for BulkMemtable {
     }
 
     fn write_bulk(&self, mut fragment: BulkPart) -> Result<()> {
-        let fragment_size = fragment.estimated_size();
         // Drop the per-write lookup before storing the fragment or taking the parts lock.
         let charge = match fragment.partition_charges.take() {
             Some(shared) => shared
@@ -598,11 +594,14 @@ impl Memtable for BulkMemtable {
                 .lock()
                 .unwrap_or_else(|err| err.into_inner())
                 .charge(&self.alloc_tracker, std::slice::from_ref(&fragment.batch)),
-            None => Arc::new(self.alloc_tracker.charge(fragment_size)),
+            None => Arc::new(self.alloc_tracker.charge(fragment.estimated_size())),
         };
+        // The routing threshold applies to this fragment in isolation.
+        let fragment_size =
+            charge.bytes + charge.shared.iter().map(|(_, c)| c.bytes).sum::<usize>();
         let local_metrics = WriteMetrics {
             key_bytes: 0,
-            value_bytes: fragment_size,
+            value_bytes: fragment.decoded_size(),
             min_ts: fragment.min_timestamp,
             max_ts: fragment.max_timestamp,
             num_rows: fragment.num_rows(),
@@ -617,7 +616,9 @@ impl Memtable for BulkMemtable {
             let buffered = bulk_parts.unordered_part.should_accept(fragment.num_rows())
                 && fragment_size <= self.config.encode_bytes_threshold;
             if buffered {
-                bulk_parts.unordered_part.push(fragment);
+                bulk_parts
+                    .unordered_part
+                    .push_with_size(fragment, fragment_size);
                 bulk_parts.unordered_charges.push(charge);
             } else {
                 bulk_parts.parts.push(BulkPartWrapper {
@@ -863,11 +864,20 @@ impl Memtable for BulkMemtable {
         Ok(())
     }
 
+    fn accumulate_memory(&self, usage: &mut MemtableMemory) {
+        self.parts
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .accumulate_memory(usage);
+    }
+
     fn stats(&self) -> MemtableStats {
         // Only the parts this memtable holds: flushing it cannot free the parts readers hold.
         let (estimated_bytes, num_ranges) = {
             let bulk_parts = self.parts.read().unwrap();
-            (bulk_parts.held_bytes(), bulk_parts.num_parts())
+            let mut usage = MemtableMemory::default();
+            bulk_parts.accumulate_memory(&mut usage);
+            (usage.bytes, bulk_parts.num_parts())
         };
 
         let decoded_bytes = Some(self.written_bytes.load(Ordering::Relaxed));
@@ -1471,20 +1481,17 @@ impl PartToMerge {
     /// Returns the estimated decoded size of all rows.
     fn uncompressed_size(&self) -> u64 {
         match self {
-            PartToMerge::Bulk { part, .. } => part.estimated_size() as u64,
-            PartToMerge::Multi { part, .. } => part.estimated_size() as u64,
+            PartToMerge::Bulk { part, .. } => part.decoded_size() as u64,
+            PartToMerge::Multi { part, .. } => part.decoded_size() as u64,
             PartToMerge::Encoded { part, .. } => part.decoded_size(),
         }
     }
 
     /// Returns `(num_rows, estimated_decoded_bytes)` for batch sizing.
-    fn batch_size_statistic(&self) -> Option<(u64, u64)> {
+    fn batch_size_statistic(&self, decoded_bytes: u64) -> Option<(u64, u64)> {
         match self {
-            PartToMerge::Bulk { part, .. } => {
-                Some((part.num_rows() as u64, part.estimated_size() as u64))
-            }
-            PartToMerge::Multi { part, .. } => {
-                Some((part.num_rows() as u64, part.estimated_size() as u64))
+            PartToMerge::Bulk { .. } | PartToMerge::Multi { .. } => {
+                Some((self.num_rows() as u64, decoded_bytes))
             }
             PartToMerge::Encoded { part, .. } => part
                 .parquet_metadata()
@@ -1710,21 +1717,18 @@ impl MemtableCompactor {
         let estimated_total_rows: usize = parts_to_merge.iter().map(|p| p.num_rows()).sum();
         let estimated_total_bytes: usize = parts_to_merge.iter().map(|p| p.estimated_size()).sum();
         // Encoded parts report compressed sizes; row group sizing needs uncompressed bytes.
-        let uncompressed_total_bytes: u64 = parts_to_merge
-            .iter()
-            .map(PartToMerge::uncompressed_size)
-            .sum();
+        let mut uncompressed_total_bytes = 0;
+        let batch_size = estimate_batch_size(parts_to_merge.iter().filter_map(|part| {
+            let bytes = part.uncompressed_size();
+            uncompressed_total_bytes += bytes;
+            part.batch_size_statistic(bytes)
+        }));
         let estimated_series_count = parts_to_merge
             .iter()
             .map(|p| p.series_count())
             .max()
             .unwrap_or(0);
 
-        let batch_size = estimate_batch_size(
-            parts_to_merge
-                .iter()
-                .filter_map(PartToMerge::batch_size_statistic),
-        );
         let context = Arc::new(BulkIterContext::new(
             metadata.clone(),
             None, // No column projection for merging
@@ -2066,6 +2070,7 @@ mod tests {
     use crate::flush::{WriteBufferManager, WriteBufferManagerImpl};
     use crate::memtable::bulk::part::{BulkPartConverter, convert_bulk_part};
     use crate::memtable::time_partition::{TimePartitions, filter_record_batch};
+    use crate::memtable::version::MemtableVersion;
     use crate::read::scan_region::PredicateGroup;
     use crate::sst::parquet::flat_format::sequence_column_index;
     use crate::sst::parquet::json_align::align_query_batch;
@@ -2743,8 +2748,10 @@ mod tests {
         let small = filter_record_batch(&part, 2000, 3000)?.ok_or("missing second partition")?;
         // Either fragment on its own retains the entire backing buffer.
         assert!(small.estimated_size() >= 64 * 1024);
+        assert!(small.decoded_size() < 1024);
         let large = filter_record_batch(&part, 1000, 2000)?.ok_or("missing first partition")?;
         assert!(large.estimated_size() >= 64 * 1024);
+        assert!(large.decoded_size() >= 64 * 1024);
         let buffer = |part: &BulkPart| {
             part.batch.column(0).as_struct()[JSON2_REMAINDER_FIELD_NAME].as_struct()["value"]
                 .as_binary_view()
@@ -2789,15 +2796,19 @@ mod tests {
             "held={held}, payload={payload}"
         );
         assert_eq!(held, partitions.memory_usage());
+        assert!((64 * 1024..65 * 1024).contains(&partitions.decoded_bytes()));
         assert_eq!(held, manager.mutable_usage());
 
         let mut tables = Vec::new();
         partitions.list_memtables(&mut tables);
         let reader = tables[1].ranges(None, RangesOptions::default())?;
-        partitions.freeze()?;
+        let version = MemtableVersion::new(partitions)
+            .freeze_mutable(&metadata, None)?
+            .ok_or("expected frozen memtables")?;
         assert_eq!(manager.mutable_usage(), 0);
-        let next = partitions.fork(&metadata, None);
-        drop(partitions);
+        assert_eq!(held, version.immutables_usage());
+        let next = version.mutable.clone();
+        drop(version);
         drop(tables);
         assert!(manager.memory_usage() >= payload);
 
@@ -2809,6 +2820,52 @@ mod tests {
         drop(next);
         assert_eq!(manager.memory_usage(), 0);
         assert_eq!(manager.mutable_usage(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_partition_memory_ignores_replaced_parts_held_by_reader() -> Result<(), Box<dyn Error>> {
+        let manager = Arc::new(WriteBufferManagerImpl::new(1 << 20));
+        let builder = BulkMemtableBuilder::new(Some(manager.clone()), true, MergeMode::LastRow)
+            .with_config(BulkMemtableConfig {
+                encode_bytes_threshold: usize::MAX,
+                ..Default::default()
+            });
+        let metadata = mock_metadata_with_json2(JsonSettings::try_new(vec![], Some(0))?);
+        let partitions = TimePartitions::new(
+            metadata.clone(),
+            Arc::new(builder),
+            0,
+            Some(Duration::from_secs(1)),
+        );
+        let write = |i: i64| -> Result<(), Box<dyn Error>> {
+            let mut input = mock_bulk_part_with_json2_values(
+                &metadata,
+                vec![1000 + i, 2000 + i],
+                vec![
+                    json!({"message": "x".repeat(257)}),
+                    json!({"message": "small"}),
+                ],
+                100 + i as u64,
+            )?;
+            input.batch = input.batch.project(&[0, 1])?;
+            partitions.write_bulk(input)?;
+            Ok(())
+        };
+
+        write(0)?;
+        let mut tables = Vec::new();
+        partitions.list_memtables(&mut tables);
+        let reader = tables[0].ranges(None, RangesOptions::default())?;
+        // Both partitions coalesce after 64 writes while the range pins the first fragment.
+        for i in 1..64 {
+            write(i)?;
+        }
+        let held = partitions.memory_usage();
+        assert!(manager.memory_usage() > held);
+        drop(reader);
+        assert_eq!(held, partitions.memory_usage());
+        assert_eq!(held, manager.memory_usage());
         Ok(())
     }
 
@@ -4474,7 +4531,10 @@ mod tests {
             file_id: FileId::random(),
         };
 
-        assert_eq!(Some(expected), part.batch_size_statistic());
+        assert_eq!(
+            Some(expected),
+            part.batch_size_statistic(part.uncompressed_size())
+        );
     }
 
     #[test]

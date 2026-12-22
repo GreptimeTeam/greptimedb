@@ -31,7 +31,7 @@ use datafusion_common::pruning::PruningStatistics;
 use datafusion_expr::utils::expr_to_columns;
 use datatypes::arrow;
 use datatypes::arrow::array::{
-    Array, ArrayData, ArrayRef, BinaryArray, BooleanArray, DictionaryArray,
+    Array, ArrayData, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, MAX_INLINE_VIEW_LEN,
     StringDictionaryBuilder, TimestampMicrosecondArray, TimestampMillisecondArray,
     TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt32Array, UInt64Array,
 };
@@ -182,6 +182,10 @@ impl BulkPart {
         record_batch_estimated_size(&self.batch)
     }
 
+    pub(super) fn decoded_size(&self) -> usize {
+        batch_decoded_size(&self.batch)
+    }
+
     /// Returns the estimated series count in this BulkPart.
     /// This is calculated from the dictionary values count of the PrimaryKeyArray.
     pub fn estimated_series_count(&self) -> usize {
@@ -202,7 +206,7 @@ impl BulkPart {
 
         MemtableStats {
             estimated_bytes: self.estimated_size(),
-            decoded_bytes: None,
+            decoded_bytes: Some(self.decoded_size()),
             time_range: Some((min_ts, max_ts)),
             num_rows: self.num_rows(),
             num_ranges: 1,
@@ -473,7 +477,7 @@ impl UnorderedPart {
         self.total_rows >= self.compact_threshold
     }
 
-    /// Returns the total estimated uncompressed bytes across all parts.
+    /// Returns the sum of the retained size estimates used for sealing buffered parts.
     pub(crate) fn estimated_bytes(&self) -> usize {
         self.total_bytes
     }
@@ -485,8 +489,13 @@ impl UnorderedPart {
 
     /// Adds a BulkPart to this unordered collection.
     pub fn push(&mut self, part: BulkPart) {
+        let size = part.estimated_size();
+        self.push_with_size(part, size);
+    }
+
+    pub(super) fn push_with_size(&mut self, part: BulkPart, size: usize) {
         self.total_rows += part.num_rows();
-        self.total_bytes = self.total_bytes.saturating_add(part.estimated_size());
+        self.total_bytes = self.total_bytes.saturating_add(size);
         self.min_timestamp = self.min_timestamp.min(part.min_timestamp);
         self.max_timestamp = self.max_timestamp.max(part.max_timestamp);
         self.max_sequence = self.max_sequence.max(part.sequence);
@@ -624,17 +633,57 @@ fn concat_and_sort_parts(parts: &[BulkPart], metadata: &RegionMetadataRef) -> Re
     sort_primary_key_record_batch(&concatenated)
 }
 
-/// More accurate estimation of the size of a record batch.
+/// Estimates retained memory, counting each shared view allocation once.
 pub fn record_batch_estimated_size(batch: &RecordBatch) -> usize {
-    let (private, buffers) = batch_memory(batch);
+    batches_estimated_size(std::slice::from_ref(batch))
+}
+
+fn batches_estimated_size(batches: &[RecordBatch]) -> usize {
+    let (private, buffers) = batch_memory(batches);
     private + buffers.values().sum::<usize>()
 }
 
-// Return the backing allocations separately so partitioned writes can share their charges.
-pub(super) fn batch_memory(batch: &RecordBatch) -> (usize, HashMap<usize, usize>) {
-    let columns = batch
+// A filtered view can retain a whole IPC buffer. Size reads by the selected values,
+// counting repeated references once per row and inline bytes only in the descriptor.
+fn batch_decoded_size(batch: &RecordBatch) -> usize {
+    batch
         .columns()
         .iter()
+        .map(|column| decoded_size(&column.to_data()))
+        .sum()
+}
+
+fn decoded_size(data: &ArrayData) -> usize {
+    let validity = data.nulls().map_or(0, |_| data.len().div_ceil(8));
+    match data.data_type() {
+        ArrowDataType::Utf8View | ArrowDataType::BinaryView => {
+            let payload = data.buffer::<u128>(0)[..data.len()]
+                .iter()
+                .enumerate()
+                .filter(|(i, view)| **view as u32 > MAX_INLINE_VIEW_LEN && data.is_valid(*i))
+                .map(|(_, view)| *view as u32 as usize)
+                .sum::<usize>();
+            validity + 16 * data.len() + payload
+        }
+        ArrowDataType::Struct(_) => {
+            validity + data.child_data().iter().map(decoded_size).sum::<usize>()
+        }
+        ArrowDataType::List(_) | ArrowDataType::Map(_, _) => {
+            // Slicing a list leaves its child array unsliced.
+            let offsets = data.buffer::<i32>(0);
+            let start = offsets[0] as usize;
+            let len = offsets[data.len()] as usize - start;
+            validity + 4 * (data.len() + 1) + decoded_size(&data.child_data()[0].slice(start, len))
+        }
+        _ => data.get_slice_memory_size().unwrap_or(0),
+    }
+}
+
+// Return the backing allocations separately so partitioned writes can share their charges.
+pub(super) fn batch_memory(batches: &[RecordBatch]) -> (usize, HashMap<usize, usize>) {
+    let columns = batches
+        .iter()
+        .flat_map(|batch| batch.columns())
         .map(|c| c.to_data())
         .collect::<Vec<_>>();
     let mut seen = HashMap::new();
@@ -1764,7 +1813,7 @@ impl BulkPartEncoder {
                 if batch.num_rows() == 0 {
                     continue;
                 }
-                metrics.raw_size += record_batch_estimated_size(&batch);
+                metrics.raw_size += batch_decoded_size(&batch);
                 var_len_bytes += var_len_value_bytes(&batch);
                 let start = Instant::now();
                 total_rows += part.push_memory(&batch)?;
@@ -1826,7 +1875,7 @@ impl BulkPartEncoder {
             series_estimator.update_flat(&batch);
             var_len_bytes += var_len_value_bytes(&batch);
             row_group_value_bytes.update(&batch);
-            metrics.raw_size += record_batch_estimated_size(&batch);
+            metrics.raw_size += batch_decoded_size(&batch);
             let write_start = Instant::now();
             writer.write(&batch).context(EncodeMemtableSnafu)?;
             metrics.write_cost += write_start.elapsed();
@@ -2300,7 +2349,11 @@ impl MultiBulkPart {
 
     /// Returns the estimated memory size of all batches.
     pub(crate) fn estimated_size(&self) -> usize {
-        self.batches.iter().map(record_batch_estimated_size).sum()
+        batches_estimated_size(&self.batches)
+    }
+
+    pub(super) fn decoded_size(&self) -> usize {
+        self.batches.iter().map(batch_decoded_size).sum()
     }
 
     /// Reads data from this part with the given context and filters.
@@ -2369,7 +2422,7 @@ impl MultiBulkPart {
 
         MemtableStats {
             estimated_bytes: self.estimated_size(),
-            decoded_bytes: None,
+            decoded_bytes: Some(self.decoded_size()),
             time_range: Some((min_ts, max_ts)),
             num_rows: self.num_rows(),
             num_ranges: 1,
@@ -2439,7 +2492,8 @@ mod tests {
     use api::v1::{Row, WriteHint};
     use datafusion_common::ScalarValue;
     use datatypes::arrow::array::{
-        BinaryArray, BinaryViewBuilder, DictionaryArray, Float64Array, TimestampMillisecondArray,
+        BinaryArray, BinaryViewBuilder, DictionaryArray, Float64Array, ListBuilder,
+        StringViewBuilder, TimestampMillisecondArray,
     };
     use datatypes::arrow::datatypes::UInt32Type;
     use datatypes::arrow::ipc::{reader::StreamReader, writer::StreamWriter};
@@ -2676,6 +2730,19 @@ mod tests {
     }
 
     #[test]
+    fn test_decoded_size_of_sliced_view_list() {
+        let mut lists = ListBuilder::new(StringViewBuilder::new());
+        lists.values().append_value("x".repeat(64 * 1024));
+        lists.append(true);
+        lists.values().append_value("inline");
+        lists.values().append_value("y".repeat(13));
+        lists.append(true);
+        let selected = lists.finish().slice(1, 1);
+        // Two list offsets, two descriptors, and only the non-inline payload.
+        assert_eq!(decoded_size(&selected.to_data()), 8 + 32 + 13);
+    }
+
+    #[test]
     fn test_ipc_view_allocation_counted_once() -> std::result::Result<(), Box<dyn std::error::Error>>
     {
         let mut builder = BinaryViewBuilder::new();
@@ -2698,6 +2765,16 @@ mod tests {
             .next()
             .ok_or("missing batch")??;
         let data = decoded.column(0).to_data();
+        // One null, 999 references to the same payload, and a sibling UInt32 column.
+        assert_eq!(
+            batch_decoded_size(&decoded),
+            1000 * (16 + 4) + 125 + 999 * 1024
+        );
+        assert_eq!(batch_decoded_size(&decoded.slice(1, 1)), 16 + 4 + 1024);
+        assert_eq!(
+            batches_estimated_size(&[decoded.slice(0, 1), decoded.slice(1, 999)]),
+            record_batch_estimated_size(&decoded)
+        );
         assert_eq!(data.buffers()[0].data_ptr(), data.buffers()[1].data_ptr());
         assert_eq!(
             record_batch_estimated_size(&decoded),

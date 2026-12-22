@@ -38,7 +38,7 @@ use store_api::metadata::RegionMetadataRef;
 use crate::error;
 use crate::error::{InvalidRequestSnafu, Result};
 use crate::memtable::bulk::part::{BulkPart, BulkPartConverter};
-use crate::memtable::{KeyValues, MemtableBuilderRef, MemtableId, MemtableRef};
+use crate::memtable::{KeyValues, MemtableBuilderRef, MemtableId, MemtableMemory, MemtableRef};
 use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
 
 /// Initial time window if not specified.
@@ -505,11 +505,7 @@ impl TimePartitions {
     /// Returns memory usage.
     pub(crate) fn memory_usage(&self) -> usize {
         let inner = self.inner.lock().unwrap();
-        inner
-            .parts
-            .iter()
-            .map(|part| part.memtable.stats().estimated_bytes)
-            .sum()
+        MemtableMemory::sum(inner.parts.iter().map(|part| &part.memtable))
     }
 
     /// Returns the estimated bytes of the rows once decoded.
