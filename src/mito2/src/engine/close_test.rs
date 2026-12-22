@@ -318,7 +318,7 @@ async fn test_repeated_close_during_edit_preserves_flush_requirement(
     #[case] flush_on_close: [bool; 2],
 ) {
     use crate::manifest::action::RegionEdit;
-    use crate::region::{LeaderState, RegionState};
+    use crate::region::{LeaderState, RegionOperation, RegionState};
     use crate::request::{DdlRequest, SenderDdlRequest, WorkerRequest};
     use store_api::region_request::RegionPutRequest;
 
@@ -374,7 +374,9 @@ async fn test_repeated_close_during_edit_preserves_flush_requirement(
         .await
     });
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while region.state() != RegionState::Leader(LeaderState::NORMAL.editing()) {
+        while region.state()
+            != RegionState::Leader(LeaderState::NORMAL.with_operation(RegionOperation::Edit))
+        {
             tokio::task::yield_now().await;
         }
     })

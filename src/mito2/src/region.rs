@@ -606,44 +606,48 @@ impl MitoRegion {
         self.manifest_ctx.is_confirmed_leader()
     }
 
-    /// Acquires a temporary worker operation only from its idle source mode.
-    /// A concurrent role change fails the compare-exchange.
-    fn begin_operation(&self, active: LeaderState) -> Result<LeaderState> {
-        self.compare_exchange_state(
-            LeaderState::idle(active.mode()),
-            RegionState::Leader(active),
-        )?;
-        Ok(active)
-    }
-
     /// Starts an alter on an idle normal leader.
     pub(crate) fn begin_alter(&self) -> Result<()> {
-        self.begin_operation(LeaderState::ALTERING).map(|_| ())
+        self.begin_operation(RegionOperation::Alter).map(|_| ())
     }
 
     /// Starts a truncate on an idle normal leader.
     pub(crate) fn begin_truncate(&self) -> Result<()> {
-        self.begin_operation(LeaderState::TRUNCATING).map(|_| ())
-    }
-
-    /// Edit and drop can start in either writable mode. All other states
-    /// must still pass the same compare-exchange against an idle leader.
-    fn edit_or_drop_source(&self) -> LeaderState {
-        if self.is_staging() {
-            LeaderState::STAGING
-        } else {
-            LeaderState::NORMAL
-        }
+        self.begin_operation(RegionOperation::Truncate).map(|_| ())
     }
 
     /// Records the source mode until the drop marker is durable.
     pub(crate) fn begin_drop(&self) -> Result<LeaderState> {
-        self.begin_operation(self.edit_or_drop_source().dropping())
+        self.begin_operation(RegionOperation::Drop)
     }
 
     /// Carries the acquired state through publication and completion.
     pub(crate) fn begin_edit(&self) -> Result<LeaderState> {
-        self.begin_operation(self.edit_or_drop_source().editing())
+        self.begin_operation(RegionOperation::Edit)
+    }
+
+    /// Only edits and drops can start in staging. An edit publishes to the staged
+    /// manifest, and a failed drop marker write must preserve the staging session.
+    fn begin_operation(&self, operation: RegionOperation) -> Result<LeaderState> {
+        let expected = match operation {
+            RegionOperation::Edit | RegionOperation::Drop => {
+                if self.is_staging() {
+                    LeaderState::STAGING
+                } else {
+                    LeaderState::NORMAL
+                }
+            }
+            RegionOperation::Alter | RegionOperation::Truncate => LeaderState::NORMAL,
+            RegionOperation::EnterStaging | RegionOperation::EndStaging => {
+                return UnexpectedSnafu {
+                    reason: format!("{operation:?} requires a staging transition"),
+                }
+                .fail();
+            }
+        };
+        let active = expected.with_operation(operation);
+        self.compare_exchange_state(expected, RegionState::Leader(active))?;
+        Ok(active)
     }
 
     /// Sets the staging state.
@@ -3719,8 +3723,8 @@ mod tests {
 
     use crate::region::{
         IndexBuildSource, IndexPublication, IndexPublicationStale, LeaderState, ManifestContext,
-        ManifestStats, MitoRegion, PromotionFence, RegionState, RegionStats, StagingPartitionInfo,
-        TailPublication, TailsEditor,
+        ManifestStats, MitoRegion, PromotionFence, RegionOperation, RegionState, RegionStats,
+        StagingPartitionInfo, TailPublication, TailsEditor,
     };
     use crate::sst::FormatType;
     use crate::sst::file::{FileHandle, FileMeta};
@@ -3790,26 +3794,61 @@ mod tests {
         assert!(!super::manifest_file_matches(&meta, &filter));
     }
 
+    #[rstest::rstest]
+    #[case::edit(MitoRegion::begin_edit, RegionOperation::Edit)]
+    #[case::drop(MitoRegion::begin_drop, RegionOperation::Drop)]
     #[tokio::test]
-    async fn test_operation_completion_preserves_mode_and_demotion() {
+    async fn test_operation_completion_preserves_mode_and_demotion(
+        #[case] begin: fn(&MitoRegion) -> Result<LeaderState>,
+        #[case] operation: RegionOperation,
+    ) {
         let env = SchedulerEnv::new().await;
         let region = build_test_region(&env).await;
-        for mode in [LeaderState::NORMAL, LeaderState::STAGING] {
-            let source = RegionState::Leader(mode);
-            for begin in [MitoRegion::begin_edit, MitoRegion::begin_drop] {
-                region.manifest_ctx.store_state_for_test(source);
-                let active = begin(&region).unwrap();
-                assert_eq!(RegionState::Leader(active), region.state());
-                assert_eq!(mode.mode(), active.mode());
-                region.finish_operation(active);
-                assert_eq!(source, region.state());
+        for idle in [LeaderState::NORMAL, LeaderState::STAGING] {
+            let source = RegionState::Leader(idle);
+            region.manifest_ctx.store_state_for_test(source);
+            let active = begin(&region).unwrap();
+            assert_eq!(idle.mode(), active.mode());
+            assert_eq!(Some(operation), active.operation());
+            assert_eq!(RegionState::Leader(active), region.state());
 
-                let active = begin(&region).unwrap();
-                region.set_role(RegionRole::Follower);
-                region.finish_operation(active);
-                assert_eq!(RegionState::Follower, region.state());
-            }
+            assert!(matches!(begin(&region), Err(Error::RegionState { .. })));
+            assert_eq!(RegionState::Leader(active), region.state());
+            region.finish_operation(active);
+            assert_eq!(source, region.state());
+
+            let active = begin(&region).unwrap();
+            region.set_role(RegionRole::Follower);
+            region.finish_operation(active);
+            assert_eq!(RegionState::Follower, region.state());
+            assert!(matches!(begin(&region), Err(Error::RegionState { .. })));
         }
+    }
+
+    #[rstest::rstest]
+    #[case::alter(MitoRegion::begin_alter, LeaderState::ALTERING)]
+    #[case::truncate(MitoRegion::begin_truncate, LeaderState::TRUNCATING)]
+    #[tokio::test]
+    async fn test_alter_and_truncate_require_normal_leader(
+        #[case] begin: fn(&MitoRegion) -> Result<()>,
+        #[case] active: LeaderState,
+    ) {
+        let env = SchedulerEnv::new().await;
+        let region = build_test_region(&env).await;
+        let normal = RegionState::Leader(LeaderState::NORMAL);
+        let staging = RegionState::Leader(LeaderState::STAGING);
+
+        region.manifest_ctx.store_state_for_test(staging);
+        let err = begin(&region).unwrap_err();
+        assert!(matches!(err, Error::RegionState { state, expect, .. }
+            if state == staging && expect == normal));
+        assert_eq!(staging, region.state());
+
+        region.manifest_ctx.store_state_for_test(normal);
+        begin(&region).unwrap();
+        assert_eq!(RegionState::Leader(active), region.state());
+        region.finish_operation(active);
+        assert_eq!(normal, region.state());
     }
 
     #[test]
@@ -3824,10 +3863,22 @@ mod tests {
             (LeaderState::ENDING_STAGING, "EndingStaging"),
             (LeaderState::ALTERING, "Altering"),
             (LeaderState::TRUNCATING, "Truncating"),
-            (LeaderState::NORMAL.editing(), "Editing"),
-            (LeaderState::STAGING.editing(), "Editing"),
-            (LeaderState::NORMAL.dropping(), "Dropping"),
-            (LeaderState::STAGING.dropping(), "Dropping"),
+            (
+                LeaderState::NORMAL.with_operation(RegionOperation::Edit),
+                "Editing",
+            ),
+            (
+                LeaderState::STAGING.with_operation(RegionOperation::Edit),
+                "Editing",
+            ),
+            (
+                LeaderState::NORMAL.with_operation(RegionOperation::Drop),
+                "Dropping",
+            ),
+            (
+                LeaderState::STAGING.with_operation(RegionOperation::Drop),
+                "Dropping",
+            ),
         ] {
             let state = RegionState::Leader(leader);
             assert_eq!(label, format!("{leader:?}"));
@@ -4401,7 +4452,8 @@ mod tests {
         let region = build_test_region(&env).await;
         let ctx = &region.manifest_ctx;
         let ordinary = region.begin_edit().unwrap();
-        let staged = RegionState::Leader(LeaderState::STAGING.editing());
+        let staged =
+            RegionState::Leader(LeaderState::STAGING.with_operation(RegionOperation::Edit));
         ctx.store_state_for_test(staged);
         let actions =
             RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit::default()));
@@ -4495,7 +4547,7 @@ mod tests {
         region.begin_edit().unwrap();
         assert_eq!(
             region.state(),
-            RegionState::Leader(LeaderState::NORMAL.editing())
+            RegionState::Leader(LeaderState::NORMAL.with_operation(RegionOperation::Edit))
         );
         assert!(region.can_run_series_index_maintenance());
         assert!(!region.in_staging_session());
@@ -4509,7 +4561,7 @@ mod tests {
         region
             .manifest_ctx
             .update_manifest_for_edit(
-                LeaderState::NORMAL.editing(),
+                LeaderState::NORMAL.with_operation(RegionOperation::Edit),
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
                     series_indexes_to_add: vec![ingested.clone().into()],
                     ..Default::default()
@@ -4564,7 +4616,7 @@ mod tests {
         region.begin_edit().unwrap();
         assert_eq!(
             region.state(),
-            RegionState::Leader(LeaderState::STAGING.editing())
+            RegionState::Leader(LeaderState::STAGING.with_operation(RegionOperation::Edit))
         );
         // The edit kind is recorded with the state, even without staging partition info.
         assert!(region.in_staging_session());
@@ -5060,7 +5112,9 @@ mod tests {
             .mock_manifest_context(version_control.current().version.metadata.clone())
             .await;
         let region_id = RegionId::new(1024, 0);
-        ctx.store_state_for_test(RegionState::Leader(LeaderState::STAGING.editing()));
+        ctx.store_state_for_test(RegionState::Leader(
+            LeaderState::STAGING.with_operation(RegionOperation::Edit),
+        ));
         assert!(ctx.state.load().in_staging_session());
         ctx.set_staging_partition_info(StagingPartitionInfo::from_partition_directive(
             StagingPartitionDirective::RejectAllWrites,

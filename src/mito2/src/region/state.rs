@@ -74,36 +74,27 @@ impl LeaderState {
     pub(crate) const STAGING: Self = Self::idle(LeaderMode::Staging);
     pub(crate) const DOWNGRADING: Self = Self::idle(LeaderMode::Downgrading);
 
-    pub(crate) const ALTERING: Self = Self::NORMAL.start(RegionOperation::Alter);
-    pub(crate) const TRUNCATING: Self = Self::NORMAL.start(RegionOperation::Truncate);
-    pub(crate) const ENTERING_STAGING: Self = Self::NORMAL.start(RegionOperation::EnterStaging);
-    pub(crate) const ENDING_STAGING: Self = Self::STAGING.start(RegionOperation::EndStaging);
+    pub(crate) const ALTERING: Self = Self::NORMAL.with_operation(RegionOperation::Alter);
+    pub(crate) const TRUNCATING: Self = Self::NORMAL.with_operation(RegionOperation::Truncate);
+    pub(crate) const ENTERING_STAGING: Self =
+        Self::NORMAL.with_operation(RegionOperation::EnterStaging);
+    pub(crate) const ENDING_STAGING: Self =
+        Self::STAGING.with_operation(RegionOperation::EndStaging);
 
     /// Creates a leader with no operation in progress.
-    pub(crate) const fn idle(mode: LeaderMode) -> Self {
+    const fn idle(mode: LeaderMode) -> Self {
         Self {
             mode,
             operation: None,
         }
     }
 
-    const fn start(self, operation: RegionOperation) -> Self {
+    /// Returns the state with this operation in the same leader mode.
+    pub(crate) const fn with_operation(self, operation: RegionOperation) -> Self {
         Self {
             operation: Some(operation),
             ..self
         }
-    }
-
-    /// Starts an edit in the current writable mode.
-    pub(crate) fn editing(self) -> Self {
-        assert!(matches!(self, Self::NORMAL | Self::STAGING));
-        self.start(RegionOperation::Edit)
-    }
-
-    /// Remembers the mode to restore if writing the drop marker fails.
-    pub(crate) fn dropping(self) -> Self {
-        assert!(matches!(self, Self::NORMAL | Self::STAGING));
-        self.start(RegionOperation::Drop)
     }
 
     /// Returns the underlying leader mode.
@@ -460,11 +451,11 @@ mod tests {
                 [follower, keep, keep, refuse],
             ),
             (
-                leader(LeaderState::NORMAL.dropping()),
+                leader(LeaderState::NORMAL.with_operation(RegionOperation::Drop)),
                 [follower, keep, keep, refuse],
             ),
             (
-                leader(LeaderState::STAGING.dropping()),
+                leader(LeaderState::STAGING.with_operation(RegionOperation::Drop)),
                 [follower, keep, keep, refuse],
             ),
             (
@@ -472,11 +463,11 @@ mod tests {
                 [follower, keep, keep, refuse],
             ),
             (
-                leader(LeaderState::NORMAL.editing()),
+                leader(LeaderState::NORMAL.with_operation(RegionOperation::Edit)),
                 [follower, keep, keep, refuse],
             ),
             (
-                leader(LeaderState::STAGING.editing()),
+                leader(LeaderState::STAGING.with_operation(RegionOperation::Edit)),
                 [follower, keep, keep, refuse],
             ),
             (
@@ -536,22 +527,22 @@ mod tests {
                 RegionRole::Leader,
             ),
             (
-                LeaderState::NORMAL.editing(),
+                LeaderState::NORMAL.with_operation(RegionOperation::Edit),
                 WriteAdmission::Stall(RegionOperation::Edit),
                 RegionRole::Leader,
             ),
             (
-                LeaderState::STAGING.editing(),
+                LeaderState::STAGING.with_operation(RegionOperation::Edit),
                 WriteAdmission::Stall(RegionOperation::Edit),
                 RegionRole::Leader,
             ),
             (
-                LeaderState::NORMAL.dropping(),
+                LeaderState::NORMAL.with_operation(RegionOperation::Drop),
                 WriteAdmission::Reject,
                 RegionRole::Leader,
             ),
             (
-                LeaderState::STAGING.dropping(),
+                LeaderState::STAGING.with_operation(RegionOperation::Drop),
                 WriteAdmission::Reject,
                 RegionRole::Leader,
             ),

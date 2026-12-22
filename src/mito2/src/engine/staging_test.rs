@@ -62,7 +62,7 @@ use crate::manifest::action::{
     RegionChange, RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList,
     RegionPartitionExprChange,
 };
-use crate::region::{LeaderState, MitoRegionRef, RegionState};
+use crate::region::{LeaderState, MitoRegionRef, RegionOperation, RegionState};
 use crate::request::{BackgroundNotify, RegionEditRequest, WorkerRequest};
 use crate::sst::FormatType;
 use crate::sst::file::FileMeta;
@@ -1741,7 +1741,9 @@ async fn start_staged_edit(
 ) -> tokio::task::JoinHandle<crate::error::Result<()>> {
     let edit = spawn_edit(engine, region.region_id, file);
     tokio::time::timeout(Duration::from_secs(5), async {
-        while region.state() != RegionState::Leader(LeaderState::STAGING.editing()) {
+        while region.state()
+            != RegionState::Leader(LeaderState::STAGING.with_operation(RegionOperation::Edit))
+        {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
