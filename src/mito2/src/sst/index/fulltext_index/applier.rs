@@ -503,7 +503,12 @@ impl FulltextIndexApplier {
             return Ok(None);
         }
         // An unindexed term may be in rows its lookup misses.
-        if !positives.iter().chain(negatives).all(is_indexed_term) {
+        if !clauses
+            .iter()
+            .flatten()
+            .chain(negatives)
+            .all(is_indexed_term)
+        {
             return Ok(None);
         }
         let mut rows: Option<RoaringBitmap> = None;
@@ -1121,8 +1126,9 @@ mod tests {
         // The complement of a posting would also hold rows without text.
         assert_eq!(count(&[], &["error"]).await, None);
         let long = "x".repeat(MAX_TERM_BYTES + 1);
-        assert_eq!(count(&[&long], &[]).await, None);
-        assert_eq!(count(&["error"], &[&long]).await, None);
+        let long = long.as_str();
+        assert_eq!(count(&[&[long]], &[]).await, None);
+        assert_eq!(count(&[&["error"]], &[long]).await, None);
 
         let sensitive = blob(true);
         assert_eq!(
