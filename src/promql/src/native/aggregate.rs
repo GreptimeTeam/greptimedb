@@ -42,11 +42,12 @@ use crate::evaluated::EvaluatedChunk;
 use crate::grid_series::{GridSeriesBuilder, series_bytes};
 use crate::map::{constant_series, validate_grid_series};
 use crate::native::execute::{
-    NodeBuffer, chunk_bytes_beside_samples, evaluated_bytes, unbilled_sample_buffers,
-    unbilled_tables,
+    NodeBuffer, chunk_bytes_beside_samples, evaluated_bytes, merge_workspace_bytes,
+    unbilled_sample_buffers, unbilled_tables,
 };
 use crate::native::plan::{
-    AggregateKind, AggregateStage, AggregateStateSchema, BoundAggregate, aggregate_state_binding,
+    AggregateKind, AggregateStage, AggregateStateSchema, BoundAggregate, Grouping as BoundGrouping,
+    aggregate_state_binding,
 };
 use crate::native::state::{
     StateChunk, state_bytes, state_chunk_from_partial, state_row_from_frame_row,
@@ -186,7 +187,9 @@ impl AggregateRuntime {
             })
         });
         if op.stage == AggregateStage::Final {
-            let merger = FloatMerger::try_new(&schema, kind)?;
+            let names = op.group.names();
+            let merger = FloatMerger::try_new(&schema, kind, op.group.kernel(&names))?;
+            drop(names);
             buffer.resize(merger.state_bytes())?;
             return Ok(Self {
                 op,
@@ -588,7 +591,8 @@ impl AggregateRuntime {
             Some(parameter) => parameter.time.len(),
             None => input.series.iter().map(|series| series.time.len()).sum(),
         };
-        let workspace = quantile_workspace_bytes(&self.schema, &input, parameter_points);
+        let without = matches!(self.op.group, BoundGrouping::Without(_));
+        let workspace = quantile_workspace_bytes(&self.schema, &input, parameter_points, without);
         // Reserve an upper bound for a parameter not built yet; a held one is in `input.bytes()`.
         let built_bound = match (&input.parameter, input.quantile) {
             (None, Some(_)) => quantile_parameter_bound_bytes(&input),
@@ -698,6 +702,7 @@ fn quantile_workspace_bytes(
     schema: &SeriesSchema,
     input: &QuantileInput,
     parameter_points: usize,
+    without: bool,
 ) -> usize {
     let width = schema.fields.len();
     let members = input.series.len();
@@ -721,6 +726,12 @@ fn quantile_workspace_bytes(
         .saturating_add(rows.saturating_mul(per_row))
         .saturating_add(parameter_copy)
         .saturating_add(members.saturating_mul(std::mem::size_of::<Series>()))
+        // `without` groups apart only by `__type__`/`__unit__` merge after they are built.
+        .saturating_add(if without {
+            merge_workspace_bytes(rows, members, width)
+        } else {
+            0
+        })
 }
 
 /// Settles the reservation on the output series, their vector, and `queue_bytes`.

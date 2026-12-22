@@ -49,7 +49,7 @@ use crate::series_index::samples::{
 pub(super) const PAGE_ROWS: usize = 1024;
 const KEY_BYTES: usize = 64 * 1024;
 const KEY_COUNT: usize = 128;
-const TARGET_SAMPLE_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const TARGET_SAMPLE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SAMPLE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_KEY_AREA_BYTES: usize = 64 * 1024 * 1024;
 

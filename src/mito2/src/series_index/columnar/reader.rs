@@ -20,6 +20,7 @@ use std::time::Instant;
 
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use common_time::Timestamp;
+use datafusion_common::ScalarValue;
 use datatypes::arrow::array::{
     Array, ArrayRef, BooleanArray, StringArray, UInt32Array, UInt64Array,
 };
@@ -427,9 +428,7 @@ impl MergeBlock {
                             return Arc::new(StringArray::new_null(rows));
                         };
                         Arc::new(StringArray::from_iter(
-                            dict.codes
-                                .iter()
-                                .map(|&code| dict.values[code as usize].as_deref()),
+                            dict.codes.iter().map(|&code| dict.value(code)),
                         ))
                     }
                 }
@@ -443,10 +442,17 @@ impl MergeBlock {
         .context(NewRecordBatchSnafu)
     }
 
+    /// Byte lengths of `labels(row)`.
+    pub(crate) fn label_lens(&self, row: usize) -> impl Iterator<Item = usize> {
+        self.tags
+            .iter()
+            .filter_map(move |(_, dict)| dict.value_len(dict.codes[row]))
+    }
+
     /// The sparse key omits nulls but includes empty strings.
     pub(crate) fn labels(&self, row: usize) -> impl Iterator<Item = (u32, &str)> {
         self.tags.iter().filter_map(move |(tag, dict)| {
-            let label = dict.values[dict.codes[row] as usize].as_deref()?;
+            let label = dict.label(row)?;
             Some((tag.column_id, label))
         })
     }
@@ -767,23 +773,14 @@ async fn load_metadata_page(
 pub(crate) enum Decoded {
     Integers(Vec<u64>),
     Strings(Dictionary),
-    Table(u32, usize),
+    Table(u32),
     Null(usize),
 }
 impl Decoded {
     pub(crate) fn retained_size(&self) -> usize {
         let data = match self {
             Self::Integers(values) => values.capacity() * size_of::<u64>(),
-            Self::Strings(dictionary) => {
-                dictionary.codes.capacity() * size_of::<u32>()
-                    + dictionary.values.capacity() * size_of::<Option<String>>()
-                    + dictionary
-                        .values
-                        .iter()
-                        .flatten()
-                        .map(String::capacity)
-                        .sum::<usize>()
-            }
+            Self::Strings(dictionary) => dictionary.retained_size(),
             Self::Table(..) | Self::Null(_) => 0,
         };
         size_of::<Self>() + data
@@ -792,14 +789,9 @@ impl Decoded {
     fn value_bytes(&self, index: usize) -> usize {
         match self {
             Self::Integers(_) => 8,
-            Self::Table(_, _) => 4,
+            Self::Table(_) => 4,
             Self::Null(_) => 5,
-            Self::Strings(dict) => {
-                dict.values[dict.codes[index] as usize]
-                    .as_ref()
-                    .map_or(0, String::len)
-                    + 5
-            }
+            Self::Strings(dict) => dict.value_len(dict.codes[index]).unwrap_or(0) + 5,
         }
     }
 
@@ -809,30 +801,35 @@ impl Decoded {
                 selected.iter().map(|&i| values[i]),
             )),
             Self::Strings(dict) => Arc::new(StringArray::from_iter(
-                selected
-                    .iter()
-                    .map(|&i| dict.values[dict.codes[i] as usize].as_deref()),
+                selected.iter().map(|&i| dict.label(i)),
             )),
-            Self::Table(value, _) => Arc::new(UInt32Array::from(vec![*value; selected.len()])),
+            Self::Table(value) => Arc::new(UInt32Array::from(vec![*value; selected.len()])),
             Self::Null(_) => Arc::new(StringArray::from(vec![None::<&str>; selected.len()])),
         }
     }
     fn filter(&self, filter: &SimpleFilterEvaluator, selected: &mut Vec<usize>) -> Result<()> {
-        if let Self::Strings(dict) = self {
-            let values: ArrayRef = Arc::new(StringArray::from_iter(
-                dict.values.iter().map(|v| v.as_deref()),
-            ));
-            let mask = filter.evaluate_array(&values).context(RecordBatchSnafu)?;
-            selected.retain(|&i| mask.value(dict.codes[i] as usize));
-        } else {
-            let length = match self {
-                Self::Integers(v) => v.len(),
-                Self::Null(n) | Self::Table(_, n) => *n,
-                Self::Strings(_) => 0,
-            };
-            let values = self.array(&(0..length).collect::<Vec<_>>());
-            let mask = filter.evaluate_array(&values).context(RecordBatchSnafu)?;
-            selected.retain(|&i| mask.value(i));
+        match self {
+            Self::Table(id) => {
+                let value = ScalarValue::UInt32(Some(*id));
+                if !filter.evaluate_scalar(&value).context(RecordBatchSnafu)? {
+                    selected.clear();
+                }
+            }
+            Self::Strings(dict) => {
+                let values: ArrayRef = Arc::new(StringArray::from_iter(dict.values()));
+                let mask = filter.evaluate_array(&values).context(RecordBatchSnafu)?;
+                selected.retain(|&i| mask.value(dict.codes[i] as usize));
+            }
+            _ => {
+                let length = match self {
+                    Self::Integers(v) => v.len(),
+                    Self::Null(n) => *n,
+                    Self::Table(..) | Self::Strings(_) => 0,
+                };
+                let values = self.array(&(0..length).collect::<Vec<_>>());
+                let mask = filter.evaluate_array(&values).context(RecordBatchSnafu)?;
+                selected.retain(|&i| mask.value(i));
+            }
         }
         Ok(())
     }
@@ -1023,7 +1020,7 @@ async fn decode_column_chunk(
     decoded
 }
 
-fn decode_column_bytes(
+pub(super) fn decode_column_bytes(
     column: &Column,
     rows: usize,
     first: u64,
@@ -1060,24 +1057,34 @@ fn decode_column_bytes(
         Ok(Decoded::Integers(values))
     } else {
         let dictionary = codec::decode_dictionary(&bytes, rows)?;
+        // Blocks whose metadata would overflow a page omit bounds for every tag.
+        let mut referenced = column
+            .bounds
+            .as_ref()
+            .map(|_| vec![false; dictionary.len()]);
+        let mut nulls = 0;
+        for &code in &dictionary.codes {
+            nulls += usize::from(code == 0);
+            if let Some(referenced) = &mut referenced {
+                referenced[code as usize] = true;
+            }
+        }
         require(
-            dictionary.codes.iter().filter(|&&code| code == 0).count()
-                == column.null_count as usize,
+            nulls == column.null_count as usize,
             "series dictionary null count mismatch",
         )?;
-        if let Some((lower, upper)) = &column.bounds {
-            let min = dictionary
-                .codes
-                .iter()
-                .filter_map(|&code| dictionary.values[code as usize].as_ref())
-                .min();
-            let max = dictionary
-                .codes
-                .iter()
-                .filter_map(|&code| dictionary.values[code as usize].as_ref())
-                .max();
+        if let (Some((lower, upper)), Some(referenced)) = (&column.bounds, &referenced) {
+            // Bounds cover referenced values only, so compare each distinct value once.
+            let mut present = (1..dictionary.len() as u32)
+                .filter(|&code| referenced[code as usize])
+                .filter_map(|code| dictionary.value(code));
+            let bounds = present.next().map(|first| {
+                present.fold((first, first), |(min, max), value| {
+                    (min.min(value), max.max(value))
+                })
+            });
             require(
-                Some((lower, upper)) == min.zip(max),
+                Some((lower.as_str(), upper.as_str())) == bounds,
                 "series dictionary bounds mismatch",
             )?;
         }
@@ -1092,7 +1099,7 @@ async fn get_column(
     metrics: &mut ColumnarReadMetrics,
 ) -> Result<Decoded> {
     if name == TABLE_ID_COLUMN {
-        return Ok(Decoded::Table(block.table_id, block.rows as usize));
+        return Ok(Decoded::Table(block.table_id));
     }
     match block.columns.iter().find(|c| c.name.as_ref() == name) {
         Some(column) => load_column_chunk(area, column, block, metrics).await,
@@ -1459,7 +1466,7 @@ impl super::writer::EncodedSeries {
                         return Ok(Arc::clone(column));
                     }
                     let value = if name == TABLE_ID_COLUMN {
-                        Decoded::Table(block.table_id, block.rows as usize)
+                        Decoded::Table(block.table_id)
                     } else if let Some((column, bytes)) = block
                         .columns
                         .iter()

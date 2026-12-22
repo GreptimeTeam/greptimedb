@@ -4230,17 +4230,19 @@ async fn ipc_id_selection_interns_one_prefix_per_series() {
 }
 
 /// Exercise the production writer at the cutoff with a series split between batches.
-#[tokio::test]
-async fn streamed_sst_selects_ipc_at_short_series_cutoff() {
+async fn write_compaction_sst(
+    env: &mut crate::test_util::TestEnv,
+    metadata: &RegionMetadataRef,
+    batches: Vec<RecordBatch>,
+    series: usize,
+) -> reader::SamplesReader {
     use crate::access_layer::{AccessLayer, Metrics, OperationType, SstWriteRequest, WriteType};
     use crate::cache::CacheManager;
     use crate::sst::FormatType;
     use crate::sst::parquet::WriteOptions;
-    use crate::test_util::TestEnv;
     use crate::test_util::sst_util::new_flat_source_from_record_batches;
     use store_api::region_request::PathType;
 
-    let mut env = TestEnv::new().await;
     let access_layer = AccessLayer::new(
         "test",
         PathType::Bare,
@@ -4248,60 +4250,73 @@ async fn streamed_sst_selects_ipc_at_short_series_cutoff() {
         env.get_puffin_manager(),
         env.get_intermediate_manager(),
     );
+    let rows = batches.iter().map(RecordBatch::num_rows).sum::<usize>();
+    let source = new_flat_source_from_record_batches(batches);
+    let files = access_layer
+        .write_sst(
+            SstWriteRequest {
+                index_build_inputs: None,
+                op_type: OperationType::Compact,
+                metadata: metadata.clone(),
+                source,
+                cache_manager: Arc::new(CacheManager::builder().build()),
+                max_sequence: None,
+                sst_write_format: FormatType::Narthex,
+                preserve_row_sequence: true,
+                index_options: Default::default(),
+                index_config: Default::default(),
+                inverted_index_config: Default::default(),
+                fulltext_index_config: Default::default(),
+                bloom_filter_index_config: Default::default(),
+            },
+            &WriteOptions::default(),
+            &mut Metrics::new(WriteType::Compaction),
+        )
+        .await
+        .unwrap();
+    let [file] = files.as_slice() else {
+        panic!("expected one samples SST")
+    };
+    assert_eq!(series, file.num_series as usize);
+    assert_eq!(rows, file.num_rows);
+    let handle = FileHandle::new(
+        FileMeta {
+            region_id: metadata.region_id,
+            file_id: file.file_id,
+            file_size: file.file_size,
+            format: file.format.clone(),
+            ..Default::default()
+        },
+        new_noop_file_purger(),
+    );
+    reader::SamplesReader::open(
+        access_layer.object_store().clone(),
+        handle,
+        &access_layer.build_region_dir(metadata.region_id),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn streamed_sst_selects_ipc_at_short_series_cutoff() {
     let metadata = metadata();
     for (points, expect_ipc) in [(7, true), (8, true), (9, false)] {
         let rows = (1..=3)
             .flat_map(|id| (0..points).map(move |time| (1, id, time, 2, 1, Some(id))))
             .collect::<Vec<_>>();
         let split = points as usize + 1;
-        let source = new_flat_source_from_record_batches(vec![
-            batch(&metadata, &rows[..split], true),
-            batch(&metadata, &rows[split..], true),
-        ]);
-        let files = access_layer
-            .write_sst(
-                SstWriteRequest {
-                    index_build_inputs: None,
-                    op_type: OperationType::Compact,
-                    metadata: metadata.clone(),
-                    source,
-                    cache_manager: Arc::new(CacheManager::builder().build()),
-                    max_sequence: None,
-                    sst_write_format: FormatType::Narthex,
-                    preserve_row_sequence: true,
-                    index_options: Default::default(),
-                    index_config: Default::default(),
-                    inverted_index_config: Default::default(),
-                    fulltext_index_config: Default::default(),
-                    bloom_filter_index_config: Default::default(),
-                },
-                &WriteOptions::default(),
-                &mut Metrics::new(WriteType::Compaction),
-            )
-            .await
-            .unwrap();
-        let [file] = files.as_slice() else {
-            panic!("expected one samples SST")
-        };
-        assert_eq!(3, file.num_series);
-        assert_eq!(rows.len(), file.num_rows);
-        let handle = FileHandle::new(
-            FileMeta {
-                region_id: metadata.region_id,
-                file_id: file.file_id,
-                file_size: file.file_size,
-                format: file.format.clone(),
-                ..Default::default()
-            },
-            new_noop_file_purger(),
-        );
-        let reader = reader::SamplesReader::open(
-            access_layer.object_store().clone(),
-            handle,
-            &access_layer.build_region_dir(metadata.region_id),
+        let mut env = crate::test_util::TestEnv::new().await;
+        let reader = write_compaction_sst(
+            &mut env,
+            &metadata,
+            vec![
+                batch(&metadata, &rows[..split], true),
+                batch(&metadata, &rows[split..], true),
+            ],
+            3,
         )
-        .await
-        .unwrap();
+        .await;
         assert_eq!(expect_ipc, reader.supports_page_batches());
         let batches = reader
             .read(full_request())
@@ -4311,6 +4326,54 @@ async fn streamed_sst_selects_ipc_at_short_series_cutoff() {
             .unwrap();
         assert_eq!(rows, collect_rows(&batches));
     }
+}
+
+#[tokio::test]
+async fn compaction_packs_single_series_fragments_into_ipc_pages() {
+    let meta = metadata();
+    let rows: Vec<Sample> = (0..2051u64)
+        .map(|id| {
+            (
+                1,
+                id,
+                42,
+                id + 1,
+                (id % 2) as u8,
+                (id % 3 != 0).then_some(id),
+            )
+        })
+        .collect();
+    // Each input has its own dictionary with a different key at index zero.
+    let fragments = rows.chunks(1).map(|row| batch(&meta, row, true)).collect();
+    let mut env = crate::test_util::TestEnv::new().await;
+    let reader = write_compaction_sst(&mut env, &meta, fragments, rows.len()).await;
+    assert!(reader.supports_page_batches());
+    let pages = reader
+        .read(SamplesReadRequest {
+            page_batches: true,
+            ..full_request()
+        })
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        pages.iter().map(|p| p.num_rows()).collect::<Vec<_>>(),
+        [1024, 1024, 3]
+    );
+    assert_eq!(collect_rows(&pages), rows);
+}
+
+#[tokio::test]
+async fn compaction_propagates_source_error_before_flushing_partial_page() {
+    let fragment = batch(&metadata(), &[(1, 1, 1, 1, 1, None)], true);
+    let source = crate::read::FlatSource::new_iter(
+        fragment.schema(),
+        Box::new([Ok(fragment), Err(invalid("failed merge"))].into_iter()),
+    );
+    let mut packed = writer::coalesce_compaction_batches(source);
+    let error = packed.next_batch().await.unwrap_err();
+    assert!(error.to_string().contains("failed merge"));
 }
 
 #[rstest::rstest]

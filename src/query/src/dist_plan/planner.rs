@@ -20,7 +20,7 @@ use std::sync::Arc;
 use ahash::HashMap;
 use arrow_schema::SortOptions;
 use async_trait::async_trait;
-use catalog::CatalogManagerRef;
+use catalog_api::CatalogManagerRef;
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
 use common_meta::rpc::router::RegionRoute;
 use common_telemetry::debug;
@@ -51,16 +51,17 @@ use table::metadata::{TableInfo, TableInfoRef, TableType};
 use table::table::adapter::DfTableProviderAdapter;
 use table::table_name::TableName;
 
-use crate::dist_plan::MaterializedInput;
 use crate::dist_plan::PredicateExtractor;
+use crate::dist_plan::commutativity::requires_single_region_route;
 use crate::dist_plan::materialize_broadcast_join::MaterializeBroadcastJoin;
 use crate::dist_plan::materialize_exec::MaterializeExec;
 use crate::dist_plan::merge_scan::{
-    MergeScanBroadcast, MergeScanExec, MergeScanLogicalPlan, RouteLayout,
-    requires_whole_series_routes, routes_changed_error,
+    MergeScanBroadcast, MergeScanExec, RouteLayout, requires_whole_series_routes,
+    routes_changed_error,
 };
 use crate::dist_plan::merge_sort::{MergeSortExec, MergeSortLogicalPlan};
 use crate::dist_plan::region_pruner::{ConstraintPruner, partition_comparison_matches};
+use crate::dist_plan::{MaterializedInput, MergeScanLogicalPlan};
 use crate::error::{CatalogSnafu, PartitionRuleManagerSnafu, TableNotFoundSnafu};
 use crate::optimizer::expr_depth;
 use crate::region_query::RegionQueryHandlerRef;
@@ -393,8 +394,8 @@ impl ExtensionPlanner for DistExtensionPlanner {
         }
 
         let optimized_plan = input_plan;
-        // A raw source or a plan that requires whole-series routes only answers correctly on the
-        // regions, so a routing failure is returned rather than replaced by a local plan.
+        // A region-local series plan only answers correctly on the regions, so a routing failure
+        // is returned rather than replaced by a local plan.
         let requires_regions = matches!(input_plan, LogicalPlan::Extension(extension)
             if extension.node.as_any().is::<promql::extension_plan::RawSeriesSource>())
             || requires_whole_series_routes(input_plan)?;
@@ -552,6 +553,11 @@ impl DistExtensionPlanner {
             .find_physical_table_route_with_id(table_info.table_id())
             .await
             .context(PartitionRuleManagerSnafu)?;
+        if requires_single_region_route(logical_plan)?
+            && !physical_route_single_region(physical_table_id, &physical_table_route.region_routes)
+        {
+            return Err(routes_changed_error(table_name));
+        }
         let all_regions = physical_table_route
             .region_routes
             .iter()
@@ -1090,6 +1096,14 @@ fn physical_regions_disjoint(
         }
     }
     true
+}
+
+/// Whether the complete physical route has exactly one region, which owns every row.
+fn physical_route_single_region(physical_table_id: TableId, routes: &[RegionRoute]) -> bool {
+    let [route] = routes else {
+        return false;
+    };
+    route.region.id.table_id() == physical_table_id
 }
 
 fn partition_column_types(table_info: &TableInfo) -> Vec<(String, ConcreteDataType)> {
