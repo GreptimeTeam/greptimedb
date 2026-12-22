@@ -602,17 +602,18 @@ fn test_dynamic_index_extracts_membership_under_bounds_and_skips_unsupported_sib
     );
     assert!(admit(vec![phys_combine(bounds.clone(), Operator::And, case_in)]).is_none());
 
-    // A malformed membership next to bounds still declines instead of being partially
-    // translated: a NULL literal is not dropped, and a mismatched literal type is refused.
-    for bad_in in [
+    // A malformed filter next to bounds still declines instead of being partially
+    // translated: a NULL IN literal is not dropped, and an equality with a mismatched
+    // literal type is refused.
+    for bad_expr in [
         phys_in_list(
             "tag",
             vec![ScalarValue::Int64(Some(1)), ScalarValue::Int64(None)],
             false,
         ),
-        phys_in_list("tag", vec![ScalarValue::Float64(Some(1.5))], false),
+        phys_eq("tag", ScalarValue::Float64(Some(1.5))),
     ] {
-        let filter = phys_combine(bounds.clone(), Operator::And, bad_in);
+        let filter = phys_combine(bounds.clone(), Operator::And, bad_expr);
         assert!(admit(vec![filter]).is_none());
     }
 }
