@@ -1852,6 +1852,13 @@ impl PromPlanner {
             && self
                 .routes_keep_series_in_one_region(&prepared[0].0, query_engine_state)
                 .await?;
+        // A route proof that every physical partition stays within one primary key supersedes the
+        // metadata-only split guess: a verified logical metric scan routes its physical table by
+        // identity keys that are not labels.
+        let mut proven_whole_series = Vec::new();
+        if partial_on_regions {
+            proven_whole_series.push(0);
+        }
         // The compiler assigns a distinct source index to each selector occurrence. Fetch
         // the routing fact once per table, before folding the tree from those occurrences.
         let placement =
@@ -1864,7 +1871,7 @@ impl PromPlanner {
                     let LogicalPlan::TableScan(table) = scan else {
                         continue;
                     };
-                    if *split || metric.is_none() {
+                    if metric.is_none() {
                         continue;
                     }
                     let proved = if let Some(proved) = tables.get(&table.table_name) {
@@ -1876,12 +1883,17 @@ impl PromPlanner {
                         tables.insert(table.table_name.clone(), proved);
                         proved
                     };
-                    routes[input.source_index] = SelectorRoute {
-                        whole_series: proved,
-                        keys_survive_metadata_drop: keys_survive_metadata_drop(
-                            tags.iter().map(String::as_str),
-                        ),
-                    };
+                    if proved {
+                        proven_whole_series.push(input.source_index);
+                    }
+                    if proved || !*split {
+                        routes[input.source_index] = SelectorRoute {
+                            whole_series: proved,
+                            keys_survive_metadata_drop: keys_survive_metadata_drop(
+                                tags.iter().map(String::as_str),
+                            ),
+                        };
+                    }
                 }
                 let candidates = single_bare_scan && subquery_root.is_none();
                 if routes.iter().any(|route| route.whole_series) {
@@ -1893,6 +1905,11 @@ impl PromPlanner {
             } else {
                 None
             };
+        for index in proven_whole_series {
+            if let Some(input) = prepared.get_mut(index) {
+                input.6 = false;
+            }
+        }
         let window_on_regions = single_bare_scan
             && !required_placement
             && placement.as_ref().is_some_and(RegionalPlacement::at_root);

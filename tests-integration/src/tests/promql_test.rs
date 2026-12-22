@@ -33,7 +33,7 @@ use common_recordbatch::util::collect_batches;
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datatypes::arrow::array::{
-    Array, Float64Array, Int64Array, StringArray, TimestampMillisecondArray,
+    Array, Float64Array, Int64Array, StringArray, TimestampMillisecondArray, UInt64Array,
 };
 use datatypes::arrow::compute::cast;
 use datatypes::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeUnit};
@@ -21741,6 +21741,229 @@ async fn distributed_native_promql_narthex_aggregate_ratio_finals_before_divisio
             .all(|debug| !debug.contains("Binary {")),
         "the division matches on the frontend, not inside a region's partial half:\n{evidence}"
     );
+}
+
+/// Creates a physical Narthex metric table partitioned on `(__table_id, __tsid)` with
+/// `__tsid < tsid_split` and `__tsid >= tsid_split`. The hidden identity columns are not
+/// defined by the logical schema, so the rules are built directly instead of through
+/// `PARTITION ON COLUMNS`.
+async fn create_tsid_split_narthex_table(
+    instance: &Arc<Instance>,
+    sql: &str,
+    tsid_split: u64,
+    ctx: Arc<QueryContext>,
+) {
+    use common_meta::rpc::ddl::{DdlTask, SubmitDdlTaskRequest};
+    use datatypes::value::Value;
+    use operator::statement::ddl::create_table_info;
+    use partition::expr::col;
+    use partition::multi_dim::MultiDimPartitionRule;
+    use sql::statements::statement::Statement;
+    use store_api::metric_engine_consts::{
+        DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
+    };
+    use table::requests::METRIC_PARTITION_COLUMNS;
+
+    let QueryStatement::Sql(Statement::CreateTable(stmt)) =
+        QueryLanguageParser::parse_sql(sql, &ctx).unwrap()
+    else {
+        panic!("expected CREATE TABLE");
+    };
+    let create = operator::expr_helper::create_to_expr(&stmt, &ctx).unwrap();
+    let keys = METRIC_PARTITION_COLUMNS.map(String::from).to_vec();
+    let rules = vec![
+        col(DATA_SCHEMA_TSID_COLUMN_NAME).lt(Value::UInt64(tsid_split)),
+        col(DATA_SCHEMA_TSID_COLUMN_NAME).gt_eq(Value::UInt64(tsid_split)),
+    ];
+    MultiDimPartitionRule::try_new(keys.clone(), vec![], rules.clone(), true).unwrap();
+    let info = create_table_info(&create, keys).unwrap();
+    let partitions = rules
+        .iter()
+        .map(|rule| rule.as_pb_partition().unwrap())
+        .collect();
+    let task = DdlTask::new_create_table(create, partitions, info);
+    let executor_ctx = common_meta::procedure_executor::ExecutorContext {
+        query_context: Some(operator::utils::to_meta_query_context(ctx)),
+        ..Default::default()
+    };
+    instance
+        .procedure_executor()
+        .submit_ddl_task(executor_ctx, SubmitDdlTaskRequest::new(task))
+        .await
+        .unwrap();
+}
+
+/// `count(named{host=~...})` over a logical table on a Narthex physical table already partitioned
+/// on `(__table_id, __tsid)`: `host_a` and `host_d` match and sit in opposite regions, while
+/// `host_b` does not match and shares `host_a`'s region.
+///
+/// Both the instant query and the multi-step range query must answer `2` at every step, with each
+/// region exporting a `Partial` count state that the frontend folds in a `Final` over aggregate
+/// state rather than reading raw samples itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_native_promql_narthex_count_regex_over_a_tsid_split() {
+    common_telemetry::init_default_ut_logging();
+    const TSID_SPLIT: u64 = 6_000_000_000_000_000_000;
+
+    let cluster =
+        GreptimeDbClusterBuilder::new("distributed_native_promql_narthex_count_over_tsid_split")
+            .await
+            .with_datanodes(2)
+            .with_query_options(QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .build(false)
+            .await;
+    let instance = cluster.fe_instance().clone();
+    create_tsid_split_narthex_table(
+        &instance,
+        "CREATE TABLE named_phy (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, \
+         PRIMARY KEY(host)) ENGINE=metric \
+         WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+        TSID_SPLIT,
+        QueryContext::arc(),
+    )
+    .await;
+    execute_all(
+        &instance,
+        "CREATE TABLE named (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, \
+         PRIMARY KEY(host)) ENGINE=metric WITH ('on_physical_table'='named_phy'); \
+         INSERT INTO named (host, ts, val) VALUES \
+         ('host_a', 60000, 1), ('host_a', 120000, 2), ('host_a', 180000, 3), \
+         ('host_b', 60000, 4), ('host_b', 120000, 5), ('host_b', 180000, 6), \
+         ('host_d', 60000, 7), ('host_d', 120000, 8), ('host_d', 180000, 9); \
+         ADMIN FLUSH_TABLE('named_phy');",
+        QueryContext::arc(),
+    )
+    .await;
+
+    let output = instance
+        .do_query(
+            "SELECT host, __tsid FROM named_phy ORDER BY host",
+            QueryContext::arc(),
+        )
+        .await
+        .remove(0)
+        .unwrap();
+    let batches = match output.data {
+        OutputData::Stream(stream) => collect_batches(stream).await.unwrap(),
+        OutputData::RecordBatches(batches) => batches,
+        _ => unreachable!("a physical table scan returns record batches"),
+    };
+    let mut observed_tsids = BTreeMap::new();
+    for batch in batches.iter() {
+        let hosts = cast(
+            batch.column_by_name("host").unwrap().as_ref(),
+            &DataType::Utf8,
+        )
+        .unwrap();
+        let hosts = hosts.as_any().downcast_ref::<StringArray>().unwrap();
+        let tsids = batch
+            .column_by_name("__tsid")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            observed_tsids.insert(hosts.value(row).to_string(), tsids.value(row));
+        }
+    }
+    assert_eq!(
+        observed_tsids.keys().cloned().collect::<Vec<_>>(),
+        vec![
+            "host_a".to_string(),
+            "host_b".to_string(),
+            "host_d".to_string()
+        ]
+    );
+    assert!(
+        observed_tsids["host_a"] < TSID_SPLIT
+            && observed_tsids["host_b"] < TSID_SPLIT
+            && observed_tsids["host_d"] >= TSID_SPLIT,
+        "the matching series must sit on opposite sides of the split with the unmatched series \
+         sharing host_a's region: {observed_tsids:?}"
+    );
+
+    let expression = r#"count(named{host=~"host_a|host_d"})"#;
+    let no_labels = || BTreeMap::<String, String>::new();
+    for (label, query, expected) in [
+        (
+            "instant",
+            PromQuery {
+                query: expression.to_string(),
+                start: "180".to_string(),
+                end: "180".to_string(),
+                step: "60s".to_string(),
+                ..PromQuery::default()
+            },
+            vec![(180_000, no_labels(), 2.0)],
+        ),
+        (
+            "multi-step",
+            PromQuery {
+                query: expression.to_string(),
+                start: "60".to_string(),
+                end: "180".to_string(),
+                step: "60s".to_string(),
+                ..PromQuery::default()
+            },
+            vec![
+                (60_000, no_labels(), 2.0),
+                (120_000, no_labels(), 2.0),
+                (180_000, no_labels(), 2.0),
+            ],
+        ),
+    ] {
+        let output = instance
+            .do_promql_query(&query, native_query_context(true, 2))
+            .await
+            .remove(0)
+            .unwrap_or_else(|error| panic!("{label} {expression}: {error:?}"));
+        let frontend_plan = output.meta.plan.clone().expect("frontend physical plan");
+        let (_, rows) = native_labelled_rows(output).await;
+        assert_eq!(expected, rows, "{label}: {expression}");
+
+        assert_native_disjoint_shape(&frontend_plan, 1, 2);
+        let nodes = native_plan_nodes(&frontend_plan);
+        let scan = nodes
+            .iter()
+            .find(|node| node.downcast_ref::<MergeScanExec>().is_some())
+            .expect("one merge scan");
+        let declaration = SeriesFrameDeclaration::parse(scan.schema().as_ref()).unwrap();
+        assert_eq!(
+            (declaration.content(), declaration.labels()),
+            (FrameContent::AggregateState, FrameLabelMode::Explicit),
+            "{label}: {expression}: the regions export aggregate state"
+        );
+        let remote = format!("{scan:?}");
+        assert!(
+            remote.contains("stage: Partial"),
+            "{label}: {expression}: the regions run the Partial stage:\n{remote}"
+        );
+        let frontend_trees = nodes
+            .iter()
+            .filter(|node| node.name() == "FusedSeriesExec")
+            .map(fused_node_tree)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            1,
+            frontend_trees
+                .matches("Aggregate: count by [] final")
+                .count(),
+            "{label}: {expression}: the frontend folds one Final aggregate:\n{frontend_trees}"
+        );
+        assert_eq!(
+            1,
+            frontend_trees.matches("Input: aggregate state").count(),
+            "{label}: {expression}: the frontend Final reads aggregate state:\n{frontend_trees}"
+        );
+        assert!(
+            !frontend_trees.contains("Input: raw samples"),
+            "{label}: {expression}: the frontend Final reads no raw samples:\n{frontend_trees}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
