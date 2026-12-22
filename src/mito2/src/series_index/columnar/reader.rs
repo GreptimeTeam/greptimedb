@@ -610,21 +610,16 @@ impl ColumnarReader {
                 let opened = reader.open_part(part).await?;
                 drop(timer);
                 let mut pages = read.cursor(&opened.root);
-                let mut observed_rows = 0u64;
-                let mut previous_payload_end = metadata::HEADER_SIZE;
+                let mut validator = LeafValidator::new(opened.area.bounds().end);
                 while let Some(page) = pages.next(&reader, &opened, &mut metrics).await? {
-                    for block in page.blocks()? {
-                        *metrics.counts.entry("series_blocks_considered").or_default() += 1;
-                        observed_rows = observed_rows.checked_add(u64::from(block.rows)).ok_or_else(|| invalid("series part row count overflow"))?;
-                        for column in &block.columns {
-                            column.payload.validate(previous_payload_end, opened.area.bounds().end, false)?;
-                            previous_payload_end = column.payload.end()?;
-                        }
-                    }
+                    validator.validate(&page, &mut metrics)?;
                     yield (opened.area.clone(), page);
                 }
                 if read.covers_all_rows() {
-                    require(observed_rows == part.num_series, "series part row count mismatch")?;
+                    require(
+                        validator.observed_rows == part.num_series,
+                        "series part row count mismatch",
+                    )?;
                 }
             }
         })
@@ -651,49 +646,16 @@ impl ColumnarReader {
             size,
         )
         .await?;
-        let framing_reader = reader.clone();
-        let object_generation = manifest.generation;
-        let part_id = part.part_id;
         let trailer = if manifest.final_trailer.part_id == part.part_id {
             Arc::new(manifest.final_trailer)
         } else {
+            let framing_reader = reader.clone();
+            let metadata_part = object.clone();
             metadata_cache::load(
                 cache.as_ref(),
                 MetadataIdentity::SeriesTrailer(object.clone()),
                 |_| std::mem::size_of::<Trailer>(),
-                move || async move {
-                    let trailer_start = size
-                        .checked_sub(metadata::TRAILER_SIZE)
-                        .filter(|&start| start >= metadata::HEADER_SIZE)
-                        .ok_or_else(|| {
-                            invalid("series part is too small for its header and trailer")
-                        })?;
-                    let framing = framing_reader
-                        .fetch(vec![0..metadata::HEADER_SIZE, trailer_start..size])
-                        .await
-                        .context(OpenDalSnafu)?;
-                    require(
-                        framing.len() == 2
-                            && framing[0].len() as u64 == metadata::HEADER_SIZE
-                            && framing[1].len() as u64 == metadata::TRAILER_SIZE,
-                        "series framing length mismatch",
-                    )?;
-                    let version = metadata::validate_header(&framing[0])?;
-                    require(
-                        time_bounds == (version == VERSION),
-                        "series part version mismatch",
-                    )?;
-                    let trailer = Trailer::decode(&framing[1], size)?;
-                    require(
-                        trailer.generation == object_generation
-                            && trailer.part_id == part_id
-                            && trailer.mapping_size == 0
-                            && trailer.metadata_size == 0
-                            && trailer.depth > 0,
-                        "series nonfinal trailer does not match inventory",
-                    )?;
-                    Ok(trailer)
-                },
+                move || read_nonfinal_trailer(framing_reader, size, metadata_part, time_bounds),
             )
             .await?
         };
@@ -728,11 +690,85 @@ impl ColumnarReader {
     }
 }
 
+async fn read_nonfinal_trailer(
+    reader: ObjectReader,
+    size: u64,
+    part: MetadataPart,
+    time_bounds: bool,
+) -> Result<Trailer> {
+    let trailer_start = size
+        .checked_sub(metadata::TRAILER_SIZE)
+        .filter(|&start| start >= metadata::HEADER_SIZE)
+        .ok_or_else(|| invalid("series part is too small for its header and trailer"))?;
+    let framing = reader
+        .fetch(vec![0..metadata::HEADER_SIZE, trailer_start..size])
+        .await
+        .context(OpenDalSnafu)?;
+    require(
+        framing.len() == 2
+            && framing[0].len() as u64 == metadata::HEADER_SIZE
+            && framing[1].len() as u64 == metadata::TRAILER_SIZE,
+        "series framing length mismatch",
+    )?;
+    let version = metadata::validate_header(&framing[0])?;
+    require(
+        time_bounds == (version == VERSION),
+        "series part version mismatch",
+    )?;
+    let trailer = Trailer::decode(&framing[1], size)?;
+    require(
+        trailer.generation == part.generation
+            && trailer.part_id == part.part_id
+            && trailer.mapping_size == 0
+            && trailer.metadata_size == 0
+            && trailer.depth > 0,
+        "series nonfinal trailer does not match inventory",
+    )?;
+    Ok(trailer)
+}
+
 struct OpenedPart {
     reader: ObjectReader,
     object: MetadataPart,
     area: PartArea,
     root: Arc<Page>,
+}
+
+/// Tracks row counts and column ordering across the leaves visited in one part.
+struct LeafValidator {
+    observed_rows: u64,
+    previous_payload_end: u64,
+    payload_end: u64,
+}
+
+impl LeafValidator {
+    fn new(payload_end: u64) -> Self {
+        Self {
+            observed_rows: 0,
+            previous_payload_end: metadata::HEADER_SIZE,
+            payload_end,
+        }
+    }
+
+    fn validate(&mut self, page: &Page, metrics: &mut ColumnarReadMetrics) -> Result<()> {
+        for block in page.blocks()? {
+            *metrics
+                .counts
+                .entry("series_blocks_considered")
+                .or_default() += 1;
+            self.observed_rows = self
+                .observed_rows
+                .checked_add(u64::from(block.rows))
+                .ok_or_else(|| invalid("series part row count overflow"))?;
+            for column in &block.columns {
+                column
+                    .payload
+                    .validate(self.previous_payload_end, self.payload_end, false)?;
+                self.previous_payload_end = column.payload.end()?;
+            }
+        }
+        Ok(())
+    }
 }
 
 enum LeafRead {
@@ -760,7 +796,7 @@ impl LeafRead {
             return LeafCursor::Root(Some(root.clone()));
         };
         match self {
-            Self::Query(request) => LeafCursor::Cached {
+            Self::Query(request) => LeafCursor::Query {
                 request,
                 children: children.iter(),
             },
@@ -772,10 +808,10 @@ impl LeafRead {
     }
 }
 
-/// Only cached reads can skip leaves. A merge consumes each window in order.
+/// Queries skip leaves outside the requested range. Merges consume every leaf in order.
 enum LeafCursor<'a> {
     Root(Option<Arc<Page>>),
-    Cached {
+    Query {
         request: &'a SeriesReadRequest,
         children: std::slice::Iter<'a, PageReference>,
     },
@@ -795,7 +831,7 @@ impl LeafCursor<'_> {
         let payload_end = part.area.bounds().end;
         match self {
             Self::Root(page) => Ok(page.take()),
-            Self::Cached { request, children } => {
+            Self::Query { request, children } => {
                 let Some(child) =
                     children.find(|child| matches_range(child.first, child.last, request))
                 else {
