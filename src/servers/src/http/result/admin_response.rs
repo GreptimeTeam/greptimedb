@@ -22,6 +22,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use common_error::GREPTIME_DB_HEADER_ERROR_CODE;
+use common_error::GREPTIME_DB_HEADER_ERROR_RETRY_HINT;
 use common_error::status_code::StatusCode;
 use serde::Serialize;
 
@@ -88,12 +89,17 @@ impl AdminResponseFormat {
             Self::Json => error.into_response(),
             Self::Text => {
                 let code = error.code();
+                let retry_hint = error.retry_hint();
                 let status = StatusCode::from_u32(code).unwrap_or(StatusCode::Unknown);
                 let mut response =
                     (status_code_to_http_status(&status), error.into_message()).into_response();
                 response
                     .headers_mut()
                     .insert(GREPTIME_DB_HEADER_ERROR_CODE, code.into());
+                response.headers_mut().insert(
+                    GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
+                    HeaderValue::from_static(retry_hint.as_str()),
+                );
                 response
             }
         };
@@ -170,7 +176,8 @@ mod tests {
     use axum::body::to_bytes;
     use axum::http::StatusCode as HttpStatusCode;
     use axum::http::header::CONTENT_TYPE;
-    use common_error::ext::ErrorExt;
+    use common_error::ext::{ErrorExt, RetryHint};
+    use common_error::mock::MockError;
 
     use super::*;
     use crate::error;
@@ -293,6 +300,17 @@ mod tests {
         assert_eq!(response.headers()[VARY], "Accept");
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert_eq!(&bytes[..], message.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn test_admin_error_text_preserves_retry_hint() {
+        let error =
+            MockError::new(StatusCode::Internal).with_retry_hint(RetryHint::RetryAfterRouteRefresh);
+        let response = AdminResponseFormat::Text.error(ErrorResponse::from_error(error));
+        assert_eq!(
+            response.headers()[GREPTIME_DB_HEADER_ERROR_RETRY_HINT],
+            "retry_after_route_refresh"
+        );
     }
 
     #[tokio::test]
