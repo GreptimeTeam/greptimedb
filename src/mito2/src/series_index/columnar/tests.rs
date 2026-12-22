@@ -1152,8 +1152,6 @@ async fn explicit_abort_drop_and_failed_finish_cleanup() {
 
 #[tokio::test]
 async fn selective_io_and_pinned_stream_retirement() {
-    use object_store::layers::mock::MockLayerBuilder;
-    use std::sync::Mutex;
     let store = store();
     let meta = metadata();
     let format = ColumnarSeriesFormat {
@@ -1170,19 +1168,7 @@ async fn selective_io_and_pinned_stream_retirement() {
     )
     .await;
     let handle = built;
-    let reads = Arc::new(Mutex::new(Vec::new()));
-    let observed = reads.clone();
-    let layer = MockLayerBuilder::default()
-        .reader_factory(Arc::new(move |path, _, inner| {
-            Box::new(RecordingRead {
-                inner,
-                path: path.to_owned(),
-                reads: observed.clone(),
-            })
-        }))
-        .build()
-        .unwrap();
-    let store = store.layer(layer);
+    let (store, reads) = record_reads(store);
     let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
     assert_eq!(
         reads.lock().unwrap().len(),
@@ -1712,10 +1698,30 @@ async fn opendal_reads_sparse_part_beyond_four_gib() {
     );
 }
 
+type RecordedReads = Arc<std::sync::Mutex<Vec<(String, object_store::layers::mock::BytesRange)>>>;
+
+fn record_reads(store: ObjectStore) -> (ObjectStore, RecordedReads) {
+    use object_store::layers::mock::MockLayerBuilder;
+
+    let reads = RecordedReads::default();
+    let observed = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            Box::new(RecordingRead {
+                inner,
+                path: path.to_owned(),
+                reads: observed.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
+    (store.layer(layer), reads)
+}
+
 struct RecordingRead {
     inner: object_store::layers::mock::oio::Reader,
     path: String,
-    reads: Arc<std::sync::Mutex<Vec<(String, object_store::layers::mock::BytesRange)>>>,
+    reads: RecordedReads,
 }
 impl object_store::layers::mock::Read for RecordingRead {
     async fn open(
@@ -2038,9 +2044,6 @@ async fn compressed_mapping_pages_round_trip() {
 
 #[tokio::test]
 async fn oversized_mapping_reopens_with_bounded_reads() {
-    use object_store::layers::mock::MockLayerBuilder;
-    use std::sync::Mutex;
-
     let original = metadata();
     let keys = [
         new_sparse_primary_key(&["first"], &original, 1, 1),
@@ -2072,22 +2075,10 @@ async fn oversized_mapping_reopens_with_bounded_reads() {
         panic!("expected series index");
     };
     assert!(index.catalog_tail_size > bytes as u64);
-    let reads = Arc::new(Mutex::new(Vec::new()));
-    let observed = reads.clone();
-    let layer = MockLayerBuilder::default()
-        .reader_factory(Arc::new(move |path, _, inner| {
-            Box::new(RecordingRead {
-                inner,
-                path: path.to_owned(),
-                reads: observed.clone(),
-            })
-        }))
-        .build()
+    let (observed, reads) = record_reads(store.clone());
+    let reader = super::reader::ColumnarReader::open(observed, handle, &region_dir())
+        .await
         .unwrap();
-    let reader =
-        super::reader::ColumnarReader::open(store.clone().layer(layer), handle, &region_dir())
-            .await
-            .unwrap();
     let catalog = reader.catalog();
     assert_eq!(catalog.tags[0].name.len(), bytes);
     assert_eq!(catalog.tags[1].name.as_ref(), "tag_1");
@@ -2750,10 +2741,6 @@ async fn schema_evolution_rejects_non_nullable_and_renamed_tags() {
 /// the number of column chunks.
 #[tokio::test]
 async fn full_key_reader_reads_payload_windows_not_column_chunks() {
-    use std::sync::Mutex;
-
-    use object_store::layers::mock::MockLayerBuilder;
-
     let store = store();
     let meta = metadata();
     let format = ColumnarSeriesFormat {
@@ -2767,19 +2754,8 @@ async fn full_key_reader_reads_payload_windows_not_column_chunks() {
         .collect();
     let handle = build(&format, &store, &[batch(&keys, false, 0)]).await;
 
-    let reads = Arc::new(Mutex::new(Vec::new()));
-    let observed = reads.clone();
-    let layer = MockLayerBuilder::default()
-        .reader_factory(Arc::new(move |path, _, inner| {
-            Box::new(RecordingRead {
-                inner,
-                path: path.to_owned(),
-                reads: observed.clone(),
-            })
-        }))
-        .build()
-        .unwrap();
-    let reader = super::reader::ColumnarReader::open(store.layer(layer), handle, &region_dir())
+    let (store, reads) = record_reads(store);
+    let reader = super::reader::ColumnarReader::open(store, handle, &region_dir())
         .await
         .unwrap();
     let exact = reader
@@ -2912,10 +2888,6 @@ async fn series_merge_batches_leaf_reads() {
 /// reused and only the missing tail is read.
 #[tokio::test]
 async fn full_key_reader_reads_a_straddling_chunk_once() {
-    use std::sync::Mutex;
-
-    use object_store::layers::mock::MockLayerBuilder;
-
     let store = store();
     let meta = metadata();
     // One block whose tag chunk is larger than the read window, stored uncompressed so the
@@ -2937,19 +2909,8 @@ async fn full_key_reader_reads_a_straddling_chunk_once() {
     // Well past the read window, so the tag chunk cannot fit in one fetch.
     assert!(payload > 1536 * 1024, "fixture payload is only {payload}");
 
-    let reads = Arc::new(Mutex::new(Vec::new()));
-    let observed = reads.clone();
-    let layer = MockLayerBuilder::default()
-        .reader_factory(Arc::new(move |path, _, inner| {
-            Box::new(RecordingRead {
-                inner,
-                path: path.to_owned(),
-                reads: observed.clone(),
-            })
-        }))
-        .build()
-        .unwrap();
-    let reader = super::reader::ColumnarReader::open(store.layer(layer), handle, &region_dir())
+    let (store, reads) = record_reads(store);
+    let reader = super::reader::ColumnarReader::open(store, handle, &region_dir())
         .await
         .unwrap();
     let exact = reader
@@ -2963,19 +2924,14 @@ async fn full_key_reader_reads_a_straddling_chunk_once() {
         assert_eq!(*count, 1);
     }
     let end = catalog.final_trailer.payload_end;
-    assert_payload_reads_tile(reads.lock().unwrap().as_slice(), end);
+    assert_reads_tile(&reads.lock().unwrap(), metadata::HEADER_SIZE..end);
 }
 
-/// Asserts the window reads of one part cover its payload area exactly once.
-///
-/// Reads starting at offset zero are the framing fetch, which opens the part and, for a part
-/// smaller than the merge gap, may span the whole object; window reads always start at or
-/// after `HEADER_SIZE`. The remaining reads are clipped to `[HEADER_SIZE, payload_end)` and
-/// must tile the area: a single overlapped byte fails the adjacency check on the following
-/// range, a single missing byte leaves the final cursor short.
-fn assert_payload_reads_tile(
+/// Checks that reads cover the requested area exactly once, regardless of completion order.
+/// Excludes framing reads starting at offset zero, which can span the whole object.
+fn assert_reads_tile(
     reads: &[(String, object_store::layers::mock::BytesRange)],
-    payload_end: u64,
+    area: std::ops::Range<u64>,
 ) {
     let mut ranges: Vec<std::ops::Range<u64>> = reads
         .iter()
@@ -2983,25 +2939,22 @@ fn assert_payload_reads_tile(
         .map(|(_, range)| {
             let size = range
                 .size()
-                .unwrap_or_else(|| panic!("payload read without an explicit size: {range:?}"));
-            let start = range.offset().max(super::metadata::HEADER_SIZE);
-            start..(range.offset() + size).min(payload_end)
+                .unwrap_or_else(|| panic!("read without an explicit size: {range:?}"));
+            let start = range.offset().max(area.start);
+            start..(range.offset() + size).min(area.end)
         })
         .filter(|range| !range.is_empty())
         .collect();
     ranges.sort_unstable_by_key(|range| range.start);
-    let mut cursor = super::metadata::HEADER_SIZE;
+    let mut cursor = area.start;
     for range in &ranges {
         assert_eq!(
             range.start, cursor,
-            "payload ranges overlap or skip bytes at {cursor}: {ranges:?}"
+            "ranges overlap or skip bytes at {cursor}: {ranges:?}"
         );
         cursor = range.end;
     }
-    assert_eq!(
-        cursor, payload_end,
-        "payload ranges end at {cursor}, not {payload_end}: {ranges:?}"
-    );
+    assert_eq!(cursor, area.end, "incomplete coverage: {ranges:?}");
 }
 
 /// Synthetic tag-decode benchmark: four overlapping inputs with high-cardinality
