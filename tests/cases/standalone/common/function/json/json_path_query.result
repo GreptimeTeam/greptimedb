@@ -126,5 +126,5 @@ Error: 3001(EngineExecuteQuery), Execution error: Failed to evaluate JSONPath "s
 
 SELECT json_path_query_array(parse_json('{}'), '$.a[');
 
-Error: 3001(EngineExecuteQuery), Execution error: Invalid JSONPath "$.a[": InvalidJsonPath
+Error: 3001(EngineExecuteQuery), Execution error: Invalid JSONPath "$.a[": unterminated subscript
 

@@ -56,6 +56,7 @@ paste.workspace = true
 partition.workspace = true
 regex.workspace = true
 reqwest = { workspace = true, optional = true }
+rust_decimal.workspace = true
 s2 = { version = "0.0.12", optional = true }
 serde.workspace = true
 serde_json.workspace = true
