@@ -47,9 +47,11 @@ impl ColumnarWriter {
             let group = minimum_group(&inputs);
             let first = group[0];
             let head = inputs[first].head;
+            // Only the input that writes the row needs its key size.
+            let (key_len, labels) = inputs[first].key_size();
             if let Some((block, chunks)) =
                 self.block
-                    .prepare_row(&self.tags, &self.options, head.id.table_id, head.key_len)?
+                    .prepare_row(&self.tags, &self.options, head.id.table_id, key_len)?
             {
                 // Every output dictionary restarted, even for inputs that have not advanced.
                 for input in &mut inputs {
@@ -58,7 +60,7 @@ impl ColumnarWriter {
                 self.write_block(block, chunks).await?;
             }
             let row = self.block.tsids.len();
-            inputs[first].append_labels(self)?;
+            inputs[first].append_labels(self, labels)?;
             self.block
                 .push(head.id.tsid, inputs[first].stats(self.time_bounds)?);
 
@@ -101,23 +103,15 @@ fn minimum_group(inputs: &[MergeCursor]) -> SmallVec<[usize; 4]> {
 struct Head {
     row: usize,
     id: MetricSeriesId,
-    key_len: usize,
-    labels: usize,
 }
 
 impl Head {
     fn new(block: &MergeBlock, row: usize) -> Self {
-        let (key_len, labels) = sparse_key_size(block.labels(row).map(|(_, label)| label));
         let id = MetricSeriesId {
             table_id: block.table_id,
             tsid: block.tsids[row],
         };
-        Self {
-            row,
-            id,
-            key_len,
-            labels,
-        }
+        Self { row, id }
     }
 }
 
@@ -135,6 +129,10 @@ impl MergeCursor {
             head,
             columns: Vec::new(),
         }))
+    }
+
+    fn key_size(&self) -> (usize, usize) {
+        sparse_key_size(self.block.label_lens(self.head.row))
     }
 
     fn stats(&self, bounds: TimeBounds) -> Result<SeriesStats> {
@@ -197,20 +195,20 @@ impl MergeCursor {
         Ok(())
     }
 
-    fn append_labels(&mut self, writer: &mut ColumnarWriter) -> Result<()> {
+    fn append_labels(&mut self, writer: &mut ColumnarWriter, labels: usize) -> Result<()> {
         if self.columns.is_empty() {
             self.map_columns(writer)?;
         }
         let row = writer.block.tsids.len();
-        let mut remaining = self.head.labels;
+        let mut remaining = labels;
         for (column, (_, dict)) in self.columns.iter_mut().zip(&self.block.tags) {
             if remaining == 0 {
                 break;
             }
-            let code = dict.codes[self.head.row] as usize;
-            if let Some(label) = dict.values[code].as_deref() {
+            let code = dict.codes[self.head.row];
+            if let Some(label) = dict.value(code) {
                 let builder = writer.block.column(column.ordinal);
-                column.append(builder, row, code, label);
+                column.append(builder, row, code as usize, label);
                 remaining -= 1;
             }
         }
@@ -229,8 +227,8 @@ impl ColumnMap {
     fn new(ordinal: usize, dict: &Dictionary) -> Self {
         // A distinct value per row cannot reuse a translation. The dictionary
         // includes the null slot, so even a fully populated unique column skips it.
-        let codes = if dict.values.len() <= dict.codes.len() {
-            vec![0; dict.values.len()]
+        let codes = if dict.len() <= dict.codes.len() {
+            vec![0; dict.len()]
         } else {
             Vec::new()
         };

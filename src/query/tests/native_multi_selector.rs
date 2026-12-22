@@ -32,8 +32,11 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-use datatypes::arrow::array::Float64Array;
+use datatypes::arrow::array::{Float64Array, UInt32Array};
 use datatypes::arrow::buffer::{Buffer, ScalarBuffer};
+use datatypes::series::histogram::{
+    BucketSideView, CounterResetHint, HistogramBatchBuilder, HistogramView,
+};
 use datatypes::series::raw::{RawSeriesChunk, RawTimestamps};
 use datatypes::series::samples::{FieldSpec, SampleRef, Samples, SeriesFields, SeriesSchema};
 use datatypes::series::{Label, SeriesLabels, SeriesOrdering};
@@ -204,6 +207,14 @@ fn scan_push(
 /// before [`NativeExecutor::finish`] has to answer with nothing; a pull that answered earlier would
 /// mean a node computed over half a vector.
 fn run(compiled: &CompiledTree, pushes: Vec<(usize, RawSeriesChunk)>) -> Vec<EvaluatedChunk> {
+    try_run(compiled, pushes).expect("every series closed")
+}
+
+/// [`run`], returning the error the execution ends with instead of panicking on it.
+fn try_run(
+    compiled: &CompiledTree,
+    pushes: Vec<(usize, RawSeriesChunk)>,
+) -> datafusion::error::Result<Vec<EvaluatedChunk>> {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
     let state = NativeExecutionState::try_new(&compiled.tree, Arc::clone(&pool), None)
         .expect("the runtime executes this tree");
@@ -228,10 +239,10 @@ fn run(compiled: &CompiledTree, pushes: Vec<(usize, RawSeriesChunk)>) -> Vec<Eva
             "binary output arrived before both inputs ended: {pulled:?}"
         );
     }
-    let chunks = executor.finish().expect("every series closed");
+    let chunks = executor.finish()?;
     assert_eq!(executor.state().reserved_bytes(), 0, "nothing held");
     assert_eq!(pool.reserved(), 0, "a finished execution reserves nothing");
-    chunks
+    Ok(chunks)
 }
 
 /// The label set a chunk's series is filed under, rendered with the metric name first.
@@ -940,4 +951,107 @@ fn historical_range_sources_are_not_clipped_to_the_statement_start() {
         BTreeMap::from([("{}".to_string(), vec![(0, 110.0)])]),
         "historical range samples were clipped or a selector reused the other window"
     );
+}
+
+/// `sum without(instance)(c)` drops `__type__` and `__unit__` as Prometheus v0.317
+/// `generateGroupingLabels` does, so it matches a histogram function's result, which drops them
+/// too.
+#[test]
+fn a_without_aggregate_matches_a_histogram_function_result() {
+    let compiled = compile("sum without(instance) (c) / histogram_count(h)");
+    let counter = raw_chunk(
+        compiled.inputs[0].schema.as_ref(),
+        "c-i1",
+        metric(
+            "c",
+            &[
+                ("__type__", "counter"),
+                ("__unit__", "seconds"),
+                ("instance", "i1"),
+                ("job", "x"),
+            ],
+        ),
+        &[(0, 8.0)],
+    );
+    let mut builder = HistogramBatchBuilder::new();
+    let index = builder
+        .push(HistogramView {
+            schema: 0,
+            zero_threshold: 0.0,
+            zero_count: 0.0,
+            count: 4.0,
+            sum: 4.0,
+            reset_hint: CounterResetHint::Unknown,
+            start_timestamp: None,
+            custom_values: &[],
+            positive: BucketSideView {
+                span_offsets: &[0],
+                span_lengths: &[4],
+                buckets: &[1.0; 4],
+            },
+            negative: BucketSideView {
+                span_offsets: &[],
+                span_lengths: &[],
+                buckets: &[],
+            },
+        })
+        .unwrap();
+    let histogram = RawSeriesChunk::try_new(
+        compiled.inputs[1].schema.as_ref(),
+        Buffer::from_slice_ref(b"h"),
+        Some(metric("h", &[("__type__", "histogram"), ("job", "x")])),
+        RawTimestamps::try_new(ScalarBuffer::from(vec![0])).unwrap(),
+        SeriesFields::one(
+            Samples::try_from_histogram(
+                UInt32Array::from(vec![Some(index)]),
+                builder.finish().unwrap(),
+            )
+            .unwrap(),
+        ),
+        true,
+    )
+    .unwrap();
+
+    let output = results(&run(&compiled, vec![(0, counter), (1, histogram)]));
+    assert_eq!(
+        output,
+        BTreeMap::from([("{job=\"x\"}".to_string(), every_point(2.0))]),
+    );
+}
+
+/// Prometheus keys `sum without(instance)` as `generateGroupingKey` does, so series that differ in
+/// `__unit__` stay in separate groups even though both groups' results drop it. Seconds and bytes
+/// are never summed: the two results collide at every point, which fails the statement.
+#[test]
+fn a_without_aggregate_does_not_sum_series_of_different_units() {
+    for query in [
+        "sum without(instance) (c)",
+        "count_values without(instance) (\"value\", c)",
+    ] {
+        let compiled = compile(query);
+        let push = |instance: &str, unit: &str| {
+            let input = &compiled.inputs[0];
+            (
+                0,
+                raw_chunk(
+                    input.schema.as_ref(),
+                    instance,
+                    metric(
+                        "c",
+                        &[("__unit__", unit), ("instance", instance), ("job", "x")],
+                    ),
+                    &[(0, 2.0)],
+                ),
+            )
+        };
+        let error = try_run(&compiled, vec![push("a", "seconds"), push("b", "bytes")])
+            .err()
+            .unwrap_or_else(|| panic!("`{query}` answered two groups under one label set"));
+        assert!(
+            error
+                .to_string()
+                .contains("vector cannot contain metrics with the same labelset"),
+            "`{query}`: {error}"
+        );
+    }
 }

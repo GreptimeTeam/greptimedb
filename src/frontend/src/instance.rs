@@ -93,7 +93,8 @@ use servers_api::interceptor::{
     PromQueryInterceptor, PromQueryInterceptorRef, SqlQueryInterceptor, SqlQueryInterceptorRef,
 };
 use servers_api::prometheus_handler::{
-    ParsedPromQuery, PrometheusHandler, resolve_schema_from_matchers,
+    MetadataPurpose, MetadataQueryResult, MetadataQueryTime, MetadataSelector, ParsedPromQuery,
+    PrometheusHandler, resolve_schema_from_matchers,
 };
 use servers_api::query_handler::sql::SqlQueryHandler;
 use servers_api::request_memory_limiter::ServerMemoryLimiter;
@@ -108,9 +109,8 @@ use sql::statements::copy::{Copy, CopyDatabase, CopyTable};
 use sql::statements::statement::Statement;
 use sql::statements::tql::Tql;
 use sql::util::{
-    extract_tables_from_prom_expr_checked, extract_tables_from_prom_expr_partial,
-    extract_tables_from_statement_checked, extract_tables_from_statement_partial,
-    extract_tql_exprs_from_statement,
+    StatementTables, extract_tables_from_prom_expr_checked, extract_tables_from_prom_expr_partial,
+    extract_tables_from_statement,
 };
 use sqlparser::ast::{AnalyzeFormat, ObjectName};
 use tracing::Span;
@@ -479,6 +479,31 @@ impl Instance {
                 if let Statement::Copy(sql::statements::copy::Copy::CopyDatabase(copy)) = &stmt {
                     return self.copy_database(copy.clone(), &stmt, query_ctx).await;
                 }
+                #[cfg(feature = "enterprise")]
+                if let Statement::UndropTable(undrop) = &stmt {
+                    let prepared = self
+                        .statement_executor
+                        .prepare_undrop_table(undrop, &query_ctx)
+                        .await?;
+                    let info = prepared.table_info();
+                    let target = PermissionTableTarget::new(
+                        &info.catalog_name,
+                        &info.schema_name,
+                        &info.name,
+                    )
+                    .with_physical_metric_table(info.is_physical_table());
+                    self.check_table_permission(
+                        &query_ctx,
+                        PermissionReq::SqlStatement(&stmt),
+                        PermissionTableTargets::resolved(vec![target]),
+                    )
+                    .context(PermissionSnafu)?;
+                    return self
+                        .statement_executor
+                        .undrop_table(prepared, query_ctx)
+                        .await
+                        .context(TableOperationSnafu);
+                }
                 if let Statement::CreateFlow(stmt) = stmt {
                     let (catalog, schema, table) = session::table_name::table_idents_to_full_name(
                         &stmt.sink_table_name,
@@ -814,8 +839,13 @@ impl Instance {
         if matches!(stmt, Statement::Copy(Copy::CopyDatabase(_))) {
             return Ok(query_ctx.clone());
         }
+        // A live table with this name may be unrelated. Authorize the tombstone at execution.
+        #[cfg(feature = "enterprise")]
+        if matches!(stmt, Statement::UndropTable(_)) {
+            return Ok(query_ctx.clone());
+        }
 
-        let full_names = |names: Vec<ObjectName>, query_ctx: &QueryContextRef| {
+        let full_names = |names: HashSet<ObjectName>, query_ctx: &QueryContextRef| {
             names
                 .into_iter()
                 .map(|name| {
@@ -827,32 +857,31 @@ impl Instance {
                 .map_err(BoxedError::new)
                 .context(ExternalSnafu)
         };
-        let mut targets = match extract_tables_from_statement_checked(stmt) {
-            Some(tables) => {
-                PermissionTableTargets::resolved(full_names(tables.collect(), query_ctx)?)
-            }
-            None => PermissionTableTargets::Unresolved,
-        };
+        let (tables, exprs) = extract_tables_from_statement(stmt);
         let req = PermissionReq::SqlStatement(stmt);
         let mut query_ctx = query_ctx.clone();
-        // TQL discovers metrics the way the Prometheus handler does, bounded by the tables this
-        // statement's own permission request may read.
-        if let Some(exprs) = extract_tql_exprs_from_statement(stmt)
-            && !exprs.is_empty()
-        {
+        if !exprs.is_empty() {
             self.prepare_metric_discovery_scope_with(&exprs, req.clone(), &mut query_ctx)
                 .await?;
-            if matches!(targets, PermissionTableTargets::Unresolved)
-                && let Some(discovered) =
+        }
+        let targets = match tables {
+            StatementTables::Complete(names) => {
+                PermissionTableTargets::resolved(full_names(names, &query_ctx)?)
+            }
+            StatementTables::NeedsMetricDiscovery(names) => {
+                if let Some(discovered) =
                     MetricDiscoveryVisitor::walk(&exprs, query_ctx.current_schema())
                         .discovery_targets(query_ctx.metric_discovery_scope())
-            {
-                let mut resolved =
-                    full_names(extract_tables_from_statement_partial(stmt), &query_ctx)?;
-                resolved.extend(discovered);
-                targets = PermissionTableTargets::resolved(resolved);
+                {
+                    let mut resolved = full_names(names, &query_ctx)?;
+                    resolved.extend(discovered);
+                    PermissionTableTargets::resolved(resolved)
+                } else {
+                    PermissionTableTargets::Unresolved
+                }
             }
-        }
+            StatementTables::Unresolved => PermissionTableTargets::Unresolved,
+        };
         if matches!(
             stmt,
             Statement::Copy(Copy::CopyTable(CopyTable::To(_)) | Copy::CopyQueryTo(_))
@@ -1056,7 +1085,11 @@ impl Instance {
                 }
 
                 let mut results = Vec::with_capacity(stmts.len());
-                for stmt in stmts {
+                for mut stmt in stmts {
+                    if let Err(e) = self.bind_pg_catalog_reads(&mut stmt, &query_ctx).await {
+                        results.push(Err(e));
+                        break;
+                    }
                     let stmt_ctx = match self.check_sql_permission(&stmt, &query_ctx).await {
                         Ok(stmt_ctx) => stmt_ctx,
                         Err(e) => {
@@ -1264,7 +1297,7 @@ impl Instance {
                 err_msg: "prepared statement must rewrite to a single statement"
             }
         );
-        let stmt = stmts.remove(0);
+        let mut stmt = stmts.remove(0);
 
         // EXPLAIN / EXPLAIN ANALYZE wrap an inner statement; describe them when the
         // wrapped statement is something we already plan (so that bind parameters
@@ -1310,6 +1343,7 @@ impl Instance {
         }
 
         if plannable {
+            self.bind_pg_catalog_reads(&mut stmt, &query_ctx).await?;
             let query_ctx = self.check_sql_permission(&stmt, &query_ctx).await?;
 
             let plan = self
@@ -2209,62 +2243,24 @@ impl PrometheusHandler for Instance {
             .await
     }
 
+    fn native_promql_enabled(&self, query_ctx: &QueryContextRef) -> server_error::Result<bool> {
+        query::promql::planner::native_promql_resolved(
+            query_ctx,
+            self.query_engine
+                .engine_state()
+                .experimental_native_promql(),
+        )
+        .map_err(BoxedError::new)
+        .context(ExecuteQuerySnafu)
+    }
+
     async fn filter_metadata_metric_names(
         &self,
         metric_names: Vec<String>,
         schema: &str,
         query_ctx: &QueryContextRef,
     ) -> server_error::Result<Vec<String>> {
-        let checker = self.plugins.get::<PermissionCheckerRef>();
-        if !checker.as_ref().uses_table_targets() {
-            let Some(metric) = metric_names.first() else {
-                return Ok(metric_names);
-            };
-            let target =
-                PermissionTableTarget::new(query_ctx.current_catalog(), schema, metric.as_str());
-            let result = checker
-                .as_ref()
-                .check_permission_with_table_targets(
-                    query_ctx.current_user(),
-                    PermissionReq::Action(PROMQL_QUERY),
-                    PermissionTableTargets::resolved(vec![target]),
-                    Some(schema),
-                )
-                .context(AuthSnafu);
-            return match result {
-                Ok(_) => Ok(metric_names),
-                Err(error)
-                    if error.status_code()
-                        == common_error::status_code::StatusCode::PermissionDenied =>
-                {
-                    Ok(Vec::new())
-                }
-                Err(error) => Err(error),
-            };
-        }
-
-        let mut allowed = Vec::with_capacity(metric_names.len());
-        for metric in metric_names {
-            let target =
-                PermissionTableTarget::new(query_ctx.current_catalog(), schema, metric.as_str());
-            match checker
-                .as_ref()
-                .check_permission_with_table_targets(
-                    query_ctx.current_user(),
-                    PermissionReq::Action(PROMQL_QUERY),
-                    PermissionTableTargets::resolved(vec![target]),
-                    Some(schema),
-                )
-                .context(AuthSnafu)
-            {
-                Ok(_) => allowed.push(metric),
-                Err(error)
-                    if error.status_code()
-                        == common_error::status_code::StatusCode::PermissionDenied => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(allowed)
+        promql::filter_metadata_metric_names(self, metric_names, schema, query_ctx).await
     }
 
     async fn filter_metadata_schema_names(
@@ -2272,28 +2268,7 @@ impl PrometheusHandler for Instance {
         schema_names: Vec<String>,
         query_ctx: &QueryContextRef,
     ) -> server_error::Result<Vec<String>> {
-        let checker = self.plugins.get::<PermissionCheckerRef>();
-        let mut allowed = Vec::with_capacity(schema_names.len());
-        for schema in schema_names {
-            match checker
-                .as_ref()
-                .check_permission(
-                    query_ctx.current_user(),
-                    PermissionReq::SchemaRead {
-                        catalog: query_ctx.current_catalog(),
-                        schema: &schema,
-                    },
-                )
-                .context(AuthSnafu)
-            {
-                Ok(_) => allowed.push(schema),
-                Err(error)
-                    if error.status_code()
-                        == common_error::status_code::StatusCode::PermissionDenied => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(allowed)
+        promql::filter_metadata_schema_names(self, schema_names, query_ctx).await
     }
 
     async fn query_metric_names(
@@ -2344,6 +2319,17 @@ impl PrometheusHandler for Instance {
             .await
             .map_err(BoxedError::new)
             .context(ExecuteQuerySnafu)
+    }
+
+    async fn query_metadata(
+        &self,
+        selectors: Vec<MetadataSelector>,
+        purpose: MetadataPurpose,
+        time: MetadataQueryTime,
+        ctx: &QueryContextRef,
+    ) -> server_error::Result<MetadataQueryResult> {
+        self.handle_query_metadata(purpose, selectors, time, ctx)
+            .await
     }
 
     fn catalog_manager(&self) -> CatalogManagerRef {
@@ -5921,6 +5907,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_pg_catalog_read_resolution() -> TestResult<()> {
+        let mut info = test_table_info(1024, "pg_class")?;
+        info.schema_name = "pg_catalog".into();
+        let instance = test_instance_with_tables(
+            EmptyTable::from_table_info(&info),
+            test_table(1025, "target")?,
+        )
+        .await?;
+        let ctx = Arc::new(QueryContext::with_channel(
+            "greptime",
+            "public",
+            Channel::Postgres,
+        ));
+        for prepared in [true, false] {
+            for sql in [
+                "SELECT id FROM PG_CLASS",
+                r#"SELECT id FROM "pg_class""#,
+                "WITH pg_class AS (SELECT id AS alias_id FROM pg_class) SELECT alias_id FROM pg_class",
+                "INSERT INTO target SELECT * FROM pg_class",
+            ] {
+                execute_sql_maybe_prepared(&instance, sql, ctx.clone(), prepared).await?;
+            }
+            for sql in [
+                r#"SELECT id FROM "PG_CLASS""#,
+                "SELECT id FROM public.pg_class",
+            ] {
+                assert!(
+                    execute_sql_maybe_prepared(&instance, sql, ctx.clone(), prepared)
+                        .await
+                        .is_err(),
+                    "{sql}"
+                );
+            }
+        }
+        let mysql = Arc::new(QueryContext::with_channel(
+            "greptime",
+            "public",
+            Channel::Mysql,
+        ));
+        assert!(
+            execute_one_sql(&instance, "SELECT id FROM pg_class", mysql)
+                .await
+                .is_err()
+        );
+
+        ctx.set_current_schema("pg_catalog");
+        let results = instance
+            .do_query_inner("USE public; SELECT id FROM pg_class", ctx.clone())
+            .await;
+        assert!(matches!(results.as_slice(), [Ok(_), Ok(_)]), "{results:?}");
+
+        ctx.set_current_schema("missing");
+        let results = instance
+            .do_query_inner("DESC pg_class; SELECT 1", ctx)
+            .await;
+        assert!(
+            matches!(results.as_slice(), [Err(Error::Catalog { .. })]),
+            "{results:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_pg_catalog_read_targets() -> TestResult<()> {
+        let catalog =
+            catalog::memory::MemoryCatalogManager::new_with_table(test_table(1024, "pg_tables")?);
+        let catalog = Arc::new(CountingCatalogManager::new(catalog));
+        let instance = test_instance_with_counting_catalog(catalog.clone(), Plugins::new()).await?;
+        let ctx = Arc::new(QueryContext::with_channel(
+            "greptime",
+            "public",
+            Channel::Postgres,
+        ));
+        for (expected, checks) in [
+            (
+                r#"SELECT * FROM pg_catalog.PG_CLASS, pg_catalog."pg_class", "PG_CLASS", pg_tables"#,
+                2,
+            ),
+            (
+                "SELECT * FROM pg_unknown, public.pg_roles, greptime.public.pg_roles, pg_roles()",
+                0,
+            ),
+            ("EXPLAIN SELECT * FROM pg_catalog.pg_class", 1),
+            (
+                "DECLARE pg_class CURSOR FOR SELECT * FROM pg_catalog.pg_class",
+                1,
+            ),
+            (
+                "CREATE VIEW pg_class AS SELECT * FROM pg_catalog.pg_class",
+                1,
+            ),
+            ("COPY (SELECT * FROM pg_catalog.pg_class) TO STDOUT", 1),
+            ("INSERT INTO pg_class VALUES (1)", 0),
+            (
+                "INSERT INTO pg_class SELECT * FROM pg_catalog.pg_class, pg_tables",
+                2,
+            ),
+            (
+                "WITH pg_class AS (SELECT 1) INSERT INTO pg_roles SELECT * FROM pg_class, pg_catalog.pg_roles",
+                1,
+            ),
+            (
+                "WITH pg_class AS (SELECT 1) INSERT INTO pg_class SELECT * FROM pg_class, pg_catalog.pg_roles",
+                1,
+            ),
+            ("DELETE FROM pg_class", 0),
+            ("DELETE FROM pg_class USING pg_catalog.pg_roles", 1),
+            (
+                "DELETE FROM pg_class WHERE id IN (SELECT oid FROM pg_catalog.pg_class)",
+                1,
+            ),
+            (
+                "WITH src AS (SELECT * FROM pg_catalog.pg_class) DELETE FROM pg_class",
+                1,
+            ),
+            (
+                "EXPLAIN INSERT INTO pg_class SELECT * FROM pg_catalog.pg_class",
+                1,
+            ),
+            ("COPY pg_class FROM 'data.csv'", 0),
+            ("TQL EVAL (0, 10, '5s') pg_class", 0),
+        ] {
+            catalog.reset_counts();
+            let mut stmt = parse_one_sql(&expected.replace("pg_catalog.", ""));
+            instance
+                .bind_pg_catalog_reads(&mut stmt, &ctx)
+                .await
+                .unwrap();
+            assert_eq!(stmt, parse_one_sql(expected), "{expected}");
+            assert_eq!(
+                catalog.table_exists_calls.load(atomic::Ordering::Relaxed),
+                checks,
+                "{expected}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_sql_schema_selection_authorizes_before_mutation() -> TestResult<()> {
         struct SchemaProvider;
         #[async_trait::async_trait]
@@ -8405,6 +8530,169 @@ mod tests {
         Ok(())
     }
 
+    fn catalog_probe_plugins() -> Plugins {
+        use datafusion::catalog::TableProvider;
+        use datafusion::common::Result as DfResult;
+        use datafusion::datasource::empty::EmptyTable;
+        use query::query_engine::{TableFunctionArg, TableFunctionBinder, TableFunctionBinderRef};
+
+        struct ViewProbe;
+
+        #[async_trait::async_trait]
+        impl TableFunctionBinder for ViewProbe {
+            fn supports(&self, name: &str) -> bool {
+                name == "view_probe"
+            }
+
+            async fn bind(
+                &self,
+                _: &str,
+                _: Vec<TableFunctionArg>,
+                _: QueryContextRef,
+            ) -> DfResult<Arc<dyn TableProvider>> {
+                let schema = Schema::new(vec![Field::new("v", DataType::Int64, false)]);
+                Ok(Arc::new(EmptyTable::new(Arc::new(schema))))
+            }
+        }
+
+        sql::util::register_table_literal_functions(&["view_probe"]);
+        let plugins = Plugins::new();
+        plugins.insert::<TableFunctionBinderRef>(Arc::new(ViewProbe));
+        plugins
+    }
+
+    #[tokio::test]
+    async fn test_catalog_table_function_flow_rejected_before_submission() -> TestResult<()> {
+        let catalog =
+            catalog::memory::MemoryCatalogManager::new_with_table(test_table(1024, "view_probe")?);
+        let executor = Arc::new(MockProcedureExecutor::new(catalog.clone()));
+        let instance = test_instance_with_catalog_manager(
+            catalog,
+            test_table(1025, "target")?,
+            catalog_probe_plugins(),
+            None,
+            executor.clone(),
+        )
+        .await?;
+        let ctx = test_query_ctx(1);
+        let plain = "CREATE FLOW f SINK TO target AS SELECT * FROM view_probe('target')";
+        let scheduled = "CREATE FLOW g SINK TO target EVAL INTERVAL '10s' AS \
+                         SELECT * FROM (SELECT * FROM view_probe('target')) t";
+        let Statement::CreateFlow(flow) = parse_one_sql(scheduled) else {
+            unreachable!()
+        };
+        let expr = operator::expr_helper::to_create_flow_task_expr(flow, &ctx).unwrap();
+        let request = Request::Ddl(api::v1::DdlRequest {
+            expr: Some(api::v1::ddl_request::Expr::CreateFlow(expr)),
+        });
+        let results = [
+            instance.do_query_inner(plain, ctx.clone()).await.remove(0),
+            instance
+                .do_query_inner(scheduled, ctx.clone())
+                .await
+                .remove(0),
+            instance
+                .do_query_inner(
+                    "CREATE FLOW pending SINK TO target WITH (defer_on_missing_source = true) \
+                     AS WITH t AS (SELECT * FROM view_probe('missing')) SELECT * FROM t",
+                    ctx.clone(),
+                )
+                .await
+                .remove(0),
+        ];
+        let grpc = servers::query_handler::grpc::GrpcQueryHandler::do_query(
+            &instance,
+            request,
+            ctx.clone(),
+        )
+        .await;
+        assert_eq!(0, executor.submitted.lock().unwrap().len());
+        assert_eq!(StatusCode::Unsupported, grpc.unwrap_err().status_code());
+        for result in results {
+            let err = result.unwrap_err();
+            assert_eq!(StatusCode::Unsupported, err.status_code(), "{err:?}");
+            assert!(
+                err.output_msg()
+                    .contains("catalog-bound table functions in CREATE FLOW")
+            );
+        }
+
+        for sql in [
+            "CREATE FLOW h SINK TO target EVAL INTERVAL '10s' AS SELECT * FROM view_probe",
+            "CREATE FLOW series SINK TO target WITH (defer_on_missing_source = true) \
+             AS SELECT * FROM generate_series(1, 3)",
+        ] {
+            execute_one_sql(&instance, sql, ctx.clone()).await?;
+        }
+        assert_eq!(2, executor.submitted.lock().unwrap().len());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_catalog_table_function_view_rejected_before_persistence() -> TestResult<()> {
+        let instance = test_instance_with_plugins(
+            test_table(1024, "source")?,
+            test_table(1025, "target")?,
+            catalog_probe_plugins(),
+        )
+        .await?;
+        let ctx = test_query_ctx(1);
+        let sql = "CREATE VIEW bad_view AS SELECT (SELECT max(v) FROM view_probe('target')) AS v";
+        let err = instance
+            .do_query_inner(sql, ctx.clone())
+            .await
+            .remove(0)
+            .unwrap_err();
+        assert_eq!(StatusCode::Unsupported, err.status_code(), "{err:?}");
+        assert!(
+            err.output_msg()
+                .contains("catalog-bound table functions in CREATE VIEW")
+        );
+        assert!(
+            !instance
+                .catalog_manager()
+                .table_exists("greptime", "public", "bad_view", Some(&ctx))
+                .await
+                .unwrap()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_catalog_table_function_select_permission() -> TestResult<()> {
+        sql::util::register_table_literal_functions(&["physical_probe"]);
+        let plugins = Plugins::new();
+        plugins.insert::<PermissionCheckerRef>(Arc::new(RejectUnresolvedPermissionChecker));
+        let instance = test_instance_with_plugins_and_metric_names(
+            test_physical_table(1024, "physical_probe")?,
+            test_logical_table(1025, "target")?,
+            plugins,
+            None,
+        )
+        .await?;
+        let ctx = test_query_ctx(1);
+        // The user may read target, not the physical table named like the function.
+        instance
+            .check_sql_permission(
+                &parse_one_sql("SELECT * FROM physical_probe('target')"),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        for sql in [
+            "EXPLAIN SELECT * FROM physical_probe('public.physical_probe')",
+            "SELECT * FROM physical_probe('target'), physical_probe",
+            "SELECT * FROM physical_probe(concat('tar', 'get'))",
+        ] {
+            let err = instance
+                .check_sql_permission(&parse_one_sql(sql), &ctx)
+                .await
+                .unwrap_err();
+            assert_eq!(StatusCode::PermissionDenied, err.status_code(), "{sql}");
+        }
+        Ok(())
+    }
+
     /// TQL discovers metrics as the Prometheus handler does: bounded by the tables the statement's
     /// own request may read, and that scope reaches planning. A table the statement names is still
     /// checked by name.
@@ -8449,6 +8737,44 @@ mod tests {
             .unwrap_err();
         assert_eq!(StatusCode::PermissionDenied, err.status_code());
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_tql_discovery_preserves_sql_table_function_permissions() -> TestResult<()> {
+        sql::util::register_table_literal_functions(&["hybrid_probe"]);
+        let instance =
+            test_metric_discovery_instance(Arc::new(RejectUnresolvedPermissionChecker)).await?;
+        let ctx = test_query_ctx(1);
+        ctx.configuration_parameter()
+            .set_query_option(NATIVE_PROMQL_OPTION, "true")
+            .unwrap();
+
+        let metrics = r#"WITH t AS (TQL EVAL (0, 10, '5s') {__name__=~"cpu.*"})"#;
+        for sql in [
+            format!("{metrics} SELECT * FROM t, hybrid_probe(concat('tar', 'get'))"),
+            format!(
+                "{metrics}, s AS (SELECT * FROM hybrid_probe(concat('tar', 'get'))) \
+                 SELECT * FROM t, s"
+            ),
+            format!("{metrics} SELECT * FROM t, hybrid_probe('denied')"),
+        ] {
+            let err = instance
+                .check_sql_permission(&parse_one_sql(&sql), &ctx)
+                .await
+                .unwrap_err();
+            assert_eq!(StatusCode::PermissionDenied, err.status_code(), "{sql}");
+        }
+
+        let sql = format!("{metrics} SELECT * FROM t, hybrid_probe('target')");
+        let planning_ctx = instance
+            .check_sql_permission(&parse_one_sql(&sql), &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            vec!["cpu_usage".to_string(), "target".to_string()],
+            allowed_tables(planning_ctx.metric_discovery_scope())
+        );
         Ok(())
     }
 
@@ -8521,6 +8847,7 @@ mod tests {
     struct CountingCatalogManager {
         inner: Arc<catalog::memory::MemoryCatalogManager>,
         schema_exists_calls: atomic::AtomicUsize,
+        table_exists_calls: atomic::AtomicUsize,
         table_calls: atomic::AtomicUsize,
         table_id_calls: atomic::AtomicUsize,
         table_info_by_id_calls: atomic::AtomicUsize,
@@ -8531,6 +8858,7 @@ mod tests {
             Self {
                 inner,
                 schema_exists_calls: atomic::AtomicUsize::new(0),
+                table_exists_calls: atomic::AtomicUsize::new(0),
                 table_calls: atomic::AtomicUsize::new(0),
                 table_id_calls: atomic::AtomicUsize::new(0),
                 table_info_by_id_calls: atomic::AtomicUsize::new(0),
@@ -8539,6 +8867,7 @@ mod tests {
 
         fn reset_counts(&self) {
             self.schema_exists_calls.store(0, atomic::Ordering::Relaxed);
+            self.table_exists_calls.store(0, atomic::Ordering::Relaxed);
             self.table_calls.store(0, atomic::Ordering::Relaxed);
             self.table_id_calls.store(0, atomic::Ordering::Relaxed);
             self.table_info_by_id_calls
@@ -8615,6 +8944,8 @@ mod tests {
             table: &str,
             query_ctx: Option<&QueryContext>,
         ) -> catalog::error::Result<bool> {
+            self.table_exists_calls
+                .fetch_add(1, atomic::Ordering::Relaxed);
             self.inner
                 .table_exists(catalog, schema, table, query_ctx)
                 .await
