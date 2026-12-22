@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
-use common_meta::key::TableNameKey;
+use common_meta::key::table_name::TableNameKey;
 use common_query::Output;
 use datafusion::datasource::TableProvider;
 use datafusion::prelude::{SessionConfig, SessionContext};
