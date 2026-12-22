@@ -2801,6 +2801,9 @@ mod tests {
 
         let mut tables = Vec::new();
         partitions.list_memtables(&mut tables);
+        // The reader pins the shared payload and only its own partition's private buffers.
+        let reader_bytes = tables[1].stats().estimated_bytes;
+        assert!((64 * 1024..held).contains(&reader_bytes));
         let reader = tables[1].ranges(None, RangesOptions::default())?;
         let version = MemtableVersion::new(partitions)
             .freeze_mutable(&metadata, None)?
@@ -2810,11 +2813,12 @@ mod tests {
         let next = version.mutable.clone();
         drop(version);
         drop(tables);
-        assert!(manager.memory_usage() >= payload);
+        assert_eq!(reader_bytes, manager.memory_usage());
 
         // The same IPC allocation is still pinned by the frozen reader.
         next.write_bulk(part)?;
         assert_eq!(manager.mutable_usage(), held);
+        assert_eq!(reader_bytes + held, manager.memory_usage());
         drop(reader);
         assert_eq!(manager.memory_usage(), held);
         drop(next);
