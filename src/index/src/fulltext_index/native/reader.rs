@@ -28,8 +28,8 @@ use crate::fulltext_index::error::{DecodeNativeDirectorySnafu, IoSnafu, Result};
 use crate::fulltext_index::native::{
     DIRECT, FOOTER_ADDRESS_BYTES, FOOTER_READ_BYTES, FORMAT_VERSION, FORMAT_VERSION_POSITIONS,
     MAX_FRAME_BYTES, MODE_LOWERED, MODE_LOWERED_REGULAR, MODE_SENSITIVE, NO_PAIRS,
-    SEPARATOR_FIRST_ID, frame_content, frame_range, invalid, pair_key, read_u32, read_u64,
-    read_varint, take,
+    SEPARATOR_FIRST_ID, frame_content, frame_range, invalid, is_indexed_term, pair_key, read_u32,
+    read_u64, read_varint, take,
 };
 
 /// Rows of the words of a phrase that positions are checked against per
@@ -266,6 +266,11 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             return Ok(None);
         }
         let words = tokenize(phrase);
+        // No position or separator is recorded for an unindexed word, so even
+        // an absent separator next to it proves nothing.
+        if !words.iter().all(|word| is_indexed_term(word)) {
+            return Ok(None);
+        }
         let separator_ids = index
             .separator_ids()
             .ok_or_else(|| invalid("duplicate separator"))?;

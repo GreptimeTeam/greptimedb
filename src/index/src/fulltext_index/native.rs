@@ -57,9 +57,10 @@
 //!
 //! Positions of a term list, row by row in posting order, every occurrence of
 //! the term as `(ordinal << 1 | first in row): varint, separator id: varint`.
-//! The ordinal counts the tokens of the row; the first occurrence in a row
-//! stores it as is, later ones as the delta from the previous occurrence. The
-//! separator id names the text between the token and the next one:
+//! The ordinal counts the tokens of the row, unindexed ones included; the first
+//! occurrence in a row stores it as is, later ones as the delta from the
+//! previous occurrence. The separator id names the text between the token and
+//! the next one:
 //! [`SEPARATOR_OVERLAP`] for overlapping Han bigrams, [`SEPARATOR_UNKNOWN`] for
 //! the last token of a row and for text longer than [`MAX_SEPARATOR_BYTES`] or
 //! beyond the dictionary, otherwise the dictionary index plus

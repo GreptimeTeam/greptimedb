@@ -241,6 +241,8 @@ impl NativeIndexWriter {
         };
         let mut tokens = tokenize(text);
         let positioned = matches!(self.terms, Terms::Positioned(..));
+        // Positions keep unindexed tokens so the ordinals of the others still
+        // count every token of the row.
         if !positioned {
             tokens.retain(|token| is_indexed_term(token));
         }
@@ -250,7 +252,13 @@ impl NativeIndexWriter {
             } else {
                 0
             };
-        let reserve = |tokens: &[&str]| tokens.iter().map(|t| t.len() + per_token).sum::<usize>();
+        let reserve = |tokens: &[&str]| {
+            tokens
+                .iter()
+                .filter(|t| is_indexed_term(t))
+                .map(|t| t.len() + per_token)
+                .sum::<usize>()
+        };
         let mut reserved = reserve(&tokens);
         if reserved > self.budget {
             // Repeated tokens share one posting; dedup only here to keep the
@@ -267,6 +275,7 @@ impl NativeIndexWriter {
                 order.dedup_by_key(|i| tokens[*i as usize]);
                 reserved = order
                     .iter()
+                    .filter(|&&i| is_indexed_term(tokens[i as usize]))
                     .map(|&i| tokens[i as usize].len() + per_token)
                     .sum::<usize>()
                     + (tokens.len() - order.len()) * POSITION_RESERVE_BYTES;
@@ -303,6 +312,9 @@ impl NativeIndexWriter {
             }
             Terms::Positioned(terms, separators, row_tokens) => {
                 for (i, &token) in tokens.iter().enumerate() {
+                    if !is_indexed_term(token) {
+                        continue;
+                    }
                     let posting = match terms.get_mut(token) {
                         Some(posting) => {
                             let before = posting.rows.serialized_size();
