@@ -425,6 +425,8 @@ where
     // Everything past the cover is one read. The points at or after the cutoff are in it on
     // every request and are never stored: they may still be receiving data.
     let rest = TimeChunk::new(cover.cursor(), request_end_ms);
+    let stored = TimeChunk::new(rest.start_ms(), rest.end_ms().min(cacheable.end_ms()));
+    let stores_whole_rest = stored == rest;
     if let Some(sink) = sink.filter(|_| !rest.is_empty()) {
         let outcome = execute_sinked_range(
             executor,
@@ -434,7 +436,8 @@ where
             grid,
             &cover,
             rest,
-            cacheable,
+            stored,
+            stores_whole_rest,
             sink,
             &cancellation_handle,
         )
@@ -466,7 +469,13 @@ where
         // stored and the whole request bypasses.
         return Ok(RangeOutcome::Bypassed);
     }
-    let payload = stored_fill(cache, &identity, &rows, rest, cacheable, &annotations)?;
+    let payload = stored_fill(cache, &identity, stored, &annotations, || {
+        if stores_whole_rest {
+            clone_rows(&rows)
+        } else {
+            slice_span(&rows, stored)
+        }
+    })?;
     if !merged.push(rows) {
         return Ok(RangeOutcome::Bypassed);
     }
@@ -522,16 +531,14 @@ async fn execute_sinked_range<E>(
     grid: &WindowGrid,
     cover: &Cover,
     rest: TimeChunk,
-    cacheable: TimeChunk,
+    stored: TimeChunk,
+    stores_whole_rest: bool,
     sink: &PrometheusRangeBatchSinkRef,
     cancellation_handle: &Arc<CancellationHandle>,
 ) -> server_error::Result<RangeOutcome>
 where
     E: WindowExecutor + ?Sized,
 {
-    if cancellation_handle.is_cancelled() {
-        return Err(server_error::CancelledSnafu.build());
-    }
     let slices = cover.slices();
     let prefix_schema = match slices.split_first() {
         Some(((first_fill, _), rest_slices)) => {
@@ -588,8 +595,6 @@ where
     if stream_schema.arrow_schema() != expected_schema.arrow_schema() {
         return Ok(RangeOutcome::Bypassed);
     }
-    let stored = TimeChunk::new(rest.start_ms(), rest.end_ms().min(cacheable.end_ms()));
-    let stores_whole_rest = stored == rest;
     let mut stored_batches = Vec::new();
     loop {
         let Some(batch) = next_batch.take() else {
@@ -607,31 +612,18 @@ where
                 stored_batches.push(kept);
             }
         }
-        if cancellation_handle.is_cancelled() {
-            return Err(server_error::CancelledSnafu.build());
-        }
         sink.merge_batch(batch)?;
         next_batch = next_tail_batch(&mut stream, cancellation_handle).await?;
-    }
-    if cancellation_handle.is_cancelled() {
-        return Err(server_error::CancelledSnafu.build());
     }
     let mut warnings = Vec::new();
     let mut infos = Vec::new();
     collector.append_to(&mut warnings, &mut infos);
     let annotations = CachedAnnotations::new(warnings, infos);
-    let payload = if stored.is_empty() || !annotations.is_empty() {
-        None
-    } else {
-        let stored_rows = match RecordBatches::try_new(stream_schema, stored_batches) {
-            Ok(rows) => rows,
-            Err(_) => return Ok(RangeOutcome::Bypassed),
-        };
-        packed_fill(cache, identity, stored, stored_rows)
-    };
-    if cancellation_handle.is_cancelled() {
-        return Err(server_error::CancelledSnafu.build());
-    }
+    let payload = stored_fill(cache, identity, stored, &annotations, || {
+        RecordBatches::try_new(stream_schema, stored_batches)
+            .map_err(BoxedError::new)
+            .context(ExecuteQuerySnafu)
+    })?;
     for _ in 0..hit_slices {
         cache.note_hit();
     }
@@ -672,28 +664,21 @@ fn served_fill_rows(fill: &Fill, slice: TimeChunk) -> server_error::Result<Recor
     }
 }
 
-/// The payload a completed read of `rest` may publish, when its storable part fits the cache.
+/// The payload a completed read may publish, when its `stored` part fits the cache.
 ///
-/// Only a read that will be kept is packed into one batch: a span with no storable part,
-/// a read that recorded a message, and a fill the budget cannot hold are not.
+/// A span with no storable part and a read that recorded a message skip the rows closure;
+/// the budget can still reject the fill after its rows are built.
 fn stored_fill(
     cache: &PromqlRollupCache,
     identity: &Arc<QueryIdentity>,
-    rows: &RecordBatches,
-    rest: TimeChunk,
-    cacheable: TimeChunk,
+    stored: TimeChunk,
     annotations: &CachedAnnotations,
+    rows: impl FnOnce() -> server_error::Result<RecordBatches>,
 ) -> server_error::Result<Option<Fill>> {
-    let stored = TimeChunk::new(rest.start_ms(), rest.end_ms().min(cacheable.end_ms()));
     if stored.is_empty() || !annotations.is_empty() {
         return Ok(None);
     }
-    let rows = if stored == rest {
-        clone_rows(rows)?
-    } else {
-        slice_span(rows, stored)?
-    };
-    Ok(packed_fill(cache, identity, stored, rows))
+    Ok(packed_fill(cache, identity, stored, rows()?))
 }
 
 /// `rows` of `stored` as the one batch a published fill holds, when the budget can keep it.
