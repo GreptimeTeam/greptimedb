@@ -460,6 +460,27 @@ async fn test_parquet_partition_keys_before_first_logical_table() {
             "+--------+\n| host   |\n+--------+\n| a_host |\n| b_host |\n| n_host |\n| z_host |\n+--------+"
         );
     }
+
+    // Logical writes cannot supply __tsid for partition routing yet (#11458).
+    execute_sql(instance, &METRIC_PHYSICAL.replace("{t}", "by_tsid")).await;
+    execute_sql(
+        instance,
+        "ALTER TABLE by_tsid_phy PARTITION ON COLUMNS (__table_id, __tsid) (
+            __table_id < 100,
+            __table_id >= 100 AND __tsid < 500,
+            __table_id >= 100 AND __tsid >= 500
+        )",
+    )
+    .await;
+    let partitions = query_output(instance, &query_partitions_sql("by_tsid_phy")).await;
+    assert!(
+        partitions.contains("__table_id >= 100 AND __tsid < 500"),
+        "{partitions}"
+    );
+    assert!(
+        partitions.contains("__table_id >= 100 AND __tsid >= 500"),
+        "{partitions}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
