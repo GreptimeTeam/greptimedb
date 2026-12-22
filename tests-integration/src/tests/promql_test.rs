@@ -21743,18 +21743,20 @@ async fn distributed_native_promql_narthex_aggregate_ratio_finals_before_divisio
     );
 }
 
-/// Creates the Narthex physical table, its `named` logical table, and the fixture rows.
+/// Creates the Narthex physical table (time index and value only), its `named` logical table
+/// (which adds the `host` tag), and the fixture rows.
 ///
 /// The physical table is partitioned on `(__table_id, __tsid)` with `__tsid < tsid_split`
-/// and `__tsid >= tsid_split`. The hidden identity columns are not defined by the logical
-/// schema, so the rules are built directly instead of through `PARTITION ON COLUMNS`, and
-/// the rows are written as a physical sparse batch routed through the `__tsid` rule.
+/// and `__tsid >= tsid_split`. The hidden identity columns are not defined by the create SQL,
+/// so the rules are built directly instead of through `PARTITION ON COLUMNS`, and the rows are
+/// written as a physical sparse batch routed through the `__tsid` rule.
 async fn create_tsid_split_narthex_table(
     instance: &Arc<Instance>,
     sql: &str,
     tsid_split: u64,
     ctx: Arc<QueryContext>,
-) {
+) -> table::metadata::TableId {
+    use api::v1::helper::{field_column_schema, row, tag_column_schema, time_index_column_schema};
     use common_meta::rpc::ddl::{DdlTask, SubmitDdlTaskRequest};
     use datatypes::value::Value;
     use operator::insert::TsidHash;
@@ -21834,39 +21836,7 @@ async fn create_tsid_split_narthex_table(
         .unwrap_or_else(|| panic!("logical table {logical_name} not found"));
     let logical_table_id = logical_table.table_info().table_id();
 
-    let row_schema = vec![
-        ColumnSchema {
-            column_name: "host".to_string(),
-            datatype: ColumnDataType::String as i32,
-            semantic_type: SemanticType::Tag as i32,
-            ..Default::default()
-        },
-        ColumnSchema {
-            column_name: "ts".to_string(),
-            datatype: ColumnDataType::TimestampMillisecond as i32,
-            semantic_type: SemanticType::Timestamp as i32,
-            ..Default::default()
-        },
-        ColumnSchema {
-            column_name: "val".to_string(),
-            datatype: ColumnDataType::Float64 as i32,
-            semantic_type: SemanticType::Field as i32,
-            ..Default::default()
-        },
-        ColumnSchema {
-            column_name: DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string(),
-            datatype: ColumnDataType::Uint32 as i32,
-            semantic_type: SemanticType::Tag as i32,
-            ..Default::default()
-        },
-        ColumnSchema {
-            column_name: DATA_SCHEMA_TSID_COLUMN_NAME.to_string(),
-            datatype: ColumnDataType::Uint64 as i32,
-            semantic_type: SemanticType::Tag as i32,
-            ..Default::default()
-        },
-    ];
-    let rows = [
+    let samples = [
         ("host_a", 60_000_i64, 1.0_f64),
         ("host_a", 120_000, 2.0),
         ("host_a", 180_000, 3.0),
@@ -21878,43 +21848,32 @@ async fn create_tsid_split_narthex_table(
         ("host_d", 180_000, 9.0),
     ];
     let rows = Rows {
-        schema: row_schema,
-        rows: rows
-            .iter()
-            .map(|(host, ts, val)| Row {
-                values: vec![
-                    ValueData::StringValue((*host).to_string()).into(),
-                    ValueData::TimestampMillisecondValue(*ts).into(),
-                    ValueData::F64Value(*val).into(),
-                    ValueData::U32Value(logical_table_id).into(),
+        schema: vec![
+            tag_column_schema("host", ColumnDataType::String),
+            time_index_column_schema("ts", ColumnDataType::TimestampMillisecond),
+            field_column_schema("val", ColumnDataType::Float64),
+            tag_column_schema(DATA_SCHEMA_TABLE_ID_COLUMN_NAME, ColumnDataType::Uint32),
+            tag_column_schema(DATA_SCHEMA_TSID_COLUMN_NAME, ColumnDataType::Uint64),
+        ],
+        rows: samples
+            .into_iter()
+            .map(|(host, ts, val)| {
+                row(vec![
+                    ValueData::StringValue(host.to_string()),
+                    ValueData::TimestampMillisecondValue(ts),
+                    ValueData::F64Value(val),
+                    ValueData::U32Value(logical_table_id),
                     ValueData::U64Value(
-                        TsidHash::Xxh3.tsid_from_sorted_tags([("host", *host)].into_iter()),
-                    )
-                    .into(),
-                ],
+                        TsidHash::Xxh3.tsid_from_sorted_tags([("host", host)].into_iter()),
+                    ),
+                ])
             })
             .collect(),
     };
 
     let physical_info = physical_table.table_info();
-    let mut encode_info = (*physical_info).clone();
-    let table_id_index = encode_info
-        .meta
-        .schema
-        .column_index_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
-        .unwrap();
-    let tsid_index = encode_info
-        .meta
-        .schema
-        .column_index_by_name(DATA_SCHEMA_TSID_COLUMN_NAME)
-        .unwrap();
-    let host_index = encode_info
-        .meta
-        .schema
-        .column_index_by_name("host")
-        .unwrap();
-    encode_info.meta.primary_key_indices = vec![table_id_index, tsid_index, host_index];
-    let batch = sparse_rows_to_record_batch(&rows, &encode_info).unwrap();
+    let physical_table_id = physical_info.table_id();
+    let batch = sparse_rows_to_record_batch(&rows, &physical_info).unwrap();
     let written = instance
         .inserter()
         .flush_bulk_batch(
@@ -21932,6 +21891,7 @@ async fn create_tsid_split_narthex_table(
         ctx,
     )
     .await;
+    physical_table_id
 }
 
 /// `count(named{host=~...})` over a logical table on a Narthex physical table already partitioned
@@ -21943,6 +21903,8 @@ async fn create_tsid_split_narthex_table(
 /// state rather than reading raw samples itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_native_promql_narthex_count_regex_over_a_tsid_split() {
+    use store_api::metric_engine_consts::METRIC_DATA_REGION_GROUP;
+
     common_telemetry::init_default_ut_logging();
     const TSID_SPLIT: u64 = 6_000_000_000_000_000_000;
 
@@ -21957,10 +21919,9 @@ async fn distributed_native_promql_narthex_count_regex_over_a_tsid_split() {
             .build(false)
             .await;
     let instance = cluster.fe_instance().clone();
-    create_tsid_split_narthex_table(
+    let physical_table_id = create_tsid_split_narthex_table(
         &instance,
-        "CREATE TABLE named_phy (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, \
-         PRIMARY KEY(host)) ENGINE=metric \
+        "CREATE TABLE named_phy (ts TIMESTAMP(3) TIME INDEX, val DOUBLE) ENGINE=metric \
          WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
         TSID_SPLIT,
         QueryContext::arc(),
@@ -22012,6 +21973,30 @@ async fn distributed_native_promql_narthex_count_regex_over_a_tsid_split() {
             && observed_tsids["host_d"] >= TSID_SPLIT,
         "the matching series must sit on opposite sides of the split with the unmatched series \
          sharing host_a's region: {observed_tsids:?}"
+    );
+
+    let mut region_rows = Vec::new();
+    for datanode in cluster.datanode_instances.values() {
+        let region_server = datanode.region_server();
+        let mito = region_server.mito_engine().unwrap();
+        for region in mito.regions() {
+            let region_id = region.region_id();
+            if region_id.table_id() == physical_table_id
+                && region_id.region_group() == METRIC_DATA_REGION_GROUP
+            {
+                region_rows.push(
+                    mito.get_region_statistic(region_id)
+                        .unwrap_or_else(|| panic!("missing statistic for region {region_id}"))
+                        .num_rows,
+                );
+            }
+        }
+    }
+    region_rows.sort_unstable();
+    assert_eq!(
+        vec![3, 6],
+        region_rows,
+        "the two data regions split host_a/host_b (6 rows) from host_d (3 rows)"
     );
 
     let expression = r#"count(named{host=~"host_a|host_d"})"#;
