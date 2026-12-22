@@ -106,7 +106,8 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
 
     /// Whether the terms were lowercased and no row has a character whose
     /// lowercase changes token boundaries (see `has_irregular_lowercase`). Then
-    /// every token of a row, lowercased, is an indexed term of that row.
+    /// every token of a row, lowercased, is a term of that row, indexed unless
+    /// it fails [`is_indexed_term`](super::is_indexed_term).
     pub fn lowercase_keeps_tokens(&self) -> bool {
         self.regular
     }
