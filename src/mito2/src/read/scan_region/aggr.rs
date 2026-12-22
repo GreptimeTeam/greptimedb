@@ -521,8 +521,14 @@ fn classify(
         return None;
     }
     let filters = AggrFilters::new(input.region_metadata(), &request.filters)?;
-    // In other regions the postings also hold deleted and duplicate rows.
-    if filters.terms.is_some() && !input.append_mode {
+    // In other regions the postings also hold deleted and duplicate rows. A
+    // term count is only returned as a split, and needs an applier to read
+    // postings.
+    if filters.terms.is_some()
+        && (!input.append_mode
+            || !allow_partial
+            || input.fulltext_index_appliers.iter().all(Option::is_none))
+    {
         return None;
     }
     let range = input.time_range.as_ref()?;
@@ -543,7 +549,9 @@ fn classify(
             && (input.append_mode || file.num_rows() == 1 || file.dedup_marker_trusted())
             && input.file_time_bounds_fit(file)
             && (input.region_partition_expr.is_none() || input.should_skip_region_partition(file))
-            && filters.covers(file);
+            && filters.covers(file)
+            // Keep footer reads for files that may hold postings.
+            && (filters.terms.is_none() || file.meta_ref().fulltext_index_available());
         if !candidate && !allow_partial {
             return None;
         }
