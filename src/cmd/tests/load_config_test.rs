@@ -1197,6 +1197,36 @@ fn test_load_slice_agg_cache_slice_width() {
 }
 
 #[test]
+fn test_load_time_range_chunk_options() {
+    let config = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        config.path(),
+        "[query]\nexperimental_time_range_join_chunk = true\n\
+         experimental_time_range_aggregate_chunk = true\n",
+    )
+    .unwrap();
+
+    let datanode =
+        GreptimeOptions::<DatanodeOptions>::load_layered_options(config.path().to_str(), "")
+            .unwrap();
+    let frontend =
+        GreptimeOptions::<FrontendOptions>::load_layered_options(config.path().to_str(), "")
+            .unwrap();
+    let standalone =
+        GreptimeOptions::<StandaloneOptions>::load_layered_options(config.path().to_str(), "")
+            .unwrap();
+    for options in [
+        datanode.component.query,
+        frontend.component.query,
+        standalone.component.datanode_options().query,
+        standalone.component.frontend_options().query,
+    ] {
+        assert!(options.experimental_time_range_join_chunk);
+        assert!(options.experimental_time_range_aggregate_chunk);
+    }
+}
+
+#[test]
 fn test_load_removed_histogram_options() {
     for enabled in [false, true] {
         let config = tempfile::NamedTempFile::new().unwrap();

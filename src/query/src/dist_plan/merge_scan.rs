@@ -639,6 +639,8 @@ struct SubStageMetrics {
     own: HashMap<RegionId, RecordBatchMetrics>,
     /// One entry per region of every segment stage absorbed into this stage.
     segments: Vec<(RegionId, RecordBatchMetrics)>,
+    /// Whether every absorbed segment finished and proved all its regions.
+    segments_complete: bool,
 }
 
 impl SubStageMetrics {
@@ -652,7 +654,13 @@ impl SubStageMetrics {
             .iter()
             .map(|(region_id, metrics)| (*region_id, metrics.clone()))
             .collect();
-        entries.extend(self.segments.iter().cloned());
+        entries.extend(self.segments.iter().map(|(region_id, metrics)| {
+            let mut metrics = metrics.clone();
+            if !self.segments_complete {
+                metrics.region_watermarks.clear();
+            }
+            (*region_id, metrics)
+        }));
         entries.sort_by_key(|(region_id, _)| *region_id);
         entries
     }
@@ -902,15 +910,32 @@ impl MergeScanExec {
     /// Folds one executed segment's per-region sub-stage metrics into this template stage.
     ///
     /// The entries are moved out of the segment, so the segment's drop reports nothing and
-    /// every segment entry is reported once, by the template.
-    pub(crate) fn absorb_sub_stage_metrics(&self, segment: &Self) {
+    /// every segment entry is reported once, by the template. Returns whether every region
+    /// of `segment` reports a proved watermark.
+    pub(crate) fn absorb_sub_stage_metrics(&self, segment: &Self) -> bool {
         let drained = {
             let mut segment_metrics = segment.sub_stage_metrics.lock().unwrap();
             std::mem::take(&mut *segment_metrics)
         };
+        let proved = !segment.regions.is_empty()
+            && segment.regions.iter().all(|region_id| {
+                drained.own.get(region_id).is_some_and(|metrics| {
+                    metrics.region_watermarks.iter().any(|entry| {
+                        entry.region_id == region_id.as_u64() && entry.watermark.is_some()
+                    })
+                })
+            });
         let mut template_metrics = self.sub_stage_metrics.lock().unwrap();
+        template_metrics.segments_complete = false;
         template_metrics.segments.extend(drained.own);
         template_metrics.segments.extend(drained.segments);
+        proved
+    }
+
+    /// Allows the absorbed segment watermarks to be reported once every segment
+    /// finished and proved all its regions.
+    pub(crate) fn mark_segments_complete(&self) {
+        self.sub_stage_metrics.lock().unwrap().segments_complete = true;
     }
 
     /// Conservative row-count upper bound for all selected regions.
@@ -1899,7 +1924,7 @@ mod tests {
     use common_query::request::{
         INITIAL_REMOTE_DYN_FILTER_REGISTRATIONS_EXTENSION_KEY, InitialDynFilterRegs,
     };
-    use common_recordbatch::adapter::{PlanMetrics, RecordBatchMetrics};
+    use common_recordbatch::adapter::{PlanMetrics, RecordBatchMetrics, RegionWatermarkEntry};
     use common_recordbatch::{
         DfRecordBatch, EmptyRecordBatchStream, RecordBatch, RecordBatchStream,
     };
@@ -3126,6 +3151,165 @@ mod tests {
         assert_eq!(plans, ["first segment", "second segment"]);
         assert!(first_segment.sub_stage_metrics().is_empty());
         assert!(second_segment.sub_stage_metrics().is_empty());
+    }
+
+    fn segment_metrics_with_watermark(
+        plan: &str,
+        region_id: RegionId,
+        watermark: Option<u64>,
+    ) -> RecordBatchMetrics {
+        let mut metrics = region_scan_metrics(plan, 7, 11);
+        metrics.region_watermarks = vec![RegionWatermarkEntry {
+            region_id: region_id.as_u64(),
+            watermark,
+        }];
+        metrics
+    }
+
+    fn terminal_region_watermarks(exec: MergeScanExec) -> Vec<RegionWatermarkEntry> {
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(exec);
+        crate::metrics::terminal_recordbatch_metrics_from_plan(plan)
+            .unwrap()
+            .region_watermarks
+    }
+
+    #[test]
+    fn segment_watermarks_are_hidden_while_segments_are_incomplete() {
+        let region_id = RegionId::new(1024, 0);
+        let template = merge_scan_exec_with_sorted_input(1, 1);
+        let segment = merge_scan_exec_with_sorted_input(1, 1);
+        let unfinished_segment = merge_scan_exec_with_sorted_input(1, 1);
+        segment.sub_stage_metrics.lock().unwrap().insert(
+            region_id,
+            segment_metrics_with_watermark("segment", region_id, Some(42)),
+        );
+
+        assert!(template.absorb_sub_stage_metrics(&segment));
+
+        let metrics = template.sub_stage_metrics();
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].elapsed_compute, 7);
+        assert_eq!(metrics[0].plan_metrics[0].plan, "segment");
+        assert!(metrics[0].region_watermarks.is_empty());
+        assert_eq!(
+            terminal_region_watermarks(template),
+            vec![RegionWatermarkEntry {
+                region_id: region_id.as_u64(),
+                watermark: None,
+            }]
+        );
+        drop(unfinished_segment);
+    }
+
+    #[test]
+    fn complete_segment_watermarks_are_reported() {
+        let region_id = RegionId::new(1024, 0);
+        let template = merge_scan_exec_with_sorted_input(1, 1);
+        let segment = merge_scan_exec_with_sorted_input(1, 1);
+        segment.sub_stage_metrics.lock().unwrap().insert(
+            region_id,
+            segment_metrics_with_watermark("segment", region_id, Some(42)),
+        );
+
+        assert!(template.absorb_sub_stage_metrics(&segment));
+        template.mark_segments_complete();
+
+        let metrics = template.sub_stage_metrics();
+        assert_eq!(
+            metrics[0].region_watermarks,
+            vec![RegionWatermarkEntry {
+                region_id: region_id.as_u64(),
+                watermark: Some(42),
+            }]
+        );
+        assert_eq!(
+            terminal_region_watermarks(template),
+            vec![RegionWatermarkEntry {
+                region_id: region_id.as_u64(),
+                watermark: Some(42),
+            }]
+        );
+    }
+
+    #[test]
+    fn missing_segment_or_region_keeps_watermarks_unproved() {
+        let first_region = RegionId::new(1024, 0);
+
+        let template = merge_scan_exec_with_sorted_input(2, 1);
+        let segment = merge_scan_exec_with_sorted_input(2, 1);
+        segment.sub_stage_metrics.lock().unwrap().insert(
+            first_region,
+            segment_metrics_with_watermark("first region only", first_region, Some(42)),
+        );
+        assert!(!template.absorb_sub_stage_metrics(&segment));
+        assert!(
+            template
+                .sub_stage_metrics()
+                .iter()
+                .all(|metrics| metrics.region_watermarks.is_empty())
+        );
+
+        let template = merge_scan_exec_with_sorted_input(1, 1);
+        let proved = merge_scan_exec_with_sorted_input(1, 1);
+        proved.sub_stage_metrics.lock().unwrap().insert(
+            first_region,
+            segment_metrics_with_watermark("proved", first_region, Some(42)),
+        );
+        assert!(template.absorb_sub_stage_metrics(&proved));
+        let unproved = merge_scan_exec_with_sorted_input(1, 1);
+        unproved
+            .sub_stage_metrics
+            .lock()
+            .unwrap()
+            .insert(first_region, region_scan_metrics("unproved", 1, 1));
+        assert!(!template.absorb_sub_stage_metrics(&unproved));
+
+        let metrics = template.sub_stage_metrics();
+        assert_eq!(metrics.len(), 2);
+        assert!(
+            metrics
+                .iter()
+                .all(|metrics| metrics.region_watermarks.is_empty())
+        );
+        assert_eq!(
+            terminal_region_watermarks(template),
+            vec![RegionWatermarkEntry {
+                region_id: first_region.as_u64(),
+                watermark: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn fresh_segment_stage_does_not_share_previous_watermark_proof() {
+        let region_id = RegionId::new(1024, 0);
+        let template = merge_scan_exec_with_sorted_input(1, 1);
+        let segment = merge_scan_exec_with_sorted_input(1, 1);
+        segment.sub_stage_metrics.lock().unwrap().insert(
+            region_id,
+            segment_metrics_with_watermark("segment", region_id, Some(42)),
+        );
+        assert!(template.absorb_sub_stage_metrics(&segment));
+        template.mark_segments_complete();
+        assert_eq!(
+            terminal_region_watermarks(template.clone()),
+            vec![RegionWatermarkEntry {
+                region_id: region_id.as_u64(),
+                watermark: Some(42),
+            }]
+        );
+
+        let fresh = template
+            .with_remote_input(template.remote_input().clone())
+            .unwrap();
+        assert!(fresh.sub_stage_metrics().is_empty());
+        assert_eq!(
+            terminal_region_watermarks(fresh),
+            vec![RegionWatermarkEntry {
+                region_id: region_id.as_u64(),
+                watermark: None,
+            }]
+        );
     }
 
     #[test]
