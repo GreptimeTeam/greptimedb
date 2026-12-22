@@ -66,6 +66,7 @@ use crate::series_index::{
 };
 use crate::sst::FormatType;
 use crate::sst::file::{FileHandle, FileMeta, PartitionExprRef, RegionFileId};
+use crate::sst::file_map::FileMap;
 use crate::sst::narthex;
 use crate::time_provider::TimeProviderRef;
 use crate::wal::EntryId;
@@ -388,7 +389,7 @@ struct PlannedMerges {
 impl PlannedMerges {
     fn pop_current(
         &mut self,
-        files: &HashMap<FileId, FileHandle>,
+        files: &FileMap<FileHandle>,
         reserved: &HashSet<FileId>,
     ) -> Option<IndexGroup> {
         let group = self.groups.pop_front()?;
@@ -2041,7 +2042,7 @@ mod tests {
 
     #[test]
     fn test_planned_series_group_rechecks_files() {
-        let mut files: HashMap<_, _> = (1..=64)
+        let mut files: FileMap<_> = (1..=64)
             .map(|id| timed_file(id, 1, 2))
             .map(|f| (f.meta_ref().file_id, f))
             .collect();
