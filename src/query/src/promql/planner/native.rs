@@ -315,6 +315,8 @@ impl PromPlanner {
         // Built by the existing path's method so both paths read the same columns.
         let table_ref = self.table_ref()?;
         let mut input = self.create_table_scan_plan(table_ref).await?;
+        let selector_reads_no_row =
+            selector_matches_no_row(&matchers, alternative_groups, input.schema());
         // This route declares no text value and one value column per field kind, so a text column
         // is read only where the table keys by it, as a label; otherwise it has no place here.
         let mut fields = Vec::with_capacity(selected_fields.len());
@@ -352,7 +354,9 @@ impl PromPlanner {
         let has_verified_metric_rewrite = logical_scan.is_some();
         // Two logical tables over one physical table scan the same table; only their ids tell the
         // metrics apart.
-        if let Some((_, _, table_id)) = &logical_scan {
+        if let Some((_, _, table_id)) = &logical_scan
+            && !selector_reads_no_row
+        {
             match *logical_scan_id {
                 None => *logical_scan_id = Some(*table_id),
                 Some(first) if first != *table_id => *logical_ids_differ = true,
@@ -477,6 +481,18 @@ impl PromPlanner {
         // The time filter is added after compiling, once the occurrence's window is known.
         if !reads_rows && !matches!(input, LogicalPlan::TableScan(_)) {
             return Ok(declined("selector_plan_is_not_a_table_scan"));
+        }
+        if selector_reads_no_row {
+            let empty = empty_discovered_frame(&series_schema)?;
+            return Ok(Some((
+                empty,
+                series_schema,
+                Some(Arc::from(metric)),
+                time,
+                tags,
+                false,
+                false,
+            )));
         }
         if reads_rows {
             input = row_source_input(input, &tags, &time, &fields, matchers, alternative_groups)?;
@@ -3080,6 +3096,23 @@ fn row_matchers_need_a_dropped_column(
     named
         .into_iter()
         .any(|column| !read.contains(&column.as_str()))
+}
+
+/// Whether no row `schema` reads can satisfy the selector's matchers: a label the table lacks reads
+/// as the empty string, so a matcher that rejects the empty string rules every row out. A selector
+/// with `or` alternatives stays alive while any one group can match.
+fn selector_matches_no_row(
+    matchers: &Matchers,
+    groups: &[AlternativeGroup],
+    schema: &DFSchemaRef,
+) -> bool {
+    let keeps = |matchers: &Matchers| {
+        matchers.matchers.iter().all(|matcher| {
+            matcher.is_match("")
+                || PromPlanner::find_case_sensitive_column(schema, &matcher.name).is_some()
+        })
+    };
+    !keeps(matchers) || (!groups.is_empty() && !groups.iter().any(|group| keeps(&group.rows)))
 }
 
 /// Whether a selector names no single table and has to enumerate the schema's metric tables.
