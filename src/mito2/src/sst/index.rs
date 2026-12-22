@@ -1179,21 +1179,12 @@ impl IndexBuildTask {
         // path, abort before publishing to keep the old Puffin. The manifest retains its
         // previous skip list, so any newly discovered skips are discarded with this build.
         if !skipped.is_empty()
-            && matches!(self.reason, IndexBuildType::Flush | IndexBuildType::Compact)
+            && let Some(kind) = self.omitted_existing_kind()
         {
-            for kind in [IndexKind::Inverted, IndexKind::Fulltext, IndexKind::Bloom] {
-                if !plan
-                    .planned()
-                    .iter()
-                    .any(|plan| plan.kinds().contains(&kind))
-                    && self.source_has_index(kind)
-                {
-                    return Ok(ControlFlow::Break(self.aborted(&format!(
-                        "Background plan omits existing {}",
-                        kind.as_str()
-                    ))));
-                }
-            }
+            return Ok(ControlFlow::Break(self.aborted(&format!(
+                "Background plan omits existing {}",
+                kind.as_str()
+            ))));
         }
         let mut indexer = self
             .indexer_builder
@@ -1355,6 +1346,23 @@ impl IndexBuildTask {
             })
     }
 
+    /// A built-in kind the source has but this background plan does not build.
+    fn omitted_existing_kind(&self) -> Option<IndexKind> {
+        if !matches!(self.reason, IndexBuildType::Flush | IndexBuildType::Compact) {
+            return None;
+        }
+        let plan = self.indexer_builder.plan();
+        [IndexKind::Inverted, IndexKind::Fulltext, IndexKind::Bloom]
+            .into_iter()
+            .find(|kind| {
+                !plan
+                    .planned()
+                    .iter()
+                    .any(|plan| plan.kinds().contains(kind))
+                    && self.source_has_index(*kind)
+            })
+    }
+
     fn source_has_index(&self, kind: IndexKind) -> bool {
         let source = &self.source.file_meta;
         let index_type = kind.index_type();
@@ -1368,6 +1376,18 @@ impl IndexBuildTask {
     /// A skipped creator or partial completion must not erase a requested existing extension.
     fn check_rebuild_output(&self, output: &IndexOutput) -> Result<(), Arc<Error>> {
         let source = &self.source.file_meta;
+        // Like a JSON path skip, a creator's skip must not retire a kind the plan omits.
+        if !output.json_path_index_skips.is_empty()
+            && let Some(kind) = self.omitted_existing_kind()
+        {
+            warn!(
+                "Preserving previous index generation after a skip, background plan omits existing {}, region_id: {}, file_id: {}",
+                kind.as_str(),
+                self.region_id,
+                source.file_id
+            );
+            return Err(Arc::new(OperateAbortedIndexSnafu.build()));
+        }
         for entry in self.indexer_builder.plan().entries() {
             if entry.kind.is_builtin() {
                 continue;
@@ -4515,6 +4535,27 @@ mod tests {
             task.manifest_ctx.manifest().await.files[&original.file_id].as_ref(),
             &original
         );
+    }
+
+    #[tokio::test]
+    async fn test_background_rebuild_creator_skip_preserves_omitted_index() {
+        let env = SchedulerEnv::new().await;
+        let (mut task, _, _rx) =
+            json_rebuild_task(&env, vec![fulltext_hint("missing")], IndexBuildType::Flush).await;
+        // A native fulltext target over the term budget reports this record.
+        let output = IndexOutput {
+            json_path_index_skips: vec![JsonPathIndexSkip {
+                column_id: 0,
+                path: Vec::new(),
+                index_type: IndexType::FulltextIndex,
+            }],
+            ..Default::default()
+        };
+        assert!(task.check_rebuild_output(&IndexOutput::default()).is_ok());
+        // The flush plan omits the source's inverted index.
+        assert!(task.check_rebuild_output(&output).is_err());
+        task.reason = IndexBuildType::Manual;
+        assert!(task.check_rebuild_output(&output).is_ok());
     }
 
     #[tokio::test]
