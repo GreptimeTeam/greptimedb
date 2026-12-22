@@ -2185,6 +2185,22 @@ mod tests {
         receiver: Receiver<SeriesIndexCommand>,
         interval: Duration,
     ) -> SeriesIndexTask {
+        test_series_index_task_with_dispatch(
+            resources,
+            receiver,
+            interval,
+            Arc::new(Semaphore::new(1)),
+        )
+    }
+
+    /// Builds a task with an explicit node-wide dispatch semaphore, so a test can
+    /// model the production capacity instead of this worker's single local slot.
+    fn test_series_index_task_with_dispatch(
+        resources: Arc<SeriesTaskResources>,
+        receiver: Receiver<SeriesIndexCommand>,
+        interval: Duration,
+        dispatch_semaphore: Arc<Semaphore>,
+    ) -> SeriesIndexTask {
         SeriesIndexTask {
             resources,
             failed_merge: HashMap::new(),
@@ -2196,13 +2212,61 @@ mod tests {
             pending_manual: HashMap::new(),
             deferred_wakes: HashMap::new(),
             drivers: FuturesUnordered::new(),
-            dispatch_semaphore: Arc::new(Semaphore::new(1)),
+            dispatch_semaphore,
             waits_for_local_slot: false,
             next_attempt_id: 1,
             receiver,
             interval,
             time_provider: Arc::new(StdTimeProvider),
         }
+    }
+
+    /// Creates a Narthex region whose manifest already holds [`MERGE_FAN_IN`]
+    /// mergeable series-index entries.
+    ///
+    /// The edit is published through the manifest context directly, so the worker
+    /// never wakes its own maintenance task and the seeded indexes stay untouched.
+    async fn create_mergeable_series_region(
+        engine: &MitoEngine,
+        region_id: RegionId,
+    ) -> MitoRegionRef {
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Create(sparse_metric_create_request("narthex")),
+            )
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        let edit = RegionEdit {
+            series_indexes_to_add: (0..MERGE_FAN_IN)
+                .map(|_| {
+                    FileMeta {
+                        region_id,
+                        file_id: FileId::random(),
+                        file_size: 1024,
+                        time_range: (
+                            common_time::Timestamp::new_second(0),
+                            common_time::Timestamp::new_second(0),
+                        ),
+                        ..Default::default()
+                    }
+                    .into()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        region
+            .manifest_ctx
+            .update_manifest(
+                RegionLeaderState::Writable,
+                RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
+                false,
+            )
+            .await
+            .unwrap();
+        region.apply_published_edit(edit, &[]).await;
+        region
     }
 
     async fn flush_sample(
@@ -2393,42 +2457,7 @@ mod tests {
             })
             .await;
         let region_id = RegionId::new(1024, 0);
-        engine
-            .handle_request(
-                region_id,
-                RegionRequest::Create(sparse_metric_create_request("narthex")),
-            )
-            .await
-            .unwrap();
-        let region = engine.get_region(region_id).unwrap();
-        let edit = RegionEdit {
-            series_indexes_to_add: (0..MERGE_FAN_IN)
-                .map(|_| {
-                    FileMeta {
-                        region_id,
-                        file_id: FileId::random(),
-                        file_size: 1024,
-                        time_range: (
-                            common_time::Timestamp::new_second(0),
-                            common_time::Timestamp::new_second(0),
-                        ),
-                        ..Default::default()
-                    }
-                    .into()
-                })
-                .collect(),
-            ..Default::default()
-        };
-        region
-            .manifest_ctx
-            .update_manifest(
-                RegionLeaderState::Writable,
-                RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
-                false,
-            )
-            .await
-            .unwrap();
-        region.apply_published_edit(edit, &[]).await;
+        let region = create_mergeable_series_region(&engine, region_id).await;
 
         let (state, receiver) = SeriesIndexTaskState::new(0, 8);
         let regions = Arc::new(RegionMap::default());
@@ -2484,6 +2513,96 @@ mod tests {
             task.dispatch_semaphore.available_permits(),
             0,
             "the dispatched attempt holds its dispatch permit"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(10), task.drivers.next()).await;
+        engine.stop().await.unwrap();
+    }
+
+    /// The node-wide permit, not the ready queue, bounds the attempts in flight.
+    ///
+    /// With a node capacity above one and several local regions ready, a busy worker
+    /// slot must leave every region queued instead of parking one driver per region.
+    #[tokio::test]
+    async fn test_busy_local_slot_keeps_every_queued_region_unmaterialized() {
+        const QUEUED_REGIONS: u32 = 5;
+        const NODE_PERMITS: usize = 4;
+
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            })
+            .await;
+        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
+        let regions = Arc::new(RegionMap::default());
+        let mut region_ids = Vec::new();
+        for index in 0..QUEUED_REGIONS {
+            let region_id = RegionId::new(1024, index);
+            let region = create_mergeable_series_region(&engine, region_id).await;
+            regions.insert_region(region);
+            region_ids.push(region_id);
+        }
+        let resources = Arc::new(SeriesTaskResources {
+            worker_id: 0,
+            write_cache: None,
+            regions,
+            schema_metadata_manager: env.get_schema_metadata_manager(),
+            state: Arc::new(state),
+            registry: Arc::new(IndexRegistry::from_config(&MitoConfig::default(), None).unwrap()),
+            plugins: Plugins::new(),
+            unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
+            local_semaphore: Arc::new(Semaphore::new(1)),
+            periodic_maintenance_runs: AtomicUsize::new(0),
+        });
+        let dispatch = Arc::new(Semaphore::new(NODE_PERMITS));
+        let mut task = test_series_index_task_with_dispatch(
+            resources.clone(),
+            receiver,
+            Duration::from_secs(3600),
+            dispatch.clone(),
+        );
+
+        let busy = resources
+            .local_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        for region_id in &region_ids {
+            task.enqueue_ready(*region_id, MaintenanceTrigger::Periodic);
+        }
+        task.try_schedule_ready(None);
+        assert!(
+            task.drivers.is_empty(),
+            "a busy local slot must not materialize a driver per queued region"
+        );
+        assert_eq!(
+            task.ready.len(),
+            QUEUED_REGIONS as usize,
+            "every ready region stays queued"
+        );
+        assert_eq!(
+            dispatch.available_permits(),
+            NODE_PERMITS,
+            "no queued region holds a node-wide dispatch permit"
+        );
+        assert!(task.waits_for_local_slot);
+
+        // Freeing the slot lets the queue make progress. Drivers run concurrently, so
+        // only the accounting that is independent of their timing is asserted here:
+        // every region is either dispatched or still queued, never dropped.
+        drop(busy);
+        task.try_schedule_ready(None);
+        assert!(
+            !task.drivers.is_empty(),
+            "a free local slot must dispatch a queued region"
+        );
+        assert_eq!(
+            task.drivers.len() + task.ready.len(),
+            QUEUED_REGIONS as usize,
+            "every ready region is still either dispatched or queued"
         );
         let _ = tokio::time::timeout(Duration::from_secs(10), task.drivers.next()).await;
         engine.stop().await.unwrap();
