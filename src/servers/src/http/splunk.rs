@@ -41,7 +41,7 @@ use serde_json::{Deserializer, json};
 use session::context::{Channel, QueryContext, QueryContextRef};
 use vrl::value::{KeyString, Value as VrlValue};
 
-use crate::error::{Result, error_to_http_status, status_code_to_http_status};
+use crate::error::{Result, error_to_http_status};
 use crate::http::HttpResponse;
 use crate::http::event::{
     LogIngesterQueryParams, LogState, PipelineIngestRequest, execute_log_context_req,
@@ -593,16 +593,9 @@ async fn resolve_pipeline_and_ingest(
 
 /// Insert failures come back as `Ok(HttpResponse::Error)`, so they are matched
 /// before the success arm.
-fn hec_ingest_response(result: Result<HttpResponse>) -> axum::response::Response {
+pub(crate) fn hec_ingest_response(result: Result<HttpResponse>) -> axum::response::Response {
     let (status, msg) = match result {
-        Ok(HttpResponse::Error(resp)) => {
-            let status_code = common_error::status_code::StatusCode::from_u32(resp.code())
-                .unwrap_or(common_error::status_code::StatusCode::Unknown);
-            (
-                status_code_to_http_status(&status_code),
-                resp.into_message(),
-            )
-        }
+        Ok(HttpResponse::Error(resp)) => (resp.http_status(), resp.into_message()),
         // HEC code 0 == "Success".
         Ok(_) => return hec_response(StatusCode::OK, 0, "Success"),
         Err(e) => {

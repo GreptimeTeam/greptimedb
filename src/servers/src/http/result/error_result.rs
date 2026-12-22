@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use axum::Json;
+use axum::http::StatusCode as HttpStatusCode;
 use axum::response::{IntoResponse, Response};
 use common_error::ext::ErrorExt;
 use common_error::from_err_code_msg_to_header;
@@ -27,6 +28,10 @@ pub struct ErrorResponse {
     code: u32,
     error: String,
     execution_time_ms: u64,
+    /// Overrides the HTTP status derived from `code`, which cannot tell a
+    /// retryable or oversized write from other errors with the same code.
+    #[serde(skip)]
+    http_status: Option<HttpStatusCode>,
 }
 
 impl ErrorResponse {
@@ -41,6 +46,7 @@ impl ErrorResponse {
             code: code as u32,
             error: error.output_msg(),
             execution_time_ms: 0,
+            http_status: None,
         }
     }
 
@@ -54,12 +60,25 @@ impl ErrorResponse {
             code: code as u32,
             error: msg,
             execution_time_ms: 0,
+            http_status: None,
         }
     }
 
     pub fn with_execution_time(mut self, execution_time: u64) -> Self {
         self.execution_time_ms = execution_time;
         self
+    }
+
+    pub(crate) fn with_http_status(mut self, http_status: HttpStatusCode) -> Self {
+        self.http_status = Some(http_status);
+        self
+    }
+
+    pub(crate) fn http_status(&self) -> HttpStatusCode {
+        self.http_status.unwrap_or_else(|| {
+            let status = StatusCode::from_u32(self.code).unwrap_or(StatusCode::Unknown);
+            status_code_to_http_status(&status)
+        })
     }
 
     pub fn code(&self) -> u32 {
@@ -79,6 +98,7 @@ impl IntoResponse for ErrorResponse {
     fn into_response(self) -> Response {
         let code = self.code;
         let execution_time = self.execution_time_ms;
+        let status_code = self.http_status();
         let new_header = from_err_code_msg_to_header(
             code,
             &format!(
@@ -88,9 +108,6 @@ impl IntoResponse for ErrorResponse {
         );
         let mut resp = Json(self).into_response();
         resp.headers_mut().extend(new_header);
-
-        let status = StatusCode::from_u32(code).unwrap_or(StatusCode::Unknown);
-        let status_code = status_code_to_http_status(&status);
 
         (status_code, resp).into_response()
     }
