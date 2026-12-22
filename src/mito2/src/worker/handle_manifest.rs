@@ -118,6 +118,7 @@ impl RegionEditQueue {
                 if !matches!(request.kind, RegionEditKind::Ingest { .. })
                     || !matches!(sample.format, file::FileFormat::NarthexSamples(_))
                     || !matches!(index.format, file::FileFormat::NarthexSeriesIndex(_))
+                    || !file::is_supported_level(sample.level)
                     || !sample.valid_inventory()
                     || !index.valid_inventory()
                 {

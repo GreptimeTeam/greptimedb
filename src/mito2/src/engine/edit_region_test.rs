@@ -3032,8 +3032,11 @@ async fn test_ingest_ssts_records_region_scope() {
     engine.stop().await.unwrap();
 }
 
+#[rstest::rstest]
+#[case::stale_partition(false)]
+#[case::unsupported_sample_level(true)]
 #[tokio::test]
-async fn test_narthex_queued_pairs_one_commit_distinct_sequences() {
+async fn test_narthex_queued_pairs_one_commit_distinct_sequences(#[case] invalid_level: bool) {
     let mut env = TestEnv::new().await;
     let (engine, mut rx) = create_engine_with_request_listener(&mut env).await;
     let id = RegionId::new(1, 1);
@@ -3083,7 +3086,15 @@ async fn test_narthex_queued_pairs_one_commit_distinct_sequences() {
         queued.push(submit(item, 0));
         wait_worker_recv_event(&mut rx).await;
     }
-    let stale = submit(pair(), 1);
+    // An invalid request must fail on its own, without poisoning either neighbor.
+    let rejected = if invalid_level {
+        let (mut sample, index) = pair();
+        sample.level = crate::sst::file::MAX_LEVEL;
+        assert!(sample.valid_inventory());
+        submit((sample, index), 0)
+    } else {
+        submit(pair(), 1)
+    };
     wait_worker_recv_event(&mut rx).await;
     let last = submit(d.clone(), 0);
     wait_worker_recv_event(&mut rx).await;
@@ -3093,7 +3104,11 @@ async fn test_narthex_queued_pairs_one_commit_distinct_sequences() {
     for task in queued {
         task.await.unwrap().unwrap();
     }
-    assert!(stale.await.unwrap().is_err());
+    let error = rejected.await.unwrap().unwrap_err();
+    if invalid_level {
+        assert!(matches!(error, crate::error::Error::EditRegion {source, ..}
+            if matches!(source.as_ref(), crate::error::Error::InvalidRequest { .. })));
+    }
     last.await.unwrap().unwrap();
     let committed = region.manifest_ctx.manifest().await;
     assert_eq!(committed.manifest_version, before + 3);
