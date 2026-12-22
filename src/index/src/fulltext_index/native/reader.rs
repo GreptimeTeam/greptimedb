@@ -29,12 +29,18 @@ use crate::fulltext_index::native::{
 
 /// Looks up terms in a native postings blob.
 pub struct NativeIndexReader<'a, R> {
+    /// The blob.
     source: &'a R,
     /// End of the frames that addresses may point into.
     frames_end: u64,
+    /// Row count of the SST; every row id in a posting is below it.
     rows: u32,
+    /// Terms were indexed as written, without lowercasing.
     case_sensitive: bool,
+    /// Terms were lowercased and no row has a character whose lowercase changes
+    /// token boundaries.
     regular: bool,
+    /// Term directory of each segment, in write order.
     pub(super) directories: Vec<Map<Bytes>>,
 }
 
