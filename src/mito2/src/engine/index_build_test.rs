@@ -3781,8 +3781,18 @@ async fn test_narthex_series_merge_leaves_sample_sketches() {
     use crate::test_util::sst_util::new_sparse_primary_key;
 
     let mut env = TestEnv::new().await;
-    let (request, plugins, _, _) =
+    let (mut request, plugins, _, _) =
         narthex_sketch_setup(store_api::storage::consts::ReservedColumnId::table_id());
+    // Keep the four samples files stable while the series indexes merge.
+    request
+        .options
+        .insert("compaction.type".into(), "twcs".into());
+    for window in ["active_window", "inactive_window"] {
+        request.options.insert(
+            format!("compaction.twcs.{window}.trigger_file_num"),
+            "100".into(),
+        );
+    }
     let engine = env
         .create_engine_with_plugins(MitoConfig::default(), plugins)
         .await;
