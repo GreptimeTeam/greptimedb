@@ -320,6 +320,19 @@ impl DropTableProcedure {
         Ok(table_route.into_physical_table_route().region_routes)
     }
 
+    /// Drops the leader regions on datanodes, then closes the follower regions on a best-effort
+    /// basis. A soft drop closed its regions in an earlier step and sends nothing here.
+    ///
+    /// For a logical table, the leaders come from the current route of its physical table, or from
+    /// the stored one if the physical table has no route. [`TableLock::Read`] of the physical
+    /// table, acquired through `ctx`, is held until the datanodes answer, so its leaders don't
+    /// change in the meantime. For any other table, the leaders come from the stored route, whose
+    /// peer addresses are refreshed if `retrying`.
+    ///
+    /// Retry:
+    /// - If a region of the physical table has no leader or its leader is downgrading (for logical
+    ///   table).
+    /// - If dropping a leader region returns a retryable error.
     pub async fn on_datanode_drop_regions(
         &mut self,
         ctx: &ProcedureContext,

@@ -125,13 +125,6 @@ impl GreptimeDbCluster {
         &self.frontend.instance
     }
 
-    fn datanode_options(&self, node_id: DatanodeId) -> &DatanodeOptions {
-        self.datanode_options
-            .iter()
-            .find(|options| options.node_id == Some(node_id))
-            .unwrap()
-    }
-
     /// The stats of the network address of the datanode `datanode_id`, if the cluster serves the
     /// datanodes at their own addresses (see
     /// [`GreptimeDbClusterBuilder::with_real_datanode_grpc_addr`]).
@@ -213,6 +206,13 @@ impl GreptimeDbCluster {
         }
 
         regions
+    }
+
+    fn datanode_options(&self, node_id: DatanodeId) -> &DatanodeOptions {
+        self.datanode_options
+            .iter()
+            .find(|options| options.node_id == Some(node_id))
+            .unwrap()
     }
 }
 
