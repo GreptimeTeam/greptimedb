@@ -18,11 +18,14 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use catalog::CatalogManagerRef;
-use catalog::information_schema::{
-    CHARACTER_SETS, COLLATIONS, COLUMNS, FLOW_STATISTICS, FLOWS, REGION_PEERS, SCHEMATA,
-    STATISTICS, TABLES, VIEWS, columns, flow_statistics, flows, process_list, region_peers,
-    schemata, statistics, tables,
+use catalog_api::CatalogManagerRef;
+use catalog_api::information_schema::{
+    columns, flow_statistics, flows, process_list, region_peers, schemata, statistics,
+    table_names::{
+        CHARACTER_SETS, COLLATIONS, COLUMNS, FLOW_STATISTICS, FLOWS, REGION_PEERS, SCHEMATA,
+        STATISTICS, TABLES, VIEWS,
+    },
+    tables,
 };
 use common_catalog::consts::{
     INFORMATION_SCHEMA_NAME, SEMANTIC_TYPE_FIELD, SEMANTIC_TYPE_PRIMARY_KEY,
@@ -1358,7 +1361,7 @@ pub async fn show_triggers_dataframe(
         query_engine,
         catalog_manager,
         query_ctx,
-        catalog::information_schema::TRIGGERS,
+        catalog_api::information_schema::table_names::TRIGGERS,
         vec![],
         projects,
         vec![],

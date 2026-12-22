@@ -18,8 +18,8 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use catalog::CatalogManagerRef;
-use catalog::information_schema::InformationExtensionRef;
+use catalog_api::CatalogManagerRef;
+use catalog_api::information_schema::InformationExtensionRef;
 use common_base::Plugins;
 use common_function::aggrs::aggr_wrapper::fix_order::FixStateUdafOrderingAnalyzer;
 use common_function::function_factory::ScalarFunctionFactory;
@@ -671,6 +671,11 @@ impl QueryEngineState {
         self.function_state.procedure_service_handler.as_ref()
     }
 
+    /// Returns the catalog table-function binder installed on this engine, if any.
+    pub fn table_function_binder(&self) -> Option<super::TableFunctionBinderRef> {
+        self.plugins.get()
+    }
+
     pub(crate) fn disallow_cross_catalog_query(&self) -> bool {
         self.plugins
             .map::<QueryOptions, _, _>(|x| x.disallow_cross_catalog_query)
@@ -800,9 +805,7 @@ fn register_pg_catalog_compat(ctx: &SessionContext) {
 
 fn inspect_query_extension(catalog_manager: &CatalogManagerRef) -> Option<InformationExtensionRef> {
     catalog_manager
-        .as_any()
-        .downcast_ref::<catalog::kvbackend::KvBackendCatalogManager>()
-        .map(|catalog| catalog.information_extension())
+        .information_extension()
         .filter(|extension| extension.supports_inspect_query_plan())
 }
 

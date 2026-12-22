@@ -26,7 +26,6 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use async_trait::async_trait;
-use catalog::kvbackend::KvBackendCatalogManager;
 use common_base::Plugins;
 use common_catalog::consts::is_readonly_table;
 use common_error::ext::BoxedError;
@@ -519,7 +518,7 @@ impl DatafusionQueryEngine {
         /// and `null_equality` only when the decoded join has keys at all: without keys the flag
         /// of the decoded join carries nothing, and the region derives it from the `filter`.
         async fn remote_join_round_trips(plan: &LogicalPlan, ctx: &QueryEngineContext) -> bool {
-            use catalog::table_source::dummy_catalog::DummyCatalogList;
+            use catalog_api::table_source::dummy_catalog::DummyCatalogList;
             use common_query::logical_plan::SubstraitPlanDecoder;
             use datafusion::catalog::CatalogProviderList;
 
@@ -810,12 +809,8 @@ impl DatafusionQueryEngine {
             return None;
         }
 
-        let catalog_manager = self
-            .state
-            .catalog_manager()
-            .as_any()
-            .downcast_ref::<KvBackendCatalogManager>()?;
-        let partition_manager = catalog_manager.partition_manager();
+        let catalog_manager = self.state.catalog_manager();
+        let partition_manager = catalog_manager.partition_rule_manager()?;
 
         // Resolve the routes before fetching the statistics: a table whose route does not
         // describe the id the plan captured is not priced, and without one candidate pair whose
@@ -846,7 +841,11 @@ impl DatafusionQueryEngine {
             return None;
         }
 
-        let reports = match catalog_manager.information_extension().region_stats().await {
+        let reports = match catalog_manager
+            .information_extension()?
+            .region_stats()
+            .await
+        {
             Ok(reports) => reports,
             Err(err) => {
                 common_telemetry::debug!(
@@ -1990,7 +1989,7 @@ mod tests {
     use catalog::information_schema::{
         DatanodeInspectRequest, InformationExtension, InformationExtensionRef,
     };
-    use catalog::kvbackend::KvBackendCatalogManagerBuilder;
+    use catalog::kvbackend::{KvBackendCatalogManager, KvBackendCatalogManagerBuilder};
     use common_base::memory_limit::MemoryLimit;
     use common_base::readable_size::ReadableSize;
     use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, NUMBERS_TABLE_ID};

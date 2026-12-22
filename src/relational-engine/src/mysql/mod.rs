@@ -18,4 +18,5 @@
 pub(crate) mod connection;
 pub(crate) mod convert;
 pub(crate) mod decode;
+pub(crate) mod filter;
 pub(crate) mod stream;
