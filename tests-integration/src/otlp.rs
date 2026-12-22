@@ -4992,7 +4992,7 @@ WITH(
         );
 
         let rendered = query_pretty(
-            &instance,
+            instance,
             "SELECT \"Dimensions_InstanceId\", \"Dimensions_InstanceType\", \"Namespace\", greptime_value \
              FROM nested_cpu ORDER BY \"Dimensions_InstanceId\"",
             ctx.clone(),
@@ -5010,7 +5010,7 @@ WITH(
             "{rendered}"
         );
         let rendered = query_pretty(
-            &instance,
+            instance,
             "SELECT COUNT(*) AS n FROM information_schema.columns \
              WHERE table_schema = 'otlp_nested' AND table_name = 'greptime_physical_table' \
              AND column_name = 'Dimensions_InstanceId'",
@@ -5051,7 +5051,7 @@ WITH(
             "nested.fixed should fail on logical-table creation, not a missing physical Tag: {message}"
         );
         let rendered = query_pretty(
-            &instance,
+            instance,
             "SELECT COUNT(*) AS n FROM information_schema.tables \
              WHERE table_schema = 'otlp_nested' AND table_name = 'nested_fixed'",
             ctx.clone(),
@@ -5091,7 +5091,7 @@ WITH(
             "unexpected rejection message: {message}"
         );
         let rendered = query_pretty(
-            &instance,
+            instance,
             "SELECT COUNT(*) AS n FROM nested_existing",
             ctx.clone(),
         )
