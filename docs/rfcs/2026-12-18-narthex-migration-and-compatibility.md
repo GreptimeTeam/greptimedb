@@ -39,11 +39,11 @@ This RFC proposes three things:
    the old name or delete the source first.
 3. Do not assume the metadata endpoints form a unified mixed-format contract.
    Merged #11275 provides a Narthex-only metadata path when the effective
-   Native option is enabled; it excludes Flat. Unmerged #11276 adds a
-   Narthex-only metadata-only reader and unmerged #11315 adds automatic query
-   routing. No mixed response may be stitched from two APIs. Future work uses
-   one discovery logic and result set with each storage owner choosing its
-   reader.
+   Native option is enabled; it excludes Flat. After that baseline, #11276
+   added an index-only reader for Narthex, still excluding
+   Flat; #11315 remains proposed for automatic query routing. No mixed
+   response may be stitched from two APIs. Future work uses one discovery
+   logic and result set with each storage owner choosing its reader.
 
 # Operator scope and concrete cases
 
@@ -97,7 +97,7 @@ Baseline: `origin/main` at `14b050f00e4` (merged #11275; includes #11441 at
 | Queries and failures | `query.experimental_native_promql` is a boolean defaulting to `false`; request overrides session `SET` over engine default ([options.rs](../../src/query/src/options.rs#L170-L176), [options.rs](../../src/query/src/options.rs#L215), [native.rs](../../src/query/src/promql/planner/native.rs#L105-L138)). The legacy planner is selected when the option is unset; automatic routing is unmerged #11315. A Native planner decline fails with its reason and does not fall back ([native.rs](../../src/query/src/promql/planner/native.rs#L650-L667)); `greptime_query_native_promql_declined_total{reason}` exists ([metrics.rs](../../src/query/src/metrics.rs#L160-L168)). |
 | Authorization | Discovery scope is `Unrestricted` when Native is not requested, or when the checker does not use table targets. Otherwise it lists catalog metric-engine logical tables and checks each table target, keeping allowed metrics ([instance.rs](../../src/frontend/src/instance.rs#L1884-L1968)). `do_query_parsed` prepares scope before target permission checks ([instance.rs](../../src/frontend/src/instance.rs#L2027-L2063)). Unmerged #11315 prepares scope for automatic discovery unless the option is explicitly `false`. |
 | Narthex storage and index (#11441) | Samples and `.series` indexes are paired. Scans discover persisted series only from indexes whose time bounds overlap assigned sample SSTs: an absent index hides persisted series, and an unreadable index fails the scan. Keep indexes with samples on copy or restore ([mito-samples.md](../../docs/formats/mito-samples.md#L88-L91), [mito-series.md](../../docs/formats/mito-series.md#L22-L39)). Older binaries reject newer Narthex layout names. Collision and out-of-order counters exist ([promql metrics](../../src/promql/src/metrics.rs#L19-L24), [mito metrics](../../src/mito2/src/metrics.rs#L528-L534)). Narthex sample compaction cannot reapply partition rules requiring ordinary labels (tag-only or mixed tag/time): it can fail with a missing partition tag and delay index TTL. Post-baseline merged #11466 rejects explicit `PARTITION ON COLUMNS` when SQL creates a Narthex physical table, publishes the metric-engine identity columns and their index options before the first logical table is created so an early repartition preserves them, and restricts repartition target columns to `(__table_id)` or `(__table_id, __tsid)` even for `append_mode`; existing tables are not converted. |
-| Metadata | `/api/v1/metadata` is catalog-backed and out of scope. Merged #11275: effective Native option ON (URL/form `experimental_narthex`, session `SET`, or engine default `true`) switches `/labels`, `/label/<name>/values`, and `/series` to Narthex-only metadata scans, excluding Flat, checking schema/table permissions, and handling special labels via dedicated branches ([prometheus.rs](../../src/servers/src/http/prometheus.rs#L928-L945), [prometheus.rs](../../src/servers/src/http/prometheus.rs#L2004-L2022), [prometheus.rs](../../src/servers/src/http/prometheus.rs#L2877-L2896), [promql.rs](../../src/frontend/src/instance/promql.rs#L160-L174)). OFF keeps legacy PromQL grid/selector behavior. A hints-only header does not enable it. ON scans can still read samples; there is no metadata-only `.series` reader in this baseline. |
+| Metadata | `/api/v1/metadata` is catalog-backed and out of scope. Merged #11275: effective Native option ON (URL/form `experimental_narthex`, session `SET`, or engine default `true`) switches `/labels`, `/label/<name>/values`, and `/series` to Narthex-only metadata scans, excluding Flat, checking schema/table permissions, and handling special labels via dedicated branches ([prometheus.rs](../../src/servers/src/http/prometheus.rs#L928-L945), [prometheus.rs](../../src/servers/src/http/prometheus.rs#L2004-L2022), [prometheus.rs](../../src/servers/src/http/prometheus.rs#L2877-L2896), [promql.rs](../../src/frontend/src/instance/promql.rs#L160-L174)). OFF keeps legacy PromQL grid/selector behavior. A hints-only header does not enable it. ON scans can still read samples; there is no metadata-only `.series` reader in this baseline. Post-baseline merged #11276 at `fc044a11dd0` adds a metadata-only reader for Narthex native metadata scans only: it reads raw memtable keys or encoded in-memory series indexes alongside live `.series` blocks, without opening `.samples` for marked reads. Time filtering returns an approximate index-window superset; missing or unreadable required metadata errors without partial results or a sample retry. It adds no Flat discovery and is not the unified metadata contract. |
 
 Unmerged work at this baseline:
 
@@ -114,13 +114,6 @@ Unmerged work at this baseline:
   targets with `Unsupported`, and legacy discovery checks static and discovered
   targets before the 1024-name expansion cap. Automatic PromQL routing does not
   enable #11275's option-controlled Narthex metadata.
-- **#11276** (open, unmerged, not baseline) adds a metadata-only reader for
-  Narthex native metadata scans only: it reads raw memtable keys or encoded
-  in-memory series indexes alongside live `.series` blocks, without opening
-  `.samples` for marked reads. Time filtering returns an approximate
-  index-window superset; missing or unreadable required metadata errors without
-  partial results or a sample retry. It adds no Flat discovery and is not the
-  unified metadata contract.
 
 # Proposal A: whole-statement automatic Native PromQL
 
@@ -256,11 +249,12 @@ Narthex-only metadata answer, not a unified mixed answer and not evidence that
 Flat data or queries are missing. Do not stitch the legacy and Narthex APIs to
 manufacture one response.
 
-Unmerged #11276 changes only the Narthex metadata read path: it reads live
-`.series` index blocks and memtable keys without opening `.samples`, returns
-approximate index-window time bounds, and errors without a partial result or
-sample retry when required metadata is unavailable. It adds no Flat discovery
-and does not change legacy handlers.
+Merged #11276 changes only the Narthex metadata
+read path: for marked metadata reads it reads live `.series` index blocks and
+memtable keys without opening `.samples`, returns approximate index-window time
+bounds, and errors without a partial result or sample retry when required
+metadata is unavailable. It adds no Flat discovery and does not change legacy
+handlers.
 
 Future direction:
 
@@ -410,10 +404,10 @@ Future direction:
 
 - Design unified metadata discovery across Flat and Narthex, including each
   storage owner's reader choice, and measure Flat projected `DISTINCT` versus
-  legacy cost. #11275 is merged as a Narthex-only path; #11276 remains an
-  unmerged Narthex-only metadata reader; reconcile #11315's automatic query
-  routing with #11275's option-controlled Narthex metadata path, which
-  automatic PromQL routing does not enable.
+  legacy cost. #11275 and #11276 are
+  Narthex-only metadata paths, still excluding Flat; reconcile #11315's
+  automatic query routing with #11275's option-controlled Narthex metadata
+  path, which automatic PromQL routing does not enable.
 - Confirm automatic routing details on #11315 before merge: empty bare
   discovery short-circuit and HTTP per-metric expansion versus whole-statement
   Native, `TableNotFound` exemption from route lookup, the `Unsupported`
@@ -448,7 +442,7 @@ Future direction:
 - Same-name migration procedures, or releasing the old name and deleting the
   source first.
 - Two-API metadata stitching, presenting Narthex-only metadata as a complete
-  mixed-format answer, or relying on unmerged #11276/#11315 as baseline
-  capabilities.
+  mixed-format answer, or treating post-baseline #11276
+  or unmerged #11315 as baseline capabilities.
 - Implementing the unified metadata index work or #11315's automatic routing
   and legacy-query rejection in this proposal.
