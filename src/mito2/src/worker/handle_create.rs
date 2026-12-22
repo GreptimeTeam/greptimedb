@@ -14,13 +14,15 @@
 
 //! Handling create request.
 
+use common_meta::instruction::PRIVATE_SPLIT_OPTION;
 use common_telemetry::info;
+use snafu::ensure;
 use store_api::logstore::LogStore;
 use store_api::metadata::RegionMetadataBuilder;
-use store_api::region_request::{AffectedRows, RegionCreateRequest};
+use store_api::region_request::{AffectedRows, PathType, RegionCreateRequest};
 use store_api::storage::RegionId;
 
-use crate::error::Result;
+use crate::error::{InvalidRequestSnafu, Result};
 use crate::region::opener::{RegionOpener, check_recovered_region};
 use crate::sst::index::handler::IndexKindProviderRef;
 #[cfg(feature = "hdfs-object-store")]
@@ -31,14 +33,32 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     pub(crate) async fn handle_create_request(
         &mut self,
         region_id: RegionId,
-        request: RegionCreateRequest,
+        mut request: RegionCreateRequest,
     ) -> Result<AffectedRows> {
+        // This marker belongs to the Create RPC, not to the region's persistent options.
+        let private_split = if let Some(value) = request.options.remove(PRIVATE_SPLIT_OPTION) {
+            ensure!(
+                value == "true"
+                    && request.path_type == PathType::Bare
+                    && request
+                        .partition_expr_json
+                        .as_ref()
+                        .is_some_and(|s| !s.is_empty()),
+                InvalidRequestSnafu {
+                    region_id,
+                    reason: "Private split requires a native target partition",
+                }
+            );
+            true
+        } else {
+            false
+        };
+
         // Direct SST writers receive RegionMetadata without the region options. Carry the
         // table window on the time index so all writers use the same bucket grid.
         #[cfg(feature = "enterprise")]
-        let request = {
+        {
             use store_api::mito_engine_options::SketchWindow;
-            let mut request = request;
             if let Some(value) = request.options.get(SketchWindow::KEY) {
                 let window = value
                     .parse::<SketchWindow>()
@@ -48,8 +68,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     Some(window.to_string()),
                 );
             }
-            request
-        };
+        }
         // Checks whether the table exists.
         if let Some(region) = self.regions.get_region(region_id) {
             // Region already exists.
@@ -59,6 +78,16 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 &request.column_metadatas,
                 &request.primary_key,
             )?;
+            if private_split {
+                ensure!(
+                    region.is_private_split()
+                        && region.metadata().partition_expr == request.partition_expr_json,
+                    InvalidRequestSnafu {
+                        region_id,
+                        reason: "Private split target is not in its original staging session",
+                    }
+                );
+            }
 
             return Ok(0);
         }
@@ -98,7 +127,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         opener.ensure_region_requirements(requirements)?;
 
-        let region = opener.create_or_open(&self.config, &self.wal).await?;
+        let region = opener
+            .create_or_open(&self.config, &self.wal, private_split)
+            .await?;
+        if private_split {
+            region.init_private_split()?;
+        }
 
         // A Create retried after a crash opens an existing region as a leader
         // without a role-state change, so sweep here as well.

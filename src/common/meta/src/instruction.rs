@@ -21,7 +21,7 @@ use common_error::ext::{ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use snafu::ResultExt as _;
-use store_api::region_engine::SyncRegionFromRequest;
+use store_api::region_engine::{SplitPhase, SyncRegionFromRequest};
 use store_api::region_request::{RegionFlushReason, RegionRequirements};
 use store_api::storage::{FileId, FileRef, FileRefsManifest, GcReport, RegionId, RegionNumber};
 use strum::Display;
@@ -1034,20 +1034,37 @@ pub struct RemapManifest {
     /// Use `RemapStagingBlob` only when all staging peers advertised support.
     #[serde(default, skip_serializing_if = "store_api::is_false")]
     pub use_remap_staging_blob: bool,
+    /// Private splits use full manifests. Ordinary remaps omit this field even
+    /// when they have one source and two targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_phase: Option<SplitPhase>,
 }
 
 impl Display for RemapManifest {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "RemapManifest(region_id={}, input_regions={:?}, region_mapping={:?}, new_partition_exprs={:?}, validate_only={})",
+            "RemapManifest(region_id={}, input_regions={:?}, region_mapping={:?}, new_partition_exprs={:?}, validate_only={}, split_phase={:?})",
             self.region_id,
             self.input_regions,
             self.region_mapping,
             self.new_partition_exprs,
-            self.validate_only
+            self.validate_only,
+            self.split_phase
         )
     }
+}
+
+/// Create-only option that fences a fresh split target before registration.
+pub const PRIVATE_SPLIT_OPTION: &str = "repartition.private_split";
+/// Staging key prefix for the source snapshot taken while writes are still allowed.
+pub const SPLIT_BASE_PREFIX: &str = "split-base-";
+/// Staging key prefix for files added before the source write fence took effect.
+pub const SPLIT_DELTA_PREFIX: &str = "split-delta-";
+
+/// Returns whether a staging key belongs to a private split import.
+pub fn is_split_manifest(path: &str) -> bool {
+    path.starts_with(SPLIT_BASE_PREFIX) || path.starts_with(SPLIT_DELTA_PREFIX)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1056,9 +1073,10 @@ pub struct ApplyStagingManifest {
     pub region_id: RegionId,
     /// The partition expression of the staging region.
     pub partition_expr: String,
-    /// The region that stores the staging manifests in its staging blob storage.
+    /// The region that generated the manifest.
     pub central_region_id: RegionId,
-    /// The relative path to the staging manifest within the central region's staging blob storage.
+    /// Path relative to the target's staging storage for private splits, or the
+    /// central region's staging storage for ordinary remaps.
     pub manifest_path: String,
 }
 
@@ -1112,6 +1130,8 @@ pub enum Instruction {
     GcRegions(GcRegions),
     /// Triggers garbage collection with a packed file-reference manifest.
     PackedGcRegions(PackedGcRegions),
+    /// One-way hint to refresh leases via a regular region report.
+    RequestHeartbeat,
     /// Temporary suspend serving reads or writes
     Suspend,
     /// Makes regions enter staging state.
@@ -1125,6 +1145,9 @@ pub enum Instruction {
 
     /// Applies staging manifests for a region.
     ApplyStagingManifests(Vec<ApplyStagingManifest>),
+    /// Imports a base or delta into private split targets. Older datanodes must not
+    /// treat the target's already matching partition expression as proof of import.
+    ApplyPrivateSplitManifests(Vec<ApplyStagingManifest>),
 }
 
 impl Instruction {
@@ -1375,7 +1398,7 @@ impl ApplyStagingManifestsReply {
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
 pub struct ApplyStagingManifestReply {
     pub region_id: RegionId,
-    /// Returns true if the region is ready to serve reads and writes.
+    /// The import finished. A private target still rejects writes until publication.
     pub ready: bool,
     /// Indicates whether the region exists.
     pub exists: bool,
@@ -1409,6 +1432,8 @@ pub enum InstructionReply {
     SyncRegions(SyncRegionsReply),
     RemapManifest(RemapManifestReply),
     ApplyStagingManifests(ApplyStagingManifestsReply),
+    /// One result per private split target, in request order.
+    ApplyPrivateSplitManifests(ApplyStagingManifestsReply),
 }
 
 impl Display for InstructionReply {
@@ -1445,6 +1470,11 @@ impl Display for InstructionReply {
             Self::ApplyStagingManifests(reply) => write!(
                 f,
                 "InstructionReply::ApplyStagingManifests({:?})",
+                reply.replies
+            ),
+            Self::ApplyPrivateSplitManifests(reply) => write!(
+                f,
+                "InstructionReply::ApplyPrivateSplitManifests({:?})",
                 reply.replies
             ),
         }
@@ -1527,6 +1557,49 @@ mod tests {
     use store_api::storage::{FileId, FileRef};
 
     use super::*;
+
+    #[test]
+    fn test_private_split_manifest_wire() {
+        let legacy: &[u8] = include_bytes!(
+            "../../../../tests/compatibility/wire/private_split/legacy_apply_reply.json"
+        );
+        let reply: InstructionReply = serde_json::from_slice(legacy).unwrap();
+        assert_eq!(serde_json::to_vec(&reply).unwrap(), legacy);
+        let InstructionReply::ApplyStagingManifests(batch) = reply else {
+            panic!("legacy success must not acknowledge a private import");
+        };
+        let private = InstructionReply::ApplyPrivateSplitManifests(batch);
+        let encoded = serde_json::to_value(&private).unwrap();
+        assert_eq!(encoded["type"], "apply_private_split_manifests");
+        assert_eq!(
+            serde_json::from_value::<InstructionReply>(encoded).unwrap(),
+            private
+        );
+
+        // An older reader must reject the request rather than dispatch ordinary apply.
+        #[derive(Deserialize)]
+        enum LegacyInstruction {
+            ApplyStagingManifests(Vec<ApplyStagingManifest>),
+        }
+
+        let requests = vec![ApplyStagingManifest {
+            region_id: RegionId::new(1024, 1),
+            central_region_id: RegionId::new(1024, 0),
+            partition_expr: "x < 10".into(),
+            manifest_path: "split-base-remap_manifest_4398046511105".into(),
+        }];
+        let legacy = Instruction::ApplyStagingManifests(requests.clone());
+        let LegacyInstruction::ApplyStagingManifests(decoded) =
+            serde_json::from_value(serde_json::to_value(legacy).unwrap()).unwrap();
+        assert_eq!(decoded, requests);
+        let private = Instruction::ApplyPrivateSplitManifests(requests);
+        let encoded = serde_json::to_value(&private).unwrap();
+        assert!(serde_json::from_value::<LegacyInstruction>(encoded.clone()).is_err());
+        assert_eq!(
+            serde_json::from_value::<Instruction>(encoded).unwrap(),
+            private
+        );
+    }
 
     #[test]
     fn test_metadata_compaction_mailbox_wire() {
@@ -1629,6 +1702,41 @@ mod tests {
             panic!("expected remap request");
         };
         assert!(!remap.use_remap_staging_blob);
+        assert_eq!(remap.split_phase, None);
+    }
+
+    #[test]
+    fn test_private_split_manifest_remap_wire() {
+        let wire = serde_json::json!({
+            "RemapManifest": {
+                "region_id": 4294967297_u64,
+                "input_regions": [4294967297_u64],
+                "region_mapping": {"4294967297": [4294967298_u64, 4294967299_u64]},
+                "new_partition_exprs": {"4294967298": "x < 10", "4294967299": "x >= 10"},
+                "validate_only": false
+            }
+        });
+        for (phase, use_blob) in [
+            (None, false),
+            (None, true),
+            (Some(SplitPhase::Base), false),
+            (Some(SplitPhase::Delta), false),
+        ] {
+            let mut request = wire.clone();
+            if let Some(phase) = phase {
+                request["RemapManifest"]["split_phase"] = serde_json::to_value(phase).unwrap();
+            }
+            if use_blob {
+                request["RemapManifest"]["use_remap_staging_blob"] = serde_json::json!(true);
+            }
+            let instruction: Instruction = serde_json::from_value(request.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&instruction).unwrap(), request);
+            let Instruction::RemapManifest(remap) = instruction else {
+                panic!("expected remap manifest instruction");
+            };
+            assert_eq!(remap.split_phase, phase);
+            assert_eq!(remap.use_remap_staging_blob, use_blob);
+        }
     }
 
     #[test]
@@ -1648,6 +1756,7 @@ mod tests {
             )]),
             validate_only: true,
             use_remap_staging_blob: false,
+            split_phase: None,
         }))
         .unwrap();
         wire["RemapManifest"]
@@ -1672,6 +1781,7 @@ mod tests {
             new_partition_exprs: HashMap::new(),
             validate_only: true,
             use_remap_staging_blob: false,
+            split_phase: None,
         }))
         .unwrap();
         assert_eq!(

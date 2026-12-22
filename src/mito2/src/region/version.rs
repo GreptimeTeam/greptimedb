@@ -164,14 +164,23 @@ impl VersionControl {
         } else {
             builder
         };
-        let new_version = Arc::new(builder.remove_memtables(memtables_to_remove).build());
+        self.install_version(
+            builder.remove_memtables(memtables_to_remove).build(),
+            committed_sequence,
+        );
+    }
 
+    /// Publishes the files and their committed sequence in the same snapshot.
+    pub(crate) fn install_version(
+        &self,
+        version: Version,
+        committed_sequence: Option<SequenceNumber>,
+    ) {
+        let new_version = Arc::new(version);
         let mut version_data = self.data.write().unwrap();
-        version_data.committed_sequence = if let Some(committed_in_edit) = committed_sequence {
-            version_data.committed_sequence.max(committed_in_edit)
-        } else {
-            version_data.committed_sequence
-        };
+        if let Some(sequence) = committed_sequence {
+            version_data.committed_sequence = version_data.committed_sequence.max(sequence);
+        }
         version_data.last_sequence = version_data
             .last_sequence
             .max(version_data.committed_sequence);

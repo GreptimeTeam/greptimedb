@@ -12,22 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Instant;
+
+use common_meta::instruction;
 use common_telemetry::{debug, info};
+use snafu::{ResultExt, ensure};
 use store_api::logstore::LogStore;
+use store_api::region_engine::SplitPhase;
 use store_api::region_request::ApplyStagingManifestRequest;
 use store_api::storage::RegionId;
 use tokio::sync::oneshot;
 
-use crate::error::{RegionStateSnafu, Result, StagingPartitionExprMismatchSnafu, UnexpectedSnafu};
-use crate::manifest::action::{RegionEdit, RemapStagingBlob};
-use crate::manifest::storage::manifest_dir;
-use crate::manifest::storage::staging::{StagingBlobStorage, staging_blob_path};
+use crate::error::{
+    InvalidRequestSnafu, RegionStateSnafu, Result, StagingPartitionExprMismatchSnafu,
+    UnexpectedSnafu,
+};
+use crate::manifest::action::{RegionEdit, RegionManifest, RemapStagingBlob};
 use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
 use crate::request::{OptionOutputTx, RegionEditRequest, WorkerRequest, WorkerRequestWithTime};
-use crate::sst::location::region_dir_from_table_dir;
 use crate::worker::RegionWorkerLoop;
 use crate::worker::drain_ended_staging;
 use crate::worker::handle_reload::notify_if_fenced;
+use crate::worker::{handle_manifest, handle_remap};
 
 impl<S: LogStore> RegionWorkerLoop<S> {
     pub(crate) async fn handle_apply_staging_manifest_request(
@@ -43,6 +49,18 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 return;
             }
         };
+
+        if instruction::is_split_manifest(&request.manifest_path) {
+            let worker_sender = self.sender.clone();
+            common_runtime::spawn_global(async move {
+                let result = Self::apply_private_split_manifest(&region, request).await;
+                if result.is_err() {
+                    notify_if_fenced(&worker_sender, &region).await;
+                }
+                sender.send(result.map(|_| 0));
+            });
+            return;
+        }
 
         if !region.is_staging() {
             let manifest_partition_expr = region.metadata().partition_expr.as_ref().cloned();
@@ -155,18 +173,79 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         region: &MitoRegionRef,
         request: &ApplyStagingManifestRequest,
     ) -> Result<RegionEdit> {
-        let region_dir = region_dir_from_table_dir(
-            region.table_dir(),
-            request.central_region_id,
-            region.path_type(),
-        );
-        let staging_blob_path = staging_blob_path(&manifest_dir(&region_dir));
-        let staging_blob_storage = StagingBlobStorage::new(
-            staging_blob_path,
-            region.access_layer().object_store().clone(),
-        );
-        let bytes = staging_blob_storage.get(&request.manifest_path).await?;
+        let bytes = handle_remap::staging_blob_storage(region, request.central_region_id)
+            .get(&request.manifest_path)
+            .await?;
         RemapStagingBlob::decode_staged(&request.manifest_path, &bytes)?
             .into_region_edit(region.region_id, &request.partition_expr)
+    }
+
+    /// A private target already has its final expression in normal metadata. Its
+    /// staging directive rejects all writes and carries no expression of its own.
+    async fn apply_private_split_manifest(
+        region: &MitoRegionRef,
+        request: ApplyStagingManifestRequest,
+    ) -> Result<()> {
+        let start = Instant::now();
+        let region_id = region.region_id;
+        let source = request.central_region_id;
+        let (phase, prefix) = if request
+            .manifest_path
+            .starts_with(instruction::SPLIT_BASE_PREFIX)
+        {
+            (SplitPhase::Base, instruction::SPLIT_BASE_PREFIX)
+        } else {
+            (SplitPhase::Delta, instruction::SPLIT_DELTA_PREFIX)
+        };
+        ensure!(
+            region.is_private_split()
+                && source != region_id
+                && source.table_id() == region_id.table_id()
+                && request.manifest_path == handle_remap::remap_manifest_key(&source, prefix)
+                && region.metadata().partition_expr.as_ref() == Some(&request.partition_expr),
+            InvalidRequestSnafu {
+                region_id,
+                reason: "Split request does not match the private target",
+            }
+        );
+
+        let bytes = handle_remap::staging_blob_storage(region, region_id)
+            .get(&request.manifest_path)
+            .await?;
+        let manifest = common_runtime::spawn_blocking_compact(move || {
+            let mut manifest = RegionManifest::decode(&bytes)?;
+            // The source's own SSTs become foreign without changing how
+            // their rows are read. An earlier import keeps its own marker.
+            for file in manifest.files.values_mut() {
+                if file.region_id == source {
+                    file.make_mut().inherits_source_sequence = true;
+                }
+            }
+            Ok::<_, crate::error::Error>(manifest)
+        })
+        .await
+        .context(crate::error::JoinSnafu)??;
+        let fetch = start.elapsed();
+        ensure!(
+            manifest.metadata.region_id == region_id
+                && manifest.metadata.partition_expr.as_ref() == Some(&request.partition_expr)
+                && manifest.sst_format != crate::sst::FormatType::Narthex
+                && manifest.series_indexes.is_empty()
+                && manifest.pending_tails.is_empty(),
+            InvalidRequestSnafu {
+                region_id,
+                reason: "Split manifest does not match the private Parquet target",
+            }
+        );
+
+        let files = manifest.files.len();
+        handle_manifest::apply_private_split_edit(region, source, phase, manifest).await?;
+        info!(
+            "Applied split manifest, region: {region_id}, path: {}, files: {files}, fetch: {fetch:?}, edit: {:?}, total: {:?}",
+            request.manifest_path,
+            start.elapsed() - fetch,
+            start.elapsed(),
+        );
+        Ok(())
     }
 }

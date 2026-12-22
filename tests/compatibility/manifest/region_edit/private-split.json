@@ -1,0 +1,26 @@
+{
+  "actions": [{
+    "Edit": {
+      "files_to_add": [
+        {
+          "region_id": 4294967297,
+          "file_id": "4b220a70-2b03-4641-9687-b65d94641208",
+          "level": 1,
+          "sequence": 7,
+          "inherits_source_sequence": true
+        },
+        {
+          "region_id": 4294967296,
+          "file_id": "4b220a70-2b03-4641-9687-b65d94641209",
+          "level": 0,
+          "sequence": 1
+        }
+      ],
+      "files_to_remove": [],
+      "compaction_time_window": null,
+      "flushed_entry_id": null,
+      "flushed_sequence": 7,
+      "committed_sequence": 7
+    }
+  }]
+}

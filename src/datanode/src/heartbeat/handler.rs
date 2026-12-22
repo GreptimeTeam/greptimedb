@@ -38,7 +38,9 @@ mod remap_manifest;
 mod sync_region;
 mod upgrade_region;
 
-use crate::heartbeat::handler::apply_staging_manifest::ApplyStagingManifestsHandler;
+use crate::heartbeat::handler::apply_staging_manifest::{
+    ApplyPrivateSplitManifestsHandler, ApplyStagingManifestsHandler,
+};
 use crate::heartbeat::handler::close_region::CloseRegionsHandler;
 use crate::heartbeat::handler::downgrade_region::DowngradeRegionsHandler;
 use crate::heartbeat::handler::enter_staging::EnterStagingRegionsHandler;
@@ -145,7 +147,7 @@ impl RegionHeartbeatResponseHandler {
             Instruction::GcRegions(_) => Ok(Some(Box::new(GcRegionsHandler.into()))),
             Instruction::PackedGcRegions(_) => Ok(Some(Box::new(PackedGcRegionsHandler.into()))),
             Instruction::InvalidateCaches(_) => InvalidHeartbeatResponseSnafu.fail(),
-            Instruction::Suspend => Ok(None),
+            Instruction::Suspend | Instruction::RequestHeartbeat => Ok(None),
             Instruction::EnterStagingRegions(_) => {
                 Ok(Some(Box::new(EnterStagingRegionsHandler.into())))
             }
@@ -156,6 +158,9 @@ impl RegionHeartbeatResponseHandler {
             Instruction::RemapManifest(_) => Ok(Some(Box::new(RemapManifestHandler.into()))),
             Instruction::ApplyStagingManifests(_) => {
                 Ok(Some(Box::new(ApplyStagingManifestsHandler.into())))
+            }
+            Instruction::ApplyPrivateSplitManifests(_) => {
+                Ok(Some(Box::new(ApplyPrivateSplitManifestsHandler.into())))
             }
         }
     }
@@ -178,6 +183,7 @@ pub enum InstructionHandlers {
     SyncRegions(SyncRegionHandler),
     RemapManifest(RemapManifestHandler),
     ApplyStagingManifests(ApplyStagingManifestsHandler),
+    ApplyPrivateSplitManifests(ApplyPrivateSplitManifestsHandler),
 }
 
 impl InstructionHandlers {
@@ -213,7 +219,8 @@ impl_from_handler!(
     MetadataCompactionHandler => MetadataCompaction,
     SyncRegionHandler => SyncRegions,
     RemapManifestHandler => RemapManifest,
-    ApplyStagingManifestsHandler => ApplyStagingManifests
+    ApplyStagingManifestsHandler => ApplyStagingManifests,
+    ApplyPrivateSplitManifestsHandler => ApplyPrivateSplitManifests
 );
 
 macro_rules! dispatch_instr {
@@ -266,13 +273,15 @@ dispatch_instr!(
     SyncRegions => SyncRegions,
     RemapManifest => RemapManifest,
     ApplyStagingManifests => ApplyStagingManifests,
+    ApplyPrivateSplitManifests => ApplyPrivateSplitManifests,
 );
 
 #[async_trait]
 impl HeartbeatResponseHandler for RegionHeartbeatResponseHandler {
     fn is_acceptable(&self, ctx: &HeartbeatResponseHandlerContext) -> bool {
         if let Some((_, _, instruction)) = ctx.incoming_message.as_ref() {
-            return InstructionHandlers::is_acceptable(instruction);
+            return matches!(instruction, Instruction::RequestHeartbeat)
+                || InstructionHandlers::is_acceptable(instruction);
         }
         false
     }
@@ -282,6 +291,13 @@ impl HeartbeatResponseHandler for RegionHeartbeatResponseHandler {
             .incoming_message
             .take()
             .context(InvalidHeartbeatResponseSnafu)?;
+
+        if matches!(instruction, Instruction::RequestHeartbeat) {
+            if let Some(engine) = self.region_server.mito_engine() {
+                engine.heartbeat_request().notify_one();
+            }
+            return Ok(HandleControl::Continue);
+        }
 
         let mailbox = ctx.mailbox.clone();
         if let Some(handler) = self.build_handler(&instruction)? {

@@ -1782,6 +1782,15 @@ pub fn every_target_has_a_single_source(mapping: &HashMap<RegionId, Vec<RegionId
     sources_sharing_a_target(mapping).is_empty()
 }
 
+/// Which inventory to transfer to the two unpublished targets of a private split.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SplitPhase {
+    /// Snapshot the writable source while preventing file replacement.
+    Base,
+    /// Import the files committed since the snapshot, after fencing writes.
+    Delta,
+}
+
 /// Request to remap manifests from old regions to new regions.
 #[derive(Debug, Clone, Default)]
 pub struct RemapManifestsRequest {
@@ -1805,6 +1814,9 @@ pub struct RemapManifestsRequest {
     pub validate_only: bool,
     /// All staging peers can apply `RemapStagingBlob` instead of a full region manifest.
     pub use_remap_staging_blob: bool,
+    /// Absent for ordinary remaps and ownership checks. Private splits always
+    /// use full manifests, with `use_remap_staging_blob` set to false.
+    pub split_phase: Option<SplitPhase>,
 }
 
 /// Response to remap manifests from old regions to new regions.
@@ -1812,8 +1824,9 @@ pub struct RemapManifestsRequest {
 pub struct RemapManifestsResponse {
     /// Maps region id to its staging manifest path.
     ///
-    /// These paths are relative paths within the central region's staging blob storage,
-    /// and should be passed to [`ApplyStagingManifestRequest`](RegionRequest::ApplyStagingManifest) to finalize the repartition.
+    /// Paths are relative to the target's staging storage for private splits, and to the
+    /// central region's staging storage otherwise. Pass them to
+    /// [`ApplyStagingManifestRequest`](RegionRequest::ApplyStagingManifest).
     pub manifest_paths: HashMap<RegionId, String>,
 }
 

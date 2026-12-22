@@ -407,6 +407,11 @@ pub struct FileMeta {
     /// restore this capability for untrusted inputs.
     #[serde(default, skip_serializing_if = "is_false")]
     pub preserve_row_sequence: bool,
+    /// A fresh split target inherited the source's sequence domain. Read this
+    /// Parquet file as the source did, without changing its physical owner.
+    /// Absent on ordinary imports, which use a target-local admission barrier.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inherits_source_sequence: bool,
     /// Whether `greptimedb.deduped` in this file's Parquet footer was emitted
     /// by an engine writer that folded row versions. Defaults to `false` so
     /// legacy manifests and checkpoints rewritten across a downgrade fail closed.
@@ -500,6 +505,9 @@ impl Debug for FileMeta {
             )
             .field("partition_expr", &self.partition_expr)
             .field("num_series", &self.num_series);
+        if self.inherits_source_sequence {
+            debug_struct.field("inherits_source_sequence", &self.inherits_source_sequence);
+        }
         if self.dedup_marker_trusted {
             debug_struct.field("dedup_marker_trusted", &self.dedup_marker_trusted);
         }
@@ -689,15 +697,18 @@ impl FileMeta {
         size == Some(self.file_size)
     }
 
-    /// Returns whether this file's row sequences are trusted in the target region.
-    ///
-    /// Foreign files use their target-local sequence barrier; local files require
-    /// the preserve marker because their physical sequences belong to this region.
+    /// Whether to use local row sequences, including the legacy all-zero fallback.
+    pub(crate) fn uses_local_sequence(&self, target_region_id: RegionId) -> bool {
+        self.region_id == target_region_id || self.inherits_source_sequence
+    }
+
+    /// Exact scans require either preserved local sequences or an admission
+    /// barrier that the reader substitutes for every row.
     pub(crate) fn is_effective_target_sequence_trusted(&self, target_region_id: RegionId) -> bool {
-        if self.region_id != target_region_id {
-            self.sequence.is_some()
-        } else {
+        if self.uses_local_sequence(target_region_id) {
             self.preserve_row_sequence
+        } else {
+            self.sequence.is_some()
         }
     }
 
@@ -986,10 +997,7 @@ impl FileHandle {
         self.inner.meta.region_id
     }
 
-    /// Returns whether this file's row sequences are trusted in the target region.
-    ///
-    /// Foreign files use their target-local sequence barrier; local files require
-    /// the preserve marker because their physical sequences belong to this region.
+    /// See [`FileMeta::is_effective_target_sequence_trusted`].
     pub(crate) fn is_effective_target_sequence_trusted(&self, target_region_id: RegionId) -> bool {
         self.meta_ref()
             .is_effective_target_sequence_trusted(target_region_id)

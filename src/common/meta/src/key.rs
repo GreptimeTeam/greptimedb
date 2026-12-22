@@ -1753,6 +1753,35 @@ impl TableMetadataManager {
         new_region_options: &HashMap<String, String>,
         new_region_wal_options: &RegionWalOptions,
     ) -> Result<()> {
+        let (txn, check_route) = self.build_update_table_route_txn(
+            table_id,
+            region_info,
+            current_table_route_value,
+            new_region_routes,
+            new_region_options,
+            new_region_wal_options,
+        )?;
+        let mut response = self.kv_backend.txn(txn).await?;
+        if !response.succeeded {
+            check_route(&mut TxnOpGetResponseSet::from(&mut response.responses))?;
+        }
+        Ok(())
+    }
+
+    /// Builds the route CAS together with its datanode assignments and WAL topic mappings.
+    /// The failure check verifies only the route, not any other transaction merged with it.
+    pub fn build_update_table_route_txn(
+        &self,
+        table_id: TableId,
+        region_info: RegionInfo,
+        current_table_route_value: &DeserializedValueWithBytes<TableRouteValue>,
+        new_region_routes: Vec<RegionRoute>,
+        new_region_options: &HashMap<String, String>,
+        new_region_wal_options: &RegionWalOptions,
+    ) -> Result<(
+        Txn,
+        impl FnOnce(&mut TxnOpGetResponseSet) -> Result<()> + use<>,
+    )> {
         // Updates the datanode table key value pairs.
         let current_region_distribution =
             region_distribution(current_table_route_value.region_routes()?);
@@ -1785,12 +1814,8 @@ impl TableMetadataManager {
             update_topic_region_txn,
         ]);
 
-        let mut r = self.kv_backend.txn(txn).await?;
-
-        // Checks whether metadata was already updated.
-        if !r.succeeded {
-            let mut set = TxnOpGetResponseSet::from(&mut r.responses);
-            let remote_table_route = on_update_table_route_failure(&mut set)?
+        let check_route = move |set: &mut TxnOpGetResponseSet| {
+            let remote_table_route = on_update_table_route_failure(set)?
                 .context(error::UnexpectedSnafu {
                     err_msg: "Reads the empty table route in comparing operation of the updating table route",
                 })?
@@ -1798,9 +1823,9 @@ impl TableMetadataManager {
 
             let op_name = "the updating table route";
             ensure_values!(remote_table_route, new_table_route_value, op_name);
-        }
-
-        Ok(())
+            Ok(())
+        };
+        Ok((txn, check_route))
     }
 
     /// Updates the leader status of the [RegionRoute].

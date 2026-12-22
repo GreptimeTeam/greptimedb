@@ -40,7 +40,7 @@ use partition::expr::{PartitionExpr, col};
 use store_api::mito_engine_options::WRITE_BUFFER_SIZE_KEY;
 use store_api::region_engine::{
     RegionEngine, RegionRole, RemapManifestsRequest, SetRegionRoleStateResponse,
-    SettableRegionRoleState,
+    SettableRegionRoleState, SplitPhase,
 };
 use store_api::region_request::{
     ApplyStagingManifestRequest, EnterStagingRequest, RegionAlterRequest, RegionBulkInsertsRequest,
@@ -438,6 +438,7 @@ async fn test_staging_write_partition_expr_version_with_format(flat_format: bool
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
             use_remap_staging_blob: false,
+            split_phase: None,
             region_id,
             input_regions: vec![region_id],
             region_mapping: [(region_id, vec![region_id])].into_iter().collect(),
@@ -1295,6 +1296,7 @@ async fn test_demotion_before_enter_staging_result_clears_partition_info() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_enter_staging_handles_pending_checkpoint(
     #[case] block_io: Option<(CheckpointTaskBlocker, MockLayer)>,
+    #[values(false, true)] private_split: bool,
 ) {
     let env = TestEnv::new().await;
     let (mut env, blocker) = match block_io {
@@ -1337,6 +1339,103 @@ async fn test_enter_staging_handles_pending_checkpoint(
         before_publish.wait_entered().await;
     }
 
+    if private_split {
+        let left = RegionId::new(1, 2);
+        let right = RegionId::new(1, 3);
+        let request = RemapManifestsRequest {
+            validate_only: false,
+            use_remap_staging_blob: false,
+            split_phase: Some(SplitPhase::Base),
+            region_id,
+            input_regions: vec![region_id],
+            region_mapping: [(region_id, vec![left, right])].into(),
+            new_partition_exprs: [
+                (
+                    left,
+                    float_range_expr("field_0", 0., 50.).as_json_str().unwrap(),
+                ),
+                (
+                    right,
+                    float_range_expr("field_0", 50., 100.)
+                        .as_json_str()
+                        .unwrap(),
+                ),
+            ]
+            .into(),
+        };
+        let stale = std::time::Instant::now();
+        let cloned_engine = engine.clone();
+        let base = request.clone();
+        let prepare = tokio::spawn(async move { cloned_engine.remap_manifests(base).await });
+        if let Some(blocker) = blocker {
+            tokio::time::timeout(Duration::from_secs(5), wait_started.notified())
+                .await
+                .expect("Prepare must drain publication before returning");
+            assert!(!prepare.is_finished());
+            assert_eq!(
+                RegionRoleState::Leader(RegionLeaderState::Writable),
+                region.state()
+            );
+            // A publishing checkpoint must neither fence writes nor pin the manifest lock.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                put_range(&engine, region_id, &schema, (1, 2)).await;
+                flush_region(&engine, region_id, None).await;
+            })
+            .await
+            .expect("A flush was blocked by Prepare");
+            blocker.release();
+        }
+        let result = tokio::time::timeout(Duration::from_secs(5), prepare)
+            .await
+            .expect("Prepare waited on a cancellable checkpoint")
+            .unwrap()
+            .unwrap();
+        assert!(result.manifest_paths.contains_key(&left));
+        assert!(result.manifest_paths.contains_key(&right));
+        before_publish.release();
+        let checkpoint = {
+            let mut manager = region.manifest_ctx.manifest_manager.write().await;
+            manager.wait_for_pending_checkpoint().await;
+            manager.checkpointer().last_checkpoint_version()
+        };
+        region
+            .manifest_ctx
+            .promote_unless_downgrade_started_after(stale, region_id);
+        put_range(&engine, region_id, &schema, (2, 3)).await;
+        flush_region(&engine, region_id, None).await;
+        {
+            let mut manager = region.manifest_ctx.manifest_manager.write().await;
+            manager.wait_for_pending_checkpoint().await;
+            assert_eq!(checkpoint, manager.checkpointer().last_checkpoint_version());
+        }
+
+        // Rollback before EnterStaging: a fresh Leader grant resumes checkpointing.
+        region
+            .manifest_ctx
+            .promote_unless_downgrade_started_after(std::time::Instant::now(), region_id);
+        put_range(&engine, region_id, &schema, (3, 4)).await;
+        flush_region(&engine, region_id, None).await;
+        let mut manager = region.manifest_ctx.manifest_manager.write().await;
+        manager.wait_for_pending_checkpoint().await;
+        assert_eq!(
+            manager.manifest().manifest_version,
+            manager.checkpointer().last_checkpoint_version()
+        );
+        assert!(manager.checkpointer().last_checkpoint_version() > checkpoint);
+        drop(manager);
+        enter_staging(&engine, region_id).await;
+        assert!(
+            engine
+                .remap_manifests(RemapManifestsRequest {
+                    split_phase: Some(SplitPhase::Delta),
+                    ..request
+                })
+                .await
+                .is_err()
+        );
+        return;
+    }
+
     let before = region.manifest_ctx.manifest().await;
     let published = blocker.is_some();
     if let Some(blocker) = blocker {
@@ -1373,6 +1472,7 @@ async fn test_enter_staging_handles_pending_checkpoint(
         .remap_manifests(RemapManifestsRequest {
             validate_only: false,
             use_remap_staging_blob: false,
+            split_phase: None,
             region_id,
             input_regions: vec![region_id],
             region_mapping: [(region_id, vec![region_id])].into_iter().collect(),
@@ -2863,6 +2963,7 @@ async fn test_apply_staging_manifest_revalidates_after_close_during_read() {
             .remap_manifests(RemapManifestsRequest {
                 validate_only: false,
                 use_remap_staging_blob: false,
+                split_phase: None,
                 region_id,
                 input_regions: vec![region_id],
                 region_mapping: [(region_id, vec![region_id])].into_iter().collect(),

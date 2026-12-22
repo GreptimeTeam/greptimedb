@@ -335,7 +335,7 @@ impl RegionOpener {
     }
 
     /// Writes region manifest and creates a new region if it does not exist.
-    /// Opens the region if it already exists.
+    /// Opens the region if it already exists, except for a fresh private split target.
     ///
     /// # Panics
     /// - Panics if `metadata_builder` is not set.
@@ -344,12 +344,13 @@ impl RegionOpener {
         mut self,
         config: &MitoConfig,
         wal: &Wal<S>,
+        private_split: bool,
     ) -> Result<MitoRegionRef> {
         let region_id = self.region_id;
         let region_dir = self.region_dir();
         let metadata = self.build_metadata()?;
         // Only an absent region may be created; an open error must not replace its manifest.
-        match self.maybe_open(config, wal).await? {
+        match self.maybe_open(config, wal, private_split).await? {
             Some(region) => {
                 let recovered = region.metadata();
                 // Checks the schema of the region.
@@ -388,6 +389,13 @@ impl RegionOpener {
             options.sst_format = Some(FormatType::PrimaryKey);
             FormatType::PrimaryKey
         };
+        ensure!(
+            !private_split || sst_format != FormatType::Narthex,
+            error::InvalidRequestSnafu {
+                region_id,
+                reason: "Private split requires a Parquet target",
+            }
+        );
         ensure_json2_uses_flat_format(&metadata, &options)?;
         options.validate_schema(&metadata)?;
         // Validate explicit new-region configuration before creating its manifest.
@@ -511,7 +519,7 @@ impl RegionOpener {
         let region_id = self.region_id;
         let region_dir = self.region_dir();
         let region = self
-            .maybe_open(config, wal)
+            .maybe_open(config, wal, false)
             .await?
             .with_context(|| EmptyRegionDirSnafu {
                 region_id,
@@ -544,6 +552,7 @@ impl RegionOpener {
         &mut self,
         config: &MitoConfig,
         wal: &Wal<S>,
+        private_split: bool,
     ) -> Result<Option<MitoRegionRef>> {
         let now = Instant::now();
         let mut region_options = self.options.as_ref().unwrap().clone();
@@ -568,6 +577,15 @@ impl RegionOpener {
         else {
             return Ok(None);
         };
+
+        // A recovered manifest has no proof of which source or staging session wrote it.
+        ensure!(
+            !private_split,
+            error::InvalidRequestSnafu {
+                region_id: self.region_id,
+                reason: "Cannot resume a private split on an existing manifest",
+            }
+        );
 
         // Backfill `partition_expr` if missing. Use the backfilled metadata in-memory during this open.
         let manifest = manifest_manager.manifest();

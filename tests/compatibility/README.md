@@ -112,6 +112,14 @@ Frozen objects of the object store WAL are checked byte for byte by the format t
 [Region-edit fixtures](manifest/region_edit/) are exercised by mito2's Rust tests.
 They cover ordinary file-edit compatibility and the supported L0/L1 SST levels.
 
+`test_private_split_sequence_domain_compatibility` reads the hand-written
+[private split edit](manifest/region_edit/private-split.json). Region 2 inherits
+region 1's row sequences, but must keep the file from region 0 at its original
+import barrier. The legacy edit has no `inherits_source_sequence` field.
+Upgrade all readers before enabling private splits. Disabling the option does
+not make inherited SSTs readable in the correct order by older binaries.
+The [mailbox fixture](wire/private_split/README.md) covers legacy acknowledgements.
+
 `test_json_path_index_manifest_compatibility` checks legacy whole-column descriptors
 and round-trips the [JSON path index fixture](manifest/json_path_indexes/file-meta.json),
 including built and skipped index kinds on the same path.

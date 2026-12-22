@@ -362,6 +362,9 @@ path entry points, or alter a persisted format (manifest, SST, WAL).
 
 A new `FileMeta` field (`sst/file.rs`) must stay optional and fail closed when
 absent, and needs manifest fixture coverage.
+`inherits_source_sequence` changes the sequence domain, not the SST owner.
+Keep Parquet reads, exact sequence filtering and scan cache keys in sync.
+See `test_private_split_sequence_domain_compatibility` for the legacy default.
 
 Independent Narthex sample and index writers are exported from `access_layer`.
 `MitoEngine::ingest_narthex_group` uses the same ingest path as paired writes.

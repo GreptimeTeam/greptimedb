@@ -556,11 +556,17 @@ impl MetasrvBuilder {
         };
         let procedure_manager_c = procedure_manager.clone();
         let repartition_procedure_factory: RepartitionProcedureFactoryRef = if options.gc.enable {
-            Arc::new(DefaultRepartitionProcedureFactory::new(
-                mailbox.clone(),
-                options.grpc.server_addr.clone(),
-                repartition_gc_requirement_manager.clone(),
-            ))
+            Arc::new(
+                DefaultRepartitionProcedureFactory::new(
+                    mailbox.clone(),
+                    options.grpc.server_addr.clone(),
+                    repartition_gc_requirement_manager.clone(),
+                )
+                .with_private_split(
+                    options.experimental_enable_private_split && !is_remote_wal,
+                    selector_ctx.clone(),
+                ),
+            )
         } else {
             Arc::new(GcDisabledRepartitionProcedureFactory::new(
                 mailbox.clone(),

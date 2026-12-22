@@ -21,7 +21,7 @@ use common_meta::instruction::{
     Instruction, InstructionReply, MetadataCompaction, SyncRegionReply, SyncRegionsReply,
 };
 use common_meta::peer::Peer;
-use common_meta::rpc::router::RegionRoute;
+use common_meta::rpc::router::{RegionRoute, find_leaders};
 use common_procedure::{Context as ProcedureContext, Status};
 use common_telemetry::tracing_context::TracingContext;
 use common_telemetry::{info, warn};
@@ -72,6 +72,30 @@ impl State for SyncRegion {
 
     fn as_any(&self) -> &dyn Any {
         self
+    }
+}
+
+/// Only a hint: never delay cutover or fail the procedure if a peer is unavailable.
+pub(crate) fn request_heartbeats(mailbox: &MailboxRef, server_addr: &str, routes: &[RegionRoute]) {
+    for peer in find_leaders(routes) {
+        let msg = match SyncRegion::message(server_addr, &peer, &Instruction::RequestHeartbeat) {
+            Ok(msg) => msg,
+            Err(err) => {
+                warn!(err; "Failed to encode heartbeat hint");
+                continue;
+            }
+        };
+        let mailbox = mailbox.clone();
+        common_runtime::spawn_global(async move {
+            let channel = Channel::Datanode(peer.id);
+            match tokio::time::timeout(Duration::from_secs(1), mailbox.send_oneway(&channel, msg))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => warn!(err; "Failed to request heartbeat from DN {}", peer.id),
+                Err(_) => warn!("Timed out requesting heartbeat from DN {}", peer.id),
+            }
+        });
     }
 }
 
