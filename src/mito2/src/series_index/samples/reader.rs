@@ -2053,6 +2053,18 @@ impl PrefetchedBlocks {
     }
 }
 
+/// Whether the window covers at least one average sampling interval of a block it cuts.
+/// Regular samples then always fall inside the window.
+fn window_spans_interval(block: &Block, request: &SamplesReadRequest) -> bool {
+    let start = request.start.map_or(block.min, |t| t.max(block.min));
+    let end = request
+        .end
+        .map_or(block.max, |t| t.saturating_sub(1).min(block.max));
+    let covered = i128::from(end) - i128::from(start) + 1;
+    let span = i128::from(block.max) - i128::from(block.min);
+    covered * (i128::from(block.rows) - 1) >= span
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn prefetch_blocks(
     reader: &PartArea,
@@ -2078,10 +2090,12 @@ async fn prefetch_blocks(
         }
         let boundary = request.start.is_some_and(|t| t > block.min)
             || request.end.is_some_and(|t| t <= block.max);
-        // A boundary block keeps the per-block plan for timestamp pruning.
+        // Only a block the window can miss reads its timestamps first, so its other
+        // columns are fetched after pruning.
+        let timestamps_only = boundary && !window_spans_interval(block, request);
         let selected = payload_projection
             .columns(block, boundary || payload_projection.time)
-            .filter(|column| !boundary || column.role == 1);
+            .filter(|column| !timestamps_only || column.role == 1);
         let mut next_size = size.clone();
         let mut block_size = CoalescedReadSize::default();
         let first = ranges.len();
@@ -2103,7 +2117,7 @@ async fn prefetch_blocks(
             break;
         }
         size = next_size;
-        if !boundary {
+        if !timestamps_only {
             plans.push(PrefetchedBlock {
                 index: end,
                 ranges: first..ranges.len(),

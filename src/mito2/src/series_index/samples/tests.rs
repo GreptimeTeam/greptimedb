@@ -1868,7 +1868,10 @@ async fn overlaps_selected_sample_reads(#[case] ipc_pages: bool) {
         }))
         .build()
         .unwrap();
-    let reader = format.reader(store.layer(layer), handle).await.unwrap();
+    let reader = format
+        .reader(store.clone().layer(layer), handle)
+        .await
+        .unwrap();
     let stream = reader.read(request).unwrap();
     let batches = tokio::time::timeout(Duration::from_secs(5), stream.try_collect::<Vec<_>>())
         .await
@@ -3136,14 +3139,14 @@ async fn boundary_blocks_fetch_remaining_columns_only_for_selected_rows() {
     assert_eq!(input[1..5], collect_rows(&batches));
     assert_eq!(2, creations.load(Ordering::Relaxed));
     let reads = reads.take();
-    // Both boundary blocks read timestamps before fetching remaining columns.
-    assert_eq!(10, reads.len());
-    assert_eq!(
-        Some(&timestamp_read),
-        reads
-            .iter()
-            .find(|(_, range)| range.offset() == HEADER_SIZE)
-    );
+    // The window surely holds samples of both boundary blocks, so each payload is fetched whole
+    // instead of probing its timestamps first.
+    assert_eq!(8, reads.len());
+    let payload = reads
+        .iter()
+        .find(|(_, range)| range.offset() == HEADER_SIZE)
+        .unwrap();
+    assert!(payload.1.size() > timestamp_read.1.size());
 }
 
 #[tokio::test]
@@ -3210,6 +3213,45 @@ async fn projected_prefetch_merges_across_values_only_for_full_scans() {
     ] {
         let size = first_read_size(req, series, points).await;
         assert_eq!(size > selective_size, coalesced);
+    }
+}
+
+#[tokio::test]
+async fn blocks_cut_by_the_window_share_reads_unless_it_can_miss_their_samples() {
+    let store = store();
+    let m = metadata();
+    let format = ColumnarSamplesFormat::default();
+    let regular = (0..100)
+        .flat_map(|id| (0..20).map(move |i| (1, id, i * 10, 1, 1, Some(id))))
+        .collect::<Vec<_>>();
+    // The window falls in the gap between the two samples of each series.
+    let sparse = (0..100)
+        .flat_map(|id| [0, 190].map(|ts| (1, id, ts, 1, 1, Some(id))))
+        .collect::<Vec<_>>();
+    let mut window = full_request();
+    window.start = Some(50);
+    window.end = Some(100);
+    for (input, max_reads, max_bytes) in [(regular, 4, u64::MAX), (sparse, 4, 8192)] {
+        let handle = build(&format, &store, m.clone(), &[batch(&m, &input, true)]).await;
+        let (recorded, reads, _) = record_sample_io(store.clone());
+        let reader = format.reader(recorded, handle).await.unwrap();
+        reads.clear();
+        let output = reader
+            .read(window.clone())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let expected = input
+            .iter()
+            .filter(|row| (50..100).contains(&row.2))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(expected, collect_rows(&output));
+        let reads = reads.take();
+        let bytes = reads.iter().map(|(_, r)| r.size().unwrap()).sum::<u64>();
+        assert!(reads.len() <= max_reads, "{} reads", reads.len());
+        assert!(bytes <= max_bytes, "{bytes} bytes");
     }
 }
 
