@@ -87,7 +87,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             sequence: 0,
             min_sequence: 0,
             timestamp_index: ts_index,
-            partition_charges: None,
             raw_data: Some(request.raw_data),
         };
 

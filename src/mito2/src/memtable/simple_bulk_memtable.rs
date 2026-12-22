@@ -727,7 +727,6 @@ mod tests {
             min_timestamp: 1,
             max_timestamp: 2,
             timestamp_index: 0,
-            partition_charges: None,
             raw_data: None,
         };
         memtable.write_bulk(part).unwrap();
@@ -914,7 +913,6 @@ mod tests {
                 sequence: 0,
                 min_sequence: 0,
                 timestamp_index: 1,
-                partition_charges: None,
                 raw_data: None,
             })
             .unwrap();
@@ -928,7 +926,6 @@ mod tests {
                 sequence: 1,
                 min_sequence: 1,
                 timestamp_index: 1,
-                partition_charges: None,
                 raw_data: None,
             })
             .unwrap();

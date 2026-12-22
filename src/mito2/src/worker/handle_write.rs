@@ -1394,7 +1394,6 @@ pub(crate) mod tests {
             sequence: 0,
             min_sequence: 0,
             timestamp_index: 1,
-            partition_charges: None,
             raw_data: None,
         }
     }

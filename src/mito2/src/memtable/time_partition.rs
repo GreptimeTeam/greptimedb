@@ -38,7 +38,7 @@ use store_api::metadata::RegionMetadataRef;
 use crate::error;
 use crate::error::{InvalidRequestSnafu, Result};
 use crate::memtable::bulk::part::{BulkPart, BulkPartConverter};
-use crate::memtable::{KeyValues, MemtableBuilderRef, MemtableId, MemtableMemory, MemtableRef};
+use crate::memtable::{KeyValues, MemtableBuilderRef, MemtableId, MemtableRef};
 use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
 
 /// Initial time window if not specified.
@@ -193,7 +193,6 @@ pub fn filter_record_batch(part: &BulkPart, min: i64, max: i64) -> Result<Option
         sequence: part.sequence,
         min_sequence: part.min_sequence,
         timestamp_index: part.timestamp_index,
-        partition_charges: part.partition_charges.clone(),
         raw_data: None,
     }))
 }
@@ -316,7 +315,7 @@ impl TimePartitions {
     }
 
     /// Writes a bulk part without converting.
-    fn write_bulk_inner(&self, mut part: BulkPart) -> Result<()> {
+    fn write_bulk_inner(&self, part: BulkPart) -> Result<()> {
         let time_type = self
             .metadata
             .time_index_column()
@@ -339,9 +338,6 @@ impl TimePartitions {
             return matching_parts[0].write_record_batch(part);
         }
 
-        if matching_parts.len() + missing_parts.len() > 1 {
-            part.partition_charges = Some(Default::default());
-        }
         for matching in matching_parts {
             matching.write_record_batch_partial(&part)?
         }
@@ -505,7 +501,11 @@ impl TimePartitions {
     /// Returns memory usage.
     pub(crate) fn memory_usage(&self) -> usize {
         let inner = self.inner.lock().unwrap();
-        MemtableMemory::sum(inner.parts.iter().map(|part| &part.memtable))
+        inner
+            .parts
+            .iter()
+            .map(|part| part.memtable.stats().estimated_bytes)
+            .sum()
     }
 
     /// Returns the estimated bytes of the rows once decoded.
@@ -1280,7 +1280,6 @@ mod tests {
             sequence,
             min_sequence: sequence,
             timestamp_index: 0,
-            partition_charges: None,
             raw_data: None,
         }
     }
@@ -1420,7 +1419,6 @@ mod tests {
             sequence: 0,
             min_sequence: 0,
             timestamp_index: 0,
-            partition_charges: None,
             raw_data: None,
         };
 

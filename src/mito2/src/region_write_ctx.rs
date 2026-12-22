@@ -1180,7 +1180,6 @@ mod tests {
             sequence: 0,
             min_sequence: 0,
             timestamp_index: 0,
-            partition_charges: None,
             raw_data: None,
         }
     }
@@ -1561,7 +1560,6 @@ mod tests {
                 sequence: 0,
                 min_sequence: 0,
                 timestamp_index: 2,
-                partition_charges: None,
                 raw_data: None,
             };
             assert!(ctx.push_bulk(tx, part, None, false));

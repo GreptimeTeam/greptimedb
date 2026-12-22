@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub use bulk::part::EncodedBulkPart;
@@ -524,11 +524,6 @@ pub trait Memtable: Send + Sync + fmt::Debug {
     /// Returns the [MemtableStats] info of Memtable.
     fn stats(&self) -> MemtableStats;
 
-    /// Adds the current parts to a memory snapshot shared by the partitions being counted.
-    fn accumulate_memory(&self, usage: &mut MemtableMemory) {
-        usage.bytes += self.stats().estimated_bytes;
-    }
-
     /// Returns a conservative row-sequence lower bound without computing full statistics.
     /// Returns zero when write statistics are unavailable. Callers must ignore
     /// empty memtables when using this bound to constrain compaction.
@@ -645,7 +640,6 @@ impl AllocTracker {
         MemoryCharge {
             tracker: self.clone(),
             bytes,
-            shared: Vec::new(),
         }
     }
 
@@ -697,38 +691,11 @@ impl Drop for AllocTracker {
 pub(crate) struct MemoryCharge {
     tracker: Arc<AllocTracker>,
     bytes: usize,
-    // Allocation address and its charge, held until the last fragment or reader drops.
-    shared: Vec<(usize, Arc<MemoryCharge>)>,
 }
 
-/// Memory retained by a set of current memtables. Reader-only parts stay charged to the
-/// write buffer but do not contribute to the region's flush decision.
-#[derive(Default)]
-pub struct MemtableMemory {
-    bytes: usize,
-    // Keep identities stable across partition locks without extending the charge lifetime.
-    seen: HashMap<usize, Weak<MemoryCharge>>,
-}
-
-impl MemtableMemory {
-    fn sum<'a>(tables: impl Iterator<Item = &'a MemtableRef>) -> usize {
-        let mut usage = Self::default();
-        for table in tables {
-            table.accumulate_memory(&mut usage);
-        }
-        usage.bytes
-    }
-
-    fn add(&mut self, charge: &MemoryCharge) {
-        self.bytes += charge.bytes;
-        for (_, shared) in &charge.shared {
-            self.seen
-                .entry(Arc::as_ptr(shared).addr())
-                .or_insert_with(|| {
-                    self.bytes += shared.bytes;
-                    Arc::downgrade(shared)
-                });
-        }
+impl MemoryCharge {
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
     }
 }
 

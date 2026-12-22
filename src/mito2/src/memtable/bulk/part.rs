@@ -31,16 +31,16 @@ use datafusion_common::pruning::PruningStatistics;
 use datafusion_expr::utils::expr_to_columns;
 use datatypes::arrow;
 use datatypes::arrow::array::{
-    Array, ArrayData, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, MAX_INLINE_VIEW_LEN,
-    StringDictionaryBuilder, TimestampMicrosecondArray, TimestampMillisecondArray,
-    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt32Array, UInt64Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, StringDictionaryBuilder,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray, UInt8Array, UInt32Array, UInt64Array,
 };
 use datatypes::arrow::compute::{SortColumn, SortOptions, concat_batches};
 use datatypes::arrow::datatypes::{
     DataType as ArrowDataType, Field, Schema, SchemaRef, TimeUnit, UInt32Type,
 };
 use datatypes::data_type::DataType;
-use datatypes::extension::json::{align_schema_with_json_array, is_json2_extension_type};
+use datatypes::extension::json::align_schema_with_json_array;
 use datatypes::prelude::{MutableVector, Vector};
 use datatypes::value::ValueRef;
 use datatypes::vectors::Helper;
@@ -65,7 +65,6 @@ use crate::error::{
     EncodeMemtableSnafu, EncodeSnafu, InvalidMetadataSnafu, InvalidRequestSnafu,
     NewRecordBatchSnafu, Result,
 };
-use crate::memtable::bulk::PartitionCharges;
 use crate::memtable::bulk::context::{BulkIterContext, BulkIterContextRef};
 use crate::memtable::bulk::part_reader::{BatchSource, BulkPartBatchIter, ParquetBulkPartIter};
 use crate::memtable::time_series::{ValueBuilder, Values};
@@ -99,8 +98,6 @@ pub struct BulkPart {
     /// their parent part rather than recomputing an exact minimum.
     pub min_sequence: SequenceNumber,
     pub timestamp_index: usize,
-    /// Shared only while installing fragments of one write across time partitions.
-    pub partition_charges: Option<PartitionCharges>,
     pub raw_data: Option<ArrowIpc>,
 }
 
@@ -124,7 +121,6 @@ impl TryFrom<BulkWalEntry> for BulkPart {
                     // Row mutations reconstruct their bounds through BulkPartConverter.
                     min_sequence: value.sequence,
                     timestamp_index: value.timestamp_index as usize,
-                    partition_charges: None,
                     raw_data: Some(ipc),
                 })
             }
@@ -182,10 +178,6 @@ impl BulkPart {
         record_batch_estimated_size(&self.batch)
     }
 
-    pub(super) fn decoded_size(&self) -> usize {
-        batch_decoded_size(&self.batch)
-    }
-
     /// Returns the estimated series count in this BulkPart.
     /// This is calculated from the dictionary values count of the PrimaryKeyArray.
     pub fn estimated_series_count(&self) -> usize {
@@ -206,7 +198,7 @@ impl BulkPart {
 
         MemtableStats {
             estimated_bytes: self.estimated_size(),
-            decoded_bytes: Some(self.decoded_size()),
+            decoded_bytes: None,
             time_range: Some((min_ts, max_ts)),
             num_rows: self.num_rows(),
             num_ranges: 1,
@@ -477,7 +469,7 @@ impl UnorderedPart {
         self.total_rows >= self.compact_threshold
     }
 
-    /// Returns the sum of the retained size estimates used for sealing buffered parts.
+    /// Returns the total estimated uncompressed bytes across all parts.
     pub(crate) fn estimated_bytes(&self) -> usize {
         self.total_bytes
     }
@@ -489,13 +481,8 @@ impl UnorderedPart {
 
     /// Adds a BulkPart to this unordered collection.
     pub fn push(&mut self, part: BulkPart) {
-        let size = part.estimated_size();
-        self.push_with_size(part, size);
-    }
-
-    pub(super) fn push_with_size(&mut self, part: BulkPart, size: usize) {
         self.total_rows += part.num_rows();
-        self.total_bytes = self.total_bytes.saturating_add(size);
+        self.total_bytes = self.total_bytes.saturating_add(part.estimated_size());
         self.min_timestamp = self.min_timestamp.min(part.min_timestamp);
         self.max_timestamp = self.max_timestamp.max(part.max_timestamp);
         self.max_sequence = self.max_sequence.max(part.sequence);
@@ -525,11 +512,11 @@ impl UnorderedPart {
 
     /// Merges the parts pushed since the last merge into one sorted part.
     ///
-    /// Returns the number of parts replaced and the new part.
+    /// Returns the number of parts replaced and the estimated size of the new part.
     pub(crate) fn coalesce_pending(
         &mut self,
         metadata: &RegionMetadataRef,
-    ) -> Result<(usize, &BulkPart)> {
+    ) -> Result<(usize, usize)> {
         debug_assert!(self.should_coalesce());
         let pending = &self.parts[self.num_coalesced..];
         let batch = concat_and_sort_parts(pending, metadata)?;
@@ -540,7 +527,6 @@ impl UnorderedPart {
             sequence: pending.iter().map(|x| x.sequence).max().unwrap(),
             min_sequence: pending.iter().map(|x| x.min_sequence).min().unwrap(),
             timestamp_index: pending[0].timestamp_index,
-            partition_charges: None,
             raw_data: None,
         };
         let replaced = pending.len();
@@ -551,7 +537,7 @@ impl UnorderedPart {
         self.parts.push(part);
         self.num_coalesced += 1;
         self.total_bytes = self.total_bytes.saturating_sub(replaced_bytes) + size;
-        Ok((replaced, &self.parts[self.num_coalesced - 1]))
+        Ok((replaced, size))
     }
 
     /// Concatenates and sorts all parts into a single RecordBatch.
@@ -579,7 +565,6 @@ impl UnorderedPart {
             sequence: self.max_sequence,
             min_sequence: self.min_sequence,
             timestamp_index,
-            partition_charges: None,
             raw_data: None,
         }))
     }
@@ -633,138 +618,13 @@ fn concat_and_sort_parts(parts: &[BulkPart], metadata: &RegionMetadataRef) -> Re
     sort_primary_key_record_batch(&concatenated)
 }
 
-/// Estimates retained memory, counting each shared view allocation once.
+/// More accurate estimation of the size of a record batch.
 pub fn record_batch_estimated_size(batch: &RecordBatch) -> usize {
-    batches_estimated_size(std::slice::from_ref(batch))
-}
-
-fn batches_estimated_size(batches: &[RecordBatch]) -> usize {
-    let (private, buffers) = batch_memory(batches);
-    private + buffers.values().sum::<usize>()
-}
-
-// A filtered view can retain a whole IPC buffer. Size reads by the selected values,
-// counting repeated references once per row and inline bytes only in the descriptor.
-fn batch_decoded_size(batch: &RecordBatch) -> usize {
     batch
         .columns()
         .iter()
-        .map(|column| decoded_size(&column.to_data()))
-        .sum()
-}
-
-fn decoded_size(data: &ArrayData) -> usize {
-    let validity = data.nulls().map_or(0, |_| data.len().div_ceil(8));
-    match data.data_type() {
-        ArrowDataType::Utf8View | ArrowDataType::BinaryView => {
-            let payload = data.buffer::<u128>(0)[..data.len()]
-                .iter()
-                .enumerate()
-                .filter(|(i, view)| **view as u32 > MAX_INLINE_VIEW_LEN && data.is_valid(*i))
-                .map(|(_, view)| *view as u32 as usize)
-                .sum::<usize>();
-            validity + 16 * data.len() + payload
-        }
-        ArrowDataType::Struct(_) => {
-            validity + data.child_data().iter().map(decoded_size).sum::<usize>()
-        }
-        ArrowDataType::List(_) | ArrowDataType::Map(_, _) => {
-            // Slicing a list leaves its child array unsliced.
-            let offsets = data.buffer::<i32>(0);
-            let start = offsets[0] as usize;
-            let len = offsets[data.len()] as usize - start;
-            validity + 4 * (data.len() + 1) + decoded_size(&data.child_data()[0].slice(start, len))
-        }
-        _ => data.get_slice_memory_size().unwrap_or(0),
-    }
-}
-
-// Return the backing allocations separately so partitioned writes can share their charges.
-pub(super) fn batch_memory(batches: &[RecordBatch]) -> (usize, HashMap<usize, usize>) {
-    let columns = batches
-        .iter()
-        .flat_map(|batch| batch.columns())
-        .map(|c| c.to_data())
-        .collect::<Vec<_>>();
-    let mut seen = HashMap::new();
-    let untracked = columns
-        .iter()
-        .map(|data| collect_view_buffers(data, &mut seen))
-        .sum::<usize>();
-    let private = untracked
-        + columns
-            .iter()
-            .map(|data| {
-                let size = data.get_slice_memory_size().unwrap_or(0);
-                if seen.is_empty() {
-                    size
-                } else {
-                    size.saturating_sub(shared_slice_size(data, &seen))
-                }
-            })
-            .sum::<usize>();
-    (private, seen)
-}
-
-// IPC can put descriptors, validity bitmaps and sibling columns in the same allocation
-// as a view payload. Exclude the slice bytes already charged to that allocation.
-fn shared_slice_size(data: &ArrayData, seen: &HashMap<usize, usize>) -> usize {
-    let shared =
-        |buffer: &arrow::buffer::Buffer| seen.contains_key(&buffer.data_ptr().addr().get());
-    let bitmap = if data.nulls().is_some() {
-        data.len().div_ceil(8)
-    } else {
-        0
-    };
-    let validity = if data.nulls().is_some_and(|n| shared(n.buffer())) {
-        bitmap
-    } else {
-        0
-    };
-    let buffers = data.buffers();
-    let own = match data.data_type() {
-        ArrowDataType::BinaryView | ArrowDataType::Utf8View if shared(&buffers[0]) => {
-            data.len() * 16
-        }
-        ArrowDataType::List(_) | ArrowDataType::Map(_, _) if shared(&buffers[0]) => {
-            (data.len() + 1) * 4
-        }
-        _ if data.child_data().is_empty() && !buffers.is_empty() && buffers.iter().all(shared) => {
-            data.get_slice_memory_size()
-                .unwrap_or(0)
-                .saturating_sub(bitmap)
-        }
-        _ => 0,
-    };
-    validity
-        + own
-        + data
-            .child_data()
-            .iter()
-            .map(|child| shared_slice_size(child, seen))
-            .sum::<usize>()
-}
-
-// Arrow omits view payloads from the slice size. For foreign buffers with unknown
-// allocation capacity, count the visible length in each fragment.
-fn collect_view_buffers(data: &ArrayData, seen: &mut HashMap<usize, usize>) -> usize {
-    if matches!(
-        data.data_type(),
-        ArrowDataType::BinaryView | ArrowDataType::Utf8View
-    ) {
-        let mut untracked = 0;
-        for buffer in data.buffers().iter().skip(1) {
-            if buffer.capacity() == 0 {
-                untracked += buffer.len();
-            } else {
-                seen.insert(buffer.data_ptr().addr().get(), buffer.capacity());
-            }
-        }
-        return untracked;
-    }
-    data.child_data()
-        .iter()
-        .map(|child| collect_view_buffers(child, seen))
+        // If can not get slice memory size, assume 0 here.
+        .map(|c| c.to_data().get_slice_memory_size().unwrap_or(0))
         .sum()
 }
 
@@ -991,7 +851,7 @@ impl BulkPartConverter {
         // metadata, which is static. So here we have to align the schema.
         let schema = align_schema_with_json_array(self.schema, &columns);
         let batch = RecordBatch::try_new(schema, columns).context(NewRecordBatchSnafu)?;
-
+        // Sorts the record batch.
         let batch = sort_primary_key_record_batch(&batch)?;
 
         Ok(BulkPart {
@@ -1001,7 +861,6 @@ impl BulkPartConverter {
             sequence: self.max_sequence,
             min_sequence: self.min_sequence,
             timestamp_index,
-            partition_charges: None,
             raw_data: None,
         })
     }
@@ -1422,12 +1281,12 @@ pub fn convert_bulk_part(
             .fields()
             .iter()
             .map(|field| {
-                if !is_json2_extension_type(field) {
+                if !datatypes::extension::json::is_json2_extension_type(field) {
                     return field.clone();
                 }
                 let source = input_schema.field(column_indices[field.name().as_str()]);
                 let mut metadata = field.metadata().clone();
-                if is_json2_extension_type(source) {
+                if datatypes::extension::json::is_json2_extension_type(source) {
                     for key in [
                         arrow_schema::extension::EXTENSION_TYPE_NAME_KEY,
                         arrow_schema::extension::EXTENSION_TYPE_METADATA_KEY,
@@ -1453,6 +1312,8 @@ pub fn convert_bulk_part(
         schema
     };
     let batch = RecordBatch::try_new(schema, output_columns).context(NewRecordBatchSnafu)?;
+
+    // Sorts the batch by (primary_key, timestamp, sequence desc)
     let sorted_batch = sort_primary_key_record_batch(&batch)?;
 
     Ok(Some(BulkPart {
@@ -1462,7 +1323,6 @@ pub fn convert_bulk_part(
         sequence: part.sequence,
         min_sequence: part.sequence,
         timestamp_index: new_timestamp_index,
-        partition_charges: None,
         raw_data: None,
     }))
 }
@@ -1813,7 +1673,7 @@ impl BulkPartEncoder {
                 if batch.num_rows() == 0 {
                     continue;
                 }
-                metrics.raw_size += batch_decoded_size(&batch);
+                metrics.raw_size += record_batch_estimated_size(&batch);
                 var_len_bytes += var_len_value_bytes(&batch);
                 let start = Instant::now();
                 total_rows += part.push_memory(&batch)?;
@@ -1875,7 +1735,7 @@ impl BulkPartEncoder {
             series_estimator.update_flat(&batch);
             var_len_bytes += var_len_value_bytes(&batch);
             row_group_value_bytes.update(&batch);
-            metrics.raw_size += batch_decoded_size(&batch);
+            metrics.raw_size += record_batch_estimated_size(&batch);
             let write_start = Instant::now();
             writer.write(&batch).context(EncodeMemtableSnafu)?;
             metrics.write_cost += write_start.elapsed();
@@ -2180,7 +2040,7 @@ pub(crate) fn should_prune_bulk_part(
 #[derive(Debug, Clone)]
 pub struct MultiBulkPart {
     /// Ordered record batches. SmallVec optimized for up to 4 batches inline.
-    pub(super) batches: SmallVec<[RecordBatch; 4]>,
+    batches: SmallVec<[RecordBatch; 4]>,
     /// Total rows across all batches.
     total_rows: usize,
     /// Max timestamp in part.
@@ -2349,11 +2209,7 @@ impl MultiBulkPart {
 
     /// Returns the estimated memory size of all batches.
     pub(crate) fn estimated_size(&self) -> usize {
-        batches_estimated_size(&self.batches)
-    }
-
-    pub(super) fn decoded_size(&self) -> usize {
-        self.batches.iter().map(batch_decoded_size).sum()
+        self.batches.iter().map(record_batch_estimated_size).sum()
     }
 
     /// Reads data from this part with the given context and filters.
@@ -2422,7 +2278,7 @@ impl MultiBulkPart {
 
         MemtableStats {
             estimated_bytes: self.estimated_size(),
-            decoded_bytes: Some(self.decoded_size()),
+            decoded_bytes: None,
             time_range: Some((min_ts, max_ts)),
             num_rows: self.num_rows(),
             num_ranges: 1,
@@ -2492,11 +2348,9 @@ mod tests {
     use api::v1::{Row, WriteHint};
     use datafusion_common::ScalarValue;
     use datatypes::arrow::array::{
-        BinaryArray, BinaryViewBuilder, DictionaryArray, Float64Array, ListBuilder,
-        StringViewBuilder, TimestampMillisecondArray,
+        BinaryArray, DictionaryArray, Float64Array, TimestampMillisecondArray,
     };
     use datatypes::arrow::datatypes::UInt32Type;
-    use datatypes::arrow::ipc::{reader::StreamReader, writer::StreamWriter};
     use datatypes::prelude::{ConcreteDataType, Value};
     use mito_codec::row_converter::build_primary_key_codec;
     use rand::rngs::StdRng;
@@ -2566,7 +2420,6 @@ mod tests {
             sequence: 1,
             min_sequence: 1,
             timestamp_index: 0,
-            partition_charges: None,
             raw_data: None,
         };
 
@@ -2712,78 +2565,6 @@ mod tests {
     }
 
     #[test]
-    fn test_view_buffer_size_accounts_for_unused_capacity() -> Result<()> {
-        let mut bytes = Vec::with_capacity(4096);
-        bytes.extend_from_slice(b"longer than twelve bytes");
-        let mut builder = BinaryViewBuilder::new();
-        let buffer = arrow::buffer::Buffer::from(bytes);
-        let block = builder.append_block(buffer.clone());
-        builder.append_block(buffer);
-        builder
-            .try_append_view(block, 0, 24)
-            .context(ComputeArrowSnafu)?;
-        let array = builder.finish();
-        let mut buffers = HashMap::new();
-        assert_eq!(collect_view_buffers(&array.to_data(), &mut buffers), 0);
-        assert_eq!(buffers.values().sum::<usize>(), 4096);
-        Ok(())
-    }
-
-    #[test]
-    fn test_decoded_size_of_sliced_view_list() {
-        let mut lists = ListBuilder::new(StringViewBuilder::new());
-        lists.values().append_value("x".repeat(64 * 1024));
-        lists.append(true);
-        lists.values().append_value("inline");
-        lists.values().append_value("y".repeat(13));
-        lists.append(true);
-        let selected = lists.finish().slice(1, 1);
-        // Two list offsets, two descriptors, and only the non-inline payload.
-        assert_eq!(decoded_size(&selected.to_data()), 8 + 32 + 13);
-    }
-
-    #[test]
-    fn test_ipc_view_allocation_counted_once() -> std::result::Result<(), Box<dyn std::error::Error>>
-    {
-        let mut builder = BinaryViewBuilder::new();
-        let block = builder.append_block(arrow::buffer::Buffer::from(vec![1u8; 1024]));
-        builder.append_null();
-        for _ in 1..1000 {
-            builder.try_append_view(block, 0, 1024)?;
-        }
-        let batch = RecordBatch::try_from_iter([
-            ("payload", Arc::new(builder.finish()) as ArrayRef),
-            (
-                "id",
-                Arc::new(UInt32Array::from_iter_values(0..1000)) as ArrayRef,
-            ),
-        ])?;
-        let mut writer = StreamWriter::try_new(Vec::new(), &batch.schema())?;
-        writer.write(&batch)?;
-        let bytes = writer.into_inner()?;
-        let decoded = StreamReader::try_new(bytes.as_slice(), None)?
-            .next()
-            .ok_or("missing batch")??;
-        let data = decoded.column(0).to_data();
-        // One null, 999 references to the same payload, and a sibling UInt32 column.
-        assert_eq!(
-            batch_decoded_size(&decoded),
-            1000 * (16 + 4) + 125 + 999 * 1024
-        );
-        assert_eq!(batch_decoded_size(&decoded.slice(1, 1)), 16 + 4 + 1024);
-        assert_eq!(
-            batches_estimated_size(&[decoded.slice(0, 1), decoded.slice(1, 999)]),
-            record_batch_estimated_size(&decoded)
-        );
-        assert_eq!(data.buffers()[0].data_ptr(), data.buffers()[1].data_ptr());
-        assert_eq!(
-            record_batch_estimated_size(&decoded),
-            data.buffers()[1].capacity()
-        );
-        Ok(())
-    }
-
-    #[test]
     fn test_unordered_part_tracks_estimated_bytes() {
         let mut part = UnorderedPart::new();
         let bulk_part = BulkPart {
@@ -2793,7 +2574,6 @@ mod tests {
             sequence: 0,
             min_sequence: 0,
             timestamp_index: 0,
-            partition_charges: None,
             raw_data: None,
         };
         let estimated_size = bulk_part.estimated_size();
@@ -3603,7 +3383,6 @@ mod tests {
             sequence: 0,
             min_sequence: 0,
             timestamp_index: 0,
-            partition_charges: None,
             raw_data: None,
         };
 
@@ -3650,7 +3429,6 @@ mod tests {
             sequence: 5,
             min_sequence: 5,
             timestamp_index: 4,
-            partition_charges: None,
             raw_data: None,
         };
 
@@ -3745,7 +3523,6 @@ mod tests {
             sequence: 3,
             min_sequence: 3,
             timestamp_index: 4,
-            partition_charges: None,
             raw_data: None,
         };
 
@@ -3846,7 +3623,6 @@ mod tests {
             sequence: 7,
             min_sequence: 7,
             timestamp_index: 3,
-            partition_charges: None,
             raw_data: None,
         };
 
@@ -4075,7 +3851,6 @@ mod tests {
             sequence: 10,
             min_sequence: 10,
             timestamp_index: 4,
-            partition_charges: None,
             raw_data: None,
         };
 
@@ -4319,7 +4094,6 @@ mod tests {
             sequence: 5,
             min_sequence: 5,
             timestamp_index: 3,
-            partition_charges: None,
             raw_data: Some(ArrowIpc {
                 schema: schema_bytes,
                 data_header: flight_data.data_header,
@@ -4388,7 +4162,6 @@ mod tests {
             sequence: 2,
             min_sequence: 1,
             timestamp_index: 0,
-            partition_charges: None,
             raw_data: None,
         };
 
