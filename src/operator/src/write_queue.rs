@@ -75,18 +75,9 @@
 //!
 //! # Admission
 //!
-//! Admission accepts a record and reserves its charges under the admission
-//! state lock. Acceptance does not insert the record into a queue store,
-//! establish FIFO order, make it replay-eligible or mean the write is enqueued
-//! or completed; a later queue-store owner performs those steps. Charge
-//! ownership and the drop fallback are documented on
-//! [`AdmittedRecord`](admission::AdmittedRecord).
-//!
-//! Transitioning `Open -> Draining` closes the admission gate for later
-//! records. Records admitted before the transition may still be held by their
-//! callers awaiting handoff to later layers, and the admission layer does not
-//! insert records into a queue store, drain them in FIFO order or drain a
-//! background worker during shutdown.
+//! [`admission::Admission`] defines the admission gate and lifecycle
+//! transitions. Accepted-record ownership and settlement are documented on
+//! [`admission::AdmittedRecord`].
 //!
 //! # Memory accounting
 //!

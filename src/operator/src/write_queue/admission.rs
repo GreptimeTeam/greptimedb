@@ -268,14 +268,17 @@ impl Reservation {
 struct AdmissionInner {
     state: Mutex<AdmissionState>,
     budget: MemoryBudget,
-    /// Test-only hook called inside the state-lock critical section before
+    /// Test-only hook called inside the state-lock critical section after
     /// the entry id is committed.
     #[cfg(test)]
-    admit_hook: Option<Box<dyn Fn() + Send + Sync>>,
+    admit_hook: Option<AdmissionHook>,
     /// Test-only hook called before `transition` acquires the state lock.
     #[cfg(test)]
     transition_hook: Option<TransitionHook>,
 }
+
+#[cfg(test)]
+type AdmissionHook = Box<dyn Fn(Option<EntryId>) + Send + Sync>;
 
 #[cfg(test)]
 type TransitionHook = Box<dyn Fn(&Mutex<AdmissionState>) + Send + Sync>;
@@ -318,7 +321,7 @@ impl Admission {
     #[cfg(test)]
     fn with_hooks(
         budget: MemoryBudget,
-        admit_hook: impl Fn() + Send + Sync + 'static,
+        admit_hook: impl Fn(Option<EntryId>) + Send + Sync + 'static,
         transition_hook: impl Fn(&Mutex<AdmissionState>) + Send + Sync + 'static,
     ) -> Self {
         Self {
@@ -454,7 +457,7 @@ impl Admission {
 
         #[cfg(test)]
         if let Some(hook) = &self.inner.admit_hook {
-            hook();
+            hook(state.next_entry_id);
         }
 
         Ok(AdmittedRecord {
@@ -907,7 +910,7 @@ mod tests {
     #[test]
     fn test_admit_is_serialized_with_transition_to_draining() {
         let budget = MemoryBudget::new(u64::MAX, 10);
-        let (admit_entered_tx, admit_entered_rx) = mpsc::channel();
+        let (admit_paused_entry_id_tx, admit_paused_entry_id_rx) = mpsc::channel();
         let (release_admit_tx, release_admit_rx) = mpsc::channel();
         let (transition_probe_tx, transition_probe_rx) = mpsc::channel();
         let release_admit_rx = Mutex::new(release_admit_rx);
@@ -915,8 +918,8 @@ mod tests {
 
         let admission = Admission::with_hooks(
             budget.clone(),
-            move || {
-                admit_entered_tx.send(()).unwrap();
+            move |paused_entry_id: Option<EntryId>| {
+                admit_paused_entry_id_tx.send(paused_entry_id).unwrap();
                 release_admit_rx.lock().recv().unwrap();
             },
             move |state: &Mutex<AdmissionState>| {
@@ -929,9 +932,11 @@ mod tests {
             let admission = admission.clone();
             thread::spawn(move || admission.admit(record(10)))
         };
-        admit_entered_rx.recv().unwrap();
-        // Admission is paused inside its state-lock critical section, after
-        // validation, reservation, ownership transfer and the entry-id commit.
+        // The admission hook runs inside the state-lock critical section,
+        // after validation, reservation, ownership transfer and the entry-id
+        // commit. It reports the committed next entry id while admission is
+        // paused, then blocks until the main thread releases it.
+        let paused_entry_id = admit_paused_entry_id_rx.recv().unwrap();
         let paused_bytes = budget.retained_bytes();
         let paused_records = budget.retained_records();
 
@@ -940,13 +945,18 @@ mod tests {
             thread::spawn(move || admission.transition(QueueState::Draining))
         };
         // The probe runs before `transition` acquires the state lock. In the
-        // serialized implementation it observes the admission's lock held;
-        // only after that probe do we let admission finish.
+        // serialized implementation it observes the admission's lock held.
         let lock_was_held = transition_probe_rx.recv().unwrap();
+        // Release admission and reap both threads before asserting, so a
+        // failed assertion cannot leave a thread blocked on the hook.
         release_admit_tx.send(()).unwrap();
-
         let admit_result = admitter.join().unwrap();
         let transition_result = transitioner.join().unwrap();
+
+        // The hook observed the entry-id commit while admission still held
+        // the state lock; transition could not acquire that lock while
+        // admission was paused.
+        assert_eq!(paused_entry_id, Some(1));
         assert!(
             lock_was_held,
             "transition could acquire the admission state lock while admit was paused"
@@ -954,6 +964,7 @@ mod tests {
         assert_eq!(paused_bytes, admitted_bytes(10));
         assert_eq!(paused_records, 1);
         assert!(transition_result.is_ok());
+        assert_eq!(admission.inner.state.lock().queue, QueueState::Draining);
 
         let admitted = admit_result.unwrap();
         assert_eq!(admitted.entry_id(), 0);
@@ -967,6 +978,7 @@ mod tests {
             admission.admit(record(10)).err().unwrap(),
             AdmissionError::Draining
         );
+        assert_eq!(admission.inner.state.lock().next_entry_id, Some(1));
         assert_eq!(budget.retained_bytes(), admitted_bytes(10));
         assert_eq!(budget.retained_records(), 1);
 
