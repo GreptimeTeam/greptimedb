@@ -23,7 +23,6 @@ use datafusion::error::Result;
 use datatypes::series::histogram::{BucketSideView, HistogramView};
 
 use crate::histogram_eval::float_histogram::FloatHistogram;
-use crate::histogram_eval::fraction_excludes_nans;
 use crate::histogram_eval::native;
 
 /// A [`NativeHistogram`] borrowed as a [`HistogramView`]. Span offsets and lengths are copied
@@ -98,10 +97,7 @@ pub(crate) fn fraction_with_info(
     upper: f64,
 ) -> (f64, bool) {
     let view = LegacyView::new(histogram);
-    match native::fraction(lower, upper, &view.view(), &mut Vec::new()) {
-        Ok(value) => (value, fraction_excludes_nans(&view.view(), lower, upper)),
-        Err(_) => (f64::NAN, false),
-    }
+    native::fraction(lower, upper, &view.view(), &mut Vec::new()).unwrap_or((f64::NAN, false))
 }
 
 /// The native kernel's owned form of `histogram`; errors on a span list that steps backwards.
@@ -521,7 +517,7 @@ mod tests {
                 (0.0, f64::NAN),
             ] {
                 let (value, _) = fraction_with_info(&histogram, lower, upper);
-                let expected = native::fraction(
+                let (expected, _) = native::fraction(
                     lower,
                     upper,
                     &view(&histogram, &positive, &negative),
@@ -784,6 +780,24 @@ mod tests {
         complete.positive_spans = vec![span(0, 1)];
         complete.positive_buckets = vec![8.0];
         assert_eq!(quantile_with_info(&complete, 0.5).1, None);
+
+        // Both +Inf and -Inf observed: the sum is NaN, but every observation sits in a bucket.
+        let mut all_in_buckets = empty(0, 0.0, 2.0, f64::NAN, 0.0);
+        all_in_buckets.positive_spans = vec![span(1025, 1)];
+        all_in_buckets.positive_buckets = vec![1.0];
+        all_in_buckets.negative_spans = vec![span(1025, 1)];
+        all_in_buckets.negative_buckets = vec![1.0];
+        for q in [0.0, 0.5, 0.95, 1.0] {
+            assert_eq!(
+                quantile_with_info(&all_in_buckets, q).1,
+                None,
+                "q {q} over a NaN sum whose buckets hold the count has no note"
+            );
+        }
+        assert!(
+            !fraction_with_info(&all_in_buckets, f64::NEG_INFINITY, f64::INFINITY).1,
+            "a NaN sum whose buckets hold the count excludes no NaN observations"
+        );
 
         assert!(fraction_with_info(&nan_sum, f64::NEG_INFINITY, f64::INFINITY).1);
         assert!(!fraction_with_info(&complete, f64::NEG_INFINITY, f64::INFINITY).1);

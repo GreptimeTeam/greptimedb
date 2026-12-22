@@ -240,7 +240,9 @@ fn invalid_layout() -> DataFusionError {
 
 /// Prometheus `HistogramQuantile`, with the effect of NaN observations: `NaNSkew` when the rank
 /// falls inside the bucket total, and `NaNResult` when it falls past it. A custom histogram's
-/// ±Inf bucket answers its bound before the rank check and carries no note.
+/// +Inf bucket answers its lower bound before the rank check without a note, and its -Inf bucket
+/// answers its upper bound when that is <= 0; otherwise the -Inf bucket's lower bound becomes 0
+/// and the rank check can still return `NaNResult`.
 pub(super) fn quantile(
     q: f64,
     h: &HistogramView<'_>,
@@ -319,8 +321,9 @@ pub(super) fn quantile(
         // one in `bucket`, which the interpolation below then uses.
         for &next in &buckets[visited..] {
             bucket = next;
+            count += next.count;
         }
-        (super::bucket_total(h) < h.count).then_some(NativeHistogramQuantileInfo::NaNSkew)
+        (count < h.count).then_some(NativeHistogramQuantileInfo::NaNSkew)
     } else {
         None
     };
@@ -339,18 +342,20 @@ pub(super) fn quantile(
     Ok((estimate, info))
 }
 
-/// Prometheus `HistogramFraction`.
+/// Prometheus `HistogramFraction`, with whether NaN observations were excluded from the
+/// fraction: they leave the sum NaN and the bucket total below the count. A degenerate fraction
+/// (empty histogram, NaN or non-increasing bounds) returns false.
 pub(super) fn fraction(
     lower: f64,
     upper: f64,
     h: &HistogramView<'_>,
     buckets: &mut Vec<NativeBucket>,
-) -> Result<f64> {
+) -> Result<(f64, bool)> {
     if h.count == 0.0 || lower.is_nan() || upper.is_nan() {
-        return Ok(f64::NAN);
+        return Ok((f64::NAN, false));
     }
     if lower >= upper {
-        return Ok(0.0);
+        return Ok((0.0, false));
     }
     let custom = h.schema == CUSTOM_BUCKETS_SCHEMA;
     all_buckets(h, false, buckets)?;
@@ -405,20 +410,22 @@ pub(super) fn fraction(
         }
         rank += b.count;
     }
-    if h.sum.is_nan() {
+    let excluded = if h.sum.is_nan() {
         for b in &buckets[visited..] {
             count += b.count;
         }
+        count < h.count
     } else {
         count = h.count;
-    }
+        false
+    };
     if !lower_set || lower_rank > count {
         lower_rank = count;
     }
     if !upper_set || upper_rank > count {
         upper_rank = count;
     }
-    Ok((upper_rank - lower_rank) / h.count)
+    Ok(((upper_rank - lower_rank) / h.count, excluded))
 }
 
 /// Go `Bucket.FractionBelow` with exponential interpolation.
