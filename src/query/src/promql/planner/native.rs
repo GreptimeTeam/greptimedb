@@ -35,6 +35,7 @@ use common_query::native_histogram::native_histogram_value_type;
 use common_query::series_frame::raw_series_frame_schema_with_ordering;
 use common_telemetry::debug;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, TimeUnit as ArrowTimeUnit};
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, DFSchemaRef};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::UserDefinedLogicalNode;
@@ -318,6 +319,7 @@ pub(crate) fn regional_binary_pair(fused: &FusedSeries) -> Option<RegionalBinary
 pub(crate) struct RegionalRoute {
     pair: Option<RegionalBinaryPair>,
     single_region: bool,
+    whole_series: bool,
 }
 
 impl RegionalRoute {
@@ -331,38 +333,48 @@ impl RegionalRoute {
     pub(crate) fn requires_single_region(&self) -> bool {
         self.single_region
     }
+
+    /// Whether a native node over bare scans requires routes that keep every series in one region.
+    pub(crate) fn requires_whole_series_routes(&self) -> bool {
+        self.whole_series
+    }
 }
 
-/// The regional route requirements anywhere in `plan`.
+/// Whether `fused` reads bare table scans and so needs every series to stay in one region.
+pub(crate) fn requires_whole_series_route(fused: &FusedSeries) -> bool {
+    !fused.is_canonical_producer()
+        && !fused.children().is_empty()
+        && fused
+            .children()
+            .iter()
+            .all(|child| matches!(child, LogicalPlan::TableScan(_)))
+}
+
+/// The regional and whole-series route requirements anywhere in `plan`.
 ///
 /// Errors when `plan` holds more than one admitted pair.
 pub(crate) fn regional_route_on_plan(
     plan: &LogicalPlan,
 ) -> datafusion::common::Result<RegionalRoute> {
-    fn walk(plan: &LogicalPlan, route: &mut RegionalRoute, multiple: &mut bool) {
+    let mut route = RegionalRoute::default();
+    plan.apply(|plan| {
         if let LogicalPlan::Extension(extension) = plan
             && let Some(fused) = extension.node.as_any().downcast_ref::<FusedSeries>()
         {
             if let Some(pair) = regional_binary_pair(fused) {
-                if route.pair.replace(pair).is_some() {
-                    *multiple = true;
+                if route.pair.is_some() {
+                    return Err(DataFusionError::Plan(
+                        "a plan cannot hold more than one regional PromQL pair".to_string(),
+                    ));
                 }
+                route.pair = Some(pair);
             } else if requires_single_region_route(fused) {
                 route.single_region = true;
             }
+            route.whole_series |= requires_whole_series_route(fused);
         }
-        for input in plan.inputs() {
-            walk(input, route, multiple);
-        }
-    }
-    let mut route = RegionalRoute::default();
-    let mut multiple = false;
-    walk(plan, &mut route, &mut multiple);
-    if multiple {
-        return Err(DataFusionError::Plan(
-            "a plan cannot hold more than one regional PromQL pair".to_string(),
-        ));
-    }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
     Ok(route)
 }
 
@@ -2848,7 +2860,7 @@ fn bind_row_source_filters(
     inclusive: bool,
     time: &str,
 ) -> std::result::Result<(LogicalPlan, ArrowTimeUnit), DataFusionError> {
-    use datafusion::common::tree_node::{Transformed, TreeNode};
+    use datafusion::common::tree_node::Transformed;
 
     let unit = match source
         .input()

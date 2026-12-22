@@ -55,8 +55,7 @@ use crate::dist_plan::PredicateExtractor;
 use crate::dist_plan::materialize_broadcast_join::MaterializeBroadcastJoin;
 use crate::dist_plan::materialize_exec::MaterializeExec;
 use crate::dist_plan::merge_scan::{
-    MergeScanBroadcast, MergeScanExec, RouteLayout, requires_whole_series_routes,
-    routes_changed_error,
+    MergeScanBroadcast, MergeScanExec, RouteLayout, routes_changed_error,
 };
 use crate::dist_plan::merge_sort::{MergeSortExec, MergeSortLogicalPlan};
 use crate::dist_plan::region_pruner::{ConstraintPruner, partition_comparison_matches};
@@ -396,7 +395,7 @@ impl ExtensionPlanner for DistExtensionPlanner {
         let regional_route = crate::promql::planner::native::regional_route_on_plan(input_plan)?;
         let requires_regions = matches!(input_plan, LogicalPlan::Extension(extension)
             if extension.node.as_any().is::<promql::extension_plan::RawSeriesSource>())
-            || requires_whole_series_routes(input_plan)?;
+            || regional_route.requires_whole_series_routes();
 
         if merge_scan.is_placeholder() || Self::requires_frontend_scan(input_plan)? {
             // Region plans resolve table names again and would lose a visibility-checked provider.
