@@ -1459,6 +1459,11 @@ mod tests {
             metadata_aggr_aggregate(metadata_aggr_scan(), AggregateMode::Partial, count_udaf());
         let mut config = session.config().options().as_ref().clone();
         config.execution.target_partitions = 2;
+        config
+            .extensions
+            .insert(crate::optimizer::parallelize_scan::ParallelizeScanOptions {
+                min_rows_per_scan_partition: 1,
+            });
         let rule = PartialStatAggrRule::new(
             common_function::aggrs::aggr_wrapper::classify_builtin_stat_aggr,
         );

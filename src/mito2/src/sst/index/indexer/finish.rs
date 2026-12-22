@@ -34,7 +34,13 @@ impl Indexer {
             self.do_abort().await;
             return IndexOutput::default();
         };
-        let mut output = IndexOutput::default();
+        // From here the object may exist, so a build that publishes no descriptor still
+        // owns the cleanup even when closing the writer fails.
+        let unfinished = || IndexOutput {
+            puffin_created: true,
+            ..Default::default()
+        };
+        let mut output = unfinished();
         while !self.creators.is_empty() {
             let mut active = self.creators.remove(0);
             match active.creator.finish(&mut writer).await {
@@ -44,7 +50,7 @@ impl Indexer {
                         self.failure.get_or_insert_with(|| Arc::new(err));
                         drop(active);
                         self.do_abort().await;
-                        return IndexOutput::default();
+                        return unfinished();
                     }
                     for target in active.creator.skipped_targets() {
                         for kind in &active.kinds {
@@ -61,7 +67,7 @@ impl Indexer {
                     self.record_failure(err);
                     drop(active);
                     self.do_abort().await;
-                    return IndexOutput::default();
+                    return unfinished();
                 }
             }
         }
@@ -89,7 +95,9 @@ impl Indexer {
         self.do_prune_intm_sst_dir().await;
         output.file_size = self.do_finish_puffin_writer(writer).await;
         if output.file_size == 0 {
-            return IndexOutput::default();
+            // The close failed but the object may be durable; drop the entries so no
+            // descriptor is published, and let the caller remove the object.
+            return unfinished();
         }
         output.version = self.index_version;
         output.json_path_index_skips = skips;
