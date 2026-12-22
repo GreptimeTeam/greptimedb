@@ -829,7 +829,7 @@ mod tests {
                                 .unwrap();
                             assert!(
                                 changed_applier
-                                    .apply_fine(index_id, None, &compatible, None)
+                                    .apply_fine(index_id, None, &compatible, None, None)
                                     .await
                                     .unwrap()
                                     .is_none()
