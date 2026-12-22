@@ -28,8 +28,8 @@ use crate::fulltext_index::error::{DecodeNativeDirectorySnafu, IoSnafu, Result};
 use crate::fulltext_index::native::{
     DIRECT, FOOTER_ADDRESS_BYTES, FOOTER_READ_BYTES, FORMAT_VERSION, FORMAT_VERSION_POSITIONS,
     MAX_FRAME_BYTES, MODE_LOWERED, MODE_LOWERED_REGULAR, MODE_SENSITIVE, NO_PAIRS,
-    SEPARATOR_FIRST_ID, frame_content, frame_range, invalid, pair_key, read_u32, read_u64,
-    read_varint, take,
+    SEPARATOR_FIRST_ID, frame_content, frame_range, invalid, is_indexed_term, pair_key, read_u32,
+    read_u64, read_varint, take,
 };
 
 /// Rows of the words of a phrase that positions are checked against per
@@ -230,12 +230,14 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
 
     /// Whether the terms were lowercased and no row has a character whose
     /// lowercase changes token boundaries (see `has_irregular_lowercase`). Then
-    /// every token of a row, lowercased, is an indexed term of that row.
+    /// every token of a row, lowercased, is a term of that row, indexed unless
+    /// it fails [`is_indexed_term`](super::is_indexed_term).
     pub fn lowercase_keeps_tokens(&self) -> bool {
         self.regular
     }
 
-    /// Returns the rows that contain `term` as a token.
+    /// Returns the rows that contain `term` as a token. A term that fails
+    /// [`is_indexed_term`](super::is_indexed_term) is never found.
     pub async fn find(&self, term: impl AsRef<[u8]>) -> Result<RoaringBitmap> {
         let mut rows = RoaringBitmap::new();
         for posting in self.lookup(term.as_ref(), false).await? {
@@ -264,6 +266,11 @@ impl<'a, R: RangeReader> NativeIndexReader<'a, R> {
             return Ok(None);
         }
         let words = tokenize(phrase);
+        // No position or separator is recorded for an unindexed word, so even
+        // an absent separator next to it proves nothing.
+        if !words.iter().all(|word| is_indexed_term(word)) {
+            return Ok(None);
+        }
         let separator_ids = index
             .separator_ids()
             .ok_or_else(|| invalid("duplicate separator"))?;

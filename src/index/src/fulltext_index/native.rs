@@ -40,6 +40,9 @@
 //! whenever its in-memory terms reach the term budget, so a term can appear in
 //! several segments and a lookup unions them.
 //!
+//! Tokens longer than [`MAX_TERM_BYTES`] are not indexed, so a lookup of such a
+//! term finds nothing even in rows that contain it.
+//!
 //! A directory value is either a DIRECT address of a serialized roaring bitmap
 //! (terms in at least [`DIRECT_MIN_ROWS`] rows), or the address of a block
 //! header keyed by the block's last term:
@@ -54,9 +57,10 @@
 //!
 //! Positions of a term list, row by row in posting order, every occurrence of
 //! the term as `(ordinal << 1 | first in row): varint, separator id: varint`.
-//! The ordinal counts the tokens of the row; the first occurrence in a row
-//! stores it as is, later ones as the delta from the previous occurrence. The
-//! separator id names the text between the token and the next one:
+//! The ordinal counts the tokens of the row, unindexed ones included; the first
+//! occurrence in a row stores it as is, later ones as the delta from the
+//! previous occurrence. The separator id names the text between the token and
+//! the next one:
 //! [`SEPARATOR_OVERLAP`] for overlapping Han bigrams, [`SEPARATOR_UNKNOWN`] for
 //! the last token of a row and for text longer than [`MAX_SEPARATOR_BYTES`] or
 //! beyond the dictionary, otherwise the dictionary index plus
@@ -90,6 +94,15 @@ const FORMAT_VERSION_POSITIONS: u8 = 2;
 pub const MAX_TERM_BUDGET: usize = 16 << 20;
 /// Lower bound of the term budget, so ordinary rows still fit in one segment.
 pub const MIN_TERM_BUDGET: usize = 1 << 20;
+/// Longest token the writer indexes. The FST builder keeps one node per key
+/// byte, so a long token costs far more memory than its length.
+pub const MAX_TERM_BYTES: usize = 1024;
+
+/// Whether `term` can be indexed. A lookup of any other term is not evidence
+/// that no row holds it.
+pub fn is_indexed_term(term: impl AsRef<[u8]>) -> bool {
+    term.as_ref().len() <= MAX_TERM_BYTES
+}
 
 const DIRECT: u64 = 1 << 63;
 const DIRECT_MIN_ROWS: u64 = 1024;

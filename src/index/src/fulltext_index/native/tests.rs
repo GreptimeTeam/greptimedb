@@ -495,6 +495,26 @@ async fn phrase_separator_absent_from_rows() {
 }
 
 #[tokio::test]
+async fn phrase_counts_unindexed_tokens() {
+    let long = "x".repeat(MAX_TERM_BYTES + 1);
+    let mut writer = NativeIndexWriter::with_positions(false, MAX_TERM_BUDGET);
+    for text in [
+        format!("a {long} b"),
+        "a b".to_string(),
+        format!("{long};c"),
+    ] {
+        writer.push(&text).unwrap();
+    }
+    let blob = writer.finish().unwrap();
+    let reader = NativeIndexReader::open(&blob, 3).await.unwrap();
+    assert_eq!(
+        reader.phrase("a b").await.unwrap(),
+        Some(RoaringBitmap::from_iter([1]))
+    );
+    assert_eq!(reader.phrase(&format!("{long};c")).await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn separators_tell_han_overlap_from_text() {
     let mut writer = NativeIndexWriter::with_positions(false, MAX_TERM_BUDGET);
     for text in ["中华。华人", "中华人", "abc中文"] {

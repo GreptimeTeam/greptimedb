@@ -29,9 +29,9 @@ use snafu::{OptionExt, ResultExt};
 use table::table::adapter::DfTableProviderAdapter;
 
 use crate::log_query::error::{
-    CatalogSnafu, DataFusionPlanningSnafu, Result, TimeIndexNotFoundSnafu, UnexpectedLogExprSnafu,
-    UnimplementedSnafu, UnknownAggregateFunctionSnafu, UnknownScalarFunctionSnafu,
-    UnknownTableSnafu,
+    CatalogSnafu, DataFusionPlanningSnafu, PositionalIdentOutOfRangeSnafu, Result,
+    TimeIndexNotFoundSnafu, UnexpectedLogExprSnafu, UnimplementedSnafu,
+    UnknownAggregateFunctionSnafu, UnknownScalarFunctionSnafu, UnknownTableSnafu,
 };
 
 pub struct LogQueryPlanner {
@@ -372,7 +372,15 @@ impl LogQueryPlanner {
     fn log_expr_to_df_expr(&self, expr: &LogExpr, schema: &DFSchema) -> Result<Expr> {
         match expr {
             LogExpr::NamedIdent(name) => Ok(request_column(schema, name)),
-            LogExpr::PositionalIdent(index) => Ok(ident(schema.field(*index).name())),
+            LogExpr::PositionalIdent(index) => {
+                let field = schema.fields().get(*index).with_context(|| {
+                    PositionalIdentOutOfRangeSnafu {
+                        index: *index,
+                        num_columns: schema.fields().len(),
+                    }
+                })?;
+                Ok(ident(field.name()))
+            }
             LogExpr::Literal(literal) => Ok(lit(ScalarValue::Utf8(Some(literal.clone())))),
             LogExpr::BinaryOp { left, op, right } => {
                 // For binary operations, always use type inference (matches original behavior)
@@ -1214,6 +1222,29 @@ mod tests {
             .downcast_ref::<StringArray>()
             .unwrap();
         assert_eq!(tags.value(0), "keep");
+    }
+
+    #[tokio::test]
+    async fn test_positional_ident_out_of_range_is_rejected() {
+        use common_error::ext::ErrorExt;
+        use common_error::status_code::StatusCode;
+
+        let table_provider =
+            build_test_table_provider(&[("public".to_string(), "test_table".to_string())]).await;
+        let session_state = SessionStateBuilder::new().with_default_features().build();
+        let planner = LogQueryPlanner::new(table_provider, session_state);
+
+        let schema = ArrowSchema::new(vec![arrow_schema::Field::new("tag", DataType::Utf8, true)]);
+        let df_schema = DFSchema::try_from(schema).unwrap();
+        let err = planner
+            .log_expr_to_df_expr(&LogExpr::PositionalIdent(1), &df_schema)
+            .unwrap_err();
+
+        assert_eq!(err.status_code(), StatusCode::InvalidArguments);
+        assert!(
+            err.to_string().contains("index 1") && err.to_string().contains("1 columns"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
