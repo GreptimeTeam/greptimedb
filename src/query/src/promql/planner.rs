@@ -6955,6 +6955,9 @@ fn table_from_source(source: &Arc<dyn TableSource>) -> Result<table::TableRef> {
 }
 
 fn is_narthex_table_info(table_info: &table::metadata::TableInfo) -> bool {
+    if table_info.meta.engine == METRIC_ENGINE_NAME {
+        return table_info.meta.options.is_narthex_physical_table();
+    }
     table_info
         .meta
         .options

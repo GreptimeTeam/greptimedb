@@ -1271,7 +1271,7 @@ mod tests {
     };
     use store_api::metric_engine_consts::{
         DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
-        METRIC_ENGINE_NAME,
+        METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
     };
     use table::metadata::{TableInfoBuilder, TableMetaBuilder};
     use table::test_util::EmptyTable;
@@ -1436,6 +1436,9 @@ mod tests {
             ColumnSchema::new("field_0", ConcreteDataType::float64_datatype(), true),
         ]));
         let mut physical_options = table::requests::TableOptions::default();
+        physical_options
+            .extra_options
+            .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new());
         if narthex {
             physical_options.extra_options.insert(
                 store_api::mito_engine_options::SST_FORMAT_KEY.to_string(),
@@ -1470,7 +1473,16 @@ mod tests {
             let mut flat_physical_info = physical_info.clone();
             flat_physical_info.ident.table_id = 998;
             flat_physical_info.name = "phy_flat".to_string();
-            flat_physical_info.meta.options = Default::default();
+            flat_physical_info.meta.options = table::requests::TableOptions::default();
+            flat_physical_info
+                .meta
+                .options
+                .extra_options
+                .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new());
+            flat_physical_info.meta.options.extra_options.insert(
+                store_api::mito_engine_options::SST_FORMAT_KEY.to_string(),
+                "NARTHEX".to_string(),
+            );
             catalog_manager
                 .register_table_sync(RegisterTableRequest {
                     catalog: DEFAULT_CATALOG_NAME.to_string(),
@@ -1538,6 +1550,10 @@ mod tests {
             other_info.meta.options.extra_options.insert(
                 LOGICAL_TABLE_METADATA_KEY.to_string(),
                 "phy_flat".to_string(),
+            );
+            other_info.meta.options.extra_options.insert(
+                store_api::mito_engine_options::SST_FORMAT_KEY.to_string(),
+                "narthex".to_string(),
             );
         }
         catalog_manager

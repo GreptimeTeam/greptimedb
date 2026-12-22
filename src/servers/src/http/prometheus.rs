@@ -755,7 +755,7 @@ async fn evaluate_promql_query(
         try_call_return_response!(handler.uses_fused_series_planner(&query_ctx).await);
     let delegates_to_fused_planner = fused_series_planner && !is_bare_selector(prom_query.expr());
     let (static_targets, unresolved_selectors) =
-        try_call_return_response!(static_promql_target_vectors(prom_query.expr(), &query_ctx));
+        static_promql_target_vectors(prom_query.expr(), &query_ctx);
     try_call_return_response!(
         handler
             .check_query_target_permission(
@@ -764,6 +764,7 @@ async fn evaluate_promql_query(
             )
             .await
     );
+    let unresolved_selectors = try_call_return_response!(unresolved_selectors);
     let schema =
         try_call_return_response!(discovery.schema()).unwrap_or_else(|| query_ctx.current_schema());
     if delegates_to_fused_planner {
@@ -1835,21 +1836,21 @@ fn static_promql_targets(
     expr: &PromqlExpr,
     query_ctx: &QueryContextRef,
 ) -> Result<(PermissionTableTargets, usize)> {
-    let (targets, unresolved_selectors) = static_promql_target_vectors(expr, query_ctx)?;
+    let (targets, unresolved_selectors) = static_promql_target_vectors(expr, query_ctx);
     Ok((
         PermissionTableTargets::resolved(targets),
-        unresolved_selectors,
+        unresolved_selectors?,
     ))
 }
 
 fn static_promql_target_vectors(
     expr: &PromqlExpr,
     query_ctx: &QueryContextRef,
-) -> Result<(Vec<PermissionTableTarget>, usize)> {
+) -> (Vec<PermissionTableTarget>, Result<usize>) {
     let mut targets = Vec::new();
-    let mut unresolved_selectors = 0;
-    collect_static_promql_targets(expr, query_ctx, &mut targets, &mut unresolved_selectors)?;
-    Ok((targets, unresolved_selectors))
+    let mut unresolved_selectors = Ok(0);
+    collect_static_promql_targets(expr, query_ctx, &mut targets, &mut unresolved_selectors);
+    (targets, unresolved_selectors)
 }
 
 fn resolved_promql_targets(
@@ -1879,34 +1880,34 @@ fn collect_static_promql_targets(
     expr: &PromqlExpr,
     query_ctx: &QueryContextRef,
     targets: &mut Vec<PermissionTableTarget>,
-    unresolved_selectors: &mut usize,
-) -> Result<()> {
+    unresolved_selectors: &mut Result<usize>,
+) {
     match expr {
         PromqlExpr::Aggregate(AggregateExpr { expr, param, .. }) => {
-            collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors)?;
+            collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors);
             if let Some(param) = param {
-                collect_static_promql_targets(param, query_ctx, targets, unresolved_selectors)?;
+                collect_static_promql_targets(param, query_ctx, targets, unresolved_selectors);
             }
         }
         PromqlExpr::Unary(UnaryExpr { expr })
         | PromqlExpr::Paren(ParenExpr { expr })
         | PromqlExpr::Subquery(SubqueryExpr { expr, .. }) => {
-            collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors)?
+            collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors)
         }
         PromqlExpr::Binary(BinaryExpr { lhs, rhs, .. }) => {
-            collect_static_promql_targets(lhs, query_ctx, targets, unresolved_selectors)?;
-            collect_static_promql_targets(rhs, query_ctx, targets, unresolved_selectors)?;
+            collect_static_promql_targets(lhs, query_ctx, targets, unresolved_selectors);
+            collect_static_promql_targets(rhs, query_ctx, targets, unresolved_selectors);
         }
         PromqlExpr::VectorSelector(selector) => {
-            collect_static_vector_target(selector, query_ctx, targets, unresolved_selectors)?
+            collect_static_vector_target(selector, query_ctx, targets, unresolved_selectors)
         }
         PromqlExpr::MatrixSelector(MatrixSelector { vs, .. }) => {
-            collect_static_vector_target(vs, query_ctx, targets, unresolved_selectors)?
+            collect_static_vector_target(vs, query_ctx, targets, unresolved_selectors)
         }
         PromqlExpr::Call(Call { func, args }) => {
             if func.name == "info" {
                 if let Some(base) = args.args.first() {
-                    collect_static_promql_targets(base, query_ctx, targets, unresolved_selectors)?;
+                    collect_static_promql_targets(base, query_ctx, targets, unresolved_selectors);
                 }
                 let labels = args.args.get(1).map(|labels| labels.as_ref());
                 let default_info = labels.is_none()
@@ -1922,33 +1923,29 @@ fn collect_static_promql_targets(
                         "target_info",
                     ));
                 } else if let Some(labels) = labels {
-                    collect_static_promql_targets(
-                        labels,
-                        query_ctx,
-                        targets,
-                        unresolved_selectors,
-                    )?;
+                    collect_static_promql_targets(labels, query_ctx, targets, unresolved_selectors);
                 }
             } else {
                 for expr in &args.args {
-                    collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors)?;
+                    collect_static_promql_targets(expr, query_ctx, targets, unresolved_selectors);
                 }
             }
         }
         PromqlExpr::NumberLiteral(_) | PromqlExpr::StringLiteral(_) | PromqlExpr::Extension(_) => {}
     }
-    Ok(())
 }
 
 fn collect_static_vector_target(
     selector: &VectorSelector,
     query_ctx: &QueryContextRef,
     targets: &mut Vec<PermissionTableTarget>,
-    unresolved_selectors: &mut usize,
-) -> Result<()> {
+    unresolved_selectors: &mut Result<usize>,
+) {
     if selector.name.is_none() && !selector.matchers.or_matchers.is_empty() {
-        *unresolved_selectors += 1;
-        return Ok(());
+        if let Ok(count) = unresolved_selectors {
+            *count += 1;
+        }
+        return;
     }
 
     let metric = selector.name.clone().or_else(|| {
@@ -1960,18 +1957,26 @@ fn collect_static_vector_target(
         }
     });
     let Some(metric) = metric else {
-        *unresolved_selectors += 1;
-        return Ok(());
+        if let Ok(count) = unresolved_selectors {
+            *count += 1;
+        }
+        return;
     };
 
-    let schema = resolve_schema_from_matchers(&selector.matchers.matchers)?
-        .unwrap_or_else(|| query_ctx.current_schema());
+    let schema = match resolve_schema_from_matchers(&selector.matchers.matchers) {
+        Ok(schema) => schema.unwrap_or_else(|| query_ctx.current_schema()),
+        Err(error) => {
+            if unresolved_selectors.is_ok() {
+                *unresolved_selectors = Err(error);
+            }
+            return;
+        }
+    };
     targets.push(PermissionTableTarget::new(
         query_ctx.current_catalog(),
         schema,
         metric,
     ));
-    Ok(())
 }
 
 /// Update the `__name__` matchers in expression into special value
@@ -6462,6 +6467,14 @@ mod tests {
                 r#"quantile(scalar(info(allowed)), {__name__=~"no_such"})"#,
                 "target_info",
             ),
+            (
+                r#"denied + allowed{__schema__=~"pub.*"} + sum({__name__=~"cpu.*"})"#,
+                "denied",
+            ),
+            (
+                r#"allowed{__schema__=~"pub.*"} + denied + sum({__name__=~"cpu.*"})"#,
+                "denied",
+            ),
         ] {
             for range in [false, true] {
                 let mut handler = recording_handler(&[], false);
@@ -6478,6 +6491,22 @@ mod tests {
                 );
                 assert!(queries.is_empty(), "{query} range={range}: {queries:?}");
             }
+        }
+
+        for range in [false, true] {
+            let query = r#"denied + allowed{__schema__=~"pub.*"} + sum({__name__=~"cpu.*"})"#;
+            let handler = recording_handler(&[], false);
+            let (response, queries) = if range {
+                evaluated_range_query(handler, query, None).await
+            } else {
+                evaluated_instant_query(handler, query, None).await
+            };
+            assert_eq!(
+                Some(StatusCode::InvalidArguments),
+                response.status_code,
+                "{query} range={range}"
+            );
+            assert!(queries.is_empty(), "{query} range={range}: {queries:?}");
         }
     }
 
