@@ -3343,7 +3343,9 @@ async fn assert_sketch_rows(
 }
 
 /// Configures a Narthex region whose only sketch target is the `__table_id` identity column.
-fn narthex_sketch_setup() -> (
+fn narthex_sketch_setup(
+    target: store_api::storage::ColumnId,
+) -> (
     RegionCreateRequest,
     Plugins,
     Arc<AtomicBool>,
@@ -3362,7 +3364,7 @@ fn narthex_sketch_setup() -> (
     request
         .column_metadatas
         .iter_mut()
-        .find(|column| column.column_id == store_api::storage::consts::ReservedColumnId::table_id())
+        .find(|column| column.column_id == target)
         .unwrap()
         .column_schema
         .mut_metadata()
@@ -3374,16 +3376,20 @@ fn narthex_sketch_setup() -> (
 }
 
 #[rstest::rstest]
-#[case::streamed(false)]
-#[case::encoded(true)]
+#[case::streamed(false, store_api::storage::consts::ReservedColumnId::table_id())]
+#[case::encoded(true, store_api::storage::consts::ReservedColumnId::table_id())]
+#[case::encoded_tsid(true, store_api::storage::consts::ReservedColumnId::tsid())]
 #[tokio::test]
-async fn test_narthex_flush_builds_samples_sketch(#[case] direct: bool) {
+async fn test_narthex_flush_builds_samples_sketch(
+    #[case] direct: bool,
+    #[case] target: store_api::storage::ColumnId,
+) {
     use crate::memtable::RangesOptions;
     use crate::test_util::sparse_metric_put;
     use crate::test_util::sst_util::new_sparse_primary_key;
 
     let mut env = TestEnv::new().await;
-    let (mut request, plugins, _, provider) = narthex_sketch_setup();
+    let (mut request, plugins, _, provider) = narthex_sketch_setup(target);
     let engine = env
         .create_engine_with_plugins(MitoConfig::default(), plugins)
         .await;
@@ -3433,14 +3439,18 @@ async fn test_narthex_flush_builds_samples_sketch(#[case] direct: bool) {
     assert_eq!(samples.meta_ref().index_version(), Some(0));
     assert_eq!(samples.meta_ref().num_rows, 2);
     // The descriptor points at the identity column the provider planned for.
-    assert_eq!(
-        samples.meta_ref().indexes[0].column_id,
-        store_api::storage::consts::ReservedColumnId::table_id()
-    );
+    assert_eq!(samples.meta_ref().indexes[0].column_id, target);
     // Streaming and encoded flush must feed the creator the same rows.
     let mut observed = provider.observed.lock().unwrap().clone();
     observed.sort_unstable();
     assert_eq!(observed, [(42, 7, 1000), (42, 7, 2000)]);
+    // The sidecar must summarize exactly the rows the samples file stores.
+    assert_sketch_rows(
+        &region.access_layer,
+        samples.meta_ref().index_id(),
+        samples.meta_ref().num_rows as usize,
+    )
+    .await;
     // A series file describes labels only.
     let series = version.ssts.series_indexes();
     assert_eq!(series.len(), 1);
@@ -3485,7 +3495,8 @@ async fn test_narthex_sketch_covers_identities_and_windows(#[case] direct: bool)
     use crate::test_util::sst_util::new_sparse_primary_key;
 
     let mut env = TestEnv::new().await;
-    let (mut request, plugins, _, provider) = narthex_sketch_setup();
+    let (mut request, plugins, _, provider) =
+        narthex_sketch_setup(store_api::storage::consts::ReservedColumnId::table_id());
     if !direct {
         request
             .options
@@ -3551,7 +3562,8 @@ async fn test_narthex_sample_compaction_rebuilds_sample_sketches() {
 
     let mut env = TestEnv::new().await;
     let config = async_build_mode_config(false);
-    let (mut request, plugins, _, provider) = narthex_sketch_setup();
+    let (mut request, plugins, _, provider) =
+        narthex_sketch_setup(store_api::storage::consts::ReservedColumnId::table_id());
     request.column_metadatas[0]
         .column_schema
         .set_inverted_index(true);
@@ -3644,7 +3656,8 @@ async fn test_narthex_puffin_close_failure_removes_its_object() {
         .build()
         .unwrap();
     let mut env = TestEnv::new().await.with_mock_layer(layer);
-    let (request, plugins, _, _) = narthex_sketch_setup();
+    let (request, plugins, _, _) =
+        narthex_sketch_setup(store_api::storage::consts::ReservedColumnId::table_id());
     let engine = env
         .create_engine_with_plugins(MitoConfig::default(), plugins)
         .await;
@@ -3717,7 +3730,8 @@ async fn test_narthex_samples_are_excluded_from_index_rebuild(#[case] build_on_f
     use crate::test_util::sst_util::new_sparse_primary_key;
 
     let mut env = TestEnv::new().await;
-    let (request, plugins, flush_flag, _) = narthex_sketch_setup();
+    let (request, plugins, flush_flag, _) =
+        narthex_sketch_setup(store_api::storage::consts::ReservedColumnId::table_id());
     flush_flag.store(build_on_flush, Ordering::Relaxed);
     // Async mode also queues a background rebuild for a file without an extension index.
     let engine = env
@@ -3767,7 +3781,8 @@ async fn test_narthex_series_merge_leaves_sample_sketches() {
     use crate::test_util::sst_util::new_sparse_primary_key;
 
     let mut env = TestEnv::new().await;
-    let (request, plugins, _, _) = narthex_sketch_setup();
+    let (request, plugins, _, _) =
+        narthex_sketch_setup(store_api::storage::consts::ReservedColumnId::table_id());
     let engine = env
         .create_engine_with_plugins(MitoConfig::default(), plugins)
         .await;
@@ -3849,7 +3864,8 @@ async fn test_narthex_series_maintenance_without_provider() {
     use partition::expr::col;
 
     let mut env = TestEnv::new().await;
-    let (request, plugins, _, _) = narthex_sketch_setup();
+    let (request, plugins, _, _) =
+        narthex_sketch_setup(store_api::storage::consts::ReservedColumnId::table_id());
     let table_dir = request.table_dir.clone();
     let options = request.options.clone();
     let id = RegionId::new(1024, 0);
@@ -3919,7 +3935,8 @@ async fn test_narthex_rebuild_inherited_series(#[case] tsid: u64, #[case] expect
     use partition::expr::col;
 
     let mut env = TestEnv::new().await;
-    let (mut request, plugins, _, _) = narthex_sketch_setup();
+    let (mut request, plugins, _, _) =
+        narthex_sketch_setup(store_api::storage::consts::ReservedColumnId::table_id());
     // Keep all writes in one bulk part so the flush produces one parent index.
     request.options.remove("memtable.bulk.encode_row_threshold");
     request
