@@ -46,6 +46,24 @@ pub(crate) const INDEX_DISCARD_MEMORY_BUDGET_EXCEEDED: &str = "memory_budget_exc
 
 // Write metrics.
 lazy_static! {
+    /// Wall time per Narthex pair written by the bulk Remote Write frontend.
+    pub static ref NARTHEX_PAIR_STAGE_SECONDS: HistogramVec = register_histogram_vec!(
+        "greptime_mito_narthex_pair_stage_seconds",
+        concat!(
+            "Inclusive wall time per FE Narthex pair. Total includes the optional row observer ",
+            "but excludes publication and outer error cleanup. Sample time includes nested series ",
+            "appends. Open, write and close cover both writers, including buffering and waiting. ",
+            "Stages overlap."
+        ),
+        &[STAGE_LABEL],
+        {
+            let mut buckets = exponential_buckets(0.00001, 1.5, 23).unwrap();
+            buckets.extend([0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 60.0]);
+            buckets
+        },
+    )
+    .unwrap();
+
     /// Global write buffer size in bytes.
     pub static ref WRITE_BUFFER_BYTES: IntGauge =
         register_int_gauge!("greptime_mito_write_buffer_bytes", "mito write buffer bytes").unwrap();
