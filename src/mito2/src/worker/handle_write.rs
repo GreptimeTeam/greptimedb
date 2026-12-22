@@ -719,6 +719,7 @@ impl<S> RegionWorkerLoop<S> {
                     }
                     state @ (RegionRoleState::Leader(RegionLeaderState::Altering)
                     | RegionRoleState::Leader(RegionLeaderState::Editing)
+                    | RegionRoleState::Leader(RegionLeaderState::EnteringStaging)
                     | RegionRoleState::Leader(RegionLeaderState::EndingStaging)) => {
                         // Editing is transient: queue the bulk write so edit completion can drain
                         // it before starting the next queued edit.

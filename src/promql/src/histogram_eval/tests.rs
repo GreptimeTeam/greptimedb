@@ -816,8 +816,8 @@ fn a_start_timestamp_belongs_to_a_read_histogram_and_not_to_a_computed_one() {
     assert_eq!(histogram.start_timestamp, Some(1500));
 }
 
-/// `histogram_quantile` drops all metadata labels; the single-histogram functions drop only
-/// `__name__`, as Prometheus does.
+/// `histogram_quantile` and the single-histogram functions drop all metadata labels, as Prometheus
+/// does.
 #[test]
 fn histogram_functions_drop_metadata_labels() {
     let grid = Arc::new(
@@ -870,9 +870,10 @@ fn histogram_functions_drop_metadata_labels() {
     let count = map_native_histogram(NativeHistogramFunction::Count, &schema, &native)
         .unwrap()
         .expect("a native histogram result");
-    let mut expected = labels(&[]);
-    expected.remove("__name__");
-    assert_eq!(labels_of(&count.metric), expected);
+    assert_eq!(
+        labels_of(&count.metric),
+        Labels::from([("job".to_string(), "x".to_string())])
+    );
 }
 
 /// Bounds +0 and -0 compare equal and keep input order, so coalescing keeps the first one:
