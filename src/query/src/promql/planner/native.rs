@@ -1562,18 +1562,16 @@ impl PromPlanner {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
+        let runtime_tags = |(_, _, metric, _, tags, _, _): &PreparedInput| {
+            let mut tags = tags.clone();
+            if metric.is_some() && !tags.iter().any(|tag| tag == METRIC_NAME) {
+                tags.push(METRIC_NAME.to_string());
+            }
+            tags
+        };
         // Each selector's runtime label names, `__name__` included for a metric-bound scan; a typed
         // empty subquery body derives the labels it publishes from them while it is compiled.
-        let selector_tags = prepared
-            .iter()
-            .map(|(_, _, metric, _, tags, _, _)| {
-                let mut tags = tags.clone();
-                if metric.is_some() && !tags.iter().any(|tag| tag == METRIC_NAME) {
-                    tags.push(METRIC_NAME.to_string());
-                }
-                tags
-            })
-            .collect::<Vec<_>>();
+        let selector_tags = prepared.iter().map(runtime_tags).collect::<Vec<_>>();
         let bind_index = std::cell::Cell::new(0usize);
         let mut compile_stmt = stmt.clone();
         compile_stmt.expr = effective_expr.clone();
@@ -1636,47 +1634,63 @@ impl PromPlanner {
         {
             compiled.tree = tree;
         }
-        let mut used_prepared = Vec::with_capacity(compiled.inputs.len());
-        for (index, compiled_input) in compiled.inputs.iter().enumerate() {
-            if compiled_input.source_index != index {
-                return Ok(declined("compiled_sources_out_of_order"));
-            }
-            match &compiled_input.origin {
-                CompiledInputOrigin::Selector { binding_index, .. } => {
-                    let Some(entry) = prepared.get(*binding_index) else {
-                        return Err(DataFusionError::Internal(
-                            "the compiled tree reads a selector the planner did not prepare".into(),
-                        ))
-                        .context(DataFusionPlanningSnafu);
-                    };
-                    used_prepared.push(entry.clone());
+        let inputs_aligned = compiled.inputs.len() == prepared.len()
+            && compiled
+                .inputs
+                .iter()
+                .enumerate()
+                .all(|(index, compiled_input)| {
+                    compiled_input.source_index == index
+                        && matches!(
+                            &compiled_input.origin,
+                            CompiledInputOrigin::Selector { binding_index, .. }
+                                if *binding_index == index
+                        )
+                });
+        if !inputs_aligned {
+            let mut used_prepared = Vec::with_capacity(compiled.inputs.len());
+            for (index, compiled_input) in compiled.inputs.iter().enumerate() {
+                if compiled_input.source_index != index {
+                    return Ok(declined("compiled_sources_out_of_order"));
                 }
-                CompiledInputOrigin::TypedEmpty {
-                    layout_binding,
-                    tags,
-                    ..
-                } => {
-                    let (metric, time) = (*layout_binding)
-                        .and_then(|binding| prepared.get(binding))
-                        .map(|(_, _, metric, time, ..)| (metric.clone(), time.clone()))
-                        .unwrap_or_else(|| (None, DEFAULT_TIME_INDEX_COLUMN.to_string()));
-                    let Some(tags) = tags else {
-                        return Ok(declined("typed_empty_has_no_output_tags"));
-                    };
-                    let schema = Arc::clone(&compiled_input.schema);
-                    used_prepared.push((
-                        typed_empty_frame(&schema)?,
-                        schema,
-                        metric,
-                        time,
-                        tags.clone(),
-                        false,
-                        false,
-                    ));
+                match &compiled_input.origin {
+                    CompiledInputOrigin::Selector { binding_index, .. } => {
+                        let Some(entry) = prepared.get(*binding_index) else {
+                            return Err(DataFusionError::Internal(
+                                "the compiled tree reads a selector the planner did not prepare"
+                                    .into(),
+                            ))
+                            .context(DataFusionPlanningSnafu);
+                        };
+                        used_prepared.push(entry.clone());
+                    }
+                    CompiledInputOrigin::TypedEmpty {
+                        layout_binding,
+                        tags,
+                        ..
+                    } => {
+                        let (metric, time) = (*layout_binding)
+                            .and_then(|binding| prepared.get(binding))
+                            .map(|(_, _, metric, time, ..)| (metric.clone(), time.clone()))
+                            .unwrap_or_else(|| (None, DEFAULT_TIME_INDEX_COLUMN.to_string()));
+                        let Some(tags) = tags else {
+                            return Ok(declined("typed_empty_has_no_output_tags"));
+                        };
+                        let schema = Arc::clone(&compiled_input.schema);
+                        used_prepared.push((
+                            typed_empty_frame(&schema)?,
+                            schema,
+                            metric,
+                            time,
+                            tags.clone(),
+                            false,
+                            false,
+                        ));
+                    }
                 }
             }
+            prepared = used_prepared;
         }
-        let mut prepared = used_prepared;
         // Scans over more than one table (or more than one metric logical table id) are read
         // through their own sources and the node runs above the regions. Empty inputs read no
         // table.
@@ -1712,16 +1726,7 @@ impl PromPlanner {
             })
             .collect::<Vec<_>>();
         // Each input's runtime label set, `__name__` included for a metric-bound scan.
-        let runtime_source_tags = prepared
-            .iter()
-            .map(|(_, _, metric, _, tags, _, _)| {
-                let mut tags = tags.clone();
-                if metric.is_some() && !tags.iter().any(|tag| tag == METRIC_NAME) {
-                    tags.push(METRIC_NAME.to_string());
-                }
-                tags
-            })
-            .collect::<Vec<_>>();
+        let runtime_source_tags = prepared.iter().map(runtime_tags).collect::<Vec<_>>();
         // The one metric each input is bound to, `None` for a multi-metric discovered selector. The
         // canonical pass uses it to decide whether dropping `__name__` can merge series.
         let runtime_source_metrics = prepared
@@ -1799,9 +1804,6 @@ impl PromPlanner {
         for (index, (compiled_input, (scan, _, _, time, ..))) in
             compiled.inputs.iter().zip(prepared.iter_mut()).enumerate()
         {
-            if compiled_input.source_index != index {
-                return Ok(declined("compiled_sources_out_of_order"));
-            }
             let CompiledInputOrigin::Selector { requirement, .. } = &compiled_input.origin else {
                 input_time_units.push(RawTimeUnit::Millisecond);
                 continue;
