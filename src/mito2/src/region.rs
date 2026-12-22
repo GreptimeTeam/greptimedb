@@ -41,7 +41,9 @@ use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::logstore::provider::Provider;
 use store_api::metadata::RegionMetadataRef;
-use store_api::metrics::{REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES};
+use store_api::metrics::{
+    REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES, region_query_load_label,
+};
 use store_api::region_engine::{
     RegionManifestInfo, RegionRole, RegionStatistic, SettableRegionRoleState,
 };
@@ -564,8 +566,7 @@ impl MitoRegion {
     pub(crate) fn deactivate_region_metrics(&self) {
         self.deactivate_region_manifest_size_metric();
 
-        // MergeScan labels query load with the Display form of the region ID.
-        let region_id = self.region_id.to_string();
+        let region_id = region_query_load_label(self.region_id);
         let labels = &[region_id.as_str()];
         let _ = REGION_QUERY_CPU_TIME.remove_label_values(labels);
         let _ = REGION_QUERY_SCANNED_BYTES.remove_label_values(labels);

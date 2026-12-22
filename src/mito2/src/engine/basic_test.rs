@@ -2480,6 +2480,56 @@ async fn test_region_query_load_metrics_lifecycle() {
 }
 
 #[tokio::test]
+async fn test_region_query_load_metrics_survive_live_replacement() {
+    use store_api::metrics::{
+        REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES, region_query_load_label,
+    };
+    use store_api::region_request::RegionCatchupRequest;
+
+    let mut env = TestEnv::with_prefix("query-load-replacement").await;
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let id = RegionId::new(u32::MAX, 73);
+    let request = CreateRequestBuilder::new().build();
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    // A non-empty memtable makes the follower catchup reopen the live region.
+    put_rows(
+        &engine,
+        id,
+        Rows {
+            schema,
+            rows: build_rows(0, 1),
+        },
+    )
+    .await;
+    engine.set_region_role(id, RegionRole::Follower).unwrap();
+    let old = engine.get_region(id).unwrap();
+    let label = region_query_load_label(id);
+    let labels = &[label.as_str()];
+    REGION_QUERY_CPU_TIME.with_label_values(labels).inc_by(7);
+    REGION_QUERY_SCANNED_BYTES
+        .with_label_values(labels)
+        .inc_by(43);
+
+    engine
+        .handle_request(id, RegionRequest::Catchup(RegionCatchupRequest::default()))
+        .await
+        .unwrap();
+    assert!(!Arc::ptr_eq(&old, &engine.get_region(id).unwrap()));
+    drop(old);
+    // Reacquire both counters: a handle retained across removal still has its old value.
+    assert_eq!(REGION_QUERY_CPU_TIME.with_label_values(labels).get(), 7);
+    assert_eq!(
+        REGION_QUERY_SCANNED_BYTES.with_label_values(labels).get(),
+        43
+    );
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn test_region_manifest_size_metrics_lifecycle() {
     use crate::metrics::manifest_size::remove_region_manifest_size;
     use crate::metrics::manifest_size::tests::manifest_metric_sample;
