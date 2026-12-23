@@ -450,8 +450,8 @@ impl SeriesScan {
 
     /// Whether every residual predicate is applied before or implied by the scan window.
     ///
-    /// Raw series reads convert and replay residual predicates after the scan merge, so a
-    /// predicate a scan merge could reject must not discard the row its last-row selector kept.
+    /// Raw series reads evaluate residual predicates after the scan merge. The scan window
+    /// must imply any residual time predicate, or it could reject the only row `LastRow` kept.
     fn raw_scan_filters_preserve_last_row(input: &ScanInput) -> bool {
         let metadata = input.region_metadata();
         let time_index = metadata.time_index_column();

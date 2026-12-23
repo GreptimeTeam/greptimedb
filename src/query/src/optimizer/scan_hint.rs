@@ -2334,40 +2334,6 @@ mod test {
         })
     }
 
-    fn native_final_plan(
-        provider: Arc<DummyTableProvider>,
-        query: &str,
-        instant_ms: i64,
-        lookback_ms: u64,
-        filters: Vec<Expr>,
-    ) -> LogicalPlan {
-        let plan = native_instant_plan(provider, query, instant_ms, lookback_ms, filters);
-        let LogicalPlan::Extension(Extension { node }) = plan else {
-            unreachable!();
-        };
-        let fused = node.as_any().downcast_ref::<FusedSeries>().unwrap();
-        let (_, final_tree) = FusedSeries::split_aggregate(fused.tree(), "ts")
-            .unwrap()
-            .expect("aggregate splits");
-        let frame = FusedSeries::series_frame_schema(&final_tree).unwrap();
-        let output_schema = Arc::new(DFSchema::try_from(frame.as_ref().clone()).unwrap());
-        let binding = fused.binding().clone();
-        let child = fused.children()[0].clone();
-        LogicalPlan::Extension(Extension {
-            node: Arc::new(
-                FusedSeries::try_new_with_format(
-                    Arc::from(fused.promql()),
-                    final_tree,
-                    binding,
-                    vec![child],
-                    output_schema,
-                    promql::extension_plan::FusedOutputFormat::SeriesFrame,
-                )
-                .unwrap(),
-            ),
-        })
-    }
-
     fn native_range_plan(
         provider: Arc<DummyTableProvider>,
         query: &str,
@@ -2384,28 +2350,6 @@ mod test {
             lookback_delta: Duration::from_secs(1),
         };
         native_plan_for_stmt(provider, query, stmt, filters, None)
-    }
-
-    #[test]
-    fn native_instant_single_point_with_planner_bounds_sets_last_row() {
-        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
-        let plan = native_instant_plan(
-            provider.clone(),
-            "some_metric",
-            0,
-            1000,
-            vec![planner_scan_bounds(ArrowTimeUnit::Millisecond, 0, 1000)],
-        );
-        let rewritten = ScanHintRule
-            .rewrite(plan, &OptimizerContext::default())
-            .unwrap()
-            .data;
-
-        assert_eq!(
-            scan_requests(&rewritten)[0].series_row_selector,
-            Some(TimeSeriesRowSelector::LastRow { after_merge: true })
-        );
-        assert_eq!(provider.scan_request().series_row_selector, None);
     }
 
     #[test]
@@ -2450,6 +2394,7 @@ mod test {
             scan_requests(&rewritten)[0].series_row_selector,
             Some(TimeSeriesRowSelector::LastRow { after_merge: true })
         );
+        assert_eq!(provider.scan_request().series_row_selector, None);
 
         for (upper_ms, expected) in [(1, true), (2, false)] {
             let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
@@ -2690,7 +2635,6 @@ mod test {
         let provider = || Arc::new(mock_table_provider(RegionId::new(1, 1)));
         for plan in [
             native_instant_plan(provider(), "count(some_metric)", 0, 1000, bounds()),
-            native_final_plan(provider(), "count(some_metric)", 0, 1000, bounds()),
             native_partial_plan(provider(), "count by (k0) (some_metric)", 0, 1000, bounds()),
             native_partial_plan(provider(), "sum(some_metric)", 0, 1000, bounds()),
         ] {

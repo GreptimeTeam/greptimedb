@@ -790,15 +790,9 @@ impl ColumnarPreparedSource {
 impl PreparedData {
     fn direct_raw_output(&self) -> bool {
         let input = &self.context.input;
-        let selector_eligible = match input.series_row_selector {
-            None => true,
-            Some(TimeSeriesRowSelector::LastRow { after_merge: true }) => true,
-            Some(_) => false,
-        };
         !matches!(self.labels, RawLabelSource::Explicit)
             && self.sample_partition.is_none()
             && input.filter_deleted
-            && selector_eligible
             && ((!input.append_mode && input.merge_mode == MergeMode::LastRow)
                 || self.dedup_append_raw)
             && self.sample_schema.as_ref().is_some_and(|schema| {
