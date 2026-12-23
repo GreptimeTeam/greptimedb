@@ -19,6 +19,7 @@ use tantivy::tokenizer::{LowerCaser, SimpleTokenizer, TextAnalyzer, TokenizerMan
 use tantivy_jieba::JiebaTokenizer;
 pub mod create;
 pub mod error;
+pub mod native;
 pub mod search;
 pub mod tokenizer;
 

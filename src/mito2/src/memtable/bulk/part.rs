@@ -276,7 +276,7 @@ impl BulkPart {
         for column_meta in columns_to_fill {
             let default_vector = column_meta
                 .column_schema
-                .create_default_vector(num_rows)
+                .create_default_vector_for_write(num_rows)
                 .context(CreateDefaultSnafu {
                     region_id,
                     column: &column_meta.column_schema.name,
