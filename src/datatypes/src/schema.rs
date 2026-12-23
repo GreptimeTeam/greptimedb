@@ -35,12 +35,13 @@ pub use crate::schema::column_schema::{
     COLUMN_FULLTEXT_CHANGE_OPT_KEY_ENABLE, COLUMN_FULLTEXT_OPT_KEY_ANALYZER,
     COLUMN_FULLTEXT_OPT_KEY_BACKEND, COLUMN_FULLTEXT_OPT_KEY_CASE_SENSITIVE,
     COLUMN_FULLTEXT_OPT_KEY_FALSE_POSITIVE_RATE, COLUMN_FULLTEXT_OPT_KEY_GRANULARITY,
-    COLUMN_SKIPPING_INDEX_OPT_KEY_FALSE_POSITIVE_RATE, COLUMN_SKIPPING_INDEX_OPT_KEY_GRANULARITY,
-    COLUMN_SKIPPING_INDEX_OPT_KEY_TYPE, COMMENT_KEY, COMPRESSION_KEY, ColumnEncoding,
-    ColumnExtType, ColumnSchema, CompressionOptions, CompressionType, FULLTEXT_KEY,
-    FulltextAnalyzer, FulltextBackend, FulltextOptions, HLL_KEY, INVERTED_INDEX_KEY, KLL_KEY,
-    METRIC_NAME_KEY, MG_KEY, Metadata, SKIPPING_INDEX_KEY, SkippingIndexOptions, SkippingIndexType,
-    TIME_INDEX_KEY, is_metric_name_field, metric_name_field_metadata,
+    COLUMN_FULLTEXT_OPT_KEY_POSITIONS, COLUMN_SKIPPING_INDEX_OPT_KEY_FALSE_POSITIVE_RATE,
+    COLUMN_SKIPPING_INDEX_OPT_KEY_GRANULARITY, COLUMN_SKIPPING_INDEX_OPT_KEY_TYPE, COMMENT_KEY,
+    COMPRESSION_KEY, ColumnEncoding, ColumnExtType, ColumnSchema, CompressionOptions,
+    CompressionType, FULLTEXT_KEY, FulltextAnalyzer, FulltextBackend, FulltextOptions, HLL_KEY,
+    INVERTED_INDEX_KEY, KLL_KEY, METRIC_NAME_KEY, MG_KEY, Metadata, SKIPPING_INDEX_KEY,
+    SkippingIndexOptions, SkippingIndexType, TIME_INDEX_KEY, is_metric_name_field,
+    metric_name_field_metadata,
 };
 pub use crate::schema::constraint::ColumnDefaultConstraint;
 #[cfg(feature = "enterprise")]

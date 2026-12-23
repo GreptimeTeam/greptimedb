@@ -197,6 +197,7 @@ impl IndexCreator for InvertedIndexer {
         }
         Ok(Self::indexed_targets(self)
             .map(|target| CompletedEntry {
+                fulltext_positions: false,
                 target: target.clone(),
                 kind: IndexKind::Inverted,
                 format_version: 0,

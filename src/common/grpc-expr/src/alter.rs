@@ -147,6 +147,7 @@ fn set_index_option_from_proto(set_index: api::v1::SetIndex) -> Result<SetIndexO
                 f.granularity as u32,
                 f.false_positive_rate,
             )
+            .and_then(|options| options.with_positions(f.positions))
             .context(InvalidIndexOptionSnafu)?,
         },
         options @ (api::v1::set_index::Options::Hll(_)

@@ -68,6 +68,14 @@ pub enum Error {
         source: datatypes::error::Error,
     },
 
+    #[snafu(display("Invalid fulltext options for column {column}"))]
+    InvalidColumnFulltext {
+        column: String,
+        #[snafu(implicit)]
+        location: Location,
+        source: datatypes::error::Error,
+    },
+
     #[snafu(display("Failed to serialize JSON"))]
     SerializeJson {
         #[snafu(source)]
@@ -127,6 +135,7 @@ impl ErrorExt for Error {
             Error::ConvertColumnDefaultConstraint { source, .. }
             | Error::InvalidColumnDefaultConstraint { source, .. }
             | Error::InvalidColumnCompression { source, .. }
+            | Error::InvalidColumnFulltext { source, .. }
             | Error::InvalidJsonNativeType { source, .. } => source.status_code(),
         }
     }

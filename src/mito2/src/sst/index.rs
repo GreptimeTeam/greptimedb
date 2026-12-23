@@ -181,6 +181,8 @@ pub struct CompletedEntry {
     /// Fulltext index format version published in column metadata. Extension format
     /// versions belong to their Puffin blob properties and are not published here.
     pub format_version: u32,
+    /// Whether the fulltext index records term positions.
+    pub fulltext_positions: bool,
 }
 
 impl CompletedEntry {
@@ -273,6 +275,7 @@ impl IndexOutput {
                 }
                 if kind == IndexType::FulltextIndex {
                     metadata.fulltext_bloom_version = entry.fulltext_bloom_version()?;
+                    metadata.fulltext_positions = entry.fulltext_positions;
                 }
             }
         }
@@ -2762,6 +2765,7 @@ mod tests {
                 return Err(provider_test_error());
             }
             let mut entries = vec![CompletedEntry {
+                fulltext_positions: false,
                 target: IndexTarget::ColumnId(0),
                 kind: kind::IndexKind::Extension(kind::ExtensionIndexKind::Hll),
                 format_version: 2,
@@ -3171,6 +3175,7 @@ mod tests {
         let path = vec!["name".to_string()];
         let output = IndexOutput {
             entries: vec![CompletedEntry {
+                fulltext_positions: false,
                 target: IndexTarget::new_json_path(1, path.clone()).unwrap(),
                 kind: kind::IndexKind::Inverted,
                 format_version: 0,
@@ -3209,6 +3214,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(position, kind)| CompletedEntry {
+                fulltext_positions: false,
                 target: IndexTarget::ColumnId(if position == 6 { 2 } else { 1 }),
                 kind,
                 format_version: 0,
@@ -3244,21 +3250,25 @@ mod tests {
         let output = IndexOutput {
             entries: vec![
                 CompletedEntry {
+                    fulltext_positions: false,
                     target: IndexTarget::ColumnId(2),
                     kind: IndexKind::Bloom,
                     format_version: 0,
                 },
                 CompletedEntry {
+                    fulltext_positions: false,
                     target: IndexTarget::ColumnId(2),
                     kind: IndexKind::Fulltext,
                     format_version: u32::from(FULLTEXT_BLOOM_VERSION),
                 },
                 CompletedEntry {
+                    fulltext_positions: false,
                     target: IndexTarget::ColumnId(2),
                     kind: IndexKind::Inverted,
                     format_version: 0,
                 },
                 CompletedEntry {
+                    fulltext_positions: false,
                     target: IndexTarget::ColumnId(3),
                     kind: IndexKind::Fulltext,
                     format_version: 0,
@@ -3280,12 +3290,14 @@ mod tests {
             actual,
             vec![
                 ColumnIndexMetadata {
+                    fulltext_positions: false,
                     column_id: 2,
                     json_path: None,
                     created_indexes: expected_kinds.into(),
                     fulltext_bloom_version: FULLTEXT_BLOOM_VERSION,
                 },
                 ColumnIndexMetadata {
+                    fulltext_positions: false,
                     column_id: 3,
                     json_path: None,
                     created_indexes: vec![IndexType::FulltextIndex].into(),
@@ -3299,6 +3311,7 @@ mod tests {
     fn test_build_indexes_rejects_unrepresentable_fulltext_version() {
         let mut output = IndexOutput {
             entries: vec![CompletedEntry {
+                fulltext_positions: false,
                 target: IndexTarget::ColumnId(7),
                 kind: kind::IndexKind::Fulltext,
                 format_version: u8::MAX.into(),
@@ -3321,6 +3334,7 @@ mod tests {
     #[test]
     fn test_completed_entry_validation() {
         let mut entry = CompletedEntry {
+            fulltext_positions: false,
             target: IndexTarget::ColumnId(1),
             kind: kind::IndexKind::Fulltext,
             format_version: u8::MAX.into(),
@@ -4234,6 +4248,7 @@ mod tests {
             );
         }
         file.indexes.push(ColumnIndexMetadata {
+            fulltext_positions: false,
             column_id: 0,
             json_path: Some(vec!["message".into()]),
             created_indexes: smallvec![IndexType::FulltextIndex],
@@ -4931,6 +4946,7 @@ mod tests {
             file_meta
                 .indexes
                 .push(crate::sst::file::ColumnIndexMetadata {
+                    fulltext_positions: false,
                     column_id: metadata.column_metadatas[0].column_id,
                     json_path: None,
                     created_indexes: smallvec::smallvec![crate::sst::file::IndexType::HllIndex],

@@ -565,6 +565,9 @@ pub struct ColumnIndexMetadata {
     /// Bloom index, which `ssts_index_meta` reports as Bloom version 1.
     #[serde(skip_serializing_if = "is_zero")]
     pub fulltext_bloom_version: u8,
+    /// Whether the column's native fulltext index records term positions.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fulltext_positions: bool,
 }
 
 /// A configured JSON path index that could not be built for this SST.
@@ -781,6 +784,7 @@ impl FileMeta {
     ///   for the same column, path, and index type.
     /// - A built full-text index must meet the minimum Bloom format version, or be native
     ///   postings for other backends, even if the SST also records a skip for that target.
+    ///   Native postings of a target configured with positions must record them.
     /// - A whole-column skip satisfies only a native full-text index.
     /// - A built JSON path index whose configuration was removed makes the SST inconsistent.
     ///   A skip left over from a removed configuration is harmless.
@@ -790,14 +794,14 @@ impl FileMeta {
         index_options: &IndexOptions,
     ) -> bool {
         let mut columns = HashMap::new();
-        let mut paths: HashMap<_, HashMap<&[String], u8>> = HashMap::new();
+        let mut paths: HashMap<_, HashMap<&[String], &ColumnIndexMetadata>> = HashMap::new();
         for index in &self.indexes {
             if let Some(path) = &index.json_path {
                 for &kind in &index.created_indexes {
                     paths
                         .entry((index.column_id, kind))
                         .or_default()
-                        .insert(path, index.fulltext_bloom_version);
+                        .insert(path, index);
                 }
             } else {
                 columns.insert(index.column_id, index);
@@ -818,6 +822,7 @@ impl FileMeta {
                                    skipping: bool| {
                 let native = fulltext
                     .is_some_and(|opts| opts.enable && opts.backend != FulltextBackend::Bloom);
+                let positions = native && fulltext.is_some_and(|opts| opts.positions);
                 let fulltext_version = fulltext.filter(|opts| opts.enable).map(|opts| {
                     if opts.backend == FulltextBackend::Bloom {
                         FULLTEXT_BLOOM_VERSION
@@ -831,20 +836,27 @@ impl FileMeta {
                     (IndexType::BloomFilterIndex, skipping.then_some(0)),
                 ] {
                     let Some(required) = required else { continue };
-                    let version = match path {
+                    let built = match path {
                         Some(path) => paths
                             .get_mut(&(id, kind))
                             .and_then(|built| built.remove(path)),
                         None => columns
                             .get(&id)
                             .filter(|index| index.created_indexes.contains(&kind))
-                            .map(|index| index.fulltext_bloom_version),
+                            .copied(),
                     };
                     // Native and Bloom versions share one field, and every Bloom
                     // version is above the native one.
                     let exact = native && kind == IndexType::FulltextIndex;
-                    match version {
-                        Some(version) if version == required || (!exact && version > required) => {
+                    // An index with positions also serves a column without them.
+                    let missing_positions = positions
+                        && kind == IndexType::FulltextIndex
+                        && built.is_some_and(|index| !index.fulltext_positions);
+                    match built.map(|index| index.fulltext_bloom_version) {
+                        Some(version)
+                            if !missing_positions
+                                && (version == required || (!exact && version > required)) =>
+                        {
                             continue;
                         }
                         None if path.is_some_and(|path| skipped.contains(&(id, path, kind))) => {
@@ -2409,6 +2421,100 @@ mod tests {
     }
 
     #[test]
+    fn test_index_consistency_requires_configured_positions() {
+        use datatypes::extension::json::JsonMetadata;
+        use datatypes::json::{JsonSettings, JsonTypeHint};
+        use datatypes::types::json_type::{JsonNativeType, JsonObjectType};
+
+        let native = |positions| {
+            FulltextOptions::new_unchecked(
+                true,
+                FulltextAnalyzer::English,
+                false,
+                FulltextBackend::Tantivy,
+                1000,
+                0.01,
+            )
+            .with_positions(positions)
+            .unwrap()
+        };
+        let hint = |path: &str, positions| JsonTypeHint {
+            path: vec![path.to_string()],
+            data_type: ConcreteDataType::string_datatype(),
+            inverted_index: false,
+            skipping_index: None,
+            fulltext_index: Some(native(positions)),
+        };
+        let mut json = ColumnSchema::new(
+            "data",
+            ConcreteDataType::json2(JsonNativeType::Object(JsonObjectType::new())),
+            true,
+        );
+        json.with_extension_type(&Json2ExtensionType::new(Arc::new(JsonMetadata::new(
+            JsonSettings::try_new(vec![hint("a", true), hint("b", false)], Some(0)).unwrap(),
+        ))));
+        let columns = |positions| {
+            vec![
+                ColumnMetadata {
+                    column_schema: ColumnSchema::new(
+                        "msg",
+                        ConcreteDataType::string_datatype(),
+                        true,
+                    )
+                    .with_fulltext_options(native(positions))
+                    .unwrap(),
+                    semantic_type: api::v1::SemanticType::Field,
+                    column_id: 1,
+                },
+                ColumnMetadata {
+                    column_schema: json.clone(),
+                    semantic_type: api::v1::SemanticType::Field,
+                    column_id: 2,
+                },
+            ]
+        };
+        let index = |column_id, path: Option<&str>, fulltext_positions| ColumnIndexMetadata {
+            column_id,
+            json_path: path.map(|path| vec![path.to_string()]),
+            created_indexes: SmallVec::from_iter([IndexType::FulltextIndex]),
+            fulltext_bloom_version: FULLTEXT_NATIVE_VERSION,
+            fulltext_positions,
+        };
+        // Positions of the column, of path `a` (configured with them) and of path
+        // `b` (configured without), or `None` if the target has no index.
+        let file = |column: bool, a: Option<bool>, b: bool| FileMeta {
+            indexes: [
+                Some(index(1, None, column)),
+                a.map(|a| index(2, Some("a"), a)),
+                Some(index(2, Some("b"), b)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            ..Default::default()
+        };
+        let consistent = |file: FileMeta, positions| {
+            file.is_index_consistent_with_region(&columns(positions), &IndexOptions::default())
+        };
+
+        assert!(consistent(file(true, Some(true), false), true));
+        assert!(!consistent(file(false, Some(true), false), true));
+        assert!(!consistent(file(true, Some(false), false), true));
+        assert!(!consistent(file(true, None, false), true));
+        // Positions beyond the configuration don't make a file outdated.
+        assert!(consistent(file(true, Some(true), true), true));
+        assert!(consistent(file(true, Some(true), false), false));
+        // A path skipped for this file needs no index.
+        let mut skipped = file(true, None, false);
+        skipped.json_path_index_skips.push(JsonPathIndexSkip {
+            column_id: 2,
+            path: vec!["a".to_string()],
+            index_type: IndexType::FulltextIndex,
+        });
+        assert!(consistent(skipped, true));
+    }
+
+    #[test]
     fn test_index_consistency_requires_current_fulltext_bloom_version() {
         let fulltext_column = |backend| {
             let column_schema = ColumnSchema::new("msg", ConcreteDataType::string_datatype(), true)
@@ -2429,6 +2535,7 @@ mod tests {
         };
         let file_meta = |fulltext_bloom_version| FileMeta {
             indexes: vec![ColumnIndexMetadata {
+                fulltext_positions: false,
                 column_id: 1,
                 created_indexes: SmallVec::from_iter([IndexType::FulltextIndex]),
                 fulltext_bloom_version,

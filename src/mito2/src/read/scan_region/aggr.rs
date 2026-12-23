@@ -1940,6 +1940,7 @@ mod tests {
             json_path: json_path.map(|path| vec![path.to_string()]),
             created_indexes: [kind].into_iter().collect(),
             fulltext_bloom_version: FULLTEXT_NATIVE_VERSION,
+            fulltext_positions: false,
         };
         for (indexes, expected) in [
             // Manifests before per-column records.
