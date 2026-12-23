@@ -1092,7 +1092,6 @@ impl PreparedData {
             // The merge eagerly polls multiple sources. Each source already times its reader.
             let mut merged = SeqScan::merge_flat_sources(
                 &context, sources, Some(&metrics), false, sample_schema, field_column_start,
-                context.input.series_row_selector,
             ).await?;
             // Append mode skips dedup in the merge reader, but raw series reads
             // require unique timestamps. Non-append reads use the configured merge
@@ -1358,16 +1357,7 @@ pub(crate) async fn compact_samples(
         }));
     }
     // Sparse compaction omits tag columns, so fields start at column zero.
-    SeqScan::merge_flat_sources(
-        context,
-        sources,
-        Some(metrics),
-        false,
-        schema,
-        0,
-        context.input.series_row_selector,
-    )
-    .await
+    SeqScan::merge_flat_sources(context, sources, Some(metrics), false, schema, 0).await
 }
 
 fn sample_page_to_flat(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {

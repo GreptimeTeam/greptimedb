@@ -284,16 +284,8 @@ impl SeqScan {
                 .map(|source| spawn_compact_stream(source, channel_size, Some(semaphore.clone())))
                 .collect();
         }
-        Self::build_flat_reader_from_sources(
-            stream_ctx,
-            sources,
-            None,
-            None,
-            false,
-            channel_size,
-            stream_ctx.input.series_row_selector,
-        )
-        .await
+        Self::build_flat_reader_from_sources(stream_ctx, sources, None, None, false, channel_size)
+            .await
     }
 
     /// Builds a flat reader to read sources that returns RecordBatch.
@@ -307,7 +299,6 @@ impl SeqScan {
         part_metrics: Option<&PartitionMetrics>,
         skip_dedup: bool,
         channel_size: usize,
-        selector: Option<TimeSeriesRowSelector>,
     ) -> Result<BoxedRecordBatchStream> {
         if let Some(semaphore) = semaphore.as_ref() {
             // Read sources in parallel.
@@ -330,7 +321,6 @@ impl SeqScan {
                 .mapper
                 .input_arrow_schema(stream_ctx.input.compaction),
             stream_ctx.input.mapper.field_column_start(),
-            selector,
         )
         .await
     }
@@ -343,7 +333,6 @@ impl SeqScan {
         skip_dedup: bool,
         schema: datatypes::arrow::datatypes::SchemaRef,
         field_column_start: usize,
-        selector: Option<TimeSeriesRowSelector>,
     ) -> Result<BoxedRecordBatchStream> {
         let reader: BoxedRecordBatchStream = if sources.len() == 1 {
             // Currently, we can't skip dedup when there is only one source because
@@ -386,7 +375,7 @@ impl SeqScan {
             reader
         };
 
-        let reader = match selector {
+        let reader = match &stream_ctx.input.series_row_selector {
             Some(TimeSeriesRowSelector::LastRow { .. }) => {
                 Box::pin(FlatLastRowReader::new(reader).into_stream()) as _
             }
@@ -474,15 +463,6 @@ impl SeqScan {
         .await?;
         let estimated_rows_per_batch = split_batch_size.unwrap_or(DEFAULT_READ_BATCH_SIZE);
         let channel_size = compute_parallel_channel_size(estimated_rows_per_batch);
-        let selector = if read_mode == FlatReadMode::CrossRangeMerge
-            && matches!(
-                stream_ctx.input.series_row_selector,
-                Some(TimeSeriesRowSelector::LastRow { after_merge: true })
-            ) {
-            None
-        } else {
-            stream_ctx.input.series_row_selector
-        };
         let stream = Self::build_flat_reader_from_sources(
             stream_ctx,
             sources,
@@ -490,7 +470,6 @@ impl SeqScan {
             Some(part_metrics),
             false,
             channel_size,
-            selector,
         )
         .await?;
 

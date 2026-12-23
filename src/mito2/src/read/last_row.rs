@@ -428,10 +428,6 @@ pub(crate) struct FlatLastRowReader {
     stream: BoxedRecordBatchStream,
     selector: FlatLastTimestampSelector,
     pending: BatchBuffer,
-    /// Flush completed keys by input rows instead of selected rows.
-    flush_on_input_rows: bool,
-    /// Input rows processed since the last flush in input-row flush mode.
-    input_rows: usize,
 }
 
 impl FlatLastRowReader {
@@ -441,32 +437,15 @@ impl FlatLastRowReader {
             stream,
             selector: FlatLastTimestampSelector::default(),
             pending: BatchBuffer::new(),
-            flush_on_input_rows: false,
-            input_rows: 0,
         }
-    }
-
-    /// Flushes pending completed keys after [`DEFAULT_READ_BATCH_SIZE`] input rows.
-    pub(crate) fn with_input_row_flush(mut self) -> Self {
-        self.flush_on_input_rows = true;
-        self
     }
 
     /// Converts the reader into a stream of RecordBatches.
     pub(crate) fn into_stream(mut self) -> impl Stream<Item = Result<RecordBatch>> {
         async_stream::try_stream! {
             while let Some(batch) = self.stream.try_next().await? {
-                let input_rows = batch.num_rows();
                 self.selector.on_next(batch, &mut self.pending)?;
-                if self.flush_on_input_rows {
-                    self.input_rows += input_rows;
-                    if self.input_rows >= DEFAULT_READ_BATCH_SIZE {
-                        self.input_rows = 0;
-                        if !self.pending.is_empty() {
-                            yield self.pending.concat()?;
-                        }
-                    }
-                } else if self.pending.is_full() {
+                if self.pending.is_full() {
                     yield self.pending.concat()?;
                 }
             }
@@ -734,56 +713,6 @@ mod tests {
             ],
             results
         );
-    }
-
-    #[tokio::test]
-    async fn test_flat_input_row_flush_keeps_complete_keys() {
-        let mut primary_keys = vec![b"a".as_slice(); DEFAULT_READ_BATCH_SIZE - 1];
-        primary_keys.push(b"b");
-        let timestamps = (1..DEFAULT_READ_BATCH_SIZE as i64)
-            .chain(std::iter::once(1))
-            .collect::<Vec<_>>();
-        let fields = (1..DEFAULT_READ_BATCH_SIZE as i64)
-            .chain(std::iter::once(999))
-            .collect::<Vec<_>>();
-        let first = new_flat_batch(&primary_keys, &timestamps, &fields);
-        let second = new_flat_batch(&[b"b", b"b", b"c"], &[1, 2, 1], &[100, 101, 200]);
-        let stream =
-            Box::pin(futures::stream::iter(vec![Ok(first), Ok(second)])) as BoxedRecordBatchStream;
-        let batches = FlatLastRowReader::new(stream)
-            .with_input_row_flush()
-            .into_stream()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-
-        assert_eq!(2, batches.len());
-        let mut rows = Vec::new();
-        extract_flat_rows(&batches[0], &mut rows);
-        assert_eq!(
-            vec![(b"a".to_vec(), DEFAULT_READ_BATCH_SIZE as i64 - 1)],
-            rows
-        );
-        rows.clear();
-        extract_flat_rows(&batches[1], &mut rows);
-        assert_eq!(vec![(b"b".to_vec(), 2), (b"c".to_vec(), 1)], rows);
-    }
-
-    #[tokio::test]
-    async fn test_flat_input_row_flush_keeps_narrow_scan_in_one_batch() {
-        let batch = new_flat_batch(&[b"a", b"a", b"b"], &[1, 2, 1], &[10, 20, 30]);
-        let stream = Box::pin(futures::stream::iter(vec![Ok(batch)])) as BoxedRecordBatchStream;
-        let batches = FlatLastRowReader::new(stream)
-            .with_input_row_flush()
-            .into_stream()
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap();
-
-        assert_eq!(1, batches.len());
-        let mut rows = Vec::new();
-        extract_flat_rows(&batches[0], &mut rows);
-        assert_eq!(vec![(b"a".to_vec(), 2), (b"b".to_vec(), 1)], rows);
     }
 
     #[test]
