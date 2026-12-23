@@ -737,13 +737,14 @@ impl RegionScanExec {
     /// physical metadata, narrowing any local projection to the binding's source order.
     ///
     /// Returns the complete binding, the raw-series field schema and, when a local projection was
-    /// requested, the projected tags filtered from the complete binding in source order.
+    /// requested, the ordered tags the scan's actual projection intersects with the authorized
+    /// binding.
     fn resolve_named_series_binding(
         &self,
         metric_name: &str,
         logical_tags: &[String],
         field_names: &[String],
-        projected_tags: Option<&[String]>,
+        local_projection: bool,
     ) -> DfResult<Option<NamedSeriesBinding>> {
         if !self.is_partition_set || field_names.is_empty() {
             return Ok(None);
@@ -812,7 +813,7 @@ impl RegionScanExec {
             (metadata, expected_field_ids, fields, tags)
         };
         // The requested field sequence must exactly match the scanner's projected field IDs.
-        let projected = self
+        let projected_fields = self
             .arrow_schema
             .fields()
             .iter()
@@ -823,38 +824,27 @@ impl RegionScanExec {
                     .map(|column| column.column_id)
             })
             .collect::<Vec<_>>();
-        if expected_field_ids != projected {
+        if expected_field_ids != projected_fields {
             return Ok(None);
         }
-        let local_projection = if let Some(projected_tags) = projected_tags {
+        let local_projection = if local_projection {
             let scanner = self.scanner.lock().unwrap();
             if !scanner.properties().is_logical_region()
                 || scanner.raw_series_identity_encoding() != SeriesIdentityEncoding::MetricId
             {
                 return Ok(None);
             }
-            let mut needed = HashSet::with_capacity(projected_tags.len());
-            if projected_tags
+            let projected_tags: Vec<BoundTag> = tags
                 .iter()
-                .any(|tag| !needed.insert(tag.as_str()))
-            {
-                return Ok(None);
-            }
-            let narrowed: Vec<BoundTag> = tags
-                .iter()
-                .filter(|tag| needed.contains(tag.name.as_ref()))
+                .filter(|tag| {
+                    self.arrow_schema
+                        .fields()
+                        .iter()
+                        .any(|field| field.name().as_str() == tag.name.as_ref())
+                })
                 .cloned()
                 .collect();
-            if narrowed.len() != needed.len()
-                || narrowed.iter().any(|tag| {
-                    self.arrow_schema
-                        .field_with_name(tag.name.as_ref())
-                        .is_err()
-                })
-            {
-                return Ok(None);
-            }
-            Some(narrowed.into())
+            Some(projected_tags.into())
         } else {
             None
         };
@@ -882,27 +872,21 @@ impl RegionScanExec {
         logical_tags: &[String],
         field_names: &[String],
     ) -> DfResult<Option<Arc<SeriesScanExec>>> {
-        self.try_to_named_series_scan_with_projection(metric_name, logical_tags, field_names, None)
+        self.try_to_named_series_scan_with_projection(metric_name, logical_tags, field_names, false)
     }
 
-    /// Selects a local projected raw-series leaf for the exact tags in `projected_tags`.
+    /// Selects a local projected raw-series leaf for the tags this scan actually projects.
     ///
-    /// The projection must be a subset of `logical_tags` and is narrowed in the complete
-    /// binding's source order. It is accepted only for a verified logical Narthex scanner whose
-    /// projected scan schema contains the tags.
+    /// The projected tags are the authorized `logical_tags` the prepared scan's actual output
+    /// projection contains, in the complete binding's source order. It is accepted only for a
+    /// verified logical Narthex scanner.
     pub fn try_to_named_local_projected_series_scan(
         self: Arc<Self>,
         metric_name: &str,
         logical_tags: &[String],
-        projected_tags: &[String],
         field_names: &[String],
     ) -> DfResult<Option<Arc<SeriesScanExec>>> {
-        self.try_to_named_series_scan_with_projection(
-            metric_name,
-            logical_tags,
-            field_names,
-            Some(projected_tags),
-        )
+        self.try_to_named_series_scan_with_projection(metric_name, logical_tags, field_names, true)
     }
 
     fn try_to_named_series_scan_with_projection(
@@ -910,13 +894,13 @@ impl RegionScanExec {
         metric_name: &str,
         logical_tags: &[String],
         field_names: &[String],
-        projected_tags: Option<&[String]>,
+        local_projection: bool,
     ) -> DfResult<Option<Arc<SeriesScanExec>>> {
         let Some((source, schema, local_projection)) = self.resolve_named_series_binding(
             metric_name,
             logical_tags,
             field_names,
-            projected_tags,
+            local_projection,
         )?
         else {
             return Ok(None);

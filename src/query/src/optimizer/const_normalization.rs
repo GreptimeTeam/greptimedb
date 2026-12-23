@@ -17,7 +17,7 @@ use std::sync::Arc;
 use arrow_schema::{DataType, TimeUnit as ArrowTimeUnit};
 use datafusion::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter};
-use datafusion_common::{DFSchemaRef, Result, ScalarValue};
+use datafusion_common::{DFSchema, DFSchemaRef, Result, ScalarValue};
 use datafusion_expr::expr::{Cast, InList, Like, TryCast};
 use datafusion_expr::{Between, BinaryExpr, Expr, ExprSchemable, LogicalPlan, Operator, lit};
 use datafusion_expr_common::casts::try_cast_literal_to_type;
@@ -36,7 +36,10 @@ impl AnalyzerRule for ConstNormalizationRule {
                 rewrite_plan_exprs(LogicalPlan::Filter(filter), schema)
             }
             LogicalPlan::TableScan(scan) => {
-                let schema = scan.projected_schema.clone();
+                let schema = Arc::new(DFSchema::try_from_qualified_schema(
+                    scan.table_name.clone(),
+                    &scan.source.schema(),
+                )?);
                 rewrite_plan_exprs(LogicalPlan::TableScan(scan), schema)
             }
             _ => Ok(Transformed::no(plan)),

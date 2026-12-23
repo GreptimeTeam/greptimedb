@@ -1527,13 +1527,25 @@ fn logical_named_scan(
     (scan, state)
 }
 
+fn project_named_scan(mut scan: Arc<RegionScanExec>, columns: &[&str]) -> Arc<RegionScanExec> {
+    let schema = scan.arrow_schema.clone();
+    let indices = columns
+        .iter()
+        .map(|name| schema.index_of(name).expect("the fixture column exists"))
+        .collect::<Vec<_>>();
+    Arc::get_mut(&mut scan)
+        .expect("the fixture scan is unique")
+        .arrow_schema = Arc::new(schema.project(&indices).expect("the projection is valid"));
+    scan
+}
+
 fn projected_named_scan(chunks: Vec<RawSeriesChunk>) -> (Arc<SeriesScanExec>, Arc<Mutex<State>>) {
     let (scan, state) = logical_named_scan(chunks, false);
+    let scan = project_named_scan(scan, &["host", "aux", "value", "ts"]);
     let plan = scan
         .try_to_named_local_projected_series_scan(
             "cpu",
             &["host".to_string(), "rack".to_string()],
-            &["host".to_string()],
             &["aux".to_string(), "value".to_string()],
         )
         .unwrap()
@@ -1598,6 +1610,90 @@ async fn local_projected_scan_rejects_missing_projected_label() {
     assert!(stream.next().await.is_none());
 }
 
+#[test]
+fn local_projected_scan_uses_actual_projection_in_binding_order() {
+    let (scan, state) = logical_named_scan(vec![], false);
+    let scan = project_named_scan(scan, &["rack", "host", "aux", "value", "ts"]);
+    let tags = vec!["host".to_string(), "rack".to_string()];
+    let fields = vec!["aux".to_string(), "value".to_string()];
+    let plan = scan
+        .try_to_named_local_projected_series_scan("cpu", &tags, &fields)
+        .unwrap()
+        .unwrap();
+    let projected = plan.projected_tags().unwrap();
+    assert_eq!(
+        projected
+            .iter()
+            .map(|tag| (tag.column_id, tag.name.as_ref()))
+            .collect::<Vec<_>>(),
+        [(7, "host"), (8, "rack")]
+    );
+    assert_eq!(state.lock().unwrap().projected_preflights, 1);
+
+    let (scan, _) = logical_named_scan(vec![], false);
+    let scan = project_named_scan(scan, &["rack", "aux", "value", "ts"]);
+    let plan = scan
+        .try_to_named_local_projected_series_scan("cpu", &tags, &fields)
+        .unwrap()
+        .unwrap();
+    let projected = plan.projected_tags().unwrap();
+    assert_eq!(projected.len(), 1);
+    assert_eq!(
+        (projected[0].column_id, projected[0].name.as_ref()),
+        (8, "rack")
+    );
+}
+
+#[test]
+fn local_projected_scan_preserves_empty_projection_distinct_from_complete_scan() {
+    let (scan, _) = logical_named_scan(vec![], false);
+    let scan = project_named_scan(scan, &["aux", "value", "ts"]);
+    let tags = vec!["host".to_string(), "rack".to_string()];
+    let fields = vec!["aux".to_string(), "value".to_string()];
+    let projected = scan
+        .clone()
+        .try_to_named_local_projected_series_scan("cpu", &tags, &fields)
+        .unwrap()
+        .unwrap();
+    assert!(
+        projected
+            .projected_tags()
+            .expect("the local projection is configured")
+            .is_empty()
+    );
+    let complete = scan
+        .try_to_named_series_scan("cpu", &tags, &fields)
+        .unwrap()
+        .unwrap();
+    assert!(complete.projected_tags().is_none());
+}
+
+#[test]
+fn local_projected_scan_refuses_a_projection_missing_a_requested_field() {
+    let (scan, state) = logical_named_scan(vec![], false);
+    let scan = project_named_scan(scan, &["host", "aux", "ts"]);
+    assert!(
+        scan.clone()
+            .try_to_named_local_projected_series_scan(
+                "cpu",
+                &["host".to_string()],
+                &["aux".to_string(), "value".to_string()],
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        scan.try_to_named_series_scan(
+            "cpu",
+            &["host".to_string()],
+            &["aux".to_string(), "value".to_string()],
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(state.lock().unwrap().projected_preflights, 0);
+}
+
 #[tokio::test]
 async fn tracked_scan_refuses_local_projection_and_keeps_full_tracked_frames() {
     let chunk = named_raw_chunk(
@@ -1622,7 +1718,7 @@ async fn tracked_scan_refuses_local_projection_and_keeps_full_tracked_frames() {
     let fields = vec!["aux".to_string(), "value".to_string()];
     let projected = scan
         .clone()
-        .try_to_named_local_projected_series_scan("cpu", &tags, &["host".to_string()], &fields)
+        .try_to_named_local_projected_series_scan("cpu", &tags, &fields)
         .unwrap();
     assert!(projected.is_none());
     {

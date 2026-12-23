@@ -792,23 +792,14 @@ impl FusedSeries {
         &self.binding
     }
 
-    /// The source-ordered tags an admitted regional `Partial` aggregate over this tree reads, or
-    /// `None` when the tree is another shape or its prefix cannot be admitted.
+    /// Whether the tree is an admitted regional `Partial` aggregate over this node's tags.
     ///
-    /// The grouping may be empty, `by(...)` or `without(...)`; the returned list preserves `tags`'
-    /// source order so a scan narrows its projection without reordering the source columns.
-    pub fn local_partial_aggregate_projection(
-        tree: &NativeTree,
-        tags: &[String],
-    ) -> Option<Vec<String>> {
-        let mut needed = HashSet::with_capacity(tags.len());
-        local_partial_reads(tree, tags, &mut needed)?;
-        Some(
-            tags.iter()
-                .filter(|tag| needed.contains(tag.as_str()))
-                .cloned()
-                .collect(),
-        )
+    /// The grouping may be empty, `by(...)` or `without(...)`; the scan's own projection decides
+    /// which labels it actually returns, and this only proves the prefix reads only labels the
+    /// binding can supply.
+    pub fn admits_local_partial_aggregate(&self) -> bool {
+        let mut needed = HashSet::with_capacity(self.binding.tags.len());
+        local_partial_reads(&self.tree, &self.binding.tags, &mut needed).is_some()
     }
 
     /// The physical node that runs raw frame sources as this node's inputs.
@@ -1148,11 +1139,6 @@ impl UserDefinedLogicalNodeCore for FusedSeries {
         };
         let mut needed = HashSet::with_capacity(self.binding.tags.len());
         local_partial_reads(&self.tree, &self.binding.tags, &mut needed)?;
-        for filter in &scan.filters {
-            for column in filter.column_refs() {
-                needed.insert(column.name.as_str());
-            }
-        }
         let bound_labels: HashSet<&str> = self.binding.tags.iter().map(String::as_str).collect();
         let mut required = Vec::new();
         for (index, field) in scan.projected_schema.fields().iter().enumerate() {
@@ -2703,26 +2689,41 @@ impl FusedSeriesExec {
                 )));
             }
             ensure_frame_matches_label_source(input.schema().as_ref(), label_source)?;
-            if let Some(projected) =
+            if let Some(scan) =
                 crate::extension_plan::raw_series_source::projected_series_scan(input.as_ref())
-                    .and_then(|scan| scan.projected_tags())
             {
-                let expected = FusedSeries::local_partial_aggregate_projection(&tree, &tags);
+                let projected = scan
+                    .projected_tags()
+                    .expect("a projected scan carries a projection");
+                let mut needed = HashSet::with_capacity(tags.len());
+                let admitted = local_partial_reads(&tree, &tags, &mut needed).is_some();
+                let mut projected_tags = projected.iter();
+                let mut pending = projected_tags.next();
+                let mut required_present = true;
+                for bound in tags
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|tag| *tag != METRIC_NAME)
+                {
+                    if pending.is_some_and(|actual| actual.name.as_ref() == bound) {
+                        needed.remove(bound);
+                        pending = projected_tags.next();
+                    } else if needed.contains(bound) {
+                        required_present = false;
+                    }
+                }
+                let projected_in_binding = pending.is_none();
                 let valid = format == FusedOutputFormat::SeriesFrame
                     && inputs.len() == 1
                     && index == 0
                     && source_kinds[index] == FusedInputKind::Raw
-                    && expected.as_ref().is_some_and(|expected| {
-                        projected.len() == expected.len()
-                            && projected
-                                .iter()
-                                .zip(expected)
-                                .all(|(actual, expected)| actual.name.as_ref() == expected.as_str())
-                    });
+                    && admitted
+                    && projected_in_binding
+                    && required_present;
                 if !valid {
                     return Err(DataFusionError::Plan(
                         "a local projected series scan is only valid for one validated regional \
-                         Partial over a single raw source whose label dependencies this node proves"
+                         Partial over a single raw source whose required labels the projection carries"
                             .into(),
                     ));
                 }

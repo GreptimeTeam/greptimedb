@@ -4948,16 +4948,16 @@ async fn build_dist_count_projection_plan(
         .unwrap()
 }
 
-/// Direct `count`/`sum` over one verified Narthex logical table keeps only grouping tags and
-/// filter columns in the bare Partial scan projection while the binding keeps the full tag list
-/// and order.
+/// Direct `count`/`sum` over one verified Narthex logical table keeps only grouping tags in the
+/// bare Partial scan projection while the binding keeps the full tag list and order; a pushed-only
+/// filter column stays in the scan predicate.
 #[tokio::test]
 async fn native_direct_aggregate_over_narthex_projects_only_grouping_tags() {
     let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
     for (query, keep_tag, tag_predicate) in [
         ("count(some_metric)", false, false),
         ("sum(some_metric)", false, false),
-        (r#"sum(some_metric{tag_0="x"})"#, true, true),
+        (r#"sum(some_metric{tag_0="x"})"#, false, true),
         ("count by (tag_0) (some_metric)", true, false),
         ("sum by (tag_0) (some_metric)", true, false),
     ] {
@@ -5125,8 +5125,9 @@ async fn native_group_projection_follows_partial_label_dependencies() {
 }
 
 /// The `Partial` split is placed by the complete-series route proof; projection pruning only
-/// narrows that already-placed producer's scan. Beyond grouping tags, the projection keeps filter
-/// columns and labels the admitted aggregate kinds, windows, maps and scalar binaries read.
+/// narrows that already-placed producer's scan. Beyond grouping tags, the projection keeps labels
+/// the admitted aggregate kinds, windows, maps and scalar binaries read; a pushed-only filter
+/// column stays in the scan predicate rather than its output projection.
 #[tokio::test]
 async fn native_partial_projection_keeps_dependencies_and_drops_unrelated_tags() {
     let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
@@ -5138,7 +5139,7 @@ async fn native_partial_projection_keeps_dependencies_and_drops_unrelated_tags()
         ("sum by (missing) (some_metric)", vec![]),
         (
             r#"sum by (tag_0) (rate(some_metric{tag_1="x"}[5m]))"#,
-            vec!["tag_0", "tag_1"],
+            vec!["tag_0"],
         ),
         ("sum without (tag_0) (some_metric)", vec!["tag_1", "tag_2"]),
         (

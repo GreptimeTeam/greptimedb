@@ -167,32 +167,21 @@ fn plan_fused_series(
         ));
     }
     let mut series_inputs = Vec::with_capacity(physical_inputs.len());
-    let local_projection = if physical_inputs.len() == 1 {
-        FusedSeries::local_partial_aggregate_projection(fused.tree(), &binding.tags)
-    } else {
-        None
-    };
+    let local_projection = physical_inputs.len() == 1 && fused.admits_local_partial_aggregate();
     for (physical, field_names) in physical_inputs.iter().zip(source_fields) {
         let Some(scan) = physical.downcast_ref::<RegionScanExec>() else {
             return Ok(None);
         };
         let prepared_scan = prepared_region_scan(scan, target_partitions)?;
-        let series_scan = match &local_projection {
-            Some(projected) => {
-                match series_scan_projected(
-                    &prepared_scan,
-                    metric_name,
-                    &binding.tags,
-                    projected,
-                    &field_names,
-                )? {
-                    Some(scan) => scan,
-                    None => {
-                        series_scan_ready(&prepared_scan, metric_name, &binding.tags, &field_names)?
-                    }
+        let series_scan = if local_projection {
+            match series_scan_projected(&prepared_scan, metric_name, &binding.tags, &field_names)? {
+                Some(scan) => scan,
+                None => {
+                    series_scan_ready(&prepared_scan, metric_name, &binding.tags, &field_names)?
                 }
             }
-            None => series_scan_ready(&prepared_scan, metric_name, &binding.tags, &field_names)?,
+        } else {
+            series_scan_ready(&prepared_scan, metric_name, &binding.tags, &field_names)?
         };
         series_inputs.push((
             series_scan.clone() as Arc<dyn ExecutionPlan>,
@@ -300,16 +289,10 @@ fn series_scan_projected(
     scan: &Arc<RegionScanExec>,
     metric_name: &str,
     tags: &[String],
-    projected_tags: &[String],
     fields: &[String],
 ) -> DfResult<Option<Arc<SeriesScanExec>>> {
     let logical_tags = logical_scan_tags(tags);
-    Arc::clone(scan).try_to_named_local_projected_series_scan(
-        metric_name,
-        &logical_tags,
-        projected_tags,
-        fields,
-    )
+    Arc::clone(scan).try_to_named_local_projected_series_scan(metric_name, &logical_tags, fields)
 }
 
 /// The ordering an input declares when it produces raw frames that carry their own labels.

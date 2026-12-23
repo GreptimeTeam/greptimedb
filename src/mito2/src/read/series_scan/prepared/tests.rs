@@ -3167,6 +3167,27 @@ async fn projected_scan_series_read_request_projection_keeps_matcher_and_partiti
             chunks.len(),
             "distinct series stay separate after label pruning"
         );
+        let mut expected_tags = projected
+            .iter()
+            .map(|tag| tag.name.to_string())
+            .collect::<Vec<_>>();
+        expected_tags.sort_unstable();
+        for chunk in &chunks {
+            let labels = chunk
+                .metric
+                .as_ref()
+                .expect("projected chunks carry partial labels");
+            let mut emitted = labels
+                .tags()
+                .iter()
+                .map(|label| label.name.to_string())
+                .collect::<Vec<_>>();
+            emitted.sort_unstable();
+            assert_eq!(
+                emitted, expected_tags,
+                "emitted partial labels must be exactly the projected tags"
+            );
+        }
         let mut tsids = chunks
             .iter()
             .map(|chunk| match &chunk.identity {

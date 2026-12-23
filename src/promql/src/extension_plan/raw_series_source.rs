@@ -739,6 +739,7 @@ pub(crate) mod tests {
     use datatypes::data_type::ConcreteDataType;
     use datatypes::prelude::Value;
     use datatypes::schema::{ColumnSchema, SchemaRef as DatatypesSchemaRef};
+    use datatypes::series::frame::SeriesIdentityEncoding;
     use datatypes::series::frame::{
         LABEL_DECODE_VERSION, LabelDecodeColumn, LabelDecodeEncoding, LabelDecodeTag,
         pack_raw_series_chunk,
@@ -907,6 +908,9 @@ pub(crate) mod tests {
         chunks: Vec<RawSeriesChunk>,
         explicit_labels: bool,
         ordering: SeriesOrdering,
+        output_schema: Option<DatatypesSchemaRef>,
+        projected: bool,
+        identity_encoding: SeriesIdentityEncoding,
     }
 
     /// The scanner's raw series answer: `chunks` under the binding the scan declared.
@@ -966,7 +970,9 @@ pub(crate) mod tests {
         }
 
         fn schema(&self) -> DatatypesSchemaRef {
-            Arc::clone(&self.metadata.schema)
+            self.output_schema
+                .clone()
+                .unwrap_or_else(|| Arc::clone(&self.metadata.schema))
         }
 
         fn metadata(&self) -> RegionMetadataRef {
@@ -994,6 +1000,22 @@ pub(crate) mod tests {
             _label_source: &RawLabelSource,
         ) -> Result<Option<Arc<SeriesSchema>>, BoxedError> {
             Ok(Some(series_schema(&declared_fields())))
+        }
+
+        fn raw_series_projected_schema(
+            &self,
+            _label_source: &RawLabelSource,
+            _projected_tags: &[BoundTag],
+        ) -> Result<Option<Arc<SeriesSchema>>, BoxedError> {
+            if self.projected {
+                Ok(Some(series_schema(&declared_fields())))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn raw_series_identity_encoding(&self) -> SeriesIdentityEncoding {
+            self.identity_encoding
         }
 
         fn raw_series_has_explicit_labels(
@@ -1068,6 +1090,9 @@ pub(crate) mod tests {
             chunks,
             explicit_labels,
             ordering,
+            output_schema: None,
+            projected: false,
+            identity_encoding: Default::default(),
         };
         let scan = Arc::new(
             RegionScanExec::new(Box::new(scanner), ScanRequest::default(), None)
@@ -1076,6 +1101,94 @@ pub(crate) mod tests {
         scan.try_to_series_scan(per_series_labels())
             .expect("the fixture binding is legal")
             .expect("the fixture scanner answers raw series")
+    }
+
+    /// A projected two-tag region layout for the label-projection checks: `host` and `job` are
+    /// the primary key, `value` and `ts` the field and time index.
+    fn projected_region_metadata() -> RegionMetadataRef {
+        let mut builder = RegionMetadataBuilder::new(RegionId::new(1024, 2));
+        builder
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "host",
+                    ConcreteDataType::string_datatype(),
+                    false,
+                ),
+                semantic_type: SemanticType::Tag,
+                column_id: 1,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new("job", ConcreteDataType::string_datatype(), false),
+                semantic_type: SemanticType::Tag,
+                column_id: 4,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                )
+                .with_time_index(true),
+                semantic_type: SemanticType::Timestamp,
+                column_id: 2,
+            })
+            .push_column_metadata(ColumnMetadata {
+                column_schema: ColumnSchema::new(FIELD, ConcreteDataType::float64_datatype(), true),
+                semantic_type: SemanticType::Field,
+                column_id: 3,
+            })
+            .primary_key(vec![1, 4]);
+        Arc::new(builder.build().expect("the fixture metadata is valid"))
+    }
+
+    fn projected_schema(metadata: &RegionMetadataRef, columns: &[&str]) -> DatatypesSchemaRef {
+        let column_schemas = columns
+            .iter()
+            .map(|name| {
+                metadata
+                    .schema
+                    .column_schema_by_name(name)
+                    .expect("the fixture column exists")
+                    .clone()
+            })
+            .collect();
+        Arc::new(datatypes::schema::Schema::new(column_schemas))
+    }
+
+    /// A local projected raw-series leaf over a two-tag region whose actual scan projection
+    /// contains exactly `projected_columns`.
+    pub(crate) fn local_projected_scan(
+        logical_tags: &[&str],
+        projected_columns: &[&str],
+    ) -> Arc<SeriesScanExec> {
+        let metadata = projected_region_metadata();
+        let mut properties = ScannerProperties::new(vec![vec![]], false, 0);
+        properties.set_logical_region(true);
+        let scanner = RawSeriesScanner {
+            output_schema: Some(projected_schema(&metadata, projected_columns)),
+            metadata,
+            properties,
+            chunks: Vec::new(),
+            explicit_labels: false,
+            ordering: SeriesOrdering::Contiguous,
+            projected: true,
+            identity_encoding: SeriesIdentityEncoding::MetricId,
+        };
+        let scan = Arc::new(
+            RegionScanExec::new(Box::new(scanner), ScanRequest::default(), None)
+                .expect("the fixture scanner scans"),
+        );
+        let scan = Arc::new(
+            scan.with_new_partitions(vec![vec![]], 1)
+                .expect("the fixture partitions"),
+        );
+        let logical_tags = logical_tags
+            .iter()
+            .map(|tag| (*tag).to_string())
+            .collect::<Vec<_>>();
+        scan.try_to_named_local_projected_series_scan("cpu", &logical_tags, &declared_fields())
+            .expect("the fixture binding is legal")
+            .expect("the fixture scanner answers local projected series")
     }
 
     /// A [`RawSeriesSourceExec`] over `child`, as the region planner builds one.
