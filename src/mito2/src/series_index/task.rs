@@ -5387,18 +5387,32 @@ mod tests {
         for region_id in &remote_ids {
             regions.insert_region(engine.get_region(*region_id).unwrap());
         }
-        let resources = series_task_resources(&env, regions, plugins);
         let (state, receiver) = SeriesIndexTaskState::new(0, 8);
-        drop(state);
+        let state = Arc::new(state);
+        let resources = Arc::new(SeriesTaskResources {
+            worker_id: 0,
+            merge_cache: None,
+            regions,
+            schema_metadata_manager: env.get_schema_metadata_manager(),
+            state: state.clone(),
+            plugins,
+            unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
+            local_semaphore: Arc::new(Semaphore::new(1)),
+            series_index_cache: None,
+            periodic_maintenance_runs: AtomicUsize::new(0),
+            selection_calls: AtomicUsize::new(0),
+        });
         let dispatch = Arc::new(Semaphore::new(2));
-        let mut task = test_series_index_task_with_dispatch(
+        let task = test_series_index_task_with_dispatch(
             resources.clone(),
             receiver,
             Duration::from_secs(3600),
             dispatch.clone(),
         );
+        let handle = tokio::spawn(task.run());
 
-        // Another worker already holds one of the two node-wide permits.
+        // Another worker already holds one of the two node-wide permits, and this worker's
+        // only local slot is busy, so the local region can only be parked.
         let held_elsewhere = dispatch.clone().try_acquire_owned().unwrap();
         let busy = resources
             .local_semaphore
@@ -5406,47 +5420,30 @@ mod tests {
             .acquire_owned()
             .await
             .unwrap();
-        task.enqueue_ready(local_id, MaintenanceTrigger::Periodic);
-        for region_id in &remote_ids {
-            task.enqueue_ready(*region_id, MaintenanceTrigger::Periodic);
+        for region_id in std::iter::once(local_id).chain(remote_ids.iter().copied()) {
+            state.wake(region_id);
         }
-        task.try_schedule_ready(None);
 
         let _first = tokio::time::timeout(Duration::from_secs(10), job_rx.recv())
             .await
             .expect("the first remote region is dispatched")
             .expect("the remote merge job");
-        assert_eq!(task.drivers.len(), 1);
-        assert_eq!(
-            dispatch.available_permits(),
-            0,
-            "the local slot holder is parked and both permits are in use"
-        );
-        assert!(
-            !task.waits_for_local_slot,
-            "the second remote region still waits for a permit, so the queue keeps watching it"
-        );
-        assert!(task.awaits_dispatch_permit());
 
-        // The other worker returns its permit; the waiting remote region starts.
+        // Returning the permit is the only event; the event loop itself must observe it and
+        // drive the region that is still queued.
         drop(held_elsewhere);
-        let permit =
-            tokio::time::timeout(Duration::from_secs(10), dispatch.clone().acquire_owned())
-                .await
-                .expect("the released permit is available")
-                .unwrap();
-        task.try_schedule_ready(Some(permit));
         let _second = tokio::time::timeout(Duration::from_secs(10), job_rx.recv())
             .await
-            .expect("the waiting remote region is dispatched once a permit is free")
+            .expect("the released permit wakes the event loop")
             .expect("the second remote merge job");
-        assert_eq!(task.drivers.len(), 2);
 
         drop(busy);
         release.add_permits(8);
-        while !task.drivers.is_empty() {
-            let _ = tokio::time::timeout(Duration::from_secs(10), task.drivers.next()).await;
-        }
+        state.stop();
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("the task stops")
+            .unwrap();
         engine.stop().await.unwrap();
     }
 
