@@ -19,6 +19,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -689,13 +690,15 @@ class BenchmarkImagePullTest(unittest.TestCase):
         run = self.root / "run"
         files = ["corpora/main/manifest.json", "corpora/main/files.jsonl", "expected/main.json",
                  "expected/main.execution.json", "runs/tempo/operations.jsonl", "s3/runs/greptimedb/run.json",
-                 "s3/report/inputs/corpora/main/manifest.json", "baseline/s3/runs/greptimedb/run.json"]
+                 "s3/report/inputs/corpora/main/manifest.json", "baseline/s3/runs/greptimedb/run.json",
+                 "metadata/runtime-image.json"]
         for name in files + ["corpora/main/part-000", "scratch/sort", "s3/scratch/sort", "s3/corpora/main/part-000"]:
             path = run / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(name)
+        metadata = shutil.copytree(run / "metadata", self.root / "tracesbench-metadata")
         result = self.workflow_step("tracesbench", "Stage benchmark artifacts", RUN_ROOT=str(run),
-                                    METADATA_ROOT=str(run / "metadata"), DATASET="main", RUNNER_TEMP=str(self.root))
+                                    METADATA_ROOT=str(metadata), DATASET="main", RUNNER_TEMP=str(self.root))
         self.assertEqual(0, result.returncode, result.stderr)
         archive = self.root / "tracesbench-artifacts"
         self.assertEqual({str(p.relative_to(archive)): p.read_text() for p in archive.rglob("*") if p.is_file()},
