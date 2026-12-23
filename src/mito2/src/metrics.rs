@@ -67,9 +67,6 @@ lazy_static! {
     /// Global write buffer size in bytes.
     pub static ref WRITE_BUFFER_BYTES: IntGauge =
         register_int_gauge!("greptime_mito_write_buffer_bytes", "mito write buffer bytes").unwrap();
-    /// Global memtable dictionary size in bytes.
-    pub static ref MEMTABLE_DICT_BYTES: IntGauge =
-        register_int_gauge!("greptime_mito_memtable_dict_bytes", "mito memtable dictionary size in bytes").unwrap();
     /// Gauge for open regions in each worker.
     pub static ref REGION_COUNT: IntGaugeVec =
         register_int_gauge_vec!(
@@ -723,9 +720,6 @@ lazy_static! {
     /// Counter of read operations on puffin files.
     pub static ref INDEX_PUFFIN_READ_OP_TOTAL: IntCounter = INDEX_IO_OP_TOTAL
         .with_label_values(&["read", "puffin"]);
-    /// Counter of seek operations on puffin files.
-    pub static ref INDEX_PUFFIN_SEEK_OP_TOTAL: IntCounter = INDEX_IO_OP_TOTAL
-        .with_label_values(&["seek", "puffin"]);
     /// Counter of write operations on puffin files.
     pub static ref INDEX_PUFFIN_WRITE_OP_TOTAL: IntCounter = INDEX_IO_OP_TOTAL
         .with_label_values(&["write", "puffin"]);
