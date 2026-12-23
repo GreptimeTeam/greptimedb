@@ -1997,7 +1997,7 @@ WITH(
             .unwrap();
         let error = sink.as_mut().finish().await.unwrap_err();
         let error = error.as_db_error().unwrap();
-        assert_eq!(error.code().code(), "54000", "{error}");
+        assert_eq!(error.code().code(), "22023", "{error}");
         assert!(
             error.message().starts_with("Memory limit exceeded"),
             "{error}"

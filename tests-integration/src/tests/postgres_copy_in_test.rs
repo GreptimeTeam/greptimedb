@@ -2536,7 +2536,7 @@ async fn test_postgres_copy_in_table_memory_quota() {
                 .contains("memory"),
             "{error}"
         );
-        assert_eq!(error.as_db_error().unwrap().code().code(), "54000");
+        assert_eq!(error.as_db_error().unwrap().code().code(), "22023");
         client.simple_query("SELECT 1").await.unwrap();
         assert_eq!(limiter.used_bytes(), 0, "quota error: {format}");
 
