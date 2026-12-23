@@ -250,6 +250,8 @@ pub fn assign_partition_ranges_with_min_rows(
     partition_ranges
 }
 
+type NamedSeriesBinding = (RawLabelSource, Arc<SeriesSchema>, Option<Arc<[BoundTag]>>);
+
 impl RegionScanExec {
     pub fn new(
         scanner: RegionScannerRef,
@@ -742,7 +744,7 @@ impl RegionScanExec {
         logical_tags: &[String],
         field_names: &[String],
         projected_tags: Option<&[String]>,
-    ) -> DfResult<Option<(RawLabelSource, Arc<SeriesSchema>, Option<Arc<[BoundTag]>>)>> {
+    ) -> DfResult<Option<NamedSeriesBinding>> {
         if !self.is_partition_set || field_names.is_empty() {
             return Ok(None);
         }
