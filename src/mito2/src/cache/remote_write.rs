@@ -120,6 +120,9 @@ impl RemoteSstBypass {
 
     /// Queues the next bytes of the output, or abandons the bypass when the
     /// queue is full.
+    ///
+    /// The parallel Parquet writer hands over a whole encoded row group before
+    /// upload chunking, so each group must fit the byte budget on its own.
     pub(crate) fn write(&self, bytes: &Bytes) {
         if bytes.is_empty() {
             return;

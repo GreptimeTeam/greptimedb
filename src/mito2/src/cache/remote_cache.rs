@@ -245,7 +245,9 @@ pub struct RemoteWriteContext {
     pub cache_window_start: i64,
     /// Window width, in seconds.
     pub window_secs: i64,
-    /// Queued bytes allowed per output before the bypass is dropped.
+    /// Maximum queued bytes per output (4 MiB by default). A single encoded
+    /// write over this limit disables caching for the whole SST, even with an
+    /// empty queue. The object store upload continues.
     pub max_pending_bytes: usize,
     /// Queued frames allowed per output before the bypass is dropped.
     pub queue_capacity: usize,

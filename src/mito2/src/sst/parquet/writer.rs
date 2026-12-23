@@ -1103,7 +1103,10 @@ mod tests {
     use crate::sst::FormatType;
     use crate::sst::parquet::tests::NoopIndexBuilder;
     use crate::test_util::TestEnv;
-    use crate::test_util::sst_util::{new_record_batch_by_range, sst_region_metadata};
+    use crate::test_util::sst_util::{
+        build_test_binary_test_region_metadata, new_record_batch_by_range,
+        new_record_batch_with_binary_values, sst_region_metadata,
+    };
 
     struct GatedObjectStoreWriter {
         inner: oio::Writer,
@@ -1153,26 +1156,12 @@ mod tests {
 
     /// Writes `batches` as one compaction output set with a write authorization.
     async fn write_with_bypass(
+        metadata: RegionMetadataRef,
         authorized_window: i64,
         batches: Vec<RecordBatch>,
         opts: WriteOptions,
     ) -> BypassWrite {
-        write_with_bypass_and_store(
-            ObjectStore::new(Memory::default()).unwrap(),
-            authorized_window,
-            batches,
-            opts,
-        )
-        .await
-    }
-
-    async fn write_with_bypass_and_store(
-        store: ObjectStore,
-        authorized_window: i64,
-        batches: Vec<RecordBatch>,
-        opts: WriteOptions,
-    ) -> BypassWrite {
-        let metadata = Arc::new(sst_region_metadata());
+        let store = ObjectStore::new(Memory::default()).unwrap();
         let region_id = metadata.region_id;
         let cache = Arc::new(InMemoryRemoteCache::default());
         let context = RemoteWriteContext {
@@ -1258,6 +1247,7 @@ mod tests {
     ) {
         // Timestamps 0..8ms fall into the 60s window starting at 0.
         let write = write_with_bypass(
+            Arc::new(sst_region_metadata()),
             0,
             vec![new_record_batch_by_range(&["a", "b"], 0, 8)],
             WriteOptions {
@@ -1286,10 +1276,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_oversized_encoded_row_group_skips_cache_but_uploads_sst() {
+        use rand::rngs::StdRng;
+        use rand::{RngCore, SeedableRng};
+
+        // Use incompressible data so the first row group alone exceeds the budget.
+        let mut value = vec![0; DEFAULT_BYPASS_PENDING_BYTES + 64 * 1024];
+        StdRng::seed_from_u64(42).fill_bytes(&mut value);
+        let batch = new_record_batch_with_binary_values("a", &[value]);
+        let mut write = write_with_bypass(
+            build_test_binary_test_region_metadata(),
+            0,
+            vec![batch],
+            WriteOptions {
+                encode_parallelism: 2,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(write.ssts.len(), 1);
+        let sst = &write.ssts[0];
+        let metadata = sst.file_metadata.as_ref().unwrap();
+        assert_eq!(metadata.num_row_groups(), 1);
+        assert!(metadata.row_group(0).compressed_size() > DEFAULT_BYPASS_PENDING_BYTES as i64);
+        assert_eq!(write.stored_of(0).len() as u64, sst.file_size);
+
+        // The writer has dropped. Wait for the forwarding task to release its
+        // cache reference before ruling out a late publication.
+        timeout(Duration::from_secs(5), async {
+            while Arc::get_mut(&mut write.cache).is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the bypass must release the cache");
+        assert!(write.cache.published().is_empty());
+    }
+
+    #[tokio::test]
     async fn test_sst_bypass_skips_a_file_outside_the_authorized_window() {
         // The batch covers window 0, so a plan that authorized window 60 must
         // not publish it.
         let write = write_with_bypass(
+            Arc::new(sst_region_metadata()),
             60,
             vec![new_record_batch_by_range(&["a", "b"], 0, 8)],
             WriteOptions::default(),
@@ -1312,6 +1341,7 @@ mod tests {
         // backfilled window, the second the authorized one. A writer that keeps
         // the first file's bypass or its decision publishes nothing.
         let write = write_with_bypass(
+            Arc::new(sst_region_metadata()),
             120,
             vec![
                 new_record_batch_by_range(&["a", "a"], 0, 1000),
