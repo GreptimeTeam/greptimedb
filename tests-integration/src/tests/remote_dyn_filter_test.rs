@@ -296,13 +296,14 @@ async fn test_time_range_join_chunk_select_e2e() {
 
         let metrics = query::analyze_plan_metrics_to_json_value(&plan, false).unwrap();
         let stage0 = &metrics[0]["plan"];
-        let chunk = find_plan_node(stage0, "TimeRangeJoinChunkExec");
+        let chunks = plan_nodes(stage0, "TimeRangeJoinChunkExec");
+        let throttle = plan_nodes(stage0, "ThrottleExec");
         if enabled {
-            assert!(
-                find_plan_node(stage0, "ThrottleExec").is_some(),
-                "{metrics}"
-            );
-            let chunk = chunk.unwrap_or_else(|| panic!("expected the chunked join: {metrics}"));
+            assert!(!throttle.is_empty(), "{metrics}");
+            let chunk = chunks
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("expected the chunked join: {metrics}"));
             for metric in [
                 "chunk_segments",
                 "chunk_segments_released",
@@ -315,14 +316,21 @@ async fn test_time_range_join_chunk_select_e2e() {
                 );
             }
         } else {
-            assert!(
-                find_plan_node(stage0, "HashJoinExec").is_some(),
-                "{metrics}"
-            );
-            assert!(chunk.is_none(), "{metrics}");
-            assert!(
-                find_plan_node(stage0, "ThrottleExec").is_none(),
-                "{metrics}"
+            assert!(chunks.is_empty(), "{metrics}");
+            assert!(throttle.is_empty(), "{metrics}");
+        }
+
+        let hash_joins = plan_nodes(stage0, "HashJoinExec");
+        assert_eq!(hash_joins.len(), 1, "{metrics}");
+        assert_eq!(hash_joins[0]["output_rows"].as_u64(), Some(4), "{metrics}");
+
+        let merge_scans = plan_nodes(stage0, "MergeScanExec");
+        assert_eq!(merge_scans.len(), 2, "{metrics}");
+        for merge_scan in merge_scans {
+            assert_eq!(
+                merge_scan["output_rows"].as_u64(),
+                Some(4),
+                "enabled={enabled}: {metrics}"
             );
         }
     }
@@ -598,14 +606,25 @@ async fn execute_sql_with_time_range_join_chunk(
         .unwrap()
 }
 
-fn find_plan_node<'a>(node: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+fn plan_nodes<'a>(node: &'a serde_json::Value, name: &str) -> Vec<&'a serde_json::Value> {
+    let mut nodes = Vec::new();
+    collect_plan_nodes(node, name, &mut nodes);
+    nodes
+}
+
+fn collect_plan_nodes<'a>(
+    node: &'a serde_json::Value,
+    name: &str,
+    nodes: &mut Vec<&'a serde_json::Value>,
+) {
     if node["name"] == name {
-        return Some(node);
+        nodes.push(node);
     }
-    node["children"]
-        .as_array()?
-        .iter()
-        .find_map(|child| find_plan_node(child, name))
+    if let Some(children) = node["children"].as_array() {
+        for child in children {
+            collect_plan_nodes(child, name, nodes);
+        }
+    }
 }
 
 fn assert_no_seq_scan_dyn_filter(explain: &str) {

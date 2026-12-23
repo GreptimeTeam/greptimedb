@@ -793,7 +793,7 @@ fn accumulate_internal_elapsed_compute(plan: &Arc<dyn ExecutionPlan>, elapsed_co
     if leaf_scan(plan).is_some() {
         return;
     }
-    if (plan.is::<AggregateExec>() || plan.is::<RepartitionExec>())
+    if (plan.is::<AggregateExec>() || plan.is::<RepartitionExec>() || plan.is::<FilterExec>())
         && let Some(elapsed) = plan
             .metrics()
             .and_then(|metrics| metrics.elapsed_compute())
@@ -1192,9 +1192,12 @@ mod tests {
     use datafusion::execution::{SessionState, SessionStateBuilder};
     use datafusion::functions_aggregate::expr_fn::count;
     use datafusion::physical_expr::PhysicalExpr;
-    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column as PhysicalColumn, Literal};
+    use datafusion::physical_plan::filter::FilterExec;
+    use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, Time};
     use datafusion::physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
+        execute_stream,
     };
     use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
     use datafusion_common::{Column, Result as DfResult, ScalarValue};
@@ -1224,10 +1227,10 @@ mod tests {
 
     use super::throttle::ThrottleExec;
     use super::{
-        TimeRangeChunkSourceExec, full_flow_auto_bound_pair, full_flow_query_context,
-        full_flow_snapshot_binding, hour_segments, maybe_wrap_physical_plan, optimize_segment_leaf,
-        scan_sequence_ineligible, segment_logical_plan, segment_requests_match,
-        timestamp_literal_expr,
+        TimeRangeChunkSourceExec, accumulate_internal_elapsed_compute, full_flow_auto_bound_pair,
+        full_flow_query_context, full_flow_snapshot_binding, hour_segments,
+        maybe_wrap_physical_plan, optimize_segment_leaf, scan_sequence_ineligible,
+        segment_logical_plan, segment_requests_match, timestamp_literal_expr,
     };
     use common_time::timestamp::TimeUnit;
 
@@ -1761,6 +1764,45 @@ mod tests {
             filters.contains("TimestampMillisecond(3000, None)"),
             "{filters}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_internal_elapsed_compute_includes_residual_filter() {
+        let provider = Arc::new(TestTableProvider::new(
+            TEST_ROWS.to_vec(),
+            false,
+            ScanRequest::default(),
+        ));
+        let session = test_session(None);
+        let scan = provider
+            .scan(&session, Some(&vec![0]), &[], None)
+            .await
+            .unwrap();
+        let predicate = Arc::new(BinaryExpr::new(
+            Arc::new(PhysicalColumn::new("ts", 0)),
+            Operator::Gt,
+            Arc::new(Literal::new(ScalarValue::TimestampMillisecond(
+                Some(TEST_ROWS[0]),
+                None,
+            ))),
+        ));
+        let filter: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(predicate, scan).unwrap());
+
+        let mut stream = execute_stream(Arc::clone(&filter), session.task_ctx()).unwrap();
+        let mut rows = 0;
+        while let Some(batch) = stream.next().await {
+            rows += batch.unwrap().num_rows();
+        }
+        assert_eq!(rows, TEST_ROWS.len() - 1);
+
+        let elapsed = Time::new();
+        accumulate_internal_elapsed_compute(&filter, &elapsed);
+        assert_eq!(
+            filter.metrics().unwrap().elapsed_compute(),
+            Some(elapsed.value())
+        );
+        assert!(elapsed.value() > 0);
     }
 
     #[tokio::test]

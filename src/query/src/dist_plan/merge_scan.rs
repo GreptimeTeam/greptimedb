@@ -883,6 +883,17 @@ impl MergeScanExec {
     /// remote input, mutable execution state is reset, and the optional remote
     /// dynamic filter producer is not inherited from the template.
     pub(crate) fn with_remote_input(&self, plan: LogicalPlan) -> Result<Self> {
+        self.rebuild_with_remote_input(plan, false)
+    }
+
+    /// Returns a segment stage that reports its local operator metrics into
+    /// this template while keeping remote sub-stage metrics and watermark
+    /// proof segment-local.
+    pub(crate) fn with_segment_remote_input(&self, plan: LogicalPlan) -> Result<Self> {
+        self.rebuild_with_remote_input(plan, true)
+    }
+
+    fn rebuild_with_remote_input(&self, plan: LogicalPlan, share_metrics: bool) -> Result<Self> {
         if self.broadcast.is_some() {
             return Err(DataFusionError::Internal(
                 "MergeScanExec with a materialized build side cannot replace its remote input"
@@ -894,8 +905,15 @@ impl MergeScanExec {
                 "MergeScanExec remote input schema changed".to_string(),
             ));
         }
-        let metric = ExecutionPlanMetricsSet::new();
-        let scan_metric = MergeScanMetric::new(&metric);
+        let (metric, scan_metric) = if share_metrics {
+            // Cloning `MergeScanMetric` keeps the shared max lock, so ready and
+            // finish times stay a maximum across concurrent segment partitions.
+            (self.metric.clone(), self.scan_metric.clone())
+        } else {
+            let metric = ExecutionPlanMetricsSet::new();
+            let scan_metric = MergeScanMetric::new(&metric);
+            (metric, scan_metric)
+        };
         let mut rebuilt = self.clone();
         rebuilt.plan = plan;
         rebuilt.metric = metric;
@@ -3310,6 +3328,43 @@ mod tests {
                 watermark: None,
             }]
         );
+    }
+
+    #[test]
+    fn segment_stage_shares_template_metrics_without_sharing_segment_state() {
+        let template = merge_scan_exec_with_sorted_input(1, 1);
+        let segment = template
+            .with_segment_remote_input(template.remote_input().clone())
+            .unwrap();
+
+        assert!(!Arc::ptr_eq(
+            &template.sub_stage_metrics,
+            &segment.sub_stage_metrics
+        ));
+        assert!(!Arc::ptr_eq(
+            &template.partition_metrics,
+            &segment.partition_metrics
+        ));
+        assert!(!Arc::ptr_eq(
+            &template.captured_remote_dyn_filters,
+            &segment.captured_remote_dyn_filters
+        ));
+
+        segment.scan_metric.record_output_batch_rows(4);
+        assert_eq!(segment.metrics().unwrap().output_rows(), Some(4));
+        assert_eq!(template.metrics().unwrap().output_rows(), Some(4));
+
+        template.scan_metric.record_ready(Duration::from_nanos(10));
+        segment.scan_metric.record_ready(Duration::from_nanos(4));
+        assert_eq!(template.scan_metric.ready_time.value(), 10);
+        segment.scan_metric.record_ready(Duration::from_nanos(20));
+        assert_eq!(template.scan_metric.ready_time.value(), 20);
+
+        let fresh = template
+            .with_remote_input(template.remote_input().clone())
+            .unwrap();
+        assert_eq!(fresh.metrics().unwrap().output_rows(), Some(0));
+        assert_eq!(template.metrics().unwrap().output_rows(), Some(4));
     }
 
     #[test]

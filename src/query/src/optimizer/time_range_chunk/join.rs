@@ -209,10 +209,29 @@ pub(crate) async fn try_wrap_join(
         });
     }
 
+    let template = fresh_join_template(join)?;
+    if template.schema() != candidate.schema()
+        || !same_join_output_partitioning(
+            template.output_partitioning(),
+            candidate.output_partitioning(),
+        )
+        || template.output_ordering() != candidate.output_ordering()
+        || template.pipeline_behavior() != candidate.pipeline_behavior()
+        || template.boundedness() != candidate.boundedness()
+    {
+        reject!("template_properties");
+    }
+    let Some((template_left, template_right)) = join_merge_scans(&template) else {
+        reject!("template_merge_scans");
+    };
+    if !Arc::ptr_eq(&template_left, &left_merge) || !Arc::ptr_eq(&template_right, &right_merge) {
+        reject!("template_merge_scans");
+    }
+
     let segment_count = segment_inputs.len();
     let schema = candidate.schema();
     let chunks = JoinChunks::new(
-        Arc::clone(&candidate),
+        template,
         Arc::clone(&left_merge),
         Arc::clone(&right_merge),
         segment_inputs,
@@ -351,6 +370,22 @@ fn join_merge_scans(
         .first()
         .map(|child| Arc::clone(child))?;
     Some((left, right))
+}
+
+/// Rebuilds a join with fresh metrics, `left_fut`, dynamic-filter state, and no prepared build.
+fn fresh_join_template(join: &HashJoinExec) -> DfResult<Arc<dyn ExecutionPlan>> {
+    HashJoinExecBuilder::new(
+        Arc::clone(join.left()),
+        Arc::clone(join.right()),
+        join.on().to_vec(),
+        *join.join_type(),
+    )
+    .with_projection_ref(join.projection.clone())
+    .with_partition_mode(*join.partition_mode())
+    .with_null_equality(join.null_equality())
+    .with_null_aware(join.null_aware)
+    .with_fetch(join.fetch())
+    .build_exec()
 }
 
 fn analyze_remote_side(remote: &LogicalPlan) -> DfResult<Option<RemoteSide>> {
@@ -881,13 +916,17 @@ impl JoinChunks {
         let (left_leaf, right_leaf) = validate_join_template(self, schema, &template)?;
         let refreshed_left = fresh_join_leaf(&left_leaf)?;
         let refreshed_right = fresh_join_leaf(&right_leaf)?;
-        let template = refresh_join_leaves(
+        let refreshed = refresh_join_leaves(
             &template,
             &left_leaf,
             &right_leaf,
             Arc::clone(&refreshed_left),
             Arc::clone(&refreshed_right),
         )?;
+        let Some(refreshed_join) = refreshed.downcast_ref::<HashJoinExec>() else {
+            reject_template!("template_not_hash_join");
+        };
+        let template = fresh_join_template(refreshed_join)?;
         if template.schema() != *schema
             || !same_join_output_partitioning(
                 template.output_partitioning(),
@@ -1093,7 +1132,8 @@ fn instantiate_node(
         } else {
             &segment.right_plan
         };
-        let rebuilt = Arc::new(merge.with_remote_input(plan.clone())?) as Arc<dyn ExecutionPlan>;
+        let rebuilt =
+            Arc::new(merge.with_segment_remote_input(plan.clone())?) as Arc<dyn ExecutionPlan>;
         leaves.push((Arc::clone(node), Arc::clone(&rebuilt)));
         return Ok(rebuilt);
     }
@@ -1108,18 +1148,13 @@ fn instantiate_node(
                 child, left_leaf, right_leaf, segment, leaves,
             )?);
         }
-        let rebuilt = HashJoinExecBuilder::new(
-            rebuilt_children[0].clone(),
-            rebuilt_children[1].clone(),
-            join.on().to_vec(),
-            *join.join_type(),
-        )
-        .with_projection_ref(join.projection.clone())
-        .with_partition_mode(*join.partition_mode())
-        .with_null_equality(join.null_equality())
-        .with_null_aware(join.null_aware)
-        .with_fetch(node.fetch())
-        .build_exec()?;
+        // Share the sanitized template's metrics set so stage-0 join counters include every
+        // segment. Partitioned ordinary joins build their left side per partition and never
+        // touch the cloned `left_fut`.
+        let rebuilt = join
+            .builder()
+            .with_new_children(rebuilt_children)?
+            .build_exec()?;
         if rebuilt.schema() != node.schema()
             || !same_join_output_partitioning(
                 rebuilt.output_partitioning(),
