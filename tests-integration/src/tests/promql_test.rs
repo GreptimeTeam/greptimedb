@@ -4442,6 +4442,30 @@ async fn native_promql_discovery_over_mixed_time_units() {
         assert_eq!(expected, sum, "sum at {step}");
     }
 
+    // `count_over_time` reads `(t - 2s, t]` on the stored ticks: the -1s samples are out and the
+    // 1.000999s microsecond sample is counted at 2s.
+    observer.clear();
+    let rows = native_rows(
+        native_tql_output(
+            &instance,
+            r#"TQL EVAL (1, 2, '1s') count_over_time({__name__=~"sensor_a|sensor_b"}[2s])"#,
+            true,
+        )
+        .await,
+        None,
+    )
+    .await;
+    assert_native_rows_plan(&observer);
+    assert_eq!(
+        vec![
+            (1000, "host=a".to_string(), 1.0),
+            (1000, "host=b".to_string(), 1.0),
+            (2000, "host=a".to_string(), 2.0),
+            (2000, "host=b".to_string(), 3.0),
+        ],
+        rows
+    );
+
     // `scalar` of that sum reports the one element it folds.
     observer.clear();
     let scalar = native_scalar_rows(

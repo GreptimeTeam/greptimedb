@@ -823,10 +823,32 @@ mod tests {
         assert_eq!(vec![-1_000_000, 0, 1_000_000], frame_ticks(&published[0]));
     }
 
-    /// A plan that declares no series frame cannot be re-declared.
+    /// A plan that does not declare exactly one value field cannot be re-declared.
     #[test]
     fn frame_redeclare_refuses_a_plan_it_cannot_restate() {
         assert!(redeclared_schema(&frame_schema("humidity"), "a").is_ok());
+        let two_fields = common_query::series_frame::raw_series_frame_schema_with_ordering(
+            &Arc::new(SeriesSchema {
+                fields: Arc::from([
+                    FieldSpec {
+                        name: Arc::from("a"),
+                    },
+                    FieldSpec {
+                        name: Arc::from("b"),
+                    },
+                ]),
+                eval_grid: None,
+            }),
+            &RawLabelSource::Explicit,
+            SeriesOrdering::Contiguous,
+        )
+        .expect("the two-field fixture frame is legal");
+        assert!(
+            redeclared_schema(&two_fields, "a")
+                .expect_err("a frame of two value fields cannot be declared as one")
+                .to_string()
+                .contains("a frame of 2 value fields cannot be declared as one")
+        );
         let frame = LogicalPlan::EmptyRelation(EmptyRelation {
             produce_one_row: false,
             schema: Arc::new(
