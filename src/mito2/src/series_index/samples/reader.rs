@@ -19,6 +19,7 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use common_cache::paged::PageFetchStats;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datatypes::arrow::array::{
     Array, ArrayRef, BinaryArray, DictionaryArray, Float64Array, Int64Array,
@@ -610,11 +611,12 @@ impl SamplesFormatReader for SamplesReader {
                     } else {
                         let tail_groups = tail_groups.clone();
                         metadata_cache::load(
-                            cache.as_ref(), MetadataIdentity::SamplesDirectory(object),
+                            cache.as_ref(), MetadataIdentity::SamplesDirectory(object.clone()),
                             |groups: &Vec<metadata::Group>| groups.capacity() * std::mem::size_of::<metadata::Group>(),
                             move || async move { tail_groups[descriptor.part_id as usize].all(&descriptor) },
                         ).await?
                     };
+                    let area = PartArea::new(reader.clone(), cache.clone(), object, 0..samples.parts[part.part_id as usize].file_size);
                     // A full sample scan can stream adjacent groups with one bounded read.
                     let read_ahead = complete
                         && projection.iter().any(|&column| column >= 2);
@@ -665,7 +667,7 @@ impl SamplesFormatReader for SamplesReader {
                             )),
                             None => None,
                         };
-                        for batch in decoder.read_group(&reader, group, prefetched, &request, ids, &projection, projected.clone(), disk_schema.clone(), page_schema.as_ref(), metrics, reservation.as_ref()).await? {
+                        for batch in decoder.read_group(&area, group, prefetched, &request, ids, &projection, projected.clone(), disk_schema.clone(), page_schema.as_ref(), metrics, reservation.as_ref()).await? {
                             metrics.batches += 1;
                             metrics.output_rows += batch.num_rows() as u64;
                             yield MergeSamples::Batch(batch);
@@ -1790,6 +1792,36 @@ async fn fetch_columns(
     Ok(())
 }
 
+/// Reads sorted ranges through the page cache, or returns `None` when the cache is off or the
+/// scan has no memory for its aligned pages.
+pub(super) async fn fetch_cached(
+    reader: &PartArea,
+    ranges: &[Range<u64>],
+    reservation: Option<&MemoryReservation>,
+) -> Result<Option<(Vec<bytes::Bytes>, PageFetchStats)>> {
+    let Some(reservation) = reservation else {
+        return reader.cached_ranges(ranges, None).await;
+    };
+    // Charge aligned I/O to the existing key, block, or read-ahead consumer.
+    // The worker keeps this part of the charge if the requesting stream is dropped.
+    let Some(bytes) = reader.sorted_page_fetch_bytes(ranges) else {
+        return Ok(None);
+    };
+    if reservation.try_grow(bytes).is_err() {
+        return Ok(None);
+    }
+    let charge = Arc::new(reservation.split(bytes));
+    let cached = reader.cached_ranges(ranges, Some(charge.clone())).await?;
+    // Retain only the requested bytes under the caller's original reservation.
+    Ok(cached.map(|(buffers, stats)| {
+        let buffers = buffers
+            .iter()
+            .map(|b| bytes::Bytes::copy_from_slice(b))
+            .collect();
+        (buffers, stats)
+    }))
+}
+
 /// Fetches nearby ranges in bounded merged reads.
 async fn fetch_ranges(
     reader: &PartArea,
@@ -1806,36 +1838,13 @@ async fn fetch_ranges(
 
     // The page cache aligns its own reads. Only the direct path merges ranges here.
     let started = Instant::now();
-    let cached = if let Some(reservation) = reservation {
-        // Charge aligned I/O to the existing key, block, or read-ahead consumer.
-        // The worker keeps this part of the charge if the requesting stream is dropped.
-        if let Some(bytes) = reader.sorted_page_fetch_bytes(ranges)
-            && reservation.try_grow(bytes).is_ok()
-        {
-            let charge = Arc::new(reservation.split(bytes));
-            reader
-                .cached_ranges(ranges, Some(charge.clone()))
-                .await?
-                .map(|(buffers, stats)| {
-                    // Retain only the requested bytes under the caller's original reservation.
-                    let buffers = buffers
-                        .iter()
-                        .map(|b| bytes::Bytes::copy_from_slice(b))
-                        .collect();
-                    (buffers, stats)
-                })
-        } else {
-            None
-        }
-    } else {
-        reader.cached_ranges(ranges, None).await?
-    };
+    let cached = fetch_cached(reader, ranges, reservation).await?;
     if let Some((buffers, stats)) = cached {
         metrics.columnar_payload_fetch_wall += started.elapsed();
         metrics.payload_cache_misses += stats.cache_miss as u64;
-        metrics.payload_reads += u64::from(stats.loaded_bytes > 0);
+        metrics.payload_reads += u64::from(stats.loaded_bytes() > 0);
         metrics.payload_cache_hits += stats.cache_hit as u64;
-        metrics.fetched_bytes += stats.loaded_bytes;
+        metrics.fetched_bytes += stats.loaded_bytes();
         return Ok(buffers);
     }
 

@@ -443,7 +443,13 @@ impl PartArea {
                 reader,
             )
             .await
-            .map(Some)
+            .map(|(buffers, mut stats)| {
+                for range in &mut stats.loaded_ranges {
+                    range.start += self.bounds.start;
+                    range.end += self.bounds.start;
+                }
+                Some((buffers, stats))
+            })
             .map_err(|error| {
                 if let Some(source) = super::find_shared_page_source::<crate::error::Error>(&error)
                 {
