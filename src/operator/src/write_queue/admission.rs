@@ -299,6 +299,11 @@ impl Admission {
     /// is "no new charge from this call survives", not "the budget is
     /// unchanged".
     ///
+    /// A rejected call releases the admission state lock before destroying
+    /// the offered record's metadata, so a metadata destructor can re-enter
+    /// admission without deadlocking. The record charge stays reserved until
+    /// after the record is destroyed.
+    ///
     /// Charge ownership, settlement and drop fallback are documented on
     /// [`AdmittedRecord`].
     pub(crate) fn admit(&self, mut record: Record) -> Result<AdmittedRecord, AdmissionError> {
@@ -359,6 +364,11 @@ impl Admission {
         let retained_request = match record.retain_request(request) {
             Ok(retained_request) => Arc::new(retained_request),
             Err(_) => {
+                // Release the state lock before dropping metadata: an owner
+                // stored in the metadata may run arbitrary cleanup that
+                // re-enters admission. Keep the record charge reserved until
+                // the record metadata is gone.
+                drop(state);
                 drop(record);
                 drop(record_charge);
                 return Err(AdmissionError::InvalidRecord);

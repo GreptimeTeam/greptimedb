@@ -144,6 +144,12 @@ pub(crate) fn plan_meta_with_binary_default(payload: Bytes) -> PlanMeta {
     }
 }
 
+/// Conservative estimate of the exclusive metadata allocations in one value
+/// returned by [`plan_meta_with_binary_default`]: the column vector, the
+/// column schema and its name. The binary payload allocation itself is
+/// accounted for separately.
+pub(crate) const BINARY_DEFAULT_METADATA_BYTES: u64 = 256;
+
 /// The real payload backing allocation with an observable destruction probe.
 ///
 /// [`Bytes::from_owner`] drops the owner when the last clone of the resulting
@@ -295,8 +301,12 @@ fn test_admission_rejects_already_retained_request_and_rolls_back_reservation() 
     // completion charges are still alive, after the rejected request guard
     // was released.
     let existing_request_bytes = 10 + REQUEST_HANDLE_ALLOWANCE;
+    // The probe's backing buffer is exclusive to this record's metadata, so
+    // its estimate adds a small conservative allowance to the column fixture.
+    const METADATA_PROBE_BYTES: u64 = 128;
+    let record_bytes = BINARY_DEFAULT_METADATA_BYTES + METADATA_PROBE_BYTES;
     let metadata_expected_bytes =
-        existing_request_bytes + RECORD_STATE_ALLOWANCE + COMPLETION_STATE_ALLOWANCE;
+        existing_request_bytes + record_bytes + RECORD_STATE_ALLOWANCE + COMPLETION_STATE_ALLOWANCE;
     let metadata_dropped = Arc::new(AtomicBool::new(false));
     let payload = Bytes::from_owner(MetadataDropProbe {
         data: vec![7; 32],
@@ -307,7 +317,7 @@ fn test_admission_rejects_already_retained_request_and_rolls_back_reservation() 
     let mut record_to_admit = record_with(
         RecordCharge::Estimated {
             exclusive_bytes: 10,
-            record_bytes: 0,
+            record_bytes,
             shared: Vec::new(),
         },
         |init| init.plan_meta = plan_meta_with_binary_default(payload),
@@ -411,12 +421,12 @@ async fn test_zero_retry_budget_closes_window_at_admission() {
         |init| init.retry_budget = Duration::ZERO,
     );
 
+    let now = tokio::time::Instant::now();
     let admitted = admission.admit(record).unwrap();
 
-    // A zero retry budget leaves no open retry window: the deadline
-    // equals the sampling instant.
-    let deadline = admitted.retry_deadline();
-    assert!(!admitted.is_before_retry_deadline_at(deadline));
+    // A zero retry budget sets the deadline to the admission instant; a positive
+    // budget would move it past `now`.
+    assert_eq!(admitted.retry_deadline(), now);
 }
 
 #[test]
@@ -674,12 +684,15 @@ fn test_real_shared_payload_and_charge_lifetimes() {
     let shared = Arc::new(budget.reserve(shared_bytes).unwrap());
     let shared_weak = Arc::downgrade(&shared);
     let exclusive_bytes = 64;
+    // The shared charge covers the binary payload allocation; each record
+    // accounts only for its own exclusive column metadata.
+    let record_bytes = BINARY_DEFAULT_METADATA_BYTES;
 
     let mut first = admission
         .admit(record_with(
             RecordCharge::Estimated {
                 exclusive_bytes,
-                record_bytes: 0,
+                record_bytes,
                 shared: vec![Arc::clone(&shared)],
             },
             |init| init.plan_meta = plan_meta_with_binary_default(payload.clone()),
@@ -689,7 +702,7 @@ fn test_real_shared_payload_and_charge_lifetimes() {
         .admit(record_with(
             RecordCharge::Estimated {
                 exclusive_bytes,
-                record_bytes: 0,
+                record_bytes,
                 shared: vec![Arc::clone(&shared)],
             },
             |init| init.plan_meta = plan_meta_with_binary_default(payload),
@@ -700,7 +713,9 @@ fn test_real_shared_payload_and_charge_lifetimes() {
     // record's own estimates are charged in addition.
     assert_eq!(
         budget.retained_bytes(),
-        shared_bytes + admitted_bytes(exclusive_bytes) + admitted_bytes(exclusive_bytes)
+        shared_bytes
+            + admitted_bytes_with_record(exclusive_bytes, record_bytes)
+            + admitted_bytes_with_record(exclusive_bytes, record_bytes)
     );
     assert!(!dropped.load(Ordering::SeqCst));
 
