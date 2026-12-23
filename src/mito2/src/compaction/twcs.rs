@@ -1699,6 +1699,24 @@ mod tests {
     use crate::test_util::memtable_util::metadata_for_test;
     use crate::test_util::scheduler_util::SchedulerEnv;
 
+    /// Common test triggers and no time window; tests override what they exercise.
+    fn test_picker() -> TwcsPicker {
+        TwcsPicker {
+            trigger_file_num: 4,
+            active_window_l1_merge_trigger: 8,
+            inactive_window_trigger_file_num: 2,
+            inactive_window_l1_merge_trigger: 8,
+            time_window_seconds: None,
+            max_output_file_size: None,
+            append_mode: false,
+            merge_mode: MergeMode::LastRow,
+            max_background_tasks: None,
+            time_range: None,
+            all_windows_inactive: false,
+            metrics: Default::default(),
+        }
+    }
+
     fn assign_to_windows<'a>(
         files: impl Iterator<Item = &'a FileHandle>,
         time_window_size: i64,
@@ -1918,18 +1936,10 @@ mod tests {
             [(Some(0), None), (None, None), (Some(1024), Some(1024))]
         {
             let picker = TwcsPicker {
-                trigger_file_num: 4,
-                active_window_l1_merge_trigger: 8,
                 inactive_window_trigger_file_num: 4,
-                inactive_window_l1_merge_trigger: 8,
                 time_window_seconds: Some(3),
                 max_output_file_size,
-                append_mode: false,
-                merge_mode: MergeMode::LastRow,
-                max_background_tasks: None,
-                time_range: None,
-                all_windows_inactive: false,
-                metrics: Default::default(),
+                ..test_picker()
             };
 
             let output = picker.pick(&compaction_region).await.unwrap().unwrap();
@@ -1944,18 +1954,9 @@ mod tests {
     #[tokio::test]
     async fn test_pick_expired_ssts_without_marking_compacting() {
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 4,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
         let compaction_region = compaction_region_with_expired_sst().await;
 
@@ -2003,18 +2004,8 @@ mod tests {
         ];
         let compaction_region = compaction_region_with_ssts(files, Duration::from_secs(60)).await;
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let output = picker.pick(&compaction_region).await.unwrap().unwrap();
@@ -2083,17 +2074,8 @@ mod tests {
         region.ttl = None;
         let picker = TwcsPicker {
             trigger_file_num: 2,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(60),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let output = picker.pick(&region).await.unwrap().unwrap();
@@ -2179,18 +2161,8 @@ mod tests {
             max_parallelism: 1,
         };
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3600),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         assert!(picker.pick(&compaction_region).await.unwrap().is_none());
@@ -2751,17 +2723,8 @@ mod tests {
                 );
             let output = TwcsPicker {
                 trigger_file_num: 2,
-                active_window_l1_merge_trigger: 8,
-                inactive_window_trigger_file_num: 2,
                 inactive_window_l1_merge_trigger: 2,
-                time_window_seconds: None,
-                max_output_file_size: None,
-                append_mode: false,
-                merge_mode: MergeMode::LastRow,
-                max_background_tasks: None,
-                time_range: None,
-                all_windows_inactive: false,
-                metrics: Default::default(),
+                ..test_picker()
             }
             .build_output_with_time_range(RegionId::from_u64(0), windows, active_window, None)
             .await
@@ -2904,18 +2867,8 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 3);
         let active_window = find_latest_window_in_seconds(files.iter(), 3);
         let output = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 4,
-            inactive_window_l1_merge_trigger: 8,
-            time_window_seconds: None,
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         }
         .build_output_with_time_range(RegionId::from_u64(0), windows, active_window, None)
         .await
@@ -2945,17 +2898,9 @@ mod tests {
         // Create picker with trigger_file_num of 4 so single files won't form runs in first window
         let picker = TwcsPicker {
             trigger_file_num: 4, // High enough to prevent runs in first window
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 4,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let active_window = find_latest_window_in_seconds(files.iter(), 3);
@@ -2996,17 +2941,10 @@ mod tests {
 
         let picker = TwcsPicker {
             trigger_file_num: 2,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
             max_output_file_size: Some(1000),
             append_mode: true,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let active_window = find_latest_window_in_seconds(files.iter(), 3);
@@ -3032,18 +2970,11 @@ mod tests {
         ];
         let windows = assign_to_windows(files.iter(), 1);
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 4,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(1),
             max_output_file_size: Some(1_000),
             append_mode: true,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let output = picker
@@ -3081,18 +3012,9 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 3);
 
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 4,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let active_window = find_latest_window_in_seconds(files.iter(), 3);
@@ -3132,17 +3054,9 @@ mod tests {
 
         let picker = TwcsPicker {
             trigger_file_num: num_files,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: num_files,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let active_window = find_latest_window_in_seconds(files.iter(), 3);
@@ -3183,18 +3097,9 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 3600);
 
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 4,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3600),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let active_window = find_latest_window_in_seconds(files.iter(), 3600);
@@ -3235,18 +3140,10 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 3600);
 
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 4,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3600),
             max_output_file_size: Some(1024 * 1024 * 1024),
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let active_window = find_latest_window_in_seconds(files.iter(), 3600);
@@ -3273,17 +3170,9 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 3);
         let picker = TwcsPicker {
             trigger_file_num: 2,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
             max_background_tasks: Some(1),
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let output = picker
@@ -3373,20 +3262,13 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 3);
         let picker = TwcsPicker {
             trigger_file_num: 2,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(3),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
             max_background_tasks: Some(1),
             time_range: TimestampRange::new(
                 Timestamp::new_millisecond(7_200),
                 Timestamp::new_millisecond(7_800),
             ),
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let output = picker
@@ -3413,18 +3295,8 @@ mod tests {
         ];
         let windows = assign_to_windows(files.iter(), 100);
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let output = picker
@@ -3444,18 +3316,11 @@ mod tests {
         ];
         let windows = assign_to_windows(files.iter(), 100);
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 8,
             inactive_window_l1_merge_trigger: 2,
             time_window_seconds: Some(100),
             max_output_file_size: Some(1_000),
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let output = picker
@@ -3477,17 +3342,8 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 100);
         let picker = TwcsPicker {
             trigger_file_num: 2,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let output = picker
@@ -3509,17 +3365,9 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 100);
         let picker = TwcsPicker {
             trigger_file_num: 3,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 3,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let output = picker
@@ -3540,17 +3388,9 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 100);
         let picker = TwcsPicker {
             trigger_file_num: 3,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 3,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let output = picker
@@ -3586,17 +3426,8 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 1000);
         let picker = TwcsPicker {
             trigger_file_num: 2,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(1000),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let output = picker
@@ -4386,18 +4217,10 @@ mod tests {
             )
         }));
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 4,
             inactive_window_l1_merge_trigger: 4,
             time_window_seconds: Some(1),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         for (case, files, expected_level, expected_len) in [
@@ -4440,18 +4263,8 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 1);
         let active_window = windows.keys().next().copied();
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(1),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let output = picker
@@ -4481,17 +4294,8 @@ mod tests {
         let active_window = windows.keys().next().copied();
         let picker = TwcsPicker {
             trigger_file_num: 16,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(1),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let output = picker
@@ -4533,18 +4337,10 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 1);
         let active_window = windows.keys().next().copied();
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 4,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(1),
             max_output_file_size: Some(512),
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let output = picker
@@ -4585,16 +4381,11 @@ mod tests {
         TwcsPicker {
             trigger_file_num: 2,
             active_window_l1_merge_trigger: 2,
-            inactive_window_trigger_file_num: 2,
             inactive_window_l1_merge_trigger: 2,
             time_window_seconds: Some(1),
             max_output_file_size: Some(100),
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
             max_background_tasks: Some(max_background_tasks),
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         }
     }
 
@@ -4944,18 +4735,9 @@ mod tests {
         ];
         let windows = assign_to_windows(files.iter(), 100);
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
             max_output_file_size: Some(2_000),
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let output = picker
@@ -4978,18 +4760,9 @@ mod tests {
         ];
         let windows = assign_to_windows(files.iter(), 100);
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
             max_output_file_size: Some(100_000),
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let output = picker
@@ -5012,18 +4785,9 @@ mod tests {
         ];
         let windows = assign_to_windows(files.iter(), 100);
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
             max_output_file_size: Some(100_000),
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let output = picker
@@ -5046,18 +4810,9 @@ mod tests {
         ];
         let windows = assign_to_windows(files.iter(), 100);
         let picker = TwcsPicker {
-            trigger_file_num: 4,
-            active_window_l1_merge_trigger: 8,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
             max_output_file_size: Some(1_000_000),
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let output = picker
@@ -5188,18 +4943,11 @@ mod tests {
         }
 
         let picker = TwcsPicker {
-            trigger_file_num: 4,
             active_window_l1_merge_trigger: 4,
-            inactive_window_trigger_file_num: 2,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(60),
             max_output_file_size: Some(512 * 1024 * 1024),
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
             max_background_tasks: Some(1),
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         for (case, key_range, extra_size, overlapping_a, expected_inputs) in [
@@ -5441,18 +5189,11 @@ mod tests {
             // overlap resolution to the window becoming inactive.
             let reduces_files = max_output_size > file_size;
             let picker = TwcsPicker {
-                trigger_file_num: 4,
                 active_window_l1_merge_trigger: 4,
-                inactive_window_trigger_file_num: 2,
-                inactive_window_l1_merge_trigger: 8,
                 time_window_seconds: Some(60),
                 max_output_file_size: Some(max_output_size),
-                append_mode: false,
-                merge_mode: MergeMode::LastRow,
                 max_background_tasks: Some(1),
-                time_range: None,
-                all_windows_inactive: false,
-                metrics: Default::default(),
+                ..test_picker()
             };
 
             for active_window in [Some(0), None] {
@@ -5537,18 +5278,13 @@ mod tests {
                 .map(FileHandle::file_id)
                 .collect::<HashSet<_>>();
             let picker = TwcsPicker {
-                trigger_file_num: 4,
                 active_window_l1_merge_trigger: 4,
-                inactive_window_trigger_file_num: 2,
                 inactive_window_l1_merge_trigger: 16,
                 time_window_seconds: Some(60),
                 max_output_file_size: Some(file_size),
-                append_mode: false,
-                merge_mode: MergeMode::LastRow,
                 max_background_tasks: Some(1),
-                time_range: None,
                 all_windows_inactive: manual,
-                metrics: Default::default(),
+                ..test_picker()
             };
             let mut files = window_files;
             files.push(l1_file(
@@ -5685,17 +5421,9 @@ mod tests {
         let windows = assign_to_windows(files.iter(), 100);
         let picker = TwcsPicker {
             trigger_file_num: 3,
-            active_window_l1_merge_trigger: 8,
             inactive_window_trigger_file_num: 3,
-            inactive_window_l1_merge_trigger: 8,
             time_window_seconds: Some(100),
-            max_output_file_size: None,
-            append_mode: false,
-            merge_mode: MergeMode::LastRow,
-            max_background_tasks: None,
-            time_range: None,
-            all_windows_inactive: false,
-            metrics: Default::default(),
+            ..test_picker()
         };
 
         let output = picker
