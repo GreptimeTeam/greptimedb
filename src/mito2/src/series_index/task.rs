@@ -360,6 +360,13 @@ struct ManualQueue {
     senders: VecDeque<oneshot::Sender<Result<()>>>,
 }
 
+/// Manual requests one region may have waiting for the same running work.
+///
+/// The command channel bounds what has not been drained yet, but every accepted request
+/// adds a waiter and a task that answers it. A client that retries a slow build must be
+/// refused at some point instead of growing that set for as long as the region is busy.
+const MAX_PENDING_MANUAL_PER_REGION: usize = 8;
+
 /// Active input reservations belong to one instance. A cancelled driver keeps its
 /// own AttemptRecord until it replies, but no longer owns a reservation or a wake.
 struct ActiveAttempts {
@@ -1330,14 +1337,18 @@ impl SeriesIndexTask {
     fn queue_manual(&mut self, region: &MitoRegionRef, sender: oneshot::Sender<Result<()>>) {
         let region_id = region.region_id;
         self.prune_stale_pending_manual(region_id, Some(region));
-        self.pending_manual
+        let queue = self
+            .pending_manual
             .entry(region_id)
             .or_insert_with(|| ManualQueue {
                 origin: Arc::downgrade(region),
                 senders: VecDeque::new(),
-            })
-            .senders
-            .push_back(sender);
+            });
+        if queue.senders.len() >= MAX_PENDING_MANUAL_PER_REGION {
+            let _ = sender.send(Err(RegionBusySnafu { region_id }.build()));
+            return;
+        }
+        queue.senders.push_back(sender);
         self.enqueue_ready(region_id, MaintenanceTrigger::Manual);
     }
 
@@ -4895,6 +4906,48 @@ mod tests {
             !task.ready_wakes.contains_key(&region_id),
             "one wake gets exactly one retry"
         );
+        engine.stop().await.unwrap();
+    }
+
+    /// Manual requests past the per-region limit are refused instead of queued, so a client
+    /// that retries a slow build cannot grow the waiter set without bound.
+    #[tokio::test]
+    async fn test_manual_queue_stops_growing_past_its_limit() {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        let region = create_mergeable_series_region(&engine, region_id).await;
+        let regions = Arc::new(RegionMap::default());
+        regions.insert_region(region.clone());
+        let resources = series_task_resources(&env, regions, Plugins::new());
+        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
+        drop(state);
+        let mut task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
+
+        let mut queued = Vec::new();
+        for _ in 0..MAX_PENDING_MANUAL_PER_REGION {
+            let (sender, receiver) = oneshot::channel();
+            task.queue_manual(&region, sender);
+            queued.push(receiver);
+        }
+        let (sender, receiver) = oneshot::channel();
+        task.queue_manual(&region, sender);
+        assert!(
+            matches!(receiver.await.unwrap(), Err(Error::RegionBusy { .. })),
+            "a caller past the limit is answered instead of queued"
+        );
+        assert_eq!(
+            task.pending_manual[&region_id].senders.len(),
+            MAX_PENDING_MANUAL_PER_REGION,
+            "the queue keeps its bound"
+        );
+        drop(queued);
         engine.stop().await.unwrap();
     }
 
