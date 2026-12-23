@@ -2424,6 +2424,7 @@ fn decode_raw_explicit_reuses_previous_row_label_strings() {
         metric(Some("cpu"), &[("host", "a"), ("zone", "west")]),
         metric(Some("cpu"), &[("host", "a"), ("zone", "west")]),
         metric(Some("mem"), &[("host", "a"), ("region", "east")]),
+        metric(Some("mem"), &[("host", "b"), ("region", "east")]),
     ];
     let frames = expected
         .iter()
@@ -2459,6 +2460,10 @@ fn decode_raw_explicit_reuses_previous_row_label_strings() {
     assert!(!Arc::ptr_eq(b_name, c_name));
     assert!(!Arc::ptr_eq(&b.tags()[1].name, &c.tags()[1].name));
     assert!(!Arc::ptr_eq(&b.tags()[1].value, &c.tags()[1].value));
+    let d = labels[3];
+    assert_eq!(c.get("host"), Some("a"));
+    assert_eq!(d.get("host"), Some("b"));
+    assert!(Arc::ptr_eq(&c.tags()[0].name, &d.tags()[0].name));
 }
 
 #[test]
