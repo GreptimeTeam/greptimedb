@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Fixed byte blocks shared across row groups of an immutable Parquet file.
+//! Fixed-size byte pages for immutable Parquet files and Narthex part areas.
 
 use std::io;
 use std::mem;
@@ -22,19 +22,178 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use common_base::range_read::RangeReader;
+use common_cache::LoadPool;
 use common_cache::paged::{PageFetchStats, PagedCache};
 
-use crate::cache::columnar::MetadataPart;
+use crate::cache::columnar::NarthexPartKey;
 use crate::metrics;
 use crate::sst::file::RegionFileId;
 
-/// Default byte blocks, independent of the Parquet format's encoded data-page boundaries.
+/// Default cache page size in bytes, independent of the on-disk encoding.
 pub(crate) const PAGE_SIZE: u64 = 64 * 1024;
 
-/// Internal tuning knob, in bytes; read only when constructing a cache.
+/// Controls how a Narthex read handles missing pages.
+pub(crate) enum PageReadMode<'a> {
+    /// Shares the load with other readers and caches the result.
+    Load(&'a LoadPool),
+    /// Reads misses directly, without waiting for or starting a cache fill.
+    LookupOnly,
+}
+
+/// Shares one byte budget between Parquet and Narthex readers.
+#[derive(Clone)]
+pub(crate) struct SstPageCache {
+    cache: Arc<PagedCache<SstPageKey>>,
+}
+
+/// Both formats honor the original internal Parquet override, in bytes.
 const PAGE_SIZE_ENV: &str = "GREPTIME_PARQUET_PAGE_SIZE";
-/// Expire pages one hour after insertion; physical reclamation uses cache maintenance.
+/// Pages expire one hour after insertion.
 const PAGE_TTL: Duration = Duration::from_secs(3600);
+
+const PAGE_OVERHEAD: usize =
+    mem::size_of::<(SstPageKey, u64)>() + mem::size_of::<Bytes>() + mem::size_of::<u64>();
+/// Largest block whose bytes and entry overhead fit the cache's u32 weight.
+const MAX_PAGE_SIZE: u64 = u32::MAX as u64 - PAGE_OVERHEAD as u64;
+
+/// Identifies immutable SST bytes. Narthex page offsets are relative to the
+/// start of a payload or key area within a part.
+#[derive(Clone, Hash, PartialEq, Eq)]
+enum SstPageKey {
+    Parquet(RegionFileId),
+    Narthex {
+        part: NarthexPartKey,
+        area: Range<u64>,
+    },
+}
+
+impl SstPageKey {
+    fn narthex(part: &NarthexPartKey, area: &Range<u64>) -> Self {
+        Self::Narthex {
+            part: part.clone(),
+            area: area.clone(),
+        }
+    }
+}
+
+impl SstPageCache {
+    /// Resolves the shared page size once when constructing the cache.
+    pub(crate) fn from_env(capacity: u64) -> Self {
+        let value = std::env::var(PAGE_SIZE_ENV).ok();
+        Self::new(capacity, parse_page_size(value.as_deref()))
+    }
+
+    /// Recovers the Parquet file size from a requested page already in memory.
+    pub(crate) async fn known_parquet_file_size(
+        &self,
+        file: RegionFileId,
+        ranges: &[Range<u64>],
+    ) -> Option<u64> {
+        self.cache
+            .known_file_size(&SstPageKey::Parquet(file), ranges)
+            .await
+    }
+
+    /// Fetches ranges in input order, sharing missing blocks and returning [`PageFetchStats`].
+    /// The reader must address the immutable file identified by `file`.
+    pub(crate) async fn fetch_parquet<R: RangeReader + ?Sized>(
+        &self,
+        file: RegionFileId,
+        file_size: u64,
+        ranges: &[Range<u64>],
+        reader: &R,
+    ) -> Result<(Vec<Bytes>, PageFetchStats), Arc<io::Error>> {
+        // Also protect internal callers that supply an explicit block size.
+        if self.page_size() == 0 || self.page_size() > MAX_PAGE_SIZE {
+            return Err(Arc::new(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "Parquet cache page size {} is outside 1..={MAX_PAGE_SIZE} bytes",
+                    self.page_size()
+                ),
+            )));
+        }
+        let result = self
+            .cache
+            .fetch(SstPageKey::Parquet(file), file_size, ranges, reader)
+            .await?;
+        metrics::cache_page_fetch_metrics("page", &result.1);
+        Ok(result)
+    }
+
+    /// Returns the logical cache page size in bytes.
+    pub(crate) fn page_size(&self) -> u64 {
+        self.cache.page_size()
+    }
+
+    /// Checks for a completed page without recording a lookup event.
+    pub(crate) async fn contains_narthex_page(
+        &self,
+        part: &NarthexPartKey,
+        area: &Range<u64>,
+        page_id: u64,
+    ) -> bool {
+        self.cache
+            .contains(&SstPageKey::narthex(part, area), page_id)
+            .await
+    }
+
+    /// Fetches ranges relative to one immutable Narthex payload or key area.
+    pub(crate) async fn fetch_narthex<R: RangeReader + 'static>(
+        &self,
+        mode: PageReadMode<'_>,
+        part: &NarthexPartKey,
+        area: &Range<u64>,
+        ranges: &[Range<u64>],
+        reader: R,
+    ) -> Result<(Vec<Bytes>, PageFetchStats), Arc<io::Error>> {
+        let key = SstPageKey::narthex(part, area);
+        let size = area.end - area.start;
+        let result = match mode {
+            PageReadMode::Load(pool) => {
+                self.cache
+                    .fetch_in_pool(pool, key, size, ranges, Arc::new(reader))
+                    .await?
+            }
+            PageReadMode::LookupOnly => {
+                self.cache
+                    .fetch_lookup_only(key, size, ranges, &reader)
+                    .await?
+            }
+        };
+        metrics::cache_page_fetch_metrics("page", &result.1);
+        Ok(result)
+    }
+
+    /// Checks whether a Parquet page is resident without loading it.
+    #[cfg(test)]
+    pub(crate) async fn contains_parquet_page(&self, file: RegionFileId, page_id: u64) -> bool {
+        self.cache
+            .contains(&SstPageKey::Parquet(file), page_id)
+            .await
+    }
+
+    /// Creates a cache with the given byte capacity and page size.
+    fn new(capacity: u64, page_size: u64) -> Self {
+        Self::with_ttl(capacity, page_size, PAGE_TTL)
+    }
+
+    fn with_ttl(capacity: u64, page_size: u64, ttl: Duration) -> Self {
+        Self {
+            cache: Arc::new(PagedCache::new_with_ttl(
+                // Retain the original cache name for existing diagnostics.
+                "parquet_pages",
+                capacity,
+                page_size,
+                |_, bytes| (PAGE_OVERHEAD + bytes.len()).try_into().unwrap_or(u32::MAX),
+                metrics::cache_page_observer("page", "page", |hits, misses| {
+                    (usize::from(hits > 0), usize::from(misses > 0))
+                }),
+                Some(ttl),
+            )),
+        }
+    }
+}
 
 fn parse_page_size(value: Option<&str>) -> u64 {
     match value {
@@ -48,132 +207,6 @@ fn parse_page_size(value: Option<&str>) -> u64 {
                 PAGE_SIZE
             }
         },
-    }
-}
-
-/// Largest block whose bytes and entry overhead fit the cache's u32 weight.
-pub(crate) const MAX_PAGE_SIZE: u64 = u32::MAX as u64
-    - (mem::size_of::<(PageFile, u64)>() + mem::size_of::<Bytes>() + mem::size_of::<u64>()) as u64;
-
-/// Caches immutable Parquet file bytes in fixed-size blocks shared across row groups.
-#[derive(Clone, Hash, PartialEq, Eq)]
-enum PageFile {
-    Parquet(RegionFileId),
-    Narthex {
-        part: MetadataPart,
-        start: u64,
-        end: u64,
-    },
-}
-
-pub(crate) struct ParquetPageCache {
-    page_size: u64,
-    cache: Arc<PagedCache<PageFile>>,
-}
-
-impl ParquetPageCache {
-    /// Constructs the production cache, resolving the internal block-size override once.
-    pub(crate) fn from_env(capacity: u64) -> Arc<Self> {
-        let value = std::env::var(PAGE_SIZE_ENV).ok();
-        Self::new(capacity, parse_page_size(value.as_deref()))
-    }
-
-    /// Creates a cache with a total byte capacity and a byte-block size.
-    pub(crate) fn new(capacity: u64, page_size: u64) -> Arc<Self> {
-        Self::with_ttl(capacity, page_size, PAGE_TTL)
-    }
-
-    fn with_ttl(capacity: u64, page_size: u64, ttl: Duration) -> Arc<Self> {
-        Arc::new(Self {
-            page_size,
-            cache: Arc::new(PagedCache::new_with_ttl(
-                "parquet_pages",
-                capacity,
-                page_size,
-                |_: &(PageFile, u64), bytes: &Bytes| {
-                    (mem::size_of::<(PageFile, u64)>()
-                        + mem::size_of::<Bytes>()
-                        + mem::size_of::<u64>()
-                        + bytes.len())
-                    .try_into()
-                    .unwrap_or(u32::MAX)
-                },
-                metrics::cache_page_observer("page", "page", |hits, misses| {
-                    (usize::from(hits > 0), usize::from(misses > 0))
-                }),
-                Some(ttl),
-            )),
-        })
-    }
-
-    /// Recovers the immutable file size from a requested block already in memory.
-    pub(crate) async fn known_file_size(
-        &self,
-        file: RegionFileId,
-        ranges: &[Range<u64>],
-    ) -> Option<u64> {
-        self.cache
-            .known_file_size(&PageFile::Parquet(file), ranges)
-            .await
-    }
-
-    /// Fetches ranges in input order, sharing missing blocks and returning [`PageFetchStats`].
-    /// The reader must address the immutable file identified by `file`.
-    pub(crate) async fn fetch<R: RangeReader + ?Sized>(
-        &self,
-        file: RegionFileId,
-        file_size: u64,
-        ranges: &[Range<u64>],
-        reader: &R,
-    ) -> Result<(Vec<Bytes>, PageFetchStats), Arc<io::Error>> {
-        // Also protect internal callers that supply an explicit block size.
-        if self.page_size == 0 || self.page_size > MAX_PAGE_SIZE {
-            return Err(Arc::new(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "Parquet cache page size {} is outside 1..={MAX_PAGE_SIZE} bytes",
-                    self.page_size
-                ),
-            )));
-        }
-        let result = self
-            .cache
-            .fetch(PageFile::Parquet(file), file_size, ranges, reader)
-            .await?;
-        metrics::cache_page_fetch_metrics("page", &result.1);
-        Ok(result)
-    }
-
-    pub(crate) fn page_size(&self) -> u64 {
-        self.page_size
-    }
-
-    pub(crate) async fn fetch_narthex<R: RangeReader + 'static>(
-        &self,
-        pool: &common_cache::LoadPool,
-        part: MetadataPart,
-        area: Range<u64>,
-        ranges: &[Range<u64>],
-        reader: Arc<R>,
-    ) -> Result<(Vec<Bytes>, PageFetchStats), Arc<io::Error>> {
-        let size = area.end - area.start;
-        let key = PageFile::Narthex {
-            part,
-            start: area.start,
-            end: area.end,
-        };
-        let result = self
-            .cache
-            .fetch_in_pool(pool, key, size, ranges, reader)
-            .await?;
-        metrics::cache_page_fetch_metrics("page", &result.1);
-        Ok(result)
-    }
-
-    /// Checks whether a completed block is available without recording a lookup event.
-    #[cfg(test)]
-    pub(crate) async fn contains(&self, file: RegionFileId, page_id: u64) -> bool {
-        self.cache.contains(&PageFile::Parquet(file), page_id).await
     }
 }
 
@@ -204,12 +237,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_aligns_and_reuses_partial_overlaps_without_merging_reads() {
-        let cache = ParquetPageCache::new(1024 * 1024, PAGE_SIZE);
+        let cache = SstPageCache::new(1024 * 1024, PAGE_SIZE);
         let file = RegionFileId::new(RegionId::new(1, 1), FileId::random());
         let size = PAGE_SIZE * 2 + 10;
         let reader = Reader::default();
         let (result, stats) = cache
-            .fetch(
+            .fetch_parquet(
                 file,
                 size,
                 &[1..4, PAGE_SIZE - 2..PAGE_SIZE + 2, size - 3..size],
@@ -233,7 +266,7 @@ mod tests {
             &[0..PAGE_SIZE, PAGE_SIZE..PAGE_SIZE * 2, PAGE_SIZE * 2..size]
         );
         let (_, stats) = cache
-            .fetch(file, size, &[2..6, 4..8], &reader)
+            .fetch_parquet(file, size, &[2..6, 4..8], &reader)
             .await
             .unwrap();
         assert_eq!(
@@ -245,53 +278,80 @@ mod tests {
 
     #[tokio::test]
     async fn file_identity_includes_region_and_concurrent_reads_share() {
-        let cache = ParquetPageCache::new(1024 * 1024, PAGE_SIZE);
+        let cache = SstPageCache::new(1024 * 1024, PAGE_SIZE);
         let file_id = FileId::random();
         let first = RegionFileId::new(RegionId::new(1, 1), file_id);
         let second = RegionFileId::new(RegionId::new(2, 1), file_id);
         let reader = Reader::default();
         let ranges = [0..4, 2..6];
         let (a, b) = tokio::join!(
-            cache.fetch(first, 100, &ranges, &reader),
-            cache.fetch(first, 100, &ranges, &reader)
+            cache.fetch_parquet(first, 100, &ranges, &reader),
+            cache.fetch_parquet(first, 100, &ranges, &reader)
         );
         assert_eq!(a.unwrap().0, b.unwrap().0);
         assert_eq!(reader.0.lock().unwrap().len(), 1);
-        cache.fetch(second, 100, &ranges, &reader).await.unwrap();
+        cache
+            .fetch_parquet(second, 100, &ranges, &reader)
+            .await
+            .unwrap();
         assert_eq!(reader.0.lock().unwrap().len(), 2);
-        assert!(cache.contains(first, 0).await);
-        assert!(cache.contains(second, 0).await);
+        assert!(cache.contains_parquet_page(first, 0).await);
+        assert!(cache.contains_parquet_page(second, 0).await);
     }
 
     #[tokio::test]
-    async fn narthex_pages_are_shared_only_within_the_same_generation_part_and_area() {
-        let cache = ParquetPageCache::new(1024 * 1024, PAGE_SIZE);
-        let pool = common_cache::LoadPool::new(std::num::NonZeroUsize::MIN, tokio::spawn);
-        let reader = Arc::new(Reader::default());
+    async fn pages_are_isolated_by_format_generation_part_and_area() {
+        let cache = SstPageCache::new(1024 * 1024, PAGE_SIZE);
+        let pool = LoadPool::new(std::num::NonZeroUsize::MIN, tokio::spawn);
         let generation = FileId::random();
-        for (id, part, area, misses) in [
-            (generation, 0, 4..12, 1),
-            (generation, 0, 4..12, 0),
-            (FileId::random(), 0, 4..12, 1),
-            (generation, 1, 4..12, 1),
-            (generation, 0, 12..20, 1),
-            (generation, 0, 4..16, 1),
+        let region = RegionId::new(1, 1);
+        let ranges = [0..2, 2..4];
+        let parquet = RegionFileId::new(region, generation);
+        cache
+            .fetch_parquet(parquet, 8, &ranges, &Reader::default())
+            .await
+            .unwrap();
+
+        let merge = cache.clone();
+        let samples = Some((region, Arc::<str>::from("samples")));
+        for (id, part_id, samples_location, area, misses) in [
+            (generation, 0, None, 4..12, 1),
+            (generation, 0, None, 4..12, 0),
+            (generation, 0, samples.clone(), 4..12, 1),
+            (generation, 0, samples, 4..12, 0),
+            (FileId::random(), 0, None, 4..12, 1),
+            (generation, 1, None, 4..12, 1),
+            (generation, 0, None, 12..20, 1),
+            (generation, 0, None, 4..16, 1),
         ] {
-            let (_, stats) = cache
+            let part = NarthexPartKey {
+                generation: id,
+                part_id,
+                samples_location,
+            };
+            let (bytes, stats) = cache
                 .fetch_narthex(
-                    &pool,
-                    MetadataPart {
-                        generation: id,
-                        part_id: part,
-                        samples_location: None,
-                    },
-                    area,
-                    std::slice::from_ref(&(0..2)),
-                    reader.clone(),
+                    PageReadMode::Load(&pool),
+                    &part,
+                    &area,
+                    &ranges,
+                    Reader::default(),
                 )
                 .await
                 .unwrap();
             assert_eq!(stats.cache_miss, misses);
+            let (cached, stats) = merge
+                .fetch_narthex(
+                    PageReadMode::LookupOnly,
+                    &part,
+                    &area,
+                    &ranges,
+                    Reader::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(cached, bytes);
+            assert_eq!((stats.cache_hit, stats.cache_miss), (1, 0));
         }
     }
 
@@ -301,7 +361,7 @@ mod tests {
         let size = PAGE_SIZE * 2 + 10;
         // Include a non-power-of-two size: the layout only requires a nonzero divisor.
         for page_size in [1, 37, 4096, PAGE_SIZE, PAGE_SIZE * 4] {
-            let cache = ParquetPageCache::new(16 * 1024 * 1024, page_size);
+            let cache = SstPageCache::new(16 * 1024 * 1024, page_size);
             let reader = Reader::default();
             let boundary = page_size.min(size - 1);
             let ranges = [
@@ -315,11 +375,17 @@ mod tests {
                 .iter()
                 .map(|r| Bytes::from(r.clone().map(|n| n as u8).collect::<Vec<_>>()))
                 .collect();
-            let (actual, _) = cache.fetch(file, size, &ranges, &reader).await.unwrap();
+            let (actual, _) = cache
+                .fetch_parquet(file, size, &ranges, &reader)
+                .await
+                .unwrap();
             assert_eq!(actual, expected);
             let reads = reader.0.lock().unwrap().len();
             assert!(reader.0.lock().unwrap().iter().all(|r| r.end <= size));
-            let (cached, stats) = cache.fetch(file, size, &ranges, &reader).await.unwrap();
+            let (cached, stats) = cache
+                .fetch_parquet(file, size, &ranges, &reader)
+                .await
+                .unwrap();
             assert_eq!(cached, expected);
             assert_eq!(stats.cache_miss, 0);
             assert_eq!(reader.0.lock().unwrap().len(), reads);
@@ -333,11 +399,11 @@ mod tests {
         let strategy = CacheStrategy::EnableAll(Arc::new(
             CacheManager::builder().page_cache_size(1024 * 1024).build(),
         ));
-        let cache = strategy.parquet_page_cache().unwrap();
+        let cache = strategy.sst_page_cache().unwrap();
         let reader = Reader::default();
         let file = RegionFileId::new(RegionId::new(1, 1), FileId::random());
         cache
-            .fetch(file, PAGE_SIZE * 2, std::slice::from_ref(&(0..1)), &reader)
+            .fetch_parquet(file, PAGE_SIZE * 2, std::slice::from_ref(&(0..1)), &reader)
             .await
             .unwrap();
         assert_eq!(
@@ -345,7 +411,7 @@ mod tests {
             std::slice::from_ref(&(0..PAGE_SIZE))
         );
         let disabled = CacheStrategy::EnableAll(Arc::new(CacheManager::builder().build()));
-        assert!(disabled.parquet_page_cache().is_none());
+        assert!(disabled.sst_page_cache().is_none());
     }
 
     #[test]
@@ -373,25 +439,35 @@ mod tests {
 
     #[tokio::test]
     async fn expired_pages_reload_without_file_invalidation() {
-        let cache = ParquetPageCache::with_ttl(1024 * 1024, PAGE_SIZE, Duration::from_millis(50));
-        let retained = ParquetPageCache::new(1024 * 1024, PAGE_SIZE);
+        let cache = SstPageCache::with_ttl(1024 * 1024, PAGE_SIZE, Duration::from_millis(50));
+        let retained = SstPageCache::new(1024 * 1024, PAGE_SIZE);
         let file = RegionFileId::new(RegionId::new(1, 1), FileId::random());
         let reader = Reader::default();
         let ranges = [0..4, 4..8];
-        let expected = cache.fetch(file, 100, &ranges, &reader).await.unwrap().0;
-        retained.fetch(file, 100, &ranges, &reader).await.unwrap();
+        let expected = cache
+            .fetch_parquet(file, 100, &ranges, &reader)
+            .await
+            .unwrap()
+            .0;
+        retained
+            .fetch_parquet(file, 100, &ranges, &reader)
+            .await
+            .unwrap();
         cache.cache.run_pending_tasks().await;
         retained.cache.run_pending_tasks().await;
-        assert!(retained.contains(file, 0).await);
+        assert!(retained.contains_parquet_page(file, 0).await);
         tokio::time::timeout(Duration::from_secs(5), async {
-            while cache.contains(file, 0).await {
+            while cache.contains_parquet_page(file, 0).await {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .unwrap();
-        assert!(retained.contains(file, 0).await);
-        let (actual, stats) = cache.fetch(file, 100, &ranges, &reader).await.unwrap();
+        assert!(retained.contains_parquet_page(file, 0).await);
+        let (actual, stats) = cache
+            .fetch_parquet(file, 100, &ranges, &reader)
+            .await
+            .unwrap();
         assert_eq!(actual, expected);
         assert_eq!(stats.cache_miss, 1);
         assert_eq!(reader.0.lock().unwrap().len(), 3);
@@ -401,10 +477,10 @@ mod tests {
     async fn invalid_block_size_is_rejected_before_io() {
         let file = RegionFileId::new(RegionId::new(1, 1), FileId::random());
         for page_size in [0, MAX_PAGE_SIZE + 1, u64::MAX] {
-            let cache = ParquetPageCache::new(1024, page_size);
+            let cache = SstPageCache::new(1024, page_size);
             let reader = Reader::default();
             let error = cache
-                .fetch(file, 100, std::slice::from_ref(&(0..4)), &reader)
+                .fetch_parquet(file, 100, std::slice::from_ref(&(0..4)), &reader)
                 .await
                 .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
@@ -414,15 +490,15 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_page_is_returned_without_retention() {
-        let cache = ParquetPageCache::new(1, PAGE_SIZE);
+        let cache = SstPageCache::new(1, PAGE_SIZE);
         let file = RegionFileId::new(RegionId::new(1, 1), FileId::random());
         let reader = Reader::default();
         let result = cache
-            .fetch(file, 100, &[0..4, 4..8], &reader)
+            .fetch_parquet(file, 100, &[0..4, 4..8], &reader)
             .await
             .unwrap();
         assert_eq!(&result.0[0][..], &[0, 1, 2, 3]);
         cache.cache.run_pending_tasks().await;
-        assert!(!cache.contains(file, 0).await);
+        assert!(!cache.contains_parquet_page(file, 0).await);
     }
 }

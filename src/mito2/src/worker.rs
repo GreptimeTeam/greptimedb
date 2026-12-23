@@ -65,6 +65,7 @@ use store_api::storage::{FileId, RegionId};
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
 
+use crate::cache::columnar::NarthexCache;
 #[cfg(feature = "enterprise")]
 use crate::cache::remote_cache::RemoteCacheRef;
 use crate::cache::write_cache::{WriteCache, WriteCacheRef};
@@ -875,7 +876,7 @@ impl<S: LogStore> WorkerStarter<S> {
         let series_index_task_state = Arc::new(state);
         let series_index_handle = spawn_series_index_tasks(
             self.id,
-            self.cache_manager.write_cache().cloned(),
+            NarthexCache::series_merge(&self.cache_manager),
             regions.clone(),
             self.schema_metadata_manager.clone(),
             series_index_task_state.clone(),
