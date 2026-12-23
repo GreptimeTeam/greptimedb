@@ -746,22 +746,19 @@ impl PlanRewriter {
     fn maybe_set_partitions(&mut self, plan: &LogicalPlan) -> DfResult<()> {
         if let Some(part_cols) = &mut self.partition_cols {
             // An admitted regional pair has two inputs, so the unary alias tracer below cannot
-            // walk it. Only the retained key survives in its output schema; other partition keys
-            // keep no claim here.
+            // walk it. Only partition keys its match determines and its result keeps survive in
+            // its output schema; other partition keys keep no claim here.
             if let LogicalPlan::Extension(extension) = plan
                 && let Some(fused) = extension.node.as_any().downcast_ref::<FusedSeries>()
                 && let Some(pair) = regional_binary_pair(fused)
             {
-                let retained = pair.retained_key();
-                let retained_columns = plan
-                    .schema()
-                    .columns()
-                    .into_iter()
-                    .filter(|column| column.name() == retained)
-                    .collect::<BTreeSet<_>>();
                 for (key, alias_set) in part_cols.iter_mut() {
-                    *alias_set = if key.as_str() == retained {
-                        retained_columns.clone()
+                    *alias_set = if pair.preserves(key) {
+                        plan.schema()
+                            .columns()
+                            .into_iter()
+                            .filter(|column| column.name() == key.as_str())
+                            .collect::<BTreeSet<_>>()
                     } else {
                         BTreeSet::new()
                     };

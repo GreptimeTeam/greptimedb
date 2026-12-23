@@ -575,22 +575,23 @@ impl DistExtensionPlanner {
         if let Some(pair) = regional_pair {
             let routes = &physical_table_route.region_routes;
             let same_table = physical_table_id == table_info.table_id();
-            // A complete single-region route owns every row, so the table only needs the
-            // shape the region-local optimization requires when several regions rely on
-            // the retained key.
-            let routed_by_key = !single_region
+            // A complete single-region route owns every row; several regions rely on every
+            // physical partition key being determined by the match and routed by the full route.
+            let routed_by_keys = !single_region
                 && same_table
                 && crate::promql::planner::native::regional_binary_pair_table_matches(
                     table_info.as_ref(),
                     pair,
                 )
-                && physical_route_routed_by_key(
-                    table_info.as_ref(),
-                    physical_table_id,
-                    routes,
-                    pair.retained_key(),
-                );
-            if !same_table || (!single_region && !routed_by_key) {
+                .is_some_and(|keys| {
+                    physical_route_routed_by_keys(
+                        table_info.as_ref(),
+                        physical_table_id,
+                        routes,
+                        &keys,
+                    )
+                });
+            if !same_table || (!single_region && !routed_by_keys) {
                 return Err(routes_changed_error(table_name));
             }
         }
@@ -646,7 +647,7 @@ impl DistExtensionPlanner {
                     .any(|name| name == DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
             });
         let regions = 'pruning: {
-            let partition_expressions = if partition_columns.is_empty() {
+            let partition_expressions = if partition_columns.is_empty() || regional_pair.is_some() {
                 Vec::new()
             } else {
                 PredicateExtractor::extract_partition_expressions(logical_plan, &partition_columns)
@@ -658,7 +659,8 @@ impl DistExtensionPlanner {
                     })
             };
 
-            if missing_partition_expr_mixed
+            if regional_pair.is_some()
+                || missing_partition_expr_mixed
                 || (partition_expressions.is_empty()
                     && (!partitioned_by_table_id || all_regions.len() == 1))
             {
@@ -1025,14 +1027,11 @@ fn simplify_metric_partition_expr(
 
 /// Checks all regions of the table, so the proof holds for any regions physical planning selects
 /// unless the table is repartitioned in between; physical planning and execution separately
-/// recheck that the route layout still matches the captured scan. With `routing_key`, every full
-/// route must route by that key; without it, the proof is the series-disjoint one for aggregate
-/// splits.
+/// recheck that the route layout still matches the captured scan.
 pub(crate) async fn table_series_disjoint(
     catalog_manager: &CatalogManagerRef,
     partition_rule_manager: &PartitionRuleManagerRef,
     table_info: &TableInfoRef,
-    routing_key: Option<&str>,
 ) -> bool {
     let Ok((physical_table_id, route)) = partition_rule_manager
         .find_physical_table_route_with_id(table_info.table_id())
@@ -1040,15 +1039,6 @@ pub(crate) async fn table_series_disjoint(
     else {
         return false;
     };
-    if let Some(routing_key) = routing_key {
-        return physical_table_id == table_info.table_id()
-            && physical_route_routed_by_key(
-                table_info.as_ref(),
-                physical_table_id,
-                &route.region_routes,
-                routing_key,
-            );
-    }
     let regions = route
         .region_routes
         .iter()
@@ -1161,37 +1151,44 @@ fn physical_route_single_region(physical_table_id: TableId, routes: &[RegionRout
     route.region.id.table_id() == physical_table_id
 }
 
-/// Whether the complete physical route routes every row by `retained_key` alone.
+/// Whether the complete physical route routes every row by the table's `routing_keys` alone.
 ///
-/// The table must have exactly that one partition key, and every route of the full route list
-/// must belong to the physical table, be unique, non-staging, parseable and reference only that
-/// key. Selected or pruned regions do not narrow the check.
-fn physical_route_routed_by_key(
+/// Every partition key must be named in `routing_keys`, and every route of the full route list
+/// must belong to the physical table, be unique, non-staging, parseable and reference only the
+/// partition keys. Selected or pruned regions do not narrow the check.
+fn physical_route_routed_by_keys(
     table_info: &TableInfo,
     physical_table_id: TableId,
     routes: &[RegionRoute],
-    retained_key: &str,
+    routing_keys: &[String],
 ) -> bool {
     let columns = table_info.meta.schema.column_schemas();
     let partition_keys = &table_info.meta.partition_key_indices;
-    if partition_keys.len() != 1 || routes.is_empty() {
+    if partition_keys.is_empty()
+        || routing_keys.is_empty()
+        || routes.is_empty()
+        || partition_keys.len() != routing_keys.len()
+    {
         return false;
     }
-    let Some(column) = columns.get(partition_keys[0]) else {
-        return false;
-    };
-    if column.name.as_str() != retained_key {
-        return false;
+    let mut names = Vec::with_capacity(partition_keys.len());
+    for &index in partition_keys {
+        let Some(column) = columns.get(index) else {
+            return false;
+        };
+        if !routing_keys.iter().any(|key| key == &column.name)
+            || names.iter().any(|name| name == &column.name)
+        {
+            return false;
+        }
+        names.push(column.name.clone());
     }
     let mut regions = Vec::with_capacity(routes.len());
     for route in routes {
         if route.region.id.table_id() != physical_table_id {
             return false;
         }
-        regions.push(RegionId::new(
-            physical_table_id,
-            route.region.id.region_number(),
-        ));
+        regions.push(route.region.id);
     }
     physical_regions_disjoint(table_info, routes, &regions)
 }
@@ -1314,7 +1311,7 @@ mod tests {
     use datafusion_expr::JoinType;
 
     use super::{
-        DistExtensionPlanner, physical_regions_disjoint, physical_route_routed_by_key,
+        DistExtensionPlanner, physical_regions_disjoint, physical_route_routed_by_keys,
         routes_match_partition_layout,
     };
     use crate::dist_plan::{MaterializeBroadcastJoin, MaterializedInput, MergeScanExec};
@@ -2226,7 +2223,7 @@ mod tests {
     }
 
     #[test]
-    fn regional_pair_route_proof_requires_full_route_by_retained_key() {
+    fn regional_pair_route_proof_requires_full_route_by_partition_keys() {
         let host_lt = || partition_col("host").lt(Value::String("m".into()));
         let host_ge = || partition_col("host").gt_eq(Value::String("m".into()));
         let routes = vec![
@@ -2235,97 +2232,105 @@ mod tests {
         ];
         let mut info = table_info(PHYSICAL_TABLE_ID, "physical", &["host", "zone"], vec![0]);
         info.meta.primary_key_indices = vec![0, 1];
-        assert!(physical_route_routed_by_key(
+        let host = vec!["host".to_string()];
+        let zone = vec!["zone".to_string()];
+        assert!(physical_route_routed_by_keys(
             &info,
             PHYSICAL_TABLE_ID,
             &routes,
-            "host"
+            &host
         ));
-        assert!(!physical_route_routed_by_key(
+        assert!(!physical_route_routed_by_keys(
             &info,
             PHYSICAL_TABLE_ID,
             &routes,
-            "zone"
+            &zone
         ));
 
         let mut no_partition = info.clone();
         no_partition.meta.partition_key_indices = vec![];
-        assert!(!physical_route_routed_by_key(
+        assert!(!physical_route_routed_by_keys(
             &no_partition,
             PHYSICAL_TABLE_ID,
             &routes,
-            "host"
+            &host
         ));
         let mut two_partition = info.clone();
         two_partition.meta.partition_key_indices = vec![0, 1];
-        assert!(!physical_route_routed_by_key(
+        assert!(!physical_route_routed_by_keys(
             &two_partition,
             PHYSICAL_TABLE_ID,
             &routes,
-            "host"
+            &host
+        ));
+        assert!(physical_route_routed_by_keys(
+            &two_partition,
+            PHYSICAL_TABLE_ID,
+            &routes,
+            &[host[0].clone(), zone[0].clone()]
         ));
         let mut duplicate = routes.clone();
         duplicate.push(routes[0].clone());
-        assert!(!physical_route_routed_by_key(
+        assert!(!physical_route_routed_by_keys(
             &info,
             PHYSICAL_TABLE_ID,
             &duplicate,
-            "host"
+            &host
         ));
         let mut staging = routes.clone();
         staging[1].set_leader_staging();
-        assert!(!physical_route_routed_by_key(
+        assert!(!physical_route_routed_by_keys(
             &info,
             PHYSICAL_TABLE_ID,
             &staging,
-            "host"
+            &host
         ));
         let mut missing = routes.clone();
         missing[1] = region_route(2, None);
-        assert!(!physical_route_routed_by_key(
+        assert!(!physical_route_routed_by_keys(
             &info,
             PHYSICAL_TABLE_ID,
             &missing,
-            "host"
+            &host
         ));
         let mut unknown = routes.clone();
         unknown[1] = region_route(2, Some(partition_col("zone").lt(Value::String("m".into()))));
-        assert!(!physical_route_routed_by_key(
+        assert!(!physical_route_routed_by_keys(
             &info,
             PHYSICAL_TABLE_ID,
             &unknown,
-            "host"
+            &host
         ));
         let mut malformed = routes.clone();
         malformed[1].region.partition_expr = "{invalid".into();
-        assert!(!physical_route_routed_by_key(
+        assert!(!physical_route_routed_by_keys(
             &info,
             PHYSICAL_TABLE_ID,
             &malformed,
-            "host"
+            &host
         ));
         let mut wrong_table = routes.clone();
         wrong_table[1].region.id = RegionId::new(LOGICAL_TABLE_ID, 2);
-        assert!(!physical_route_routed_by_key(
+        assert!(!physical_route_routed_by_keys(
             &info,
             PHYSICAL_TABLE_ID,
             &wrong_table,
-            "host"
+            &host
         ));
         let one_route = vec![region_route(1, Some(host_lt()))];
         let mut time_partition = info.clone();
         time_partition.meta.partition_key_indices = vec![2];
-        assert!(!physical_route_routed_by_key(
+        assert!(!physical_route_routed_by_keys(
             &time_partition,
             PHYSICAL_TABLE_ID,
             &one_route,
-            "host"
+            &host
         ));
-        assert!(!physical_route_routed_by_key(
+        assert!(!physical_route_routed_by_keys(
             &info,
             PHYSICAL_TABLE_ID,
             &[],
-            "host"
+            &host
         ));
     }
 

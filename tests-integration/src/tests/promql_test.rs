@@ -12796,6 +12796,26 @@ async fn native_promql_two_selectors_on_a_partitioned_table_match_above_independ
         legacy_error.contains("cannot contain metrics with the same labelset"),
         "the native setting answers what the existing planner answers: {legacy_error}"
     );
+
+    // A pair whose operands rewrite the partition column cannot run in the regions: the rewrite
+    // collapses the two hosts onto one label set, whose pieces the canonical boundary has to
+    // collect before reporting the overlap.
+    let collapsing_pair = r#"label_replace(native_partitioned_pair{kind="a"}, "host", "same", "host", ".*") + ignoring(kind) label_replace(native_partitioned_pair{kind="b"}, "host", "same", "host", ".*")"#;
+    let collapsing_pair_sql = format!("TQL EVAL (5, 5, '1s') {collapsing_pair}");
+    for native in [true, false] {
+        let output = instance
+            .do_query(&collapsing_pair_sql, native_query_context(native, 4))
+            .await
+            .remove(0);
+        let error = match output {
+            Ok(output) => collect_error(output).await,
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("cannot contain metrics with the same labelset"),
+            "a pair rewriting its partition key reports the overlap (native={native}): {error}"
+        );
+    }
 }
 
 const SAME_TABLE_IGNORING_ADDITION_FIXTURE: &str = r#"CREATE TABLE pair_metric (
@@ -12864,13 +12884,13 @@ fn same_table_ignoring_expected_rows() -> Vec<(i64, BTreeMap<String, String>, f6
     ]
 }
 
-fn same_table_ignoring_expected_columns(query: &str) -> Vec<String> {
+fn same_table_expected_columns(query: &str, labels: &[&str]) -> Vec<String> {
     let mut columns = vec![
         "__name__".to_string(),
-        "host".to_string(),
         "ts".to_string(),
         expression_name(query),
     ];
+    columns.extend(labels.iter().map(|label| (*label).to_string()));
     columns.sort();
     columns
 }
@@ -12931,7 +12951,7 @@ async fn distributed_native_promql_same_table_ignoring_addition_placement() {
     let after = [do_get_requests(1), do_get_requests(2)];
     assert_eq!(
         columns,
-        same_table_ignoring_expected_columns(host_query),
+        same_table_expected_columns(host_query, &["host"]),
         "host split columns: {sql}"
     );
     assert_eq!(rows, expected_rows, "host split rows: {sql}");
@@ -12954,22 +12974,7 @@ async fn distributed_native_promql_same_table_ignoring_addition_placement() {
             after[index],
             before[index]
         );
-        let observed = observed_physical_nodes(&datanode_observers[index]);
-        let fused = observed
-            .into_iter()
-            .find(|node| node.name() == "FusedSeriesExec")
-            .unwrap_or_else(|| {
-                panic!(
-                    "the host-partitioned addition runs in a region plan on datanode \
-                     {datanode_id}: {}",
-                    datanode_observers[index]
-                        .all_plans()
-                        .iter()
-                        .map(display_plan_tree)
-                        .collect::<Vec<_>>()
-                        .join(" | ")
-                )
-            });
+        let fused = datanode_observers[index].two_input_fused();
         let region_fused_display = datafusion::physical_plan::displayable(fused.as_ref())
             .indent(true)
             .to_string();
@@ -13013,6 +13018,137 @@ async fn distributed_native_promql_same_table_ignoring_addition_placement() {
         "the host-partitioned addition is not a frontend node in the EXPLAIN plan: {host_explain}"
     );
 
+    let additional_host_queries = [
+        (
+            "default",
+            r#"pair_metric{device="a"} + pair_metric{device="a"}"#,
+            vec![
+                (
+                    5_000,
+                    BTreeMap::from([
+                        ("host".to_string(), "alpha".to_string()),
+                        ("device".to_string(), "a".to_string()),
+                    ]),
+                    20.0,
+                ),
+                (
+                    5_000,
+                    BTreeMap::from([
+                        ("host".to_string(), "zulu".to_string()),
+                        ("device".to_string(), "a".to_string()),
+                    ]),
+                    60.0,
+                ),
+            ],
+            &["host", "device"][..],
+            "ignoring []",
+            None,
+        ),
+        (
+            "window_on_retained",
+            r#"last_over_time(pair_metric{device="a"}[2s]) - on(host) last_over_time(pair_metric{device="b"}[2s])"#,
+            vec![
+                (
+                    5_000,
+                    BTreeMap::from([("host".to_string(), "alpha".to_string())]),
+                    -10.0,
+                ),
+                (
+                    5_000,
+                    BTreeMap::from([("host".to_string(), "zulu".to_string())]),
+                    -10.0,
+                ),
+            ],
+            &["host"][..],
+            "on [host]",
+            Some("last_over_time"),
+        ),
+        (
+            "scalar_map",
+            r#"(pair_metric{device="a"} + ignoring(device) pair_metric{device="b"}) * 2"#,
+            vec![
+                (
+                    5_000,
+                    BTreeMap::from([("host".to_string(), "alpha".to_string())]),
+                    60.0,
+                ),
+                (
+                    5_000,
+                    BTreeMap::from([("host".to_string(), "zulu".to_string())]),
+                    140.0,
+                ),
+            ],
+            &["host"][..],
+            "ignoring [device]",
+            None,
+        ),
+    ];
+    for (case, query, expected_rows, labels, matching, tree_node) in additional_host_queries {
+        let sql = format!("TQL EVAL (5, 5, '1s') {query}");
+        for observer in &datanode_observers {
+            observer.clear();
+        }
+        let before = [do_get_requests(1), do_get_requests(2)];
+        let output = native_tql_output(&instance, &sql, true).await;
+        let plan = output.meta.plan.clone().expect("frontend physical plan");
+        let (columns, rows) = native_labelled_rows(output).await;
+        let after = [do_get_requests(1), do_get_requests(2)];
+        assert_eq!(
+            columns,
+            same_table_expected_columns(query, labels),
+            "{case} columns: {sql}"
+        );
+        assert_eq!(rows, expected_rows, "{case} rows: {sql}");
+        let frontend_tree = display_plan_tree(&plan);
+        let shape = native_plan_shape(&plan);
+        assert_eq!(
+            0, shape.fused,
+            "{case} frontend plan has no fused node: {frontend_tree}"
+        );
+        assert_eq!(
+            vec![2],
+            shape.regions_per_scan,
+            "{case} merge scan selects both host ranges: {frontend_tree}"
+        );
+        for (index, datanode_id) in [1u64, 2].into_iter().enumerate() {
+            assert!(
+                after[index] > before[index],
+                "{case} query must issue a Flight DoGet to datanode {datanode_id}: count {}, \
+                 baseline {}: {sql}",
+                after[index],
+                before[index]
+            );
+            let fused = datanode_observers[index].two_input_fused();
+            let region_fused_display = datafusion::physical_plan::displayable(fused.as_ref())
+                .indent(true)
+                .to_string();
+            assert!(
+                region_fused_display.contains(matching),
+                "the datanode {datanode_id} region-side fused node keeps {matching}: \
+                 {region_fused_display}"
+            );
+            if let Some(tree_node) = tree_node {
+                assert!(
+                    region_fused_display.contains(tree_node),
+                    "the datanode {datanode_id} region-side fused node keeps {tree_node}: \
+                     {region_fused_display}"
+                );
+            }
+            assert!(
+                region_fused_display.contains("Input: raw samples source=0")
+                    && region_fused_display.contains("Input: raw samples source=1")
+                    && !region_fused_display.contains("Input: evaluated samples"),
+                "the datanode {datanode_id} region-side fused node reads two raw inputs: \
+                 {region_fused_display}"
+            );
+            assert!(
+                datanode_observers[index].take_raw_sources().is_empty(),
+                "datanode {datanode_id} fuses the host-partitioned {case} without reading a raw \
+                 per-input source: {frontend_tree}"
+            );
+        }
+    }
+
     let device_query = SAME_TABLE_IGNORING_DEVICE_QUERY;
     let sql = format!("TQL EVAL (5, 5, '1s') {device_query}");
     for observer in &datanode_observers {
@@ -13025,7 +13161,7 @@ async fn distributed_native_promql_same_table_ignoring_addition_placement() {
     let after = [do_get_requests(1), do_get_requests(2)];
     assert_eq!(
         columns,
-        same_table_ignoring_expected_columns(device_query),
+        same_table_expected_columns(device_query, &["host"]),
         "device split columns: {sql}"
     );
     assert_eq!(rows, expected_rows, "device split rows: {sql}");
@@ -13050,10 +13186,6 @@ async fn distributed_native_promql_same_table_ignoring_addition_placement() {
             scan.regions().to_vec()
         })
         .collect::<Vec<_>>();
-    assert!(
-        region_sets.iter().all(|regions| regions.len() == 1),
-        "each selector reads its own device region: {frontend_tree}"
-    );
     assert_ne!(
         region_sets[0][0], region_sets[1][0],
         "the two operands come from different regions: {frontend_tree}"
@@ -13165,7 +13297,7 @@ async fn distributed_native_promql_same_table_ignoring_addition_placement() {
     let after = [do_get_requests(1), do_get_requests(2)];
     assert_eq!(
         columns,
-        same_table_ignoring_expected_columns(time_query),
+        same_table_expected_columns(time_query, &["host"]),
         "time split columns: {sql}"
     );
     assert_eq!(rows, expected_rows, "time split rows: {sql}");

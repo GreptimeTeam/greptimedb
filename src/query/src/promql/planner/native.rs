@@ -45,7 +45,7 @@ use datafusion::logical_expr::{
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::Expr as DfExpr;
 use datafusion_expr::Expr;
-use datatypes::data_type::{ConcreteDataType, DataType as _};
+use datatypes::data_type::DataType as _;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
 use datatypes::series::time::EvalGrid;
@@ -61,7 +61,7 @@ use promql::native::plan::{
     uniform_field_kind,
 };
 use promql::native::segment::{
-    self, NATIVE_ORDERING, RegionalBinaryPair, RegionalPlacement, SelectorRoute,
+    self, ColocationRoute, NATIVE_ORDERING, RegionalBinaryPair, RegionalPlacement, SelectorRoute,
     build_regional_binary_pair, canonical_boundary_stages, canonical_local_prefix,
     contains_canonical_merge, contains_global_consumer, evaluated_frame_stages,
     region_local_segment, regional_placement, segment_tree, with_row_name_column,
@@ -79,8 +79,7 @@ use promql_parser::parser::{
 use session::context::{MetricDiscoveryScope, QueryContextRef};
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::{
-    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME,
-    PHYSICAL_TABLE_METADATA_KEY, is_metric_engine_internal_column,
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
 };
 use store_api::region_engine::RawLabelSource;
 use table::metadata::TableInfo;
@@ -284,7 +283,8 @@ pub(crate) fn take_reported_decline() -> Option<&'static str> {
     REPORTED_DECLINE.with(|reported| reported.replace(None))
 }
 
-/// The regional pair over `fused`, if its shape and bindings are the admitted one.
+/// The regional match over `fused`, when it pairs two same-table scans. The result names the
+/// labels its matching determines and both operands and result keep unchanged.
 pub(crate) fn regional_binary_pair(fused: &FusedSeries) -> Option<RegionalBinaryPair> {
     if fused.format() != FusedOutputFormat::PlainRows
         || fused.is_canonical_producer()
@@ -293,25 +293,23 @@ pub(crate) fn regional_binary_pair(fused: &FusedSeries) -> Option<RegionalBinary
         return None;
     }
     let children = fused.children();
-    let [LogicalPlan::TableScan(left), LogicalPlan::TableScan(right)] = children else {
-        return None;
-    };
-    if left.table_name != right.table_name {
+    if children.len() != 2 || !same_table_scans(children) {
         return None;
     }
-    let pair = build_regional_binary_pair(
-        fused.tree().root(),
-        &fused.binding().tags,
-        fused.binding().metric_name.as_deref(),
-        fused.binding().grid.as_ref(),
-    )?;
-    let ignored = pair.ignored_key();
-    if !fixes_nonempty_equality_for(&left.filters, ignored)
-        || !fixes_nonempty_equality_for(&right.filters, ignored)
-    {
-        return None;
+    let binding = fused.binding();
+    let mut tags = binding.tags.clone();
+    if binding.metric_name.is_some() && !tags.iter().any(|tag| tag == METRIC_NAME) {
+        tags.push(METRIC_NAME.to_string());
     }
-    Some(pair)
+    let root = fused.tree().root();
+    let source_count = root
+        .inputs()
+        .into_iter()
+        .map(|input| input.source_index + 1)
+        .max()
+        .unwrap_or_default();
+    let source_tags = vec![tags; source_count];
+    build_regional_binary_pair(root, &source_tags)
 }
 
 /// What the native region-local nodes of a plan require of the physical route.
@@ -378,121 +376,40 @@ pub(crate) fn regional_route_on_plan(
     Ok(route)
 }
 
-/// Whether a resolved physical table matches an admitted pair's exact primary-key tags,
-/// plain-Mito layout and single float field.
-pub(crate) fn regional_binary_pair_table_matches(
-    table_info: &TableInfo,
-    pair: &RegionalBinaryPair,
-) -> bool {
+/// The physical partition keys of a plain table layout that a match can carry unchanged: each
+/// must be a non-null string tag column and not a reserved `__` label.
+fn regional_routing_keys(table_info: &TableInfo) -> Option<Vec<String>> {
     let meta = &table_info.meta;
-    if !matches!(meta.engine.as_str(), MITO_ENGINE | MITO2_ENGINE)
-        || meta
-            .options
-            .extra_options
-            .contains_key(LOGICAL_TABLE_METADATA_KEY)
-        || meta
-            .options
-            .extra_options
-            .contains_key(PHYSICAL_TABLE_METADATA_KEY)
-    {
-        return false;
-    }
     let columns = meta.schema.column_schemas();
-    let primary_keys = &meta.primary_key_indices;
-    if primary_keys.len() != 2 || primary_keys[0] == primary_keys[1] {
-        return false;
+    let partition_keys = &meta.partition_key_indices;
+    if partition_keys.is_empty() {
+        return None;
     }
-    let mut key_names = Vec::with_capacity(2);
-    for &index in primary_keys {
-        let Some(column) = columns.get(index) else {
-            return false;
-        };
+    let mut keys = Vec::with_capacity(partition_keys.len());
+    for &index in partition_keys {
+        let column = columns.get(index)?;
         if column.is_time_index()
             || column.is_nullable()
             || !column.data_type.is_string()
             || column.name.is_empty()
             || column.name.starts_with("__")
-            || is_metric_engine_internal_column(&column.name)
-            || key_names.contains(&column.name.as_str())
+            || keys.iter().any(|key| key == &column.name)
         {
-            return false;
+            return None;
         }
-        key_names.push(column.name.as_str());
+        keys.push(column.name.clone());
     }
-    if !key_names.contains(&pair.ignored_key()) || !key_names.contains(&pair.retained_key()) {
-        return false;
-    }
-    let mut fields = meta.field_column_names();
-    let Some(field) = fields.next() else {
-        return false;
-    };
-    if fields.next().is_some() || field.as_str() != pair.field() {
-        return false;
-    }
-    meta.schema
-        .column_schema_by_name(field)
-        .is_some_and(|column| column.data_type == ConcreteDataType::float64_datatype())
+    Some(keys)
 }
 
-fn regional_binary_pair_selectors_match(
-    selectors: &[Cow<'_, VectorSelector>],
+/// The physical partition keys when the resolved table is a plain layout and an admitted pair
+/// determines and keeps every one of them unchanged.
+pub(crate) fn regional_binary_pair_table_matches(
+    table_info: &TableInfo,
     pair: &RegionalBinaryPair,
-) -> bool {
-    let [left, right] = selectors else {
-        return false;
-    };
-    let Some(name) = left.name.as_deref().filter(|name| !name.is_empty()) else {
-        return false;
-    };
-    if right.name.as_deref() != Some(name) {
-        return false;
-    }
-    selectors.iter().all(|selector| {
-        if selector.offset.is_some() || selector.at.is_some() {
-            return false;
-        }
-        if !selector.matchers.or_matchers.is_empty()
-            || selector
-                .matchers
-                .matchers
-                .iter()
-                .any(|matcher| matcher.name.starts_with("__"))
-        {
-            return false;
-        }
-        let mut fixed = selector
-            .matchers
-            .matchers
-            .iter()
-            .filter(|matcher| matcher.name.as_str() == pair.ignored_key());
-        matches!(fixed.next(), Some(matcher) if matcher.op == MatchOp::Equal && !matcher.value.is_empty())
-            && fixed.next().is_none()
-    })
-}
-
-fn fixes_nonempty_equality_for(filters: &[Expr], key: &str) -> bool {
-    fn is_key(expr: &Expr, key: &str) -> bool {
-        matches!(expr, Expr::Column(column) if column.name.as_str() == key)
-    }
-    fn literal(expr: &Expr) -> Option<&str> {
-        match expr {
-            Expr::Literal(datafusion::scalar::ScalarValue::Utf8(Some(value)), _) => {
-                Some(value.as_str())
-            }
-            _ => None,
-        }
-    }
-    filters.iter().any(|filter| {
-        let Expr::BinaryExpr(binary) = filter else {
-            return false;
-        };
-        if binary.op != datafusion::logical_expr::Operator::Eq {
-            return false;
-        }
-        (is_key(&binary.left, key) && literal(&binary.right).is_some_and(|value| !value.is_empty()))
-            || (is_key(&binary.right, key)
-                && literal(&binary.left).is_some_and(|value| !value.is_empty()))
-    })
+) -> Option<Vec<String>> {
+    let keys = regional_routing_keys(table_info)?;
+    keys.iter().all(|key| pair.preserves(key)).then_some(keys)
 }
 
 impl PromPlanner {
@@ -738,96 +655,48 @@ impl PromPlanner {
         )))
     }
 
-    async fn routes_keep_series_in_one_region(
+    /// Whether every series of `scan` stays in one region, and the plain-layout route it proves:
+    /// its table identity and physical partition keys.
+    async fn table_route_facts(
         &self,
         scan: &LogicalPlan,
         query_engine_state: &QueryEngineState,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Option<ColocationRoute>)> {
         let (LogicalPlan::TableScan(scan), Some(partition_rule_manager)) =
             (scan, query_engine_state.partition_rule_manager())
         else {
-            return Ok(false);
+            return Ok((false, None));
         };
         let table = self.table_from_source(&scan.source)?;
-        Ok(crate::dist_plan::table_series_disjoint(
+        let info = table.table_info();
+        let proved = crate::dist_plan::table_series_disjoint(
             query_engine_state.catalog_manager(),
             partition_rule_manager,
-            &table.table_info(),
-            None,
+            &info,
         )
-        .await)
-    }
-
-    async fn regional_binary_pair_on_regions(
-        &self,
-        selectors: &[Cow<'_, VectorSelector>],
-        prepared: &[PreparedInput],
-        tree: &NativeTree,
-        grid: &Arc<EvalGrid>,
-        format: FusedOutputFormat,
-        query_engine_state: &QueryEngineState,
-    ) -> Result<Option<RegionalBinaryPair>> {
-        if format != FusedOutputFormat::PlainRows {
-            return Ok(None);
+        .await;
+        if !proved {
+            return Ok((false, None));
         }
-        let [input0, input1] = prepared else {
-            return Ok(None);
+        let Ok((physical_table_id, _)) = partition_rule_manager
+            .find_physical_table_route_with_id(info.ident.table_id)
+            .await
+        else {
+            return Ok((true, None));
         };
-        let (scan0, schema0, metric0, _, tags0, _, split0) = input0;
-        let (scan1, schema1, metric1, _, tags1, _, split1) = input1;
-        if *split0
-            || *split1
-            || tags0 != tags1
-            || metric0 != metric1
-            || schema0.fields.len() != 1
-            || schema1.fields.len() != 1
-            || schema0.fields[0].name != schema1.fields[0].name
-        {
-            return Ok(None);
+        if physical_table_id != info.ident.table_id {
+            return Ok((true, None));
         }
-        let (LogicalPlan::TableScan(scan0), LogicalPlan::TableScan(scan1)) = (scan0, scan1) else {
-            return Ok(None);
+        let Some(partition_keys) = regional_routing_keys(info.as_ref()) else {
+            return Ok((true, None));
         };
-        let Some(metric) = metric0.as_deref() else {
-            return Ok(None);
-        };
-        let Some(pair) = build_regional_binary_pair(tree.root(), tags0, Some(metric), grid) else {
-            return Ok(None);
-        };
-        if !regional_binary_pair_selectors_match(selectors, &pair)
-            || !fixes_nonempty_equality_for(&scan0.filters, pair.ignored_key())
-            || !fixes_nonempty_equality_for(&scan1.filters, pair.ignored_key())
-            || schema0.fields[0].name.as_ref() != pair.field()
-        {
-            return Ok(None);
-        }
-        let Some(partition_rule_manager) = query_engine_state.partition_rule_manager() else {
-            return Ok(None);
-        };
-        let (Ok(table0), Ok(table1)) = (
-            self.table_from_source(&scan0.source),
-            self.table_from_source(&scan1.source),
-        ) else {
-            return Ok(None);
-        };
-        let info0 = table0.table_info();
-        let info1 = table1.table_info();
-        if info0.ident.table_id != info1.ident.table_id
-            || !regional_binary_pair_table_matches(info0.as_ref(), &pair)
-        {
-            return Ok(None);
-        }
-        if !crate::dist_plan::table_series_disjoint(
-            query_engine_state.catalog_manager(),
-            partition_rule_manager,
-            &info0,
-            Some(pair.retained_key()),
-        )
-        .await
-        {
-            return Ok(None);
-        }
-        Ok(Some(pair))
+        Ok((
+            true,
+            Some(ColocationRoute {
+                table_id: info.ident.table_id,
+                partition_keys: partition_keys.into(),
+            }),
+        ))
     }
 
     /// The unit of the time index `scan` reads.
@@ -2138,26 +2007,9 @@ impl PromPlanner {
             && matches!(FusedSeries::split_aggregate(&tree, &time), Ok(Some(_)));
         let partial_on_regions = partial_candidate
             && self
-                .routes_keep_series_in_one_region(&prepared[0].0, query_engine_state)
-                .await?;
-        let regional_pair = if spans_regions
-            && !cross_table
-            && !canonical_merge
-            && selectors.len() == 2
-            && statement_kind == Some(FieldKind::Float)
-        {
-            self.regional_binary_pair_on_regions(
-                &selectors,
-                &prepared,
-                &tree,
-                &grid,
-                format,
-                query_engine_state,
-            )
-            .await?
-        } else {
-            None
-        };
+                .table_route_facts(&prepared[0].0, query_engine_state)
+                .await?
+                .0;
         // The compiler assigns a distinct source index to each selector occurrence. Fetch
         // the routing fact once per table, before folding the tree from those occurrences.
         let placement =
@@ -2173,45 +2025,40 @@ impl PromPlanner {
                     if *split || metric.is_none() {
                         continue;
                     }
-                    // The admitted pair's proof routes every full route by its retained key,
-                    // which keeps every series of either scan in one region; reuse it as
-                    // `whole_series` instead of querying the route again.
-                    let proved = if regional_pair.is_some() {
-                        true
-                    } else if let Some(proved) = tables.get(&table.table_name) {
-                        *proved
+                    let (proved, colocation) = if let Some(cached) = tables.get(&table.table_name) {
+                        cached.clone()
                     } else {
-                        let proved = self
-                            .routes_keep_series_in_one_region(scan, query_engine_state)
-                            .await?;
-                        tables.insert(table.table_name.clone(), proved);
-                        proved
+                        let facts = self.table_route_facts(scan, query_engine_state).await?;
+                        tables.insert(table.table_name.clone(), facts.clone());
+                        facts
                     };
                     routes[input.source_index] = SelectorRoute {
                         whole_series: proved,
                         keys_survive_metadata_drop: keys_survive_metadata_drop(
                             tags.iter().map(String::as_str),
                         ),
+                        colocation: if format == FusedOutputFormat::PlainRows {
+                            colocation
+                        } else {
+                            None
+                        },
                     };
                 }
                 let candidates = single_bare_scan && subquery_root.is_none();
                 if routes.iter().any(|route| route.whole_series) {
-                    regional_placement(
-                        &tree,
-                        &routes,
-                        &runtime_source_tags,
-                        candidates,
-                        regional_pair.as_ref(),
-                    )
-                    .context(DataFusionPlanningSnafu)?
+                    regional_placement(&tree, &routes, &runtime_source_tags, candidates)
+                        .context(DataFusionPlanningSnafu)?
                 } else {
                     None
                 }
             } else {
                 None
             };
-        let placed_root =
-            placement.as_ref().is_some_and(RegionalPlacement::at_root) && !required_placement;
+        let regional_pair_placed = placement
+            .as_ref()
+            .is_some_and(RegionalPlacement::is_regional_pair);
+        let placed_root = placement.as_ref().is_some_and(RegionalPlacement::at_root)
+            && (regional_pair_placed || !required_placement);
         let window_on_regions = single_bare_scan && placed_root;
         let per_source_inputs = !placed_root
             && (cross_table
@@ -2461,9 +2308,10 @@ impl PromPlanner {
                 grid,
             )));
         }
-        if required_placement
-            || matches!(locality, InputLocality::SinglePartition)
-            || placed_operands
+        if !regional_pair_placed
+            && (required_placement
+                || matches!(locality, InputLocality::SinglePartition)
+                || placed_operands)
         {
             let segment_metric = if cross_table { None } else { metric.clone() };
             // Once placement has produced its operands, or a scan may hold only a fragment of a
@@ -4281,8 +4129,9 @@ mod tests {
             let routes = [SelectorRoute {
                 whole_series: true,
                 keys_survive_metadata_drop: true,
+                ..Default::default()
             }];
-            let placement = regional_placement(&tree, &routes, &[], true, None)
+            let placement = regional_placement(&tree, &routes, &[], true)
                 .unwrap()
                 .unwrap_or_else(|| panic!("`{query}` has a proven instant prefix"));
             assert!(
