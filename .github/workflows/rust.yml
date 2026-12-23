@@ -91,7 +91,9 @@ jobs:
           cache-all-crates: "true"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run cargo clippy
-        run: make clippy
+        run: |
+          bash .github/scripts/monitor-compiler-memory.sh \
+            make clippy
 
   check-udeps:
     if: ${{ github.repository == 'GreptimeTeam/greptimedb' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.run_attempt > 1) }}

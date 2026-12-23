@@ -122,9 +122,13 @@ jobs:
           cache-all-crates: "true"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run cargo check
-        run: bash scripts/with-next-solver.sh cargo check --locked --workspace --all-targets
+        run: |
+          bash .github/scripts/monitor-compiler-memory.sh \
+            bash scripts/with-next-solver.sh cargo check --locked --workspace --all-targets
       - name: Run cargo check (all features)
-        run: bash scripts/with-next-solver.sh cargo check --locked --workspace --all-targets --all-features
+        run: |
+          bash .github/scripts/monitor-compiler-memory.sh \
+            bash scripts/with-next-solver.sh cargo check --locked --workspace --all-targets --all-features
 
   toml:
     if: ${{ github.repository == 'GreptimeTeam/greptimedb' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false || github.run_attempt > 1) }}
