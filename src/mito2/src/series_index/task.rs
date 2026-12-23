@@ -2990,7 +2990,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_maintain_region_skips_awaiting_leader_lease() {
+    async fn test_awaiting_leader_lease_rejects_manual_and_skips_periodic_maintenance() {
         let mut env = TestEnv::new().await;
         let engine = env
             .create_engine(MitoConfig {
@@ -3000,43 +3000,7 @@ mod tests {
             })
             .await;
         let region_id = RegionId::new(1024, 0);
-        engine
-            .handle_request(
-                region_id,
-                RegionRequest::Create(sparse_metric_create_request("narthex")),
-            )
-            .await
-            .unwrap();
-        let region = engine.get_region(region_id).unwrap();
-
-        let edit = RegionEdit {
-            series_indexes_to_add: (0..MERGE_FAN_IN)
-                .map(|_| {
-                    FileMeta {
-                        region_id,
-                        file_id: FileId::random(),
-                        file_size: 1024,
-                        time_range: (
-                            common_time::Timestamp::new_second(0),
-                            common_time::Timestamp::new_second(0),
-                        ),
-                        ..Default::default()
-                    }
-                    .into()
-                })
-                .collect(),
-            ..Default::default()
-        };
-        region
-            .manifest_ctx
-            .update_manifest(
-                RegionLeaderState::Writable,
-                RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
-                false,
-            )
-            .await
-            .unwrap();
-        region.apply_published_edit(edit, &[]).await;
+        let region = create_mergeable_series_region(&engine, region_id).await;
 
         let (state, receiver) = SeriesIndexTaskState::new(0, 1);
         let state = Arc::new(state);
