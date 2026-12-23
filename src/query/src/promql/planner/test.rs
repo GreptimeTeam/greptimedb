@@ -54,7 +54,7 @@ use datafusion::logical_expr::{Distinct, Extension, UserDefinedLogicalNodeCore, 
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, Schema, is_metric_name_field};
 use datatypes::series::SeriesOrdering;
-use datatypes::series::frame::{FrameContent, SeriesFrameDeclaration};
+use datatypes::series::frame::{FrameContent, FrameLabelMode, SeriesFrameDeclaration};
 use datatypes::value::Value;
 use moka::future::CacheBuilder;
 use partition::cache::new_partition_info_cache;
@@ -5801,6 +5801,32 @@ async fn native_fused_answers_max_of_and_min_of_over_two_scalars() {
             "{query} answered {answers:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn native_frame_request_plans_an_evaluated_vector()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let mut ctx = QueryContext::arc();
+    Arc::make_mut(&mut ctx).request_promql_series_frame();
+    let (provider, _, _) = build_test_table_provider_with_tsid_tag_fields_and_ctx(
+        &[((DEFAULT_SCHEMA_NAME.into(), "some_metric".into()), 1, 1)],
+        &[vec!["host".into()]],
+        None,
+        &["timestamp".into()],
+        vec![],
+        ctx,
+    )
+    .await;
+    let plan = build_native_fused_plan_with_provider(
+        "sum by(host)(rate(some_metric[5m]))",
+        true,
+        provider,
+    )
+    .await;
+    let frame = SeriesFrameDeclaration::parse(plan.schema().as_arrow())?;
+    assert_eq!(frame.content(), FrameContent::Evaluated);
+    assert_eq!(frame.labels(), FrameLabelMode::Explicit);
+    Ok(())
 }
 
 /// The flag on and a shape the compiler accepts: the statement plans to one native node.
