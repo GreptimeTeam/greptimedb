@@ -80,6 +80,36 @@ fn analyzer() -> DistPlannerAnalyzer {
 }
 
 #[test]
+fn test_catalog_table_function_distribution() {
+    use datafusion::catalog::TableProvider;
+    use datafusion::catalog::streaming::StreamingTable;
+    use datafusion::datasource::provider_as_source;
+
+    // Same table type, schema and display name: only the bound instance runs locally.
+    let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+        "x",
+        DataType::Int64,
+        false,
+    )]));
+    let ordinary: Arc<dyn TableProvider> =
+        Arc::new(StreamingTable::try_new(schema, vec![]).unwrap());
+    let bound: Arc<dyn TableProvider> =
+        Arc::new(crate::query_engine::BoundTableProvider(ordinary.clone()));
+    for (provider, distributed) in [(bound, false), (ordinary, true)] {
+        let scan = LogicalPlanBuilder::scan("probe()", provider_as_source(provider), None)
+            .unwrap()
+            .build()
+            .unwrap();
+        for plan in [
+            analyzer().try_push_down(scan.clone()).unwrap(),
+            analyzer().use_fallback(scan).unwrap(),
+        ] {
+            assert_eq!(count_merge_scans(&plan), usize::from(distributed), "{plan}");
+        }
+    }
+}
+
+#[test]
 fn ordinary_encodable_plan_reports_encodability() {
     let table = TestTable::table_with_name(0, "t".to_string());
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
@@ -1171,6 +1201,77 @@ fn expand_sort_alias_conflict_limit() {
     ]
     .join("\n");
     assert_eq!(expected, result.to_string());
+}
+
+/// Fallback must also wrap the scans inside expression subqueries.
+#[test]
+fn expand_fallback_scalar_subquery() {
+    init_default_ut_logging();
+    let test_table = TestTable::table_with_name(0, "t".to_string());
+    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
+        DfTableProviderAdapter::new(test_table),
+    )));
+    // SELECT max(number) FROM t
+    let subquery = LogicalPlanBuilder::scan_with_filters("t", table_source.clone(), None, vec![])
+        .unwrap()
+        .aggregate(Vec::<Expr>::new(), vec![max(col("number"))])
+        .unwrap()
+        .build()
+        .unwrap();
+    // The alias conflicts with the sort key, so the normal push down fails.
+    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+        .unwrap()
+        .sort(vec![col("pk1").sort(true, false)])
+        .unwrap()
+        .project(vec![col("pk2").alias("pk1")])
+        .unwrap()
+        .limit(0, Some(10))
+        .unwrap()
+        .project(vec![
+            col("pk1"),
+            Expr::ScalarSubquery(Subquery {
+                subquery: Arc::new(subquery),
+                outer_ref_columns: vec![],
+                spans: Default::default(),
+            })
+            .alias("n"),
+        ])
+        .unwrap()
+        .build()
+        .unwrap();
+
+    let mut config = ConfigOptions::default();
+    let err = analyzer().analyze(plan.clone(), &config).unwrap_err();
+    assert!(format!("{err:?}").contains("AmbiguousReference"));
+
+    config.extensions.insert(DistPlannerOptions {
+        allow_query_fallback: true,
+    });
+    let result = analyzer().analyze(plan.clone(), &config).unwrap();
+    assert_eq!(plan.schema(), result.schema());
+
+    // The walk cannot see into a MergeScan, so any TableScan it reaches is unwrapped.
+    let mut merge_scan_count = 0;
+    result
+        .apply_with_subqueries(|node| {
+            assert!(
+                !matches!(node, LogicalPlan::TableScan(_)),
+                "unwrapped TableScan in plan:\n{result}"
+            );
+            if let LogicalPlan::Extension(extension) = node
+                && let Some(merge_scan) = extension
+                    .node
+                    .as_any()
+                    .downcast_ref::<MergeScanLogicalPlan>()
+            {
+                // Everything above the scan, such as the aggregate, stays on the frontend.
+                assert!(matches!(merge_scan.input(), LogicalPlan::TableScan(_)));
+                merge_scan_count += 1;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+    assert_eq!(2, merge_scan_count, "unexpected plan:\n{result}");
 }
 
 #[test]

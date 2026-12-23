@@ -37,6 +37,7 @@ use crate::evaluated::EvaluatedChunk;
 use crate::grid_series::{GridSample, GridSeriesBuilder, METADATA_LABELS, external};
 use crate::histogram_eval::float_histogram::FloatHistogram;
 use crate::raw_time::RawTimeUnit;
+use crate::source::is_stale_sample;
 
 mod function;
 mod histogram;
@@ -1419,18 +1420,14 @@ impl RangeEvaluator {
             let mut stale = false;
             for field in &mut samples {
                 let sample = field.next().expect("field length checked by the caller");
-                match &sample {
-                    SampleRef::Missing => {}
-                    SampleRef::Float(value) => stale |= is_prometheus_stale_nan(*value),
-                    SampleRef::Histogram(view) => {
-                        if self.function.is_none() || windows.is_some() {
-                            return Err(DataFusionError::NotImplemented(
-                                "range evaluation of histogram samples".into(),
-                            ));
-                        }
-                        stale |= is_prometheus_stale_nan(view.sum);
-                    }
+                if matches!(sample, SampleRef::Histogram(_))
+                    && (self.function.is_none() || windows.is_some())
+                {
+                    return Err(DataFusionError::NotImplemented(
+                        "range evaluation of histogram samples".into(),
+                    ));
                 }
+                stale |= is_stale_sample(&sample);
                 row.push(sample);
             }
             if stale && raw {

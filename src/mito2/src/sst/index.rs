@@ -219,6 +219,11 @@ pub struct IndexOutput {
     pub entries: Vec<CompletedEntry>,
     /// Configured JSON path indexes unsupported by this SST during rebuild.
     pub json_path_index_skips: Vec<JsonPathIndexSkip>,
+    /// Whether this build created the Puffin object, even if closing it failed.
+    ///
+    /// A caller that publishes no descriptor for a freshly created file must remove the
+    /// object itself: a failed close reports `file_size == 0` although the object exists.
+    pub puffin_created: bool,
 }
 
 impl IndexOutput {
@@ -335,10 +340,8 @@ impl Indexer {
         creator: Box<dyn handler::IndexCreator>,
         memory_limit: Option<usize>,
         label: &'static str,
-        series_updates: bool,
     ) {
         self.creators.push(ActiveIndex {
-            series_updates,
             kinds,
             creator,
             memory_limit,
@@ -363,7 +366,6 @@ impl Indexer {
                 Box::new(creator),
                 None,
                 TYPE_INVERTED_INDEX,
-                false,
             );
         }
         if let Some(creator) = bloom_filter_indexer {
@@ -372,7 +374,6 @@ impl Indexer {
                 Box::new(creator),
                 None,
                 TYPE_BLOOM_FILTER_INDEX,
-                false,
             );
         }
         indexer.prepare_dense_pk_decoder(metadata);
@@ -419,27 +420,6 @@ impl Indexer {
         self.do_update_flat(batch).await;
         self.enforce_memory_limits().await;
         self.flush_mem_metrics();
-    }
-
-    pub(crate) fn requires_series_scan(&self) -> bool {
-        self.creators
-            .iter()
-            .any(|active| active.series_updates && active.creator.requires_row_scan())
-    }
-
-    pub(crate) async fn update_series(&mut self, key: &[u8], count: u64) -> Result<()> {
-        for active in &mut self.creators {
-            if active.series_updates && active.creator.requires_row_scan() {
-                active
-                    .creator
-                    .update_series(key, count)
-                    .context(ExternalSnafu {
-                        context: "update series index",
-                    })?;
-            }
-        }
-        self.enforce_memory_limits().await;
-        Ok(())
     }
 
     /// Finalizes the index creation.
@@ -519,7 +499,6 @@ impl Indexer {
 
 /// One handler's active creator and its shared memory accounting.
 struct ActiveIndex {
-    series_updates: bool,
     kinds: Vec<kind::IndexKind>,
     creator: Box<dyn handler::IndexCreator>,
     memory_limit: Option<usize>,
@@ -687,13 +666,7 @@ impl IndexerBuilderImpl {
                         TYPE_EXTENSION_INDEX
                     };
                     let limit = if builtin { None } else { context.memory_limit };
-                    indexer.push_creator(
-                        planned.kinds().to_vec(),
-                        creator,
-                        limit,
-                        label,
-                        planned.supports_series_updates(),
-                    );
+                    indexer.push_creator(planned.kinds().to_vec(), creator, limit, label);
                     if !builtin {
                         indexer.enforce_memory_limits().await;
                     }
@@ -3091,7 +3064,6 @@ mod tests {
                 Box::new(TestCreator),
                 None,
                 TYPE_INVERTED_INDEX,
-                false,
             );
             for kind in [kind::ExtensionIndexKind::Hll, kind::ExtensionIndexKind::Kll] {
                 indexer.push_creator(
@@ -3099,7 +3071,6 @@ mod tests {
                     Box::new(TestCreator),
                     Some(34),
                     TYPE_EXTENSION_INDEX,
-                    false,
                 );
             }
             let before = INDEX_CREATE_DISCARDED_TOTAL
