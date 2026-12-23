@@ -5033,7 +5033,7 @@ mod tests {
         use crate::cache::CacheManager;
         use crate::cache::remote_cache::RemoteReadContext;
         use crate::cache::remote_cache::read_data_ranges;
-        use crate::cache::remote_cache::test_util::InMemoryRemoteCache;
+        use crate::cache::test_util::InMemoryRemoteCache;
         use table::predicate::Predicate;
 
         // Two logical regions read the same physical SST after a split or merge.

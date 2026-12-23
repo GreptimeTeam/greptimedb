@@ -14,12 +14,15 @@
 
 //! Utilities for testing cache.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use datatypes::arrow::array::{ArrayRef, Int64Array};
 use datatypes::arrow::record_batch::RecordBatch;
+use futures::StreamExt;
 use object_store::ObjectStore;
 use object_store::layers::mock;
 use object_store::services::Fs;
@@ -30,6 +33,10 @@ use parquet::file::properties::WriterProperties;
 use parquet::file::statistics::Statistics;
 use store_api::metadata::RegionMetadataRef;
 
+use crate::cache::remote_cache::{
+    BoxBytesStream, BoxWriteFrameStream, CacheObject, CacheSlice, ObjectKind, RemoteCache,
+    RemoteObjectInfo, WriteFrame,
+};
 use crate::sst::parquet::PARQUET_METADATA_KEY;
 use crate::test_util::sst_util::sst_region_metadata;
 
@@ -200,5 +207,303 @@ pub(crate) fn range_cache_key(
             partition_expr_version: 0,
         }
         .build(),
+    }
+}
+
+/// A remote cache that keeps objects in memory and records write streams.
+pub(crate) struct InMemoryRemoteCache {
+    objects: Mutex<HashMap<(Option<String>, String), Bytes>>,
+    /// Frames of every write stream, in arrival order.
+    streams: Mutex<Vec<Vec<WriteFrame>>>,
+    /// Only slices inside this range can hit. `None` simulates an unavailable cache.
+    readable: Mutex<Option<Range<u64>>>,
+    /// Identity of every object a read asked about.
+    queries: Mutex<Vec<RemoteObjectInfo>>,
+    /// Slices the cache answered with bytes.
+    hits: AtomicUsize,
+    /// When set, the next write stream waits for it before taking any frame.
+    hold: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    /// Write streams that have not returned yet.
+    inflight: Arc<AtomicUsize>,
+}
+
+impl Default for InMemoryRemoteCache {
+    fn default() -> Self {
+        Self {
+            objects: Mutex::new(HashMap::new()),
+            streams: Mutex::new(Vec::new()),
+            readable: Mutex::new(Some(0..u64::MAX)),
+            queries: Mutex::new(Vec::new()),
+            hits: AtomicUsize::new(0),
+            hold: Mutex::new(None),
+            inflight: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl InMemoryRemoteCache {
+    /// Simulates a cache that holds only part of an object.
+    pub(crate) fn limit_reads_to(&self, range: Range<u64>) {
+        *self.readable.lock().unwrap() = Some(range);
+    }
+
+    /// Disables reads to exercise the object-store fallback.
+    pub(crate) fn stop_answering(&self) {
+        *self.readable.lock().unwrap() = None;
+    }
+
+    /// Inserts an object as if a previous writer had published it.
+    pub(crate) fn insert(&self, obj: &RemoteObjectInfo, bytes: Bytes) {
+        self.objects
+            .lock()
+            .unwrap()
+            .insert((obj.storage_name.clone(), obj.path.clone()), bytes);
+    }
+
+    /// Returns the published bytes of an object.
+    pub(crate) fn object(&self, obj: &RemoteObjectInfo) -> Option<Bytes> {
+        self.objects
+            .lock()
+            .unwrap()
+            .get(&(obj.storage_name.clone(), obj.path.clone()))
+            .cloned()
+    }
+
+    /// Returns the frames of every opened write stream.
+    pub(crate) fn streams(&self) -> Vec<Vec<WriteFrame>> {
+        self.streams.lock().unwrap().clone()
+    }
+
+    /// Holds the next write stream until the returned sender fires.
+    ///
+    /// A held stream takes no frame, so a test can fill the writer's queue
+    /// without depending on task scheduling.
+    pub(crate) fn hold_puts(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        *self.hold.lock().unwrap() = Some(receiver);
+        sender
+    }
+
+    /// Returns every published object with its path.
+    pub(crate) fn published(&self) -> Vec<(String, Bytes)> {
+        self.objects
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|((_, path), bytes)| (path.clone(), bytes.clone()))
+            .collect()
+    }
+
+    /// Returns the identity of the objects reads asked about.
+    pub(crate) fn queries(&self) -> Vec<RemoteObjectInfo> {
+        self.queries.lock().unwrap().clone()
+    }
+
+    /// Returns how many slices the cache answered with bytes.
+    pub(crate) fn hits(&self) -> usize {
+        self.hits.load(Ordering::Relaxed)
+    }
+
+    /// Returns how many write streams have not returned yet.
+    pub(crate) fn inflight(&self) -> usize {
+        self.inflight.load(Ordering::Relaxed)
+    }
+
+    /// Waits until at least `streams` write streams have completed.
+    pub(crate) async fn wait_streams(&self, streams: usize) -> Vec<Vec<WriteFrame>> {
+        self.wait_until(
+            || self.streams().len() >= streams,
+            "a completed write stream",
+        )
+        .await;
+        self.streams()
+    }
+
+    /// Waits until no write stream is running, so recorded frames are final.
+    pub(crate) async fn wait_idle(&self) {
+        self.wait_until(|| self.inflight() == 0, "the write streams to return")
+            .await;
+    }
+
+    /// Waits until at least `count` objects have been published.
+    pub(crate) async fn wait_published(&self, count: usize) {
+        self.wait_until(|| self.published().len() >= count, "an object publication")
+            .await;
+    }
+
+    /// Asserts that nothing was published.
+    ///
+    /// Publication only follows a `Finish` frame, so waiting for every write
+    /// stream to return makes a later publication impossible instead of racing
+    /// a fixed delay.
+    pub(crate) async fn assert_nothing_published(&self) {
+        self.wait_idle().await;
+        assert!(self.published().is_empty(), "nothing may be published");
+    }
+
+    async fn wait_until(&self, ready: impl Fn() -> bool, what: &str) {
+        for _ in 0..500 {
+            if ready() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn read(&self, obj: &CacheObject<'_>, slice: &CacheSlice) -> Option<Bytes> {
+        let readable = self.readable.lock().unwrap().clone()?;
+        let key = (obj.storage_name.map(str::to_string), obj.path.to_string());
+        let bytes = self.objects.lock().unwrap().get(&key)?.clone();
+        let CacheSlice::Data(range) = slice else {
+            return None;
+        };
+        let range = range.clone().unwrap_or(0..bytes.len() as u64);
+        if range.start < readable.start
+            || range.end > readable.end
+            || range.end > bytes.len() as u64
+        {
+            return None;
+        }
+        Some(bytes.slice(range.start as usize..range.end as usize))
+    }
+
+    fn slice_of(bytes: &Bytes, range: &Option<Range<u64>>) -> Bytes {
+        match range {
+            None => bytes.clone(),
+            Some(range) => bytes.slice(range.start as usize..range.end as usize),
+        }
+    }
+
+    fn insert_by_object(&self, obj: &CacheObject<'_>, bytes: Bytes) {
+        self.objects.lock().unwrap().insert(
+            (obj.storage_name.map(str::to_string), obj.path.to_string()),
+            bytes,
+        );
+    }
+}
+
+/// Counts a write stream as running until the receiver future ends.
+struct Inflight(Arc<AtomicUsize>);
+
+impl Drop for Inflight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[async_trait::async_trait]
+impl RemoteCache for InMemoryRemoteCache {
+    async fn get(&self, obj: &CacheObject<'_>, slice: &CacheSlice) -> Option<Bytes> {
+        self.read(obj, slice)
+    }
+
+    async fn get_batch(
+        &self,
+        obj: &CacheObject<'_>,
+        slices: &[CacheSlice],
+        _prefetch: &[CacheSlice],
+    ) -> Vec<Option<Bytes>> {
+        self.queries.lock().unwrap().push(RemoteObjectInfo {
+            storage_name: obj.storage_name.map(str::to_string),
+            path: obj.path.to_string(),
+            file_size: obj.file_size,
+            physical_region_id: obj.physical_region_id,
+            time_window_start: obj.time_window_start,
+            logical_region_id: obj.logical_region_id,
+            object_kind: obj.object_kind,
+        });
+        slices
+            .iter()
+            .map(|slice| {
+                let bytes = self.read(obj, slice);
+                if bytes.is_some() {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                }
+                bytes
+            })
+            .collect()
+    }
+
+    async fn get_stream(
+        &self,
+        obj: &CacheObject<'_>,
+        slice: &CacheSlice,
+    ) -> Option<BoxBytesStream> {
+        self.read(obj, slice)
+            .map(|bytes| futures::stream::once(async move { bytes }).boxed())
+    }
+
+    async fn put(&self, obj: &CacheObject<'_>, slice: &CacheSlice, value: Bytes) {
+        let CacheSlice::Data(range) = slice else {
+            return;
+        };
+        let key = (obj.storage_name.map(str::to_string), obj.path.to_string());
+        let mut objects = self.objects.lock().unwrap();
+        let entry = objects.entry(key).or_default();
+        // Tests fill whole objects; a partial fill of a known object keeps the
+        // bytes it already holds.
+        if entry.is_empty() {
+            *entry = Self::slice_of(&value, range);
+        }
+    }
+
+    async fn put_object(&self, obj: &CacheObject<'_>, mut frames: BoxWriteFrameStream) {
+        self.inflight.fetch_add(1, Ordering::Relaxed);
+        let _inflight = Inflight(self.inflight.clone());
+        // Take the receiver before awaiting so the guard does not cross it.
+        let hold = self.hold.lock().unwrap().take();
+        if let Some(hold) = hold {
+            let _ = hold.await;
+        }
+        let mut recorded = Vec::new();
+        let mut bytes = Vec::new();
+        let mut finished = false;
+        while let Some(frame) = frames.next().await {
+            match &frame {
+                WriteFrame::Chunk(chunk) => bytes.extend_from_slice(chunk),
+                WriteFrame::Finish { file_size, .. } => {
+                    finished = *file_size == bytes.len() as u64;
+                }
+            }
+            recorded.push(frame);
+        }
+        // A stream without a valid Finish is abandoned, like a real receiver.
+        if finished {
+            self.insert_by_object(obj, Bytes::from(bytes));
+        }
+        // Recorded last, so a test that waits for the stream also sees the
+        // published object.
+        self.streams.lock().unwrap().push(recorded);
+    }
+}
+
+/// Returns the size a stream finished with, if it queued a `Finish` frame.
+pub(crate) fn finished_size(stream: &[WriteFrame]) -> Option<u64> {
+    stream.iter().find_map(|frame| match frame {
+        WriteFrame::Finish {
+            file_size,
+            layout_slices,
+        } => {
+            assert!(
+                layout_slices.is_empty(),
+                "the bypass sends no layout hints yet"
+            );
+            Some(*file_size)
+        }
+        WriteFrame::Chunk(_) => None,
+    })
+}
+
+/// Returns an object identity for tests.
+pub(crate) fn test_remote_object(path: &str, file_size: u64) -> RemoteObjectInfo {
+    RemoteObjectInfo {
+        storage_name: None,
+        path: path.to_string(),
+        file_size,
+        physical_region_id: store_api::storage::RegionId::new(1024, 1),
+        time_window_start: 60,
+        logical_region_id: Some(store_api::storage::RegionId::new(1024, 2)),
+        object_kind: ObjectKind::Parquet,
     }
 }

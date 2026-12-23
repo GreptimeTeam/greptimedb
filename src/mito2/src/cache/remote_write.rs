@@ -227,11 +227,11 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
-    use crate::cache::remote_cache::test_util::InMemoryRemoteCache;
     use crate::cache::remote_cache::{
         BoxBytesStream, CacheObject, CacheSlice, DEFAULT_BYPASS_PENDING_BYTES,
         DEFAULT_BYPASS_QUEUE_CAPACITY, RemoteCache,
     };
+    use crate::cache::test_util::{InMemoryRemoteCache, finished_size};
 
     fn context(cache: crate::cache::remote_cache::RemoteCacheRef) -> RemoteWriteContext {
         RemoteWriteContext {
@@ -257,35 +257,6 @@ mod tests {
         }
     }
 
-    /// Waits until the background task recorded `streams` write streams.
-    async fn wait_streams(cache: &InMemoryRemoteCache, streams: usize) -> Vec<Vec<WriteFrame>> {
-        for _ in 0..100 {
-            let recorded = cache.streams();
-            if recorded.len() >= streams {
-                return recorded;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        cache.streams()
-    }
-
-    /// Asserts no output becomes visible.
-    ///
-    /// A cancelled bypass may drop the receiver before it records its stream, so
-    /// publication is the only witness that holds on every interleaving.
-    async fn assert_not_published(cache: &InMemoryRemoteCache) {
-        // Publication only follows a Finish frame, which these paths never send.
-        // The wait lets a wrong publication surface as a failure.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(cache.published().is_empty(), "nothing may be published");
-    }
-
-    fn has_finish(stream: &[WriteFrame]) -> bool {
-        stream
-            .iter()
-            .any(|frame| matches!(frame, WriteFrame::Finish { .. }))
-    }
-
     #[tokio::test]
     async fn test_bypass_publishes_bytes_only_after_finish() {
         let cache = Arc::new(InMemoryRemoteCache::default());
@@ -296,7 +267,7 @@ mod tests {
         assert!(cache.object(&object("p1")).is_none());
         bypass.finish(6, Timestamp::new_second(125));
 
-        let recorded = wait_streams(&cache, 1).await;
+        let recorded = cache.wait_streams(1).await;
         assert_eq!(recorded.len(), 1);
         assert!(
             matches!(
@@ -319,7 +290,7 @@ mod tests {
         // 125s belongs to the window starting at 120s; 180s does not.
         bypass.finish(4, Timestamp::new_second(180));
 
-        assert_not_published(&cache).await;
+        cache.assert_nothing_published().await;
         assert!(cache.object(&object("p2")).is_none());
     }
 
@@ -340,7 +311,7 @@ mod tests {
         assert!(align_window_start(Timestamp::new_second(i64::MIN), 3).is_none());
         bypass.finish(4, Timestamp::new_second(i64::MIN));
 
-        assert_not_published(&cache).await;
+        cache.assert_nothing_published().await;
         assert!(cache.object(&object("p3")).is_none());
     }
 
@@ -356,8 +327,8 @@ mod tests {
         bypass.write(&Bytes::from_static(b"abcd"));
         bypass.finish(4, Timestamp::new_second(59));
 
-        let recorded = wait_streams(&cache, 1).await;
-        assert!(has_finish(&recorded[0]));
+        let recorded = cache.wait_streams(1).await;
+        assert_eq!(finished_size(&recorded[0]), Some(4));
         assert_eq!(cache.object(&object("p4")).as_deref(), Some(&b"abcd"[..]));
     }
 
@@ -378,7 +349,7 @@ mod tests {
         bypass.finish(6, Timestamp::new_second(125));
         let _ = release.send(());
 
-        assert_not_published(&cache).await;
+        cache.assert_nothing_published().await;
         assert!(cache.object(&object("p5")).is_none());
     }
 
@@ -393,7 +364,7 @@ mod tests {
         bypass.write(&Bytes::from_static(b"abcd"));
         bypass.finish(4, Timestamp::new_second(125));
 
-        assert_not_published(&cache).await;
+        cache.assert_nothing_published().await;
         assert!(cache.object(&object("p6")).is_none());
     }
 
@@ -411,7 +382,7 @@ mod tests {
         // The object store accepted fewer bytes than the bypass sent.
         short.finish(2, Timestamp::new_second(125));
 
-        assert_not_published(&cache).await;
+        cache.assert_nothing_published().await;
         assert!(cache.object(&object("p7")).is_none());
         assert!(cache.object(&object("p8")).is_none());
     }

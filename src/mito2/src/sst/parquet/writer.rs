@@ -1095,10 +1095,8 @@ mod tests {
 
     use super::*;
     use crate::access_layer::{FilePathProvider, RegionFilePathFactory, WriteType};
-    use crate::cache::remote_cache::test_util::InMemoryRemoteCache;
-    use crate::cache::remote_cache::{
-        DEFAULT_BYPASS_PENDING_BYTES, DEFAULT_BYPASS_QUEUE_CAPACITY, WriteFrame,
-    };
+    use crate::cache::remote_cache::{DEFAULT_BYPASS_PENDING_BYTES, DEFAULT_BYPASS_QUEUE_CAPACITY};
+    use crate::cache::test_util::{InMemoryRemoteCache, finished_size};
     use crate::compaction::memory_manager::new_compaction_memory_manager;
     use crate::sst::FormatType;
     use crate::sst::parquet::tests::NoopIndexBuilder;
@@ -1207,41 +1205,6 @@ mod tests {
         }
     }
 
-    /// Polls the background consumer until it recorded `streams` write streams.
-    async fn wait_streams(cache: &InMemoryRemoteCache, streams: usize) -> Vec<Vec<WriteFrame>> {
-        for _ in 0..300 {
-            let recorded = cache.streams();
-            if recorded.len() >= streams {
-                return recorded;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        cache.streams()
-    }
-
-    /// Asserts no output becomes visible.
-    async fn assert_not_published(cache: &InMemoryRemoteCache) {
-        // Publication only follows a Finish frame, which these paths never send.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(cache.published().is_empty(), "nothing may be published");
-    }
-
-    fn finished_size(stream: &[WriteFrame]) -> Option<u64> {
-        stream.iter().find_map(|frame| match frame {
-            WriteFrame::Finish {
-                file_size,
-                layout_slices,
-            } => {
-                assert!(
-                    layout_slices.is_empty(),
-                    "the bypass sends no layout hints yet"
-                );
-                Some(*file_size)
-            }
-            WriteFrame::Chunk(_) => None,
-        })
-    }
-
     #[rstest::rstest]
     #[tokio::test]
     async fn test_sst_bypass_publishes_the_uploaded_file(
@@ -1260,7 +1223,7 @@ mod tests {
         .await;
         assert_eq!(write.ssts.len(), 1);
 
-        let recorded = wait_streams(&write.cache, 1).await;
+        let recorded = write.cache.wait_streams(1).await;
         assert_eq!(recorded.len(), 1);
         assert_eq!(
             finished_size(&recorded[0]),
@@ -1326,7 +1289,7 @@ mod tests {
             WriteOptions::default(),
         )
         .await;
-        assert_not_published(&write.cache).await;
+        write.cache.assert_nothing_published().await;
         assert!(
             write
                 .cache
@@ -1371,13 +1334,8 @@ mod tests {
         );
 
         // The authorized output is published; the first one never is.
-        for _ in 0..100 {
-            if !write.cache.published().is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        write.cache.wait_published(1).await;
+        write.cache.wait_idle().await;
         let published = write.cache.published();
         assert_eq!(published.len(), 1, "only the authorized output is shared");
         assert_eq!(published[0].1, write.stored_of(1));

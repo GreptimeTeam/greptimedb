@@ -311,247 +311,12 @@ pub(crate) async fn read_data_ranges(
 }
 
 #[cfg(test)]
-pub(crate) mod test_util {
-    //! Test doubles for the remote cache.
-
-    use std::collections::HashMap;
-    use std::ops::Range;
-    use std::sync::Mutex;
-
-    use bytes::Bytes;
-    use futures::StreamExt;
-
-    use super::*;
-
-    /// A remote cache that keeps objects in memory and records write streams.
-    pub(crate) struct InMemoryRemoteCache {
-        objects: Mutex<HashMap<(Option<String>, String), Bytes>>,
-        /// Frames of every write stream, in arrival order.
-        streams: Mutex<Vec<Vec<WriteFrame>>>,
-        /// Only slices inside this range can hit. `None` simulates an unavailable cache.
-        readable: Mutex<Option<Range<u64>>>,
-        /// Identity of every object a read asked about.
-        queries: Mutex<Vec<RemoteObjectInfo>>,
-        /// Slices the cache answered with bytes.
-        hits: std::sync::atomic::AtomicUsize,
-        /// When set, the next write stream waits for it before taking any frame.
-        hold: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
-    }
-
-    impl Default for InMemoryRemoteCache {
-        fn default() -> Self {
-            Self {
-                objects: Mutex::new(HashMap::new()),
-                streams: Mutex::new(Vec::new()),
-                readable: Mutex::new(Some(0..u64::MAX)),
-                queries: Mutex::new(Vec::new()),
-                hits: std::sync::atomic::AtomicUsize::new(0),
-                hold: Mutex::new(None),
-            }
-        }
-    }
-
-    impl InMemoryRemoteCache {
-        /// Simulates a cache that holds only part of an object.
-        pub(crate) fn limit_reads_to(&self, range: Range<u64>) {
-            *self.readable.lock().unwrap() = Some(range);
-        }
-
-        /// Disables reads to exercise the object-store fallback.
-        pub(crate) fn stop_answering(&self) {
-            *self.readable.lock().unwrap() = None;
-        }
-
-        /// Inserts an object as if a previous writer had published it.
-        pub(crate) fn insert(&self, obj: &RemoteObjectInfo, bytes: Bytes) {
-            self.objects
-                .lock()
-                .unwrap()
-                .insert((obj.storage_name.clone(), obj.path.clone()), bytes);
-        }
-
-        /// Returns the published bytes of an object.
-        pub(crate) fn object(&self, obj: &RemoteObjectInfo) -> Option<Bytes> {
-            self.objects
-                .lock()
-                .unwrap()
-                .get(&(obj.storage_name.clone(), obj.path.clone()))
-                .cloned()
-        }
-
-        /// Returns the frames of every opened write stream.
-        pub(crate) fn streams(&self) -> Vec<Vec<WriteFrame>> {
-            self.streams.lock().unwrap().clone()
-        }
-
-        /// Holds the next write stream until the returned sender fires.
-        ///
-        /// A held stream takes no frame, so a test can fill the writer's queue
-        /// without depending on task scheduling.
-        pub(crate) fn hold_puts(&self) -> tokio::sync::oneshot::Sender<()> {
-            let (sender, receiver) = tokio::sync::oneshot::channel();
-            *self.hold.lock().unwrap() = Some(receiver);
-            sender
-        }
-
-        /// Returns every published object with its path.
-        pub(crate) fn published(&self) -> Vec<(String, Bytes)> {
-            self.objects
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|((_, path), bytes)| (path.clone(), bytes.clone()))
-                .collect()
-        }
-
-        /// Returns the identity of the objects reads asked about.
-        pub(crate) fn queries(&self) -> Vec<RemoteObjectInfo> {
-            self.queries.lock().unwrap().clone()
-        }
-
-        /// Returns how many slices the cache answered with bytes.
-        pub(crate) fn hits(&self) -> usize {
-            self.hits.load(std::sync::atomic::Ordering::Relaxed)
-        }
-
-        fn read(&self, obj: &CacheObject<'_>, slice: &CacheSlice) -> Option<Bytes> {
-            let readable = self.readable.lock().unwrap().clone()?;
-            let key = (obj.storage_name.map(str::to_string), obj.path.to_string());
-            let bytes = self.objects.lock().unwrap().get(&key)?.clone();
-            let CacheSlice::Data(range) = slice else {
-                return None;
-            };
-            let range = range.clone().unwrap_or(0..bytes.len() as u64);
-            if range.start < readable.start
-                || range.end > readable.end
-                || range.end > bytes.len() as u64
-            {
-                return None;
-            }
-            Some(bytes.slice(range.start as usize..range.end as usize))
-        }
-
-        fn slice_of(bytes: &Bytes, range: &Option<Range<u64>>) -> Bytes {
-            match range {
-                None => bytes.clone(),
-                Some(range) => bytes.slice(range.start as usize..range.end as usize),
-            }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl RemoteCache for InMemoryRemoteCache {
-        async fn get(&self, obj: &CacheObject<'_>, slice: &CacheSlice) -> Option<Bytes> {
-            self.read(obj, slice)
-        }
-
-        async fn get_batch(
-            &self,
-            obj: &CacheObject<'_>,
-            slices: &[CacheSlice],
-            _prefetch: &[CacheSlice],
-        ) -> Vec<Option<Bytes>> {
-            self.queries.lock().unwrap().push(RemoteObjectInfo {
-                storage_name: obj.storage_name.map(str::to_string),
-                path: obj.path.to_string(),
-                file_size: obj.file_size,
-                physical_region_id: obj.physical_region_id,
-                time_window_start: obj.time_window_start,
-                logical_region_id: obj.logical_region_id,
-                object_kind: obj.object_kind,
-            });
-            slices
-                .iter()
-                .map(|slice| {
-                    let bytes = self.read(obj, slice);
-                    if bytes.is_some() {
-                        self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    bytes
-                })
-                .collect()
-        }
-
-        async fn get_stream(
-            &self,
-            obj: &CacheObject<'_>,
-            slice: &CacheSlice,
-        ) -> Option<BoxBytesStream> {
-            self.read(obj, slice)
-                .map(|bytes| futures::stream::once(async move { bytes }).boxed())
-        }
-
-        async fn put(&self, obj: &CacheObject<'_>, slice: &CacheSlice, value: Bytes) {
-            let CacheSlice::Data(range) = slice else {
-                return;
-            };
-            let key = (obj.storage_name.map(str::to_string), obj.path.to_string());
-            let mut objects = self.objects.lock().unwrap();
-            let entry = objects.entry(key).or_default();
-            // Tests fill whole objects; a partial fill of a known object keeps
-            // the bytes it already holds.
-            if entry.is_empty() {
-                *entry = Self::slice_of(&value, range);
-            }
-        }
-
-        async fn put_object(&self, obj: &CacheObject<'_>, mut frames: BoxWriteFrameStream) {
-            // Take the receiver before awaiting so the guard does not cross it.
-            let hold = self.hold.lock().unwrap().take();
-            if let Some(hold) = hold {
-                let _ = hold.await;
-            }
-            let mut recorded = Vec::new();
-            let mut bytes = Vec::new();
-            let mut finished = false;
-            while let Some(frame) = frames.next().await {
-                match &frame {
-                    WriteFrame::Chunk(chunk) => bytes.extend_from_slice(chunk),
-                    WriteFrame::Finish { file_size, .. } => {
-                        finished = *file_size == bytes.len() as u64;
-                    }
-                }
-                recorded.push(frame);
-            }
-            // A stream without a valid Finish is abandoned, like a real receiver.
-            if finished {
-                self.insert_by_object(obj, Bytes::from(bytes));
-            }
-            // Recorded last, so a test that waits for the stream also sees the
-            // published object.
-            self.streams.lock().unwrap().push(recorded);
-        }
-    }
-
-    impl InMemoryRemoteCache {
-        fn insert_by_object(&self, obj: &CacheObject<'_>, bytes: Bytes) {
-            self.objects.lock().unwrap().insert(
-                (obj.storage_name.map(str::to_string), obj.path.to_string()),
-                bytes,
-            );
-        }
-    }
-
-    pub(crate) fn test_object(path: &str, file_size: u64) -> RemoteObjectInfo {
-        RemoteObjectInfo {
-            storage_name: None,
-            path: path.to_string(),
-            file_size,
-            physical_region_id: RegionId::new(1024, 1),
-            time_window_start: 60,
-            logical_region_id: Some(RegionId::new(1024, 2)),
-            object_kind: ObjectKind::Parquet,
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use bytes::Bytes;
     use store_api::storage::RegionId;
 
-    use super::test_util::{InMemoryRemoteCache, test_object};
     use super::*;
+    use crate::cache::test_util::{InMemoryRemoteCache, test_remote_object};
 
     #[test]
     fn test_parquet_identity_uses_inclusive_upper_bound_and_lowercased_storage() {
@@ -586,7 +351,7 @@ mod tests {
     #[tokio::test]
     async fn test_read_data_ranges_keeps_positions_and_skips_empty_ranges() {
         let memory = Arc::new(InMemoryRemoteCache::default());
-        let object = test_object("p", 12);
+        let object = test_remote_object("p", 12);
         memory.insert(&object, Bytes::from_static(b"abcdefghijkl"));
         let cache: RemoteCacheRef = memory.clone();
 
@@ -608,7 +373,7 @@ mod tests {
     #[tokio::test]
     async fn test_read_data_ranges_returns_no_hits_when_cache_is_unavailable() {
         let memory = Arc::new(InMemoryRemoteCache::default());
-        let object = test_object("p", 12);
+        let object = test_remote_object("p", 12);
         memory.insert(&object, Bytes::from_static(b"abcdefghijkl"));
         memory.stop_answering();
         let cache: RemoteCacheRef = memory.clone();
@@ -660,7 +425,7 @@ mod tests {
         }
 
         let inner = Arc::new(InMemoryRemoteCache::default());
-        let object = test_object("p", 12);
+        let object = test_remote_object("p", 12);
         inner.insert(&object, Bytes::from_static(b"abcdefghijkl"));
         let cache: RemoteCacheRef = Arc::new(Truncating(inner));
 

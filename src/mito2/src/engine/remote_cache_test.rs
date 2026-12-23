@@ -23,11 +23,11 @@ use store_api::region_engine::RegionEngine;
 use store_api::region_request::RegionRequest;
 use store_api::storage::{RegionId, ScanRequest};
 
-use crate::cache::remote_cache::test_util::InMemoryRemoteCache;
 use crate::cache::remote_cache::{
     BoxBytesStream, BoxWriteFrameStream, CacheObject, CacheSlice, ObjectKind, RemoteCache,
     RemoteCacheRef, RemoteObjectInfo,
 };
+use crate::cache::test_util::InMemoryRemoteCache;
 use crate::config::MitoConfig;
 use crate::test_util::{
     CreateRequestBuilder, TestEnv, build_rows, flush_region, put_rows, rows_schema,

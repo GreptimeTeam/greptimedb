@@ -827,8 +827,8 @@ mod tests {
         use object_store::services::Memory;
         use store_api::storage::{FileId, RegionId};
 
-        use crate::cache::remote_cache::test_util::InMemoryRemoteCache;
         use crate::cache::remote_cache::{ObjectKind, RemoteObjectInfo};
+        use crate::cache::test_util::InMemoryRemoteCache;
 
         /// Offset and size of one storage request.
         type RequestedRange = (u64, Option<u64>);
