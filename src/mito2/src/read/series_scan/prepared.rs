@@ -27,7 +27,9 @@ use std::time::Instant;
 use api::v1::{OpType, SemanticType};
 use common_error::ext::BoxedError;
 use common_recordbatch::filter::SimpleFilterEvaluator;
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::{
+    MemoryConsumer, MemoryPool, MemoryReservation, UnboundedMemoryPool,
+};
 use datafusion_expr::{Expr, utils::split_conjunction};
 use datatypes::arrow::array::{
     Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, StringArray, UInt8Array,
@@ -80,6 +82,7 @@ use crate::series_index::format::{
 use crate::series_index::samples::{SampleIds, encode_metric_prefix};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN};
 use crate::sst::file::FileTimeRange;
+use crate::sst::parquet::flat_format::time_index_column_index;
 
 fn invalid(reason: impl Into<String>) -> Error {
     InvalidRecordBatchSnafu {
@@ -794,12 +797,31 @@ impl ColumnarPreparedSource {
 
 const CROSS_SOURCE_SKIP_BUFFER_LIMIT: usize = 1 << 20;
 
+struct LastRowSources {
+    order: Vec<usize>,
+    // Only overlapping inputs need a per-series proof against the other sources.
+    other_max: Option<i64>,
+}
+
+#[derive(Default)]
+struct PutWitness {
+    non_put: bool,
+    newer: bool,
+}
+
+impl PutWitness {
+    fn covers(&self) -> bool {
+        !self.non_put && self.newer
+    }
+}
+
 enum WitnessOutcome {
     Complete {
         items: Vec<(RawInput, usize)>,
-        all_put: HashMap<MetricSeriesId, bool>,
+        witnesses: HashMap<MetricSeriesId, PutWitness>,
         supported: bool,
     },
+    Stream(RawInputStream),
     Retry,
 }
 
@@ -820,7 +842,15 @@ fn raw_input_memory(input: &RawInput) -> usize {
     }
 }
 
-fn observe_witness_batch(input: &RawInput, all_put: &mut HashMap<MetricSeriesId, bool>) -> bool {
+fn observe_witness_batch(
+    input: &RawInput,
+    witnesses: &mut HashMap<MetricSeriesId, PutWitness>,
+    other_max: Option<i64>,
+) -> bool {
+    // filter_visibility already checked the region unit and removed invisible rows.
+    let timestamps = |column: &ArrayRef| {
+        datatypes::timestamp::timestamp_array_to_primitive(column).map(|(time, _)| time)
+    };
     match input {
         RawInput::Flat(batch) => {
             if batch.num_rows() == 0 {
@@ -838,6 +868,9 @@ fn observe_witness_batch(input: &RawInput, all_put: &mut HashMap<MetricSeriesId,
             let Ok(ids) = SampleIds::new(keys.as_ref()) else {
                 return false;
             };
+            let time = other_max.and_then(|_| {
+                timestamps(batch.column(time_index_column_index(batch.num_columns())))
+            });
             let rows = batch.num_rows();
             let mut row = 0;
             while row < rows {
@@ -847,10 +880,12 @@ fn observe_witness_batch(input: &RawInput, all_put: &mut HashMap<MetricSeriesId,
                 let run_all_put = (row..end).all(|index| {
                     !operations.is_null(index) && operations.value(index) == OpType::Put as u8
                 });
-                all_put
-                    .entry(id)
-                    .and_modify(|all_put| *all_put &= run_all_put)
-                    .or_insert(run_all_put);
+                let witness = witnesses.entry(id).or_default();
+                witness.non_put |= !run_all_put;
+                witness.newer |= other_max.is_none_or(|bound| {
+                    time.as_ref()
+                        .is_some_and(|time| time.values()[row..end].iter().any(|&t| t > bound))
+                });
                 row = end;
             }
             true
@@ -874,14 +909,19 @@ fn observe_witness_batch(input: &RawInput, all_put: &mut HashMap<MetricSeriesId,
                     .values()
                     .iter()
                     .all(|&op| op == OpType::Put as u8);
-            all_put
-                .entry(*key)
-                .and_modify(|all_put| *all_put &= all)
-                .or_insert(all);
+            let witness = witnesses.entry(*key).or_default();
+            witness.non_put |= !all;
+            witness.newer |= other_max.is_none_or(|bound| {
+                timestamps(batch.column(columns[1]))
+                    .is_some_and(|time| max(&time).is_some_and(|t| t > bound))
+            });
             true
         }
-        RawInput::FloatPut { key, .. } => {
-            all_put.entry(*key).or_insert(true);
+        RawInput::FloatPut { key, block } => {
+            // FloatPut blocks contain strictly increasing millisecond timestamps.
+            let time = block.time.view();
+            witnesses.entry(*key).or_default().newer |= time.len() != 0
+                && other_max.is_none_or(|bound| time.timestamp(time.len() - 1) > bound);
             true
         }
     }
@@ -904,9 +944,11 @@ async fn consume_witness_stream(
     reservation: Arc<MemoryReservation>,
     used_bytes: &mut usize,
     observe: bool,
+    other_max: Option<i64>,
+    unbounded: bool,
 ) -> Result<WitnessOutcome> {
     let mut items = Vec::new();
-    let mut all_put = HashMap::new();
+    let mut witnesses = HashMap::new();
     let mut supported = true;
     loop {
         let next = stream.try_next().await;
@@ -915,7 +957,7 @@ async fn consume_witness_stream(
             Ok(None) => {
                 return Ok(WitnessOutcome::Complete {
                     items,
-                    all_put,
+                    witnesses,
                     supported,
                 });
             }
@@ -924,14 +966,23 @@ async fn consume_witness_stream(
         };
         let bytes =
             raw_input_memory(&input).saturating_add(std::mem::size_of::<(RawInput, usize)>());
-        if (*used_bytes).saturating_add(bytes) > CROSS_SOURCE_SKIP_BUFFER_LIMIT
-            || reservation.try_grow(bytes).is_err()
-        {
+        if (*used_bytes).saturating_add(bytes) > CROSS_SOURCE_SKIP_BUFFER_LIMIT {
+            if !unbounded {
+                return Ok(WitnessOutcome::Retry);
+            }
+            // The suspended source still charges the item that crossed the cap.
+            // Its partial witnesses cannot narrow the remaining selection.
+            let tail = replay_buffered(items, reservation)
+                .chain(futures::stream::iter([Ok(input)]))
+                .chain(stream);
+            return Ok(WitnessOutcome::Stream(tail.boxed()));
+        }
+        if reservation.try_grow(bytes).is_err() {
             return Ok(WitnessOutcome::Retry);
         }
         *used_bytes += bytes;
         if observe && supported {
-            supported = observe_witness_batch(&input, &mut all_put);
+            supported = observe_witness_batch(&input, &mut witnesses, other_max);
         }
         items.push((input, bytes));
     }
@@ -973,7 +1024,7 @@ impl PreparedData {
         scan_range_implies_time_conjuncts(&self.context, &residuals)
     }
 
-    fn last_row_source_order(&self) -> Option<Vec<usize>> {
+    fn last_row_source_order(&self) -> Option<LastRowSources> {
         let input = &self.context.input;
         if !matches!(
             input.series_row_selector,
@@ -997,30 +1048,53 @@ impl PreparedData {
         // A live memtable's current stats cannot bound writes after preparation.
         let mut ranges: Vec<_> = input.files.iter().map(|file| file.time_range()).collect();
         let newest_sst = ranges.iter().map(|range| range.1).max()?;
+        let mut memtables_newer = true;
         for memtable in &input.memtables {
             let range = memtable.container_time_range()?;
-            if range.0 <= newest_sst {
-                return None;
-            }
+            memtables_newer &= range.0 > newest_sst;
             ranges.push(range);
         }
-        ranges.sort_unstable_by_key(|range| std::cmp::Reverse(range.0));
         if ranges.iter().any(|(start, end)| start > end)
-            || ranges.windows(2).any(|pair| pair[0].0 <= pair[1].1)
+            || self
+                .samples
+                .iter()
+                .any(|source| source.time_range.is_none())
         {
             return None;
+        }
+        ranges.sort_unstable_by_key(|range| std::cmp::Reverse(range.1));
+        let mut order: Vec<_> = (0..self.samples.len()).collect();
+        order.sort_unstable_by_key(|&i| std::cmp::Reverse(self.samples[i].time_range.map(|r| r.1)));
+        if ranges.windows(2).all(|pair| pair[0].0 > pair[1].1) {
+            if !memtables_newer {
+                return None;
+            }
+            return Some(LastRowSources {
+                order,
+                other_max: None,
+            });
         }
 
-        if self
-            .samples
-            .iter()
-            .any(|source| source.time_range.is_none())
+        // Overlap disables block tails. Only a complete set of readers with a unique
+        // highest upper bound can prove a visible Put newer than every other source.
+        let unit = input.region_metadata().time_index_type().unit();
+        if self.samples.len() != ranges.len() || ranges.iter().any(|range| range.1.unit() != unit) {
+            return None;
+        }
+        let highest = self.samples[order[0]].time_range?.1;
+        let other_max = self.samples[order[1]].time_range?.1;
+        if highest <= other_max {
+            return None;
+        }
+        if let Some(end) = input.time_range.as_ref().and_then(|range| *range.end())
+            && end.convert_to_ceil(unit)?.value() <= other_max.value().checked_add(1)?
         {
             return None;
         }
-        let mut order: Vec<_> = (0..self.samples.len()).collect();
-        order.sort_unstable_by_key(|&index| std::cmp::Reverse(self.samples[index].time_range));
-        Some(order)
+        Some(LastRowSources {
+            order,
+            other_max: Some(other_max.value()),
+        })
     }
 
     /// Compiles the scan predicate into the time-only conjuncts replayed on every sample
@@ -1103,7 +1177,7 @@ impl PreparedData {
         } else {
             None
         };
-        let last_row_block_tail = source_order.is_some();
+        let last_row_block_tail = source_order.as_ref().is_some_and(|s| s.other_max.is_none());
         let time_filters = Arc::new(time_filters);
         let stream = async_stream::try_stream! {
             let _reservation = reservation;
@@ -1283,7 +1357,7 @@ impl PreparedData {
                     })
                 }
             };
-            let mut cross_order = source_order.filter(|order| order.len() > 1);
+            let mut cross_order = source_order.filter(|sources| sources.order.len() > 1);
             if cross_order.is_some() {
                 for source in samples.iter() {
                     let (_, _, exact) = sample_bounds(&source.reader.schema(), &context)?;
@@ -1294,9 +1368,12 @@ impl PreparedData {
                 }
             }
             let speculative_sources: Option<Vec<RawInputStream>> =
-                if let Some(order) = cross_order {
+                if let Some(LastRowSources { order, other_max }) = cross_order {
                     let mut source_slots: Vec<Option<RawInputStream>> =
                         (0..samples.len()).map(|_| None).collect();
+                    // Only this pool cannot deny later reads while buffered siblings
+                    // are live. Other pools must be able to retry before any output.
+                    let unbounded = scan_pool.as_ref().is::<UnboundedMemoryPool>();
                     let mut remaining = selection.clone();
                     let buffer_reservation = Arc::new(
                         MemoryConsumer::new("ColumnarCrossSourceTail").register(&scan_pool),
@@ -1312,7 +1389,9 @@ impl PreparedData {
                         let position = next_position;
                         let index = order[position];
                         let last = position + 1 == order.len();
-                        if last && !source_slots.iter().any(|slot| slot.is_some()) {
+                        // With overlap a prior Delete could invalidate a later witness.
+                        let observe = !last && (other_max.is_none() || position == 0);
+                        if !observe && (unbounded || buffered_bytes == 0) {
                             break;
                         }
                         let source_stream = make_source(
@@ -1324,13 +1403,20 @@ impl PreparedData {
                             source_stream,
                             buffer_reservation.clone(),
                             &mut buffered_bytes,
-                            !last,
+                            observe,
+                            other_max,
+                            unbounded,
                         ).await? {
+                            WitnessOutcome::Stream(stream) => {
+                                source_slots[index] = Some(stream);
+                                next_position = position + 1;
+                                break;
+                            }
                             WitnessOutcome::Retry => {
                                 retry = true;
                                 break;
                             }
-                            WitnessOutcome::Complete { items, all_put, supported } => {
+                            WitnessOutcome::Complete { items, witnesses, supported } => {
                                 if !items.is_empty() {
                                     source_slots[index] = Some(replay_buffered(
                                         items,
@@ -1338,7 +1424,7 @@ impl PreparedData {
                                     ));
                                 }
                                 next_position = position + 1;
-                                if last || !supported {
+                                if last || !supported || witnesses.is_empty() {
                                     continue;
                                 }
                                 let old_len = remaining.ids().map_or(0, |ids| ids.len());
@@ -1347,7 +1433,7 @@ impl PreparedData {
                                     .map(|ids| {
                                         ids.iter()
                                             .filter(|id| {
-                                                !all_put.get(*id).copied().unwrap_or(false)
+                                                !witnesses.get(*id).is_some_and(PutWitness::covers)
                                             })
                                             .count()
                                     })
@@ -1374,7 +1460,7 @@ impl PreparedData {
                                     .into_iter()
                                     .flatten()
                                     .copied()
-                                    .filter(|id| !all_put.get(id).copied().unwrap_or(false))
+                                    .filter(|id| !witnesses.get(id).is_some_and(PutWitness::covers))
                                     .collect();
                                 let old = std::mem::replace(
                                     &mut remaining,
@@ -1406,7 +1492,10 @@ impl PreparedData {
                         Some(source_slots.into_iter().flatten().collect())
                     };
                     drop(remaining);
-                    drop(filtered_selection.take());
+                    // Live source streams still own the last filtered selection.
+                    if retry || !unbounded {
+                        drop(filtered_selection.take());
+                    }
                     if retry {
                         buffer_reservation.free();
                     }

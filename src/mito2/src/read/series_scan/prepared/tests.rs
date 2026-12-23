@@ -591,6 +591,180 @@ async fn last_row_exact_bounds_clip_before_tail_reduction() {
 }
 
 #[tokio::test]
+async fn last_row_overlapping_ssts_skip_only_strictly_newer_series() {
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    // The first flush has the highest upper bound, but its B@200 loses on sequence.
+    for ts in 180..200 {
+        write(&engine, &region, 1, ts, Some(ts as f64)).await;
+    }
+    write(&engine, &region, 1, 300, Some(30.0)).await;
+    write_with_tags(&engine, &region, 2, 200, Some(1.0), &["b", "y"]).await;
+    flush_region(&engine, region.region_id, None).await;
+    for ts in 191..=200 {
+        write(&engine, &region, 1, ts, Some(10.0)).await;
+        write_with_tags(&engine, &region, 2, ts, Some(20.0), &["b", "y"]).await;
+    }
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+
+    let (_, control) = scan_rows(&engine, region.region_id, ScanRequest::default()).await;
+    let (mut rows, reported) =
+        last_row_scan_with_identities(&engine, region.region_id, Vec::new(), |_| {}).await;
+    rows.sort_unstable_by_key(|row| row.1);
+    assert_eq!(rows, vec![(10, 1, 300, 30.0), (10, 2, 200, 20.0)]);
+    assert_eq!(4, narthex_count(&control, "blocks"));
+    assert_eq!(3, narthex_count(&reported, "blocks"));
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn witness_soft_cap_replays_in_order_and_releases_on_drop() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+    for early_drop in [false, true] {
+        let inputs = [1, 2, 3].map(|tsid| RawInput::FloatPut {
+            key: candidate_key(tsid),
+            block: format::FloatPutBlock {
+                time: format::SampleTimestamps::Explicit(vec![10].into()),
+                values: vec![1.0].into(),
+                sequence: format::PutSequence::Constant(1),
+            },
+        });
+        // Only the first item fits. The second crosses the cap and the third stays upstream.
+        let bytes = raw_input_memory(&inputs[0]) + size_of::<(RawInput, usize)>();
+        let mut used = CROSS_SOURCE_SKIP_BUFFER_LIMIT - bytes;
+        let reservation = Arc::new(MemoryConsumer::new("witness").register(&pool));
+        let source = futures::stream::iter(inputs.map(Ok)).boxed();
+        let WitnessOutcome::Stream(mut stream) =
+            consume_witness_stream(source, reservation, &mut used, true, Some(5), true)
+                .await
+                .unwrap()
+        else {
+            panic!("an incomplete source must stream without a witness");
+        };
+        assert_eq!(used, CROSS_SOURCE_SKIP_BUFFER_LIMIT);
+        assert_eq!(pool.reserved(), bytes);
+        for tsid in 1..=3 {
+            let RawInput::FloatPut { key, .. } = stream.try_next().await.unwrap().unwrap() else {
+                panic!("expected FloatPut");
+            };
+            assert_eq!(key, candidate_key(tsid));
+            if early_drop {
+                break;
+            }
+        }
+        if !early_drop {
+            assert!(stream.try_next().await.unwrap().is_none());
+            assert_eq!(pool.reserved(), 0);
+        }
+        drop(stream);
+        assert_eq!(pool.reserved(), 0);
+    }
+}
+
+#[tokio::test]
+async fn last_row_overlapping_soft_cap_reads_remaining_blocks_once() {
+    use datafusion::execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
+
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    write(&engine, &region, 1, 100, Some(1.0)).await;
+    // B alone exceeds the witness cap: each flat row retains at least its
+    // Float64 value, timestamp and sequence. Write all six blocks in one request.
+    let rows = 6 * 8192;
+    let key = new_sparse_primary_key(&["b", "y"], &region.metadata(), 10, 2);
+    let RegionRequest::Put(mut put) =
+        crate::test_util::sparse_metric_put(key.clone(), 0, Some(0.0))
+    else {
+        unreachable!()
+    };
+    put.rows.rows.extend((1..rows).map(|ts| {
+        row(vec![
+            ValueData::BinaryValue(key.clone()),
+            ValueData::TimestampMillisecondValue(ts),
+            ValueData::F64Value(ts as f64),
+        ])
+    }));
+    engine
+        .handle_request(region.region_id, RegionRequest::Put(put))
+        .await
+        .unwrap();
+    flush_region(&engine, region.region_id, None).await;
+
+    // The newest SST overlaps B, but proves A's older block unnecessary.
+    for ts in 20_000..20_010 {
+        write(&engine, &region, 1, ts, Some(2.0)).await;
+    }
+    write(&engine, &region, 1, 60_000, Some(3.0)).await;
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+
+    let pool = Arc::new(UnboundedMemoryPool::default());
+    let ctx = QueryScanContext {
+        explain_verbose: true,
+        memory_pool: pool.clone(),
+    };
+    let mut blocks = Vec::new();
+    for after_merge in [false, true] {
+        let request = ScanRequest {
+            series_row_selector: Some(TimeSeriesRowSelector::LastRow { after_merge }),
+            ..Default::default()
+        };
+        let (mut result, reported) =
+            scan_rows_with_context(&engine, region.region_id, request, &ctx).await;
+        result.sort_unstable_by_key(|row| row.1);
+        assert_eq!(result, [(10, 1, 60_000, 3.0), (10, 2, 49_151, 49_151.0)]);
+        assert_eq!(pool.reserved(), 0);
+        if after_merge {
+            // The newest file contributes 11 rows. All other decoded rows are B.
+            let output_rows = narthex_count(&reported, "output_rows");
+            assert_eq!(output_rows, rows as u64 + 11);
+            assert!(
+                (output_rows as usize - 11) * 3 * size_of::<u64>() > CROSS_SOURCE_SKIP_BUFFER_LIMIT
+            );
+        }
+        blocks.push(narthex_count(&reported, "blocks"));
+    }
+    assert_eq!(blocks, [8, 7]);
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn last_row_overlapping_memtable_newer_put_skips_sst_payloads() {
+    let (_env, engine, region) = disjoint_last_row_fixture().await;
+    write(&engine, &region, 7, 3020, Some(1.0)).await;
+    write(&engine, &region, 7, 4000, Some(2.0)).await;
+    let (rows, reported) =
+        last_row_scan_with_identities(&engine, region.region_id, Vec::new(), |_| {}).await;
+    assert_eq!(rows, vec![(10, 7, 4000, 2.0)]);
+    assert_eq!(0, narthex_count(&reported, "blocks"));
+    assert_eq!(0, narthex_bytes(&reported, "requested"));
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn last_row_overlapping_delete_prevents_later_source_from_pruning_oldest_put() {
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    for ts in 91..=100 {
+        write(&engine, &region, 1, ts, Some(ts as f64)).await;
+    }
+    flush_region(&engine, region.region_id, None).await;
+    // While scanning newest upper bound first, the Delete at 200 precedes the
+    // superseded Put at 200. That Put cannot prove the oldest source unnecessary.
+    for end in [200, 300] {
+        for ts in end - 19..=end {
+            write_with_tags(&engine, &region, 2, ts, Some(ts as f64), &["b", "y"]).await;
+        }
+        write(&engine, &region, 1, 200, (end == 200).then_some(200.0)).await;
+        flush_region(&engine, region.region_id, None).await;
+    }
+    build(&engine, &region).await;
+    let (mut rows, _) =
+        last_row_scan_with_identities(&engine, region.region_id, Vec::new(), |_| {}).await;
+    rows.sort_unstable_by_key(|row| row.1);
+    assert_eq!(rows, vec![(10, 1, 100, 100.0), (10, 2, 300, 300.0)]);
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn last_row_overlapping_tombstone_disables_block_tail() {
     let (_env, engine, region) = authoritative_fixture("last_row").await;
     for timestamp in 0..64 {
