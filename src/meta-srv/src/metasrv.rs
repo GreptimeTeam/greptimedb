@@ -1060,7 +1060,7 @@ impl Metasrv {
             &DefaultSystemTimer,
             self.meta_peer_client.as_ref(),
             peer_id,
-            default_distributed_time_constants().datanode_lease,
+            default_distributed_time_constants().node_lease,
         )
         .await
     }
