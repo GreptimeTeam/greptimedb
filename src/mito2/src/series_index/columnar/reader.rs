@@ -1004,18 +1004,22 @@ impl Decoded {
         size_of::<Self>() + data
     }
 
-    /// Byte size of row `index`, or `None` to bound all rows by the longest string.
-    fn value_bytes(&self, index: Option<usize>) -> usize {
+    fn max_value_bytes(&self) -> usize {
         match self {
             Self::Integers(_) => 8,
             Self::Table(_) => 4,
             Self::Null(_) => 5,
-            Self::Strings(dict) => index
-                .map_or_else(
-                    || dict.max_value_len(),
-                    |i| dict.value_len(dict.codes[i]).unwrap_or(0),
-                )
+            Self::Strings(dict) => dict.max_value_len().saturating_add(5),
+        }
+    }
+
+    fn value_bytes(&self, index: usize) -> usize {
+        match self {
+            Self::Strings(dict) => dict
+                .value_len(dict.codes[index])
+                .unwrap_or(0)
                 .saturating_add(5),
+            _ => self.max_value_bytes(),
         }
     }
 
@@ -1633,7 +1637,7 @@ impl ProjectedBlock {
         }
         let start = self.position;
         let max_row_bytes = self.columns.iter().fold(0usize, |sum, column| {
-            sum.saturating_add(column.value_bytes(None))
+            sum.saturating_add(column.max_value_bytes())
         });
         if (self.selected.len() - start).saturating_mul(max_row_bytes) <= TARGET_BYTES {
             self.position = self.selected.len();
@@ -1642,7 +1646,7 @@ impl ProjectedBlock {
             while self.position < self.selected.len() {
                 let index = self.selected[self.position];
                 let row_bytes = self.columns.iter().fold(0usize, |sum, column| {
-                    sum.saturating_add(column.value_bytes(Some(index)))
+                    sum.saturating_add(column.value_bytes(index))
                 });
                 if self.position > start && bytes.saturating_add(row_bytes) > TARGET_BYTES {
                     break;
