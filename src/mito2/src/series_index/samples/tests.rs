@@ -409,7 +409,11 @@ fn memory_block_keeps_one_large_label_and_materializes_a_raw_dictionary_on_deman
     let key = new_sparse_primary_key(&[&tag, "b"], &metadata, 1, 42);
     let row = keyed_batch(&metadata, std::slice::from_ref(&key), &[0], true);
     let half = take_record_batch(&row, &UInt32Array::from(vec![0; 4096])).unwrap();
-    let mut writer = writer::SamplesWriter::memory(metadata, Default::default()).unwrap();
+    let format = ColumnarSamplesFormat {
+        block_rows: MAX_ROWS,
+        ..Default::default()
+    };
+    let mut writer = writer::SamplesWriter::memory(metadata, format).unwrap();
     writer.push_memory(&half).unwrap();
     writer.push_memory(&half).unwrap();
     let part = writer.finish_memory().unwrap();
@@ -1438,6 +1442,45 @@ async fn equal_timestamps_cross_leaves_and_parts() {
         .unwrap();
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].column(0).null_count(), 1);
+}
+
+/// A long series spans several blocks, so a short range reads only the blocks it overlaps.
+#[tokio::test]
+async fn short_range_reads_part_of_a_long_series() {
+    let m = metadata();
+    let rows: Vec<_> = (0..2 * WRITE_BLOCK_ROWS as i64 + 1)
+        .map(|i| {
+            let value = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            (7, 42, i, 1, 0, Some(value))
+        })
+        .collect();
+    let format = ColumnarSamplesFormat::default();
+    let (store, reads) = record_reads(store());
+    let handle = build(&format, &store, m.clone(), &[batch(&m, &rows, true)]).await;
+    let reader = format.reader(store, handle).await.unwrap();
+
+    let mut read_bytes = Vec::new();
+    for (range, blocks) in [
+        (0..rows.len(), 3),
+        (WRITE_BLOCK_ROWS..2 * WRITE_BLOCK_ROWS, 1),
+        (WRITE_BLOCK_ROWS - 1..WRITE_BLOCK_ROWS + 1, 2),
+    ] {
+        let mut req = full_request();
+        req.start = Some(range.start as i64);
+        req.end = Some(range.end as i64);
+        reads.take();
+        let batches = reader
+            .read(req)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(blocks, batches.len());
+        assert_eq!(rows[range], collect_rows(&batches));
+        let bytes: u64 = reads.take().iter().filter_map(|(_, r)| r.size()).sum();
+        read_bytes.push(bytes);
+    }
+    assert!(read_bytes[1] < read_bytes[0] * 2 / 3, "{read_bytes:?}");
 }
 /// Wraps one encoded primary key in the canonical exact identity.
 fn exact(meta: &RegionMetadataRef, tags: &[&str; 2], table_id: u32, tsid: u64) -> ExactSeriesKey {
@@ -3468,7 +3511,10 @@ async fn exact_key_output_reservation_covers_the_retained_array() {
 
     let store = store();
     let m = metadata();
-    let format = ColumnarSamplesFormat::default();
+    let format = ColumnarSamplesFormat {
+        block_rows: MAX_ROWS,
+        ..Default::default()
+    };
     let label = "x".repeat(1024);
     let rows = 2135;
     let keys = vec![new_sparse_primary_key(&[label.as_str(), "z"], &m, 1, 7); rows];
