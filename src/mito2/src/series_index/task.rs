@@ -1083,12 +1083,13 @@ impl SeriesIndexTask {
                 }
             }
         }
-        let parked_local_work = !parked.is_empty();
+        // A parked region is resumed by the local driver, so a queue that holds nothing
+        // else must not await a dispatch permit. Work that is still queued, such as a
+        // remote region waiting for a node-wide permit, keeps the permit branch armed.
+        let parked_local_work = !parked.is_empty() && self.ready.is_empty();
         for (region_id, wake) in parked.into_iter().rev() {
             self.requeue(region_id, wake);
         }
-        // Only the local driver can resume these regions. Awaiting a dispatch permit for
-        // them would re-acquire and drop it without making progress.
         self.waits_for_local_slot = parked_local_work;
     }
 
@@ -3410,6 +3411,29 @@ mod tests {
         }
     }
 
+    /// Sends every submitted job and then blocks until the test releases it.
+    struct BlockingMerger {
+        jobs: tokio::sync::mpsc::UnboundedSender<crate::series_index::SeriesIndexMergeJob>,
+        release: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteSeriesIndexMerger for BlockingMerger {
+        async fn merge_series_indexes(
+            &self,
+            job: crate::series_index::SeriesIndexMergeJob,
+        ) -> std::result::Result<SeriesIndexMergeOutput, SeriesIndexMergeError> {
+            let _ = self.jobs.send(job);
+            match self.release.acquire().await {
+                Ok(permit) => {
+                    permit.forget();
+                    Err(merge_failed("released by the test"))
+                }
+                Err(_) => Err(merge_failed("test released the merger")),
+            }
+        }
+    }
+
     struct RejectingMerger {
         kind: SubmissionFailure,
         calls: Arc<AtomicUsize>,
@@ -4135,7 +4159,11 @@ mod tests {
             0,
             "only the dispatched remote attempt holds a node-wide permit"
         );
-        assert!(task.waits_for_local_slot);
+        assert!(
+            !task.waits_for_local_slot,
+            "a queue that still holds remote work keeps watching the dispatch permit"
+        );
+        assert!(task.awaits_dispatch_permit());
 
         drop(busy);
         drop(result_tx);
@@ -4892,6 +4920,113 @@ mod tests {
 
         drop(result_tx);
         let _ = tokio::time::timeout(Duration::from_secs(10), task.drivers.next()).await;
+        engine.stop().await.unwrap();
+    }
+
+    /// A queue that still holds remote work must keep watching the node-wide dispatch
+    /// permit: releasing a permit elsewhere has to start the waiting remote region, even
+    /// while this worker's local slot stays busy.
+    #[tokio::test]
+    async fn test_mixed_queue_keeps_watching_the_dispatch_permit() {
+        let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let plugins = remote_plugins(Arc::new(BlockingMerger {
+            jobs: job_tx,
+            release: release.clone(),
+        }));
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine_with_plugins(
+                MitoConfig {
+                    experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                    schedule_compaction_after_edit: false,
+                    ..Default::default()
+                },
+                plugins.clone(),
+            )
+            .await;
+        let local_id = RegionId::new(1024, 0);
+        let local_region = create_local_only_series_region(&engine, local_id).await;
+        seed_series_indexes(
+            &local_region,
+            local_id,
+            (0..MERGE_FAN_IN).map(|_| (0, 0, 1024)),
+        )
+        .await;
+        let mut remote_ids = Vec::new();
+        for index in 1..=2 {
+            let region_id = RegionId::new(1024, index);
+            create_series_region(&engine, region_id, Some(false)).await;
+            let region = engine.get_region(region_id).unwrap();
+            seed_series_indexes(&region, region_id, (0..MERGE_FAN_IN).map(|_| (0, 0, 1024))).await;
+            remote_ids.push(region_id);
+        }
+
+        let regions = Arc::new(RegionMap::default());
+        regions.insert_region(local_region.clone());
+        for region_id in &remote_ids {
+            regions.insert_region(engine.get_region(*region_id).unwrap());
+        }
+        let resources = series_task_resources(&env, regions, plugins);
+        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
+        drop(state);
+        let dispatch = Arc::new(Semaphore::new(2));
+        let mut task = test_series_index_task_with_dispatch(
+            resources.clone(),
+            receiver,
+            Duration::from_secs(3600),
+            dispatch.clone(),
+        );
+
+        // Another worker already holds one of the two node-wide permits.
+        let held_elsewhere = dispatch.clone().try_acquire_owned().unwrap();
+        let busy = resources
+            .local_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        task.enqueue_ready(local_id, MaintenanceTrigger::Periodic);
+        for region_id in &remote_ids {
+            task.enqueue_ready(*region_id, MaintenanceTrigger::Periodic);
+        }
+        task.try_schedule_ready(None);
+
+        let _first = tokio::time::timeout(Duration::from_secs(10), job_rx.recv())
+            .await
+            .expect("the first remote region is dispatched")
+            .expect("the remote merge job");
+        assert_eq!(task.drivers.len(), 1);
+        assert_eq!(
+            dispatch.available_permits(),
+            0,
+            "the local slot holder is parked and both permits are in use"
+        );
+        assert!(
+            !task.waits_for_local_slot,
+            "the second remote region still waits for a permit, so the queue keeps watching it"
+        );
+        assert!(task.awaits_dispatch_permit());
+
+        // The other worker returns its permit; the waiting remote region starts.
+        drop(held_elsewhere);
+        let permit =
+            tokio::time::timeout(Duration::from_secs(10), dispatch.clone().acquire_owned())
+                .await
+                .expect("the released permit is available")
+                .unwrap();
+        task.try_schedule_ready(Some(permit));
+        let _second = tokio::time::timeout(Duration::from_secs(10), job_rx.recv())
+            .await
+            .expect("the waiting remote region is dispatched once a permit is free")
+            .expect("the second remote merge job");
+        assert_eq!(task.drivers.len(), 2);
+
+        drop(busy);
+        release.add_permits(8);
+        while !task.drivers.is_empty() {
+            let _ = tokio::time::timeout(Duration::from_secs(10), task.drivers.next()).await;
+        }
         engine.stop().await.unwrap();
     }
 }
