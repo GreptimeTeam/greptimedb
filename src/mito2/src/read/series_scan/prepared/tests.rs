@@ -3109,7 +3109,7 @@ fn projection_scan_input(
     let version = region.version();
     let mapper = FlatProjectionMapper::new(
         &version.metadata,
-        (0..version.metadata.column_metadatas.len()).collect(),
+        0..version.metadata.column_metadatas.len(),
     )
     .unwrap();
     ScanInput::builder(region.access_layer.clone(), mapper)
@@ -3308,7 +3308,12 @@ async fn preparation_reuses_matching_binding_and_rejects_changed_bindings() {
 
     let preparation = Arc::new(Preparation::default());
     preparation
-        .prepare_batches(context.clone(), ranges, metrics, pool)
+        .prepare_batches(
+            context.clone(),
+            ranges.clone(),
+            metrics.clone(),
+            pool.clone(),
+        )
         .await
         .unwrap();
     let error = match prepare(&preparation, binding).await {
