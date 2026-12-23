@@ -70,7 +70,7 @@ pub struct LocalFileCacheOptions {
     /// Idle time after which a file expires. A read restarts the timer.
     pub ttl: Option<Duration>,
     /// Optional observer of the disk accounting.
-    pub events: Option<Arc<dyn LocalFileEvents>>,
+    pub observer: Option<Arc<dyn LocalFileCacheObserver>>,
 }
 
 impl LocalFileCacheOptions {
@@ -79,7 +79,7 @@ impl LocalFileCacheOptions {
         Self {
             capacity,
             ttl: None,
-            events: None,
+            observer: None,
         }
     }
 }
@@ -89,7 +89,7 @@ impl Debug for LocalFileCacheOptions {
         f.debug_struct("LocalFileCacheOptions")
             .field("capacity", &self.capacity)
             .field("ttl", &self.ttl)
-            .field("events", &self.events.is_some())
+            .field("observer", &self.observer.is_some())
             .finish()
     }
 }
@@ -107,7 +107,7 @@ impl Debug for LocalFileCacheOptions {
 /// them as released, because the bytes are still there, and the next instance on the same
 /// directory reports them as occupied again. A caller that mirrors totals therefore scopes the
 /// observer to one instance and resets it when it reopens the directory.
-pub trait LocalFileEvents: Send + Sync + 'static {
+pub trait LocalFileCacheObserver: Send + Sync + 'static {
     /// `size` bytes of `key` now occupy the disk.
     fn occupied(&self, key: IndexKey, size: u64);
 
@@ -404,7 +404,7 @@ async fn initialize(
             .context(JoinSnafu)?
             .context(StoreSnafu)?
     };
-    let ledger = Arc::new(LocalLedger::new(options.events, directory.clone()));
+    let ledger = Arc::new(LocalLedger::new(options.observer, directory.clone()));
     let cache = FileCache::new_data_only(store, options.capacity, options.ttl, ledger.clone());
     cache.recover_files().await.context(StoreSnafu)?;
 
@@ -903,7 +903,7 @@ fn remove_staged(path: &Path) -> io::Result<()> {
 /// gone.
 pub(crate) struct LocalLedger {
     state: Mutex<LedgerState>,
-    events: Option<Arc<dyn LocalFileEvents>>,
+    observer: Option<Arc<dyn LocalFileCacheObserver>>,
     /// Kept until the last task that opens, reads or removes a file of this directory is gone.
     directory: Arc<Directory>,
 }
@@ -985,14 +985,17 @@ pub(crate) struct OpenGuard {
 }
 
 impl LocalLedger {
-    pub(crate) fn new(events: Option<Arc<dyn LocalFileEvents>>, directory: Arc<Directory>) -> Self {
+    pub(crate) fn new(
+        observer: Option<Arc<dyn LocalFileCacheObserver>>,
+        directory: Arc<Directory>,
+    ) -> Self {
         Self {
             state: Mutex::new(LedgerState {
                 // Without an observer nothing is buffered: a recovered file costs no memory.
-                buffered: events.is_some().then(Vec::new),
+                buffered: observer.is_some().then(Vec::new),
                 ..LedgerState::default()
             }),
-            events,
+            observer,
             directory,
         }
     }
@@ -1221,7 +1224,7 @@ impl LocalLedger {
     }
 
     fn notify(&self, event: LedgerEvent) {
-        if self.events.is_none() {
+        if self.observer.is_none() {
             return;
         }
         {
@@ -1235,12 +1238,12 @@ impl LocalLedger {
     }
 
     fn dispatch(&self, event: LedgerEvent) {
-        let Some(events) = &self.events else {
+        let Some(observer) = &self.observer else {
             return;
         };
         match event {
-            LedgerEvent::Occupied(key, size) => events.occupied(key, size),
-            LedgerEvent::Released(key, size) => events.released(key, size),
+            LedgerEvent::Occupied(key, size) => observer.occupied(key, size),
+            LedgerEvent::Released(key, size) => observer.released(key, size),
         }
     }
 }
@@ -1954,7 +1957,8 @@ mod tests {
         let dir = create_temp_dir("local-file-cache-buffer");
         let directory = prepare_root(dir.path().to_path_buf()).unwrap();
         let recorder = Arc::new(Recorder::default());
-        let ledger = LocalLedger::new(Some(recorder.clone()), directory);
+        let observer: Arc<dyn LocalFileCacheObserver> = recorder.clone();
+        let ledger = LocalLedger::new(Some(observer), directory);
         let object = key(1, 15);
 
         ledger.occupied(object, 10).unwrap();
@@ -2114,7 +2118,7 @@ mod tests {
             LocalFileCacheOptions {
                 capacity: ReadableSize(1024 * 1024),
                 ttl: Some(Duration::from_millis(100)),
-                events: None,
+                observer: None,
             },
         )
         .await
@@ -2228,7 +2232,7 @@ mod tests {
         }
     }
 
-    impl LocalFileEvents for Recorder {
+    impl LocalFileCacheObserver for Recorder {
         fn occupied(&self, key: IndexKey, size: u64) {
             self.record(format!("occupied {} {size}", key.file_id));
         }
@@ -2307,7 +2311,7 @@ mod tests {
                 LocalFileCacheOptions {
                     capacity: ReadableSize(1024 * 1024),
                     ttl: None,
-                    events: Some(recorder.clone()),
+                    observer: Some(recorder.clone()),
                 },
             )
             .await
@@ -2326,7 +2330,7 @@ mod tests {
             LocalFileCacheOptions {
                 capacity: ReadableSize(1024 * 1024),
                 ttl: None,
-                events: Some(recorder.clone()),
+                observer: Some(recorder.clone()),
             },
         )
         .await
@@ -2346,7 +2350,7 @@ mod tests {
             LocalFileCacheOptions {
                 capacity: ReadableSize(1000),
                 ttl: None,
-                events: Some(recorder.clone()),
+                observer: Some(recorder.clone()),
             },
         )
         .await

@@ -83,7 +83,7 @@ use crate::sst::parquet::read_columns::ParquetReadColumns;
 use crate::sst::parquet::reader::MetadataCacheMetrics;
 pub use file_cache::{FileType, IndexKey};
 pub use local::{
-    LocalFileCache, LocalFileCacheOptions, LocalFileError, LocalFileEvents, LocalFileReader,
+    LocalFileCache, LocalFileCacheObserver, LocalFileCacheOptions, LocalFileError, LocalFileReader,
     LocalFileUsage, LocalFileWriter,
 };
 
