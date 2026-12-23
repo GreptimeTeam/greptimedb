@@ -455,8 +455,9 @@ impl ParquetRangeReader<'_> {
             return Ok(data);
         };
 
-        // Only the ranges the shared cache cannot answer reach the object
-        // store. A cache that answers nothing leaves every slot empty.
+        // Pass only misses to OpenDAL, but keep the usual merge gap to save
+        // requests. A merged read can span a cache hit between two misses;
+        // count those bytes below and keep the cached result for that slot.
         let mut shared = read_data_ranges(&target.cache, &target.object, ranges).await;
         let missing = ranges
             .iter()
@@ -813,19 +814,21 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::cached_prefix(0..8, 1, 8..12)]
+    #[case::cached_middle(4..8, 2, 0..12)]
     #[tokio::test]
-    async fn test_cached_ranges_keep_their_bytes_out_of_the_object_store() {
-        use std::sync::Mutex;
-
-        use bytes::Bytes;
+    async fn test_shared_cache_misses_account_for_merged_store_reads(
+        #[case] cached: Range<u64>,
+        #[case] misses: usize,
+        #[case] store_read: Range<u64>,
+    ) {
         use object_store::layers::mock;
         use object_store::services::Memory;
         use store_api::storage::{FileId, RegionId};
 
-        use crate::cache::remote_cache::RemoteCacheRef;
         use crate::cache::remote_cache::test_util::InMemoryRemoteCache;
-        use crate::cache::remote_cache::{ObjectKind, RemoteObjectInfo, RemoteReadTarget};
-        use crate::sst::parquet::row_group::ParquetFetchMetrics;
+        use crate::cache::remote_cache::{ObjectKind, RemoteObjectInfo};
 
         /// Offset and size of one storage request.
         type RequestedRange = (u64, Option<u64>);
@@ -883,9 +886,8 @@ mod tests {
         let region_id = RegionId::new(1, 1);
         let id = RegionFileId::new(region_id, FileId::random());
 
-        // The cache holds the first half, so [8, 12) must reach the store.
-        let memory = Arc::new(InMemoryRemoteCache::default());
-        let cache: RemoteCacheRef = memory.clone();
+        let cache = Arc::new(InMemoryRemoteCache::default());
+        cache.limit_reads_to(cached);
         let object = RemoteObjectInfo {
             storage_name: None,
             path: "remote.parquet".to_string(),
@@ -895,7 +897,8 @@ mod tests {
             logical_region_id: Some(region_id),
             object_kind: ObjectKind::Parquet,
         };
-        memory.insert(&object, Bytes::from_static(b"abcdefgh"));
+        // Distinguish the hit from the same bytes reread as part of a merged request.
+        cache.insert(&object, Bytes::from_static(b"abcdEFGHijkl"));
         let metrics = ParquetFetchMetrics::default();
         let fetcher = SstParquetRangeFetcher::new(
             id,
@@ -904,48 +907,38 @@ mod tests {
             CacheStrategy::Disabled,
             Some(metrics.clone()),
         )
-        .with_remote_read(Some(RemoteReadTarget {
-            cache,
-            object: object.clone(),
-        }));
+        .with_remote_read(Some(RemoteReadTarget { cache, object }));
 
-        // The cached range comes first, so a reader that fetched everything would
-        // show up as a request starting at 0.
         assert_eq!(
             fetcher
-                .fetch_bytes_with_cache(&[0..4, 8..12])
+                .fetch_bytes_with_cache(&[0..4, 4..8, 8..12])
                 .await
                 .unwrap(),
-            vec![Bytes::from_static(b"abcd"), Bytes::from_static(b"ijkl")]
+            vec![
+                Bytes::from_static(b"abcd"),
+                Bytes::from_static(b"EFGH"),
+                Bytes::from_static(b"ijkl"),
+            ]
+        );
+        let bytes = store_read.end - store_read.start;
+        assert_eq!(
+            recorded.lock().unwrap().as_slice(),
+            &[(store_read.start, Some(bytes))]
         );
         {
-            let requests = recorded.lock().unwrap().clone();
-            assert!(
-                !requests.is_empty(),
-                "the missing range must reach the object store"
-            );
-            for (offset, size) in requests {
-                assert!(offset >= 8, "a request covers the cached [0, 8): {offset}");
-                if let Some(size) = size {
-                    assert!(offset + size <= 12, "a request exceeds [8, 12)");
-                }
-            }
             let data = metrics.data.lock().unwrap();
-            assert_eq!(data.pages_to_fetch_store, 1, "only [8, 12) goes out");
-            assert_eq!(
-                data.page_size_to_fetch_store, 4,
-                "the accounting covers the merged fetch, not the request"
-            );
+            assert_eq!(data.pages_to_fetch_store, misses);
+            assert_eq!(data.page_size_to_fetch_store, bytes);
         }
 
         // With the object gone, a request the cache can answer still succeeds.
         store.delete("remote.parquet").await.unwrap();
         assert_eq!(
             fetcher
-                .fetch_bytes_with_cache(std::slice::from_ref(&(0..4)))
+                .fetch_bytes_with_cache(std::slice::from_ref(&(4..8)))
                 .await
                 .unwrap(),
-            vec![Bytes::from_static(b"abcd")]
+            vec![Bytes::from_static(b"EFGH")]
         );
     }
 

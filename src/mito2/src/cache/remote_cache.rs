@@ -326,8 +326,8 @@ pub(crate) mod test_util {
         objects: Mutex<HashMap<(Option<String>, String), Bytes>>,
         /// Frames of every write stream, in arrival order.
         streams: Mutex<Vec<Vec<WriteFrame>>>,
-        /// Whether [RemoteCache::get_batch] answers at all.
-        answering: Mutex<bool>,
+        /// Only slices inside this range can hit. `None` simulates an unavailable cache.
+        readable: Mutex<Option<Range<u64>>>,
         /// Identity of every object a read asked about.
         queries: Mutex<Vec<RemoteObjectInfo>>,
         /// Slices the cache answered with bytes.
@@ -341,7 +341,7 @@ pub(crate) mod test_util {
             Self {
                 objects: Mutex::new(HashMap::new()),
                 streams: Mutex::new(Vec::new()),
-                answering: Mutex::new(true),
+                readable: Mutex::new(Some(0..u64::MAX)),
                 queries: Mutex::new(Vec::new()),
                 hits: std::sync::atomic::AtomicUsize::new(0),
                 hold: Mutex::new(None),
@@ -350,9 +350,14 @@ pub(crate) mod test_util {
     }
 
     impl InMemoryRemoteCache {
+        /// Simulates a cache that holds only part of an object.
+        pub(crate) fn limit_reads_to(&self, range: Range<u64>) {
+            *self.readable.lock().unwrap() = Some(range);
+        }
+
         /// Disables reads to exercise the object-store fallback.
         pub(crate) fn stop_answering(&self) {
-            *self.answering.lock().unwrap() = false;
+            *self.readable.lock().unwrap() = None;
         }
 
         /// Inserts an object as if a previous writer had published it.
@@ -408,23 +413,20 @@ pub(crate) mod test_util {
         }
 
         fn read(&self, obj: &CacheObject<'_>, slice: &CacheSlice) -> Option<Bytes> {
-            if !*self.answering.lock().unwrap() {
-                return None;
-            }
+            let readable = self.readable.lock().unwrap().clone()?;
             let key = (obj.storage_name.map(str::to_string), obj.path.to_string());
             let bytes = self.objects.lock().unwrap().get(&key)?.clone();
             let CacheSlice::Data(range) = slice else {
                 return None;
             };
-            match range {
-                None => Some(bytes),
-                Some(range) => {
-                    if range.end > bytes.len() as u64 {
-                        return None;
-                    }
-                    Some(bytes.slice(range.start as usize..range.end as usize))
-                }
+            let range = range.clone().unwrap_or(0..bytes.len() as u64);
+            if range.start < readable.start
+                || range.end > readable.end
+                || range.end > bytes.len() as u64
+            {
+                return None;
             }
+            Some(bytes.slice(range.start as usize..range.end as usize))
         }
 
         fn slice_of(bytes: &Bytes, range: &Option<Range<u64>>) -> Bytes {
