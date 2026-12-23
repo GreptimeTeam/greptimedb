@@ -2934,7 +2934,7 @@ mod tests {
             if path.contains(self.failing)
                 && self
                     .failures
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
                     .is_ok()
             {
                 return Err(MockError::new(ErrorKind::Unexpected, "failed to delete"));
