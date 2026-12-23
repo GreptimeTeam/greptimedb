@@ -1386,9 +1386,8 @@ async fn get_query_column(
 const BLOCK_READ_AHEAD: usize = 4;
 /// Bounds the tasks and decoded blocks that all queries of the process hold ahead of consumption.
 /// A read that gets no permit waits until it is needed.
-/// The cap keeps the memory held by decoded blocks from growing with the core count.
 pub(crate) static READ_AHEAD_PERMITS: LazyLock<Semaphore> =
-    LazyLock::new(|| Semaphore::new(common_stat::get_total_cpu_cores().clamp(1, 16) * 4));
+    LazyLock::new(|| Semaphore::new(common_stat::get_total_cpu_cores().clamp(1, 64) * 4));
 const SERIES_PROJECTION_CHUNKS: usize = 64;
 const SERIES_PROJECTION_BYTES: u64 = 512 * 1024;
 
