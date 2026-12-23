@@ -40,6 +40,8 @@ use common_telemetry::tracing_context::TracingContext;
 use common_telemetry::warn;
 use common_time::Timestamp;
 use datafusion_common::Result as DfResult;
+use datafusion_common::config::ConfigExtension;
+use datafusion_common::extensions_options;
 use datafusion_common::stats::Precision;
 use datafusion_common::tree_node::TreeNodeRecursion;
 use datafusion_common::{ColumnStatistics, DataFusionError, Statistics};
@@ -127,6 +129,18 @@ impl std::fmt::Debug for RegionScanExec {
     }
 }
 
+extensions_options! {
+    /// Enables automatic budgeting of scan output partitions and scanner concurrency.
+    pub struct AdaptiveScanParallelism {
+        /// Whether the physical optimizer budgets scan parallelism automatically.
+        pub enabled: bool, default = false
+    }
+}
+
+impl ConfigExtension for AdaptiveScanParallelism {
+    const PREFIX: &'static str = "adaptive_scan_parallelism";
+}
+
 /// Default minimum row count required before opening an additional scan output partition.
 pub const DEFAULT_MIN_ROWS_PER_SCAN_PARTITION: usize = 8_192;
 
@@ -156,6 +170,39 @@ pub fn unknown_partition_range_weight(
         .max()
         .unwrap_or(0);
     max_known.max(min_rows_per_partition).max(1)
+}
+
+/// Rows per series at the high end of a Narthex IPC point range.
+const SERIES_SCAN_ROWS_PER_SERIES: usize = 8;
+
+fn ceil_sqrt(value: usize) -> usize {
+    let root = value.isqrt();
+    root + (root * root != value) as usize
+}
+
+/// Computes the partition count for a series scan.
+///
+/// Known rows are summed with saturation; `ceil(sqrt(ceil(rows / 8)))` is the
+/// partition budget. The result is at least the SST file count and capped at
+/// `target`; empty ranges use one partition and unknown rows keep `target`.
+pub fn series_scan_partitions(
+    ranges: &[PartitionRange],
+    num_sst_files: usize,
+    target: usize,
+) -> usize {
+    let target = target.max(1);
+    if ranges.is_empty() {
+        return 1;
+    }
+    if ranges.iter().any(PartitionRange::has_unknown_rows) {
+        return target;
+    }
+    let total_rows = ranges
+        .iter()
+        .map(|range| range.num_rows)
+        .fold(0usize, usize::saturating_add);
+    let series_budget = ceil_sqrt(total_rows.div_ceil(SERIES_SCAN_ROWS_PER_SERIES));
+    series_budget.max(num_sst_files).clamp(1, target)
 }
 
 /// Distribute [`PartitionRange`]s to each partition.
@@ -1984,6 +2031,44 @@ mod test {
             vec![1, 1],
             "two 1M-row mixed unknown ranges must be placed in separate partitions: {assigned:?}"
         );
+    }
+
+    #[test]
+    fn test_series_scan_partitions_budget() {
+        let ranges = |rows: &[usize]| -> Vec<PartitionRange> {
+            rows.iter()
+                .enumerate()
+                .map(|(identifier, &num_rows)| PartitionRange {
+                    start: common_time::Timestamp::new_second(identifier as i64 * 10),
+                    end: common_time::Timestamp::new_second(identifier as i64 * 10 + 10),
+                    num_rows,
+                    identifier,
+                    num_rows_unknown: false,
+                })
+                .collect()
+        };
+
+        assert_eq!(series_scan_partitions(&ranges(&[1]), 1, 184), 1);
+        assert_eq!(series_scan_partitions(&ranges(&[1_024]), 1, 184), 12);
+        assert_eq!(series_scan_partitions(&ranges(&[25_000]), 1, 184), 56);
+        assert_eq!(series_scan_partitions(&ranges(&[250_000]), 1, 184), 177);
+        assert_eq!(series_scan_partitions(&ranges(&[1_000; 25]), 1, 184), 56);
+
+        assert_eq!(series_scan_partitions(&[], 8, 184), 1);
+        assert_eq!(series_scan_partitions(&ranges(&[0]), 0, 184), 1);
+        assert_eq!(series_scan_partitions(&ranges(&[1_000]), 0, 0), 1);
+
+        let mut unknown = ranges(&[1_000]);
+        unknown[0].num_rows_unknown = true;
+        assert_eq!(series_scan_partitions(&unknown, 1, 184), 184);
+        assert_eq!(series_scan_partitions(&unknown, 0, 0), 1);
+
+        assert_eq!(series_scan_partitions(&ranges(&[1]), 4, 184), 4);
+        assert_eq!(series_scan_partitions(&ranges(&[1_024]), 64, 184), 64);
+        assert_eq!(series_scan_partitions(&ranges(&[1]), 256, 184), 184);
+
+        let overflow = ranges(&[usize::MAX, usize::MAX, 1]);
+        assert_eq!(series_scan_partitions(&overflow, 1, 184), 184);
     }
 
     #[test]
