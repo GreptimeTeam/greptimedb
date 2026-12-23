@@ -333,16 +333,25 @@ async fn scan_rows(
     region_id: store_api::storage::RegionId,
     request: ScanRequest,
 ) -> (Vec<(u32, u64, i64, f64)>, Vec<serde_json::Value>) {
-    let scan = engine.handle_query(region_id, request).await.unwrap();
     let ctx = QueryScanContext {
         explain_verbose: true,
         ..Default::default()
     };
+    scan_rows_with_context(engine, region_id, request, &ctx).await
+}
+
+async fn scan_rows_with_context(
+    engine: &MitoEngine,
+    region_id: store_api::storage::RegionId,
+    request: ScanRequest,
+    ctx: &QueryScanContext,
+) -> (Vec<(u32, u64, i64, f64)>, Vec<serde_json::Value>) {
+    let scan = engine.handle_query(region_id, request).await.unwrap();
     let metrics = ExecutionPlanMetricsSet::new();
     let mut rows = Vec::new();
     for partition in 0..scan.properties().num_partitions().max(1) {
         let batches = common_recordbatch::RecordBatches::try_collect(
-            scan.scan_partition(&ctx, &metrics, partition).unwrap(),
+            scan.scan_partition(ctx, &metrics, partition).unwrap(),
         )
         .await
         .unwrap();
@@ -3382,4 +3391,193 @@ fn candidate_runs_match_a_set_across_many_readers() {
             .collect();
         assert_eq!(collect_candidates(&readers), expected, "round {round}");
     }
+}
+
+#[tokio::test]
+async fn last_row_disjoint_witness_source_read_denial_restarts_cleanly() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use datafusion::execution::memory_pool::{
+        MemoryLimit, MemoryPool, MemoryReservation, UnboundedMemoryPool,
+    };
+
+    #[derive(Debug, Default)]
+    struct WitnessDenialPool {
+        inner: UnboundedMemoryPool,
+        tail_bytes: AtomicUsize,
+        denied_samples_read: AtomicUsize,
+    }
+
+    impl WitnessDenialPool {
+        fn update_tail(&self, name: &str, additional: usize, grow: bool) {
+            if name != "ColumnarCrossSourceTail" {
+                return;
+            }
+            if grow {
+                self.tail_bytes.fetch_add(additional, Ordering::Relaxed);
+            } else {
+                assert!(
+                    self.tail_bytes.fetch_sub(additional, Ordering::Relaxed) >= additional,
+                    "tail reservation released more than charged"
+                );
+            }
+        }
+    }
+
+    impl std::fmt::Display for WitnessDenialPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "witness-denial")
+        }
+    }
+
+    impl MemoryPool for WitnessDenialPool {
+        fn name(&self) -> &str {
+            "witness-denial"
+        }
+
+        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+            self.inner.grow(reservation, additional);
+            self.update_tail(reservation.consumer().name(), additional, true);
+        }
+
+        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+            self.update_tail(reservation.consumer().name(), shrink, false);
+            self.inner.shrink(reservation, shrink);
+        }
+
+        fn try_grow(
+            &self,
+            reservation: &MemoryReservation,
+            additional: usize,
+        ) -> datafusion::common::Result<()> {
+            let name = reservation.consumer().name();
+            if name == "ColumnarSamplesRead" && self.tail_bytes.load(Ordering::Relaxed) > 0 {
+                self.denied_samples_read.fetch_add(1, Ordering::Relaxed);
+                return Err(datafusion::common::DataFusionError::ResourcesExhausted(
+                    "injected ColumnarSamplesRead denial while witness batches are retained"
+                        .to_string(),
+                ));
+            }
+            self.inner.try_grow(reservation, additional)?;
+            self.update_tail(name, additional, true);
+            Ok(())
+        }
+
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+
+        fn memory_limit(&self) -> MemoryLimit {
+            self.inner.memory_limit()
+        }
+    }
+
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    for (tsid, tags, base) in [(1u64, ["a", "x"], 1_000.0), (3u64, ["c", "z"], 3_000.0)] {
+        for offset in 0..32 {
+            write_with_tags(
+                &engine,
+                &region,
+                tsid,
+                1000 + offset,
+                Some(base + offset as f64),
+                &tags,
+            )
+            .await;
+        }
+    }
+    flush_region(&engine, region.region_id, None).await;
+    for (tsid, tags, base) in [(1u64, ["a", "x"], 10_000.0), (2u64, ["b", "y"], 20_000.0)] {
+        for offset in 0..32 {
+            write_with_tags(
+                &engine,
+                &region,
+                tsid,
+                2000 + offset,
+                Some(base + offset as f64),
+                &tags,
+            )
+            .await;
+        }
+    }
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+
+    let expected: Vec<(u32, u64, i64, f64)> = vec![
+        (10, 1, 2031, 10_031.0),
+        (10, 2, 2031, 20_031.0),
+        (10, 3, 1031, 3_031.0),
+    ];
+    let sorted = |mut rows: Vec<(u32, u64, i64, f64)>| {
+        rows.sort_unstable_by_key(|(table_id, tsid, time, _)| (*table_id, *tsid, *time));
+        rows
+    };
+    let request = |after_merge| ScanRequest {
+        series_row_selector: Some(TimeSeriesRowSelector::LastRow { after_merge }),
+        ..Default::default()
+    };
+
+    let pool = Arc::new(WitnessDenialPool::default());
+    let ordinary_ctx = QueryScanContext {
+        explain_verbose: true,
+        memory_pool: pool.clone(),
+        ..Default::default()
+    };
+    let (ordinary, _) =
+        scan_rows_with_context(&engine, region.region_id, request(false), &ordinary_ctx).await;
+    assert_eq!(
+        sorted(ordinary),
+        expected,
+        "ordinary merge on the same files must resolve common series from newest and keep old-only series"
+    );
+    assert_eq!(pool.denied_samples_read.load(Ordering::Relaxed), 0);
+    assert_eq!(pool.tail_bytes.load(Ordering::Relaxed), 0);
+    assert_eq!(pool.reserved(), 0);
+
+    let witness_ctx = QueryScanContext {
+        explain_verbose: true,
+        memory_pool: pool.clone(),
+        ..Default::default()
+    };
+    let (witness, _) =
+        scan_rows_with_context(&engine, region.region_id, request(true), &witness_ctx).await;
+    assert_eq!(
+        sorted(witness),
+        expected,
+        "witness LastRow scan must restart and return every series"
+    );
+    assert!(
+        pool.denied_samples_read.load(Ordering::Relaxed) > 0,
+        "the injected ColumnarSamplesRead denial must be observed"
+    );
+    assert_eq!(pool.tail_bytes.load(Ordering::Relaxed), 0);
+    assert_eq!(pool.reserved(), 0);
+
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn last_row_disjoint_delete_only_newest_keeps_older_put() {
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    for offset in 0..32 {
+        write(
+            &engine,
+            &region,
+            1,
+            1000 + offset,
+            Some(10_000.0 + offset as f64),
+        )
+        .await;
+    }
+    flush_region(&engine, region.region_id, None).await;
+    for offset in 0..32 {
+        write(&engine, &region, 1, 2000 + offset, None).await;
+    }
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+
+    let (rows, _) =
+        last_row_scan_with_identities(&engine, region.region_id, Vec::new(), |_| {}).await;
+    assert_eq!(rows, vec![(10, 1, 1031, 10_031.0)]);
+    engine.stop().await.unwrap();
 }
