@@ -555,6 +555,16 @@ fn pick_group<'a>(
     best.map(|(rank, inputs)| (rank, std::array::from_fn(|i| inputs[i].1)))
 }
 
+/// What a scheduling pass may do with a region that already has attempts.
+enum Reservation {
+    /// New work may start; these inputs are already taken by running attempts.
+    Ready(HashSet<FileId>),
+    /// Attempts of the current instance hold the region; the wake is recorded on them.
+    Busy,
+    /// An attempt of a replaced instance cannot be cancelled yet; the wake waits for it.
+    Replaced,
+}
+
 struct SelectedMerge {
     rank: Option<MergeRank>,
     inputs: Vec<FileHandle>,
@@ -811,29 +821,41 @@ impl SeriesIndexTask {
         &mut self,
         region: &MitoRegionRef,
         trigger: MaintenanceTrigger,
-    ) -> Option<HashSet<FileId>> {
+    ) -> Reservation {
         let id = region.region_id;
-        let Some(active) = self.active_by_region.get(&id) else {
+        let Some(active) = self.active_by_region.get(&id).cloned() else {
             // A refill can outlive the last attempt while waiting for a node permit.
-            return (trigger != MaintenanceTrigger::Refill).then(HashSet::new);
+            return if trigger == MaintenanceTrigger::Refill {
+                Reservation::Busy
+            } else {
+                Reservation::Ready(HashSet::new())
+            };
         };
+        let origin = Arc::downgrade(region);
         // A missing record leaves its reservations unknown. Treat the Region as busy.
-        let same = self
-            .attempts
-            .get(active.first()?)?
-            .origin
-            .ptr_eq(&Arc::downgrade(region));
+        let Some(first) = active
+            .first()
+            .and_then(|attempt_id| self.attempts.get(attempt_id))
+        else {
+            return Reservation::Busy;
+        };
+        let same = first.origin.ptr_eq(&origin);
         let mut blocked = trigger == MaintenanceTrigger::Manual
             || self.pending_manual.contains_key(&id)
             || active.len() >= self.max_remote_merges;
         let mut reserved = HashSet::new();
         let mut replaceable = true;
-        for attempt_id in active {
-            let record = self.attempts.get_mut(attempt_id)?;
+        for attempt_id in &active {
+            let Some(record) = self.attempts.get_mut(attempt_id) else {
+                return Reservation::Busy;
+            };
             // A manual request is carried by `pending_manual`. Recording it here would
             // hide the background wake that arrived in the same queue entry, because a
             // manual trigger outranks it.
-            if trigger != MaintenanceTrigger::Refill && trigger != MaintenanceTrigger::Manual {
+            if !matches!(
+                trigger,
+                MaintenanceTrigger::Refill | MaintenanceTrigger::Manual
+            ) {
                 record.woken_during = record.woken_during.max(Some(trigger));
             }
             if !same {
@@ -849,12 +871,22 @@ impl SeriesIndexTask {
                 blocked = true;
             }
         }
-        if !same && replaceable {
-            self.planned.remove(&id);
-            self.active_by_region.remove(&id);
-            return Some(HashSet::new());
+        if !same {
+            if replaceable {
+                // Every attempt of the replaced instance accepted the cancellation, so the
+                // current instance may start.
+                self.planned.remove(&id);
+                self.active_by_region.remove(&id);
+                return Reservation::Ready(HashSet::new());
+            }
+            // An attempt that already started committing keeps the wake until it finishes.
+            return Reservation::Replaced;
         }
-        (same && !blocked).then_some(reserved)
+        if blocked {
+            Reservation::Busy
+        } else {
+            Reservation::Ready(reserved)
+        }
     }
 
     fn enqueue_ready(&mut self, region_id: RegionId, trigger: MaintenanceTrigger) {
@@ -958,14 +990,16 @@ impl SeriesIndexTask {
             if let Some(background) = wake.background {
                 self.record_background_wake(region_id, background);
             }
-            // An attempt of a replaced instance that cannot be cancelled yet keeps the
-            // whole wake waiting; its completion releases both parts.
-            if self.replaced_instance_blocks(&region) {
-                self.defer_wake(region_id, &region, wake);
-                continue;
-            }
-            let Some(reserved) = self.reserved_inputs(&region, trigger) else {
-                continue;
+            let reserved = match self.reserved_inputs(&region, trigger) {
+                Reservation::Ready(reserved) => reserved,
+                // Attempts of this instance hold the region; the wake rides on them.
+                Reservation::Busy => continue,
+                // An attempt of the replaced instance cannot be cancelled any more. Its
+                // completion queues the whole wake again.
+                Reservation::Replaced => {
+                    self.defer_wake(region_id, &region, wake);
+                    continue;
+                }
             };
             let eligible = {
                 let version = region.version();
@@ -1262,22 +1296,6 @@ impl SeriesIndexTask {
             };
             let _ = request.sender.send(Err(error));
         }
-    }
-
-    /// Whether an attempt of a replaced instance blocks this region's queued wake.
-    fn replaced_instance_blocks(&self, region: &MitoRegionRef) -> bool {
-        let Some(active) = self.active_by_region.get(&region.region_id) else {
-            return false;
-        };
-        let origin = Arc::downgrade(region);
-        active
-            .iter()
-            .filter_map(|attempt_id| self.attempts.get(attempt_id))
-            .any(|record| {
-                !record.origin.ptr_eq(&origin)
-                    && !record.state.is_cancelled()
-                    && !record.state.commit_started()
-            })
     }
 
     fn defer_wake(&mut self, region_id: RegionId, region: &MitoRegionRef, wake: ReadyWake) {
@@ -2749,10 +2767,10 @@ mod tests {
         track_parallel_attempt(&mut task, &region, 1);
         for active in [vec![], vec![2], vec![1, 2]] {
             task.active_by_region.insert(id, active);
-            assert!(
-                task.reserved_inputs(&region, MaintenanceTrigger::Flush)
-                    .is_none()
-            );
+            assert!(matches!(
+                task.reserved_inputs(&region, MaintenanceTrigger::Flush),
+                Reservation::Busy
+            ));
         }
         engine.stop().await.unwrap();
     }
@@ -4523,12 +4541,14 @@ mod tests {
             .entry(region_id)
             .or_default()
             .push(attempt_id);
+        let attempt_state = CancellableTaskState::new();
+        assert!(attempt_state.mark_commit_started());
         task.attempts.insert(
             attempt_id,
             AttemptRecord {
                 parallel_inputs: None,
                 rank: None,
-                state: CancellableTaskState::new(),
+                state: attempt_state,
                 manual: None,
                 origin: Arc::downgrade(&old_region),
                 woken_during: None,
@@ -5027,6 +5047,166 @@ mod tests {
         while !task.drivers.is_empty() {
             let _ = tokio::time::timeout(Duration::from_secs(10), task.drivers.next()).await;
         }
+        engine.stop().await.unwrap();
+    }
+
+    /// A replaced instance whose attempts can still be cancelled gives way to the current
+    /// instance instead of postponing its wake.
+    #[tokio::test]
+    async fn test_cancellable_replaced_instance_runs_the_current_instance() {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        let create = sparse_metric_create_request("narthex");
+        let options = create.options.clone();
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        let old_region = engine.get_region(region_id).unwrap();
+        let table_dir = old_region.access_layer.table_dir().to_string();
+        crate::test_util::reopen_region(&engine, region_id, table_dir, true, options).await;
+        let region = engine.get_region(region_id).unwrap();
+        assert!(!Arc::ptr_eq(&old_region, &region));
+        seed_series_indexes(&region, region_id, (0..MERGE_FAN_IN).map(|_| (0, 0, 1024))).await;
+
+        let regions = Arc::new(RegionMap::default());
+        regions.insert_region(region.clone());
+        let resources = series_task_resources(&env, regions, Plugins::new());
+        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
+        drop(state);
+        let mut task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
+
+        let attempt_id = 31;
+        let old_state = CancellableTaskState::new();
+        task.active_by_region
+            .entry(region_id)
+            .or_default()
+            .push(attempt_id);
+        task.attempts.insert(
+            attempt_id,
+            AttemptRecord {
+                parallel_inputs: None,
+                rank: None,
+                state: old_state.clone(),
+                manual: None,
+                origin: Arc::downgrade(&old_region),
+                woken_during: None,
+            },
+        );
+
+        task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
+        task.try_schedule_ready(None);
+
+        assert!(
+            old_state.is_cancelled(),
+            "an attempt of the replaced instance that can still be cancelled is cancelled"
+        );
+        assert!(
+            task.deferred_wakes.is_empty(),
+            "the current instance does not wait for a cancellable attempt"
+        );
+        assert_eq!(
+            task.drivers.len(),
+            1,
+            "the current instance starts its own pass"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(10), task.drivers.next()).await;
+        engine.stop().await.unwrap();
+    }
+
+    /// One replaced attempt that already started committing keeps the whole wake, and the
+    /// cancellable siblings are still cancelled.
+    #[tokio::test]
+    async fn test_uncancellable_replaced_instance_defers_the_whole_wake() {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        let create = sparse_metric_create_request("narthex");
+        let options = create.options.clone();
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        let old_region = engine.get_region(region_id).unwrap();
+        let table_dir = old_region.access_layer.table_dir().to_string();
+        crate::test_util::reopen_region(&engine, region_id, table_dir, true, options).await;
+        let region = engine.get_region(region_id).unwrap();
+        assert!(!Arc::ptr_eq(&old_region, &region));
+
+        let regions = Arc::new(RegionMap::default());
+        regions.insert_region(region.clone());
+        let resources = series_task_resources(&env, regions, Plugins::new());
+        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
+        drop(state);
+        let mut task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
+
+        let cancellable_id = 41;
+        let committing_id = 42;
+        let cancellable_state = CancellableTaskState::new();
+        let committing_state = CancellableTaskState::new();
+        assert!(committing_state.mark_commit_started());
+        for (attempt_id, attempt_state) in [
+            (cancellable_id, cancellable_state.clone()),
+            (committing_id, committing_state.clone()),
+        ] {
+            task.active_by_region
+                .entry(region_id)
+                .or_default()
+                .push(attempt_id);
+            task.attempts.insert(
+                attempt_id,
+                AttemptRecord {
+                    parallel_inputs: None,
+                    rank: None,
+                    state: attempt_state,
+                    manual: None,
+                    origin: Arc::downgrade(&old_region),
+                    woken_during: None,
+                },
+            );
+        }
+        let (sender, _receiver) = oneshot::channel();
+        task.pending_manual
+            .entry(region_id)
+            .or_default()
+            .push_back(PendingManual {
+                origin: Arc::downgrade(&region),
+                sender,
+            });
+
+        task.enqueue_ready(region_id, MaintenanceTrigger::Manual);
+        task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
+        task.try_schedule_ready(None);
+
+        assert!(
+            cancellable_state.is_cancelled(),
+            "the cancellable sibling is cancelled"
+        );
+        assert!(
+            !committing_state.is_cancelled(),
+            "an attempt that started committing is not cancelled"
+        );
+        let deferred = task
+            .deferred_wakes
+            .get(&region_id)
+            .expect("the wake waits for the committing attempt");
+        assert!(deferred.wake.manual);
+        assert_eq!(deferred.wake.background, Some(MaintenanceTrigger::Periodic));
+        assert!(
+            task.drivers.is_empty(),
+            "the current instance waits for the committing attempt"
+        );
         engine.stop().await.unwrap();
     }
 }
