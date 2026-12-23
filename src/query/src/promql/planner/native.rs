@@ -542,6 +542,20 @@ impl PromPlanner {
         .await)
     }
 
+    /// Whether `scan` reads a table of the metric engine, whose physical tables route by
+    /// identity keys that are not labels.
+    fn is_metric_engine_table_scan(
+        &self,
+        scan: &datafusion::logical_expr::TableScan,
+    ) -> Result<bool> {
+        Ok(self
+            .table_from_source(&scan.source)?
+            .table_info()
+            .meta
+            .engine
+            == METRIC_ENGINE_NAME)
+    }
+
     /// The unit of the time index `scan` reads.
     fn scan_time_unit(&self, scan: &datafusion::logical_expr::TableScan) -> Result<ArrowTimeUnit> {
         let table = self.table_from_source(&scan.source)?;
@@ -1849,12 +1863,17 @@ impl PromPlanner {
             && required_placement
             && matches!(FusedSeries::split_aggregate(&tree, &time), Ok(Some(_)));
         let partial_on_regions = partial_candidate
+            && (!prepared[0].6
+                || match &prepared[0].0 {
+                    LogicalPlan::TableScan(scan) => self.is_metric_engine_table_scan(scan)?,
+                    _ => false,
+                })
             && self
                 .routes_keep_series_in_one_region(&prepared[0].0, query_engine_state)
                 .await?;
         // A route proof that each complete primary key stays in one region supersedes the
-        // metadata-only split guess: a verified logical metric scan routes its physical table by
-        // identity keys that are not labels.
+        // metadata-only split guess only on a metric-engine table: its identity keys are not
+        // labels. Other tables keep the split and read through their raw source.
         if partial_on_regions {
             prepared[0].6 = false;
         }
@@ -1882,7 +1901,7 @@ impl PromPlanner {
                         tables.insert(table.table_name.clone(), proved);
                         proved
                     };
-                    if proved {
+                    if *split && proved && self.is_metric_engine_table_scan(table)? {
                         *split = false;
                     }
                     if !*split {
