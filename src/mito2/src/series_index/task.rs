@@ -282,7 +282,7 @@ pub(crate) fn spawn_series_index_tasks(
             failed_merge: HashMap::new(),
             suppressed: HashMap::new(),
             ready: VecDeque::new(),
-            ready_triggers: HashMap::new(),
+            ready_wakes: HashMap::new(),
             attempts: HashMap::new(),
             active_by_region: HashMap::new(),
             pending_manual: HashMap::new(),
@@ -387,7 +387,7 @@ struct SeriesIndexTask {
     failed_merge: HashMap<RegionId, FailedMerge>,
     suppressed: HashMap<RegionId, Weak<MitoRegion>>,
     ready: VecDeque<RegionId>,
-    ready_triggers: HashMap<RegionId, ReadyWake>,
+    ready_wakes: HashMap<RegionId, ReadyWake>,
     attempts: HashMap<u64, AttemptRecord>,
     active_by_region: HashMap<RegionId, u64>,
     /// Manual requests waiting for this region's in-flight attempt, in arrival order.
@@ -733,7 +733,7 @@ impl SeriesIndexTask {
     fn enqueue_ready(&mut self, region_id: RegionId, trigger: MaintenanceTrigger) {
         use std::collections::hash_map::Entry;
 
-        match self.ready_triggers.entry(region_id) {
+        match self.ready_wakes.entry(region_id) {
             Entry::Occupied(mut entry) => entry.get_mut().add(trigger),
             Entry::Vacant(entry) => {
                 entry.insert(ReadyWake::from_trigger(trigger));
@@ -755,7 +755,7 @@ impl SeriesIndexTask {
     /// Puts a region back at the front of the ready queue with the wakes it had.
     fn requeue(&mut self, region_id: RegionId, wake: ReadyWake) {
         self.ready.push_front(region_id);
-        self.ready_triggers.insert(region_id, wake);
+        self.ready_wakes.insert(region_id, wake);
     }
 
     /// Whether the event loop can await a node-wide dispatch permit for the ready queue.
@@ -783,7 +783,7 @@ impl SeriesIndexTask {
             let Some(region_id) = self.ready.pop_front() else {
                 break;
             };
-            let Some(wake) = self.ready_triggers.remove(&region_id) else {
+            let Some(wake) = self.ready_wakes.remove(&region_id) else {
                 continue;
             };
             let Some(region) = self.resources.regions.get_region(region_id) else {
@@ -2107,7 +2107,7 @@ mod tests {
             failed_merge: HashMap::new(),
             suppressed: HashMap::new(),
             ready: VecDeque::new(),
-            ready_triggers: HashMap::new(),
+            ready_wakes: HashMap::new(),
             attempts: HashMap::new(),
             active_by_region: HashMap::new(),
             pending_manual: HashMap::new(),
@@ -2827,7 +2827,7 @@ mod tests {
         task.try_schedule_ready(None);
         assert!(task.drivers.is_empty());
         assert_eq!(task.ready.len(), 1);
-        let wake = task.ready_triggers.get(&region_id).unwrap();
+        let wake = task.ready_wakes.get(&region_id).unwrap();
         assert!(wake.manual, "the requeued pass keeps the manual request");
         assert_eq!(
             wake.background,
@@ -2840,7 +2840,7 @@ mod tests {
         drop(busy);
         task.try_schedule_ready(None);
         assert!(task.ready.is_empty());
-        assert!(task.ready_triggers.is_empty());
+        assert!(task.ready_wakes.is_empty());
         engine.stop().await.unwrap();
     }
 
@@ -2998,7 +2998,7 @@ mod tests {
             outcome: AttemptOutcome::Skipped(RegionBusySnafu { region_id }.build()),
         });
         let wake = task
-            .ready_triggers
+            .ready_wakes
             .get(&region_id)
             .expect("both parts are queued again");
         assert!(wake.manual);
