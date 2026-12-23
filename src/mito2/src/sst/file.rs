@@ -780,6 +780,7 @@ impl FileMeta {
     ///   for the same column, path, and index type.
     /// - When the configuration requires Bloom full-text indexing, a built index must meet the
     ///   minimum Bloom format version, even if the SST also records a skip for that target.
+    /// - A native full-text index is not satisfied by a Bloom index that records its version.
     /// - A whole-column skip satisfies only a native full-text index.
     /// - A built JSON path index whose configuration was removed makes the SST inconsistent.
     ///   A skip left over from a removed configuration is harmless.
@@ -840,7 +841,13 @@ impl FileMeta {
                             .map(|index| index.fulltext_bloom_version),
                     };
                     match version {
-                        Some(version) if version >= required => continue,
+                        // Only Bloom indexes record a version; the native reader cannot use them.
+                        Some(version)
+                            if version >= required
+                                && !(native && kind == IndexType::FulltextIndex && version > 0) =>
+                        {
+                            continue;
+                        }
                         None if path.is_some_and(|path| skipped.contains(&(id, path, kind))) => {
                             continue;
                         }
@@ -1535,7 +1542,17 @@ impl UncommittedSsts {
                         }
                     }
                     match kind {
-                        NarthexFileKind::Samples => location::narthex_samples_dir(&region_dir, id),
+                        NarthexFileKind::Samples => {
+                            // The samples writer may have created its sidecar before the
+                            // index metadata reached the caller, so cleanup always covers
+                            // the initial Puffin of an uncommitted samples file.
+                            let index_id =
+                                RegionIndexId::new(RegionFileId::new(self.region_id, id), 0);
+                            if let Err(error) = self.access_layer.delete_index(index_id).await {
+                                failure = Some(error);
+                            }
+                            location::narthex_samples_dir(&region_dir, id)
+                        }
                         NarthexFileKind::SeriesIndex => {
                             // Cancellation can leave the initial Puffin before its metadata is returned.
                             let index_id =
@@ -2431,6 +2448,11 @@ mod tests {
         // Tantivy indexes carry no bloom version.
         let tantivy = fulltext_column(FulltextBackend::Tantivy);
         assert!(file_meta(0).is_index_consistent_with_region(&tantivy, &IndexOptions::default()));
+        // A column switched from Bloom to native needs a rebuild.
+        assert!(
+            !file_meta(FULLTEXT_BLOOM_VERSION)
+                .is_index_consistent_with_region(&tantivy, &IndexOptions::default())
+        );
 
         let skipped = FileMeta {
             json_path_index_skips: vec![JsonPathIndexSkip {

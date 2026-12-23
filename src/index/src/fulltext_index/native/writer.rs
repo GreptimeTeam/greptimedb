@@ -100,13 +100,13 @@ impl NativeIndexWriter {
                 .map(|t| t.len() + TERM_RESERVE_BYTES)
                 .sum::<usize>()
         };
-        let mut reserved = reserve(&tokens);
-        if reserved > self.budget {
-            // Repeated tokens share one posting; dedup only here to keep the
-            // common path cheap.
+        let reserved = reserve(&tokens);
+        if self.charged + reserved > self.budget {
+            // Repeated tokens share one posting; dedup only before a flush to
+            // keep the common path cheap.
             tokens.sort_unstable();
             tokens.dedup();
-            reserved = reserve(&tokens);
+            let reserved = reserve(&tokens);
             ensure!(
                 reserved <= self.budget,
                 RowOverBudgetSnafu {
@@ -114,16 +114,24 @@ impl NativeIndexWriter {
                     budget: self.budget,
                 }
             );
-        }
-        if self.charged + reserved > self.budget {
-            self.encode_segment()?;
+            if self.charged + reserved > self.budget {
+                self.encode_segment()?;
+            }
         }
         let row = self.rows;
         for token in tokens {
             if let Some(rows) = self.terms.get_mut(token) {
-                let before = rows.serialized_size();
-                rows.insert(row);
-                self.charged = self.charged - before + rows.serialized_size();
+                // Rows arrive in increasing order, so only the last container of
+                // the bitmap grows. Its serialized size is 8 bytes plus 2 per row
+                // up to 4096 rows, after which it is a fixed-size bitmap.
+                let container_rows = rows.range_cardinality(row & !0xFFFF..);
+                if rows.push(row) {
+                    self.charged += match container_rows {
+                        0 => 10,
+                        1..4096 => 2,
+                        _ => 0,
+                    };
+                }
             } else {
                 let rows = RoaringBitmap::from_iter([row]);
                 self.charged += token.len() + TERM_ENTRY_BYTES + rows.serialized_size();
@@ -281,4 +289,41 @@ fn compress_frame(
     out.extend_from_slice(&u32_len(raw.len())?.to_le_bytes());
     out.extend(codec.compress(raw).context(IoSnafu)?);
     seal_frame(out, start, base)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fulltext_index::native::{MAX_TERM_BUDGET, MIN_TERM_BUDGET};
+
+    #[test]
+    fn charge_tracks_serialized_postings() {
+        let mut writer = NativeIndexWriter::new(false, MAX_TERM_BUDGET);
+        // "a" crosses the array-to-bitmap switch and a container boundary,
+        // "s" stays an array, and a repeated token adds nothing.
+        for row in 0..70_000 {
+            if row % 1000 == 0 {
+                writer.push("a a s").unwrap();
+            } else {
+                writer.push("a").unwrap();
+            }
+        }
+        let expected: usize = writer
+            .terms
+            .iter()
+            .map(|(term, rows)| term.len() + TERM_ENTRY_BYTES + rows.serialized_size())
+            .sum();
+        assert_eq!(writer.charged, expected);
+    }
+
+    #[test]
+    fn repeated_tokens_do_not_flush_segments() {
+        let mut writer = NativeIndexWriter::new(false, MIN_TERM_BUDGET);
+        // Each row reserves just under the budget before dedup.
+        let row = "a ".repeat(10_810);
+        for _ in 0..3 {
+            writer.push(&row).unwrap();
+        }
+        assert!(writer.directories.is_empty());
+    }
 }
