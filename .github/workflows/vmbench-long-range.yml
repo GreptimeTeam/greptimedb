@@ -22,6 +22,18 @@ on:
         type: boolean
         default: false
         required: false
+      run_clickhouse:
+        description: Run ClickHouse with Prometheus reference queries (requires an updated runtime)
+        type: boolean
+        default: false
+      run_openobserve:
+        description: Run OpenObserve with Prometheus reference queries (requires an updated runtime)
+        type: boolean
+        default: false
+      run_m3db:
+        description: Run M3DB with Prometheus reference queries (requires an updated runtime)
+        type: boolean
+        default: false
       range_preset:
         description: Long-range query window (fixed dataset per preset)
         type: choice
@@ -112,6 +124,7 @@ env:
   COMPARE_GREPTIMEDB: ${{ inputs.compare_greptimedb }}
   BASELINE_GREPTIMEDB_TAG: ${{ inputs.baseline_greptimedb_tag }}
   BENCHMARK_ROOT: ${{ inputs.benchmark_root }}
+  EXTENDED_METRICS: ${{ inputs.run_clickhouse || inputs.run_openobserve || inputs.run_m3db }}
   RANGE_PRESET: ${{ inputs.range_preset }}
   GREPTIMEDB_TAG: ${{ inputs.greptimedb_tag }}
   VICTORIAMETRICS_TAG: ${{ inputs.victoriametrics_tag }}
@@ -174,7 +187,10 @@ jobs:
       env:
         RUN_GREPTIMEDB: ${{ inputs.run_greptimedb }}
         RUN_VICTORIAMETRICS: ${{ inputs.run_victoriametrics }}
-        RUN_PROMETHEUS: ${{ inputs.run_prometheus }}
+        RUN_PROMETHEUS: ${{ inputs.run_prometheus || inputs.run_clickhouse || inputs.run_openobserve || inputs.run_m3db }}
+        RUN_CLICKHOUSE: ${{ inputs.run_clickhouse }}
+        RUN_OPENOBSERVE: ${{ inputs.run_openobserve }}
+        RUN_M3DB: ${{ inputs.run_m3db }}
       run: |
         set -euo pipefail
         [[ "$BENCHMARK_ROOT" == /* && "$BENCHMARK_ROOT" != / && "$BENCHMARK_ROOT" != */ ]]
@@ -216,6 +232,15 @@ jobs:
           [[ "$tag" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}(@sha256:[0-9a-f]{64})?$ ]]
           args+=(--target "$target:name=$target,image=$repo:$tag,url=$url")
         done
+        if [[ "$RUN_CLICKHOUSE" == true ]]; then
+          args+=(--target "clickhouse:name=clickhouse,image=clickhouse/clickhouse-server@sha256:666c801aabe54c2a19be800cd569cc30f5d879fc367e11c2be16e684dbe440a9,url=http://127.0.0.1:18123/api/v1/query_range")
+        fi
+        if [[ "$RUN_OPENOBSERVE" == true ]]; then
+          args+=(--target "openobserve:name=openobserve,image=public.ecr.aws/zinclabs/openobserve:v1.2.0@sha256:896361d533cac56ef346d940b1ddd6664e04d5f9606bd80b4a2e28069a33020e,url=http://127.0.0.1:15080/api/default/prometheus/api/v1/query_range")
+        fi
+        if [[ "$RUN_M3DB" == true ]]; then
+          args+=(--target "m3db:name=m3db,image=quay.io/m3db/m3dbnode:v1.5.0@sha256:bf871331b71890c9a5a0897bf33916560dcaed6645ae860f0d9c6cd9a9221c62,url=http://127.0.0.1:17201/m3query/api/v1/query_range")
+        fi
         # The packaged planner owns profile, target and resource-limit validation.
         mkdir -p "$RUNNER_TEMP/vmbench-plans"
         # Keep the original warm defaults: serial 5/1 and c1/c4 30s/5s.
@@ -224,6 +249,10 @@ jobs:
           --output-root "$BENCHMARK_ROOT/o11ybench/o11ybench-long-range-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-warm" \
           --cache-policy warm > "$RUNNER_TEMP/vmbench-plans/warm.json"
         python3 greptimedb/.github/scripts/o11ybench-storage.py normalize-metrics "$RUNNER_TEMP/vmbench-plans/warm.json"
+        if [[ "$EXTENDED_METRICS" == true ]]; then
+          jq -e '.vmbench_oracle.target == "prometheus"' "$RUNNER_TEMP/vmbench-plans/warm.json" \
+            || { echo 'Select a runtime with the VMBench Long Range Prometheus oracle' >&2; exit 1; }
+        fi
     - uses: actions/upload-artifact@v4
       with:
         name: vmbench-plan-${{ github.run_id }}-${{ github.run_attempt }}
@@ -373,6 +402,11 @@ jobs:
       run: |
         python3 greptimedb/.github/scripts/o11ybench-storage.py metrics-prepare \
           --plan "$METADATA_ROOT/warm.json" --tools o11ybench --runtime-image "$RESOLVED_RUNTIME_IMAGE"
+        # Every split target must read the same reference, including baseline and S3 arms.
+        if [[ "$EXTENDED_METRICS" == true ]]; then
+          python3 greptimedb/.github/scripts/o11ybench-storage.py metrics-run --target prometheus \
+            --plan "$METADATA_ROOT/warm.json" --tools o11ybench --runtime-image "$RESOLVED_RUNTIME_IMAGE"
+        fi
     - name: Load and benchmark Baseline GreptimeDB File
       if: ${{ !cancelled() && steps.generate.outcome == 'success' && inputs.compare_greptimedb && inputs.greptimedb_storage != 's3' }}
       run: |
@@ -405,9 +439,24 @@ jobs:
         python3 greptimedb/.github/scripts/o11ybench-storage.py metrics-run --target victoriametrics \
           --plan "$METADATA_ROOT/warm.json" --tools o11ybench --runtime-image "$RESOLVED_RUNTIME_IMAGE"
     - name: Load and benchmark Prometheus
-      if: ${{ !cancelled() && steps.generate.outcome == 'success' && inputs.run_prometheus }}
+      if: ${{ !cancelled() && steps.generate.outcome == 'success' && inputs.run_prometheus && env.EXTENDED_METRICS != 'true' }}
       run: |
         python3 greptimedb/.github/scripts/o11ybench-storage.py metrics-run --target prometheus \
+          --plan "$METADATA_ROOT/warm.json" --tools o11ybench --runtime-image "$RESOLVED_RUNTIME_IMAGE"
+    - name: Load and benchmark ClickHouse
+      if: ${{ !cancelled() && steps.generate.outcome == 'success' && inputs.run_clickhouse }}
+      run: |
+        python3 greptimedb/.github/scripts/o11ybench-storage.py metrics-run --target clickhouse \
+          --plan "$METADATA_ROOT/warm.json" --tools o11ybench --runtime-image "$RESOLVED_RUNTIME_IMAGE"
+    - name: Load and benchmark OpenObserve
+      if: ${{ !cancelled() && steps.generate.outcome == 'success' && inputs.run_openobserve }}
+      run: |
+        python3 greptimedb/.github/scripts/o11ybench-storage.py metrics-run --target openobserve \
+          --plan "$METADATA_ROOT/warm.json" --tools o11ybench --runtime-image "$RESOLVED_RUNTIME_IMAGE"
+    - name: Load and benchmark M3DB
+      if: ${{ !cancelled() && steps.generate.outcome == 'success' && inputs.run_m3db }}
+      run: |
+        python3 greptimedb/.github/scripts/o11ybench-storage.py metrics-run --target m3db \
           --plan "$METADATA_ROOT/warm.json" --tools o11ybench --runtime-image "$RESOLVED_RUNTIME_IMAGE"
     - name: Validate all selected target results
       if: always() && steps.generate.outcome == 'success'
@@ -421,13 +470,14 @@ jobs:
       if: always()
       run: |
         docker ps -aq --filter "label=o11ybench.run-id=$RUN_ID-warm" | xargs -r docker rm -fv
-        for name in greptimedb greptimedb-s3 greptimedb-baseline greptimedb-s3-baseline victoriametrics prometheus; do
+        # Only visit split plans named by the validated warm plan.
+        while read -r name; do
           plan="$METADATA_ROOT/$name.json"
           [[ -f "$plan" ]] || continue
           run_id=$(jq -r '.run_id // empty' "$plan")
           [[ -n "$run_id" ]] || continue
           docker ps -aq --filter "label=o11ybench.run-id=$run_id" | xargs -r docker rm -fv
-        done
+        done < <(jq -r '.targets[].name' "$METADATA_ROOT/warm.json")
         if [[ -d "$ARTIFACT_ROOT-warm" ]]; then
           for probe in "$ARTIFACT_ROOT-warm"/o11ybench/*/*/s3-probe.json; do
             [[ -f "$probe" ]] || continue
@@ -443,7 +493,11 @@ jobs:
       run: |
         mkdir -p "$ARTIFACT_ROOT-warm/metadata"
         cp "$METADATA_ROOT"/*-image.json "$ARTIFACT_ROOT-warm/metadata/"
-        python3 o11ybench/scripts/build_query_performance_report.py --metrics "$ARTIFACT_ROOT-warm" \
+        catalog=()
+        if [[ "$EXTENDED_METRICS" == true && "$RUN_GREPTIMEDB" == true ]]; then
+          catalog=(--catalog-output "$RUNNER_TEMP/vmbench-artifacts/catalog")
+        fi
+        python3 o11ybench/scripts/build_query_performance_report.py --metrics "$ARTIFACT_ROOT-warm" "${catalog[@]}" \
           --output "$ARTIFACT_ROOT-warm-query-report.html" --json-output "$ARTIFACT_ROOT-warm-query-report.json"
         python3 greptimedb/.github/scripts/o11ybench-storage.py overview "$ARTIFACT_ROOT-warm-query-report.json" \
           | tee -a "$ARTIFACT_ROOT-warm/ci-summary.md" >> "$GITHUB_STEP_SUMMARY"

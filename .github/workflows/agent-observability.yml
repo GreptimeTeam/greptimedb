@@ -22,8 +22,12 @@ on:
         type: boolean
         default: false
         required: false
-      compare_five_fixtures:
-        description: Add Elasticsearch and Loki diagnostics (requires S, all three targets, file storage, no baseline)
+      run_elasticsearch:
+        description: Run Elasticsearch on P or M (requires an updated runtime)
+        type: boolean
+        default: false
+      run_loki:
+        description: Run Loki on P or M (requires an updated runtime)
         type: boolean
         default: false
       dataset:
@@ -134,27 +138,19 @@ jobs:
     timeout-minutes: 10
     outputs:
       instance_type: ${{ steps.runner.outputs.instance_type }}
+      runtime_image: ${{ steps.adapters.outputs.runtime_image }}
       targets: ${{ steps.inputs.outputs.targets }}
       system_disk_gib: ${{ steps.inputs.outputs.system_disk_gib }}
       greptimedb: ${{ steps.inputs.outputs.greptimedb }}
       clickhouse: ${{ steps.inputs.outputs.clickhouse }}
       victorialogs: ${{ steps.inputs.outputs.victorialogs }}
+      elasticsearch: ${{ steps.inputs.outputs.elasticsearch }}
+      loki: ${{ steps.inputs.outputs.loki }}
     steps:
       - uses: actions/checkout@v4
         with:
           path: greptimedb
           persist-credentials: false
-      - name: Validate five-target fixture inputs
-        if: inputs.compare_five_fixtures
-        env:
-          CLICKHOUSE: ${{ inputs.run_clickhouse }}
-          VICTORIALOGS: ${{ inputs.run_victorialogs }}
-        run: |
-          if [[ "$PROFILE" != S || "$GREPTIMEDB_STORAGE" != file || "$COMPARE_GREPTIMEDB" == true ||
-                "$RUN_GREPTIMEDB" != true || "$CLICKHOUSE" != true || "$VICTORIALOGS" != true ]]; then
-            echo 'Five-target fixtures require profile S, file storage, all three targets and no baseline.' >&2
-            exit 1
-          fi
       - name: Validate GreptimeDB storage
         run: |
           python3 greptimedb/tests/perf/test_o11ybench_storage.py
@@ -185,16 +181,32 @@ jobs:
         uses: aws-actions/amazon-ecr-login@v2
         with:
           registry-type: public
+      - name: Pull benchmark runtime
+        run: bash greptimedb/.github/scripts/pull-benchmark-image.sh "$RUNTIME_IMAGE"
       - name: Check runtime supports shared version-comparison data
         if: inputs.compare_greptimedb
         run: |
-          bash greptimedb/.github/scripts/pull-benchmark-image.sh "$RUNTIME_IMAGE"
           docker run --rm --entrypoint grep "$RUNTIME_IMAGE" -q -- '--data-root)' /opt/o11ybench/scripts/run-agent-observability.sh \
             || { echo 'Comparison requires a runtime with --data-root support'; exit 1; }
-      - name: Validate dataset admission in runtime
+      - name: Check measured adapter support
+        if: inputs.run_elasticsearch || inputs.run_loki
+        id: adapters
         run: |
-          bash greptimedb/.github/scripts/pull-benchmark-image.sh "$RUNTIME_IMAGE"
-          docker run --rm "$RUNTIME_IMAGE" scripts/logbench_agent_observability_measured.py --preflight-profile "$PROFILE"
+          [[ "$PROFILE" == P || "$PROFILE" == M ]] || { echo 'Elasticsearch and Loki require profile P or M' >&2; exit 1; }
+          metadata=$(docker image inspect "$RUNTIME_IMAGE")
+          revision=$(jq -er '.[0].Config.Labels["org.opencontainers.image.revision"]' <<< "$metadata")
+          [[ "$revision" =~ ^[0-9a-f]{40}$ && ( -z "$O11YBENCH_REF" || "$revision" == "$O11YBENCH_REF" ) ]]
+          resolved=$(jq -er '.[0].RepoDigests[0]' <<< "$metadata")
+          for adapter in elasticsearch loki; do
+            docker run --rm --entrypoint grep "$resolved" -q -- "--$adapter-http-port)" /opt/o11ybench/scripts/run-agent-observability.sh \
+              || { echo "Select a runtime with measured $adapter support" >&2; exit 1; }
+          done
+          echo "runtime_image=$resolved" >> "$GITHUB_OUTPUT"
+      - name: Validate dataset admission in runtime
+        env:
+          CHECKED_RUNTIME_IMAGE: ${{ steps.adapters.outputs.runtime_image }}
+        run: |
+          docker run --rm "${CHECKED_RUNTIME_IMAGE:-$RUNTIME_IMAGE}" scripts/logbench_agent_observability_measured.py --preflight-profile "$PROFILE"
       - name: Validate requested benchmark
         id: inputs
         shell: bash
@@ -202,6 +214,8 @@ jobs:
           greptimedb: ${{ inputs.run_greptimedb }}
           clickhouse: ${{ inputs.run_clickhouse }}
           victorialogs: ${{ inputs.run_victorialogs }}
+          elasticsearch: ${{ inputs.run_elasticsearch }}
+          loki: ${{ inputs.run_loki }}
         run: |
           set -euo pipefail
           # Validate cloud lifecycle budgets before provisioning; runtime owns workload validation.
@@ -228,7 +242,7 @@ jobs:
           [[ -z "$O11YBENCH_REF" || "$O11YBENCH_REF" =~ ^[0-9a-f]{40}$ ]]
           [[ -n "$RUNTIME_IMAGE" ]] || { echo 'runtime_image must not be empty' >&2; exit 1; }
           selected=
-          for target in greptimedb clickhouse victorialogs; do
+          for target in greptimedb clickhouse victorialogs elasticsearch loki; do
             enabled=${!target}
             printf '%s=%s\n' "$target" "$enabled" >> "$GITHUB_OUTPUT"
             if [[ "$enabled" == true ]]; then
@@ -298,6 +312,7 @@ jobs:
     runs-on: ${{ needs.provision.outputs.label }}
     timeout-minutes: ${{ fromJSON(format('{0}', inputs.benchmark_timeout_minutes)) }}
     env:
+      CHECKED_RUNTIME_IMAGE: ${{ needs.validate.outputs.runtime_image }}
       INSTANCE_TYPE: ${{ needs.validate.outputs.instance_type }}
       TARGETS: ${{ needs.validate.outputs.targets }}
       SYSTEM_DISK_GIB: ${{ needs.validate.outputs.system_disk_gib }}
@@ -310,6 +325,8 @@ jobs:
       CLICKHOUSE_HTTP_PORT: '18123'
       CLICKHOUSE_NATIVE_PORT: '19000'
       VICTORIALOGS_HTTP_PORT: '19428'
+      ELASTICSEARCH_HTTP_PORT: '19200'
+      LOKI_HTTP_PORT: '13100'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -364,13 +381,15 @@ jobs:
             images=$(jq --arg target "$target" --arg requested "$reference" --argjson metadata "$metadata" \
               '. + {($target): {requested: $requested, id: $metadata[0].Id, digests: ($metadata[0].RepoDigests // [])}}' <<< "$images")
           }
-          resolve_image runtime "$RUNTIME_IMAGE" RESOLVED_RUNTIME_IMAGE
-          for target in greptimedb clickhouse victorialogs; do
+          resolve_image runtime "${CHECKED_RUNTIME_IMAGE:-$RUNTIME_IMAGE}" RESOLVED_RUNTIME_IMAGE
+          for target in greptimedb clickhouse victorialogs elasticsearch loki; do
             [[ "$TARGETS" == all || ",$TARGETS," == *",$target,"* ]] || continue
             case "$target" in
               greptimedb) resolve_image "$target" "greptime/greptimedb:$GREPTIMEDB_TAG" GREPTIMEDB_IMAGE ;;
               clickhouse) resolve_image "$target" "clickhouse/clickhouse-server:$CLICKHOUSE_TAG" CLICKHOUSE_IMAGE ;;
               victorialogs) resolve_image "$target" "victoriametrics/victoria-logs:$VICTORIALOGS_TAG" VICTORIALOGS_IMAGE ;;
+              elasticsearch) resolve_image "$target" "docker.elastic.co/elasticsearch/elasticsearch:8.19.10@sha256:63c89a29c77eb2c4952114fce5b8ba010cb2aee6823389fd39320f86fb180790" ELASTICSEARCH_IMAGE ;;
+              loki) resolve_image "$target" "grafana/loki:3.5.1@sha256:a74594532eec4cc313401beedc4dd2708c43674c032084b1aeb87c14a5be1745" LOKI_IMAGE ;;
             esac
           done
           if [[ "$COMPARE_GREPTIMEDB" == true ]]; then
@@ -459,30 +478,43 @@ jobs:
             --profile "$PROFILE" --db-cpus "$DB_CPUS" --db-memory "$DB_MEMORY" \
             --target victorialogs --image "$VICTORIALOGS_IMAGE" \
             --victorialogs-http-port "$VICTORIALOGS_HTTP_PORT"
-      - name: Compare all three targets
+      - name: Load and benchmark Elasticsearch
+        id: elasticsearch
+        if: ${{ !cancelled() && steps.generate.outcome == 'success' && needs.validate.outputs.elasticsearch == 'true' }}
+        run: |-
+          GITHUB_STEP_SUMMARY= bash o11ybench/scripts/run-agent-observability.sh --stage target --execute \
+            --owner "$OWNER" --runtime-image "$RESOLVED_RUNTIME_IMAGE" --root "$ARTIFACT_ROOT" \
+            --profile "$PROFILE" --db-cpus "$DB_CPUS" --db-memory "$DB_MEMORY" \
+            --target elasticsearch --image "$ELASTICSEARCH_IMAGE" --elasticsearch-http-port "$ELASTICSEARCH_HTTP_PORT"
+      - name: Load and benchmark Loki
+        id: loki
+        if: ${{ !cancelled() && steps.generate.outcome == 'success' && needs.validate.outputs.loki == 'true' }}
+        run: |-
+          GITHUB_STEP_SUMMARY= bash o11ybench/scripts/run-agent-observability.sh --stage target --execute \
+            --owner "$OWNER" --runtime-image "$RESOLVED_RUNTIME_IMAGE" --root "$ARTIFACT_ROOT" \
+            --profile "$PROFILE" --db-cpus "$DB_CPUS" --db-memory "$DB_MEMORY" \
+            --target loki --image "$LOKI_IMAGE" --loki-http-port "$LOKI_HTTP_PORT"
+      - name: Compare the original three targets and selected additional targets
         if: ${{ !cancelled() && steps.greptimedb_file.outcome == 'success' && steps.clickhouse.outcome == 'success' && steps.victorialogs.outcome
           == 'success' }}
         run: |-
-          docker run --rm --user "$(id -u):$(id -g)" --label "o11ybench.owner=$OWNER" \
-            --mount "type=bind,src=$ARTIFACT_ROOT,dst=/results" "$RESOLVED_RUNTIME_IMAGE" \
-            scripts/finalize_logbench_agent_observability_measured.py \
-            --greptimedb-summary /results/greptimedb-1/greptimedb-1/measured-summary.json \
-            --clickhouse-summary /results/clickhouse-1/clickhouse-1/measured-summary.json \
-            --victorialogs-summary /results/victorialogs-1/victorialogs-1/measured-summary.json \
-            --output /results/comparison.json
-      # Keep the extra adapters independent of the runtime image used for the three measured targets.
-      - name: Check out profile S fixture tools
-        if: inputs.compare_five_fixtures
-        uses: actions/checkout@v4
-        with:
-          repository: GreptimeTeam/o11ybench
-          ref: db89ab6bb50fbf126741d3b9c15884195ec2ac85
-          path: fixture-tools
-          persist-credentials: false
-      - name: Compare five targets on common profile S fixtures
-        if: inputs.compare_five_fixtures
-        working-directory: fixture-tools
-        run: bash ../greptimedb/.github/scripts/agent-observability-fixtures.sh
+          compare() {
+            docker run --rm --user "$(id -u):$(id -g)" --label "o11ybench.owner=$OWNER" \
+              --mount "type=bind,src=$ARTIFACT_ROOT,dst=/results" "$RESOLVED_RUNTIME_IMAGE" \
+              scripts/finalize_logbench_agent_observability_measured.py \
+              --greptimedb-summary /results/greptimedb-1/greptimedb-1/measured-summary.json \
+              --clickhouse-summary /results/clickhouse-1/clickhouse-1/measured-summary.json \
+              --victorialogs-summary /results/victorialogs-1/victorialogs-1/measured-summary.json "$@"
+          }
+          compare --output /results/comparison.json
+          extra=()
+          for name in elasticsearch loki; do
+            [[ ",$TARGETS," == *",$name,"* ]] || continue
+            extra+=("--$name-summary" "/results/$name-1/$name-1/measured-summary.json")
+          done
+          if ((${#extra[@]})); then
+            compare "${extra[@]}" --output /results/comparison-extended.json
+          fi
       - name: Clean up owned containers
         env:
           AWS_ACCESS_KEY_ID: ${{ inputs.greptimedb_storage != 'file' && secrets.AWS_ACCESS_KEY_ID || '' }}
@@ -539,12 +571,9 @@ jobs:
           name: agent-observability-${{ github.run_id }}-${{ github.run_attempt }}
           path: |-
             ${{ env.ARTIFACT_ROOT }}-query-report.*
-            ${{ env.ARTIFACT_ROOT }}-fixtures
-            ${{ env.ARTIFACT_ROOT }}-five.*
             ${{ env.MANIFEST_PATH }}
             ${{ env.ARTIFACT_ROOT }}
             !${{ env.ARTIFACT_ROOT }}/corpus/agent_observations.jsonl
-            !${{ env.ARTIFACT_ROOT }}-fixtures/es/observations.jsonl
           if-no-files-found: warn
           retention-days: 14
   teardown:

@@ -22,6 +22,10 @@ on:
         type: boolean
         default: false
         required: false
+      include_tempo_t06:
+        description: Run exact Tempo T06 with disk-backed client work. Check preflight costs before main.
+        type: boolean
+        default: false
       compare_greptimedb:
         description: Compare baseline and candidate sequentially on the same host (adds one full GreptimeDB run)
         type: boolean
@@ -117,6 +121,7 @@ env:
   S3_REGION: ${{ vars.AWS_CI_TEST_BUCKET_REGION }}
   RUNNER_REGION: ${{ vars.EC2_RUNNER_REGION }}
   RUN_GREPTIMEDB: ${{ inputs.run_greptimedb }}
+  INCLUDE_TEMPO_T06: ${{ inputs.include_tempo_t06 }}
   COMPARE_GREPTIMEDB: ${{ inputs.compare_greptimedb }}
   BASELINE_GREPTIMEDB_TAG: ${{ inputs.baseline_greptimedb_tag }}
   DATASET: ${{ inputs.dataset }}
@@ -160,6 +165,10 @@ jobs:
         tempo: ${{ inputs.run_tempo }}
       run: |
         set -euo pipefail
+        if [[ "$INCLUDE_TEMPO_T06" == true && "$tempo" != true ]]; then
+          echo 'Exact Tempo T06 requires Run Tempo' >&2
+          exit 1
+        fi
         selected=
         for target in greptimedb victoriatraces tempo; do
           enabled=${!target}
@@ -248,6 +257,10 @@ jobs:
         if [[ "$COMPARE_GREPTIMEDB" == true ]]; then
           grep -F -- '--baseline-run' <<< "$help" \
             || { echo 'Comparison requires a runtime with --baseline-run report support'; exit 1; }
+        fi
+        if [[ "$INCLUDE_TEMPO_T06" == true ]]; then
+          grep -F -- '--include-tempo-t06' <<< "$help" \
+            || { echo 'Select a runtime with exact Tempo T06 support' >&2; exit 1; }
         fi
         grep -F -- '--dataset {sanity,preflight,main}' <<< "$help"
         grep -F -- '--runtime-cpus' <<< "$help"
@@ -451,7 +464,9 @@ jobs:
     - name: Tempo load, correctness and benchmark
       if: ${{ !cancelled() && steps.generate.outcome == 'success' && needs.validate.outputs.tempo == 'true' }}
       run: |
-        python3 o11ybench/scripts/run_tracesbench_docker.py --stage target --target tempo --port 13200 \
+        extra=()
+        if [[ "$INCLUDE_TEMPO_T06" == true ]]; then extra+=(--include-tempo-t06); fi
+        python3 o11ybench/scripts/run_tracesbench_docker.py --stage target --target tempo --port 13200 "${extra[@]}" \
           --db-cpus "$DB_CPUS" --db-memory "$DB_MEMORY" --query-timeout-seconds "$QUERY_TIMEOUT_SECONDS" --load-workers "$LOAD_WORKERS" \
           --dataset "$DATASET" --runtime-cpus "$RUNTIME_CPUS" --runtime-memory "$RUNTIME_MEMORY" \
           --root "$RUN_ROOT" --owner "$OWNER" --runtime-image "$RESOLVED_RUNTIME_IMAGE"
@@ -531,21 +546,36 @@ jobs:
         if [[ -d "$METADATA_ROOT" ]]; then
           rsync -a --no-owner --no-group "$METADATA_ROOT" "$RUNNER_TEMP/tracesbench-artifacts/"
         fi
-        for entry in artifact-audit.json metadata runs report report.json report.md ci-summary.md version-comparison.json version-comparison.md; do
-          if [[ -e "$RUN_ROOT/$entry" ]]; then
-            rsync -a --no-owner --no-group "$RUN_ROOT/$entry" "$RUNNER_TEMP/tracesbench-artifacts/"
+        archive="$RUNNER_TEMP/tracesbench-artifacts"
+        for arm in . s3 baseline baseline/s3; do
+          [[ -d "$RUN_ROOT/$arm" ]] || continue
+          mkdir -p "$archive/$arm"
+          for entry in artifact-audit.json metadata runs report report.json report.md ci-summary.md version-comparison.json version-comparison.md; do
+            if [[ -e "$RUN_ROOT/$arm/$entry" ]]; then
+              rsync -a --no-owner --no-group "$RUN_ROOT/$arm/$entry" "$archive/$arm/"
+            fi
+          done
+        done
+        # Interrupted runs may have no report. Keep only the shared input index and expected answers.
+        for entry in "corpora/$DATASET/manifest.json" "corpora/$DATASET/files.jsonl" \
+                     "expected/$DATASET.json" "expected/$DATASET.execution.json"; do
+          if [[ -f "$RUN_ROOT/$entry" && ! -e "$archive/report/inputs/$entry" ]]; then
+            mkdir -p "$archive/report/inputs/$(dirname "$entry")"
+            cp "$RUN_ROOT/$entry" "$archive/report/inputs/$entry"
           fi
         done
-        if [[ -d "$RUN_ROOT/baseline/runs" ]]; then
-          mkdir -p "$RUNNER_TEMP/tracesbench-artifacts/baseline"
-          rsync -a --no-owner --no-group "$RUN_ROOT/baseline/runs" "$RUNNER_TEMP/tracesbench-artifacts/baseline/"
+    - name: Validate relocated trace evidence
+      if: always() && steps.generate.outcome == 'success'
+      run: |
+        validator=o11ybench/scripts/tracesbench_complete_report.py
+        # Older pinned runtimes predate the portable report format.
+        if grep -q -- '--archive-root' "$validator"; then
+          for dir in "$RUNNER_TEMP/tracesbench-artifacts" "$RUNNER_TEMP/tracesbench-artifacts/s3"; do
+            if [[ -f "$dir/report.json" ]]; then
+              python3 "$validator" validate --archive-root "$dir"
+            fi
+          done
         fi
-        for arm in s3 baseline/s3; do
-          if [[ -d "$RUN_ROOT/$arm" ]]; then
-            mkdir -p "$RUNNER_TEMP/tracesbench-artifacts/$arm"
-            rsync -a --no-owner --no-group --exclude scratch --exclude corpora "$RUN_ROOT/$arm/" "$RUNNER_TEMP/tracesbench-artifacts/$arm/"
-          fi
-        done
     - name: Upload HTML and results (no corpus)
       if: always()
       uses: actions/upload-artifact@v4
