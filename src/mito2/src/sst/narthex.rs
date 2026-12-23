@@ -500,7 +500,7 @@ pub async fn write_narthex_pair_with_observer(
     row_observer: Option<&mut dyn SamplesRowObserver>,
 ) -> Result<(SstInfo, FileMeta)> {
     let region_id = metadata.region_id;
-    let output = write_pair(
+    let output = write_narthex_pair_with_observer_and_cache(
         store,
         region_dir,
         metadata,
@@ -511,20 +511,54 @@ pub async fn write_narthex_pair_with_observer(
     )
     .await?;
     match output.series {
-        Some(index) => match output.samples.into_iter().next() {
-            Some(samples) => Ok((samples, index)),
-            None => crate::error::InvalidRequestSnafu {
-                region_id,
-                reason: "expected one Narthex sample file",
-            }
-            .fail(),
-        },
+        Some(index) => Ok((output.samples, index)),
         None => crate::error::InvalidRequestSnafu {
             region_id,
             reason: "expected a nonempty Narthex sample/index pair",
         }
         .fail(),
     }
+}
+
+/// Writes one pair with a caller-owned row observer and the series index cache.
+///
+/// The observer sees every batch the writer accepts, so a caller outside the engine can describe
+/// exactly the rows the file stores, including a sketch that belongs to the samples file. With
+/// `cache` the series index omits every row a published index already covers, so the result may
+/// carry no index at all; the caller publishes the two together and commits
+/// [`NarthexPairWriteOutput::delta`] only after that edit is applied.
+pub async fn write_narthex_pair_with_observer_and_cache(
+    store: &ObjectStore,
+    region_dir: &str,
+    metadata: RegionMetadataRef,
+    source: FlatSource,
+    use_file_sequence: bool,
+    row_observer: Option<&mut dyn SamplesRowObserver>,
+    cache: Option<NarthexSeriesCacheOptions>,
+) -> Result<NarthexPairWriteOutput> {
+    let region_id = metadata.region_id;
+    let mut output = write_pair(
+        store,
+        region_dir,
+        metadata,
+        source,
+        use_file_sequence,
+        row_observer,
+        cache,
+    )
+    .await?;
+    if output.samples.len() != 1 {
+        return crate::error::InvalidRequestSnafu {
+            region_id,
+            reason: "expected a single Narthex sample file",
+        }
+        .fail();
+    }
+    Ok(NarthexPairWriteOutput {
+        samples: output.samples.remove(0),
+        series: output.series,
+        delta: output.delta,
+    })
 }
 
 /// Writes a sample file and the series index that covers it.
@@ -543,8 +577,7 @@ pub async fn write_narthex_pair_with_cache(
     use_file_sequence: bool,
     cache: Option<NarthexSeriesCacheOptions>,
 ) -> Result<NarthexPairWriteOutput> {
-    let region_id = metadata.region_id;
-    let mut output = write_pair(
+    write_narthex_pair_with_observer_and_cache(
         store,
         region_dir,
         metadata,
@@ -553,19 +586,7 @@ pub async fn write_narthex_pair_with_cache(
         None,
         cache,
     )
-    .await?;
-    if output.samples.len() != 1 {
-        return crate::error::InvalidRequestSnafu {
-            region_id,
-            reason: "expected a single Narthex sample file",
-        }
-        .fail();
-    }
-    Ok(NarthexPairWriteOutput {
-        samples: output.samples.remove(0),
-        series: output.series,
-        delta: output.delta,
-    })
+    .await
 }
 
 /// Writes one pair with an optional caller-owned row observer and an optional cache.
