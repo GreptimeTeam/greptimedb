@@ -570,6 +570,70 @@ lazy_static! {
         "greptime_mito_narthex_out_of_order_samples_skipped_total",
         "Narthex samples skipped for timestamp or sequence order violations",
     ).unwrap();
+    /// Series rows by the decision the series index cache returned for them.
+    pub static ref NARTHEX_SERIES_CACHE_SERIES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_narthex_series_cache_series_total",
+        "Narthex series index rows by cache decision",
+        &["role", "result"],
+    ).unwrap();
+    /// Series index files by the action the cache chose for them.
+    pub static ref NARTHEX_SERIES_CACHE_FILES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_narthex_series_cache_files_total",
+        "Narthex series index files by cache action",
+        &["role", "action"],
+    ).unwrap();
+    /// Series replaced in the cache before a bucket rolled over.
+    pub static ref NARTHEX_SERIES_CACHE_EVICTIONS: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_narthex_series_cache_evictions_total",
+        "Narthex series cache slot replacements",
+        &["role", "kind"],
+    ).unwrap();
+    /// Deltas that stopped recording because the pending budget was exhausted.
+    pub static ref NARTHEX_SERIES_CACHE_DROPPED_DELTAS: IntCounter = register_int_counter!(
+        "greptime_mito_narthex_series_cache_dropped_deltas_total",
+        "Narthex series cache deltas dropped for lack of pending budget",
+    ).unwrap();
+    /// Bytes held by series cache deltas that wait for their file to be published.
+    pub static ref NARTHEX_SERIES_CACHE_PENDING_BYTES: IntGauge = register_int_gauge!(
+        "greptime_mito_narthex_series_cache_pending_bytes",
+        "Narthex series cache bytes waiting for a published file",
+    ).unwrap();
+    /// Occupied slots of the series index cache table, by whether a published row still backs them.
+    ///
+    /// A slot stays counted after its window is revoked and turns reusable only when a later row
+    /// overwrites it, so `stale` is the part of the table that is not doing any work.
+    pub static ref NARTHEX_SERIES_CACHE_SLOTS: IntGaugeVec = register_int_gauge_vec!(
+        "greptime_mito_narthex_series_cache_slots",
+        "Narthex series cache slots by state",
+        &["role", "state"],
+    ).unwrap();
+    /// Slots the series index cache table was built with.
+    pub static ref NARTHEX_SERIES_CACHE_CAPACITY_SLOTS: IntGaugeVec = register_int_gauge_vec!(
+        "greptime_mito_narthex_series_cache_capacity_slots",
+        "Narthex series cache slots in the table",
+        &["role"],
+    ).unwrap();
+    /// Regions and windows the series index cache currently holds.
+    pub static ref NARTHEX_SERIES_CACHE_OWNERS: IntGaugeVec = register_int_gauge_vec!(
+        "greptime_mito_narthex_series_cache_owners",
+        "Narthex series cache region owners",
+        &["role"],
+    ).unwrap();
+    /// Windows of those owners, at most two per owner.
+    pub static ref NARTHEX_SERIES_CACHE_SCOPES: IntGaugeVec = register_int_gauge_vec!(
+        "greptime_mito_narthex_series_cache_scopes",
+        "Narthex series cache windows",
+        &["role"],
+    ).unwrap();
+    /// Flushes the series index cache stayed out of, by the gate that rejected them.
+    ///
+    /// Counted once per flush task, not once per file: it answers "how much of the write traffic
+    /// never reaches the cache", which the per-file counters cannot.
+    pub static ref NARTHEX_SERIES_CACHE_GATE_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_narthex_series_cache_gate_total",
+        "Narthex flushes that bypass the series index cache by gate",
+        &["role", "reason"],
+    ).unwrap();
     /// Timer of index creation.
     pub static ref INDEX_CREATE_ELAPSED: HistogramVec = register_histogram_vec!(
         "greptime_index_create_elapsed",

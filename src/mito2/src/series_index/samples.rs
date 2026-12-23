@@ -45,8 +45,7 @@ use crate::error::Result;
 use crate::region::WriteGuardToken;
 use crate::series_index::columnar::{invalid, require, unsupported};
 use crate::series_index::{MetricSeriesId, TABLE_ID_COLUMN, TSID_COLUMN};
-use crate::sst::file::FileMeta;
-use crate::sst::file::NarthexSamplePartMeta;
+use crate::sst::file::{FileMeta, NarthexSamplePartMeta};
 use crate::sst::index::IndexOutput;
 
 /// Reject unsupported narthex schemas before accepting mutations that cannot flush.
@@ -330,7 +329,7 @@ impl From<&MemorySamplePart> for NarthexSamplePartMeta {
 }
 
 #[derive(Debug)]
-struct MemoryArtifact {
+pub(crate) struct MemoryArtifact {
     file_id: FileId,
     /// Artifacts one attempt produced for this encoded part, reused by a retry.
     flush_outputs: Mutex<Option<NarthexFlushOutputs>>,
@@ -351,6 +350,35 @@ struct MemoryArtifact {
 pub(crate) struct NarthexFlushOutputs {
     pub(crate) series_index: Option<FileMeta>,
     pub(crate) samples_index: Option<IndexOutput>,
+    /// Rows the attempt wrote into the series index, committed once the edit is applied.
+    ///
+    /// A retry reuses an index an earlier attempt may already have published, so it also has to
+    /// carry the rows that edit still has to install in the cache.
+    pub(crate) delta: Option<Arc<crate::series_index::cache::WrittenSeriesDelta>>,
+}
+
+/// Clears the reuse record of one encoded part from outside the write path.
+///
+/// A retry may reuse the artifacts an earlier attempt produced, so the record outlives the
+/// attempt that created it. Whoever deletes those files, or publishes the edit that references
+/// them, drops the record through this handle: a record that outlives its files would let a
+/// later retry publish a missing object.
+#[derive(Debug, Clone)]
+pub(crate) struct NarthexFlushOutputsHandle(Arc<MemoryArtifact>);
+
+impl NarthexFlushOutputsHandle {
+    pub(crate) fn new(artifact: Arc<MemoryArtifact>) -> Self {
+        Self(artifact)
+    }
+
+    /// Drops the record, releasing the rows it keeps and any reservation they still hold.
+    pub(crate) fn clear(&self) {
+        *self
+            .0
+            .flush_outputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
 }
 
 impl Manifest {
