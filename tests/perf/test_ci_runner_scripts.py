@@ -493,6 +493,23 @@ class AwsTeardownTest(unittest.TestCase):
             self.assertEqual(teardown.teardown(Mock(), "owner/repo", "token", run_id="123-2"), 1)
             self.assertEqual([c.args[1] for c in delete.call_args_list], ["i-a", "i-b"])
 
+class AgentFixtureWorkflowTest(unittest.TestCase):
+    def test_agent_fixture_admission_before_provisioning(self):
+        workflow = (SCRIPTS.parent / 'workflows/agent-observability.yml').read_text()
+        validation = workflow.split('  provision:', 1)[0]
+        step = validation.split('- name: Validate five-target fixture inputs', 1)[1].split('- name:', 1)[0]
+        self.assertIn('if: inputs.compare_five_fixtures', step)
+        command = textwrap.dedent(step.split('run: |', 1)[1])
+        valid = dict(PROFILE='S', GREPTIMEDB_STORAGE='file', COMPARE_GREPTIMEDB='false',
+                     RUN_GREPTIMEDB='true', CLICKHOUSE='true', VICTORIALOGS='true')
+        for change in ({}, {'PROFILE': 'M'}, {'GREPTIMEDB_STORAGE': 'both'}, {'COMPARE_GREPTIMEDB': 'true'},
+                       {'RUN_GREPTIMEDB': 'false'}, {'CLICKHOUSE': 'false'}, {'VICTORIALOGS': 'false'}):
+            with self.subTest(change=change):
+                result = subprocess.run(['bash', '-eu', '-c', command], env={**valid, **change},
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, int(bool(change)), result.stderr)
+
+
 class BenchmarkImagePullTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
