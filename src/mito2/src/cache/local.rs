@@ -507,7 +507,7 @@ pub struct LocalFileWriter {
     /// An append whose caller stopped waiting. The task always hands the stage back.
     pending: Option<oneshot::Receiver<(StagedFile, Option<LocalFileError>)>>,
     /// Frees the name when the writer is done with it.
-    slot: Option<WriteSlot>,
+    slot: Option<WriteGuard>,
     /// A failed or abandoned append left the staged file in an unknown state.
     poisoned: bool,
 }
@@ -967,19 +967,19 @@ impl Clone for LeasePin {
 }
 
 /// Reserves one name for a writer and frees it however the writer ends.
-pub(crate) struct WriteSlot {
+pub(crate) struct WriteGuard {
     ledger: Arc<LocalLedger>,
     key: IndexKey,
 }
 
 /// Reserves one name for an invalidation, so no writer takes it before the file is gone.
-pub(crate) struct UnlinkClaim {
+pub(crate) struct UnlinkGuard {
     ledger: Arc<LocalLedger>,
     key: IndexKey,
 }
 
 /// Reserves one name while its descriptor is opened and bound to a generation.
-pub(crate) struct OpenClaim {
+pub(crate) struct OpenGuard {
     ledger: Arc<LocalLedger>,
     key: IndexKey,
 }
@@ -999,7 +999,7 @@ impl LocalLedger {
 
     /// Claims `key` for one writer, or returns `None` if a file, an invalidation or another
     /// writer holds it.
-    pub(crate) fn begin_write(self: &Arc<Self>, key: IndexKey) -> Option<WriteSlot> {
+    pub(crate) fn begin_write(self: &Arc<Self>, key: IndexKey) -> Option<WriteGuard> {
         let mut state = lock(&self.state);
         if state.leases.contains_key(&key) || state.reserved.contains_key(&key) {
             return None;
@@ -1008,7 +1008,7 @@ impl LocalLedger {
             return None;
         }
         drop(state);
-        Some(WriteSlot {
+        Some(WriteGuard {
             ledger: self.clone(),
             key,
         })
@@ -1026,7 +1026,7 @@ impl LocalLedger {
         self: &Arc<Self>,
         key: IndexKey,
         generation: u64,
-    ) -> Option<UnlinkClaim> {
+    ) -> Option<UnlinkGuard> {
         let mut state = lock(&self.state);
         if !state
             .leases
@@ -1037,16 +1037,16 @@ impl LocalLedger {
         }
         *state.reserved.entry(key).or_default() += 1;
         drop(state);
-        Some(UnlinkClaim {
+        Some(UnlinkGuard {
             ledger: self.clone(),
             key,
         })
     }
 
     /// Reserves `key` until the descriptor of its generation is open.
-    pub(crate) fn begin_open(self: &Arc<Self>, key: IndexKey) -> OpenClaim {
+    pub(crate) fn begin_open(self: &Arc<Self>, key: IndexKey) -> OpenGuard {
         *lock(&self.state).reserved.entry(key).or_default() += 1;
-        OpenClaim {
+        OpenGuard {
             ledger: self.clone(),
             key,
         }
@@ -1297,19 +1297,19 @@ impl Drop for LeasePin {
     }
 }
 
-impl Drop for WriteSlot {
+impl Drop for WriteGuard {
     fn drop(&mut self) {
         self.ledger.end_write(self.key);
     }
 }
 
-impl Drop for UnlinkClaim {
+impl Drop for UnlinkGuard {
     fn drop(&mut self) {
         self.ledger.release_reservation(self.key);
     }
 }
 
-impl Drop for OpenClaim {
+impl Drop for OpenGuard {
     fn drop(&mut self) {
         self.ledger.release_reservation(self.key);
     }
