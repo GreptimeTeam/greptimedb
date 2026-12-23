@@ -2749,6 +2749,66 @@ mod tests {
         engine.stop().await.unwrap();
     }
 
+    /// A remote-capable attempt must not reserve the worker's only local slot, even
+    /// while that slot is busy.
+    #[tokio::test]
+    async fn test_remote_capable_attempt_does_not_reserve_the_local_slot() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let plugins = remote_plugins(Arc::new(RejectingMerger {
+            kind: SubmissionFailure::Unknown,
+            calls: calls.clone(),
+        }));
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine_with_plugins(
+                MitoConfig {
+                    experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                    schedule_compaction_after_edit: false,
+                    ..Default::default()
+                },
+                plugins.clone(),
+            )
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        create_series_region(&engine, region_id, Some(true)).await;
+        let region = engine.get_region(region_id).unwrap();
+        seed_series_indexes(&region, region_id, (0..MERGE_FAN_IN).map(|_| (0, 0, 1024))).await;
+        let regions = Arc::new(RegionMap::default());
+        regions.insert_region(region.clone());
+        let resources = SeriesTaskResources {
+            worker_id: 0,
+            write_cache: None,
+            regions,
+            schema_metadata_manager: env.get_schema_metadata_manager(),
+            state: Arc::new(SeriesIndexTaskState::new(0, 8).0),
+            plugins,
+            unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
+            local_semaphore: Arc::new(Semaphore::new(1)),
+            periodic_maintenance_runs: AtomicUsize::new(0),
+        };
+
+        let selected = select_merge(&region, MaintenanceTrigger::Periodic, None)
+            .unwrap()
+            .unwrap();
+        assert!(
+            selected.remote_eligible,
+            "the seeded region is remote eligible"
+        );
+        let busy = resources
+            .local_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        assert!(
+            !is_local_execution(&resources, &selected),
+            "a remote-capable attempt must not wait for the busy local slot"
+        );
+        drop(busy);
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 0);
+        engine.stop().await.unwrap();
+    }
+
     #[tokio::test]
     async fn test_manual_wake_keeps_background_trigger() {
         let mut env = TestEnv::new().await;
