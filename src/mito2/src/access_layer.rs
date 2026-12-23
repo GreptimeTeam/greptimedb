@@ -913,6 +913,12 @@ impl TempFileCleaner {
 }
 
 pub(crate) async fn new_fs_cache_store(root: &str) -> Result<ObjectStore> {
+    clean_fs_cache_dirs(root).await?;
+    build_fs_cache_store(root)
+}
+
+/// Removes the staging areas a previous process may have left below a local cache root.
+pub(crate) async fn clean_fs_cache_dirs(root: &str) -> Result<()> {
     // Preserve native filesystem prefixes such as Windows UNC shares.
     let atomic_write_dir = Path::new(root).join(ATOMIC_WRITE_DIR);
     clean_dir(&atomic_write_dir.to_string_lossy()).await?;
@@ -925,7 +931,15 @@ pub(crate) async fn new_fs_cache_store(root: &str) -> Result<ObjectStore> {
     // Compatible code. Remove this after a major release.
     let old_atomic_temp_dir = join_dir(root, OLD_ATOMIC_WRITE_DIR);
     clean_dir(&old_atomic_temp_dir).await?;
+    Ok(())
+}
 
+/// Builds the local store for a cache root.
+///
+/// OpenDAL reads the root and creates `atomic_write_dir` synchronously, so a caller on an async
+/// task must run this on a blocking worker.
+pub(crate) fn build_fs_cache_store(root: &str) -> Result<ObjectStore> {
+    let atomic_write_dir = Path::new(root).join(ATOMIC_WRITE_DIR);
     let builder = Fs::default()
         .root(root)
         .atomic_write_dir(&atomic_write_dir.to_string_lossy());

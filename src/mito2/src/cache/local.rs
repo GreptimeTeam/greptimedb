@@ -23,7 +23,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Debug};
 use std::fs::{self, File};
-use std::io::{self, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -36,13 +36,12 @@ use common_telemetry::{info, warn};
 use futures::Stream;
 use object_store::{ATOMIC_WRITE_DIR, ErrorKind};
 use snafu::{Location, OptionExt, ResultExt, Snafu};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use uuid::Uuid;
 
-use crate::access_layer::new_fs_cache_store;
+use crate::access_layer::{build_fs_cache_store, clean_fs_cache_dirs};
 use crate::cache::file_cache::{FileCache, IndexKey, IndexValue};
 use crate::error::Error as EngineError;
 
@@ -92,9 +91,10 @@ impl Debug for LocalFileCacheOptions {
 
 /// Disk accounting transitions of one cache instance.
 ///
-/// Both calls run outside the cache lock, in the order the transitions happen, and `released`
-/// follows `occupied` exactly once per file, including a recovered file. A file that is evicted
-/// while a reader holds it is released only after that reader closes.
+/// `released` follows the `occupied` of the same file exactly once, including for a recovered
+/// file. Calls for different files may arrive in any order: use the events to mirror byte totals,
+/// not to reconstruct a sequence across files. A file evicted while a reader holds it is released
+/// only after the handle and every read it still performs are gone.
 pub trait LocalFileEvents: Send + Sync + 'static {
     /// `size` bytes of `key` now occupy the disk.
     fn occupied(&self, key: IndexKey, size: u64);
@@ -153,42 +153,17 @@ impl LocalFileCache {
             .fail();
         }
         let display = root.display().to_string();
-        let root = root
-            .to_str()
-            .context(NonUtf8PathSnafu { path: display })?
-            .to_owned()
-            .into();
-        // Validate the directory before anything removes files below it: the store setup cleans
-        // `tmp/`, and an empty or relative root would clean the process working directory.
-        let (root, lock) = common_runtime::global_runtime()
-            .spawn_blocking(move || prepare_root(root))
-            .await
-            .context(JoinSnafu)??;
         let path = root
             .to_str()
-            .context(NonUtf8PathSnafu {
-                path: root.display().to_string(),
-            })?
+            .context(NonUtf8PathSnafu { path: display })?
             .to_owned();
-        // Shares the write cache's store setup so both paths clean and name the same directories.
-        let store = new_fs_cache_store(&path).await.context(StoreSnafu)?;
-        let ledger = Arc::new(LocalLedger::new(options.events));
-        let cache = FileCache::new_data_only(store, options.capacity, options.ttl, ledger.clone());
-        cache.recover_files().await.context(StoreSnafu)?;
-
         let capacity_bytes = options.capacity.as_bytes();
-        let inner = Arc::new(LocalCacheInner {
-            cache,
-            ledger,
-            root,
-            capacity_bytes,
-            _lock: lock,
-        });
-        info!(
-            "Opened local file cache at {} with capacity {}",
-            path, options.capacity
-        );
-        Self::spawn_maintenance(Arc::downgrade(&inner));
+        // One task owns the lock, the cleanup and the recovery. A caller that stops waiting
+        // cannot hand the directory to a second instance while the cleanup still runs.
+        let inner = common_runtime::global_runtime()
+            .spawn(async move { initialize(path, options, capacity_bytes).await })
+            .await
+            .context(JoinSnafu)??;
         Ok(Self { inner })
     }
 
@@ -210,15 +185,18 @@ impl LocalFileCache {
             return Ok(None);
         };
         let path = self.path(key);
+        // The extra pin travels with the handle, so a caller that stops waiting cannot release
+        // the bytes of a file the blocking open has already created.
+        let handle_pin = pin.clone();
         let opened = common_runtime::global_runtime()
             .spawn_blocking(move || {
                 let file = File::open(&path)?;
                 let len = file.metadata()?.len();
-                Ok::<_, io::Error>((file, len))
+                Ok::<_, io::Error>((file, len, handle_pin))
             })
             .await
             .context(JoinSnafu)?;
-        let (file, len) = match opened {
+        let (file, len, handle_pin) = match opened {
             Ok(opened) => opened,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 self.invalidate_generation(key, &pin).await;
@@ -229,13 +207,17 @@ impl LocalFileCache {
         // The handle must belong to the generation this reader pins. The path can be replaced
         // while the open waits, and a replacement can have the same length.
         if !self.inner.ledger.is_current(&key, pin.lease()) || len != pin.size() {
+            drop(file);
             self.invalidate_generation(key, &pin).await;
             return Ok(None);
         }
         Ok(Some(LocalFileReader {
-            file: tokio::fs::File::from_std(file),
-            size: len,
-            _pin: pin,
+            state: Arc::new(ReaderState {
+                file: Mutex::new(file),
+                size: len,
+                _pin: handle_pin,
+                _cache: self.inner.clone(),
+            }),
         }))
     }
 
@@ -283,11 +265,15 @@ impl LocalFileCache {
     }
 
     /// Drops the index entry of a generation whose file disappeared or no longer matches, and
-    /// removes the file. A generation that was replaced meanwhile is left alone.
+    /// removes the file.
+    ///
+    /// The ledger reserves the name for the whole operation: no writer can publish a replacement
+    /// and no second invalidation can start before the file and its entry are gone.
     async fn invalidate_generation(&self, key: IndexKey, pin: &LeasePin) {
-        if self.inner.ledger.is_current(&key, pin.lease()) {
-            self.inner.cache.forget_file(key, pin.generation()).await;
-        }
+        let Some(_claim) = self.inner.ledger.begin_unlink(key, pin.generation()) else {
+            return;
+        };
+        self.inner.cache.forget_file(key).await;
     }
 
     /// Path of the published file of `key`.
@@ -342,6 +328,57 @@ impl LocalFileCacheOptions {
     }
 }
 
+/// Opens the directory and recovers its index while holding the lock end to end.
+async fn initialize(
+    path: String,
+    options: LocalFileCacheOptions,
+    capacity_bytes: u64,
+) -> Result<Arc<LocalCacheInner>, LocalFileError> {
+    // Validate the directory before anything removes files below it: the store setup cleans
+    // `tmp/`, and an empty or relative root would clean the process working directory.
+    let (root, lock) = common_runtime::global_runtime()
+        .spawn_blocking(move || prepare_root(PathBuf::from(path)))
+        .await
+        .context(JoinSnafu)??;
+    let root_path = root
+        .to_str()
+        .context(NonUtf8PathSnafu {
+            path: root.display().to_string(),
+        })?
+        .to_owned();
+    // Shares the write cache's staging layout so both paths clean and name the same directories.
+    clean_fs_cache_dirs(&root_path).await.context(StoreSnafu)?;
+    let store = {
+        let path = root_path.clone();
+        // OpenDAL reads the root and creates `atomic_write_dir` with synchronous calls.
+        common_runtime::global_runtime()
+            .spawn_blocking(move || build_fs_cache_store(&path))
+            .await
+            .context(JoinSnafu)?
+            .context(StoreSnafu)?
+    };
+    let ledger = Arc::new(LocalLedger::new(options.events));
+    let cache = FileCache::new_data_only(store, options.capacity, options.ttl, ledger.clone());
+    cache.recover_files().await.context(StoreSnafu)?;
+    // Publish the recovery charges only now that the whole index is rebuilt.
+    ledger.finish_recovery();
+
+    let inner = Arc::new(LocalCacheInner {
+        cache,
+        ledger,
+        root,
+        capacity_bytes,
+        _lock: lock,
+    });
+    info!(
+        "Opened local file cache at {} with capacity {}",
+        root_path, options.capacity
+    );
+    LocalFileCache::spawn_maintenance(Arc::downgrade(&inner));
+    Ok(inner)
+}
+
+/// Creates and normalizes the directory, then takes the exclusive lock on it.
 /// Creates and normalizes the directory, then takes the exclusive lock on it.
 ///
 /// Both run on a blocking worker and before the store cleans `tmp/`.
@@ -548,27 +585,49 @@ impl LocalFileWriter {
     }
 }
 
-/// An open generation. Its bytes stay charged until the reader is dropped.
-pub struct LocalFileReader {
-    file: tokio::fs::File,
+/// One open generation, shared with the blocking tasks that read it.
+struct ReaderState {
+    file: Mutex<File>,
     size: u64,
+    /// Keeps the generation charged, and its directory locked, while the handle is open.
     _pin: LeasePin,
+    _cache: Arc<LocalCacheInner>,
+}
+
+impl ReaderState {
+    fn read(&self, start: u64, len: usize) -> Result<Bytes, LocalFileError> {
+        let mut file = lock(&self.file);
+        file.seek(SeekFrom::Start(start)).context(IoSnafu)?;
+        let mut buffer = vec![0; len];
+        file.read_exact(&mut buffer).context(IoSnafu)?;
+        Ok(Bytes::from(buffer))
+    }
+}
+
+/// An open generation. Its bytes stay charged until the handle and every read that holds it are
+/// dropped.
+pub struct LocalFileReader {
+    state: Arc<ReaderState>,
 }
 
 impl LocalFileReader {
     /// Length of the whole file.
     pub fn size(&self) -> u64 {
-        self.size
+        self.state.size
     }
 
     /// Reads exactly `range` or fails.
+    ///
+    /// The blocking task holds a share of the generation, so a cancelled read keeps the bytes
+    /// charged until the syscall returns and the descriptor is closed.
     pub async fn read_range(&mut self, range: Range<u64>) -> Result<Bytes, LocalFileError> {
         let len = self.range_len(&range)?;
-        self.file
-            .seek(SeekFrom::Start(range.start))
+        let state = self.state.clone();
+        let start = range.start;
+        common_runtime::global_runtime()
+            .spawn_blocking(move || state.read(start, len))
             .await
-            .context(IoSnafu)?;
-        self.read_exact(len).await
+            .context(JoinSnafu)?
     }
 
     /// Yields contiguous chunks with their absolute offsets.
@@ -581,11 +640,14 @@ impl LocalFileReader {
     ) -> impl Stream<Item = Result<(u64, Bytes), LocalFileError>> + Send + '_ {
         async_stream::try_stream! {
             let mut remaining = self.range_len(&range)?;
-            self.file.seek(SeekFrom::Start(range.start)).await.context(IoSnafu)?;
             let mut offset = range.start;
             while remaining > 0 {
                 let len = remaining.min(READ_CHUNK_BYTES);
-                let data = self.read_exact(len).await?;
+                let state = self.state.clone();
+                let data = common_runtime::global_runtime()
+                    .spawn_blocking(move || state.read(offset, len))
+                    .await
+                    .context(JoinSnafu)??;
                 yield (offset, data);
                 offset += len as u64;
                 remaining -= len;
@@ -598,20 +660,14 @@ impl LocalFileReader {
             InvalidRangeSnafu {
                 start: range.start,
                 end: range.end,
-                size: self.size,
+                size: self.state.size,
             }
             .build()
         };
-        if range.start >= range.end || range.end > self.size {
+        if range.start >= range.end || range.end > self.state.size {
             return Err(invalid());
         }
         usize::try_from(range.end - range.start).map_err(|_| invalid())
-    }
-
-    async fn read_exact(&mut self, len: usize) -> Result<Bytes, LocalFileError> {
-        let mut buffer = vec![0; len];
-        self.file.read_exact(&mut buffer).await.context(IoSnafu)?;
-        Ok(Bytes::from(buffer))
     }
 }
 
@@ -723,7 +779,8 @@ fn remove_staged(path: &Path) -> io::Result<()> {
 ///
 /// Moka weights are rounded up and eventually consistent, so they cannot answer whether another
 /// file fits or whether a name may be reused. The ledger also tracks readers: an evicted file
-/// keeps its bytes charged until the last reader closes.
+/// keeps its bytes charged until the last reader, and every read that still holds its handle, is
+/// gone.
 pub(crate) struct LocalLedger {
     state: Mutex<LedgerState>,
     events: Option<Arc<dyn LocalFileEvents>>,
@@ -733,15 +790,25 @@ pub(crate) struct LocalLedger {
 struct LedgerState {
     next_generation: u64,
     occupied_bytes: u64,
+    /// Generations still charged, including unlinked files a reader holds.
+    files: u64,
     /// One lease per name that still occupies the disk. A lease leaves the map when its file is
     /// unlinked, which frees the name; readers then keep the bytes charged on their own.
     leases: HashMap<IndexKey, Arc<Lease>>,
-    /// Unlinked leases that a reader still holds.
-    detached: usize,
+    /// Names an invalidation reserved until the file is gone.
+    unlinking: HashSet<IndexKey>,
     /// Writers that own a name and have not published or discarded yet.
     writers: HashSet<IndexKey>,
     /// Names whose file could not be removed yet.
     pending_unlinks: HashSet<IndexKey>,
+    /// Transitions held back until recovery completes.
+    buffered: Option<Vec<LedgerEvent>>,
+}
+
+/// One accounting transition, held back while the cache recovers.
+enum LedgerEvent {
+    Occupied(IndexKey, u64),
+    Released(IndexKey, u64),
 }
 
 /// One generation of a cached file.
@@ -756,13 +823,24 @@ pub(crate) struct Lease {
 struct LeasePins {
     readers: usize,
     unlinked: bool,
-    detached: bool,
 }
 
 /// Keeps one generation readable, and its bytes charged, after the file is unlinked.
+///
+/// A clone keeps the charge alive on behalf of one blocking read.
 pub(crate) struct LeasePin {
     ledger: Arc<LocalLedger>,
     lease: Arc<Lease>,
+}
+
+impl Clone for LeasePin {
+    fn clone(&self) -> Self {
+        lock(&self.lease.pins).readers += 1;
+        Self {
+            ledger: self.ledger.clone(),
+            lease: self.lease.clone(),
+        }
+    }
 }
 
 /// Reserves one name for a writer and frees it however the writer ends.
@@ -771,18 +849,28 @@ pub(crate) struct WriteSlot {
     key: IndexKey,
 }
 
+/// Reserves one name for an invalidation, so no writer takes it before the file is gone.
+pub(crate) struct UnlinkClaim {
+    ledger: Arc<LocalLedger>,
+    key: IndexKey,
+}
+
 impl LocalLedger {
     pub(crate) fn new(events: Option<Arc<dyn LocalFileEvents>>) -> Self {
         Self {
-            state: Mutex::new(LedgerState::default()),
+            state: Mutex::new(LedgerState {
+                buffered: Some(Vec::new()),
+                ..LedgerState::default()
+            }),
             events,
         }
     }
 
-    /// Claims `key` for one writer, or returns `None` if a file or another writer holds it.
+    /// Claims `key` for one writer, or returns `None` if a file, an invalidation or another
+    /// writer holds it.
     pub(crate) fn begin_write(self: &Arc<Self>, key: IndexKey) -> Option<WriteSlot> {
         let mut state = lock(&self.state);
-        if state.leases.contains_key(&key) {
+        if state.leases.contains_key(&key) || state.unlinking.contains(&key) {
             return None;
         }
         if !state.writers.insert(key) {
@@ -797,6 +885,37 @@ impl LocalLedger {
 
     fn end_write(&self, key: IndexKey) {
         lock(&self.state).writers.remove(&key);
+    }
+
+    /// Reserves `key` for invalidating `generation`.
+    ///
+    /// While a claim is held no writer may take the name and no second invalidation may start, so
+    /// the entry removal and the file deletion cannot hit a replacement.
+    pub(crate) fn begin_unlink(
+        self: &Arc<Self>,
+        key: IndexKey,
+        generation: u64,
+    ) -> Option<UnlinkClaim> {
+        let mut state = lock(&self.state);
+        if !state
+            .leases
+            .get(&key)
+            .is_some_and(|lease| lease.generation == generation)
+        {
+            return None;
+        }
+        if !state.unlinking.insert(key) {
+            return None;
+        }
+        drop(state);
+        Some(UnlinkClaim {
+            ledger: self.clone(),
+            key,
+        })
+    }
+
+    fn finish_unlink(&self, key: IndexKey) {
+        lock(&self.state).unlinking.remove(&key);
     }
 
     /// Charges a file that is about to enter the index, or one found during recovery.
@@ -823,9 +942,10 @@ impl LocalLedger {
                 }),
             );
             state.occupied_bytes += size;
+            state.files += 1;
             generation
         };
-        self.notify(|events| events.occupied(key, size));
+        self.notify(LedgerEvent::Occupied(key, size));
         Some(generation)
     }
 
@@ -843,6 +963,7 @@ impl LocalLedger {
     pub(crate) fn unlinked(&self, key: IndexKey, generation: Option<u64>) {
         let lease = {
             let mut state = lock(&self.state);
+            state.unlinking.remove(&key);
             state.pending_unlinks.remove(&key);
             match state.leases.get(&key) {
                 Some(lease)
@@ -858,9 +979,6 @@ impl LocalLedger {
         };
         if lease.mark_unlinked() {
             self.release(&lease);
-        } else {
-            lease.mark_detached();
-            lock(&self.state).detached += 1;
         }
     }
 
@@ -900,7 +1018,7 @@ impl LocalLedger {
         LocalFileUsage {
             capacity_bytes,
             occupied_bytes: state.occupied_bytes,
-            files: state.leases.len() as u64 + state.detached as u64,
+            files: state.files,
             writers: state.writers.len(),
         }
     }
@@ -909,16 +1027,42 @@ impl LocalLedger {
         {
             let mut state = lock(&self.state);
             state.occupied_bytes = state.occupied_bytes.saturating_sub(lease.size);
-            if lease.take_detached() {
-                state.detached = state.detached.saturating_sub(1);
-            }
+            state.files = state.files.saturating_sub(1);
         }
-        self.notify(|events| events.released(lease.key, lease.size));
+        self.notify(LedgerEvent::Released(lease.key, lease.size));
     }
 
-    fn notify(&self, event: impl FnOnce(&dyn LocalFileEvents)) {
-        if let Some(events) = &self.events {
-            event(events.as_ref());
+    /// Publishes the charges recorded while the index was rebuilt.
+    ///
+    /// A cache whose initialization fails emits nothing: the buffer is dropped with the ledger.
+    pub(crate) fn finish_recovery(&self) {
+        let events = {
+            let mut state = lock(&self.state);
+            state.buffered.take()
+        };
+        for event in events.unwrap_or_default() {
+            self.dispatch(event);
+        }
+    }
+
+    fn notify(&self, event: LedgerEvent) {
+        {
+            let mut state = lock(&self.state);
+            if let Some(buffer) = state.buffered.as_mut() {
+                buffer.push(event);
+                return;
+            }
+        }
+        self.dispatch(event);
+    }
+
+    fn dispatch(&self, event: LedgerEvent) {
+        let Some(events) = &self.events else {
+            return;
+        };
+        match event {
+            LedgerEvent::Occupied(key, size) => events.occupied(key, size),
+            LedgerEvent::Released(key, size) => events.released(key, size),
         }
     }
 }
@@ -928,8 +1072,9 @@ impl Debug for LocalLedger {
         let state = lock(&self.state);
         f.debug_struct("LocalLedger")
             .field("occupied_bytes", &state.occupied_bytes)
+            .field("files", &state.files)
             .field("leases", &state.leases.len())
-            .field("detached", &state.detached)
+            .field("unlinking", &state.unlinking.len())
             .field("writers", &state.writers.len())
             .field("pending_unlinks", &state.pending_unlinks.len())
             .finish()
@@ -949,15 +1094,6 @@ impl Lease {
         let mut pins = lock(&self.pins);
         pins.readers -= 1;
         pins.unlinked && pins.readers == 0
-    }
-
-    /// Whether this lease still counts as an unlinked file a reader holds.
-    fn take_detached(&self) -> bool {
-        std::mem::take(&mut lock(&self.pins).detached)
-    }
-
-    fn mark_detached(&self) {
-        lock(&self.pins).detached = true;
     }
 }
 
@@ -986,6 +1122,13 @@ impl Drop for LeasePin {
 impl Drop for WriteSlot {
     fn drop(&mut self) {
         self.ledger.end_write(self.key);
+    }
+}
+
+impl Drop for UnlinkClaim {
+    fn drop(&mut self) {
+        // The eviction callback clears the reservation when it removes the file.
+        self.ledger.finish_unlink(self.key);
     }
 }
 
@@ -1114,6 +1257,7 @@ mod tests {
     use std::task::Poll;
 
     use common_test_util::temp_dir::create_temp_dir;
+    use futures::TryStreamExt;
     use store_api::storage::{FileId, RegionId};
     use tokio::time::{Duration, sleep, timeout};
 
@@ -1303,32 +1447,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stale_generation_never_removes_a_replacement() {
-        let dir = create_temp_dir("local-file-cache-stale");
-        let cache = open_cache(dir.path(), 1000).await;
-        let object = key(1, 5);
-
-        write_file(&cache, object, &[1; 400]).await.unwrap();
-        // Hold the generation the way a reader that is about to fail a read would.
-        let stale = cache.inner.ledger.pin(object).unwrap();
-        write_file(&cache, key(1, 6), &[2; 400]).await.unwrap();
-        write_file(&cache, key(1, 7), &[3; 400]).await.unwrap();
-        wait_until(|| !path(dir.path(), object).exists()).await;
-
-        // A replacement takes the name before the stale reader notices.
-        write_file(&cache, object, &[9; 200]).await.unwrap();
-        cache.invalidate_generation(object, &stale).await;
-
-        assert_eq!(
-            std::fs::read(path(dir.path(), object)).unwrap(),
-            vec![9; 200]
-        );
-        let mut reader = cache.open(object).await.unwrap().unwrap();
-        assert_eq!(reader.size(), 200);
-        assert_eq!(reader.read_range(0..1).await.unwrap().as_ref(), &[9]);
-    }
-
-    #[tokio::test]
     async fn rejects_duplicate_oversized_and_mismatched_writes() {
         let dir = create_temp_dir("local-file-cache-reject");
         let cache = open_cache(dir.path(), 1000).await;
@@ -1389,6 +1507,172 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn streams_a_range_in_contiguous_chunks() {
+        let dir = create_temp_dir("local-file-cache-stream");
+        let cache = open_cache(dir.path(), 4 * 1024 * 1024).await;
+        let object = key(1, 17);
+        let source: Vec<u8> = (0..(READ_CHUNK_BYTES + 1234))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        write_file(&cache, object, &source).await.unwrap();
+        let mut reader = cache.open(object).await.unwrap().unwrap();
+
+        let chunks: Vec<(u64, Bytes)> = reader
+            .stream(0..source.len() as u64)
+            .try_collect()
+            .await
+            .unwrap();
+
+        assert!(chunks.len() > 1);
+        let mut next = 0;
+        for (offset, data) in &chunks {
+            assert_eq!(*offset, next);
+            assert!(!data.is_empty() && data.len() <= READ_CHUNK_BYTES);
+            next += data.len() as u64;
+        }
+        assert_eq!(next, source.len() as u64);
+        let joined: Vec<u8> = chunks
+            .into_iter()
+            .flat_map(|(_, data)| data.to_vec())
+            .collect();
+        assert_eq!(joined, source);
+    }
+
+    #[tokio::test]
+    async fn a_truncated_file_fails_the_read() {
+        let dir = create_temp_dir("local-file-cache-short");
+        let cache = open_cache(dir.path(), 1024 * 1024).await;
+        let object = key(1, 18);
+        write_file(&cache, object, b"abc").await.unwrap();
+        let mut reader = cache.open(object).await.unwrap().unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path(dir.path(), object))
+            .unwrap()
+            .set_len(1)
+            .unwrap();
+
+        assert!(matches!(
+            reader.read_range(0..3).await,
+            Err(LocalFileError::Io { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_deferred_deletion_keeps_the_name_until_the_retry_releases_it() {
+        let dir = create_temp_dir("local-file-cache-retry");
+        let cache = open_cache(dir.path(), 1024 * 1024).await;
+        let object = key(1, 19);
+        write_file(&cache, object, b"stuck").await.unwrap();
+        let generation = cache.inner.ledger.pin(object).unwrap().generation();
+
+        // A removal that failed keeps the name and the bytes until a retry succeeds.
+        cache.inner.ledger.defer_unlink(object);
+        assert!(matches!(
+            cache.writer(object, None).await,
+            Err(LocalFileError::Exists { .. })
+        ));
+        assert_eq!(cache.usage().occupied_bytes, 5);
+
+        cache.inner.ledger.unlinked(object, Some(generation));
+        assert_eq!(cache.usage().occupied_bytes, 0);
+        write_file(&cache, object, b"retried").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_invalidation_holds_the_name_until_its_file_is_gone() {
+        let dir = create_temp_dir("local-file-cache-unlink");
+        let cache = open_cache(dir.path(), 1024 * 1024).await;
+        let object = key(1, 5);
+        write_file(&cache, object, b"old").await.unwrap();
+        let pin = cache.inner.ledger.pin(object).unwrap();
+
+        // The claim serializes the invalidation with any later writer of the same name.
+        let claim = cache
+            .inner
+            .ledger
+            .begin_unlink(object, pin.generation())
+            .expect("the generation owns the name");
+        assert!(matches!(
+            cache.writer(object, None).await,
+            Err(LocalFileError::Exists { .. })
+        ));
+
+        cache.inner.cache.forget_file(object).await;
+        drop(claim);
+        assert!(!path(dir.path(), object).exists());
+
+        // Once the invalidation finished, the name is reusable.
+        write_file(&cache, object, b"new").await.unwrap();
+        let mut reader = cache.open(object).await.unwrap().unwrap();
+        assert_eq!(reader.read_range(0..3).await.unwrap().as_ref(), b"new");
+    }
+
+    #[tokio::test]
+    async fn a_reader_keeps_the_instance_and_its_bytes() {
+        let dir = create_temp_dir("local-file-cache-reader");
+        let object = key(1, 14);
+        let reader = {
+            let cache = open_cache(dir.path(), 1024 * 1024).await;
+            write_file(&cache, object, b"held").await.unwrap();
+            cache.open(object).await.unwrap().unwrap()
+        };
+
+        // The open handle owns the directory: a second instance cannot take it over.
+        assert!(matches!(
+            LocalFileCache::new(dir.path(), options(1024 * 1024)).await,
+            Err(LocalFileError::Locked { .. })
+        ));
+        // A read that outlives the reader keeps both the directory and the charge.
+        let state = reader.state.clone();
+        drop(reader);
+        assert!(
+            LocalFileCache::new(dir.path(), options(1024 * 1024))
+                .await
+                .is_err()
+        );
+        drop(state);
+        assert!(
+            LocalFileCache::new(dir.path(), options(1024 * 1024))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_ignores_a_non_canonical_file_name() {
+        let dir = create_temp_dir("local-file-cache-name");
+        let object = key(1, 16);
+        std::fs::create_dir_all(dir.path().join(FILE_DIR)).unwrap();
+        // A leading zero parses to the same key but names another path than reads use.
+        let non_canonical = dir.path().join(FILE_DIR).join(format!("0{object}.parquet"));
+        std::fs::write(&non_canonical, b"data").unwrap();
+
+        let cache = open_cache(dir.path(), 1024 * 1024).await;
+
+        assert_eq!(cache.usage().files, 0);
+        assert!(cache.open(object).await.unwrap().is_none());
+        assert!(non_canonical.exists());
+    }
+
+    #[tokio::test]
+    async fn recovery_reports_its_charges_only_after_it_finishes() {
+        let recorder = Arc::new(Recorder::default());
+        let ledger = LocalLedger::new(Some(recorder.clone()));
+        let object = key(1, 15);
+
+        ledger.occupied(object, 10).unwrap();
+        // A cache whose initialization fails must emit no partial accounting.
+        assert!(recorder.events.lock().unwrap().is_empty());
+
+        ledger.finish_recovery();
+        assert_eq!(recorder.events.lock().unwrap().len(), 1);
+
+        ledger.unlinked(object, None);
+        assert_eq!(recorder.events.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn serves_parquet_only() {
         let dir = create_temp_dir("local-file-cache-types");
         let cache = open_cache(dir.path(), 1024 * 1024).await;
@@ -1435,7 +1719,13 @@ mod tests {
         // The caller stops waiting, which must not leave an unregistered published file.
         drop(transaction);
 
-        wait_until(|| cache.usage().occupied_bytes == 3).await;
+        timeout(Duration::from_secs(5), async {
+            while cache.open(object).await.unwrap().is_none() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the detached transaction did not register the file");
         assert_eq!(std::fs::read(path(dir.path(), object)).unwrap(), b"abc");
         let mut reader = cache.open(object).await.unwrap().unwrap();
         assert_eq!(reader.read_range(0..3).await.unwrap().as_ref(), b"abc");

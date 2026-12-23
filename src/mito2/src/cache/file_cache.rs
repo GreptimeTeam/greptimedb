@@ -28,7 +28,6 @@ use futures::io::{AsyncRead, AsyncWrite};
 use futures::{AsyncReadExt, AsyncWriteExt, FutureExt, TryStreamExt};
 use moka::future::Cache;
 use moka::notification::RemovalCause;
-use moka::ops::compute::Op;
 use moka::policy::EvictionPolicy;
 use object_store::util::join_path;
 use object_store::{ErrorKind, ObjectStore, Reader};
@@ -209,6 +208,14 @@ impl FileCacheInner {
             };
             if self.data_only && key.file_type != FileType::Parquet {
                 warn!("Ignoring the cached file {} in a data-only cache", key);
+                continue;
+            }
+            // A non-canonical spelling names another path than the one reads and deletes use.
+            if self.data_only && entry.name() != key.to_string() {
+                warn!(
+                    "Ignoring the non-canonical cache file name {}",
+                    entry.name()
+                );
                 continue;
             }
 
@@ -619,21 +626,13 @@ impl FileCache {
         self.inner.put(key, value).await
     }
 
-    /// Drops the index entry of one generation and removes its file.
+    /// Drops the index entry of `key` and lets the eviction callback remove its file.
     ///
-    /// An entry of another generation keeps both its entry and its file, so a stale reader never
-    /// deletes a replacement. The eviction callback performs the only physical removal.
-    pub(crate) async fn forget_file(&self, key: IndexKey, generation: u64) {
-        self.inner
-            .memory_index(key.file_type)
-            .entry(key)
-            .and_compute_with(|current| async move {
-                match current {
-                    Some(entry) if entry.value().generation == Some(generation) => Op::Remove,
-                    _ => Op::Nop,
-                }
-            })
-            .await;
+    /// The caller holds the name reservation for the generation it invalidates, so the entry
+    /// present here is that generation's and no replacement can appear until the callback has
+    /// removed the file.
+    pub(crate) async fn forget_file(&self, key: IndexKey) {
+        self.inner.memory_index(key.file_type).remove(&key).await;
     }
 
     /// Returns whether this cache serves files of `file_type`.
