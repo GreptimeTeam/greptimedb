@@ -814,10 +814,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cached_ranges_are_served_and_measured_before_the_object_store() {
-        use std::sync::Arc;
+    async fn test_cached_ranges_keep_their_bytes_out_of_the_object_store() {
+        use std::sync::Mutex;
 
         use bytes::Bytes;
+        use object_store::layers::mock;
         use object_store::services::Memory;
         use store_api::storage::{FileId, RegionId};
 
@@ -826,7 +827,54 @@ mod tests {
         use crate::cache::remote_cache::{ObjectKind, RemoteObjectInfo, RemoteReadTarget};
         use crate::sst::parquet::row_group::ParquetFetchMetrics;
 
-        let store = ObjectStore::new(Memory::default()).unwrap();
+        /// Offset and size of one storage request.
+        type RequestedRange = (u64, Option<u64>);
+
+        /// Records the byte ranges the reader asks the store for.
+        struct RangeRecorder {
+            inner: mock::oio::Reader,
+            ranges: Arc<Mutex<Vec<RequestedRange>>>,
+        }
+
+        impl mock::oio::Read for RangeRecorder {
+            async fn open(
+                &self,
+                range: mock::BytesRange,
+            ) -> object_store::Result<(mock::RpRead, Box<dyn mock::oio::ReadStreamDyn>)>
+            {
+                self.ranges
+                    .lock()
+                    .unwrap()
+                    .push((range.offset(), range.size()));
+                self.inner.open(range).await
+            }
+
+            async fn read(
+                &self,
+                range: mock::BytesRange,
+            ) -> object_store::Result<(mock::RpRead, object_store::Buffer)> {
+                self.ranges
+                    .lock()
+                    .unwrap()
+                    .push((range.offset(), range.size()));
+                self.inner.read(range).await
+            }
+        }
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let layer = mock::MockLayerBuilder::default()
+            .reader_factory(Arc::new({
+                let recorded = recorded.clone();
+                move |_, _, inner| {
+                    Box::new(RangeRecorder {
+                        inner,
+                        ranges: recorded.clone(),
+                    })
+                }
+            }))
+            .build()
+            .unwrap();
+        let store = ObjectStore::new(Memory::default()).unwrap().layer(layer);
         let contents = b"abcdefghijkl";
         store
             .write("remote.parquet", contents.as_slice())
@@ -835,6 +883,7 @@ mod tests {
         let region_id = RegionId::new(1, 1);
         let id = RegionFileId::new(region_id, FileId::random());
 
+        // The cache holds the first half, so [8, 12) must reach the store.
         let memory = Arc::new(InMemoryRemoteCache::default());
         let cache: RemoteCacheRef = memory.clone();
         let object = RemoteObjectInfo {
@@ -846,7 +895,6 @@ mod tests {
             logical_region_id: Some(region_id),
             object_kind: ObjectKind::Parquet,
         };
-        // The cache holds only the first half: [8, 12) must miss.
         memory.insert(&object, Bytes::from_static(b"abcdefgh"));
         let metrics = ParquetFetchMetrics::default();
         let fetcher = SstParquetRangeFetcher::new(
@@ -861,8 +909,36 @@ mod tests {
             object: object.clone(),
         }));
 
-        // A fully cached request succeeds even with the object store object gone,
-        // so the read did not fall back.
+        // The cached range comes first, so a reader that fetched everything would
+        // show up as a request starting at 0.
+        assert_eq!(
+            fetcher
+                .fetch_bytes_with_cache(&[0..4, 8..12])
+                .await
+                .unwrap(),
+            vec![Bytes::from_static(b"abcd"), Bytes::from_static(b"ijkl")]
+        );
+        {
+            let requests = recorded.lock().unwrap().clone();
+            assert!(
+                !requests.is_empty(),
+                "the missing range must reach the object store"
+            );
+            for (offset, size) in requests {
+                assert!(offset >= 8, "a request covers the cached [0, 8): {offset}");
+                if let Some(size) = size {
+                    assert!(offset + size <= 12, "a request exceeds [8, 12)");
+                }
+            }
+            let data = metrics.data.lock().unwrap();
+            assert_eq!(data.pages_to_fetch_store, 1, "only [8, 12) goes out");
+            assert_eq!(
+                data.page_size_to_fetch_store, 4,
+                "the accounting covers the merged fetch, not the request"
+            );
+        }
+
+        // With the object gone, a request the cache can answer still succeeds.
         store.delete("remote.parquet").await.unwrap();
         assert_eq!(
             fetcher
@@ -870,114 +946,6 @@ mod tests {
                 .await
                 .unwrap(),
             vec![Bytes::from_static(b"abcd")]
-        );
-        assert_eq!(
-            metrics.data.lock().unwrap().pages_to_fetch_store,
-            0,
-            "a cached range must not reach the object store"
-        );
-
-        // Reassembly keeps request order across a hit and a miss, and only the
-        // missing range is fetched.
-        store
-            .write("remote.parquet", contents.as_slice())
-            .await
-            .unwrap();
-        assert_eq!(
-            fetcher
-                .fetch_bytes_with_cache(&[8..12, 0..4])
-                .await
-                .unwrap(),
-            vec![Bytes::from_static(b"ijkl"), Bytes::from_static(b"abcd")]
-        );
-        {
-            let data = metrics.data.lock().unwrap();
-            assert_eq!(data.pages_to_fetch_store, 1, "only [0, 4) goes out");
-            assert_eq!(
-                data.page_size_to_fetch_store, 4,
-                "the accounting covers the merged fetch, not the request"
-            );
-        }
-
-        // The missed range is what reaches the object store: with the object
-        // gone, only a request containing it fails.
-        store.delete("remote.parquet").await.unwrap();
-        assert!(
-            fetcher
-                .fetch_bytes_with_cache(&[0..4, 8..12])
-                .await
-                .is_err(),
-            "an uncached range must be fetched from the object store"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_two_observing_regions_share_one_physical_object() {
-        use common_time::Timestamp;
-        use object_store::services::Memory;
-        use store_api::storage::{FileId, RegionId};
-
-        use crate::cache::remote_cache::RemoteCacheRef;
-        use crate::cache::remote_cache::test_util::InMemoryRemoteCache;
-        use crate::cache::remote_cache::{ObjectKind, RemoteObjectInfo, RemoteReadTarget};
-
-        // A physical SST is read by several logical regions after a split or
-        // merge. Routing inputs come from the object, not from the observer.
-        let store = ObjectStore::new(Memory::default()).unwrap();
-        store
-            .write("remote.parquet", b"abcdefgh".as_slice())
-            .await
-            .unwrap();
-        let physical_owner = RegionId::new(1024, 1);
-        let observer_a = RegionId::new(1024, 2);
-        let observer_b = RegionId::new(1024, 3);
-        let path = "remote.parquet".to_string();
-        let identity = |observer: RegionId| {
-            RemoteObjectInfo::parquet(
-                Some("S3"),
-                path.clone(),
-                8,
-                physical_owner,
-                Timestamp::new_second(120),
-                Some(60),
-                Some(observer),
-            )
-        };
-        let a = identity(observer_a);
-        let b = identity(observer_b);
-        assert_eq!(a.storage_name, b.storage_name);
-        assert_eq!(a.path, b.path);
-        assert_eq!(a.physical_region_id, b.physical_region_id);
-        assert_eq!(a.time_window_start, b.time_window_start);
-        assert_ne!(a.logical_region_id, b.logical_region_id);
-
-        // One region's read fills the cache; the other region hits it without
-        // touching the object store.
-        let memory = Arc::new(InMemoryRemoteCache::default());
-        let cache: RemoteCacheRef = memory.clone();
-        memory.insert(&a, bytes::Bytes::from_static(b"abcdefgh"));
-        store.delete("remote.parquet").await.unwrap();
-        let fetcher = SstParquetRangeFetcher::new(
-            RegionFileId::new(physical_owner, FileId::random()),
-            path,
-            store,
-            CacheStrategy::Disabled,
-            None,
-        )
-        .with_remote_read(Some(RemoteReadTarget {
-            cache,
-            object: RemoteObjectInfo {
-                object_kind: ObjectKind::Parquet,
-                ..b
-            },
-        }));
-        assert_eq!(
-            fetcher
-                .fetch_bytes_with_cache(std::slice::from_ref(&(0..8)))
-                .await
-                .unwrap(),
-            vec![bytes::Bytes::from_static(b"abcdefgh")],
-            "the second observing region must reuse the shared object"
         );
     }
 

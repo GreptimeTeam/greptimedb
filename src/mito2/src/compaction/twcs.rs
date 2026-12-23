@@ -2066,8 +2066,10 @@ mod tests {
             // The newest write landed in an older window.
             (0, 59_000, 9),
             (0, 59_000, 10),
-            // A later window, written before the backfill.
+            // A later window, written before the backfill. Two files so it forms
+            // its own merge unit and its own authorization is observable.
             (120_000, 179_000, 1),
+            (120_000, 179_000, 2),
         ]
         .into_iter()
         .map(|(start, end, sequence)| {
@@ -2101,9 +2103,14 @@ mod tests {
             "the max-sequence file picks the older window"
         );
 
-        // Every independent unit of the same plan keeps that authorization.
+        // Both windows merge, and every independent unit of the plan keeps the
+        // older window's authorization.
         let units = crate::compaction::unit::CompactionUnit::from_picker(output).unwrap();
-        assert!(!units.is_empty());
+        assert!(
+            units.len() >= 2,
+            "the later window must form its own unit: {} units",
+            units.len()
+        );
         assert!(
             units.iter().all(|unit| unit.cache_window_start == Some(0)),
             "splitting a plan must not re-derive the window from a unit's inputs"

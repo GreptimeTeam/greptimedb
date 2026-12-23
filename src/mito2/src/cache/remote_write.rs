@@ -538,7 +538,24 @@ mod tests {
 
         bypass.finish(4, Timestamp::new_second(125));
         wait_dropped(&cache).await;
-        assert!(Arc::strong_count(&cache.alive) > 0);
+    }
+
+    #[tokio::test]
+    async fn test_dropping_an_unfinished_bypass_cancels_the_forwarding_task() {
+        // A writer that releases the bypass without finishing or abandoning it
+        // must still stop the forwarding task.
+        let cache = ProbeCache::new();
+        let remote: crate::cache::remote_cache::RemoteCacheRef = Arc::new(ProbeCache {
+            started: cache.started.clone(),
+            dropped: cache.dropped.clone(),
+            alive: cache.alive.clone(),
+        });
+        let bypass = RemoteSstBypass::open(&context(remote), "p11".to_string(), cache_owner());
+        bypass.write(&Bytes::from_static(b"abcd"));
+        wait_started(&cache).await;
+
+        drop(bypass);
+        wait_dropped(&cache).await;
     }
 
     fn cache_owner() -> RegionId {

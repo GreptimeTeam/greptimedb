@@ -5023,4 +5023,65 @@ mod tests {
 
         assert!(should_read_pk_as_binary_with_limit(&meta, 1024));
     }
+    #[tokio::test]
+    async fn test_remote_read_target_is_shared_across_observing_regions() {
+        use bytes::Bytes;
+        use object_store::services::Memory;
+        use store_api::storage::RegionId;
+
+        use crate::cache::CacheManager;
+        use crate::cache::remote_cache::RemoteReadContext;
+        use crate::cache::remote_cache::read_data_ranges;
+        use crate::cache::remote_cache::test_util::InMemoryRemoteCache;
+        use table::predicate::Predicate;
+
+        // Two logical regions read the same physical SST after a split or merge.
+        // The target comes from the real reader, so routing inputs are whatever
+        // the manifest entry and scan provide, not a test fixture.
+        let memory = Arc::new(InMemoryRemoteCache::default());
+        let strategy = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .remote_cache(Some(memory.clone()))
+                .build(),
+        ));
+        let (mut builder, _metadata) = prefilter_test_builder(
+            ObjectStore::new(Memory::default()).unwrap(),
+            Predicate::new(vec![col("field_0").gt_eq(lit(0_u64))]),
+            strategy,
+        )
+        .await;
+
+        let context = |region: RegionId| {
+            Arc::new(RemoteReadContext {
+                storage_name: Some("S3".to_string()),
+                window_secs: Some(60),
+                logical_region_id: Some(region),
+            })
+        };
+        builder.remote_read = Some(context(RegionId::new(1, 2)));
+        let first = builder.remote_read_target().unwrap();
+        builder.remote_read = Some(context(RegionId::new(1, 3)));
+        let second = builder.remote_read_target().unwrap();
+
+        assert_eq!(first.object.storage_name, second.object.storage_name);
+        assert_eq!(first.object.path, second.object.path);
+        assert_eq!(
+            first.object.physical_region_id,
+            second.object.physical_region_id
+        );
+        assert_eq!(
+            first.object.time_window_start,
+            second.object.time_window_start
+        );
+        assert_ne!(
+            first.object.logical_region_id,
+            second.object.logical_region_id
+        );
+
+        // A read from the second observer reuses what the first one published.
+        memory.insert(&first.object, Bytes::from_static(b"shared"));
+        let hits =
+            read_data_ranges(&second.cache, &second.object, std::slice::from_ref(&(0..6))).await;
+        assert_eq!(hits[0].as_deref(), Some(&b"shared"[..]));
+    }
 }

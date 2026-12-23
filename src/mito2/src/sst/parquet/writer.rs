@@ -1307,106 +1307,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_sst_bypass_resets_between_outputs_of_one_plan() {
-        // One writer emits several files; each file opens its own bypass and is
-        // validated against its own window.
-        let store = ObjectStore::new(Memory::default()).unwrap();
-        let metadata = Arc::new(sst_region_metadata());
-        let region_id = metadata.region_id;
-        let cache = Arc::new(InMemoryRemoteCache::default());
-        let path_provider = RegionFilePathFactory::new(String::new(), PathType::Bare);
-        let mut metrics = Metrics::new(WriteType::Compaction);
-        let mut writer = ParquetWriter::new_with_object_store(
-            store.clone(),
-            metadata,
-            IndexConfig::default(),
-            NoopIndexBuilder,
-            path_provider.clone(),
-            &mut metrics,
-        )
-        .await
-        .with_remote_write(Some(Arc::new(RemoteWriteContext {
-            cache: cache.clone(),
-            storage_name: None,
-            logical_region_id: region_id,
-            // Only the window of the second output is authorized.
-            cache_window_start: 120,
-            window_secs: 60,
-            max_pending_bytes: DEFAULT_BYPASS_PENDING_BYTES,
-            queue_capacity: DEFAULT_BYPASS_QUEUE_CAPACITY,
-        })));
-
-        async fn write_batches(
-            writer: &mut ParquetWriter<
-                '_,
-                ObjectStoreWriterFactory,
-                NoopIndexBuilder,
-                RegionFilePathFactory,
-            >,
-            batches: Vec<RecordBatch>,
-        ) -> smallvec::SmallVec<[SstInfo; 2]> {
-            let schema = batches[0].schema();
-            let source = FlatSource::new_stream(
-                schema,
-                Box::pin(async_stream::try_stream! {
-                    for batch in batches {
-                        yield batch;
-                    }
-                }),
-            );
-            writer
-                .write_all_flat(source, None, &WriteOptions::default())
-                .await
-                .unwrap()
-        }
-        let first = write_batches(
-            &mut writer,
-            vec![new_record_batch_by_range(&["a", "b"], 0, 8)],
+    async fn test_sst_bypass_resets_between_scrolled_outputs() {
+        // One call rolls over at the series boundary: the first file holds the
+        // backfilled window, the second the authorized one. A writer that keeps
+        // the first file's bypass or its decision publishes nothing.
+        let write = write_with_bypass(
+            120,
+            vec![
+                new_record_batch_by_range(&["a", "a"], 0, 1000),
+                new_record_batch_by_range(&["a", "a"], 1000, 2000),
+                // A later series starts in the next 60s window.
+                new_record_batch_by_range(&["b", "b"], 120_000, 121_000),
+            ],
+            WriteOptions {
+                row_group_size: 50,
+                max_file_size: Some(1),
+                ..Default::default()
+            },
         )
         .await;
-        // The same writer starts a new file, in the next window.
-        let second = write_batches(
-            &mut writer,
-            vec![new_record_batch_by_range(&["b", "c"], 120_000, 120_008)],
-        )
-        .await;
-        assert_eq!(first.len(), 1);
-        assert_eq!(second.len(), 1);
+        assert_eq!(write.ssts.len(), 2, "the size limit rolls over");
+        assert_eq!(
+            write.ssts[0].time_range.1,
+            common_time::Timestamp::new_millisecond(1_999),
+            "the first output stays in the backfilled window"
+        );
+        assert_eq!(
+            write.ssts[1].time_range.1,
+            common_time::Timestamp::new_millisecond(120_999),
+            "the second output opens the authorized window"
+        );
 
-        let stored_of = |sst: &SstInfo| {
-            let store = store.clone();
-            let path = path_provider.build_sst_file_path(RegionFileId::new(region_id, sst.file_id));
-            async move { store.read(&path).await.unwrap().to_bytes() }
-        };
-        let first_bytes = stored_of(&first[0]).await;
-        let second_bytes = stored_of(&second[0]).await;
-
-        // The second window is the authorized one, so the assertion cannot pass
-        // on the first output: the writer has to reset and open a new bypass.
+        // The authorized output is published; the first one never is.
         for _ in 0..100 {
-            if !cache.published().is_empty() {
+            if !write.cache.published().is_empty() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let published = cache.published();
+        let published = write.cache.published();
         assert_eq!(published.len(), 1, "only the authorized output is shared");
-        assert_eq!(published[0].1, second_bytes);
-        assert_ne!(first_bytes, second_bytes);
+        assert_eq!(published[0].1, write.stored_of(1));
         assert!(
-            cache
+            !published
+                .iter()
+                .any(|(_, bytes)| *bytes == write.stored_of(0)),
+            "the unauthorized output stays out of the cache"
+        );
+        assert!(
+            write
+                .cache
                 .streams()
                 .iter()
-                .all(|stream| finished_size(stream).is_none_or(|size| size == second[0].file_size)),
+                .all(|stream| finished_size(stream)
+                    .is_none_or(|size| size == write.ssts[1].file_size)),
             "only the authorized output may finish"
-        );
-        // The unauthorized output stays out of the cache.
-        assert!(
-            !cache
-                .published()
-                .iter()
-                .any(|(_, bytes)| *bytes == first_bytes)
         );
     }
 
