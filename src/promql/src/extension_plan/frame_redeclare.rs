@@ -33,7 +33,6 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef, Int64Array, ListArray, StructArray};
-use datafusion::arrow::buffer::ScalarBuffer;
 use datafusion::arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::DFSchemaRef;
@@ -329,12 +328,19 @@ fn widened_time(
     let offsets = timestamps.value_offsets();
     let first = offsets[0] as usize;
     let last = offsets[rows] as usize;
-    let Some(visible) = ticks.values().get(first..last) else {
+    if first > last || last > ticks.len() {
         return Err(malformed("timestamps address ticks they do not carry"));
-    };
-    let nulls = ticks.nulls().map(|nulls| nulls.slice(first, last - first));
-    let widened = from.widen_ticks(visible, to)?;
-    let values = Int64Array::new(ScalarBuffer::from(widened), nulls);
+    }
+    let factor = from.widen_factor(to)?;
+    let values: Int64Array = ticks.slice(first, last - first).try_unary(|tick| {
+        tick.checked_mul(factor).ok_or_else(|| {
+            DataFusionError::Execution(format!(
+                "sample timestamp {tick} ({}) overflows when it is widened to {}",
+                from.as_str(),
+                to.as_str()
+            ))
+        })
+    })?;
     let DataType::List(member) = timestamps.data_type() else {
         return Err(malformed("timestamps are not a list"));
     };
@@ -381,11 +387,13 @@ fn redeclare_batch(
                 "a re-declared frame's value fields are not a struct".to_string(),
             )
         })?;
-    columns[index] = Arc::new(StructArray::new(
-        members.clone(),
-        values.columns().to_vec(),
-        values.nulls().cloned(),
-    ));
+    if members != values.fields() {
+        columns[index] = Arc::new(StructArray::new(
+            members.clone(),
+            values.columns().to_vec(),
+            values.nulls().cloned(),
+        ));
+    }
     if let Some(time_unit) = time_unit {
         let (index, _) = input_schema.column_with_name(TIME_COLUMN).ok_or_else(|| {
             DataFusionError::Execution("a widened frame has no time column".to_string())
@@ -780,6 +788,13 @@ mod tests {
             ),
             "the values are the source's own"
         );
+        assert!(
+            Arc::ptr_eq(
+                published[0].column_by_name(FIELDS_COLUMN).unwrap(),
+                source.column_by_name(FIELDS_COLUMN).unwrap()
+            ),
+            "a same-name frame reuses its value fields column"
+        );
         assert_eq!(vec![1_000_000, 2_000_000], frame_ticks(&published[0]));
 
         // The same unit is no conversion at all: the source's own time array is published.
@@ -835,6 +850,54 @@ mod tests {
             .expect_err("the widened tick does not fit");
         assert!(error.to_string().contains("overflows"), "{error}");
         assert!(error.to_string().contains(&i64::MAX.to_string()), "{error}");
+
+        let negative = pack_raw_series_chunk(
+            &source_schema("humidity"),
+            FrameLabelMode::Explicit,
+            None,
+            &chunk(&[i64::MIN], &[1.0]),
+        )
+        .expect("the fixture chunk packs")
+        .into_iter()
+        .next()
+        .expect("one chunk is one frame row");
+        let exec = FrameRedeclareExec::try_new(
+            source_exec(&negative),
+            vec!["humidity".to_string()],
+            Some((RawTimeUnit::Millisecond, RawTimeUnit::Microsecond)),
+        )
+        .expect("a frame declares the unit of its ticks");
+        let stream = exec
+            .execute(0, SessionContext::default().task_ctx())
+            .expect("the fixture root has one partition");
+        let error = stream
+            .try_collect::<Vec<_>>()
+            .await
+            .expect_err("the widened negative tick does not fit");
+        assert!(error.to_string().contains("overflows"), "{error}");
+        assert!(error.to_string().contains(&i64::MIN.to_string()), "{error}");
+    }
+
+    #[tokio::test]
+    async fn frame_redeclare_widens_ticks_before_the_epoch() {
+        let source = pack_raw_series_chunk(
+            &source_schema("humidity"),
+            FrameLabelMode::Explicit,
+            None,
+            &chunk(&[-1_000, 0, 1_000], &[1.0, 2.0, 3.0]),
+        )
+        .expect("the fixture chunk packs")
+        .into_iter()
+        .next()
+        .expect("one chunk is one frame row");
+        let exec = FrameRedeclareExec::try_new(
+            source_exec(&source),
+            vec!["humidity".to_string()],
+            Some((RawTimeUnit::Millisecond, RawTimeUnit::Microsecond)),
+        )
+        .expect("a millisecond frame widens into microseconds");
+        let published = publish(&exec).await;
+        assert_eq!(vec![-1_000_000, 0, 1_000_000], frame_ticks(&published[0]));
     }
 
     /// A frame of another field count, or a name stated twice, is refused before it can publish.

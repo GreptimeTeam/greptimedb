@@ -83,39 +83,20 @@ impl RawTimeUnit {
     /// The finest of `units`: the unit samples read in all of them are placed on, since a coarser
     /// tick is a whole number of the finer one. `None` when `units` is empty.
     pub fn finest(units: impl IntoIterator<Item = Self>) -> Option<Self> {
-        units.into_iter().min_by_key(|unit| unit.nanos_per_tick())
+        units.into_iter().max()
     }
 
     /// The factor a tick of `self` is multiplied by to be written in `target`, which is `self` or
     /// finer: a tick only ever widens, so no sample moves and none is cut short.
     pub fn widen_factor(self, target: Self) -> Result<i64> {
-        let (from, to) = (self.nanos_per_tick(), target.nanos_per_tick());
-        if to > from {
+        if target < self {
             return Err(DataFusionError::Plan(format!(
                 "timestamps stored in {} cannot be published in the coarser {}",
                 self.as_str(),
                 target.as_str()
             )));
         }
-        Ok((from / to) as i64)
-    }
-
-    /// `ticks` written in `target`, which is `self` or finer, each multiplied by the widening
-    /// factor and refused rather than wrapped when the product does not fit an `i64`.
-    pub fn widen_ticks(self, ticks: &[i64], target: Self) -> Result<Vec<i64>> {
-        let factor = self.widen_factor(target)?;
-        ticks
-            .iter()
-            .map(|&tick| {
-                tick.checked_mul(factor).ok_or_else(|| {
-                    DataFusionError::Execution(format!(
-                        "sample timestamp {tick} ({}) overflows when it is widened to {}",
-                        self.as_str(),
-                        target.as_str()
-                    ))
-                })
-            })
-            .collect()
+        Ok((self.nanos_per_tick() / target.nanos_per_tick()) as i64)
     }
 
     fn nanos_per_tick(self) -> i128 {
@@ -220,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn ticks_widen_to_the_finest_unit_without_truncation() {
+    fn units_widen_into_the_finest_without_truncation() {
         assert_eq!(
             Some(RawTimeUnit::Nanosecond),
             RawTimeUnit::finest([
@@ -238,29 +219,5 @@ mod tests {
         assert_eq!(1_000_000, second.widen_factor(us).unwrap());
         // A tick only widens: cutting one short would move the sample it belongs to.
         assert!(us.widen_factor(milli).is_err());
-
-        // A sub-millisecond tick keeps its place: 1s + 999us is not 1s.
-        let ticks = [-1_000_999, -1_000, 0, 1_000_999];
-        assert_eq!(ticks, us.widen_ticks(&ticks, us).unwrap()[..]);
-        // A whole-millisecond tick lands on the same sample point in the finer unit.
-        assert_eq!(
-            vec![-1_000_000, 1_000_000],
-            milli.widen_ticks(&[-1_000, 1_000], us).unwrap()
-        );
-
-        // Only the product is checked, so a tick that fits keeps its value...
-        assert_eq!(
-            vec![i64::MAX],
-            milli.widen_ticks(&[i64::MAX], milli).unwrap()
-        );
-        // ...and one that does not is refused rather than wrapped.
-        let error = milli
-            .widen_ticks(&[i64::MAX], us)
-            .expect_err("the product does not fit");
-        assert!(error.to_string().contains(&i64::MAX.to_string()), "{error}");
-        let error = milli
-            .widen_ticks(&[i64::MIN], us)
-            .expect_err("the negative product does not fit");
-        assert!(error.to_string().contains(&i64::MIN.to_string()), "{error}");
     }
 }
