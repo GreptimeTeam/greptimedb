@@ -81,7 +81,7 @@ use pipeline::pipeline_operator::PipelineOperator;
 use prometheus::HistogramTimer;
 // The absolute path names the `promql` crate, not this module's `promql` submodule.
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher};
-use promql_parser::util::{ExprVisitor, walk_expr};
+use promql_parser::util::ExprVisitor;
 use query::QueryEngineRef;
 use query::metrics::OnDone;
 use query::parser::{PromQuery, QueryStatement};
@@ -110,7 +110,7 @@ use sql::statements::statement::Statement;
 use sql::statements::tql::Tql;
 use sql::util::{
     StatementTables, extract_tables_from_prom_expr_checked, extract_tables_from_prom_expr_partial,
-    extract_tables_from_statement,
+    extract_tables_from_statement, walk_prom_expr,
 };
 use sqlparser::ast::{AnalyzeFormat, ObjectName};
 use tracing::Span;
@@ -1790,7 +1790,7 @@ impl MetricDiscoveryVisitor {
     fn walk(exprs: &[promql_parser::parser::Expr], current_schema: String) -> Self {
         let mut visitor = Self::new(current_schema);
         for expr in exprs {
-            let _ = walk_expr(&mut visitor, expr);
+            let _ = walk_prom_expr(&mut visitor, expr);
         }
         visitor
     }
@@ -1875,12 +1875,6 @@ impl ExprVisitor for MetricDiscoveryVisitor {
         expr: &promql_parser::parser::Expr,
     ) -> std::result::Result<bool, Self::Error> {
         match expr {
-            promql_parser::parser::Expr::Aggregate(aggregate) => {
-                // promql-parser's walker omits aggregation parameters.
-                if let Some(param) = &aggregate.param {
-                    let _ = walk_expr(self, param);
-                }
-            }
             promql_parser::parser::Expr::Call(call) if call.func.name == "info" => {
                 self.inspect_info_labels(&call.args.args);
             }
@@ -2015,7 +2009,7 @@ impl Instance {
         scope: &MetricDiscoveryScope,
     ) -> server_error::Result<()> {
         let mut visitor = MetricDiscoveryVisitor::new(String::new());
-        let _ = walk_expr(&mut visitor, expr);
+        let _ = walk_prom_expr(&mut visitor, expr);
         if visitor.needs_discovery && matches!(scope, MetricDiscoveryScope::Unavailable) {
             return Err(server_error::Error::Internal {
                 err_msg: "Metric discovery reached without an authorization scope".to_string(),

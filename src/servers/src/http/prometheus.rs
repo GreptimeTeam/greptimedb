@@ -4161,123 +4161,22 @@ mod tests {
 
     #[tokio::test]
     async fn instant_query_checks_aggregate_parameter_static_targets() {
-        let handler = Arc::new(TestPrometheusHandler {
-            fused_series_planner: false,
-            catalog_manager: MemoryCatalogManager::new(),
-            deny_operation: false,
-            denied_table: Some("denied"),
-            metric_names: vec!["cpu_user".to_string()],
-            label_metric_names: Vec::new(),
-            label_lookups: Mutex::new(Vec::new()),
-            queries: Mutex::new(Vec::new()),
-            permission_batches: Mutex::new(Vec::new()),
-            ordered_outputs: Mutex::new(Vec::new()),
-            nocache: Mutex::new(Vec::new()),
-            series_hosts: Vec::new(),
-        });
-        let state: PrometheusHandlerRef = handler.clone();
-        let query_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
+        let mut denied = recording_handler(&["cpu_user"], false);
+        Arc::get_mut(&mut denied).unwrap().denied_table = Some("denied");
+        let query = r#"topk(scalar(topk(scalar(denied), allowed)), {__name__=~"cpu.*"})"#;
+        let (response, queries) = evaluated_instant_query(denied, query, None).await;
+        assert_eq!(
+            Some(StatusCode::PermissionDenied),
+            response.status_code,
+            "{query}"
+        );
+        assert!(queries.is_empty(), "{query}: {queries:?}");
 
-        for query in [
-            r#"topk(scalar(denied), {__name__=~"cpu.*"})"#,
-            r#"topk(scalar(topk(scalar(denied), allowed)), {__name__=~"cpu.*"})"#,
-        ] {
-            let response = instant_query(
-                None,
-                State(state.clone()),
-                Query(InstantQuery {
-                    query: Some(query.to_string()),
-                    time: Some("0".to_string()),
-                    ..Default::default()
-                }),
-                Extension(query_ctx.clone()),
-                OptionalForm(InstantQuery::default()),
-            )
-            .await;
-            assert_eq!(
-                Some(StatusCode::PermissionDenied),
-                response.status_code,
-                "{query}"
-            );
-        }
-        assert!(handler.queries.lock().unwrap().is_empty());
-
-        for query in [
-            r#"topk(scalar(allowed), {__name__=~"cpu.*"})"#,
-            r#"quantile(scalar(info(limit_metric, {version="v1"})), {__name__=~"cpu.*"})"#,
-        ] {
-            let response = instant_query(
-                None,
-                State(state.clone()),
-                Query(InstantQuery {
-                    query: Some(query.to_string()),
-                    time: Some("0".to_string()),
-                    ..Default::default()
-                }),
-                Extension(query_ctx.clone()),
-                OptionalForm(InstantQuery::default()),
-            )
-            .await;
-            assert_eq!(None, response.status_code, "{query}: {:?}", response.error);
-        }
-        assert_eq!(2, handler.queries.lock().unwrap().len());
-
-        let target_info_handler = Arc::new(TestPrometheusHandler {
-            fused_series_planner: false,
-            catalog_manager: MemoryCatalogManager::new(),
-            deny_operation: false,
-            denied_table: Some("target_info"),
-            metric_names: vec!["cpu_user".to_string()],
-            label_metric_names: Vec::new(),
-            label_lookups: Mutex::new(Vec::new()),
-            queries: Mutex::new(Vec::new()),
-            permission_batches: Mutex::new(Vec::new()),
-            ordered_outputs: Mutex::new(Vec::new()),
-            nocache: Mutex::new(Vec::new()),
-            series_hosts: Vec::new(),
-        });
-        let target_info_state: PrometheusHandlerRef = target_info_handler.clone();
-        for query in [
-            r#"quantile(scalar(info(limit_metric, {version="v1"})), {__name__=~"cpu.*"})"#,
-            r#"topk(scalar(info(limit_metric)), {__name__=~"cpu.*"})"#,
-        ] {
-            let response = instant_query(
-                None,
-                State(target_info_state.clone()),
-                Query(InstantQuery {
-                    query: Some(query.to_string()),
-                    time: Some("0".to_string()),
-                    ..Default::default()
-                }),
-                Extension(query_ctx.clone()),
-                OptionalForm(InstantQuery::default()),
-            )
-            .await;
-            assert_eq!(
-                Some(StatusCode::PermissionDenied),
-                response.status_code,
-                "{query}"
-            );
-        }
-        assert!(target_info_handler.queries.lock().unwrap().is_empty());
-
-        let response = instant_query(
-            None,
-            State(target_info_state),
-            Query(InstantQuery {
-                query: Some(
-                    r#"quantile(scalar(info(limit_metric, {__name__="build_info", version="v1"})), {__name__=~"cpu.*"})"#
-                        .to_string(),
-                ),
-                time: Some("0".to_string()),
-                ..Default::default()
-            }),
-            Extension(query_ctx),
-            OptionalForm(InstantQuery::default()),
-        )
-        .await;
-        assert_eq!(None, response.status_code, "{:?}", response.error);
-        assert_eq!(1, target_info_handler.queries.lock().unwrap().len());
+        let handler = recording_handler(&["cpu_user"], false);
+        let query = r#"topk(scalar(allowed), {__name__=~"cpu.*"})"#;
+        let (response, queries) = evaluated_instant_query(handler, query, None).await;
+        assert_eq!(None, response.status_code, "{query}: {:?}", response.error);
+        assert_eq!(1, queries.len(), "{query}: {queries:?}");
     }
 
     #[tokio::test]

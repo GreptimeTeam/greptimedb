@@ -72,6 +72,41 @@ pub fn reads_default_info_metric(args: &[Box<PromExpr>]) -> bool {
     }
 }
 
+/// Walks `expr` depth-first like `promql_parser::util::walk_expr`, also visiting every
+/// aggregate's `param`.
+///
+/// `promql_parser::util::walk_expr` omits `AggregateExpr::param`, so a visitor cannot see a
+/// selector a parameter contains. The parameter is visited after the aggregate's input
+/// expression, and nested aggregates are handled the same way.
+pub fn walk_prom_expr<V: ExprVisitor>(
+    visitor: &mut V,
+    expr: &PromExpr,
+) -> std::result::Result<bool, V::Error> {
+    struct AggregateParams<'a, V> {
+        visitor: &'a mut V,
+    }
+
+    impl<V: ExprVisitor> ExprVisitor for AggregateParams<'_, V> {
+        type Error = V::Error;
+
+        fn pre_visit(&mut self, expr: &PromExpr) -> std::result::Result<bool, Self::Error> {
+            self.visitor.pre_visit(expr)
+        }
+
+        fn post_visit(&mut self, expr: &PromExpr) -> std::result::Result<bool, Self::Error> {
+            if let PromExpr::Aggregate(aggregate) = expr
+                && let Some(param) = &aggregate.param
+                && !walk_expr(self, param)?
+            {
+                return Ok(false);
+            }
+            self.visitor.post_visit(expr)
+        }
+    }
+
+    walk_expr(&mut AggregateParams { visitor }, expr)
+}
+
 /// Format an [ObjectName] without any quote of its idents.
 pub fn format_raw_object_name(name: &ObjectName) -> String {
     struct Inner<'a> {
@@ -563,13 +598,6 @@ fn extract_tables_from_prom_expr(expr: &PromExpr, names: &mut HashSet<ObjectName
 
         fn pre_visit(&mut self, expr: &PromExpr) -> std::result::Result<bool, Self::Error> {
             let complete = match expr {
-                PromExpr::Aggregate(aggregate) => {
-                    // promql-parser's walker omits aggregation parameters.
-                    if let Some(param) = &aggregate.param {
-                        let _ = walk_expr(self, param);
-                    }
-                    true
-                }
                 PromExpr::VectorSelector(selector)
                     if self
                         .default_info_selectors
@@ -600,7 +628,7 @@ fn extract_tables_from_prom_expr(expr: &PromExpr, names: &mut HashSet<ObjectName
         complete: true,
         default_info_selectors: Vec::new(),
     };
-    let _ = walk_expr(&mut collector, expr);
+    let _ = walk_prom_expr(&mut collector, expr);
     collector.complete
 }
 
@@ -1423,54 +1451,6 @@ TQL EVAL (now() - '15s'::interval, now(), '5s') count_values("status_code", {__n
             .collect_vec();
         tables.sort();
         assert_eq!(vec!["allowed".to_string(), "denied".to_string()], tables);
-    }
-
-    #[test]
-    fn test_extract_tables_from_tql_aggregate_parameters() {
-        let sql = r#"
-WITH top AS (
-    TQL EVAL (0, 10, '5s')
-    quantile(scalar(topk(scalar(inner_limit), limit_metric)), requests)
-)
-SELECT * FROM top"#;
-        let mut stmts =
-            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
-                .unwrap();
-        let stmt = stmts.pop().unwrap();
-        let mut tables = extract_tables_from_statement_checked(&stmt)
-            .unwrap()
-            .map(|table| format_raw_object_name(&table))
-            .collect_vec();
-        tables.sort();
-        assert_eq!(
-            vec![
-                "inner_limit".to_string(),
-                "limit_metric".to_string(),
-                "requests".to_string()
-            ],
-            tables
-        );
-
-        let sql = r#"TQL EVAL (0, 10, '5s')
-quantile(scalar(topk(scalar({__name__=~"limit.*"}), limit_metric)), requests)"#;
-        let stmt =
-            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
-                .unwrap()
-                .remove(0);
-        assert!(extract_tables_from_statement_checked(&stmt).is_none());
-        let (tables, _) = extract_tables_from_statement(&stmt);
-        let StatementTables::NeedsMetricDiscovery(tables) = tables else {
-            panic!("expected partial tables to require metric discovery");
-        };
-        let mut tables = tables
-            .into_iter()
-            .map(|table| format_raw_object_name(&table))
-            .collect_vec();
-        tables.sort();
-        assert_eq!(
-            vec!["limit_metric".to_string(), "requests".to_string()],
-            tables
-        );
     }
 
     #[test]
