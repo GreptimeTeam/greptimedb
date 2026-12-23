@@ -96,10 +96,17 @@ impl Debug for LocalFileCacheOptions {
 
 /// Disk accounting transitions of one cache instance.
 ///
-/// `released` follows the `occupied` of the same file exactly once, including for a recovered
-/// file. Calls for different files may arrive in any order: use the events to mirror byte totals,
-/// not to reconstruct a sequence across files. A file evicted while a reader holds it is released
-/// only after the handle and every read it still performs are gone.
+/// The calls describe the files of one instance for as long as it lives: a file reports
+/// `occupied` when the instance charges it, including when recovery finds it on disk, and
+/// `released` when its bytes leave the budget, including a file that was evicted while a reader
+/// held it. `released` follows the `occupied` of the same file at most once. Calls for different
+/// files may arrive in any order: use the events to mirror byte totals, not to reconstruct a
+/// sequence across files.
+///
+/// The events end with the instance. A cache dropped with files still on disk does not report
+/// them as released, because the bytes are still there, and the next instance on the same
+/// directory reports them as occupied again. A caller that mirrors totals therefore scopes the
+/// observer to one instance and resets it when it reopens the directory.
 pub trait LocalFileEvents: Send + Sync + 'static {
     /// `size` bytes of `key` now occupy the disk.
     fn occupied(&self, key: IndexKey, size: u64);
@@ -2254,6 +2261,47 @@ mod tests {
         .unwrap_err();
         assert_eq!(engine.status_code(), StatusCode::Unexpected);
         assert_eq!(engine.retry_hint(), RetryHint::NonRetryable);
+    }
+
+    #[tokio::test]
+    async fn the_observer_reports_one_instance_lifetime() {
+        let dir = create_temp_dir("local-file-cache-observer");
+        let recorder = Arc::new(Recorder::default());
+        let object = key(1, 26);
+        {
+            let cache = LocalFileCache::new(
+                dir.path(),
+                LocalFileCacheOptions {
+                    capacity: ReadableSize(1024 * 1024),
+                    ttl: None,
+                    events: Some(recorder.clone()),
+                },
+            )
+            .await
+            .unwrap();
+            write_file(&cache, object, b"kept").await.unwrap();
+            assert_eq!(recorder.events.lock().unwrap().len(), 1);
+        }
+
+        // The file is still on disk, so dropping the instance releases nothing.
+        assert_eq!(recorder.events.lock().unwrap().len(), 1);
+
+        // A new instance on the same directory charges the file again. A mirror of one instance
+        // therefore must not span a reopen.
+        let reopened = LocalFileCache::new(
+            dir.path(),
+            LocalFileCacheOptions {
+                capacity: ReadableSize(1024 * 1024),
+                ttl: None,
+                events: Some(recorder.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        let events = recorder.events.lock().unwrap().clone();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events.iter().all(|event| event.starts_with("occupied")));
+        assert_eq!(reopened.usage().occupied_bytes, 4);
     }
 
     #[tokio::test]
