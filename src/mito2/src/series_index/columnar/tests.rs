@@ -2714,6 +2714,18 @@ async fn series_merge_combines_equal_ids_across_parts() {
 }
 
 #[tokio::test]
+async fn wide_series_merge_combines_all_equal_heads() {
+    let meta = metadata();
+    let key = new_sparse_primary_key(&["x", "y"], &meta, 1, 7);
+    let time = Timestamp::new_millisecond(0);
+    let inputs = (1..=6).map(|count| (meta.clone(), vec![(key.clone(), count, time, time)]));
+    let rows = merged_rows(&meta, &ColumnarSeriesFormat::default(), inputs)
+        .await
+        .unwrap();
+    assert_eq!(rows, [(key, 21, time, time)]);
+}
+
+#[tokio::test]
 async fn series_merge_uses_ids_across_dictionary_boundaries() {
     let meta = metadata();
     let format = ColumnarSeriesFormat {
