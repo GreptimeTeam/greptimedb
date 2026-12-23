@@ -51,8 +51,8 @@ use store_api::metric_engine_consts::{
 use store_api::region_engine::{
     PartitionRange, PreparedSeriesSource, RawLabelSource, SendableRawSeriesStream, SeriesInfo,
 };
-use store_api::storage::SequenceRange;
 use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME};
+use store_api::storage::{SequenceRange, TimeSeriesRowSelector};
 use table::predicate::Predicate;
 use tokio::sync::OnceCell;
 
@@ -803,10 +803,10 @@ impl PreparedData {
                     && schema.field(1).data_type()
                         == &DataType::Timestamp(TimeUnit::Millisecond, None)
             })
-            && (self.raw.predicates.is_empty() || self.scan_range_covers_residuals())
+            && (self.raw.predicates.is_empty() || self.scan_range_covers_residuals(false))
     }
 
-    fn scan_range_covers_residuals(&self) -> bool {
+    fn scan_range_covers_residuals(&self, empty_residuals_covered: bool) -> bool {
         // Discovery already applies the tag conjuncts. Every other conjunct must
         // follow from the bounds enforced by the sample visibility check.
         let metadata = self.context.input.region_metadata();
@@ -818,7 +818,40 @@ impl PreparedData {
                     .is_some_and(|column| column.semantic_type == SemanticType::Tag)
             })
         });
+        if empty_residuals_covered && residuals.is_empty() {
+            return true;
+        }
         scan_range_implies_time_conjuncts(&self.context, &residuals)
+    }
+
+    fn last_row_block_tail_eligible(&self) -> bool {
+        let input = &self.context.input;
+        if !matches!(
+            input.series_row_selector,
+            Some(TimeSeriesRowSelector::LastRow { after_merge: true })
+        ) || input.append_mode
+            || input.merge_mode != MergeMode::LastRow
+            || !input.filter_deleted
+            || input.snapshot_sequence.is_some()
+            || input.sequence_range.is_some()
+            || input.compaction
+            || input.has_extension_ranges()
+            || !input.memtables.is_empty()
+            || self.sample_partition.is_some()
+            || self.samples.iter().any(|source| source.file_id.is_none())
+        {
+            return false;
+        }
+        if !self.scan_range_covers_residuals(true) {
+            return false;
+        }
+        // Disjoint inclusive source ranges keep every other source from shadowing a block.
+        let mut ranges: Vec<_> = input.files.iter().map(|file| file.time_range()).collect();
+        if ranges.is_empty() || !ranges.iter().all(|(start, end)| start <= end) {
+            return false;
+        }
+        ranges.sort_unstable_by_key(|range| range.0);
+        ranges.windows(2).all(|pair| pair[0].1 < pair[1].0)
     }
 
     /// Compiles the scan predicate into the time-only conjuncts replayed on every sample
@@ -896,6 +929,7 @@ impl PreparedData {
         // Volatile conjuncts never get here: DataFusion's `PushDownFilter` keeps them in the
         // `Filter` above the scan.
         let (time_filters, filters) = self.compile_predicates()?;
+        let last_row_block_tail = time_filters.is_empty() && self.last_row_block_tail_eligible();
         let time_filters = Arc::new(time_filters);
         let stream = async_stream::try_stream! {
             let _reservation = reservation;
@@ -964,6 +998,7 @@ impl PreparedData {
                         selection,
                         start,
                         end,
+                        last_row_block_tail: last_row_block_tail && exact_bounds,
                         ..Default::default()
                     };
                     let allow_float_put = time_range_applied && direct_columns.is_some();

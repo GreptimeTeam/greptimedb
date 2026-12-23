@@ -83,6 +83,9 @@ pub(crate) struct SamplesReadRequest {
     pub(crate) selection: SampleSelection,
     pub(crate) start: Option<i64>,
     pub(crate) end: Option<i64>,
+    /// Qualified LastRow scans on strictly disjoint immutable sources may keep only
+    /// each block's last two rows before decoding its Float64 values.
+    pub(crate) last_row_block_tail: bool,
 }
 
 impl SamplesReadRequest {

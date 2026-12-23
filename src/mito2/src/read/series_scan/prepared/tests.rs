@@ -31,7 +31,7 @@ use store_api::region_engine::{
     BoundTag, PrepareRequest, QueryScanContext, RegionEngine, RegionScanner,
 };
 use store_api::region_request::{RegionDeleteRequest, RegionPutRequest, RegionRequest};
-use store_api::storage::{ScanRequest, TimeSeriesDistribution};
+use store_api::storage::{ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector};
 
 use super::*;
 use crate::config::MitoConfig;
@@ -306,6 +306,199 @@ fn verbose_metrics(scanner: &dyn RegionScanner) -> Vec<serde_json::Value> {
     let text = display.to_string();
     let (_, metrics) = text.split_once("\"metrics_per_partition\": ").unwrap();
     serde_json::from_str(metrics.strip_suffix('}').unwrap()).unwrap()
+}
+
+fn narthex_count(reported: &[serde_json::Value], name: &str) -> u64 {
+    reported
+        .iter()
+        .map(|partition| {
+            partition
+                .pointer(&format!("/metrics/narthex_metrics/counts/{name}"))
+                .and_then(|value| value.as_u64())
+                .unwrap_or_default()
+        })
+        .sum()
+}
+
+async fn last_row_scan(
+    engine: &MitoEngine,
+    region_id: store_api::storage::RegionId,
+    filters: Vec<datafusion_expr::Expr>,
+    configure: impl FnOnce(&mut ScanRequest),
+) -> (Vec<(i64, f64)>, Vec<serde_json::Value>) {
+    let mut request = ScanRequest {
+        filters,
+        series_row_selector: Some(TimeSeriesRowSelector::LastRow { after_merge: true }),
+        ..Default::default()
+    };
+    configure(&mut request);
+    let scan = engine.handle_query(region_id, request).await.unwrap();
+    let ctx = QueryScanContext {
+        explain_verbose: true,
+        ..Default::default()
+    };
+    let metrics = ExecutionPlanMetricsSet::new();
+    let mut rows = Vec::new();
+    for partition in 0..scan.properties().num_partitions().max(1) {
+        let batches = common_recordbatch::RecordBatches::try_collect(
+            scan.scan_partition(&ctx, &metrics, partition).unwrap(),
+        )
+        .await
+        .unwrap();
+        for batch in batches.iter() {
+            let time = batch
+                .column_by_name("ts")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<datatypes::arrow::array::TimestampMillisecondArray>()
+                .unwrap();
+            let field = batch
+                .column_by_name("field_0")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<datatypes::arrow::array::Float64Array>()
+                .unwrap();
+            rows.extend((0..batch.num_rows()).map(|row| (time.value(row), field.value(row))));
+        }
+    }
+    let reported = verbose_metrics(scan.as_ref());
+    (rows, reported)
+}
+
+async fn disjoint_last_row_fixture() -> (TestEnv, MitoEngine, MitoRegionRef) {
+    let (env, engine, region) = authoritative_fixture("last_row").await;
+    for batch in 0..4 {
+        for offset in 0..32 {
+            let timestamp = batch * 1000 + offset;
+            write(
+                &engine,
+                &region,
+                7,
+                timestamp,
+                Some(timestamp as f64 + 0.25),
+            )
+            .await;
+        }
+        flush_region(&engine, region.region_id, None).await;
+    }
+    build(&engine, &region).await;
+    (env, engine, region)
+}
+
+#[tokio::test]
+async fn last_row_disjoint_flushes_reduce_block_decode() {
+    let (_env, engine, region) = disjoint_last_row_fixture().await;
+    let (rows, reported) = last_row_scan(&engine, region.region_id, Vec::new(), |_| {}).await;
+    assert_eq!(rows, vec![(3031, 3031.25)]);
+    assert_eq!(8, narthex_count(&reported, "output_rows"));
+    assert_eq!(128, narthex_count(&reported, "decoded_rows"));
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn last_row_exact_bounds_clip_before_tail_reduction() {
+    let (_env, engine, region) = disjoint_last_row_fixture().await;
+    use datafusion_common::ScalarValue;
+    let timestamp = |value| lit(ScalarValue::TimestampMillisecond(Some(value), None));
+    let (rows, reported) = last_row_scan(
+        &engine,
+        region.region_id,
+        vec![
+            col("ts").gt_eq(timestamp(2010)),
+            col("ts").lt(timestamp(2025)),
+        ],
+        |_| {},
+    )
+    .await;
+    assert_eq!(rows, vec![(2024, 2024.25)]);
+    assert_eq!(2, narthex_count(&reported, "output_rows"));
+    assert!(narthex_count(&reported, "decoded_rows") >= 32);
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn last_row_overlapping_tombstone_disables_block_tail() {
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    for timestamp in 0..64 {
+        write(
+            &engine,
+            &region,
+            7,
+            timestamp,
+            Some(timestamp as f64 + 0.25),
+        )
+        .await;
+    }
+    flush_region(&engine, region.region_id, None).await;
+    let key = new_sparse_primary_key(&["a", "x"], &region.metadata(), 10, 7);
+    write_primary_key(&engine, &region, key.clone(), 62, None).await;
+    write_primary_key(&engine, &region, key, 63, None).await;
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+    let (rows, reported) = last_row_scan(&engine, region.region_id, Vec::new(), |_| {}).await;
+    assert_eq!(rows, vec![(61, 61.25)]);
+    assert_eq!(66, narthex_count(&reported, "output_rows"));
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn last_row_memtable_disables_block_tail() {
+    let (_env, engine, region) = disjoint_last_row_fixture().await;
+    let key = new_sparse_primary_key(&["a", "x"], &region.metadata(), 10, 7);
+    write_primary_key(&engine, &region, key.clone(), 3030, None).await;
+    write_primary_key(&engine, &region, key, 3031, None).await;
+    let (rows, reported) = last_row_scan(&engine, region.region_id, Vec::new(), |_| {}).await;
+    assert_eq!(rows, vec![(3029, 3029.25)]);
+    assert_eq!(128, narthex_count(&reported, "output_rows"));
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn last_row_snapshot_sequence_disables_block_tail() {
+    let (_env, engine, region) = disjoint_last_row_fixture().await;
+    let (rows, reported) = last_row_scan(&engine, region.region_id, Vec::new(), |request| {
+        request.snapshot_on_scan = true;
+        request.memtable_max_sequence = Some(1_000_000);
+    })
+    .await;
+    assert_eq!(rows, vec![(3031, 3031.25)]);
+    assert_eq!(128, narthex_count(&reported, "output_rows"));
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn last_row_time_replay_disables_block_tail() {
+    let (_env, engine, region) = disjoint_last_row_fixture().await;
+    use datafusion_common::ScalarValue;
+    let timestamp = |value| lit(ScalarValue::TimestampMillisecond(Some(value), None));
+    let (rows, reported) = last_row_scan(
+        &engine,
+        region.region_id,
+        vec![
+            col("ts").not_eq(timestamp(3030)),
+            col("ts").not_eq(timestamp(3031)),
+        ],
+        |_| {},
+    )
+    .await;
+    assert_eq!(rows, vec![(3029, 3029.25)]);
+    assert_eq!(128, narthex_count(&reported, "output_rows"));
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn last_row_field_residual_disables_block_tail() {
+    let (_env, engine, region) = disjoint_last_row_fixture().await;
+    let (rows, reported) = last_row_scan(
+        &engine,
+        region.region_id,
+        vec![col("field_0").gt(lit(0.0))],
+        |_| {},
+    )
+    .await;
+    assert_eq!(rows, vec![(3031, 3031.25)]);
+    assert_eq!(128, narthex_count(&reported, "output_rows"));
+    engine.stop().await.unwrap();
 }
 
 fn scanner(region: &MitoRegionRef) -> SeriesScan {
@@ -1128,7 +1321,7 @@ async fn raw_merge_requires_scan_range_to_satisfy_residuals() {
         .unwrap();
         let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
         assert!(!source.raw.predicates.is_empty());
-        assert_eq!(source.scan_range_covers_residuals(), covered);
+        assert_eq!(source.scan_range_covers_residuals(false), covered);
     }
     engine.stop().await.unwrap();
 }

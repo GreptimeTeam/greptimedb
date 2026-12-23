@@ -1532,65 +1532,81 @@ async fn read_block(
         )
         .await?;
     }
+    // Adjacent blocks of one series satisfy prev.max <= block.min < penultimate < block.max <= next.min.
+    // Disjoint sources leave the penultimate row unshadowable; the last row may tie the next block.
     let decode_started = Instant::now();
-    if allow_float_put
+    let float_value = match &payload_projection.fields {
+        PayloadFields::One {
+            index,
+            float_put: true,
+        } => block
+            .field_column(*index, payload_projection.manifest_fields)
+            .filter(|column| column.nulls == 0),
+        _ => None,
+    };
+    let float_put_request = allow_float_put
         && matches!(manifest.schema.timestamp.unit, TimestampUnit::Millisecond)
+        && float_value.is_some_and(|column| {
+            matches!(
+                column.payload.encoding,
+                FLOAT64_ENCODING | SHUFFLED_FLOAT64_ENCODING
+            )
+        });
+    let last_row_tail_request = request.last_row_block_tail
+        && manifest.schema.layout.by_id()
+        && request.selection.by_id()
+        && selected.len() > 2
+        && float_value.is_some_and(|column| column.payload.encoding == SHUFFLED_FLOAT64_ENCODING);
+    let put_block = (float_put_request || last_row_tail_request)
         && times
             .as_ref()
             .is_some_and(|time| time.view().strictly_increasing(0..rows))
         && block.columns[2].payload.encoding == 6
-        && let PayloadFields::One {
-            index,
-            float_put: true,
-        } = &payload_projection.fields
-        && let Some(value) = block.field_column(*index, payload_projection.manifest_fields)
-        && value.nulls == 0
-        && matches!(
-            value.payload.encoding,
-            FLOAT64_ENCODING | SHUFFLED_FLOAT64_ENCODING
-        )
-    {
-        let operation = load_column_chunk(&scratch.buffers, &block.columns[2], decoder)?;
-        require(
-            operation.len() == 1 && operation[0] <= 1,
-            "invalid constant sample operation",
-        )?;
-        if operation[0] == api::v1::OpType::Put as u8 {
-            let column = &block.columns[1];
-            let sequence = load_column_chunk(&scratch.buffers, column, decoder)?;
-            let start = selected.start;
-            let len = selected.len();
-            let sequence = if column.payload.encoding == 3 {
-                PutSequence::Constant(u64::from_le_bytes(
-                    sequence
-                        .try_into()
-                        .map_err(|_| invalid("invalid constant sample sequence"))?,
-                ))
-            } else {
-                let values = codec::decode_numbers(sequence, column.payload.encoding, rows)?;
-                PutSequence::PerRow(ScalarBuffer::from(values).slice(start, len))
-            };
-            let payload = load_column_chunk(&scratch.buffers, value, decoder)?;
-            let values = decode_nonnull_float_column(
-                payload,
-                value.payload.encoding,
-                rows,
-                selected.clone(),
+        && {
+            let operation = load_column_chunk(&scratch.buffers, &block.columns[2], decoder)?;
+            require(
+                operation.len() == 1 && operation[0] <= 1,
+                "invalid constant sample operation",
             )?;
-            let time = times
-                .ok_or_else(|| invalid("missing decoded sample time"))?
-                .slice(selected);
-            metrics.float_put_blocks += 1;
-            metrics.columnar_decode += decode_started.elapsed();
-            return Ok(Some((
-                DecodedBlock::FloatPut(FloatPutBlock {
-                    time,
-                    values,
-                    sequence,
-                }),
-                reservation,
-            )));
-        }
+            operation[0] == api::v1::OpType::Put as u8
+        };
+    if last_row_tail_request && put_block {
+        selected = (selected.end - 2)..selected.end;
+    }
+    if float_put_request
+        && put_block
+        && let Some(value) = float_value
+    {
+        let column = &block.columns[1];
+        let sequence = load_column_chunk(&scratch.buffers, column, decoder)?;
+        let start = selected.start;
+        let len = selected.len();
+        let sequence = if column.payload.encoding == 3 {
+            PutSequence::Constant(u64::from_le_bytes(
+                sequence
+                    .try_into()
+                    .map_err(|_| invalid("invalid constant sample sequence"))?,
+            ))
+        } else {
+            let values = codec::decode_numbers(sequence, column.payload.encoding, rows)?;
+            PutSequence::PerRow(ScalarBuffer::from(values).slice(start, len))
+        };
+        let payload = load_column_chunk(&scratch.buffers, value, decoder)?;
+        let values =
+            decode_nonnull_float_column(payload, value.payload.encoding, rows, selected.clone())?;
+        let time = times
+            .ok_or_else(|| invalid("missing decoded sample time"))?
+            .slice(selected);
+        metrics.float_put_blocks += 1;
+        metrics.columnar_decode += decode_started.elapsed();
+        return Ok(Some((
+            DecodedBlock::FloatPut(FloatPutBlock {
+                time,
+                values,
+                sequence,
+            }),
+            reservation,
+        )));
     }
     scratch.arrays.clear();
     // Visit columns in physical order, regardless of requested output order.
