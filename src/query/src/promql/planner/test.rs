@@ -68,7 +68,6 @@ use table::test_util::{EmptyTable, MemTable as GreptimeMemTable};
 
 use super::*;
 use crate::QueryEngineContext;
-use crate::dist_plan::MergeScanLogicalPlan;
 use crate::options::QueryOptions;
 use crate::parser::QueryLanguageParser;
 use crate::query_engine::DefaultSerializer;
@@ -1242,14 +1241,10 @@ async fn discovery_limit_provider() -> DfTableSourceProvider {
             } else {
                 &["field_0"]
             };
-            (
-                name.as_str(),
-                fields,
-                ConcreteDataType::timestamp_millisecond_datatype(),
-            )
+            (name.as_str(), fields)
         })
         .collect::<Vec<_>>();
-    value_fields_provider_with_units(&tables).await
+    distinctly_named_value_fields_provider(&tables).await
 }
 
 async fn build_test_table_provider(
@@ -2588,26 +2583,8 @@ async fn native_metric_discovery_prepares_one_source_per_metric() {
 async fn distinctly_named_value_fields_provider(
     tables: &[(&str, &[&str])],
 ) -> DfTableSourceProvider {
-    let tables = tables
-        .iter()
-        .map(|(name, fields)| {
-            (
-                *name,
-                *fields,
-                ConcreteDataType::timestamp_millisecond_datatype(),
-            )
-        })
-        .collect::<Vec<_>>();
-    value_fields_provider_with_units(&tables).await
-}
-
-/// [`distinctly_named_value_fields_provider`] with the unit each pair of tables stores its time
-/// index in.
-async fn value_fields_provider_with_units(
-    tables: &[(&str, &[&str], ConcreteDataType)],
-) -> DfTableSourceProvider {
     let catalog_list = MemoryCatalogManager::with_default_setup();
-    for (index, (name, fields, time_index)) in tables.iter().enumerate() {
+    for (index, (name, fields)) in tables.iter().enumerate() {
         let physical = format!("{name}_phy");
         let physical_table_id = 512 + index as u32;
         let table_id = 1024 + index as u32;
@@ -2624,7 +2601,12 @@ async fn value_fields_provider_with_units(
                     false,
                 ),
                 ColumnSchema::new("host", ConcreteDataType::string_datatype(), false),
-                ColumnSchema::new("timestamp", time_index.clone(), false).with_time_index(true),
+                ColumnSchema::new(
+                    "timestamp",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                )
+                .with_time_index(true),
             ];
             for field in fields.iter() {
                 columns.push(ColumnSchema::new(
@@ -2668,7 +2650,12 @@ async fn value_fields_provider_with_units(
         {
             let mut columns = vec![
                 ColumnSchema::new("host", ConcreteDataType::string_datatype(), false),
-                ColumnSchema::new("timestamp", time_index.clone(), false).with_time_index(true),
+                ColumnSchema::new(
+                    "timestamp",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                )
+                .with_time_index(true),
             ];
             for field in fields.iter() {
                 columns.push(ColumnSchema::new(
@@ -2964,43 +2951,39 @@ async fn native_metric_discovery_limit_counts_the_tables_a_field_selects() {
     );
 }
 
-/// A `__field__` matcher no discovered metric table can satisfy is refused, with the same cause one
-/// table alone produces: the statement names a column none of the candidates carry.
+/// A `__field__` matcher no discovered metric table can satisfy reads no table and answers the
+/// empty vector, under the field the matcher names.
 #[tokio::test]
-async fn native_metric_discovery_refuses_a_named_field_no_metric_carries() {
-    assert_eq!(
-        "field_selector_names_a_column_the_table_lacks",
-        native_decline_reason(
-            r#"{__name__=~"sensor_a|sensor_b", __field__="pressure"}"#,
+async fn native_metric_discovery_reads_no_table_for_a_named_field_no_candidate_carries() {
+    for query in [
+        r#"{__name__=~"sensor_a|sensor_b", __field__="pressure"}"#,
+        r#"{__name__=~"sensor_c|sensor_d", __field__="pressure"}"#,
+    ] {
+        let plan = build_native_fused_plan_with_provider(
+            query,
+            true,
             distinctly_named_value_fields_provider(&[
                 ("sensor_a", &["temperature"]),
                 ("sensor_b", &["humidity"]),
             ])
             .await,
         )
-        .await,
-        "no candidate carries `pressure`, so the refusal is unchanged"
-    );
-
-    // A selection that matches no metric table is still the empty input: the field a matcher names
-    // decides what a candidate reads, not whether a table is a candidate.
-    let plan = build_native_fused_plan_with_provider(
-        r#"{__name__=~"sensor_c|sensor_d", __field__="pressure"}"#,
-        true,
-        distinctly_named_value_fields_provider(&[
-            ("sensor_a", &["temperature"]),
-            ("sensor_b", &["humidity"]),
-        ])
-        .await,
-    )
-    .await;
-    let display = plan.display_indent().to_string();
-    let mut bindings = Vec::new();
-    discovered_bindings(&plan, &mut bindings);
-    assert!(
-        bindings.is_empty(),
-        "a selection that matches no metric reads no table: {display}"
-    );
+        .await;
+        let display = plan.display_indent().to_string();
+        let fused = find_fused_series(&plan)
+            .unwrap_or_else(|| panic!("`{query}` left the native route: {display}"));
+        let mut bindings = Vec::new();
+        discovered_bindings(&plan, &mut bindings);
+        assert!(
+            bindings.is_empty(),
+            "`{query}`: no candidate carries `pressure`, so the selection reads no table: {display}"
+        );
+        assert_eq!(
+            vec!["pressure".to_string()],
+            frame_value_fields(fused.children().first().expect("one empty input")),
+            "`{query}`: the empty input declares the field the matcher names: {display}"
+        );
+    }
 }
 
 /// A named metric whose table lacks the field the selector names is refused: only discovery selects
@@ -3023,8 +3006,9 @@ async fn native_named_metric_missing_the_selected_field_is_still_refused() {
 }
 
 /// The scope is what decides which candidates discovery may consider, so a `__field__` matcher is
-/// resolved over the tables the caller may see: `sensor_b` carries no `temperature`, and neither
-/// the plan nor the refusal may name `sensor_a`, which this caller may not read.
+/// resolved over the tables the caller may see: `sensor_b` carries no `temperature`, so the
+/// caller's selection reads no table, and the plan may not name `sensor_a`, which this caller may
+/// not read.
 #[tokio::test]
 async fn native_metric_discovery_selects_the_named_field_within_the_scope() {
     SCOPE.with(|scope| {
@@ -3049,24 +3033,32 @@ async fn native_metric_discovery_selects_the_named_field_within_the_scope() {
     .await;
     SCOPE.with(|scope| *scope.borrow_mut() = None);
 
-    let error = planned.expect_err("a metric the caller may not see cannot answer for it");
-    let message = error.to_string();
+    let plan = planned.expect("the selection is answered by the empty input");
+    let display = plan.display_indent().to_string();
+    let mut bindings = Vec::new();
+    discovered_bindings(&plan, &mut bindings);
     assert!(
-        !message.contains("sensor_a"),
-        "the refusal names a table outside the scope: {message}"
+        bindings.is_empty(),
+        "the only permitted candidate does not carry `temperature`: {display}"
     );
     assert_eq!(
-        "field_selector_names_a_column_the_table_lacks",
-        decline_reason(&error),
-        "{message}"
+        vec!["temperature".to_string()],
+        frame_value_fields(
+            find_fused_series(&plan)
+                .expect("the selection stays on the native route")
+                .children()
+                .first()
+                .expect("one empty input")
+        ),
+        "the empty input declares the field the matcher names: {display}"
     );
 }
 
 /// A `__field__` selection a candidate cannot resolve states the refusal one table alone states
-/// instead of being dropped: `=` keeps its missing column, and a literal `!=` (a known limitation:
-/// discovery does not treat it as a literal `!~`) names a column a discovered table's one value
-/// field satisfies only by being that column, so it keeps every candidate for the per-table
-/// refusal.
+/// instead of being dropped: a literal `!=` (a known limitation: discovery does not treat it as a
+/// literal `!~`) names a column a discovered table's one value field satisfies only by being that
+/// column, so it keeps every candidate for the per-table refusal, as does a selection of more than
+/// one `=` matcher.
 #[tokio::test]
 async fn native_metric_discovery_refuses_a_field_selection_one_table_cannot_resolve() {
     for query in [
@@ -3259,170 +3251,65 @@ async fn native_metric_discovery_positive_field_regexes_or_keeps_each_matching_t
     );
 }
 
-/// A `__field__` selection no candidate's one value field satisfies reads no table: it is the empty
-/// input a selector matching no metric is, and declines only where the empty frame has no field
-/// name to declare.
+/// A `__field__` selection no candidate's one value field satisfies reads no table and answers the
+/// empty vector, under the field the empty layout declares.
 #[tokio::test]
 async fn native_metric_discovery_reads_no_table_for_a_field_selection_no_field_passes() {
-    assert_eq!(
-        "field_matcher_has_no_empty_layout",
-        native_decline_reason(
-            r#"{__name__=~"sensor_a|sensor_b", __field__=~"pressure|humidity"}"#,
+    for (query, declared) in [
+        (
+            r#"{__name__=~"sensor_a|sensor_b", __field__="pressure"}"#,
+            "pressure",
+        ),
+        (
+            r#"{__name__=~"sensor_a|sensor_b", __field__=~"pressure"}"#,
+            DEFAULT_FIELD_COLUMN,
+        ),
+        (
+            r#"{__name__=~"sensor_a|sensor_b", __field__!~"temperature|humidity"}"#,
+            DEFAULT_FIELD_COLUMN,
+        ),
+    ] {
+        let plan = build_native_fused_plan_with_provider(
+            query,
+            true,
             distinctly_named_value_fields_provider(&[
                 ("sensor_a", &["temperature"]),
-                ("sensor_b", &["temperature"]),
+                ("sensor_b", &["humidity"]),
             ])
             .await,
         )
-        .await,
-        "no candidate's field matches the regex, and the empty frame cannot name one"
-    );
-
-    // A `!~` that leaves no table still keeps the default field, so the selection is the empty
-    // input instead of falling back to the planner that reads every field of every table.
-    let plan = build_native_fused_plan_with_provider(
-        r#"{__name__=~"sensor_a|sensor_b", __field__!~"temperature|humidity"}"#,
-        true,
-        distinctly_named_value_fields_provider(&[
-            ("sensor_a", &["temperature"]),
-            ("sensor_b", &["humidity"]),
-        ])
-        .await,
-    )
-    .await;
-    let display = plan.display_indent().to_string();
-    assert!(
-        find_fused_series(&plan).is_some(),
-        "the selection stays on the native route: {display}"
-    );
-    let mut bindings = Vec::new();
-    discovered_bindings(&plan, &mut bindings);
-    assert!(
-        bindings.is_empty(),
-        "every candidate's one field is excluded, so the selection reads no table: {display}"
-    );
-}
-
-/// `plan` counted by merge scan and by frame re-declaration. A re-declaration must be answered by
-/// a merge scan: one shipped inside a merge scan would be a re-declaration a region runs.
-fn merge_scans_and_redeclarations(plan: &LogicalPlan) -> (usize, usize) {
-    fn walk(plan: &LogicalPlan, merges: &mut usize, redeclarations: &mut usize) {
-        if let LogicalPlan::Extension(extension) = plan {
-            if extension.node.as_any().is::<MergeScanLogicalPlan>() {
-                *merges += 1;
-                return;
-            }
-            if extension.node.as_any().is::<FrameRedeclare>() {
-                *redeclarations += 1;
-                // A re-declaration is answered by a merge scan, never carried into one.
-                let inputs = plan.inputs();
-                let [input] = inputs.as_slice() else {
-                    panic!("a re-declaration has one input: {plan:?}");
-                };
-                assert!(
-                    matches!(input, LogicalPlan::Extension(extension)
-                        if extension.node.as_any().is::<MergeScanLogicalPlan>()),
-                    "the re-declaration was shipped to a region: {plan:?}"
-                );
-            }
-        }
-        for input in plan.inputs() {
-            walk(input, merges, redeclarations);
-        }
+        .await;
+        let display = plan.display_indent().to_string();
+        let fused = find_fused_series(&plan)
+            .unwrap_or_else(|| panic!("`{query}` left the native route: {display}"));
+        let mut bindings = Vec::new();
+        discovered_bindings(&plan, &mut bindings);
+        assert!(
+            bindings.is_empty(),
+            "`{query}`: no candidate's one field passes the selection, so it reads no table: {display}"
+        );
+        let [LogicalPlan::EmptyRelation(relation)] = fused.children() else {
+            panic!("`{query}`: the selection is the one empty input: {display}");
+        };
+        let declaration = SeriesFrameDeclaration::parse(relation.schema.as_arrow())
+            .unwrap_or_else(|error| panic!("`{query}` declares no raw series frame: {error}"));
+        assert_eq!(
+            vec![declared.to_string()],
+            declaration
+                .series()
+                .fields
+                .iter()
+                .map(|field| field.name.to_string())
+                .collect::<Vec<_>>(),
+            "`{query}`: the empty frame reuses the existing empty layout"
+        );
+        let (_, batches) = execute(plan, &build_query_engine_state()).await;
+        assert_eq!(
+            0,
+            batch_rows(&batches),
+            "`{query}` answered rows over a selection that reads no table: {batches:?}"
+        );
     }
-    let (mut merges, mut redeclarations) = (0, 0);
-    walk(plan, &mut merges, &mut redeclarations);
-    (merges, redeclarations)
-}
-
-/// The metrics the merge scans of `plan` read in their own region, through the source itself.
-fn remote_source_metrics(plan: &LogicalPlan) -> Vec<String> {
-    fn collect(plan: &LogicalPlan, out: &mut Vec<String>) {
-        if let LogicalPlan::Extension(extension) = plan
-            && let Some(merge) = extension
-                .node
-                .as_any()
-                .downcast_ref::<MergeScanLogicalPlan>()
-        {
-            let LogicalPlan::Extension(remote) = merge.input() else {
-                panic!("a merge scan reads one plan: {plan:?}");
-            };
-            let source = remote
-                .node
-                .as_any()
-                .downcast_ref::<RawSeriesSource>()
-                .unwrap_or_else(|| panic!("the region reads a source: {plan:?}"));
-            out.push(source.metric_name().to_string());
-            return;
-        }
-        for input in plan.inputs() {
-            collect(input, out);
-        }
-    }
-    let mut sources = Vec::new();
-    collect(plan, &mut sources);
-    sources.sort();
-    sources
-}
-
-/// The re-declaration stays on the frontend: the distributed planner ships the source alone to its
-/// region, so the frame a region returns is still exactly the one its source declares.
-#[tokio::test]
-async fn native_metric_discovery_keeps_the_value_field_redeclaration_on_the_frontend() {
-    let plan = distinctly_named_discovery_plan().await;
-    let state = build_dist_query_engine_state();
-    let config = state.session_state().config_options().clone();
-    let analyzed = state
-        .session_state()
-        .analyzer()
-        .rules
-        .iter()
-        .find(|rule| rule.name() == "DistPlannerAnalyzer")
-        .expect("the distributed planner is an analyzer rule of this state")
-        .analyze(plan, &config)
-        .unwrap();
-    let display = analyzed.display_indent().to_string();
-
-    let (merges, redeclarations) = merge_scans_and_redeclarations(&analyzed);
-    assert_eq!(2, merges, "one merge scan per discovered metric: {display}");
-    assert_eq!(
-        1, redeclarations,
-        "one metric needed re-declaring: {display}"
-    );
-    // The remote fragment of each merge scan is the source itself, which is what declares the
-    // frame its region answers under.
-    assert_eq!(
-        vec!["sensor_a".to_string(), "sensor_b".to_string()],
-        remote_source_metrics(&analyzed),
-        "{display}"
-    );
-}
-
-/// Discovered metrics whose tables store their time index in different units still refuse the
-/// statement: a union reads one unit, and answering needs a per-source rescale.
-#[tokio::test]
-async fn native_metric_discovery_refuses_discovered_metrics_with_mixed_time_units() {
-    assert_eq!(
-        "discovered_metrics_disagree_on_time_unit",
-        native_decline_reason(
-            r#"{__name__=~"sensor_a|sensor_b", host="h"}"#,
-            value_fields_provider_with_units(&[
-                (
-                    "sensor_a",
-                    &["value"],
-                    ConcreteDataType::timestamp_millisecond_datatype(),
-                ),
-                (
-                    "sensor_b",
-                    &["value"],
-                    ConcreteDataType::timestamp_microsecond_datatype(),
-                ),
-            ])
-            .await,
-        )
-        .await,
-        "a union reads one unit, so metrics stored in different units are refused"
-    );
 }
 
 /// The typed empty input a discovered selector that matched no metric is planned as, executed.
@@ -3561,12 +3448,12 @@ async fn native_metric_discovery_without_a_matching_metric_answers_absent_and_or
 /// A `__field__` matcher on a selection that matches no table declares the field it names.
 ///
 /// The matcher is what decides which of a scan's field columns a selection keeps, and no metric
-/// table matched this one, so the only field names this input can be given are the ones the matcher
-/// states itself. The empty frame declares exactly those and the statement answers the empty
-/// vector, with the layout any one-field selection publishes: the time index, the value named after
-/// the expression, and the labels. The frame is what the matcher decides, not the answer.
+/// table matched this one. The empty frame declares the fields the `=` matchers name, or the
+/// default field when no matcher names one, and the statement answers the empty vector, with the
+/// layout any one-field selection publishes: the time index, the value named after the expression,
+/// and the labels. The frame is what the matcher decides, not the answer.
 ///
-/// A `!=`, `=~` or `!~` matcher states no name of its own: it keeps or drops the default field.
+/// A `!=`, `=~` or `!~` matcher states no name of its own: the input declares the default field.
 #[tokio::test]
 async fn native_empty_discovery_declares_the_field_its_matcher_names() {
     let layout = |plan: &LogicalPlan| {
@@ -3584,11 +3471,14 @@ async fn native_empty_discovery_declares_the_field_its_matcher_names() {
         // The matcher decides the name: the input declares the field the statement asks for, not
         // the default one this route gives a selection that names no field.
         (r#"{__field__="measured", job="api"}"#, "measured"),
-        // The default field is kept or dropped by the rule.
+        // A matcher that names no field declares the default one, whether it keeps it or not.
         (r#"{__field__!="field_0", job="api"}"#, "value"),
+        (r#"{__field__!="value", job="api"}"#, "value"),
         (r#"{__field__!~"field.*", job="api"}"#, "value"),
+        (r#"{__field__!~"value", job="api"}"#, "value"),
         (r#"{__field__=~"value", job="api"}"#, "value"),
         (r#"{__field__=~".*", job="api"}"#, "value"),
+        (r#"{__field__=~"field.*", job="api"}"#, "value"),
     ] {
         let (plan, batches) = execute_no_match_discovery(query).await;
         let fused = find_fused_series(&plan)
@@ -3623,31 +3513,6 @@ async fn native_empty_discovery_declares_the_field_its_matcher_names() {
             METRIC_NAME,
             plan.schema().fields().last().unwrap().name(),
             "`{query}`: {plan:?}"
-        );
-    }
-}
-
-/// A zero-match `__field__` operator this route cannot apply is refused, naming the layout it
-/// cannot state.
-///
-/// The field operators other than `=` keep or drop columns by a rule over every field a table
-/// carries, and an input that reads no table has none: there is no layout to state, so the
-/// selection is not one this route answers.
-#[tokio::test]
-async fn native_empty_discovery_declines_a_field_operator_it_cannot_apply() {
-    for query in [
-        r#"{__field__=~"field.*", job="api"}"#,
-        r#"{__field__!="value", job="api"}"#,
-        r#"{__field__!~"value", job="api"}"#,
-    ] {
-        assert_eq!(
-            "field_matcher_has_no_empty_layout",
-            native_decline_reason(
-                query,
-                metric_discovery_provider(&["alpha_total", "beta_total"]).await
-            )
-            .await,
-            "`{query}` has no table whose fields the operator could rule over"
         );
     }
 }

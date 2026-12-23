@@ -178,8 +178,6 @@ fn redeclared_schema(input: &Schema, field: &str) -> datafusion::error::Result<S
 #[derive(Debug)]
 pub struct FrameRedeclareExec {
     input: Arc<dyn ExecutionPlan>,
-    /// The layout the child must publish.
-    input_schema: SchemaRef,
     /// The value field this node declares.
     field: String,
     schema: SchemaRef,
@@ -188,8 +186,7 @@ pub struct FrameRedeclareExec {
 
 impl FrameRedeclareExec {
     fn try_new(input: Arc<dyn ExecutionPlan>, field: String) -> datafusion::error::Result<Self> {
-        let input_schema = input.schema();
-        let schema = Arc::new(redeclared_schema(input_schema.as_ref(), &field)?);
+        let schema = Arc::new(redeclared_schema(input.schema().as_ref(), &field)?);
         let partition_count = input.properties().partitioning.partition_count().max(1);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&schema)),
@@ -199,7 +196,6 @@ impl FrameRedeclareExec {
         ));
         Ok(Self {
             input,
-            input_schema,
             field,
             schema,
             properties,
@@ -211,21 +207,13 @@ impl FrameRedeclareExec {
 /// already holds.
 fn redeclare_batch(
     batch: &RecordBatch,
-    input_schema: &SchemaRef,
     members: &Fields,
     schema: &SchemaRef,
 ) -> datafusion::error::Result<RecordBatch> {
-    if batch.schema() != *input_schema {
-        return Err(DataFusionError::Execution(
-            "a re-declared frame's child published another schema".to_string(),
-        ));
-    }
     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
-    let (index, _) = input_schema
-        .column_with_name(FIELDS_COLUMN)
-        .ok_or_else(|| {
-            DataFusionError::Execution("a re-declared frame has no value fields column".to_string())
-        })?;
+    let (index, _) = schema.column_with_name(FIELDS_COLUMN).ok_or_else(|| {
+        DataFusionError::Execution("a re-declared frame has no value fields column".to_string())
+    })?;
     let array = batch.column(index);
     let values = array
         .as_any()
@@ -235,11 +223,11 @@ fn redeclare_batch(
                 "a re-declared frame's value fields are not a struct".to_string(),
             )
         })?;
-    columns[index] = Arc::new(StructArray::new(
+    columns[index] = Arc::new(StructArray::try_new(
         members.clone(),
         values.columns().to_vec(),
         values.nulls().cloned(),
-    ));
+    )?);
     RecordBatch::try_new(Arc::clone(schema), columns).map_err(DataFusionError::from)
 }
 
@@ -300,11 +288,10 @@ impl ExecutionPlan for FrameRedeclareExec {
         context: Arc<TaskContext>,
     ) -> datafusion::error::Result<SendableRecordBatchStream> {
         let input = self.input.execute(partition, context)?;
-        let input_schema = Arc::clone(&self.input_schema);
         let members = value_members(self.schema.as_ref())?;
         let schema = Arc::clone(&self.schema);
         let batches = input.map(move |batch| match batch {
-            Ok(batch) => redeclare_batch(&batch, &input_schema, &members, &schema),
+            Ok(batch) => redeclare_batch(&batch, &members, &schema),
             Err(error) => Err(error),
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(

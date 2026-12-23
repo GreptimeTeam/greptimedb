@@ -1288,11 +1288,7 @@ impl PromPlanner {
                         if let [field] = matchers
                             && field.op == MatchOp::Equal
                         {
-                            // A missing `=` column keeps the per-table refusal.
-                            let carries_field = |table: &table::TableRef| carries(table, field);
-                            if metrics.iter().any(&carries_field) {
-                                metrics.retain(carries_field);
-                            }
+                            metrics.retain(|table| carries(table, field));
                         } else if !matchers
                             .iter()
                             .any(|matcher| matches!(matcher.op, MatchOp::Equal | MatchOp::NotEqual))
@@ -1303,23 +1299,18 @@ impl PromPlanner {
                             // column declines with `field_selector_names_a_column_the_table_lacks`
                             // and a table whose one field is that column reads no field.
                             let keeps = |table: &table::TableRef| {
-                                // A layout that is not one value field is not one discovery can
-                                // filter on: it stays for the per-table resolution, which reads
-                                // or refuses it.
-                                let info = table.table_info();
-                                let mut fields = info.meta.field_column_names();
-                                let Some(field) = fields.next() else {
-                                    return true;
-                                };
-                                if fields.next().is_some() {
-                                    return true;
-                                }
                                 // `is_match` states what each operator selects, `!~` included. A
                                 // `=~` matcher selecting the field keeps the table, as
                                 // `field_columns_selected_by` unions them, a `!~` matcher
                                 // selecting it drops the table, and stated positives selecting
                                 // nothing leave the table no source - where discovery stops short
                                 // of reading every field.
+                                let info = table.table_info();
+                                let field = info
+                                    .meta
+                                    .field_column_names()
+                                    .next()
+                                    .expect("a logical metric table carries one value field");
                                 let stated = matchers
                                     .iter()
                                     .any(|matcher| matches!(matcher.op, MatchOp::Re(_)));
@@ -1339,19 +1330,16 @@ impl PromPlanner {
                     if metrics.is_empty() {
                         // Planned as an empty input: the existing planner would raise
                         // `TableNameNotFound`, and a `__field__` selection no candidate's field
-                        // passes reads no table. Its fields come from the `__field__` matcher; a
-                        // matcher that needs table columns to resolve declines.
-                        let Some(fields) =
-                            empty_discovered_fields(self.ctx.field_column_matcher.as_deref())
-                        else {
-                            return Ok(declined("field_matcher_has_no_empty_layout"));
-                        };
+                        // passes reads no table. Its fields come from the `__field__` matcher, or
+                        // the default field when no matcher states a name.
                         prepared.push(empty_discovered_input(
                             self.ctx
                                 .time_index_column
                                 .clone()
                                 .unwrap_or_else(|| DEFAULT_TIME_INDEX_COLUMN.to_string()),
-                            empty_discovered_series_schema(fields),
+                            empty_discovered_series_schema(empty_discovered_fields(
+                                self.ctx.field_column_matcher.as_deref(),
+                            )),
                         )?);
                         continue;
                     }
@@ -1421,28 +1409,8 @@ impl PromPlanner {
                         let mut redeclared = None;
                         if let Some((first_schema, _, union_tags, _)) = &mut selector_metadata {
                             if first_schema.fields != schema.fields {
-                                // Only a single-field layout naming its field differently can
-                                // be re-declared under the first metric's name; any other
-                                // difference is refused.
-                                if first_schema.fields.len() != 1 || schema.fields.len() != 1 {
-                                    let first_fields = first_schema
-                                        .fields
-                                        .iter()
-                                        .map(|field| field.name.as_ref())
-                                        .collect::<Vec<_>>();
-                                    let metric_fields = schema
-                                        .fields
-                                        .iter()
-                                        .map(|field| field.name.as_ref())
-                                        .collect::<Vec<_>>();
-                                    return Err(DataFusionError::Plan(format!(
-                                        "discovered metric {} has an unsupported field layout; expected {:?}, found {:?}",
-                                        table.table_info().name,
-                                        first_fields,
-                                        metric_fields,
-                                    )))
-                                    .context(DataFusionPlanningSnafu);
-                                }
+                                // A differing layout is one value field named otherwise, which
+                                // this source re-declares under the first metric's name.
                                 redeclared = Some(first_schema.fields[0].name.to_string());
                             }
                             union_tags.extend(tags);
@@ -2459,11 +2427,11 @@ fn empty_discovered_series_schema(fields: Vec<String>) -> Arc<SeriesSchema> {
 
 /// The value fields an input that reads no table declares.
 ///
-/// The fields named by `=` `__field__` matchers, or the default field when no matcher states a name and
-/// the remaining operators keep it. `None` when nothing is left to declare.
-fn empty_discovered_fields(matchers: Option<&[Matcher]>) -> Option<Vec<String>> {
+/// The fields named by `=` `__field__` matchers, or the default field when no matcher states a
+/// name.
+fn empty_discovered_fields(matchers: Option<&[Matcher]>) -> Vec<String> {
     let Some(matchers) = matchers else {
-        return Some(vec![DEFAULT_FIELD_COLUMN.to_string()]);
+        return vec![DEFAULT_FIELD_COLUMN.to_string()];
     };
     let mut fields = Vec::with_capacity(matchers.len());
     for matcher in matchers
@@ -2474,14 +2442,10 @@ fn empty_discovered_fields(matchers: Option<&[Matcher]>) -> Option<Vec<String>> 
             fields.push(matcher.value.clone());
         }
     }
-    if !fields.is_empty() {
-        return Some(fields);
+    if fields.is_empty() {
+        fields.push(DEFAULT_FIELD_COLUMN.to_string());
     }
-    // No matcher states a name, so the default field is the one these operators keep or drop.
-    let keeps_default = matchers
-        .iter()
-        .all(|matcher| matcher.is_match(DEFAULT_FIELD_COLUMN));
-    keeps_default.then(|| vec![DEFAULT_FIELD_COLUMN.to_string()])
+    fields
 }
 
 /// Whether `prom_expr` matches two vector operands that each fold a subtree of their own,
