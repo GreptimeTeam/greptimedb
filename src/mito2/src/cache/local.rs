@@ -67,7 +67,14 @@ const MAX_TTL: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
 
 /// Options of an independent [`LocalFileCache`].
 pub struct LocalFileCacheOptions {
-    /// Bytes the published files may occupy. A file that does not fit alone is rejected.
+    /// Bytes the index holds before it evicts. A file that does not fit alone is rejected.
+    ///
+    /// This bounds the indexed bytes, which is what the cache evicts against. It does not bound
+    /// the directory: a writer stages its bytes under `<root>/tmp/` before publishing, and an
+    /// evicted file stays on disk, and stays counted in [`LocalFileUsage::occupied_bytes`], until
+    /// its last reader closes. A caller that needs a physical bound keeps `occupied_bytes` plus
+    /// the bytes it lets in flight inside its own budget; [`LocalFileUsage::writers`] and
+    /// [`LocalFileWriter::written`] report that in-flight state.
     pub capacity: ReadableSize,
     /// Idle time after which a file expires. A read restarts the timer.
     pub ttl: Option<Duration>,
@@ -118,15 +125,21 @@ pub trait LocalFileCacheObserver: Send + Sync + 'static {
 }
 
 /// Point-in-time usage of one [`LocalFileCache`].
+///
+/// The byte counts are exact object bytes, not the rounded weights Moka evicts against, and they
+/// exclude the staging files of in-progress writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalFileUsage {
-    /// Capacity the cache was created with.
+    /// Capacity the cache was created with. See [`LocalFileCacheOptions::capacity`] for what it
+    /// bounds.
     pub capacity_bytes: u64,
-    /// Bytes still on disk. Includes a file that was evicted while a reader holds it open.
+    /// Bytes still on disk. Includes a file that was evicted while a reader holds it open and a
+    /// file whose removal is still pending.
     pub occupied_bytes: u64,
     /// Files on disk, including a file that was evicted while a reader holds it open.
     pub files: u64,
-    /// Writers that have not published or discarded yet.
+    /// Writers that have not published or discarded yet. Each may hold up to `capacity` staged
+    /// bytes under `<root>/tmp/`.
     pub writers: usize,
 }
 
