@@ -2255,7 +2255,11 @@ fn classify_live_error(error: Error) -> AttemptOutcome {
 fn is_skippable_publish_error(error: &Error) -> bool {
     match error {
         Error::EditRegion { source, .. } => is_skippable_publish_error(source),
-        Error::CompactionCancelled { .. }
+        // The manifest validator rejects a snapshot that moved on (metadata, truncation,
+        // tails, inputs) or a region that cannot maintain; the selected group is intact,
+        // so this is a conflict to retry later, not a failed merge.
+        Error::SeriesIndexPublicationRejected { .. }
+        | Error::CompactionCancelled { .. }
         | Error::SeriesIndexMergeExpired { .. }
         | Error::RegionBusy { .. }
         | Error::RegionState { .. }
@@ -3830,6 +3834,78 @@ mod tests {
         assert_eq!(region.version().ssts.series_indexes().len(), 2);
         let manifest = region.manifest_ctx.manifest().await;
         assert_eq!(manifest.series_indexes.len(), 2);
+        engine.stop().await.unwrap();
+    }
+
+    /// A publication rejected because the region moved on must be a skip, not a failed
+    /// group: recording it as a failure also suppresses every later background wake.
+    #[tokio::test]
+    async fn test_stale_snapshot_rejection_is_skipped_not_suppressed() {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        let region = create_mergeable_series_region(&engine, region_id).await;
+        let version = region.version();
+        let inputs: Vec<_> = version.ssts.series_indexes().values().cloned().collect();
+        assert_eq!(inputs.len(), DEFAULT_MERGE_FAN_IN);
+        let truncated = version.truncated_entry_id;
+        // The attempt selected its inputs while the metadata was one version older.
+        let mut stale = (*version.metadata).clone();
+        stale.schema_version += 1;
+        let stale = Arc::new(stale);
+        drop(version);
+        let edit = RegionEdit {
+            series_indexes_to_add: vec![FileMeta {
+                region_id,
+                file_id: FileId::random(),
+                file_size: 1024,
+                ..Default::default()
+            }
+            .into()],
+            series_indexes_to_remove: inputs.iter().map(FileHandle::file_id).collect(),
+            ..Default::default()
+        };
+        let result = region
+            .manifest_ctx
+            .publish_series_indexes(
+                &edit,
+                truncated,
+                &stale,
+                &inputs,
+                false,
+                None,
+                None,
+                None,
+            )
+            .await;
+        let Err(SeriesIndexPublishFailure::Rejected(error)) = result else {
+            panic!("a stale snapshot must be rejected");
+        };
+        assert!(
+            matches!(error, Error::SeriesIndexPublicationRejected { .. }),
+            "the manifest validator must reject the stale snapshot: {error}"
+        );
+        assert!(
+            matches!(classify_publish_error(error), AttemptOutcome::Skipped(_)),
+            "a stale snapshot is a conflict to retry, not a failed merge"
+        );
+        // Publishes that cannot be retried stay failures.
+        assert!(matches!(
+            classify_publish_error(
+                InvalidRequestSnafu {
+                    region_id,
+                    reason: "malformed output"
+                }
+                .build()
+            ),
+            AttemptOutcome::Failed(_)
+        ));
+        assert_eq!(region.version().ssts.series_indexes().len(), DEFAULT_MERGE_FAN_IN);
         engine.stop().await.unwrap();
     }
 
