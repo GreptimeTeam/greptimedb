@@ -159,7 +159,6 @@ jobs:
       - name: Test query regression tooling
         run: |
           python3 tests/perf/test_query_regression_runner_compaction_toctou.py
-          python3 tests/perf/test_prom_rollup_cache_real_tail_slide.py
           python3 tests/perf/test_query_regression_runner_otlp_trace_load.py
           python3 tests/perf/test_query_regression_summary_otlp.py
           python3 tests/perf/test_query_regression_case_selection.py

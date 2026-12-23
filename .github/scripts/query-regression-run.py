@@ -29,7 +29,6 @@ import sys
 import time
 import uuid
 import urllib.request
-from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -448,7 +447,6 @@ def run_remote_case(
     candidate_bin: Path,
     fixture_generator: Path,
     runner: Path,
-    measure_context: Any = None,
 ) -> int:
     ports = allocate_ports(16)
     targets = [
@@ -484,13 +482,6 @@ def run_remote_case(
         render_status = subprocess.run(render, check=False).returncode
         if render_status != 0:
             return render_status
-        extra_frontend_config = getattr(args, "remote_frontend_config_extra", None)
-        if extra_frontend_config:
-            if not isinstance(extra_frontend_config, str):
-                raise RuntimeError("remote_frontend_config_extra must be a string")
-            existing = target.frontend_config.read_text(encoding="utf-8")
-            separator = "" if not existing or existing.endswith("\n") else "\n"
-            target.frontend_config.write_text(existing + separator + extra_frontend_config, encoding="utf-8")
 
     procs: dict[tuple[str, str], subprocess.Popen[bytes]] = {}
     report = work_dir / "query-regression-report.json"
@@ -519,9 +510,7 @@ def run_remote_case(
             "--candidate-http-port", str(targets[1].http_port),
             "--output", str(report), "--http-timeout", str(args.http_timeout),
         ]
-        context = measure_context(targets) if measure_context is not None else nullcontext()
-        with context:
-            measure_status = subprocess.run(measure, check=False).returncode
+        measure_status = subprocess.run(measure, check=False).returncode
         if measure_status != 0 and not report.exists():
             return measure_status
 
