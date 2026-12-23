@@ -444,7 +444,7 @@ async fn write_samples_inner(
     let SstWriteContext {
         guard,
         cancellation,
-        // Narthex objects are shared with Phase 2; their parts are written directly.
+        // Narthex parts are written directly; the bypass hook covers Parquet.
         remote_write: _,
     } = options.context;
     if options.op_type == OperationType::Compact {

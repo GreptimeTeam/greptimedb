@@ -623,7 +623,7 @@ impl CompactionContext {
         self.cache_manager.remote_cache()?;
         Some(Arc::new(RemoteReadContext {
             storage_name: self.region_options.storage.clone(),
-            window_secs: (self.time_window_size > 0).then_some(self.time_window_size),
+            time_window_size: (self.time_window_size > 0).then_some(self.time_window_size),
             logical_region_id: Some(self.region_id),
         }))
     }
@@ -641,7 +641,7 @@ impl CompactionContext {
             storage_name: self.region_options.storage.clone(),
             logical_region_id: self.region_id,
             cache_window_start,
-            window_secs: self.time_window_size,
+            time_window_size: self.time_window_size,
             max_pending_bytes: DEFAULT_BYPASS_PENDING_BYTES,
             queue_capacity: DEFAULT_BYPASS_QUEUE_CAPACITY,
         }))

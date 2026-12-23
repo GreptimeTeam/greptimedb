@@ -655,7 +655,7 @@ impl ScanRegion {
         let remote_read = self.cache_strategy.remote_cache().map(|_| {
             Arc::new(RemoteReadContext {
                 storage_name: self.version.options.storage.clone(),
-                window_secs: self
+                time_window_size: self
                     .version
                     .compaction_time_window
                     .map(|window| window.as_secs() as i64),

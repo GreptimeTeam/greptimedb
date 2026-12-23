@@ -24,19 +24,19 @@ use common_time::Timestamp;
 use common_time::timestamp::TimeUnit;
 use common_time::timestamp_millis::BucketAligned;
 
-/// Aligns the window of `end` to the start of its `window_secs` bucket, in seconds.
+/// Aligns the window of `end` to the start of its `time_window_size` bucket, in seconds.
 ///
 /// The caller passes the inclusive upper bound of an object's time range: the
 /// boundary second belongs to the window that starts at it.
 ///
 /// Returns `None` when the window is not positive, the conversion to seconds or
 /// the alignment overflows.
-pub(crate) fn align_window_start(end: Timestamp, window_secs: i64) -> Option<i64> {
-    if window_secs <= 0 {
+pub(crate) fn align_window_start(end: Timestamp, time_window_size: i64) -> Option<i64> {
+    if time_window_size <= 0 {
         return None;
     }
     end.convert_to(TimeUnit::Second)
-        .and_then(|ts| ts.value().align_by_bucket(window_secs))
+        .and_then(|ts| ts.value().align_by_bucket(time_window_size))
 }
 
 /// Returns the routing window of an object whose time range ends at `end`.
@@ -45,8 +45,8 @@ pub(crate) fn align_window_start(end: Timestamp, window_secs: i64) -> Option<i64
 /// represent routes to `0`: an unknown window is a stable bucket that every
 /// reader of that object agrees on, while a missing window width must not
 /// disable caching by making the route node-dependent.
-pub fn route_window_start(end: Timestamp, window_secs: i64) -> i64 {
-    align_window_start(end, window_secs).unwrap_or(0)
+pub fn route_window_start(end: Timestamp, time_window_size: i64) -> i64 {
+    align_window_start(end, time_window_size).unwrap_or(0)
 }
 
 #[cfg(test)]

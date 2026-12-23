@@ -123,6 +123,7 @@ impl TwcsCandidates {
         }
         self.active_window
     }
+
     /// Materializes the selected candidates off the async runtime. The snapshot
     /// supplies unselected peers for tombstone safety, even after truncation.
     pub(crate) async fn finish(self) -> Result<PickerOutput> {

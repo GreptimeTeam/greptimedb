@@ -52,7 +52,7 @@ pub(crate) struct RemoteSstBypass {
     cancel: CancellationToken,
     max_pending_bytes: usize,
     cache_window_start: i64,
-    window_secs: i64,
+    time_window_size: i64,
 }
 
 impl RemoteSstBypass {
@@ -114,7 +114,7 @@ impl RemoteSstBypass {
             cancel,
             max_pending_bytes: ctx.max_pending_bytes.max(1),
             cache_window_start: ctx.cache_window_start,
-            window_secs: ctx.window_secs,
+            time_window_size: ctx.time_window_size,
         })
     }
 
@@ -164,7 +164,8 @@ impl RemoteSstBypass {
         // The authorization holds only for the exact window it named. A window
         // the caller cannot represent proves nothing, so only a successful
         // alignment equal to the approved start may publish.
-        if align_window_start(file_time_end, self.window_secs) != Some(self.cache_window_start) {
+        if align_window_start(file_time_end, self.time_window_size) != Some(self.cache_window_start)
+        {
             self.cancel.cancel();
             return;
         }
@@ -174,7 +175,7 @@ impl RemoteSstBypass {
         if sender
             .try_send(WriteFrame::Finish {
                 file_size,
-                // Layout hints arrive with Phase 2 prefetch.
+                // The receiver derives its layout from the object; no hints yet.
                 layout_slices: Vec::new(),
             })
             .is_err()
@@ -238,7 +239,7 @@ mod tests {
             storage_name: Some("S3".to_string()),
             logical_region_id: RegionId::new(1024, 7),
             cache_window_start: 120,
-            window_secs: 60,
+            time_window_size: 60,
             max_pending_bytes: DEFAULT_BYPASS_PENDING_BYTES,
             queue_capacity: DEFAULT_BYPASS_QUEUE_CAPACITY,
         }
@@ -330,7 +331,7 @@ mod tests {
         let cache = Arc::new(InMemoryRemoteCache::default());
         let ctx = RemoteWriteContext {
             cache_window_start: 0,
-            window_secs: 3,
+            time_window_size: 3,
             ..context(cache.clone())
         };
         let bypass = RemoteSstBypass::open(&ctx, "p3".to_string(), cache_owner());
@@ -348,7 +349,7 @@ mod tests {
         let cache = Arc::new(InMemoryRemoteCache::default());
         let ctx = RemoteWriteContext {
             cache_window_start: 0,
-            window_secs: 60,
+            time_window_size: 60,
             ..context(cache.clone())
         };
         let bypass = RemoteSstBypass::open(&ctx, "p4".to_string(), cache_owner());

@@ -1922,7 +1922,7 @@ impl RowGroupReaderBuilder {
                 meta.file_size,
                 meta.region_id,
                 meta.time_range.1,
-                context.window_secs,
+                context.time_window_size,
                 context.logical_region_id,
             ),
         })
@@ -5023,6 +5023,7 @@ mod tests {
 
         assert!(should_read_pk_as_binary_with_limit(&meta, 1024));
     }
+
     #[tokio::test]
     async fn test_remote_read_target_is_shared_across_observing_regions() {
         use bytes::Bytes;
@@ -5054,7 +5055,7 @@ mod tests {
         let context = |region: RegionId| {
             Arc::new(RemoteReadContext {
                 storage_name: Some("S3".to_string()),
-                window_secs: Some(60),
+                time_window_size: Some(60),
                 logical_region_id: Some(region),
             })
         };

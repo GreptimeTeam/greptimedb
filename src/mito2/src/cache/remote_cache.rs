@@ -162,7 +162,7 @@ impl RemoteObjectInfo {
     /// Builds the identity of one Parquet SST.
     ///
     /// `file_time_end` is the inclusive upper bound of the file's time range;
-    /// `window_secs` is the window width the caller used for its own windows.
+    /// `time_window_size` is the window width the caller used for its own windows.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn parquet(
         storage_name: Option<&str>,
@@ -170,7 +170,7 @@ impl RemoteObjectInfo {
         file_size: u64,
         physical_region_id: RegionId,
         file_time_end: Timestamp,
-        window_secs: Option<i64>,
+        time_window_size: Option<i64>,
         logical_region_id: Option<RegionId>,
     ) -> Self {
         Self {
@@ -178,7 +178,7 @@ impl RemoteObjectInfo {
             path,
             file_size,
             physical_region_id,
-            time_window_start: route_window_start(file_time_end, window_secs.unwrap_or(0)),
+            time_window_start: route_window_start(file_time_end, time_window_size.unwrap_or(0)),
             logical_region_id,
             object_kind: ObjectKind::Parquet,
         }
@@ -208,7 +208,7 @@ pub struct RemoteReadContext {
     /// Object store alias of the region. `None` is the default store.
     pub storage_name: Option<String>,
     /// Window width of the region, in seconds.
-    pub window_secs: Option<i64>,
+    pub time_window_size: Option<i64>,
     /// Region that observed the read.
     pub logical_region_id: Option<RegionId>,
 }
@@ -244,7 +244,7 @@ pub struct RemoteWriteContext {
     /// Window start the picker approved, in seconds.
     pub cache_window_start: i64,
     /// Window width, in seconds.
-    pub window_secs: i64,
+    pub time_window_size: i64,
     /// Maximum queued bytes per output (4 MiB by default). A single encoded
     /// write over this limit disables caching for the whole SST, even with an
     /// empty queue. The object store upload continues.
@@ -259,7 +259,7 @@ impl fmt::Debug for RemoteWriteContext {
             .field("storage_name", &self.storage_name)
             .field("logical_region_id", &self.logical_region_id)
             .field("cache_window_start", &self.cache_window_start)
-            .field("window_secs", &self.window_secs)
+            .field("time_window_size", &self.time_window_size)
             .finish_non_exhaustive()
     }
 }

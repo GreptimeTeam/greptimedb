@@ -1139,8 +1139,7 @@ mod tests {
         }
     }
 
-    /// Writes one SST and returns the cache the writer bypassed.
-    /// Result of one authorized write.
+    /// One authorized write, with the outputs and the bytes it uploaded.
     struct BypassWrite {
         cache: Arc<InMemoryRemoteCache>,
         ssts: SstInfoArray,
@@ -1169,7 +1168,7 @@ mod tests {
             storage_name: None,
             logical_region_id: region_id,
             cache_window_start: authorized_window,
-            window_secs: 60,
+            time_window_size: 60,
             max_pending_bytes: DEFAULT_BYPASS_PENDING_BYTES,
             queue_capacity: DEFAULT_BYPASS_QUEUE_CAPACITY,
         };
@@ -1233,7 +1232,10 @@ mod tests {
                 file_size,
                 layout_slices,
             } => {
-                assert!(layout_slices.is_empty(), "Phase 1 carries no layout hints");
+                assert!(
+                    layout_slices.is_empty(),
+                    "the bypass sends no layout hints yet"
+                );
                 Some(*file_size)
             }
             WriteFrame::Chunk(_) => None,
@@ -1493,7 +1495,7 @@ mod tests {
             storage_name: None,
             logical_region_id: region_id,
             cache_window_start: 0,
-            window_secs: 60,
+            time_window_size: 60,
             max_pending_bytes: DEFAULT_BYPASS_PENDING_BYTES,
             queue_capacity: DEFAULT_BYPASS_QUEUE_CAPACITY,
         })))
@@ -1607,7 +1609,7 @@ mod tests {
             storage_name: None,
             logical_region_id: region_id,
             cache_window_start: 0,
-            window_secs: 60,
+            time_window_size: 60,
             max_pending_bytes: DEFAULT_BYPASS_PENDING_BYTES,
             queue_capacity: DEFAULT_BYPASS_QUEUE_CAPACITY,
         })));
