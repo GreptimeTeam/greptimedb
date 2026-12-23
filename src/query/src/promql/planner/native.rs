@@ -26,7 +26,7 @@
 //! scan.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -44,8 +44,6 @@ use datafusion::logical_expr::{
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::Expr as DfExpr;
 use datafusion_expr::Expr;
-use datafusion_optimizer::optimize_projections::OptimizeProjections;
-use datafusion_optimizer::{OptimizerContext, OptimizerRule};
 use datatypes::data_type::DataType as _;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
@@ -1941,9 +1939,10 @@ impl PromPlanner {
             } else {
                 None
             };
-        // Projection pruning narrows the scan of the already-placed `Partial` producer; it does
-        // not place the split or relax the complete-series route proof above.
-        let local_partial_projection = partial_on_regions
+        // A verified metric-table scan of an already-placed `Partial` producer narrows to the
+        // columns its admitted prefix reads; it does not place the split or relax the
+        // complete-series route proof above.
+        let narrow_partial_projection = partial_on_regions
             && statement_kind == Some(FieldKind::Float)
             && prepared.len() == 1
             && {
@@ -2070,89 +2069,26 @@ impl PromPlanner {
                 let Some(rawinput) = children.into_iter().next() else {
                     return Ok(declined("split_aggregate_has_no_input"));
                 };
-                let publish_grid = Arc::clone(&grid);
-                let promql = Arc::from(expression.as_str());
-                let binding = FusedSeriesBinding {
-                    grid: publish_grid,
-                    time_index: time.clone(),
-                    tags,
-                    metric_name: metric,
-                };
-                let (state_accumulators, state_grid) = match &partial.root().output {
-                    NativeType::AggregateState(state) => {
-                        (state.accumulators.len(), Arc::clone(&state.grid))
-                    }
-                    _ => {
-                        return Err(DataFusionError::Plan(format!(
-                            "the partial tree for `{promql}` does not produce aggregate state"
-                        )))
-                        .context(DataFusionPlanningSnafu);
-                    }
-                };
-                // Value columns are all floats or all histograms, which need not match the state's kind.
-                let histogram_type = native_histogram_value_type().as_arrow_type();
-                let values = value_schema
-                    .fields()
-                    .iter()
-                    .filter(|field| {
-                        field.data_type() == &ArrowDataType::Float64
-                            || field.data_type() == &histogram_type
-                    })
-                    .count();
-                if values != state_accumulators {
-                    return Err(DataFusionError::Plan(format!(
-                        "the partial state for `{promql}` has {state_accumulators} accumulator(s), but the output schema declares \
-                         {values} value column(s)"
-                    )))
-                    .context(DataFusionPlanningSnafu);
-                }
-                // The cut aggregate's grid differs from the statement's when a subquery above the cut re-grids.
-                let partial_binding = FusedSeriesBinding {
-                    grid: state_grid,
-                    ..binding.clone()
-                };
-                let partial = FusedSeries::try_new_state_export(
-                    Arc::clone(&promql),
-                    partial,
-                    partial_binding,
-                    vec![rawinput],
-                )
-                .context(DataFusionPlanningSnafu)?;
-                let partial = if local_partial_projection {
-                    OptimizeProjections::new()
-                        .rewrite(
-                            LogicalPlan::Extension(Extension {
-                                node: Arc::new(partial.with_local_partial_projection()),
-                            }),
-                            &OptimizerContext::new(),
-                        )
-                        .context(DataFusionPlanningSnafu)?
-                        .data
+                let rawinput = if narrow_partial_projection {
+                    narrow_partial_scan(rawinput, &partial, &tags)?
                 } else {
-                    LogicalPlan::Extension(Extension {
-                        node: Arc::new(partial),
-                    })
+                    rawinput
                 };
-                let output_schema = match format {
-                    FusedOutputFormat::PlainRows => value_schema,
-                    FusedOutputFormat::SeriesFrame => {
-                        let frame = FusedSeries::series_frame_schema(&final_tree)
-                            .context(DataFusionPlanningSnafu)?;
-                        Arc::new(
-                            DFSchema::try_from(frame.as_ref().clone())
-                                .context(DataFusionPlanningSnafu)?,
-                        )
-                    }
-                };
-                let node = FusedSeries::try_new_with_format(
-                    promql,
+                let publish_grid = Arc::clone(&grid);
+                let node = plan_split_aggregate(
+                    Arc::from(expression.as_str()),
+                    partial,
                     final_tree,
-                    binding,
-                    vec![partial],
-                    output_schema,
+                    FusedSeriesBinding {
+                        grid: publish_grid,
+                        time_index: time.clone(),
+                        tags,
+                        metric_name: metric,
+                    },
+                    rawinput,
+                    value_schema,
                     format,
-                )
-                .context(DataFusionPlanningSnafu)?;
+                )?;
                 let plan = LogicalPlan::Extension(Extension {
                     node: Arc::new(node),
                 });
@@ -2900,6 +2836,117 @@ fn fused_output_schema(
     segment::fused_output_schema(&value_names, tags, time_index, field_kind)
         .map(Some)
         .context(DataFusionPlanningSnafu)
+}
+
+/// Narrows a verified regional `Partial` producer's table scan to the columns its prefix reads.
+///
+/// The scan keeps its existing source indices, their field-first order, its non-tag columns and
+/// its filters; only bound tags the admitted prefix does not read leave the projection.
+fn narrow_partial_scan(
+    rawinput: LogicalPlan,
+    partial: &NativeTree,
+    tags: &[String],
+) -> Result<LogicalPlan> {
+    let LogicalPlan::TableScan(scan) = rawinput else {
+        return Ok(rawinput);
+    };
+    let Some(needed) = FusedSeries::local_partial_reads(partial, tags) else {
+        return Ok(LogicalPlan::TableScan(scan));
+    };
+    let bound_labels: HashSet<&str> = tags.iter().map(String::as_str).collect();
+    let source_schema = scan.source.schema();
+    let read_indices = scan
+        .projection
+        .clone()
+        .unwrap_or_else(|| (0..source_schema.fields().len()).collect());
+    let projection = read_indices
+        .into_iter()
+        .filter(|&index| {
+            let name = source_schema.field(index).name();
+            !bound_labels.contains(name.as_str()) || needed.contains(name.as_str())
+        })
+        .collect::<Vec<_>>();
+    let scan = TableScanBuilder::from(scan)
+        .with_projection(Some(projection))
+        .build()
+        .context(DataFusionPlanningSnafu)?;
+    Ok(LogicalPlan::TableScan(scan))
+}
+
+/// Builds the two nodes a split native aggregate runs in.
+///
+/// A state-exporting [`FusedSeries`] runs the per-series prefix and the `Partial` aggregate over
+/// `rawinput`; the returned node runs the `Final` aggregate and the suffix in `format`. The
+/// physical planner puts a `SeriesRepartitionExec` between them. `value_schema`'s value columns
+/// must match the partial state's accumulator count.
+fn plan_split_aggregate(
+    promql: Arc<str>,
+    partial: NativeTree,
+    final_tree: NativeTree,
+    binding: FusedSeriesBinding,
+    rawinput: LogicalPlan,
+    value_schema: DFSchemaRef,
+    format: FusedOutputFormat,
+) -> Result<FusedSeries> {
+    let state_accumulators = match &partial.root().output {
+        NativeType::AggregateState(state) => state.accumulators.len(),
+        _ => {
+            return Err(DataFusionError::Plan(format!(
+                "the partial tree for `{promql}` does not produce aggregate state"
+            )))
+            .context(DataFusionPlanningSnafu);
+        }
+    };
+    // Value columns are all floats or all histograms, which need not match the state's kind.
+    let histogram_type = native_histogram_value_type().as_arrow_type();
+    let values = value_schema
+        .fields()
+        .iter()
+        .filter(|field| {
+            field.data_type() == &ArrowDataType::Float64 || field.data_type() == &histogram_type
+        })
+        .count();
+    if values != state_accumulators {
+        return Err(DataFusionError::Plan(format!(
+            "the partial state for `{promql}` has {state_accumulators} accumulator(s), but the output schema declares \
+             {values} value column(s)"
+        )))
+        .context(DataFusionPlanningSnafu);
+    }
+    // The cut aggregate's grid differs from the statement's when a subquery above the cut re-grids.
+    let partial_binding = FusedSeriesBinding {
+        grid: match &partial.root().output {
+            NativeType::AggregateState(state) => Arc::clone(&state.grid),
+            _ => Arc::clone(&binding.grid),
+        },
+        ..binding.clone()
+    };
+    let partial = FusedSeries::try_new_state_export(
+        Arc::clone(&promql),
+        partial,
+        partial_binding,
+        vec![rawinput],
+    )
+    .context(DataFusionPlanningSnafu)?;
+    let output_schema = match format {
+        FusedOutputFormat::PlainRows => value_schema,
+        FusedOutputFormat::SeriesFrame => {
+            let frame =
+                FusedSeries::series_frame_schema(&final_tree).context(DataFusionPlanningSnafu)?;
+            Arc::new(DFSchema::try_from(frame.as_ref().clone()).context(DataFusionPlanningSnafu)?)
+        }
+    };
+    FusedSeries::try_new_with_format(
+        promql,
+        final_tree,
+        binding,
+        vec![LogicalPlan::Extension(Extension {
+            node: Arc::new(partial),
+        })],
+        output_schema,
+        format,
+    )
+    .context(DataFusionPlanningSnafu)
 }
 
 /// The time-range filter a selector's scan reads, from the millisecond bounds its compiled

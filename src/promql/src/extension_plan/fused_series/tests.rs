@@ -2558,15 +2558,60 @@ fn deserialized_partial_projection_requires_an_admitted_prefix() {
         )
         .unwrap();
         let decoded = FusedSeries::deserialize(&node.serialize().unwrap()).unwrap();
+        let mut needed = std::collections::HashSet::new();
         assert!(
-            !decoded.admits_local_partial_aggregate(),
+            super::local_partial_reads(decoded.tree(), &decoded.binding().tags, &mut needed)
+                .is_none(),
             "{tree} must not admit a local partial projection"
         );
     }
 }
 
 #[test]
-fn local_projected_scan_requires_semantic_labels_and_allows_filter_only_tags() {
+fn local_projected_scan_checks_binding_and_order() {
+    let plan = |labels: &[&str], tags: Vec<String>, logical: &[&str], projection: &[&str]| {
+        let tree = partial_tree(rate_tree(), AggregateKind::Sum, labels);
+        let node = FusedSeries::try_new_state_export(
+            Arc::from(PROMQL),
+            tree.clone(),
+            binding_of(&tree, tags),
+            vec![input_plan(frame_schema())],
+        )
+        .unwrap();
+        let input = local_projected_scan(logical, projection);
+        let source = input.label_source().clone();
+        let ordering = input.raw_series_ordering();
+        node.to_execution_plan(vec![(input as Arc<dyn ExecutionPlan>, source, ordering)])
+    };
+    let both = || vec![HOST.to_string(), JOB.to_string()];
+
+    plan(&[HOST], both(), &[HOST, JOB], &["host", "value", "ts"])
+        .expect("the required grouping label is projected");
+    let missing = plan(&[HOST], both(), &[HOST, JOB], &["job", "value", "ts"])
+        .expect_err("a projection missing a required grouping label is refused");
+    assert!(missing.to_string().contains("required labels"), "{missing}");
+    let order = plan(
+        &[HOST, JOB],
+        both(),
+        &[JOB, HOST],
+        &["host", "job", "value", "ts"],
+    )
+    .expect_err("a projection in another order is refused");
+    assert!(order.to_string().contains("required labels"), "{order}");
+    let cross = plan(
+        &[JOB],
+        vec![HOST.to_string()],
+        &[HOST, JOB],
+        &["job", "value", "ts"],
+    )
+    .expect_err("a projection outside the Fused binding is refused");
+    assert!(cross.to_string().contains("required labels"), "{cross}");
+    plan(&[], both(), &[HOST, JOB], &["value", "ts"])
+        .expect("an empty projection is admitted when the aggregate reads no labels");
+}
+
+#[test]
+fn rebuilt_scan_child_must_keep_its_binding_tags() {
     let tree = partial_tree(rate_tree(), AggregateKind::Sum, &[HOST]);
     let node = FusedSeries::try_new_state_export(
         Arc::from(PROMQL),
@@ -2575,91 +2620,31 @@ fn local_projected_scan_requires_semantic_labels_and_allows_filter_only_tags() {
         vec![input_plan(frame_schema())],
     )
     .unwrap();
-    let plan = |projection: &[&str]| {
+    let scan = |projection: &[&str]| {
         let input = local_projected_scan(&[HOST, JOB], projection);
         let source = input.label_source().clone();
         let ordering = input.raw_series_ordering();
-        node.to_execution_plan(vec![(input as Arc<dyn ExecutionPlan>, source, ordering)])
+        (input as Arc<dyn ExecutionPlan>, source, ordering)
     };
-
-    assert!(
-        plan(&["host", "value", "ts"]).is_ok(),
-        "the required grouping label is projected"
-    );
-    assert!(
-        plan(&["host", "job", "value", "ts"]).is_ok(),
-        "a filter-only label present in the scan projection is allowed"
-    );
-    let error = plan(&["job", "value", "ts"])
-        .expect_err("a projection missing the required grouping label is refused");
-    assert!(error.to_string().contains("required labels"), "{error}");
-
-    let ungrouped = partial_tree(rate_tree(), AggregateKind::Sum, &[]);
-    let node = FusedSeries::try_new_state_export(
-        Arc::from(PROMQL),
-        ungrouped.clone(),
-        binding_of(&ungrouped, vec![HOST.to_string(), JOB.to_string()]),
-        vec![input_plan(frame_schema())],
-    )
-    .unwrap();
-    let input = local_projected_scan(&[HOST, JOB], &["value", "ts"]);
-    let RawLabelSource::PrimaryKey { logical_tags, .. } = input.scan_binding() else {
-        panic!("the fixture is a projected scan");
+    let exec = node
+        .to_execution_plan(vec![scan(&["host", "value", "ts"])])
+        .unwrap();
+    let options = || ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute);
+    let job = scan(&["job", "value", "ts"]).0;
+    let route = |input: Arc<dyn ExecutionPlan>| {
+        Arc::new(SeriesRepartitionExec::try_new(input, 1).unwrap()) as Arc<dyn ExecutionPlan>
     };
-    assert!(logical_tags.is_empty());
-    let source = input.label_source().clone();
-    let ordering = input.raw_series_ordering();
-    node.to_execution_plan(vec![(input as Arc<dyn ExecutionPlan>, source, ordering)])
-        .expect("an empty projection is admitted when the aggregate reads no labels");
-}
-
-#[test]
-fn local_projected_scan_rejects_cross_binding_and_admits_missing_or_virtual_grouping() {
-    let plan =
-        |tree: &NativeTree, tags: Vec<String>, logical_tags: &[&str], projection: &[&str]| {
-            let node = FusedSeries::try_new_state_export(
-                Arc::from(PROMQL),
-                tree.clone(),
-                binding_of(tree, tags),
-                vec![input_plan(frame_schema())],
-            )
-            .unwrap();
-            let input = local_projected_scan(logical_tags, projection);
-            let source = input.label_source().clone();
-            let ordering = input.raw_series_ordering();
-            node.to_execution_plan(vec![(input as Arc<dyn ExecutionPlan>, source, ordering)])
-        };
-
-    let grouped_by_job = partial_tree(rate_tree(), AggregateKind::Sum, &[JOB]);
-    let error = plan(
-        &grouped_by_job,
-        vec![HOST.to_string()],
-        &[HOST, JOB],
-        &["job", "value", "ts"],
-    )
-    .expect_err("a projection outside the Fused binding is refused");
+    let wrapped = route(route(job));
+    let error = Arc::clone(&exec)
+        .replace_children(vec![wrapped], options())
+        .expect_err("a wrapper-around replacement scan with other labels is refused");
     assert!(
-        error.to_string().contains("local projected series scan"),
+        error.to_string().contains("replacement scan binding"),
         "{error}"
     );
-
-    let grouped_by_missing = partial_tree(rate_tree(), AggregateKind::Sum, &["missing"]);
-    plan(
-        &grouped_by_missing,
-        vec![HOST.to_string(), JOB.to_string()],
-        &[HOST, JOB],
-        &["value", "ts"],
-    )
-    .expect("a grouping label the binding does not carry needs no projection");
-
-    let grouped_by_name = partial_tree(rate_tree(), AggregateKind::Sum, &[NAME]);
-    plan(
-        &grouped_by_name,
-        vec![HOST.to_string(), NAME.to_string()],
-        &[HOST],
-        &["value", "ts"],
-    )
-    .expect("the virtual name is excluded from the binding's physical tags");
+    Arc::clone(&exec)
+        .replace_children(vec![scan(&["host", "value", "ts"]).0], options())
+        .expect("a replacement scan with the same binding rebuilds");
 }
 
 #[test]

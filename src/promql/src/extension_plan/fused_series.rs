@@ -357,9 +357,6 @@ pub struct FusedSeries {
     /// That a node is the producer cannot be read off its tree - the merge is at its root - so it is
     /// stated here by the caller that built the boundary.
     canonical_producer: bool,
-    /// Whether this locally built `Partial` producer may declare its read columns to DataFusion's
-    /// projection optimizer. This is local to the planning process and is not serialized.
-    local_partial_projection: bool,
 }
 
 /// FusedSeries envelope version. The format is not persisted, but a frontend and a datanode on
@@ -698,15 +695,7 @@ impl FusedSeries {
             output_schema,
             format,
             canonical_producer: false,
-            local_partial_projection: false,
         })
-    }
-
-    /// Allows this locally built `Partial` producer to declare the source columns its tree reads
-    /// to DataFusion's projection optimizer. The opt-in is not serialized.
-    pub fn with_local_partial_projection(mut self) -> Self {
-        self.local_partial_projection = true;
-        self
     }
 
     /// Creates a producer whose terminal canonical merge is answered per input partition.
@@ -744,7 +733,6 @@ impl FusedSeries {
             output_schema,
             format: FusedOutputFormat::SeriesFrame,
             canonical_producer: true,
-            local_partial_projection: false,
         })
     }
 
@@ -792,14 +780,44 @@ impl FusedSeries {
         &self.binding
     }
 
-    /// Whether the tree is an admitted regional `Partial` aggregate over this node's tags.
-    ///
-    /// The grouping may be empty, `by(...)` or `without(...)`; the scan's own projection decides
-    /// which labels it actually returns, and this only proves the prefix reads only labels the
-    /// binding can supply.
-    pub fn admits_local_partial_aggregate(&self) -> bool {
-        let mut needed = HashSet::with_capacity(self.binding.tags.len());
-        local_partial_reads(&self.tree, &self.binding.tags, &mut needed).is_some()
+    /// The labels an admitted local `Partial` aggregate tree reads, or `None` when `tree` is not
+    /// one.
+    pub fn local_partial_reads<'a>(
+        tree: &'a NativeTree,
+        tags: &'a [String],
+    ) -> Option<HashSet<&'a str>> {
+        let mut needed = HashSet::with_capacity(tags.len());
+        local_partial_reads(tree, tags, &mut needed)?;
+        Some(needed)
+    }
+
+    /// Whether `projected` is the full binding or a valid ordered local `Partial` projection.
+    pub(crate) fn local_projection_ok(
+        tree: &NativeTree,
+        tags: &[String],
+        projected: &[&str],
+        narrow_allowed: bool,
+    ) -> bool {
+        let bound = move || {
+            tags.iter()
+                .map(String::as_str)
+                .filter(|t| *t != METRIC_NAME)
+        };
+        if projected.iter().copied().eq(bound()) {
+            return true;
+        }
+        if !narrow_allowed {
+            return false;
+        }
+        let Some(needed) = Self::local_partial_reads(tree, tags) else {
+            return false;
+        };
+        let mut binding = bound();
+        if !projected.iter().all(|tag| binding.any(|b| b == *tag)) {
+            return false;
+        }
+        let projected: HashSet<&str> = projected.iter().copied().collect();
+        bound().all(|tag| !needed.contains(tag) || projected.contains(tag))
     }
 
     /// The physical node that runs raw frame sources as this node's inputs.
@@ -836,10 +854,10 @@ impl FusedSeries {
                 self.children.len()
             )));
         }
-        let binding_tags: Arc<[String]> = Arc::from(self.binding.tags.clone());
+        check_scan_bindings(&self.tree, &self.binding.tags, self.format, &inputs)?;
         let tags: Arc<[String]> =
             if matches!(self.tree.root().output, NativeType::AggregateState(_)) {
-                Arc::clone(&binding_tags)
+                Arc::from(self.binding.tags.clone())
             } else {
                 Arc::from(self.output_tags()?)
             };
@@ -1026,7 +1044,6 @@ impl FusedSeries {
             output_schema,
             self.binding.time_index.clone(),
             tags,
-            binding_tags,
             self.binding.metric_name.clone(),
             self.format,
             self.canonical_producer,
@@ -1126,29 +1143,6 @@ impl UserDefinedLogicalNodeCore for FusedSeries {
         Vec::new()
     }
 
-    fn necessary_children_exprs(&self, _output_columns: &[usize]) -> Option<Vec<Vec<usize>>> {
-        if !self.local_partial_projection {
-            return None;
-        }
-        if self.children.len() != 1 {
-            return None;
-        }
-        let LogicalPlan::TableScan(scan) = &self.children[0] else {
-            return None;
-        };
-        let mut needed = HashSet::with_capacity(self.binding.tags.len());
-        local_partial_reads(&self.tree, &self.binding.tags, &mut needed)?;
-        let bound_labels: HashSet<&str> = self.binding.tags.iter().map(String::as_str).collect();
-        let mut required = Vec::new();
-        for (index, field) in scan.projected_schema.fields().iter().enumerate() {
-            let name = field.name().as_str();
-            if !bound_labels.contains(name) || needed.contains(name) {
-                required.push(index);
-            }
-        }
-        Some(vec![required])
-    }
-
     fn fmt_for_explain(&self, f: &mut Formatter) -> fmt::Result {
         write!(f, "FusedSeries")?;
         let mut has_params = false;
@@ -1189,7 +1183,6 @@ impl UserDefinedLogicalNodeCore for FusedSeries {
             output_schema: Arc::clone(&self.output_schema),
             format: self.format,
             canonical_producer: self.canonical_producer,
-            local_partial_projection: false,
         })
     }
 }
@@ -2219,9 +2212,6 @@ pub struct FusedSeriesExec {
     time_column: String,
     /// The tag column names, indexed by [`OutputColumn::Tag`].
     tags: Arc<[String]>,
-    /// The full logical tags the tree's input was bound with; a scan bound to a narrow subset is a
-    /// local label projection.
-    binding_tags: Arc<[String]>,
     /// The one metric every input series is named, taken from the binding.
     ///
     /// The canonical pass judged a dropped label set by this: a node that drops the metric name is
@@ -2438,29 +2428,79 @@ fn broadcast_preserves_partition_identity(
         && preserves_partition_identity(vector, labels)
 }
 
-/// The tags a scan binds when they are narrower than the full logical binding of the tree.
-fn narrow_scan_tags<'a>(
-    plan: &'a dyn ExecutionPlan,
-    binding_tags: &[String],
-) -> Option<&'a [BoundTag]> {
-    if let Some(scan) = crate::extension_plan::raw_series_source::series_scan(plan) {
-        let RawLabelSource::PrimaryKey { logical_tags, .. } = scan.scan_binding() else {
-            return None;
-        };
-        let full = logical_tags
-            .iter()
-            .map(|tag| tag.name.as_ref())
-            .eq(binding_tags
-                .iter()
-                .filter(|tag| tag.as_str() != METRIC_NAME)
-                .map(String::as_str));
-        return (!full).then_some(&logical_tags[..]);
+/// The key-bound tags a raw scan child exposes through any routing or cooperative wrapper.
+fn scan_binding_tags(plan: &dyn ExecutionPlan) -> Option<&[BoundTag]> {
+    if let Some(router) = plan.downcast_ref::<SeriesRepartitionExec>() {
+        return router
+            .children()
+            .into_iter()
+            .find_map(|child| scan_binding_tags(child.as_ref()));
     }
-    let router = plan.downcast_ref::<SeriesRepartitionExec>()?;
-    router
-        .children()
-        .into_iter()
-        .find_map(|child| narrow_scan_tags(child.as_ref(), binding_tags))
+    if let Some(cooperative) = plan.downcast_ref::<CooperativeExec>() {
+        return scan_binding_tags(cooperative.input().as_ref());
+    }
+    let scan = plan.downcast_ref::<SeriesScanExec>()?;
+    match scan.scan_binding() {
+        RawLabelSource::PrimaryKey { logical_tags, .. } => Some(&logical_tags[..]),
+        RawLabelSource::Explicit => None,
+    }
+}
+
+/// The key-bound tags an input plan or its supplied label source states.
+fn input_scan_tags<'a>(
+    input: &'a dyn ExecutionPlan,
+    source: &'a RawLabelSource,
+) -> Option<&'a [BoundTag]> {
+    scan_binding_tags(input).or_else(|| match source {
+        RawLabelSource::PrimaryKey { logical_tags, .. } => Some(&logical_tags[..]),
+        RawLabelSource::Explicit => None,
+    })
+}
+
+/// Rejects a direct raw scan whose narrowed projection is not a valid local `Partial` projection.
+fn check_scan_bindings(
+    tree: &NativeTree,
+    tags: &[String],
+    format: FusedOutputFormat,
+    inputs: &[(Arc<dyn ExecutionPlan>, RawLabelSource, SeriesOrdering)],
+) -> DataFusionResult<()> {
+    let narrow = format == FusedOutputFormat::SeriesFrame && inputs.len() == 1;
+    for (input, label_source, _) in inputs {
+        let Some(scan) = input_scan_tags(input.as_ref(), label_source) else {
+            continue;
+        };
+        let projected: Vec<&str> = scan.iter().map(|tag| tag.name.as_ref()).collect();
+        if !FusedSeries::local_projection_ok(tree, tags, &projected, narrow) {
+            return Err(DataFusionError::Plan("required labels missing".into()));
+        }
+    }
+    Ok(())
+}
+
+/// Rejects a rebuilt child whose key-bound scan tags differ from the input it replaces.
+fn check_replaced_scan_binding(
+    existing: &dyn ExecutionPlan,
+    source: &RawLabelSource,
+    replacement: &dyn ExecutionPlan,
+) -> DataFusionResult<()> {
+    let Some(next) = scan_binding_tags(replacement) else {
+        return Ok(());
+    };
+    let Some(previous) = input_scan_tags(existing, source) else {
+        return Err(DataFusionError::Plan(
+            "FusedSeriesExec replacement input has no scan binding".into(),
+        ));
+    };
+    if previous
+        .iter()
+        .map(|tag| tag.name.as_ref())
+        .eq(next.iter().map(|tag| tag.name.as_ref()))
+    {
+        return Ok(());
+    }
+    Err(DataFusionError::Plan(
+        "FusedSeriesExec replacement scan binding tags do not match its input".into(),
+    ))
 }
 
 /// Returns whether the bound logical tags cover every user-visible primary-key column.
@@ -2585,7 +2625,6 @@ impl FusedSeriesExec {
         output_schema: SchemaRef,
         time_column: String,
         tags: Arc<[String]>,
-        binding_tags: Arc<[String]>,
         metric_name: Option<Arc<str>>,
         format: FusedOutputFormat,
         canonical_producer: bool,
@@ -2721,40 +2760,6 @@ impl FusedSeriesExec {
                 )));
             }
             ensure_frame_matches_label_source(input.schema().as_ref(), label_source)?;
-            if let Some(projected) = narrow_scan_tags(input.as_ref(), &binding_tags) {
-                let mut needed = HashSet::with_capacity(tags.len());
-                let admitted = local_partial_reads(&tree, &tags, &mut needed).is_some();
-                let mut projected_tags = projected.iter();
-                let mut pending = projected_tags.next();
-                let mut required_present = true;
-                for bound in tags
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|tag| *tag != METRIC_NAME)
-                {
-                    if pending.is_some_and(|actual| actual.name.as_ref() == bound) {
-                        needed.remove(bound);
-                        pending = projected_tags.next();
-                    } else if needed.contains(bound) {
-                        required_present = false;
-                    }
-                }
-                let projected_in_binding = pending.is_none();
-                let valid = format == FusedOutputFormat::SeriesFrame
-                    && inputs.len() == 1
-                    && index == 0
-                    && source_kinds[index] == FusedInputKind::Raw
-                    && admitted
-                    && projected_in_binding
-                    && required_present;
-                if !valid {
-                    return Err(DataFusionError::Plan(
-                        "a local projected series scan is only valid for one validated regional \
-                         Partial over a single raw source whose required labels the projection carries"
-                            .into(),
-                    ));
-                }
-            }
             let expected_content = match source_kinds[index] {
                 FusedInputKind::Raw => FrameContent::Raw,
                 FusedInputKind::Evaluated => FrameContent::Evaluated,
@@ -2819,7 +2824,6 @@ impl FusedSeriesExec {
             classification: classification.into(),
             time_column,
             tags,
-            binding_tags,
             metric_name,
             output_schema,
             duplicate_evidence: Mutex::new(EvidenceClaims {
@@ -2953,8 +2957,11 @@ impl ExecutionPlan for FusedSeriesExec {
         let children = children
             .into_iter()
             .zip(&self.inputs)
-            .map(|(child, (_, label_source, ordering))| (child, label_source.clone(), *ordering))
-            .collect();
+            .map(|(child, (existing, label_source, ordering))| {
+                check_replaced_scan_binding(existing.as_ref(), label_source, child.as_ref())?;
+                Ok((child, label_source.clone(), *ordering))
+            })
+            .collect::<DataFusionResult<Vec<_>>>()?;
         // Rebuilt rather than patched: the new child's schema is what the frame is validated
         // against, so a child that changed shape is refused instead of decoded with a stale layout.
         // The candidate role is the one this node was built with, never re-read from the new
@@ -2966,7 +2973,6 @@ impl ExecutionPlan for FusedSeriesExec {
             self.output_schema.clone(),
             self.time_column.clone(),
             Arc::clone(&self.tags),
-            Arc::clone(&self.binding_tags),
             self.metric_name.clone(),
             self.format,
             self.canonical_producer,

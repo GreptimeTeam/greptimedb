@@ -168,27 +168,44 @@ fn plan_fused_series(
         ));
     }
     let mut series_inputs = Vec::with_capacity(physical_inputs.len());
-    let local_projection = physical_inputs.len() == 1 && fused.admits_local_partial_aggregate();
     for (physical, field_names) in physical_inputs.iter().zip(source_fields) {
         let Some(scan) = physical.downcast_ref::<RegionScanExec>() else {
             return Ok(None);
         };
         let prepared_scan = prepared_region_scan(scan, target_partitions)?;
-        let projected_tags =
-            (local_projection && prepared_scan.supports_partial_label_projection()).then(|| {
-                let schema = prepared_scan.schema();
-                let scan_names = schema
-                    .fields()
-                    .iter()
-                    .map(|field| field.name().as_str())
-                    .collect::<HashSet<_>>();
-                binding
+        let projected_tags = if physical_inputs.len() == 1
+            && prepared_scan.supports_partial_label_projection()
+        {
+            let schema = prepared_scan.schema();
+            let scan_names = schema
+                .fields()
+                .iter()
+                .map(|field| field.name().as_str())
+                .collect::<HashSet<_>>();
+            let projected: Vec<&str> = binding
+                .tags
+                .iter()
+                .filter(|tag| tag.as_str() != METRIC_NAME && scan_names.contains(tag.as_str()))
+                .map(String::as_str)
+                .collect();
+            if !FusedSeries::local_projection_ok(fused.tree(), &binding.tags, &projected, true) {
+                return Err(DataFusionError::Plan("required labels missing".into()));
+            }
+            let full = projected.len()
+                == binding
                     .tags
                     .iter()
-                    .filter(|tag| scan_names.contains(tag.as_str()))
-                    .cloned()
+                    .filter(|tag| tag.as_str() != METRIC_NAME)
+                    .count();
+            (!full).then(|| {
+                projected
+                    .into_iter()
+                    .map(str::to_string)
                     .collect::<Vec<_>>()
-            });
+            })
+        } else {
+            None
+        };
         let tags: &[String] = projected_tags.as_deref().unwrap_or(binding.tags.as_slice());
         let series_scan = series_scan_ready(&prepared_scan, metric_name, tags, &field_names)?;
         series_inputs.push((

@@ -445,7 +445,7 @@ impl RegionScanExec {
     /// Returns true when this prepared scan may be planned with only the logical tags its
     /// own output schema projects.
     pub fn supports_partial_label_projection(&self) -> bool {
-        if !self.is_partition_set || self.query_memory_tracker.is_some() {
+        if !self.is_partition_set {
             return false;
         }
         let scanner = self.scanner.lock().unwrap();

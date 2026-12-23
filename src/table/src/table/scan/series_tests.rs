@@ -468,7 +468,7 @@ fn context() -> Arc<TaskContext> {
 }
 
 #[test]
-fn partial_label_projection_support_requires_prepared_untracked_logical_metric_scan() {
+fn partial_label_projection_support_requires_prepared_logical_metric_scan() {
     let (scan, state, _) = named_fixture();
     assert!(!scan.supports_partial_label_projection());
     let mut scan = scan
@@ -483,7 +483,7 @@ fn partial_label_projection_support_requires_prepared_untracked_logical_metric_s
     assert!(scan.supports_partial_label_projection());
 
     scan.query_memory_tracker = Some(QueryMemoryTracker::builder(1024 * 1024).build());
-    assert!(!scan.supports_partial_label_projection());
+    assert!(scan.supports_partial_label_projection());
 }
 
 #[test]

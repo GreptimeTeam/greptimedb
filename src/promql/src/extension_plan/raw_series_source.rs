@@ -215,15 +215,18 @@ impl RawSeriesSource {
 
     /// The physical node over `series_scan`, the region's raw-series leaf for this binding.
     ///
-    /// A key-bound `series_scan` must bind these tags in order, excluding the virtual `__name__`.
+    /// A key-bound `series_scan` must bind these tags in order, excluding the virtual `__name__`;
+    /// a `CooperativeExec` around the scan does not hide its binding.
     pub fn to_per_series_execution_plan(
         &self,
         series_scan: Arc<dyn ExecutionPlan>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        if let Some(scan) = self::series_scan(series_scan.as_ref()) {
+            check_scan_binding(scan, &self.tags)?;
+        }
         Ok(Arc::new(RawSeriesSourceExec::try_new_with_provenance(
             series_scan,
             Arc::clone(&self.metric_name),
-            self.tags.clone(),
             self.fields.clone(),
             true,
         )?))
@@ -411,23 +414,63 @@ fn check_scan_binding(scan: &SeriesScanExec, tags: &[String]) -> DataFusionResul
     let RawLabelSource::PrimaryKey { logical_tags, .. } = scan.scan_binding() else {
         return Ok(());
     };
-    let expected = tags
-        .iter()
-        .filter(|tag| tag.as_str() != METRIC_NAME)
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    let actual = logical_tags
-        .iter()
-        .map(|tag| tag.name.as_ref())
-        .collect::<Vec<_>>();
-    if actual != expected {
+    check_tag_names(
+        logical_tags.iter().map(|tag| tag.name.as_ref()),
+        tags.iter()
+            .filter(|tag| tag.as_str() != METRIC_NAME)
+            .map(String::as_str),
+    )
+}
+
+/// Rejects a rebuild that replaces the child with a scan binding other tags.
+///
+/// A key-bound child already carries the binding [`RawSeriesSource::to_per_series_execution_plan`]
+/// checked, so a replacement is compared with it directly. Replacing a child that carries no
+/// binding with a key-bound scan is refused, because this node keeps no tags to check it against.
+fn check_replaced_scan_binding(
+    existing: &dyn ExecutionPlan,
+    replacement: &dyn ExecutionPlan,
+) -> DataFusionResult<()> {
+    let Some(scan) = series_scan(replacement) else {
+        return Ok(());
+    };
+    let RawLabelSource::PrimaryKey { logical_tags, .. } = scan.scan_binding() else {
+        return Ok(());
+    };
+    let Some(existing_tags) =
+        series_scan(existing).and_then(|existing| match existing.scan_binding() {
+            RawLabelSource::PrimaryKey { logical_tags, .. } => Some(logical_tags.as_ref()),
+            RawLabelSource::Explicit => None,
+        })
+    else {
         return Err(DataFusionError::Plan(format!(
-            "RawSeriesSourceExec scan binding tags [{}] do not match source tags [{}]",
-            actual.join(", "),
-            expected.join(", "),
+            "RawSeriesSourceExec cannot check replacement scan binding tags [{}] against a child that is not a key-bound scan",
+            logical_tags
+                .iter()
+                .map(|tag| tag.name.as_ref())
+                .collect::<Vec<_>>()
+                .join(", "),
         )));
+    };
+    check_tag_names(
+        logical_tags.iter().map(|tag| tag.name.as_ref()),
+        existing_tags.iter().map(|tag| tag.name.as_ref()),
+    )
+}
+
+/// Checks two tag-name sequences for equality without collecting them on the matching path.
+fn check_tag_names<'a, 'b>(
+    actual: impl Iterator<Item = &'a str> + Clone,
+    expected: impl Iterator<Item = &'b str> + Clone,
+) -> DataFusionResult<()> {
+    if actual.clone().eq(expected.clone()) {
+        return Ok(());
     }
-    Ok(())
+    Err(DataFusionError::Plan(format!(
+        "RawSeriesSourceExec scan binding tags [{}] do not match source tags [{}]",
+        actual.collect::<Vec<_>>().join(", "),
+        expected.collect::<Vec<_>>().join(", "),
+    )))
 }
 
 pub(super) fn typed_scan_chunks(
@@ -452,14 +495,12 @@ pub(super) fn typed_scan_chunks(
 /// The physical node: the region's raw-series leaf, re-labelling each scan partition in place.
 ///
 /// Local consumers can hand over the scan's validated chunks directly. Frame inputs are decoded
-/// when the child requires frame execution. A key-bound child scan must bind this source's own
-/// tags in order.
+/// when the child requires frame execution. A key-bound child scan binds the source's tags in
+/// order when built, and a rebuild must keep that binding.
 #[derive(Debug)]
 pub struct RawSeriesSourceExec {
     input: Arc<dyn ExecutionPlan>,
     metric_name: Arc<str>,
-    /// The source's own tags, checked against a key-bound child's scan binding.
-    tags: Vec<String>,
     series_schema: Arc<SeriesSchema>,
     /// The frame schema this node publishes, derived from the fields and [`ORDERING`].
     frame_schema: SchemaRef,
@@ -522,7 +563,6 @@ impl RawSeriesSourceExec {
     fn try_new_with_provenance(
         input: Arc<dyn ExecutionPlan>,
         metric_name: Arc<str>,
-        tags: Vec<String>,
         fields: Vec<String>,
         per_series_scan: bool,
     ) -> DataFusionResult<Self> {
@@ -533,9 +573,6 @@ impl RawSeriesSourceExec {
             return Err(DataFusionError::Plan(
                 "RawSeriesSourceExec child has zero partitions".to_string(),
             ));
-        }
-        if let Some(scan) = series_scan(input.as_ref()) {
-            check_scan_binding(scan, &tags)?;
         }
         // Rejects a child that is not a raw frame of these fields before the plan can run, and
         // validates the declared layout, the label binding of that layout, and an empty batch.
@@ -561,7 +598,6 @@ impl RawSeriesSourceExec {
         Ok(Self {
             input,
             metric_name,
-            tags,
             series_schema,
             frame_schema: published_frame,
             pass_through,
@@ -649,6 +685,8 @@ impl ExecutionPlan for RawSeriesSourceExec {
                 children.len()
             )));
         }
+        let child = children.swap_remove(0);
+        check_replaced_scan_binding(self.input.as_ref(), child.as_ref())?;
         let fields = self
             .series_schema
             .fields
@@ -656,9 +694,8 @@ impl ExecutionPlan for RawSeriesSourceExec {
             .map(|field| field.name.to_string())
             .collect();
         Ok(Arc::new(Self::try_new_with_provenance(
-            children.swap_remove(0),
+            child,
             Arc::clone(&self.metric_name),
-            self.tags.clone(),
             fields,
             self.per_series_scan,
         )?))
@@ -1787,13 +1824,14 @@ pub(crate) mod tests {
         assert_eq!(vec![expected], published);
     }
 
-    /// A scan binding fewer tags than the source declares is refused at construction.
+    /// A key-bound scan whose tags differ from the source's, in order, is refused when built.
     #[test]
-    fn a_scan_binding_missing_a_source_tag_is_refused_at_construction() {
+    fn to_per_series_execution_plan_rejects_a_mismatched_scan_binding() {
         let narrow = || -> Arc<dyn ExecutionPlan> {
             local_projected_scan(&["host", "job"], &["host", "value", "ts"])
         };
-        let error = raw_series_source_with_tags(&["host", "job"])
+        let source = raw_series_source_with_tags(&["host", "job"]);
+        let error = source
             .to_per_series_execution_plan(narrow())
             .expect_err("the scan binds only one of the source's tags");
         assert!(
@@ -1804,24 +1842,20 @@ pub(crate) mod tests {
         );
 
         let cooperative: Arc<dyn ExecutionPlan> = Arc::new(CooperativeExec::new(narrow()));
-        let error = raw_series_source_with_tags(&["host", "job"])
+        let error = source
             .to_per_series_execution_plan(cooperative)
             .expect_err("a cooperative wrapper keeps the narrower binding visible");
         assert!(error.to_string().contains("scan binding"), "{error}");
-    }
 
-    /// Tag order is part of the binding a keyed scan must match.
-    #[test]
-    fn a_scan_binding_in_another_tag_order_is_refused_at_construction() {
         let reordered: Arc<dyn ExecutionPlan> =
             local_projected_scan(&["job", "host"], &["host", "job", "value", "ts"]);
-        let error = raw_series_source_with_tags(&["host", "job"])
+        let error = source
             .to_per_series_execution_plan(reordered)
             .expect_err("tag order is part of the binding");
         assert!(error.to_string().contains("scan binding"), "{error}");
     }
 
-    /// Rebuilding the node keeps checking its own binding against the replacement scan.
+    /// Rebuilding the node keeps checking the binding of a replacement scan.
     #[test]
     fn replacing_a_child_with_a_mismatched_scan_binding_is_refused() {
         let full = || -> Arc<dyn ExecutionPlan> {
@@ -1854,14 +1888,17 @@ pub(crate) mod tests {
             .expect_err("a cooperative wrapper does not hide the narrower binding");
         assert!(error.to_string().contains("scan binding"), "{error}");
 
-        let reordered: Arc<dyn ExecutionPlan> =
-            local_projected_scan(&["job", "host"], &["host", "job", "value", "ts"]);
-        let error = Arc::clone(&root)
+        let framed = raw_source(framed_child(
+            child_frame(None, SeriesOrdering::Contiguous),
+            vec![],
+        ));
+        let mismatched = local_projected_scan(&["host", "job"], &["job", "value", "ts"]);
+        let error = Arc::clone(&framed)
             .replace_children(
-                vec![reordered],
+                vec![mismatched],
                 ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
             )
-            .expect_err("a rebuild must keep the source tag order");
+            .expect_err("a child without a binding cannot vouch for a scan");
         assert!(error.to_string().contains("scan binding"), "{error}");
     }
 
