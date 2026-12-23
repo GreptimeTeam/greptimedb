@@ -605,8 +605,8 @@ impl DatafusionQueryEngine {
 
         /// Absorbs the aggregate directly above the broadcast stage into its remote template:
         /// the regions run the partial state aggregate above the join template and the frontend
-        /// merges the states. A shape the split cannot represent or ship keeps the broadcast
-        /// stage with the aggregate still above it.
+        /// merges the states. A shape the split cannot represent keeps the broadcast stage with
+        /// the aggregate still above it.
         fn absorb_aggregate_above_broadcast(plan: &LogicalPlan) -> Option<LogicalPlan> {
             use common_function::aggrs::aggr_wrapper::{
                 StateMergeHelper, get_aggr_func, is_all_aggr_exprs_steppable,
@@ -743,11 +743,6 @@ impl DatafusionQueryEngine {
             )
             .ok()?;
             let split = StateMergeHelper::split_aggr_node(aggregate_over_remote).ok()?;
-            // The template is encoded into one region request before the build side is
-            // materialized, so an unencodable template keeps the aggregate on the frontend.
-            if crate::dist_plan::MergeScanExec::encode_plan(&split.lower_state).is_err() {
-                return None;
-            }
             let LogicalPlan::Aggregate(upper) = split.upper_merge else {
                 return None;
             };
@@ -767,7 +762,7 @@ impl DatafusionQueryEngine {
         // instead of keeping the frontend join of the whole plan: a plan may hold a join the
         // broadcast cannot serve above one it can, and the first must not cost the second its
         // rewrite. The cheap checks come first, the template and its encoding last.
-        for (original_join, left, right) in candidates {
+        'candidates: for (original_join, left, right) in candidates {
             // The materialized payload is encoded from the remote plan, and Substrait/Arrow IPC
             // can drop the JSON2 extension type that `JsonSchemaConcretizeRule` put on a boundary
             // schema. A JSON2 column on either side therefore keeps this join on the frontend.
@@ -879,15 +874,6 @@ impl DatafusionQueryEngine {
             if plan_contains_subquery(&remote_input) {
                 continue;
             }
-            // The remote join is encoded after the build side is materialized, and the regions run
-            // the plan the pinned Substrait consumer decodes from it, not the template: a template
-            // the producer rejects (e.g. a `SimilarTo` the producer does not support), or one the
-            // consumer reads differently, would fail or misread the query there. Both are checked
-            // on the template with the data slot still empty, while keeping the frontend join is
-            // still possible.
-            if !remote_join_round_trips(&remote_input, ctx).await {
-                continue;
-            }
             // The regions run `remote_input`; its only table scan is the probe fragment, so the
             // merge stage is routed to the probe regions. The broadcast planner wraps the local
             // build child in the stage that runs it once and binds the batches into the data slot
@@ -903,16 +889,19 @@ impl DatafusionQueryEngine {
             // columns of both tables, so a region cannot tell which side a pushed filter names
             // when both sides share a column name, and resolving it by name would silently drop
             // valid rows.
-            let outer = MaterializeBroadcastJoin::new(
-                remote_input,
+            let plain_stage = MaterializeBroadcastJoin::new(
+                remote_input.clone(),
                 build_plan,
                 probe.merge_scan.input().clone(),
-            );
+            )
+            .into_logical_plan();
 
             struct Replace {
                 original: Join,
                 replacement: LogicalPlan,
+                allow_aggregate: bool,
             }
+
             impl TreeNodeRewriter for Replace {
                 type Node = LogicalPlan;
                 fn f_up(
@@ -924,7 +913,8 @@ impl DatafusionQueryEngine {
                     {
                         return Ok(Transformed::yes(self.replacement.clone()));
                     }
-                    if let LogicalPlan::Aggregate(_) = &plan
+                    if self.allow_aggregate
+                        && let LogicalPlan::Aggregate(_) = &plan
                         && let Some(absorbed) = absorb_aggregate_above_broadcast(&plan)
                     {
                         return Ok(Transformed::yes(absorbed));
@@ -932,12 +922,44 @@ impl DatafusionQueryEngine {
                     Ok(Transformed::no(plan))
                 }
             }
-            return Ok(optimized_plan
-                .rewrite(&mut Replace {
-                    original: original_join,
-                    replacement: outer.into_logical_plan(),
-                })?
-                .data);
+
+            let rewrite = |allow_aggregate: bool| -> datafusion_common::Result<LogicalPlan> {
+                optimized_plan
+                    .clone()
+                    .rewrite(&mut Replace {
+                        original: original_join.clone(),
+                        replacement: plain_stage.clone(),
+                        allow_aggregate,
+                    })
+                    .map(|transformed| transformed.data)
+            };
+            // The regions run the plan the pinned Substrait consumer decodes from the template,
+            // including an absorbed aggregate state, so every stage of the candidate must
+            // round-trip with the data slot still empty while the frontend join is still possible.
+            let candidate = rewrite(true)?;
+            {
+                let mut stack = vec![&candidate];
+                while let Some(plan) = stack.pop() {
+                    if let LogicalPlan::Extension(extension) = plan
+                        && let Some(stage) = extension
+                            .node
+                            .as_any()
+                            .downcast_ref::<MaterializeBroadcastJoin>()
+                    {
+                        let template = stage.remote_input();
+                        if !remote_join_round_trips(template, ctx).await {
+                            if matches!(template, LogicalPlan::Aggregate(_))
+                                && remote_join_round_trips(&remote_input, ctx).await
+                            {
+                                return Ok(rewrite(false)?);
+                            }
+                            continue 'candidates;
+                        }
+                    }
+                    stack.extend(plan.inputs());
+                }
+            }
+            return Ok(candidate);
         }
 
         // No candidate serves a broadcast: keep the plan as the optimizer left it.
@@ -6707,7 +6729,7 @@ mod tests {
     }
 
     /// Aggregate shapes the split cannot represent, expressions that are unsafe in the regions
-    /// and a template the pinned Substrait producer cannot encode keep the aggregate on the
+    /// and a template the pinned Substrait codec cannot round-trip keep the aggregate on the
     /// frontend while the broadcast join is still materialized.
     #[tokio::test]
     async fn test_materialize_broadcast_rejects_unsupported_aggregate_pushdown() {
@@ -6760,6 +6782,7 @@ mod tests {
         let date_part_hour = |value: Expr| {
             datafusion_functions::datetime::date_part().call(vec![lit("hour"), value])
         };
+        let unary_log = |value: Expr| datafusion_functions::math::log().call(vec![value]);
         let cases = [
             (
                 "distinct",
@@ -6820,6 +6843,13 @@ mod tests {
             (
                 "unencodable",
                 aggregate(vec![col("build.host")], vec![count(similar_to)]),
+            ),
+            (
+                "unary log",
+                aggregate(
+                    vec![col("build.host")],
+                    vec![avg(unary_log(col("probe.number")))],
+                ),
             ),
         ];
         for (name, plan) in cases {
