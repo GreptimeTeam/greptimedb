@@ -153,6 +153,9 @@ impl<'a> TableBuilder<'a> {
                     String::from_utf8_lossy(name)
                 )));
             }
+            if value.is_empty() {
+                continue;
+            }
             let raw_tag_name = *name;
             let tag_value = Some(ValueData::StringValue(
                 prom_validation_mode.decode_string(value)?,
@@ -249,10 +252,20 @@ mod tests {
 
         builder
             .add_labels_and_samples(
-                &[PromLabel {
-                    name: b"tag0",
-                    value: b"v0",
-                }],
+                &[
+                    PromLabel {
+                        name: b"tag0",
+                        value: b"v0",
+                    },
+                    PromLabel {
+                        name: b"empty_only",
+                        value: b"",
+                    },
+                    PromLabel {
+                        name: b"tag1",
+                        value: b"",
+                    },
+                ],
                 &[Sample {
                     value: 1.0,
                     timestamp: 1,

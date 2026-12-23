@@ -834,15 +834,7 @@ impl NativeHistogramQuantile {
                 let q = read_scalar_f64_arg(&input[1], row, len, name)?;
                 let (value, info) = legacy_bridge::quantile_with_info(histogram, q);
                 if let Some(info) = info {
-                    let message = match info {
-                        NativeHistogramQuantileInfo::NaNSkew => {
-                            "input to histogram_quantile has NaN observations, result is skewed higher"
-                        }
-                        NativeHistogramQuantileInfo::NaNResult => {
-                            "input to histogram_quantile has NaN observations, result is NaN"
-                        }
-                    };
-                    record_info(&collector, message);
+                    record_info(&collector, histogram_eval::quantile_nan_info_message(info));
                 }
                 Ok(value)
             },
@@ -871,10 +863,7 @@ impl NativeHistogramFraction {
                 let (value, excluded_nans) =
                     legacy_bridge::fraction_with_info(histogram, lower, upper);
                 if excluded_nans {
-                    record_info(
-                        &collector,
-                        "input to histogram_fraction has NaN observations, which are excluded from all fractions",
-                    );
+                    record_info(&collector, histogram_eval::fraction_nan_info_message());
                 }
                 Ok(value)
             },

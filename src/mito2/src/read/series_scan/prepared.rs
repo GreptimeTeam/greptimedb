@@ -75,9 +75,10 @@ use crate::read::series_scan::{RawScanPreparation, raw};
 use crate::read::stream::ScanBatch;
 use crate::read::{BoxedRecordBatchStream, ScannerMetrics};
 use crate::region::options::MergeMode;
+use crate::series_index::columnar::reader::READ_AHEAD_PERMITS;
 use crate::series_index::format::{
     self, FormatReader, MergeSamples, SampleSelection, SamplesBatch, SamplesFormatReader,
-    SamplesReadRequest, SeriesReadRequest,
+    SamplesReadRequest, SeriesReadRequest, TableIdSelection,
 };
 use crate::series_index::samples::{SampleIds, encode_metric_prefix};
 use crate::series_index::{MetricSeriesId, ROW_COUNT_COLUMN};
@@ -211,6 +212,17 @@ pub(super) fn same_labels(left: &RawLabelSource, right: &RawLabelSource) -> bool
     }
 }
 
+fn table_id_selection_from_values(values: &[Value]) -> Option<TableIdSelection> {
+    let mut table_ids = Vec::with_capacity(values.len());
+    for value in values {
+        match value {
+            Value::UInt32(table_id) => table_ids.push(*table_id),
+            _ => return None,
+        }
+    }
+    Some(TableIdSelection::only(table_ids))
+}
+
 /// Pushes the supported conjuncts into the request.
 ///
 /// The second element reports, for every input conjunct, whether `ColumnarReader`
@@ -245,12 +257,19 @@ fn series_read_request(schema: &Schema, conjuncts: &[&Expr]) -> (SeriesReadReque
             accepted.push(false);
             continue;
         }
-        if filter.column_name() == DATA_SCHEMA_TABLE_ID_COLUMN_NAME
-            && filter.is_eq()
-            && let Some(Value::UInt32(table_id)) = filter.literal_value()
-        {
-            // Keep all equality filters, including contradictory ones, for exact evaluation.
-            request.table_id = Some(table_id);
+        if filter.column_name() == DATA_SCHEMA_TABLE_ID_COLUMN_NAME {
+            // An equality yields the singleton; a later list must not replace it.
+            if filter.is_eq()
+                && let Some(Value::UInt32(table_id)) = filter.literal_value()
+            {
+                // Keep all equality filters, including contradictory ones, for exact evaluation.
+                request.table_ids = TableIdSelection::Singleton(table_id);
+            } else if request.table_ids.as_singleton().is_none()
+                && let Some(values) = filter.literal_list_values()
+                && let Some(selection) = table_id_selection_from_values(&values)
+            {
+                request.table_ids = selection;
+            }
         }
         predicates.push((*expr).clone());
         request.filters.push(filter);
@@ -341,6 +360,9 @@ pub(crate) struct PreparedSamplesSource {
     // Inclusive bounds on all rows the reader can yield, including later writes.
     time_range: Option<FileTimeRange>,
 }
+
+/// Series indexes whose first batch is read before discovery reaches them.
+const INDEX_READ_AHEAD: usize = 8;
 
 /// Index readers carry time bounds and precede memtable readers.
 pub(crate) type SeriesDiscovery = VecDeque<(Box<dyn FormatReader>, Option<FileTimeRange>)>;
@@ -514,7 +536,7 @@ impl PreparedData {
             let elapsed = started.elapsed();
             Ok((tags, filters, reader.read(request)?, elapsed))
         };
-        let mut prefetched = None;
+        let mut read_ahead = VecDeque::new();
         let discovered_id_reservation = reservation.new_empty();
         let mut discovered_ids: Option<Arc<[MetricSeriesId]>> = None;
         let mut first_memtable_reader = true;
@@ -543,7 +565,7 @@ impl PreparedData {
                     discovered_ids = Some(candidates.keys());
                 }
             }
-            let (tags, filters, mut batches, elapsed, mut head) = match prefetched.take() {
+            let (tags, filters, mut batches, elapsed, mut head) = match read_ahead.pop_front() {
                 Some(prefetched) => prefetched,
                 None => {
                     let (tags, filters, stream, elapsed) = prepare_reader(
@@ -558,23 +580,31 @@ impl PreparedData {
                 }
             };
             preparation_metrics.columnar_prepare_compile += elapsed;
-            if index_range.is_some()
-                && let Some((next, next_range @ Some(_))) = series.front()
+            // Index readers precede the memtable readers, which wait for the discovered IDs.
+            for (next, next_range) in series
+                .iter()
+                .take(INDEX_READ_AHEAD)
+                .skip(read_ahead.len())
+                .take_while(|(_, index_range)| index_range.is_some())
             {
+                let Ok(permit) = READ_AHEAD_PERMITS.try_acquire() else {
+                    break;
+                };
                 let (next_tags, next_filters, mut next_batches, elapsed) =
                     prepare_reader(next.as_ref(), *next_range, None)?;
-                // Read one batch ahead while consuming the current index.
+                // Read the first batch ahead while consuming the current index.
                 let task = common_runtime::spawn_query(async move {
                     let batch = next_batches.try_next().await;
                     (batch, next_batches)
                 });
                 let abort = crate::read::stream::AbortOnDrop(task.abort_handle());
-                prefetched = Some((next_tags, next_filters, None, elapsed, Some((task, abort))));
+                let head = Some((task, abort, permit));
+                read_ahead.push_back((next_tags, next_filters, None, elapsed, head));
             }
             loop {
                 let timer =
                     columnar_timer(&mut preparation_metrics.columnar_prepare_discovery_wall);
-                let batch = if let Some((task, _abort)) = head.take() {
+                let batch = if let Some((task, _abort, _permit)) = head.take() {
                     let (batch, stream) = task.await.context(crate::error::JoinSnafu)?;
                     batches = Some(stream);
                     batch

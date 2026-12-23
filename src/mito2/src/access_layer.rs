@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -59,8 +60,9 @@ use crate::sst::parquet::{SstInfo, WriteOptions};
 use crate::sst::{DEFAULT_WRITE_CONCURRENCY, FormatType};
 
 pub use crate::sst::narthex::{
-    NarthexSeriesWriter, SamplesRowObserver, write_narthex_pair, write_narthex_pair_with_observer,
-    write_narthex_samples,
+    NarthexPairWriteOutput, NarthexSeriesCacheOptions, NarthexSeriesWriter, SamplesRowObserver,
+    write_narthex_pair, write_narthex_pair_with_cache, write_narthex_pair_with_observer,
+    write_narthex_pair_with_observer_and_cache, write_narthex_samples,
 };
 
 pub type AccessLayerRef = Arc<AccessLayer>;
@@ -427,8 +429,7 @@ impl AccessLayer {
     }
 
     /// Writes samples and their series index from one nonempty, sorted flat source.
-    /// Set `use_file_sequence` when the destination's admission sequence should
-    /// apply to every row, regardless of the input `__sequence` values.
+    /// `use_file_sequence` must be true, see [`write_narthex_pair`].
     /// On success the caller owns both artifacts and must publish them together.
     pub async fn write_narthex_pair(
         self: &Arc<Self>,
@@ -471,10 +472,12 @@ impl AccessLayer {
             provider.can_merge_inputs &= write_opts.max_file_size.is_none();
         }
         let context = context.unwrap_or_default();
+        #[cfg(feature = "enterprise")]
+        let remote_write = context.remote_write.clone();
         if request.sst_write_format == FormatType::Narthex {
-            return crate::sst::narthex::write_samples(self, request, context, false)
+            return crate::sst::narthex::write_samples(self, request, context, false, None)
                 .await
-                .map(|(samples, _)| samples);
+                .map(|output| output.samples);
         }
         let override_sequence = request.sequence_override();
         let guard = context.guard.clone();
@@ -535,6 +538,8 @@ impl AccessLayer {
             .with_write_concurrency(crate::sst::DEFAULT_WRITE_CONCURRENCY)
             .with_write_guard(guard)
             .with_cancellation(cancellation);
+            #[cfg(feature = "enterprise")]
+            let writer = writer.with_remote_write(remote_write);
             let mut writer = writer;
             match request.sst_write_format {
                 FormatType::PrimaryKey => {
@@ -775,7 +780,7 @@ pub struct SstWriteRequest {
     pub cache_manager: CacheManagerRef,
     /// Optional uniform row sequence for writes that do not preserve sequences.
     /// The caller must supply a safe upper bound for the merged input source.
-    /// Compaction and LastNonNull flushes pass `None` to retain input sequences.
+    /// `None` retains input sequences: LastNonNull flushes and most compactions need them.
     pub max_sequence: Option<SequenceNumber>,
     pub sst_write_format: FormatType,
 
@@ -864,53 +869,63 @@ impl TempFileCleaner {
         let sst_key = IndexKey::new(self.region_id, file_id, FileType::Parquet).to_string();
         let index_key = IndexKey::new(self.region_id, file_id, FileType::Puffin(0)).to_string();
 
-        Self::clean_atomic_dir_files(&self.object_store, &[&sst_key, &index_key]).await;
+        Self::clean_atomic_dir_files(&self.object_store, |name| {
+            name.starts_with(&sst_key) || name.starts_with(&index_key)
+        })
+        .await;
     }
 
-    /// Removes the files from the local atomic dir by their names.
+    /// Removes the files of uncommitted SSTs and of their initial indexes from the local atomic
+    /// dir. The SSTs must not be published, as an index build may write the index of a published
+    /// SST under the same name.
+    pub(crate) async fn clean_uncommitted(&self, file_ids: impl IntoIterator<Item = FileId>) {
+        // The write cache names a file by its index key, the SST directory by its file id.
+        let names: HashSet<_> = file_ids
+            .into_iter()
+            .flat_map(|file_id| {
+                [
+                    IndexKey::new(self.region_id, file_id, FileType::Parquet).to_string(),
+                    IndexKey::new(self.region_id, file_id, FileType::Puffin(0)).to_string(),
+                    location::sst_file_name(file_id),
+                    location::index_file_name(file_id, 0),
+                ]
+            })
+            .collect();
+
+        Self::clean_atomic_dir_files(&self.object_store, |temp_name| {
+            // The atomic write appends a random suffix to the name.
+            temp_name
+                .rsplit_once('.')
+                .is_some_and(|(name, _)| names.contains(name))
+        })
+        .await;
+    }
+
+    /// Removes the files whose names satisfy `should_remove` from the local atomic dir.
     pub(crate) async fn clean_atomic_dir_files(
         local_store: &ObjectStore,
-        names_to_remove: &[&str],
+        should_remove: impl Fn(&str) -> bool,
     ) {
         // We don't know the actual suffix of the file under atomic dir, so we have
         // to list the dir. The cost should be acceptable as there won't be to many files.
         let Ok(entries) = local_store.list(ATOMIC_WRITE_DIR).await.inspect_err(|e| {
             if e.kind() != ErrorKind::NotFound {
-                common_telemetry::error!(e; "Failed to list tmp files for {:?}", names_to_remove)
+                common_telemetry::error!(e; "Failed to list tmp files")
             }
         }) else {
             return;
         };
 
-        // In our case, we can ensure the file id is unique so it is safe to remove all files
-        // with the same file id under the atomic write dir.
-        let actual_files: Vec<_> = entries
+        let paths: Vec<_> = entries
             .into_iter()
-            .filter_map(|entry| {
-                if entry.metadata().is_dir() {
-                    return None;
-                }
-
-                // Remove name that matches files_to_remove.
-                let should_remove = names_to_remove
-                    .iter()
-                    .any(|file| entry.name().starts_with(file));
-                if should_remove {
-                    Some(entry.path().to_string())
-                } else {
-                    None
-                }
-            })
+            .filter(|entry| !entry.metadata().is_dir() && should_remove(entry.name()))
+            .map(|entry| entry.path().to_string())
             .collect();
-
-        common_telemetry::warn!(
-            "Clean files {:?} under atomic write dir for {:?}",
-            actual_files,
-            names_to_remove
-        );
-
-        if let Err(e) = local_store.delete_iter(actual_files).await {
-            common_telemetry::error!(e; "Failed to delete tmp file for {:?}", names_to_remove);
+        for path in paths {
+            match local_store.delete(&path).await {
+                Ok(()) => common_telemetry::warn!("Cleaned tmp file {path}"),
+                Err(e) => common_telemetry::error!(e; "Failed to delete tmp file {path}"),
+            }
         }
     }
 }
@@ -1035,6 +1050,10 @@ mod tests {
 
     use bytes::Bytes;
     use common_test_util::temp_dir::create_temp_dir;
+    use object_store::layers::mock::{
+        Buffer, Error as MockError, Metadata, MockLayerBuilder, Result as MockResult, Write,
+    };
+    use object_store::services::Memory;
 
     use super::*;
     use crate::cache::CacheManager;
@@ -1114,6 +1133,64 @@ mod tests {
                 encoded
             );
         }
+    }
+
+    struct FailingCloseWriter;
+
+    impl Write for FailingCloseWriter {
+        async fn write(&mut self, _bs: Buffer) -> MockResult<()> {
+            Ok(())
+        }
+
+        async fn close(&mut self) -> MockResult<Metadata> {
+            Err(MockError::new(ErrorKind::Unexpected, "failed to close"))
+        }
+
+        async fn abort(&mut self) -> MockResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_failed_put_of_published_sst_keeps_running_index_write() {
+        let env = TestEnv::new().await;
+        let store = ObjectStore::new(Memory::default()).unwrap();
+        let failing_layer = MockLayerBuilder::default()
+            .writer_factory(Arc::new(|_, _, _| Box::new(FailingCloseWriter)))
+            .build()
+            .unwrap();
+        let access_layer = AccessLayer::new(
+            "test",
+            PathType::Bare,
+            store.clone().layer(failing_layer),
+            env.get_puffin_manager(),
+            env.get_intermediate_manager(),
+        );
+        let file_id = FileId::random();
+        let index_temp_file = format!("{ATOMIC_WRITE_DIR}{file_id}.puffin.suffix");
+        store
+            .write(&index_temp_file, Bytes::from_static(b"index"))
+            .await
+            .unwrap();
+
+        let err = access_layer
+            .put_sst(
+                &Bytes::from_static(b"sst"),
+                RegionId::new(1024, 1),
+                &mut SstInfo {
+                    file_id,
+                    ..Default::default()
+                },
+                &Arc::new(CacheManager::default()),
+                ReadableSize::mb(1),
+                None,
+                true,
+                &mut Metrics::new(WriteType::Flush),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("failed to close"), "{err:?}");
+        assert!(store.exists(&index_temp_file).await.unwrap());
     }
 
     #[rstest::rstest]
@@ -1303,6 +1380,7 @@ mod tests {
                 SstWriteContext {
                     guard: Some(Arc::new(uncommitted.clone())),
                     cancellation: Some(cancellation),
+                    ..Default::default()
                 },
             )
             .await;
