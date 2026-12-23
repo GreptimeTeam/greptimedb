@@ -1041,11 +1041,11 @@ impl SeriesIndexTask {
 
     /// Whether the event loop can await a node-wide dispatch permit for the ready queue.
     ///
-    /// Parked work needs its own reservation, so when it lacks one this branch is the only
-    /// way to obtain admission. When it already holds one, an unrelated region behind it
-    /// still needs a turn, and a queue that holds only parked work has nothing to start.
+    /// A queue that holds only work parked on this worker's busy slot cannot use a permit:
+    /// the pass would take one, park the same region again and drop it, without an event in
+    /// between. The slot wait and the release notification resume that work instead.
     fn awaits_dispatch_permit(&self) -> bool {
-        !self.ready.is_empty() && (self.reserved_dispatch.is_none() || !self.waits_for_local_slot)
+        !self.ready.is_empty() && !self.waits_for_local_slot
     }
 
     /// Secures node-wide admission for a region that selected a group but found the local
@@ -1339,7 +1339,10 @@ impl SeriesIndexTask {
             self.requeue(region_id, wake);
         }
         self.waits_for_local_slot = parked_local_work;
-        if self.parked_on_local_slot {
+        // The waiter exists to hand a slot to admitted work, so it must not outlive the
+        // admission: an unreserved waiter would take the slot ahead of an admitted fallback
+        // and hold it until the next pass.
+        if self.parked_on_local_slot && self.reserved_dispatch.is_some() {
             self.arm_local_waiter();
         } else {
             self.local_waiter = None;
@@ -4383,7 +4386,10 @@ mod tests {
             !task.awaits_local_slot(),
             "background work parks without admission, so it cannot wait on the slot yet"
         );
-        assert!(task.awaits_dispatch_permit());
+        assert!(
+            !task.awaits_dispatch_permit(),
+            "a queue of parked background work cannot use a node-wide permit"
+        );
         assert_eq!(
             resources.selection_calls.load(AtomicOrdering::Relaxed),
             0,
@@ -5836,6 +5842,9 @@ mod tests {
             drop(permit);
         });
 
+        // Let the competing driver actually queue on the semaphore before the scheduler
+        // arms its own wait, so the order under test is established, not raced.
+        tokio::task::yield_now().await;
         let (sender, mut reply) = oneshot::channel();
         task.queue_manual(&region, sender);
         task.try_schedule_ready(None);
