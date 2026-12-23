@@ -27,21 +27,22 @@ use crate::scalars::vector::{VectorCalculator, define_args_of_two_vector_literal
 const NAME: &str = "vec_mul";
 
 define_args_of_two_vector_literals_udf!(
-/// Multiplies corresponding elements of two vectors.
-///
-/// # Example
-///
-/// ```sql
-/// SELECT vec_to_string(vec_mul("[1, 2, 3]", "[1, 2, 3]")) as result;
-///
-/// +---------+
-/// | result  |
-/// +---------+
-/// | [1,4,9] |
-/// +---------+
-///
-/// ```
-VectorMulFunction);
+    /// Multiplies corresponding elements of two vectors.
+    ///
+    /// # Example
+    ///
+    /// ```sql
+    /// SELECT vec_to_string(vec_mul("[1, 2, 3]", "[1, 2, 3]")) as result;
+    ///
+    /// +---------+
+    /// | result  |
+    /// +---------+
+    /// | [1,4,9] |
+    /// +---------+
+    ///
+    /// ```
+    VectorMulFunction
+);
 
 impl Function for VectorMulFunction {
     fn name(&self) -> &str {

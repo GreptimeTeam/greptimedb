@@ -33,7 +33,7 @@ use store_api::storage::FileId;
 
 use crate::cache::file_cache::FileType;
 use crate::error::{DecodeSnafu, Result};
-use crate::series_index::artifact_writer::Outputs;
+use crate::series_index::artifact_writer::{Outputs, PairWriteMetrics};
 use crate::series_index::columnar::codec::{self, DictionaryBuilder, encode_integers};
 use crate::series_index::columnar::metadata::{
     self, Block, Column, Page, PageReference, Trailer, pack,
@@ -119,6 +119,10 @@ pub(crate) struct ColumnarWriter {
     failed: bool,
 }
 impl ColumnarWriter {
+    pub(crate) fn set_pair_metrics(&mut self, metrics: std::sync::Arc<PairWriteMetrics>) {
+        self.outputs.metrics = Some(metrics);
+    }
+
     pub(crate) fn set_upload(&mut self, upload: crate::cache::write_cache::NarthexUpload) {
         self.outputs.upload = Some(upload);
     }
@@ -157,6 +161,7 @@ impl ColumnarWriter {
                 paths: Vec::new(),
                 committed: false,
                 upload: None,
+                metrics: None,
             },
             ordinals: TagOrdinals::new(tags.iter().map(|(id, _)| *id)),
             block: SeriesBlock {
