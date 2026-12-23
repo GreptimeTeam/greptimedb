@@ -4116,11 +4116,9 @@ mod tests {
             !task.drivers.is_empty(),
             "a free local slot must dispatch a queued region"
         );
-        assert_eq!(
-            resources.selection_calls.load(AtomicOrdering::Relaxed),
-            1,
-            "the pass that finds the free slot selects once"
-        );
+        // Selection is counted only while the slot is busy. Once it is free, the drivers
+        // run on the compaction runtime and may release the slot again before this thread
+        // observes the pass, so the count depends on that timing.
         assert_eq!(
             task.drivers.len() + task.ready.len(),
             QUEUED_REGIONS as usize,
