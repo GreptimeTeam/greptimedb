@@ -589,6 +589,8 @@ async fn test_settle_preserves_outcome_when_record_drop_panics() {
         }
     }
 
+    // Accounts for the payload owner and its backing allocation.
+    const SHARED_PAYLOAD_CHARGE_BYTES: u64 = 128;
     let budget = MemoryBudget::new(u64::MAX, 1);
     let admission = Admission::new(budget.clone());
     let payload = Bytes::from_owner(PanicOnDropOwner { data: vec![7; 32] });
@@ -598,7 +600,9 @@ async fn test_settle_preserves_outcome_when_record_drop_panics() {
             RecordCharge::Estimated {
                 exclusive_bytes: 10,
                 record_bytes,
-                shared: Vec::new(),
+                shared: vec![Arc::new(
+                    budget.reserve(SHARED_PAYLOAD_CHARGE_BYTES).unwrap(),
+                )],
             },
             |init| init.plan_meta = plan_meta_with_binary_default(payload),
         ))
