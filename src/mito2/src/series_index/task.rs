@@ -245,6 +245,8 @@ struct SeriesTaskResources {
     series_index_cache: Option<Arc<crate::series_index::cache::SeriesIndexCache>>,
     #[cfg(test)]
     periodic_maintenance_runs: AtomicUsize,
+    #[cfg(test)]
+    selection_calls: AtomicUsize,
 }
 
 /// Starts Narthex series maintenance on the compaction runtime.
@@ -275,6 +277,8 @@ pub(crate) fn spawn_series_index_tasks(
         series_index_cache,
         #[cfg(test)]
         periodic_maintenance_runs: AtomicUsize::new(0),
+        #[cfg(test)]
+        selection_calls: AtomicUsize::new(0),
     });
     common_runtime::spawn_compact(async move {
         // Unit tests exercise the defaults independently of the host environment.
@@ -1002,6 +1006,22 @@ impl SeriesIndexTask {
         !self.ready.is_empty() && !self.waits_for_local_slot
     }
 
+    /// Whether a remote executor can run a series-index merge outside this worker.
+    fn remote_merger(&self) -> bool {
+        self.resources
+            .plugins
+            .get::<RemoteJobSchedulerRef>()
+            .is_some_and(|scheduler| scheduler.series_index_merger().is_some())
+    }
+
+    /// Whether every attempt this region can start must use this worker's only slot.
+    fn runs_only_locally(&self, region: &MitoRegionRef) -> bool {
+        let options = &region.version().options;
+        // A region whose own options decide the compaction strategy never asks the table.
+        (options.compaction_override && !options.compaction.remote_compaction())
+            || !self.remote_merger()
+    }
+
     fn try_schedule_ready(&mut self, mut permit: Option<OwnedSemaphorePermit>) {
         self.waits_for_local_slot = false;
         // Regions whose attempt must run locally while this worker's only slot is busy.
@@ -1082,6 +1102,17 @@ impl SeriesIndexTask {
                 self.fail_pending_manual(region_id, blocked);
                 continue;
             }
+            // A region that can only run here gains nothing from selecting a group while
+            // the slot is busy: the pass would discard the selection and repeat it for
+            // every queued region. Manual work still selects, because a pass with nothing
+            // to merge answers its request without the slot.
+            if trigger != MaintenanceTrigger::Manual
+                && self.resources.local_semaphore.available_permits() == 0
+                && self.runs_only_locally(&region)
+            {
+                parked.push((region_id, wake));
+                continue;
+            }
             let dispatch_permit = match permit.take() {
                 Some(permit) => permit,
                 None => match self.dispatch_semaphore.clone().try_acquire_owned() {
@@ -1092,6 +1123,10 @@ impl SeriesIndexTask {
                     }
                 },
             };
+            #[cfg(test)]
+            self.resources
+                .selection_calls
+                .fetch_add(1, Ordering::Relaxed);
             let after = self.failed_merge_rank(&region);
             let active = self.active_by_region.get(&region_id).map_or(0, Vec::len);
             let selected = match select_merge(
@@ -1123,11 +1158,7 @@ impl SeriesIndexTask {
                 && selected.remote_eligible
                 && selected.options.compaction_override
                 && selected.options.compaction.remote_compaction()
-                && self
-                    .resources
-                    .plugins
-                    .get::<RemoteJobSchedulerRef>()
-                    .is_some_and(|scheduler| scheduler.series_index_merger().is_some());
+                && self.remote_merger();
             if !parallel {
                 self.planned.remove(&region_id);
             }
@@ -2723,6 +2754,7 @@ mod tests {
             local_semaphore: Arc::new(Semaphore::new(1)),
             series_index_cache: None,
             periodic_maintenance_runs: AtomicUsize::new(0),
+            selection_calls: AtomicUsize::new(0),
         });
         let mut task = test_series_index_task(resources, receiver, Duration::from_secs(60));
 
@@ -2804,6 +2836,7 @@ mod tests {
             local_semaphore: Arc::new(Semaphore::new(1)),
             series_index_cache: None,
             periodic_maintenance_runs: AtomicUsize::new(0),
+            selection_calls: AtomicUsize::new(0),
         });
         let task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
         (engine, task, options)
@@ -3114,6 +3147,7 @@ mod tests {
             local_semaphore: Arc::new(Semaphore::new(1)),
             series_index_cache: None,
             periodic_maintenance_runs: AtomicUsize::new(0),
+            selection_calls: AtomicUsize::new(0),
         });
         let mut task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
         task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
@@ -3149,6 +3183,7 @@ mod tests {
             local_semaphore: Arc::new(Semaphore::new(1)),
             series_index_cache: None,
             periodic_maintenance_runs: AtomicUsize::new(0),
+            selection_calls: AtomicUsize::new(0),
         });
         let task = test_series_index_task(resources.clone(), receiver, Duration::from_secs(30));
         let handle = tokio::spawn(task.run());
@@ -4126,6 +4161,7 @@ mod tests {
             local_semaphore: Arc::new(Semaphore::new(1)),
             series_index_cache: None,
             periodic_maintenance_runs: AtomicUsize::new(0),
+            selection_calls: AtomicUsize::new(0),
         })
     }
 
@@ -4189,12 +4225,22 @@ mod tests {
         );
         assert!(task.waits_for_local_slot);
         assert!(!task.awaits_dispatch_permit());
+        assert_eq!(
+            resources.selection_calls.load(AtomicOrdering::Relaxed),
+            0,
+            "a busy local slot must not select a group per queued region"
+        );
 
         drop(busy);
         task.try_schedule_ready(None);
         assert!(
             !task.drivers.is_empty(),
             "a free local slot must dispatch a queued region"
+        );
+        assert_eq!(
+            resources.selection_calls.load(AtomicOrdering::Relaxed),
+            1,
+            "the pass that finds the free slot selects once"
         );
         assert_eq!(
             task.drivers.len() + task.ready.len(),
@@ -5000,6 +5046,7 @@ mod tests {
             local_semaphore: Arc::new(Semaphore::new(1)),
             series_index_cache: None,
             periodic_maintenance_runs: AtomicUsize::new(0),
+            selection_calls: AtomicUsize::new(0),
         });
         let (state, receiver) = SeriesIndexTaskState::new(0, 8);
         drop(state);
