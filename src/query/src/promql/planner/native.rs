@@ -37,7 +37,6 @@ use common_telemetry::debug;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, TimeUnit as ArrowTimeUnit};
 use datafusion::common::{Column, DFSchema, DFSchemaRef};
 use datafusion::error::DataFusionError;
-use datafusion::logical_expr::UserDefinedLogicalNode;
 use datafusion::logical_expr::{
     EmptyRelation, Extension, LogicalPlan, LogicalPlanBuilder, TableScanBuilder, Union,
 };
@@ -51,8 +50,8 @@ use datatypes::series::samples::{FieldSpec, SeriesSchema};
 use datatypes::series::time::EvalGrid;
 use futures::future::BoxFuture;
 use promql::extension_plan::{
-    FieldKind, FusedOutputFormat, FusedSeries, FusedSeriesBinding, FusedSeriesExec, InputLocality,
-    RawSeriesSource, RowSeriesSource, input_locality, keys_survive_metadata_drop,
+    FieldKind, FrameRedeclare, FusedOutputFormat, FusedSeries, FusedSeriesBinding, FusedSeriesExec,
+    InputLocality, RawSeriesSource, RowSeriesSource, input_locality, keys_survive_metadata_drop,
     matching_operands_drop_key,
 };
 use promql::native::plan::{
@@ -1330,31 +1329,82 @@ impl PromPlanner {
                                     .map(|group| &group.rows)
                                     .any(keeps))
                     });
+                    // A discovered table carries one value field, so a `__field__` selection
+                    // decides whether the table is a source of this selector at all: the `=~`
+                    // matchers union, a `!~` matcher leaves out the tables its regex selects, and
+                    // a selection no field passes matches no table.
+                    if let Some(matchers) = self.ctx.field_column_matcher.as_deref() {
+                        let carries = |table: &table::TableRef, matcher: &Matcher| {
+                            table
+                                .table_info()
+                                .meta
+                                .field_column_names()
+                                .any(|column| matcher.is_match(column))
+                        };
+                        if let [field] = matchers
+                            && field.op == MatchOp::Equal
+                        {
+                            metrics.retain(|table| carries(table, field));
+                        } else if !matchers
+                            .iter()
+                            .any(|matcher| matches!(matcher.op, MatchOp::Equal | MatchOp::NotEqual))
+                        {
+                            // Known limitation: a literal `!=` is not treated as a literal `!~`.
+                            // It names a column the table must carry, so discovery leaves every
+                            // candidate to the per-table resolution, where a table without the
+                            // column declines with `field_selector_names_a_column_the_table_lacks`
+                            // and a table whose one field is that column reads no field.
+                            let keeps = |table: &table::TableRef| {
+                                // `is_match` states what each operator selects, `!~` included. A
+                                // `=~` matcher selecting the field keeps the table, as
+                                // `field_columns_selected_by` unions them, a `!~` matcher
+                                // selecting it drops the table, and stated positives selecting
+                                // nothing leave the table no source - where discovery stops short
+                                // of reading every field.
+                                let info = table.table_info();
+                                let field = info
+                                    .meta
+                                    .field_column_names()
+                                    .next()
+                                    .expect("a logical metric table carries one value field");
+                                let stated = matchers
+                                    .iter()
+                                    .any(|matcher| matches!(matcher.op, MatchOp::Re(_)));
+                                let selected = matchers.iter().any(|matcher| {
+                                    matches!(matcher.op, MatchOp::Re(_)) && matcher.is_match(field)
+                                });
+                                let left = matchers
+                                    .iter()
+                                    .filter(|matcher| matches!(matcher.op, MatchOp::NotRe(_)))
+                                    .all(|matcher| matcher.is_match(field));
+                                left && (!stated || selected)
+                            };
+                            metrics.retain(keeps);
+                        }
+                    }
                     metrics.sort_by_key(|table| table.table_info().name.clone());
+                    if metrics.is_empty() {
+                        // Planned as an empty input: the existing planner would raise
+                        // `TableNameNotFound`, and a `__field__` selection no candidate's field
+                        // passes reads no table. Its fields come from the `__field__` matcher, or
+                        // the default field when no matcher states a name.
+                        prepared.push(empty_discovered_input(
+                            self.ctx
+                                .time_index_column
+                                .clone()
+                                .unwrap_or_else(|| DEFAULT_TIME_INDEX_COLUMN.to_string()),
+                            empty_discovered_series_schema(empty_discovered_fields(
+                                self.ctx.field_column_matcher.as_deref(),
+                            )),
+                        )?);
+                        continue;
+                    }
                     if metrics.len() > MAX_DISCOVERED_METRICS {
                         return Err(DataFusionError::Plan(format!(
                             "the selector matches {} metric tables, over the {MAX_DISCOVERED_METRICS} one query may scan; narrow it",
                             metrics.len()
                         )))
                         .context(DataFusionPlanningSnafu);
-                    }
-                    if metrics.is_empty() {
-                        // Planned as an empty input: the existing planner would raise
-                        // `TableNameNotFound`. Its fields come from the `__field__` matcher; a
-                        // matcher that needs table columns to resolve declines.
-                        let Some(fields) =
-                            empty_discovered_fields(self.ctx.field_column_matcher.as_deref())
-                        else {
-                            return Ok(declined("field_matcher_has_no_empty_layout"));
-                        };
-                        prepared.push(empty_discovered_input(
-                            self.ctx
-                                .time_index_column
-                                .clone()
-                                .unwrap_or_else(|| DEFAULT_TIME_INDEX_COLUMN.to_string()),
-                            empty_discovered_series_schema(fields),
-                        )?);
-                        continue;
                     }
                     let mut sources = Vec::with_capacity(metrics.len());
                     let mut selector_metadata: Option<DiscoveredSelectorMetadata> = None;
@@ -1402,7 +1452,7 @@ impl PromPlanner {
                             .iter()
                             .map(|field| field.name.to_string())
                             .collect();
-                        sources.push(LogicalPlan::Extension(Extension {
+                        let source = LogicalPlan::Extension(Extension {
                             node: Arc::new(
                                 RawSeriesSource::try_new(
                                     metric.clone(),
@@ -1412,33 +1462,28 @@ impl PromPlanner {
                                 )
                                 .context(DataFusionPlanningSnafu)?,
                             ),
-                        }));
+                        });
+                        let mut redeclared = None;
                         if let Some((first_schema, _, union_tags, _)) = &mut selector_metadata {
-                            let first_fields = first_schema
-                                .fields
-                                .iter()
-                                .map(|field| field.name.as_ref())
-                                .collect::<Vec<_>>();
-                            let metric_fields = schema
-                                .fields
-                                .iter()
-                                .map(|field| field.name.as_ref())
-                                .collect::<Vec<_>>();
-                            if first_fields != metric_fields {
-                                return Err(DataFusionError::Plan(format!(
-                                    "discovered metric {} has an unsupported field layout; expected {:?}, found {:?}",
-                                    table.table_info().name,
-                                    first_fields,
-                                    metric_fields,
-                                )))
-                                .context(DataFusionPlanningSnafu);
+                            if first_schema.fields != schema.fields {
+                                // A differing layout is one value field named otherwise, which
+                                // this source re-declares under the first metric's name.
+                                redeclared = Some(first_schema.fields[0].name.to_string());
                             }
                             union_tags.extend(tags);
-                            union_tags.sort();
-                            union_tags.dedup();
                         } else {
                             selector_metadata = Some((schema, time, tags, metric));
                         }
+                        let source = match redeclared {
+                            Some(field) => LogicalPlan::Extension(Extension {
+                                node: Arc::new(
+                                    FrameRedeclare::try_new(source, field)
+                                        .context(DataFusionPlanningSnafu)?,
+                                ),
+                            }),
+                            None => source,
+                        };
+                        sources.push(source);
                     }
                     let Some((schema, time, mut tags, single_metric)) = selector_metadata else {
                         return Ok(declined("discovered_selectors_disagree_on_their_layout"));
@@ -1834,23 +1879,22 @@ impl PromPlanner {
                 // bounded on its own column.
                 let mut union_unit = None;
                 for child in &mut union.inputs {
-                    let LogicalPlan::Extension(extension) = child.as_ref() else {
+                    // A child that re-declares its value field reads through the same source
+                    // below the re-declaration.
+                    let Some((redeclare, extension)) = discovered_child_source(child.as_ref())
+                    else {
                         return Err(DataFusionError::Internal(format!(
                             "Union child at {index} is not a RawSeriesSource for time-bound pushdown"
                         )))
                         .context(DataFusionPlanningSnafu);
                     };
-                    let source = extension
-                        .node
-                        .as_any()
-                        .downcast_ref::<RawSeriesSource>()
-                        .ok_or_else(|| {
-                            DataFusionError::Internal(format!(
-                                "Union child at {index} is not a RawSeriesSource for time-bound pushdown"
-                            ))
-                        })
-                        .context(DataFusionPlanningSnafu)?;
-                    let mut inputs = source.inputs().into_iter().cloned().collect::<Vec<_>>();
+                    let redeclare = redeclare.map(|wrapper| Arc::clone(&wrapper.node));
+                    let source_extension = Arc::clone(&extension.node);
+                    let mut inputs = source_extension
+                        .inputs()
+                        .into_iter()
+                        .cloned()
+                        .collect::<Vec<_>>();
                     let Some(LogicalPlan::TableScan(table_scan)) = inputs.first_mut() else {
                         return Err(DataFusionError::Internal(format!(
                             "RawSeriesSource child at {index} is not backed by a TableScan"
@@ -1883,11 +1927,17 @@ impl PromPlanner {
                     }
                     let source_filter = scan_time_filter(start, end, inclusive, &source_time, unit);
                     table_scan.filters.push(source_filter);
-                    let replacement = extension
-                        .node
+                    let replacement = source_extension
                         .with_exprs_and_inputs(vec![], inputs)
                         .context(DataFusionPlanningSnafu)?;
-                    *child = Arc::new(LogicalPlan::Extension(Extension { node: replacement }));
+                    let mut rebuilt = LogicalPlan::Extension(Extension { node: replacement });
+                    if let Some(redeclare) = redeclare {
+                        let node = redeclare
+                            .with_exprs_and_inputs(vec![], vec![rebuilt])
+                            .context(DataFusionPlanningSnafu)?;
+                        rebuilt = LogicalPlan::Extension(Extension { node });
+                    }
+                    *child = Arc::new(rebuilt);
                 }
                 input_time_units
                     .push(union_unit.map_or(RawTimeUnit::Millisecond, RawTimeUnit::from));
@@ -2514,11 +2564,11 @@ fn empty_discovered_series_schema(fields: Vec<String>) -> Arc<SeriesSchema> {
 
 /// The value fields an input that reads no table declares.
 ///
-/// The fields named by `=` `__field__` matchers, or the default field when no matcher states a name and
-/// the remaining operators keep it. `None` when nothing is left to declare.
-fn empty_discovered_fields(matchers: Option<&[Matcher]>) -> Option<Vec<String>> {
+/// The fields named by `=` `__field__` matchers, or the default field when no matcher states a
+/// name.
+fn empty_discovered_fields(matchers: Option<&[Matcher]>) -> Vec<String> {
     let Some(matchers) = matchers else {
-        return Some(vec![DEFAULT_FIELD_COLUMN.to_string()]);
+        return vec![DEFAULT_FIELD_COLUMN.to_string()];
     };
     let mut fields = Vec::with_capacity(matchers.len());
     for matcher in matchers
@@ -2529,14 +2579,10 @@ fn empty_discovered_fields(matchers: Option<&[Matcher]>) -> Option<Vec<String>> 
             fields.push(matcher.value.clone());
         }
     }
-    if !fields.is_empty() {
-        return Some(fields);
+    if fields.is_empty() {
+        fields.push(DEFAULT_FIELD_COLUMN.to_string());
     }
-    // No matcher states a name, so the default field is the one these operators keep or drop.
-    let keeps_default = matchers
-        .iter()
-        .all(|matcher| matcher.is_match(DEFAULT_FIELD_COLUMN));
-    keeps_default.then(|| vec![DEFAULT_FIELD_COLUMN.to_string()])
+    fields
 }
 
 /// Whether `prom_expr` matches two vector operands that each fold a subtree of their own,
@@ -2628,6 +2674,31 @@ fn reads_presence(expr: &PromExpr) -> bool {
     let mut presence = Presence::default();
     let _ = promql_parser::util::walk_expr(&mut presence, expr);
     presence.0
+}
+
+/// The raw source a discovered union child reads, and the re-declaration above it.
+fn discovered_child_source(plan: &LogicalPlan) -> Option<(Option<&Extension>, &Extension)> {
+    let LogicalPlan::Extension(extension) = plan else {
+        return None;
+    };
+    if extension.node.as_any().is::<RawSeriesSource>() {
+        return Some((None, extension));
+    }
+    if !extension.node.as_any().is::<FrameRedeclare>() {
+        return None;
+    }
+    let inputs = plan.inputs();
+    let [input] = inputs.as_slice() else {
+        return None;
+    };
+    let LogicalPlan::Extension(source) = *input else {
+        return None;
+    };
+    source
+        .node
+        .as_any()
+        .is::<RawSeriesSource>()
+        .then_some((Some(extension), source))
 }
 
 /// Reads every tag as its text with `NULL` as `''`, since Prometheus treats an empty label as
@@ -3109,8 +3180,8 @@ pub(crate) fn same_table_scans<'a>(plans: impl IntoIterator<Item = &'a LogicalPl
     })
 }
 
-/// The most metric tables one discovered selector will scan; more is a planning error.
-const MAX_DISCOVERED_METRICS: usize = 1024;
+/// The most metric tables one discovered selector may scan.
+pub(crate) const MAX_DISCOVERED_METRICS: usize = 1024;
 
 /// What a selector reads, and the rows each of its `or` alternatives keeps.
 ///
