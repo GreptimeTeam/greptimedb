@@ -1169,7 +1169,7 @@ impl PromPlanner {
                 .map(|input| &input.scan)
                 .filter(|scan| !is_empty_discovered_input(scan)),
         ) || logical_ids_differ;
-        Self::resolve_empty_input_layouts(&mut inputs, &set_operations)?;
+        resolve_empty_input_layouts(&mut inputs, &set_operations)?;
         let has_known_layout_input = inputs.iter().any(has_known_layout);
         let Some(metric_tags_input) = inputs
             .iter()
