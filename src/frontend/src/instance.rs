@@ -4021,6 +4021,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interceptor_range_query_keeps_ordinary_output_and_posts_on_cached_slide()
+    -> TestResult<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use crate::promql_query_cache::{PromqlRollupCache, PromqlRollupCacheConfig};
+
+        #[derive(Default)]
+        struct CountingPostExecute {
+            calls: AtomicUsize,
+        }
+
+        impl servers::interceptor::PromQueryInterceptor for CountingPostExecute {
+            type Error = servers::error::Error;
+
+            fn post_execute(
+                &self,
+                output: Output,
+                _query_ctx: QueryContextRef,
+            ) -> std::result::Result<Output, Self::Error> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(output)
+            }
+        }
+
+        struct PanicOnMergeSink;
+
+        impl servers_api::prometheus_handler::PrometheusRangeBatchSink for PanicOnMergeSink {
+            fn merge_batch(&self, _batch: RecordBatch) -> servers_api::error::Result<()> {
+                panic!("an interceptor keeps the range sink empty");
+            }
+        }
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the test clock is after the epoch")
+            .as_secs() as i64;
+        let last = now - 15;
+        let rows = (0..7)
+            .map(|i| ((last - 360 + i * 60) * 1_000, i as f64))
+            .collect::<Vec<_>>();
+
+        let cache = Arc::new(PromqlRollupCache::new(
+            PromqlRollupCacheConfig::new(
+                1 << 20,
+                Duration::from_secs(300),
+                Duration::from_secs(3600),
+            )
+            .unwrap(),
+        ));
+
+        let hook = Arc::new(CountingPostExecute::default());
+        let plugins = Plugins::new();
+        plugins.insert::<servers::interceptor::PromQueryInterceptorRef<servers::error::Error>>(
+            hook.clone(),
+        );
+        let cached = test_instance_with_catalog_manager_and_cache(
+            catalog::memory::MemoryCatalogManager::new_with_table(test_metric_table_with_rows(
+                rows,
+            )),
+            test_table(1025, "target")?,
+            plugins,
+            None,
+            Arc::new(NoopProcedureExecutor),
+            Some(cache.clone()),
+        )
+        .await?;
+
+        let slide_query = PromQuery {
+            start: (last - 300).to_string(),
+            end: last.to_string(),
+            ..metric_range_query("abs(cpu)")
+        };
+        let prime_query = PromQuery {
+            start: (last - 360).to_string(),
+            end: (last - 60).to_string(),
+            ..slide_query.clone()
+        };
+
+        cached_rows(&cached, &prime_query).await?;
+        assert_eq!(1, cache.entry_count(), "the prime fills the cache");
+        assert_eq!(0, cache.hit_count(), "the prime served nothing");
+        assert_eq!(
+            0,
+            hook.calls.load(Ordering::SeqCst),
+            "the primed cache path is not intercepted"
+        );
+
+        let slide_ctx = test_query_ctx(2);
+        let slide = PrometheusHandler::do_range_query_with_sink(
+            &cached,
+            ParsedPromQuery::parse(slide_query.clone(), &slide_ctx)
+                .expect("the test query parses")
+                .with_unordered_output(),
+            slide_ctx,
+            Arc::new(PanicOnMergeSink),
+        )
+        .await
+        .with_context(|_| ExecutePromqlSnafu {
+            query: slide_query.query.clone(),
+        })
+        .with_context(|_| ExecuteSqlSnafu {
+            sql: slide_query.query.clone(),
+        })?;
+        let PrometheusRangeResult::Output(slide_output) = slide else {
+            panic!("an interceptor keeps the ordinary range output");
+        };
+        let OutputData::RecordBatches(slide_rows) = slide_output.data else {
+            panic!("the cached slide returns record batches");
+        };
+        assert_eq!(
+            1,
+            hook.calls.load(Ordering::SeqCst),
+            "post_execute ran for the cached slide"
+        );
+        assert_eq!(
+            1,
+            cache.hit_count(),
+            "the slide is served the cached prefix"
+        );
+        assert_eq!(6, row_count(&slide_rows), "the cached slide keeps its tail");
+
+        let uncached = promql_rows(&cached, &slide_query, test_query_ctx(3)).await?;
+        assert!(row_count(&uncached) > 0, "the compared answer is not empty");
+        assert_eq!(printed(&uncached), printed(&slide_rows));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn every_bypass_reason_keeps_the_original_plan() -> TestResult<()> {
         let cached = metric_instance(Some(test_promql_rollup_cache())).await?;
         let cache = cached.promql_rollup_cache().unwrap().clone();
