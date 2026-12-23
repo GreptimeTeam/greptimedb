@@ -289,7 +289,7 @@ mod tests {
     fn test_inspect_request_keeps_unsafe_filters_on_frontend() {
         use datafusion::arrow::datatypes::{DataType, TimeUnit};
         use datafusion::logical_expr::expr::Cast;
-        use datafusion::logical_expr::{Expr, col, lit};
+        use datafusion::logical_expr::{Expr, col, ident, lit};
 
         for (kind, schema) in [
             (
@@ -303,7 +303,7 @@ mod tests {
                 PuffinIndexMetaEntry::schema(),
             ),
         ] {
-            let safe = col(&schema.column_schemas()[0].name).is_not_null();
+            let safe = ident(&schema.column_schemas()[0].name).is_not_null();
             let scan = ScanRequest {
                 projection: Some(vec![0]),
                 filters: vec![safe.clone()],

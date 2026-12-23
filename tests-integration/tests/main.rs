@@ -16,9 +16,11 @@
 
 mod admin_function_event;
 mod build_series_index;
+mod copy_database_schema_evolution;
 mod database_ddl_event;
 mod dict_groupby_sst;
 mod drain_datanode;
+mod drop_table_region_move;
 mod event_recorder_test_util;
 #[macro_use]
 mod grpc;
@@ -46,6 +48,8 @@ mod native_prefix;
 mod object_store_authority;
 mod object_store_wal;
 mod reconciliation_event;
+mod relational_external_table;
+mod ssts_manifest;
 mod view_ddl_event;
 mod wal_prune_event;
 
@@ -74,6 +78,11 @@ http_local_tests!(
 #[tokio::test(flavor = "multi_thread")]
 async fn test_http_auth_from_standalone_user_provider_config() {
     http::test_http_auth_from_standalone_user_provider_config().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_metasrv_admin_http_auth_from_config() {
+    http::test_metasrv_admin_http_auth_from_config().await;
 }
 
 sql_tests!(File);

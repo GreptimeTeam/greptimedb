@@ -28,20 +28,22 @@ use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, FILE_ENG
 use common_error::ext::ErrorExt;
 use common_error::status_code::StatusCode;
 use common_procedure::store::poison_store::PoisonStore;
-use common_procedure::{Procedure, ProcedureId, Status};
+use common_procedure::{Procedure, ProcedureId, Status, StringKey};
 use common_procedure_test::{MockContextProvider, execute_procedure_until_done};
 use common_wal::options::{KafkaWalOptions, ObjectStoreWalOptions, WalOptions};
 use datatypes::prelude::ConcreteDataType;
-use datatypes::schema::ColumnSchema;
+use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema};
+use datatypes::value::Value;
 use store_api::metadata::ColumnMetadata;
 use store_api::metric_engine_consts::{
-    MANIFEST_INFO_EXTENSION_KEY, TABLE_COLUMN_METADATA_EXTENSION_KEY,
+    MANIFEST_INFO_EXTENSION_KEY, PRIMARY_KEY_ENCODING, TABLE_COLUMN_METADATA_EXTENSION_KEY,
 };
 use store_api::region_engine::RegionManifestInfo;
 use store_api::storage::RegionId;
 use table::requests::{SKIP_WAL_KEY, TTL_KEY};
 use tokio::sync::mpsc::{self};
 
+use crate::ddl::DdlContext;
 use crate::ddl::alter_table::{AlterTableProcedure, RegionRouteChanged};
 use crate::ddl::test_util::alter_table::TestAlterTableExprBuilder;
 use crate::ddl::test_util::create_table::test_create_table_task;
@@ -56,12 +58,12 @@ use crate::error::{Error, Result};
 use crate::key::datanode_table::DatanodeTableKey;
 use crate::key::table_name::TableNameKey;
 use crate::key::table_route::TableRouteValue;
-use crate::lock_key::RegionLock;
+use crate::lock_key::{RegionLock, TableLock};
 use crate::node_manager::NodeManagerRef;
 use crate::peer::Peer;
 use crate::poison_key::table_poison_key;
 use crate::rpc::ddl::AlterTableTask;
-use crate::rpc::router::{Region, RegionRoute};
+use crate::rpc::router::{Region, RegionRoute, region_distribution};
 use crate::test_util::{MockDatanodeManager, new_ddl_context};
 
 fn prepare_table_route(table_id: u32) -> TableRouteValue {
@@ -102,6 +104,86 @@ fn test_rename_alter_table_task(table_name: &str, new_table_name: &str) -> Alter
 
     AlterTableTask {
         alter_table: builder.into(),
+    }
+}
+
+/// Builds `ALTER TABLE ... ADD COLUMN <column_name> STRING DEFAULT 'east'`
+/// where the new column is a tag.
+fn sparse_tag_default_alter_task(table_name: &str, column_name: &str) -> AlterTableTask {
+    AlterTableTask {
+        alter_table: AlterTableExpr {
+            catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+            schema_name: DEFAULT_SCHEMA_NAME.to_string(),
+            table_name: table_name.to_string(),
+            kind: Some(Kind::AddColumns(AddColumns {
+                add_columns: vec![AddColumn {
+                    column_def: Some(PbColumnDef {
+                        name: column_name.to_string(),
+                        data_type: ColumnDataType::String as i32,
+                        semantic_type: SemanticType::Tag as i32,
+                        is_nullable: true,
+                        default_constraint: ColumnDefaultConstraint::Value(Value::String(
+                            "east".into(),
+                        ))
+                        .try_into()
+                        .unwrap(),
+                        ..Default::default()
+                    }),
+                    location: None,
+                    add_if_not_exists: false,
+                }],
+            })),
+        },
+    }
+}
+
+/// Creates a sparse Mito table from `test_create_table_task` and returns its route.
+async fn create_sparse_test_table(
+    ddl_context: &DdlContext,
+    table_name: &str,
+    table_id: u32,
+) -> TableRouteValue {
+    let mut create_task = test_create_table_task(table_name, table_id);
+    create_task
+        .table_info
+        .meta
+        .options
+        .extra_options
+        .insert(PRIMARY_KEY_ENCODING.to_string(), "sparse".to_string());
+    let table_route = prepare_table_route(table_id);
+    ddl_context
+        .table_metadata_manager
+        .create_table_metadata(
+            create_task.table_info.clone(),
+            table_route.clone(),
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+    table_route
+}
+
+#[tokio::test]
+async fn test_on_prepare_rejects_sparse_tag_default() {
+    common_telemetry::init_default_ut_logging();
+    let ddl_context = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
+    let table_name = "sparse_prepare";
+    let table_id = 1024;
+    create_sparse_test_table(&ddl_context, table_name, table_id).await;
+
+    let mut procedure = AlterTableProcedure::new(
+        table_id,
+        sparse_tag_default_alter_task(table_name, "site"),
+        ddl_context,
+    )
+    .unwrap();
+
+    let error = procedure.on_prepare().await.unwrap_err();
+    match error {
+        Error::Table { source, .. } => {
+            assert!(source.to_string().contains("Non-NULL default"), "{source}");
+        }
+        _ => panic!("unexpected error: {error:?}"),
     }
 }
 
@@ -545,6 +627,71 @@ async fn test_on_update_metadata_add_columns() {
 }
 
 #[tokio::test]
+async fn test_on_update_metadata_resumes_sparse_tag_default_alter() {
+    common_telemetry::init_default_ut_logging();
+    let node_manager = Arc::new(MockDatanodeManager::new(()));
+    let ddl_context = new_ddl_context(node_manager);
+    let table_name = "sparse_recovery";
+    let table_id = 1024;
+
+    // A sparse Mito table that doesn't have the new tag yet.
+    let table_route = create_sparse_test_table(&ddl_context, table_name, table_id).await;
+
+    // An old metasrv accepted this non-NULL tag default on a sparse table,
+    // altered the regions, and persisted the procedure at `UpdateMetadata`
+    // before updating the catalog.
+    let alter_task = sparse_tag_default_alter_task(table_name, "site");
+
+    // Resumes the persisted state with `new_table_info` unset, forcing the
+    // procedure to rebuild it. The catalog update must complete even though the
+    // new tag carries a non-NULL default.
+    let table_info_value = ddl_context
+        .table_metadata_manager
+        .table_info_manager()
+        .get(table_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let region_distribution = region_distribution(table_route.region_routes().unwrap());
+    let persisted = serde_json::json!({
+        "state": "UpdateMetadata",
+        "task": serde_json::to_value(&alter_task).unwrap(),
+        "table_id": table_id,
+        "table_info_value": serde_json::to_value(&table_info_value).unwrap(),
+        "region_distribution": serde_json::to_value(&region_distribution).unwrap(),
+    });
+    let mut procedure = AlterTableProcedure::from_json(
+        &serde_json::to_string(&persisted).unwrap(),
+        ddl_context.clone(),
+    )
+    .unwrap();
+
+    procedure.on_update_metadata().await.unwrap();
+
+    let table_info = ddl_context
+        .table_metadata_manager
+        .table_info_manager()
+        .get(table_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_inner()
+        .table_info;
+    assert_column_name(&table_info, &["ts", "host", "cpu", "site"]);
+    let site = table_info
+        .meta
+        .schema
+        .column_schema_by_name("site")
+        .unwrap();
+    assert_eq!(
+        Some(&ColumnDefaultConstraint::Value(Value::String(
+            "east".into()
+        ))),
+        site.default_constraint()
+    );
+}
+
+#[tokio::test]
 async fn test_on_update_table_options() {
     let node_manager = Arc::new(MockDatanodeManager::new(()));
     let ddl_context = new_ddl_context(node_manager);
@@ -750,7 +897,7 @@ async fn test_skip_wal_rejects_file_engine_table() {
 }
 
 #[test]
-fn test_skip_wal_holds_region_locks() {
+fn test_skip_wal_locks_table_before_regions() {
     let table_id = 1024;
     let region_ids = vec![RegionId::new(table_id, 2), RegionId::new(table_id, 1)];
     let context = new_ddl_context(Arc::new(MockDatanodeManager::new(())));
@@ -777,13 +924,19 @@ fn test_skip_wal_holds_region_locks() {
         .unwrap();
 
         let lock_key = procedure.lock_key();
-        for region_id in &region_ids {
-            assert!(
-                lock_key
-                    .keys_to_lock()
-                    .any(|key| key == &RegionLock::Write(*region_id).into())
-            );
-        }
+        let write_locks = lock_key
+            .keys_to_lock()
+            .filter(|key| matches!(key, StringKey::Exclusive(_)))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            write_locks,
+            vec![
+                TableLock::Write(table_id).into(),
+                RegionLock::Write(region_ids[1]).into(),
+                RegionLock::Write(region_ids[0]).into(),
+            ]
+        );
 
         let recovered =
             AlterTableProcedure::from_json(&procedure.dump().unwrap(), context.clone()).unwrap();
@@ -1650,4 +1803,152 @@ async fn test_widen_ts_unit_with_compatible_partition_bounds_completes() {
             .data_type,
         ConcreteDataType::timestamp_nanosecond_datatype()
     );
+}
+
+#[tokio::test]
+async fn test_alter_physical_metric_table_sync_and_visible_column_ids() {
+    use store_api::metric_engine_consts::{
+        DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
+    };
+    use store_api::storage::consts::ReservedColumnId;
+
+    use crate::ddl::test_util::test_create_physical_table_task;
+
+    let (tx, mut rx) = mpsc::channel(8);
+    let datanode_handler =
+        DatanodeWatcher::new(tx).with_handler(|_peer: Peer, request: RegionRequest| {
+            if let region_request::Body::Alter(req) = request.body.unwrap() {
+                let mut response = RegionResponse::new(0);
+                let region_id = RegionId::from(req.region_id);
+                response.extensions.insert(
+                    MANIFEST_INFO_EXTENSION_KEY.to_string(),
+                    RegionManifestInfo::encode_list(&[(
+                        region_id,
+                        RegionManifestInfo::metric(3, 1, 2, 1),
+                    )])
+                    .unwrap(),
+                );
+                response.extensions.insert(
+                    TABLE_COLUMN_METADATA_EXTENSION_KEY.to_string(),
+                    ColumnMetadata::encode_list(&[
+                        ColumnMetadata {
+                            column_schema: ColumnSchema::new(
+                                "ts",
+                                ConcreteDataType::timestamp_millisecond_datatype(),
+                                false,
+                            ),
+                            semantic_type: SemanticType::Timestamp,
+                            column_id: 0,
+                        },
+                        ColumnMetadata {
+                            column_schema: ColumnSchema::new(
+                                "value",
+                                ConcreteDataType::float64_datatype(),
+                                false,
+                            ),
+                            semantic_type: SemanticType::Field,
+                            column_id: 1,
+                        },
+                        ColumnMetadata {
+                            column_schema: ColumnSchema::new(
+                                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+                                ConcreteDataType::uint32_datatype(),
+                                false,
+                            ),
+                            semantic_type: SemanticType::Tag,
+                            column_id: ReservedColumnId::table_id(),
+                        },
+                        ColumnMetadata {
+                            column_schema: ColumnSchema::new(
+                                DATA_SCHEMA_TSID_COLUMN_NAME,
+                                ConcreteDataType::uint64_datatype(),
+                                false,
+                            ),
+                            semantic_type: SemanticType::Tag,
+                            column_id: ReservedColumnId::tsid(),
+                        },
+                    ])
+                    .unwrap(),
+                );
+                return Ok(response);
+            }
+            Ok(RegionResponse::new(0))
+        });
+    let node_manager = Arc::new(MockDatanodeManager::new(datanode_handler));
+    let ddl_context = new_ddl_context(node_manager);
+    let table_id = 1024;
+    let table_name = "phy_metric";
+    let mut create_task = test_create_physical_table_task(table_name);
+    create_task.set_table_id(table_id);
+    ddl_context
+        .table_metadata_manager
+        .create_table_metadata(
+            create_task.table_info.clone(),
+            prepare_table_route(table_id),
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+
+    let alter_task = AlterTableTask {
+        alter_table: AlterTableExpr {
+            catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+            schema_name: DEFAULT_SCHEMA_NAME.to_string(),
+            table_name: table_name.to_string(),
+            kind: Some(Kind::SetTableOptions(SetTableOptions {
+                table_options: vec![api::v1::Option {
+                    key: TTL_KEY.to_string(),
+                    value: "30d".to_string(),
+                }],
+            })),
+        },
+    };
+    let procedure_id = ProcedureId::random();
+    let provider = Arc::new(MockContextProvider::default());
+    let mut procedure =
+        AlterTableProcedure::new(table_id, alter_task, ddl_context.clone()).unwrap();
+    procedure.on_prepare().await.unwrap();
+    procedure
+        .submit_alter_region_requests(procedure_id, provider.as_ref())
+        .await
+        .unwrap();
+
+    let mut sent = Vec::new();
+    for _ in 0..5 {
+        sent.push(rx.try_recv().unwrap());
+    }
+    rx.try_recv().unwrap_err();
+    sent.sort_unstable_by_key(|(peer, _)| peer.id);
+
+    // Peers 4 and 5 are followers of regions 2 and 1 respectively; both must
+    // receive MetricManifestInfo sync requests after the physical alter.
+    let assert_metric_sync = |(peer, req): (Peer, RegionRequest), peer_id: u64, region_seq: u32| {
+        assert_eq!(peer.id, peer_id);
+        let Some(region_request::Body::Sync(sync)) = req.body else {
+            panic!("expected Sync request, got {:?}", req.body);
+        };
+        assert_eq!(sync.region_id, RegionId::new(table_id, region_seq));
+        let Some(ManifestInfo::MetricManifestInfo(info)) = sync.manifest_info else {
+            panic!("expected MetricManifestInfo, got {:?}", sync.manifest_info);
+        };
+        assert_eq!(info.data_manifest_version, 3);
+        assert_eq!(info.metadata_manifest_version, 2);
+    };
+    assert_metric_sync(sent.remove(4), 5, 1);
+    assert_metric_sync(sent.remove(3), 4, 2);
+
+    procedure.on_update_metadata().await.unwrap();
+
+    let table_info = ddl_context
+        .table_metadata_manager
+        .table_info_manager()
+        .get(table_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_inner()
+        .table_info;
+    // Only visible schema columns belong in TableInfo::column_ids before any
+    // logical table expands the physical schema with __table_id / __tsid.
+    assert_eq!(table_info.meta.column_ids, vec![0, 1]);
 }

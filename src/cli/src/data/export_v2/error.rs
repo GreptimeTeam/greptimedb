@@ -20,6 +20,8 @@ use common_macro::stack_trace_debug;
 use object_store::error::retry_hint_from_opendal_error;
 use snafu::{Location, Snafu};
 
+use crate::error::schema_candidates_hint;
+
 #[derive(Snafu)]
 #[snafu(visibility(pub))]
 #[stack_trace_debug]
@@ -34,6 +36,13 @@ pub enum Error {
     InvalidUri {
         uri: String,
         reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Schema paths collide: {}", details))]
+    SchemaPathCollision {
+        details: String,
         #[snafu(implicit)]
         location: Location,
     },
@@ -167,10 +176,14 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Schema '{}' not found in catalog '{}'", schema, catalog))]
+    #[snafu(display(
+        "Schema '{schema}' not found in catalog '{catalog}'{}",
+        schema_candidates_hint(candidates)
+    ))]
     SchemaNotFound {
         catalog: String,
         schema: String,
+        candidates: Vec<String>,
         #[snafu(implicit)]
         location: Location,
     },
@@ -219,6 +232,7 @@ impl ErrorExt for Error {
         match self {
             Error::MetricExportRequiresParquet { .. }
             | Error::InvalidUri { .. }
+            | Error::SchemaPathCollision { .. }
             | Error::UnsupportedScheme { .. }
             | Error::SchemaOnlyModeMismatch { .. }
             | Error::ResumeConfigMismatch { .. }

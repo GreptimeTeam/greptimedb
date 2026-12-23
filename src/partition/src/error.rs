@@ -17,7 +17,6 @@ use std::any::Any;
 use common_error::ext::{ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
-use datafusion_common::ScalarValue;
 use datatypes::arrow;
 use datatypes::prelude::Value;
 use snafu::{Location, Snafu};
@@ -51,25 +50,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to get meta info from cache, error: {}", err_msg))]
-    GetCache {
-        err_msg: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display(
-        "Failed to find region routes for table {}, region id: {}",
-        table_id,
-        region_id
-    ))]
-    FindRegionRoutes {
-        table_id: TableId,
-        region_id: u64,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Failed to serialize value to json"))]
     SerializeJson {
         #[snafu(source)]
@@ -94,33 +74,11 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Invalid InsertRequest, reason: {}", reason))]
-    InvalidInsertRequest {
-        reason: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("Invalid partition input, reason: {}", reason))]
     InvalidPartitionInput {
         reason: String,
         #[snafu(implicit)]
         location: Location,
-    },
-
-    #[snafu(display("Invalid DeleteRequest, reason: {}", reason))]
-    InvalidDeleteRequest {
-        reason: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("Failed to convert DataFusion's ScalarValue: {:?}", value))]
-    ConvertScalarValue {
-        value: ScalarValue,
-        #[snafu(implicit)]
-        location: Location,
-        source: datatypes::error::Error,
     },
 
     #[snafu(display("Failed to find leader of table id {} region {}", table_id, region_id))]
@@ -129,14 +87,6 @@ pub enum Error {
         region_id: RegionId,
         #[snafu(implicit)]
         location: Location,
-    },
-
-    #[snafu(display("Unexpected table route type: {}", err_msg))]
-    UnexpectedLogicalRouteTable {
-        #[snafu(implicit)]
-        location: Location,
-        err_msg: String,
-        source: common_meta::error::Error,
     },
 
     #[snafu(display("Invalid partition expr: {:?}", expr))]
@@ -261,7 +211,6 @@ pub enum Error {
 impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         match self {
-            Error::GetCache { .. } => StatusCode::StorageUnavailable,
             Error::FindLeader { .. } => StatusCode::TableUnavailable,
 
             Error::InvalidExpr { .. }
@@ -271,20 +220,16 @@ impl ErrorExt for Error {
             | Error::CheckpointNotCovered { .. }
             | Error::CheckpointOverlapped { .. } => StatusCode::InvalidArguments,
 
-            Error::RegionKeysSize { .. }
-            | Error::InvalidInsertRequest { .. }
-            | Error::InvalidPartitionInput { .. }
-            | Error::InvalidDeleteRequest { .. } => StatusCode::InvalidArguments,
+            Error::RegionKeysSize { .. } | Error::InvalidPartitionInput { .. } => {
+                StatusCode::InvalidArguments
+            }
 
-            Error::ConvertScalarValue { .. }
-            | Error::SerializeJson { .. }
-            | Error::DeserializeJson { .. } => StatusCode::Internal,
+            Error::SerializeJson { .. } | Error::DeserializeJson { .. } => StatusCode::Internal,
 
-            Error::Unexpected { .. } | Error::FindRegionRoutes { .. } => StatusCode::Unexpected,
+            Error::Unexpected { .. } => StatusCode::Unexpected,
             Error::TableRouteNotFound { .. } => StatusCode::TableNotFound,
             Error::TableRouteManager { source, .. } => source.status_code(),
             Error::GetPartitionInfo { source, .. } => source.status_code(),
-            Error::UnexpectedLogicalRouteTable { source, .. } => source.status_code(),
             Error::ConvertToVector { source, .. } => source.status_code(),
             Error::EvaluateRecordBatch { .. } => StatusCode::Internal,
             Error::ComputeArrowKernel { .. } => StatusCode::Internal,
@@ -303,10 +248,10 @@ impl ErrorExt for Error {
 
     fn retry_hint(&self) -> RetryHint {
         match self {
-            Error::GetCache { .. } | Error::FindLeader { .. } => RetryHint::Retryable,
-            Error::TableRouteManager { source, .. }
-            | Error::GetPartitionInfo { source, .. }
-            | Error::UnexpectedLogicalRouteTable { source, .. } => source.retry_hint(),
+            Error::FindLeader { .. } => RetryHint::Retryable,
+            Error::TableRouteManager { source, .. } | Error::GetPartitionInfo { source, .. } => {
+                source.retry_hint()
+            }
             Error::ConvertToVector { source, .. } => source.retry_hint(),
             _ => RetryHint::NonRetryable,
         }

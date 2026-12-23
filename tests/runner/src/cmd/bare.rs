@@ -110,6 +110,11 @@ pub struct BareCommand {
     /// Enable garbage collection in metasrv and datanodes.
     #[clap(long, default_value = "false")]
     enable_gc: bool,
+
+    /// Select the native PromQL route by rendering `[query] experimental_native_promql = true`
+    /// into the generated server config.
+    #[clap(long, default_value = "false")]
+    enable_native_promql: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -217,6 +222,7 @@ impl BareCommand {
             setup_mysql: self.setup_mysql,
             enable_flat_format: self.enable_flat_format,
             enable_gc: self.enable_gc,
+            enable_native_promql: self.enable_native_promql,
         };
 
         let runner = Runner::new(

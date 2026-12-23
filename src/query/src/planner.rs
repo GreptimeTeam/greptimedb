@@ -14,14 +14,14 @@
 
 use std::any::Any;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::str::FromStr;
 use std::sync::Arc;
 
 use arrow_schema::DataType;
 use async_trait::async_trait;
-use catalog::table_source::DfTableSourceProvider;
+use catalog_api::table_source::DfTableSourceProvider;
 use common_error::ext::BoxedError;
 use common_query::promql_annotations::promql_annotation_collector;
 use common_telemetry::tracing;
@@ -30,11 +30,11 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::context::SessionState;
 use datafusion::sql::planner::PlannerContext;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion_common::{ScalarValue, TableReference, ToDFSchema};
+use datafusion_common::{DataFusionError, ScalarValue, ToDFSchema};
 use datafusion_expr::expr::{Exists, InSubquery};
 use datafusion_expr::{
     Analyze, Explain, ExplainFormat, Expr as DfExpr, LogicalPlan, LogicalPlanBuilder, PlanType,
-    ToStringifiedPlan, col,
+    ToStringifiedPlan, col, ident,
 };
 use datafusion_sql::parser::Statement as DfStatement;
 use datafusion_sql::planner::{IdentNormalizer, ParserOptions, SqlToRel};
@@ -48,21 +48,22 @@ use sql::statements::explain::ExplainStatement;
 use sql::statements::query::Query;
 use sql::statements::statement::Statement;
 use sql::statements::tql::Tql;
-use sqlparser::ast::{AccessExpr, Value, visit_expressions_mut};
+use sqlparser::ast::{
+    AccessExpr, ObjectName, ObjectNamePart, Value, VisitMut, VisitorMut, visit_expressions_mut,
+};
 
 use crate::error::{
-    CatalogSnafu, CteColumnSchemaMismatchSnafu, NativeColumnsNotPublishableSnafu, PlanSqlSnafu,
-    QueryPlanSnafu, Result, SqlSnafu, UnimplementedSnafu,
+    CteColumnSchemaMismatchSnafu, NativeColumnsNotPublishableSnafu, PlanSqlSnafu, QueryPlanSnafu,
+    Result, SqlSnafu, UnimplementedSnafu,
 };
 use crate::log_query::planner::LogQueryPlanner;
+use crate::optimizer::count_wildcard::CountWildcardToTimeIndexRule;
 use crate::optimizer::expr_depth;
 use crate::options::{NativePromqlExtension, ScheduledTimeExtension};
 use crate::parser::{DEFAULT_LOOKBACK_STRING, PromQuery, QueryLanguageParser, QueryStatement};
 use crate::promql::planner::PromPlanner;
 use crate::query_engine::{DefaultPlanDecoder, QueryEngineState};
 use crate::range_select::plan_rewrite::RangePlanRewriter;
-use crate::series_sample;
-use crate::series_sample::scan::SampleMethod;
 use crate::{DfContextProviderAdapter, QueryEngineContext};
 
 #[async_trait]
@@ -424,6 +425,15 @@ fn publish_empty_time_columns(native: &LogicalPlan, legacy: &LogicalPlan) -> Opt
     ))
 }
 
+/// Keeps SAMPLE SERIES diagnostics visible; other SQL plan errors keep the wrapper.
+fn map_plan_sql_error(error: DataFusionError) -> Result<LogicalPlan> {
+    if crate::series_sample::is_plan_error(&error) {
+        Err(error.into())
+    } else {
+        Err(error).context(PlanSqlSnafu)
+    }
+}
+
 pub struct DfLogicalPlanner {
     engine_state: Arc<QueryEngineState>,
     session_state: SessionState,
@@ -436,64 +446,6 @@ impl DfLogicalPlanner {
             engine_state,
             session_state,
         }
-    }
-
-    /// Decodes and removes the `SAMPLE SERIES (<fraction>)` clauses of `df_stmt`.
-    ///
-    /// Returns each sampled table together with the method that samples it. The
-    /// method depends on the engine that owns the table - series for the metric
-    /// engine, primary-key range for the mito engine - so it is resolved here,
-    /// while the table metadata is at hand, and an engine that cannot prune either
-    /// is rejected instead of being sampled by nothing.
-    ///
-    /// See [`crate::series_sample`] for why the clause is decoded by hand.
-    async fn take_series_samples(
-        &self,
-        df_stmt: &mut DfStatement,
-        query_ctx: &QueryContextRef,
-    ) -> Result<Vec<(TableReference, SampleMethod)>> {
-        let DfStatement::Statement(statement) = df_stmt else {
-            return Ok(vec![]);
-        };
-        let clauses = series_sample::take_series_samples(statement.as_mut())?;
-        if clauses.is_empty() {
-            return Ok(vec![]);
-        }
-
-        let enable_ident_normalization = self
-            .session_state
-            .config_options()
-            .sql_parser
-            .enable_ident_normalization;
-        let mut table_provider = DfTableSourceProvider::new(
-            self.engine_state.catalog_manager().clone(),
-            self.engine_state.disallow_cross_catalog_query(),
-            query_ctx.clone(),
-            Arc::new(DefaultPlanDecoder::new(
-                self.session_state.clone(),
-                query_ctx,
-            )?),
-            enable_ident_normalization,
-        );
-
-        let mut samples = Vec::with_capacity(clauses.len());
-        for clause in clauses {
-            let table_ref =
-                series_sample::table_reference(&clause.table, enable_ident_normalization)?;
-            let source = table_provider
-                .resolve_table(table_ref.clone())
-                .await
-                .context(CatalogSnafu)?;
-            let table = series_sample::table_of_source(&source)?;
-            let table_info = table.table_info();
-            let method = series_sample::sample_method(
-                &table_ref.to_string(),
-                &table_info.meta.engine,
-                clause.sample,
-            )?;
-            samples.push((table_ref, method));
-        }
-        Ok(samples)
     }
 
     /// Derive a [`SessionState`] whose [`ExecutionProps`] includes
@@ -621,6 +573,7 @@ impl DfLogicalPlanner {
         }
 
         let mut df_stmt = stmt.as_ref().try_into().context(SqlSnafu)?;
+        fold_identifiers_for_planning(&mut df_stmt);
         normalize_field_access_after_subscript(
             &mut df_stmt,
             self.session_state
@@ -641,13 +594,6 @@ impl DfLogicalPlanner {
             }
             .fail()?;
         }
-
-        // `FROM <table> SAMPLE SERIES (<fraction>)` is a GreptimeDB extension with
-        // no sqlparser node of its own. Decode it before planning, because
-        // DataFusion's default relation planning drops a `TableSample` on the
-        // floor; the fractions are attached to the scans they name once the plan
-        // exists (see `sample_scans` below).
-        let series_samples = self.take_series_samples(&mut df_stmt, &query_ctx).await?;
 
         let engine_context = self.derive_session_state_with_scheduled_time(query_ctx)?;
         let scheduled_state = engine_context.state().clone();
@@ -688,14 +634,15 @@ impl DfLogicalPlanner {
             let Statement::Query(query) = stmt.into_owned() else {
                 unreachable!("is_tql_cte should only be true for Query statements");
             };
-            let sqlparser_stmt = sqlparser::ast::Statement::Query(Box::new(query.inner));
+            let mut sqlparser_stmt = sqlparser::ast::Statement::Query(Box::new(query.inner));
+            fold_statement_identifiers(&mut sqlparser_stmt);
             sql_to_rel
                 .sql_statement_to_plan_with_context(sqlparser_stmt, &mut planner_context)
-                .context(PlanSqlSnafu)?
+                .or_else(map_plan_sql_error)?
         } else {
             sql_to_rel
                 .statement_to_plan(df_stmt)
-                .context(PlanSqlSnafu)?
+                .or_else(map_plan_sql_error)?
         };
 
         expr_depth::validate_plan(&result)?;
@@ -703,9 +650,7 @@ impl DfLogicalPlanner {
         let plan = RangePlanRewriter::new(table_provider, query_ctx.clone())
             .rewrite(result)
             .await?;
-        // A clause names a table factor; only the plan knows which scans that
-        // factor produced, so the fraction becomes a plan node here.
-        let plan = series_sample::sample_scans(plan, &series_samples)?;
+        let plan = CountWildcardToTimeIndexRule::resolve_count_distinct_wildcard(plan)?;
 
         // Optimize logical plan by extension rules
         let plan = self
@@ -786,21 +731,19 @@ impl DfLogicalPlanner {
             scheduled_state.clone(),
             &query_ctx,
         )?);
-        let table_provider = || {
-            DfTableSourceProvider::new(
-                self.engine_state.catalog_manager().clone(),
-                self.engine_state.disallow_cross_catalog_query(),
-                query_ctx.clone(),
-                plan_decoder.clone(),
-                scheduled_state
-                    .config_options()
-                    .sql_parser
-                    .enable_ident_normalization,
-            )
-        };
+        let table_provider = DfTableSourceProvider::new(
+            self.engine_state.catalog_manager().clone(),
+            self.engine_state.disallow_cross_catalog_query(),
+            query_ctx.clone(),
+            plan_decoder,
+            scheduled_state
+                .config_options()
+                .sql_parser
+                .enable_ident_normalization,
+        );
         let native_requested = native_route_allowed && native_promql;
         let plan = PromPlanner::stmt_to_plan_with_annotations(
-            table_provider(),
+            table_provider,
             stmt,
             &self.engine_state,
             promql_annotations,
@@ -842,6 +785,13 @@ impl DfLogicalPlanner {
         planner_context: &mut PlannerContext,
     ) -> Result<()> {
         let hybrid_cte = query.hybrid_cte.as_ref().unwrap();
+        let ident_normalizer = IdentNormalizer::new(
+            self.derive_session_state_with_scheduled_time(query_ctx.clone())?
+                .state()
+                .config_options()
+                .sql_parser
+                .enable_ident_normalization,
+        );
 
         for cte in &hybrid_cte.cte_tables {
             match &cte.content {
@@ -866,11 +816,20 @@ impl DfLogicalPlanner {
                                     .collect::<Vec<_>>(),
                             }
                         );
-                        let aliases = cte
-                            .columns
-                            .iter()
-                            .zip(schema_fields.iter())
-                            .map(|(column, field)| col(field.name()).alias(column.to_string()));
+                        let aliases =
+                            cte.columns
+                                .iter()
+                                .zip(schema_fields.iter())
+                                .map(|(column, field)| {
+                                    let name = column
+                                        .0
+                                        .iter()
+                                        .filter_map(|part| part.as_ident())
+                                        .map(|ident| ident_normalizer.normalize(ident.clone()))
+                                        .collect::<Vec<_>>()
+                                        .join(".");
+                                    ident(field.name()).alias(name)
+                                });
                         logical_plan = LogicalPlanBuilder::from(logical_plan)
                             .project(aliases)
                             .context(PlanSqlSnafu)?
@@ -998,9 +957,8 @@ impl DfLogicalPlanner {
         plan: &LogicalPlan,
     ) -> Result<HashMap<String, Option<DataType>>> {
         let mut placeholder_types = HashMap::new();
-        let mut casted_placeholders = HashSet::new();
 
-        Self::extract_from_plan(plan, &mut placeholder_types, &mut casted_placeholders)?;
+        Self::extract_from_plan(plan, &mut placeholder_types)?;
 
         Ok(placeholder_types)
     }
@@ -1008,7 +966,6 @@ impl DfLogicalPlanner {
     fn extract_from_plan(
         plan: &LogicalPlan,
         placeholder_types: &mut HashMap<String, Option<DataType>>,
-        casted_placeholders: &mut HashSet<String>,
     ) -> Result<()> {
         plan.apply(|node| {
             for expr in node.expressions() {
@@ -1019,7 +976,6 @@ impl DfLogicalPlanner {
                     {
                         placeholder_types
                             .insert(ph.id.clone(), Some(cast.field.data_type().clone()));
-                        casted_placeholders.insert(ph.id.clone());
                     }
 
                     // Handle arrow_cast(Placeholder, 'type_string') generated by SQL rewriter
@@ -1032,12 +988,10 @@ impl DfLogicalPlanner {
                         && let Ok(data_type) = type_str.parse::<DataType>()
                     {
                         placeholder_types.insert(ph.id.clone(), Some(data_type));
-                        casted_placeholders.insert(ph.id.clone());
                     }
 
                     // Handle bare (non-casted) placeholders
                     if let DfExpr::Placeholder(ph) = e
-                        && !casted_placeholders.contains(&ph.id)
                         && !placeholder_types.contains_key(&ph.id)
                     {
                         placeholder_types.insert(ph.id.clone(), None);
@@ -1048,11 +1002,7 @@ impl DfLogicalPlanner {
                         DfExpr::Exists(Exists { subquery, .. })
                         | DfExpr::InSubquery(InSubquery { subquery, .. })
                         | DfExpr::ScalarSubquery(subquery) => {
-                            Self::extract_from_plan(
-                                &subquery.subquery,
-                                placeholder_types,
-                                casted_placeholders,
-                            )?;
+                            Self::extract_from_plan(&subquery.subquery, placeholder_types)?;
                         }
                         _ => {}
                     }
@@ -1203,6 +1153,56 @@ fn normalize_field_access_after_subscript(stmt: &mut DfStatement, normalize_iden
     });
 }
 
+/// Folds unquoted identifiers with GreptimeDB's identifier rule
+/// ([sql::ast::normalize_ident], ASCII lowercase) before DataFusion plans the
+/// statement.
+///
+/// DataFusion's own normalizer (`datafusion/sql/src/utils.rs`) also folds ASCII
+/// only, and that fork is a dependency checkout, not part of this workspace.
+/// Folding here first keeps planning on the same name DDL stored and
+/// `table_idents_to_full_name` computed, including when DataFusion is configured
+/// not to normalize. Only names that take part in resolution are folded -
+/// relation names and column references - so aliases keep the spelling the user
+/// wrote.
+fn fold_identifiers_for_planning(stmt: &mut DfStatement) {
+    let DfStatement::Statement(stmt) = stmt else {
+        return;
+    };
+    fold_statement_identifiers(stmt.as_mut());
+}
+
+fn fold_statement_identifiers(stmt: &mut sqlparser::ast::Statement) {
+    fn fold(ident: &mut sqlparser::ast::Ident) {
+        ident.value = sql::ast::normalize_ident(ident);
+    }
+
+    struct FoldIdentifiers;
+
+    impl VisitorMut for FoldIdentifiers {
+        type Break = ();
+
+        fn pre_visit_relation(&mut self, relation: &mut ObjectName) -> ControlFlow<Self::Break> {
+            for part in &mut relation.0 {
+                if let ObjectNamePart::Identifier(ident) = part {
+                    fold(ident);
+                }
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &mut SqlExpr) -> ControlFlow<Self::Break> {
+            match expr {
+                SqlExpr::Identifier(ident) => fold(ident),
+                SqlExpr::CompoundIdentifier(idents) => idents.iter_mut().for_each(fold),
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let _ = stmt.visit(&mut FoldIdentifiers);
+}
+
 #[async_trait]
 impl LogicalPlanner for DfLogicalPlanner {
     #[tracing::instrument(skip_all)]
@@ -1271,9 +1271,12 @@ mod tests {
     use common_recordbatch::RecordBatch;
     use common_recordbatch::util::collect_batches;
     use common_time::Timezone;
+    use datafusion::physical_plan::ExecutionPlan;
     use datatypes::arrow::array::{Array, Float64Array, StringArray};
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::{ColumnSchema, Schema};
+    use datatypes::series::frame::{FrameContent, SeriesFrameDeclaration};
+    use promql::range_eval::RangeFunction;
     use session::context::{
         MetricDiscoveryScope, QueryContext, QueryContextBuilder, QueryContextRef,
     };
@@ -1288,6 +1291,7 @@ mod tests {
     use crate::datafusion::QUERY_FALLBACK_HINT;
     use crate::parser::{PromQuery, QueryLanguageParser};
     use crate::promql::planner::NATIVE_PROMQL_EXTENSION_KEY;
+    use crate::promql::planner::native::{take_native_attempts, take_reported_decline};
     use crate::{QueryEngineFactory, QueryEngineRef};
 
     async fn create_test_engine() -> QueryEngineRef {
@@ -1355,6 +1359,25 @@ mod tests {
         query_options: crate::options::QueryOptions,
         with_dist_planner: bool,
     ) -> QueryEngineRef {
+        create_promql_test_engine_with_tags(query_options, with_dist_planner, ["tag_0", "tag_1"])
+    }
+
+    /// [`create_promql_test_engine_with`], naming the two tag columns of both the physical and the
+    /// logical metric table.
+    fn create_promql_test_engine_with_tags(
+        query_options: crate::options::QueryOptions,
+        with_dist_planner: bool,
+        tags: [&str; 2],
+    ) -> QueryEngineRef {
+        create_promql_test_engine_with_partitions(query_options, with_dist_planner, tags, None)
+    }
+
+    fn create_promql_test_engine_with_partitions(
+        query_options: crate::options::QueryOptions,
+        with_dist_planner: bool,
+        tags: [&str; 2],
+        partition_rule_manager: Option<partition::manager::PartitionRuleManagerRef>,
+    ) -> QueryEngineRef {
         let catalog_manager = MemoryCatalogManager::with_default_setup();
         let physical_table_name = "phy";
         let physical_table_id = 999u32;
@@ -1370,8 +1393,16 @@ mod tests {
                 ConcreteDataType::uint64_datatype(),
                 false,
             ),
-            ColumnSchema::new("tag_0", ConcreteDataType::string_datatype(), false),
-            ColumnSchema::new("tag_1", ConcreteDataType::string_datatype(), false),
+            ColumnSchema::new(
+                tags[0].to_string(),
+                ConcreteDataType::string_datatype(),
+                false,
+            ),
+            ColumnSchema::new(
+                tags[1].to_string(),
+                ConcreteDataType::string_datatype(),
+                false,
+            ),
             ColumnSchema::new(
                 "timestamp",
                 ConcreteDataType::timestamp_millisecond_datatype(),
@@ -1410,8 +1441,16 @@ mod tests {
             physical_table_name.to_string(),
         );
         let logical_schema = Arc::new(Schema::new(vec![
-            ColumnSchema::new("tag_0", ConcreteDataType::string_datatype(), false),
-            ColumnSchema::new("tag_1", ConcreteDataType::string_datatype(), false),
+            ColumnSchema::new(
+                tags[0].to_string(),
+                ConcreteDataType::string_datatype(),
+                false,
+            ),
+            ColumnSchema::new(
+                tags[1].to_string(),
+                ConcreteDataType::string_datatype(),
+                false,
+            ),
             ColumnSchema::new(
                 "timestamp",
                 ConcreteDataType::timestamp_millisecond_datatype(),
@@ -1456,11 +1495,116 @@ mod tests {
                 table: EmptyTable::from_table_info(&other_info),
             })
             .unwrap();
+        // A plain table partitioned on a field, so one series can span regions.
+        let mut split_info = logical_info.clone();
+        split_info.ident.table_id = 1026;
+        split_info.name = "split_metric".to_string();
+        split_info.meta.engine = common_catalog::consts::MITO_ENGINE.to_string();
+        split_info.meta.options = Default::default();
+        split_info.meta.partition_key_indices = vec![3];
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: split_info.name.clone(),
+                table_id: split_info.ident.table_id,
+                table: EmptyTable::from_table_info(&split_info),
+            })
+            .unwrap();
+        // The same split table, with its time index renamed.
+        let mut split_ts_info = split_info.clone();
+        split_ts_info.ident.table_id = 1030;
+        split_ts_info.name = "split_ts_metric".to_string();
+        let mut split_ts_columns = split_info.meta.schema.column_schemas().to_vec();
+        split_ts_columns
+            .iter_mut()
+            .find(|column| column.name == "timestamp")
+            .expect("split_metric has a timestamp time index")
+            .name = "ts".to_string();
+        split_ts_info.meta.schema = Arc::new(Schema::new(split_ts_columns));
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: split_ts_info.name.clone(),
+                table_id: split_ts_info.ident.table_id,
+                table: EmptyTable::from_table_info(&split_ts_info),
+            })
+            .unwrap();
+        // Unpartitioned; a test changes its routes between logical and physical planning.
+        let mut rerouted_info = split_info.clone();
+        rerouted_info.ident.table_id = 1029;
+        rerouted_info.name = "rerouted_metric".to_string();
+        rerouted_info.meta.partition_key_indices = vec![];
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: rerouted_info.name.clone(),
+                table_id: rerouted_info.ident.table_id,
+                table: EmptyTable::from_table_info(&rerouted_info),
+            })
+            .unwrap();
+        // Partitioned by a tag in its metadata; `create_routed_promql_test_engine` routes it by time.
+        let mut ts_routed_info = split_info.clone();
+        ts_routed_info.ident.table_id = 1028;
+        ts_routed_info.name = "ts_routed_metric".to_string();
+        ts_routed_info.meta.partition_key_indices = vec![0];
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: ts_routed_info.name.clone(),
+                table_id: ts_routed_info.ident.table_id,
+                table: EmptyTable::from_table_info(&ts_routed_info),
+            })
+            .unwrap();
+        // A plain table of native histograms.
+        let mut hist_info = split_info.clone();
+        hist_info.ident.table_id = 1027;
+        hist_info.name = "hist_metric".to_string();
+        hist_info.meta.partition_key_indices = vec![];
+        hist_info.meta.schema = Arc::new(Schema::new(vec![
+            ColumnSchema::new(
+                tags[0].to_string(),
+                ConcreteDataType::string_datatype(),
+                false,
+            ),
+            ColumnSchema::new(
+                tags[1].to_string(),
+                ConcreteDataType::string_datatype(),
+                false,
+            ),
+            ColumnSchema::new(
+                "timestamp",
+                ConcreteDataType::timestamp_millisecond_datatype(),
+                false,
+            )
+            .with_time_index(true),
+            ColumnSchema::new(
+                common_query::prelude::greptime_native_histogram(),
+                common_query::native_histogram::native_histogram_value_type().clone(),
+                true,
+            ),
+        ]));
+        catalog_manager
+            .register_table_sync(RegisterTableRequest {
+                catalog: DEFAULT_CATALOG_NAME.to_string(),
+                schema: DEFAULT_SCHEMA_NAME.to_string(),
+                table_name: hist_info.name.clone(),
+                table_id: hist_info.ident.table_id,
+                table: EmptyTable::from_table_info(&hist_info),
+            })
+            .unwrap();
 
+        let region_query_handler = partition_rule_manager.as_ref().map(|_| {
+            Arc::new(crate::region_query::tests::PlanningOnlyRegionQueryHandler)
+                as crate::region_query::RegionQueryHandlerRef
+        });
         QueryEngineFactory::try_new_with_plugins(
             catalog_manager,
-            None,
-            None,
+            partition_rule_manager,
+            region_query_handler,
             None,
             None,
             None,
@@ -1470,6 +1614,107 @@ mod tests {
         )
         .unwrap()
         .query_engine()
+    }
+
+    fn test_region_route(
+        table_id: u32,
+        number: u32,
+        expression: Option<partition::expr::PartitionExpr>,
+    ) -> common_meta::rpc::router::RegionRoute {
+        common_meta::rpc::router::RegionRoute {
+            region: common_meta::rpc::router::Region {
+                id: store_api::storage::RegionId::new(table_id, number),
+                partition_expr: expression
+                    .map(|expression| expression.as_json_str().unwrap())
+                    .unwrap_or_default(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    async fn create_routed_promql_test_engine(
+        query_options: crate::options::QueryOptions,
+    ) -> (
+        QueryEngineRef,
+        Arc<common_meta::kv_backend::memory::MemoryKvBackend<common_meta::error::Error>>,
+        common_meta::cache::TableRouteCacheRef,
+    ) {
+        use common_meta::key::TableMetadataManager;
+        use common_meta::key::table_route::TableRouteValue;
+        use common_meta::kv_backend::memory::MemoryKvBackend;
+        use datatypes::value::Value;
+        use partition::expr::col;
+
+        let route = test_region_route;
+
+        let backend = Arc::new(MemoryKvBackend::default());
+        let table_route_cache = Arc::new(common_meta::cache::new_table_route_cache(
+            "promql-planner-test-routes".to_string(),
+            moka::future::CacheBuilder::new(16).build(),
+            backend.clone(),
+        ));
+        let partition_info_cache = Arc::new(partition::cache::new_partition_info_cache(
+            "promql-planner-test-partitions".to_string(),
+            moka::future::CacheBuilder::new(16).build(),
+            table_route_cache.clone(),
+        ));
+        let partition_rule_manager = Arc::new(partition::manager::PartitionRuleManager::new(
+            backend.clone(),
+            table_route_cache.clone(),
+            partition_info_cache,
+        ));
+        let engine = create_promql_test_engine_with_partitions(
+            query_options,
+            true,
+            ["tag_0", "tag_1"],
+            Some(partition_rule_manager),
+        );
+
+        let metadata = TableMetadataManager::new(backend.clone());
+        for (name, table_route) in [
+            ("phy", TableRouteValue::physical(vec![route(999, 1, None)])),
+            (
+                "split_metric",
+                TableRouteValue::physical(vec![route(1026, 1, None)]),
+            ),
+            (
+                "split_ts_metric",
+                TableRouteValue::physical(vec![route(1030, 1, None)]),
+            ),
+            (
+                "hist_metric",
+                TableRouteValue::physical(vec![route(1027, 1, None)]),
+            ),
+            (
+                "rerouted_metric",
+                TableRouteValue::physical(vec![route(1029, 1, None)]),
+            ),
+            (
+                "ts_routed_metric",
+                TableRouteValue::physical(vec![
+                    route(1028, 1, Some(col("timestamp").lt(Value::Int64(0)))),
+                    route(1028, 2, Some(col("timestamp").gt_eq(Value::Int64(0)))),
+                ]),
+            ),
+        ] {
+            let table = engine
+                .engine_state()
+                .catalog_manager()
+                .table(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, name, None)
+                .await
+                .unwrap()
+                .unwrap();
+            metadata
+                .create_table_metadata(
+                    table.table_info().as_ref().clone(),
+                    table_route,
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+        }
+        (engine, backend, table_route_cache)
     }
 
     async fn parse_sql_to_plan(sql: &str) -> LogicalPlan {
@@ -1485,20 +1730,7 @@ mod tests {
     async fn parse_promql_to_plan(query: &str) -> LogicalPlan {
         let engine = create_promql_test_engine();
         let query_ctx = QueryContext::arc();
-        let stmt = QueryLanguageParser::parse_promql(
-            &PromQuery {
-                query: query.to_string(),
-                start: "0".to_string(),
-                end: "10".to_string(),
-                step: "5s".to_string(),
-                lookback: "300s".to_string(),
-                alias: None,
-            },
-            &query_ctx,
-        )
-        .unwrap();
-
-        engine.planner().plan(&stmt, query_ctx).await.unwrap()
+        plan_remote_native_promql(&engine, &query_ctx, query).await
     }
 
     /// Plans `rate(some_metric[5m])`, which the in-process fixture plans natively, stating the
@@ -1696,54 +1928,131 @@ mod tests {
         assert!(message.contains("Expected true or false"), "{message}");
     }
 
+    fn native_promql_query_ctx() -> QueryContextRef {
+        Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        )
+    }
+
     /// One deployment, one topology: an engine that plans regions reads every selector through one
-    /// source per region, and either deployment answers a statement it was offered for with the
-    /// route's own fused node - the wrappers a statement root can carry included.
+    /// source per region, except the one float selector of a splittable aggregate or a direct
+    /// float window whose routes keep each series in one region, and either deployment answers a
+    /// statement it was offered for with the route's own fused node - the wrappers a statement
+    /// root can carry included.
     #[tokio::test]
     async fn test_native_promql_plans_the_same_for_both_deployments() {
-        for (with_dist_planner, query, alias, wrapper, sourced) in [
-            (false, "some_metric + other_metric", None, None, true),
-            (false, "rate(some_metric[5m])", None, None, false),
-            (true, "some_metric + other_metric", None, None, true),
-            (true, "rate(some_metric[5m])", None, None, true),
+        let mut cases = vec![
+            (
+                false,
+                "some_metric + other_metric".to_string(),
+                None,
+                None,
+                true,
+                "10",
+            ),
+            // Each side's instant selection runs in its own region, so the match reads
+            // evaluated frames instead of raw sources.
+            (
+                true,
+                "some_metric + other_metric".to_string(),
+                None,
+                None,
+                false,
+                "10",
+            ),
+            // A subquery root compiles its inner `rate` on the subquery's grid; the regions
+            // evaluate that window on the child grid too, so no per-region source is needed.
+            (
+                false,
+                "rate(some_metric[5m])[10m:1m]".to_string(),
+                None,
+                None,
+                false,
+                "0",
+            ),
+            (
+                true,
+                "rate(some_metric[5m])[10m:1m]".to_string(),
+                None,
+                None,
+                false,
+                "0",
+            ),
+            (true, "min(hist_metric)".to_string(), None, None, true, "10"),
             // A statement that reads no table has no region to read, and a wrapper over it - the
             // `EXPLAIN`/`ANALYZE` shell, or the `AS` alias's renamed projection - is planned
             // natively as well.
-            (false, "time()", None, None, false),
-            (true, "time()", None, None, false),
-            (true, "time()", Some("v"), None, false),
+            (false, "time()".to_string(), None, None, false, "10"),
+            (true, "time()".to_string(), None, None, false, "10"),
+            (true, "time()".to_string(), Some("v"), None, false, "10"),
             (
                 true,
-                "time()",
+                "time()".to_string(),
                 None,
                 Some(crate::parser::EXPLAIN_NODE_NAME),
                 false,
+                "10",
             ),
             (
                 true,
-                "time()",
+                "time()".to_string(),
                 None,
                 Some(crate::parser::ANALYZE_NODE_NAME),
                 false,
+                "10",
             ),
+        ];
+        for function in [
+            "rate",
+            "increase",
+            "irate",
+            "delta",
+            "avg_over_time",
+            "max_over_time",
         ] {
-            let engine = create_promql_test_engine_with(
-                crate::options::QueryOptions {
-                    experimental_native_promql: true,
-                    ..Default::default()
-                },
-                with_dist_planner,
-            );
-            let query_ctx = Arc::new(
-                QueryContextBuilder::default()
-                    .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
-                    .build(),
-            );
+            for (with_dist_planner, target, aggregate, sourced) in [
+                // The routes keep every series of this one scan in one region, so the window
+                // keeps the bare scan and evaluates where the series are read.
+                (false, "some_metric", false, false),
+                (true, "some_metric", false, false),
+                // A partition column that is not a tag splits one series across regions.
+                (true, "split_metric", false, true),
+                // The metadata partitions by a tag, but the routes split each series by time.
+                (true, "ts_routed_metric", false, true),
+                // A splittable aggregate keeps the bare scan on whole-series routes and keeps the
+                // raw source where a series can span regions.
+                (true, "some_metric", true, false),
+                (true, "split_metric", true, true),
+                (true, "ts_routed_metric", true, true),
+            ] {
+                let window = format!("{function}({target}[5m])");
+                let query = if aggregate {
+                    format!("sum by (tag_0) ({window})")
+                } else {
+                    window
+                };
+                cases.push((with_dist_planner, query, None, None, sourced, "10"));
+            }
+        }
+        for (with_dist_planner, query, alias, wrapper, sourced, end) in cases {
+            let query = query.as_str();
+            let query_options = crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            };
+            let engine = if with_dist_planner {
+                create_routed_promql_test_engine(query_options).await.0
+            } else {
+                create_promql_test_engine_with(query_options, false)
+            };
+            let query_ctx = native_promql_query_ctx();
             let stmt = QueryLanguageParser::parse_promql(
                 &PromQuery {
                     query: query.to_string(),
                     start: "0".to_string(),
-                    end: "10".to_string(),
+                    end: end.to_string(),
                     step: "5s".to_string(),
                     lookback: "300s".to_string(),
                     alias: alias.map(str::to_string),
@@ -1759,29 +2068,411 @@ mod tests {
             };
             let plan = engine.planner().plan(&stmt, query_ctx).await.unwrap();
             let display = plan.display_indent().to_string();
-            assert!(
-                !fused_series_nodes(&plan).is_empty(),
+            let fused = fused_series_nodes(&plan);
+            let context = format!(
                 "with_dist_planner={with_dist_planner}, query={query}, alias={alias:?}, \
                  wrapper={wrapper:?}: {display}"
             );
+            assert!(!fused.is_empty(), "{context}");
             assert!(
                 !logical_plan_nodes(&plan)
                     .iter()
                     .any(|node| matches!(node, LogicalPlan::Join(_))),
-                "with_dist_planner={with_dist_planner}, query={query}, alias={alias:?}, \
-                 wrapper={wrapper:?}: {display}"
+                "{context}"
+            );
+            assert_eq!(display.contains("RawSeriesSource"), sourced, "{context}");
+            if matches!(
+                query,
+                "rate(split_metric[5m])" | "rate(ts_routed_metric[5m])"
+            ) {
+                assert_eq!(1, fused.len(), "{query}: {display}");
+                assert_eq!(
+                    promql::extension_plan::FusedOutputFormat::PlainRows,
+                    fused[0].format(),
+                    "{query}: {display}"
+                );
+                let [window] = fused[0].children() else {
+                    panic!("{query}: the window reads a raw source: {display}");
+                };
+                let LogicalPlan::Extension(extension) = window else {
+                    panic!("{query}: the window reads a raw source: {display}");
+                };
+                assert!(
+                    extension
+                        .node
+                        .as_any()
+                        .is::<promql::extension_plan::RawSeriesSource>(),
+                    "{query}: the window reads a raw source: {display}"
+                );
+            }
+        }
+    }
+
+    /// A direct float window over a bare scan whose routes prove every series stays in one region
+    /// runs its window on the regions and publishes rows from a frontend consumer: the producer is
+    /// a `SeriesFrame` node bound to the scan's metric over that scan, and the consumer reads its
+    /// evaluated frame as its one input.
+    #[tokio::test]
+    async fn test_direct_float_window_on_whole_series_routes_pushes_the_evaluated_frame() {
+        let options = crate::options::QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        };
+        let (engine, _, _) = create_routed_promql_test_engine(options.clone()).await;
+        let query_ctx = native_promql_query_ctx();
+        // The rows layout is the one the in-process engine publishes for the same statement.
+        let standalone = create_promql_test_engine_with(options, false);
+        for (name, function) in [
+            ("rate", promql::range_eval::RangeFunction::Rate),
+            ("increase", promql::range_eval::RangeFunction::Increase),
+            ("irate", promql::range_eval::RangeFunction::Irate),
+            ("delta", promql::range_eval::RangeFunction::Delta),
+            (
+                "avg_over_time",
+                promql::range_eval::RangeFunction::AvgOverTime,
+            ),
+            (
+                "max_over_time",
+                promql::range_eval::RangeFunction::MaxOverTime,
+            ),
+        ] {
+            let query = format!("{name}(some_metric[5m])");
+            let plan = plan_remote_native_promql(&engine, &query_ctx, &query).await;
+            let display = plan.display_indent().to_string();
+            assert!(!display.contains("RawSeriesSource"), "{query}: {display}");
+            let fused = fused_series_nodes(&plan);
+            assert_eq!(2, fused.len(), "{query}: {display}");
+            let consumer = fused
+                .iter()
+                .find(|node| {
+                    matches!(
+                        node.tree().root().expr,
+                        promql::native::plan::NativeExpr::Input(_)
+                    )
+                })
+                .expect("the rows consumer reads its producer's evaluated frame");
+            let [producer_plan] = consumer.children() else {
+                panic!("{query}: the producer is a FusedSeries node: {display}");
+            };
+            let producer = fused_node(producer_plan).expect("the consumer's child is the producer");
+            assert_eq!(
+                promql::extension_plan::FusedOutputFormat::SeriesFrame,
+                producer.format(),
+                "{query}: {display}"
             );
             assert_eq!(
-                display.contains("RawSeriesSource"),
-                sourced,
-                "with_dist_planner={with_dist_planner}, query={query}, alias={alias:?}, \
-                 wrapper={wrapper:?}: {display}"
+                Some("some_metric"),
+                producer.binding().metric_name.as_deref(),
+                "{query}: {display}"
+            );
+            assert!(
+                matches!(
+                    &producer.tree().root().expr,
+                    promql::native::plan::NativeExpr::Window { input, op }
+                        if std::mem::discriminant(&op.function)
+                            == std::mem::discriminant(&function)
+                            && matches!(
+                                &input.expr,
+                                promql::native::plan::NativeExpr::Input(_)
+                            )
+                ),
+                "{query}: the producer runs the window over its raw input: {display}"
+            );
+            assert!(
+                matches!(producer.children(), [LogicalPlan::TableScan(_)]),
+                "{query}: the producer reads the bare scan: {display}"
+            );
+            assert_eq!(
+                vec!["timestamp", query.as_str(), "tag_0", "tag_1", "__name__"],
+                plan.schema()
+                    .fields()
+                    .iter()
+                    .map(|field| field.name().as_str())
+                    .collect::<Vec<_>>(),
+                "{query}: {display}"
+            );
+
+            let standalone_plan = plan_remote_native_promql(&standalone, &query_ctx, &query).await;
+            assert_eq!(
+                standalone_plan.schema().as_arrow(),
+                plan.schema().as_arrow(),
+                "{query}: the frontend consumer preserves the statement's rows layout"
+            );
+        }
+        // A root instant subquery compiles its inner window on the subquery's grid, and a window
+        // over a subquery reads an evaluated child grid. Both keep the inner per-series prefix as
+        // the region's evaluated producer, while the window over the subquery's own grid stays
+        // above the regions on that frame: neither is a direct window over raw samples.
+        for (query, folds_input_grid) in [
+            ("rate(some_metric[5m])[10m:1m]", false),
+            ("rate(some_metric[5m:1m])", true),
+        ] {
+            let stmt = QueryLanguageParser::parse_promql(
+                &PromQuery {
+                    query: query.to_string(),
+                    start: "300".to_string(),
+                    end: "300".to_string(),
+                    step: "5s".to_string(),
+                    lookback: "300s".to_string(),
+                    alias: None,
+                },
+                &query_ctx,
+            )
+            .unwrap();
+            let plan = engine
+                .planner()
+                .plan(&stmt, query_ctx.clone())
+                .await
+                .unwrap();
+            let display = plan.display_indent().to_string();
+            assert!(!display.contains("RawSeriesSource"), "{query}: {display}");
+            let fused = fused_series_nodes(&plan);
+            assert_eq!(2, fused.len(), "{query}: {display}");
+            let rows = fused
+                .iter()
+                .find(|node| node.format() == promql::extension_plan::FusedOutputFormat::PlainRows)
+                .expect("the rows consumer answers the statement");
+            let [producer_plan] = rows.children() else {
+                panic!("{query}: the rows consumer reads one producer frame: {display}");
+            };
+            let producer = fused_node(producer_plan).expect("the rows consumer reads its producer");
+            assert_eq!(
+                promql::extension_plan::FusedOutputFormat::SeriesFrame,
+                producer.format(),
+                "{query}: {display}"
+            );
+            assert_eq!(
+                Some("some_metric"),
+                producer.binding().metric_name.as_deref(),
+                "{query}: {display}"
+            );
+            assert!(
+                matches!(producer.children(), [LogicalPlan::TableScan(_)]),
+                "{query}: the producer reads the bare scan: {display}"
+            );
+            let inner_evaluated = if folds_input_grid {
+                matches!(
+                    &producer.tree().root().expr,
+                    promql::native::plan::NativeExpr::Instant { input, .. }
+                        if matches!(&input.expr, promql::native::plan::NativeExpr::Input(_))
+                )
+            } else {
+                matches!(
+                    &producer.tree().root().expr,
+                    promql::native::plan::NativeExpr::Window { input, op }
+                        if op.input_grid.is_none()
+                            && matches!(
+                                &input.expr,
+                                promql::native::plan::NativeExpr::Input(_)
+                            )
+                )
+            };
+            assert!(
+                inner_evaluated,
+                "{query}: the inner per-series prefix is the regional producer: {display}"
+            );
+            let outer = if folds_input_grid {
+                matches!(
+                    &rows.tree().root().expr,
+                    promql::native::plan::NativeExpr::Window { input, op }
+                        if op.input_grid.is_some()
+                            && matches!(
+                                &input.expr,
+                                promql::native::plan::NativeExpr::Input(_)
+                            )
+                )
+            } else {
+                matches!(
+                    rows.tree().root().expr,
+                    promql::native::plan::NativeExpr::Input(_)
+                )
+            };
+            assert!(
+                outer,
+                "{query}: the outer window reads the evaluated grid: {display}"
             );
         }
     }
 
-    /// Plans `query` on the fixture engine with the native route requested. The engine is one with
-    /// no distributed planner, so its plans keep the shapes a region runs itself.
+    /// The direct float window queries over `target` the routing tests plan.
+    fn direct_float_window_queries(target: &str) -> Vec<(String, RangeFunction)> {
+        let selector = format!("{target}[5m]");
+        vec![
+            (format!("rate({selector})"), RangeFunction::Rate),
+            (format!("increase({selector})"), RangeFunction::Increase),
+            (format!("irate({selector})"), RangeFunction::Irate),
+            (format!("delta({selector})"), RangeFunction::Delta),
+            (
+                format!("avg_over_time({selector})"),
+                RangeFunction::AvgOverTime,
+            ),
+            (
+                format!("max_over_time({selector})"),
+                RangeFunction::MaxOverTime,
+            ),
+            (
+                format!("first_over_time({selector})"),
+                RangeFunction::FirstOverTime,
+            ),
+            (
+                format!("last_over_time({selector})"),
+                RangeFunction::LastOverTime,
+            ),
+            (
+                format!("quantile_over_time(0.5, {selector})"),
+                RangeFunction::QuantileOverTime(0.5),
+            ),
+        ]
+    }
+
+    /// The region evaluates the entire pointwise chain, leaving only frame-to-row conversion
+    /// on the frontend. Adding a new label preserves the original series keys.
+    #[tokio::test]
+    async fn test_math_over_direct_float_window_pushes_the_evaluated_frame() {
+        use promql::extension_plan::{
+            FusedOutputFormat, IdentityCompletion, SeriesRepartitionExec, SeriesRouting,
+        };
+        use promql::native::plan::NativeExpr;
+
+        let options = crate::options::QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        };
+        let (engine, _, _) = create_routed_promql_test_engine(options.clone()).await;
+        let query_ctx = native_promql_query_ctx();
+        let standalone = create_promql_test_engine_with(options, false);
+        let state = engine.engine_state().session_state();
+        for query in [
+            "abs(rate(some_metric[5m]))",
+            "clamp_min(rate(some_metric[5m]), 0.08)",
+            "clamp_max(rate(some_metric[5m]), 0.08)",
+            "clamp_min(increase(some_metric[5m]), 0.08)",
+            "abs(irate(some_metric[5m]))",
+            "clamp_max(delta(some_metric[5m]), 0.08)",
+            "abs(avg_over_time(some_metric[5m]))",
+            "clamp_min(max_over_time(some_metric[5m]), 0.08)",
+            "clamp_min(abs(rate(some_metric[5m])), 0.08)",
+            "clamp_min(rate(some_metric[5m]), time())",
+            r#"clamp_min(label_join(rate(some_metric[5m]), "l", "-", "tag_0"), 0.08)"#,
+        ] {
+            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+            let local = plan_remote_native_promql(&standalone, &query_ctx, query).await;
+            assert_eq!(
+                local.schema().as_arrow(),
+                plan.schema().as_arrow(),
+                "{query}"
+            );
+            let nodes = fused_series_nodes(&plan);
+            let [consumer, producer] = nodes.as_slice() else {
+                panic!(
+                    "{query}: expected a rows consumer and a frame producer: {}",
+                    plan.display_indent()
+                );
+            };
+            assert_eq!(consumer.format(), FusedOutputFormat::PlainRows, "{query}");
+            assert!(
+                matches!(consumer.tree().root().expr, NativeExpr::Input(_)),
+                "{query}"
+            );
+            assert_eq!(producer.format(), FusedOutputFormat::SeriesFrame, "{query}");
+            assert_eq!(
+                producer.binding().metric_name.as_deref(),
+                Some("some_metric"),
+                "{query}"
+            );
+            // Nothing in the standalone expression, including a data-free parameter, may be
+            // left above the exchange.
+            assert_eq!(
+                producer.tree(),
+                fused_series_nodes(&local)[0].tree(),
+                "{query}"
+            );
+
+            let physical = state.create_physical_plan(&plan).await.unwrap();
+            let mut wires = Vec::new();
+            physical
+                .apply(|node| {
+                    if node
+                        .downcast_ref::<crate::dist_plan::MergeScanExec>()
+                        .is_some()
+                    {
+                        let frame = SeriesFrameDeclaration::parse(node.schema().as_ref()).unwrap();
+                        wires.push(frame.content());
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+                .unwrap();
+            assert_eq!(wires, [FrameContent::Evaluated], "{query}");
+        }
+
+        // Replacing tag_1 can collapse series that differ only in that label. Collect the
+        // rewritten keys across partitions before applying the outer clamp.
+        let query = r#"clamp_min(label_join(rate(some_metric[5m]), "tag_1", "-", "tag_0"), 0.08)"#;
+        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+        let physical = state.create_physical_plan(&plan).await.unwrap();
+        assert!(
+            physical
+                .exists(|node| {
+                    Ok(node
+                        .downcast_ref::<SeriesRepartitionExec>()
+                        .is_some_and(|router| {
+                            matches!(router.routing_policy(), SeriesRouting::CanonicalLabels)
+                                && router.identity_completion() == IdentityCompletion::MergeInputs
+                        }))
+                })
+                .unwrap(),
+            "{query}: expected canonical label collection"
+        );
+    }
+
+    /// A direct float window whose table splits series across regions, or whose routes do not
+    /// prove whole series, keeps the raw source reassembly: the window sits above a
+    /// `RawSeriesSource` and no evaluated-frame producer is built.
+    #[tokio::test]
+    async fn test_direct_float_window_on_split_or_unproved_routes_keeps_the_raw_source() {
+        let options = crate::options::QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        };
+        let (engine, _, _) = create_routed_promql_test_engine(options).await;
+        let query_ctx = native_promql_query_ctx();
+        for target in ["split_metric", "ts_routed_metric"] {
+            let mut queries = direct_float_window_queries(target)
+                .into_iter()
+                .map(|(query, _)| query)
+                .collect::<Vec<_>>();
+            queries.push(format!("clamp_min(rate({target}[5m]), 0.08)"));
+            queries.push(format!("abs(rate({target}[5m]))"));
+            queries.push(format!("clamp_max(rate({target}[5m]), 0.08)"));
+            queries.push(format!("clamp_min(increase({target}[5m]), 0.08)"));
+            for query in queries {
+                let plan = plan_remote_native_promql(&engine, &query_ctx, &query).await;
+                let display = plan.display_indent().to_string();
+                let fused = fused_series_nodes(&plan);
+                assert_eq!(1, fused.len(), "{query}: {display}");
+                assert_eq!(
+                    promql::extension_plan::FusedOutputFormat::PlainRows,
+                    fused[0].format(),
+                    "{query}: {display}"
+                );
+                let children = fused[0].children();
+                assert_eq!(1, children.len(), "{query}: {display}");
+                let LogicalPlan::Extension(extension) = &children[0] else {
+                    panic!("{query}: the window reads a raw source: {display}");
+                };
+                assert!(
+                    extension
+                        .node
+                        .as_any()
+                        .is::<promql::extension_plan::RawSeriesSource>(),
+                    "{query}: the window reads a raw source: {display}"
+                );
+            }
+        }
+    }
+
+    /// Plans `query` on `engine` over `[0, 10]` at a 5 s step with a 300 s lookback,
+    /// with the native route requested.
     async fn plan_remote_native_promql(
         engine: &QueryEngineRef,
         query_ctx: &QueryContextRef,
@@ -1804,6 +2495,892 @@ mod tests {
             .plan(&stmt, query_ctx.clone())
             .await
             .unwrap()
+    }
+
+    fn frame_content(physical: &Arc<dyn ExecutionPlan>, query: &str) -> FrameContent {
+        SeriesFrameDeclaration::parse(physical.schema().as_ref())
+            .unwrap_or_else(|error| panic!("{query}: frame declaration: {error}"))
+            .content()
+    }
+
+    /// The regional `topk` candidates a plan holds: a ranking of a bare scan's evaluated
+    /// per-series prefix, not the global ranking over the merged candidate frame.
+    fn topk_candidates(plan: &LogicalPlan) -> Vec<&promql::extension_plan::FusedSeries> {
+        use promql::extension_plan::FusedOutputFormat;
+        use promql::native::plan::{BoundVectorOp, NativeExpr};
+
+        fused_series_nodes(plan)
+            .into_iter()
+            .filter(|fused| {
+                matches!(
+                    &fused.tree().root().expr,
+                    NativeExpr::Vector {
+                        input,
+                        op: BoundVectorOp::TopK { .. },
+                    } if !matches!(input.expr, NativeExpr::Input(_))
+                ) && matches!(fused.children(), [LogicalPlan::TableScan(_)])
+                    && fused.format() == FusedOutputFormat::SeriesFrame
+            })
+            .collect()
+    }
+
+    /// A plan is shaped on the routes and table layout logical planning read. If
+    /// physical planning reads a route layout that no longer matches, the plan is
+    /// refused with `RequestOutdated` for native PromQL and ordinary SQL alike,
+    /// instead of aggregating or scanning a stale set of regions. A missing route
+    /// still fails the region-local plan rather than planning it locally.
+    #[tokio::test]
+    async fn test_native_regional_partial_rechecks_routes_at_physical_planning() {
+        use common_error::ext::{ErrorExt, RetryHint};
+        use common_error::status_code::StatusCode;
+        use common_meta::instruction::CacheIdent;
+        use common_meta::key::table_route::{TableRouteKey, TableRouteValue};
+        use common_meta::key::{MetadataKey, MetadataValue};
+        use common_meta::kv_backend::KvBackend;
+        use common_meta::rpc::store::PutRequest;
+        use datatypes::value::Value;
+        use partition::expr::col;
+
+        let (engine, backend, routes) =
+            create_routed_promql_test_engine(crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        let mut plans = Vec::new();
+        for query in [
+            "sum(rerouted_metric)",
+            "topk(1, rerouted_metric)",
+            "rate(rerouted_metric[5m])",
+            "clamp_min(rate(rerouted_metric[5m]), 0.08)",
+            "abs(rate(rerouted_metric[5m]))",
+            "clamp_max(rate(rerouted_metric[5m]), 0.08)",
+            "clamp_min(increase(rerouted_metric[5m]), 0.08)",
+            "increase(rerouted_metric[5m])",
+        ] {
+            let stmt = QueryLanguageParser::parse_promql(
+                &PromQuery {
+                    query: query.to_string(),
+                    start: "300".to_string(),
+                    end: "300".to_string(),
+                    step: "1s".to_string(),
+                    lookback: "300s".to_string(),
+                    alias: None,
+                },
+                &query_ctx,
+            )
+            .unwrap();
+            let plan = engine
+                .planner()
+                .plan(&stmt, query_ctx.clone())
+                .await
+                .unwrap();
+            assert!(
+                !plan
+                    .display_indent()
+                    .to_string()
+                    .contains("RawSeriesSource"),
+                "{query}: {}",
+                plan.display_indent()
+            );
+            plans.push((query, plan));
+        }
+        let topk_stmt = QueryLanguageParser::parse_promql(
+            &PromQuery {
+                query: "topk(1, rate(rerouted_metric[5m]))".to_string(),
+                start: "300".to_string(),
+                end: "300".to_string(),
+                step: "1s".to_string(),
+                lookback: "300s".to_string(),
+                alias: None,
+            },
+            &query_ctx,
+        )
+        .unwrap();
+        let topk_plan = engine
+            .planner()
+            .plan(&topk_stmt, query_ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            1,
+            topk_candidates(&topk_plan).len(),
+            "{}",
+            topk_plan.display_indent()
+        );
+        let sql_stmt = QueryLanguageParser::parse_sql(
+            "SELECT tag_0, timestamp, field_0 FROM rerouted_metric",
+            &query_ctx,
+        )
+        .unwrap();
+        let sql_plan = engine
+            .planner()
+            .plan(&sql_stmt, query_ctx.clone())
+            .await
+            .unwrap();
+        let state = engine.engine_state().session_state();
+        for (query, plan) in &plans {
+            state
+                .create_physical_plan(plan)
+                .await
+                .unwrap_or_else(|error| panic!("{query}: {error}"));
+        }
+        let topk = state.create_physical_plan(&topk_plan).await.unwrap();
+        let mut wires = Vec::new();
+        topk.apply(|node| {
+            if node
+                .downcast_ref::<crate::dist_plan::MergeScanExec>()
+                .is_some()
+            {
+                let frame = SeriesFrameDeclaration::parse(node.schema().as_ref()).unwrap();
+                wires.push(frame.content());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        assert_eq!(wires, [FrameContent::Evaluated]);
+        state.create_physical_plan(&sql_plan).await.unwrap();
+
+        let split_by_time = TableRouteValue::physical(vec![
+            test_region_route(1029, 1, Some(col("timestamp").lt(Value::Int64(150_000)))),
+            test_region_route(1029, 2, Some(col("timestamp").gt_eq(Value::Int64(150_000)))),
+        ]);
+        backend
+            .put(
+                PutRequest::new()
+                    .with_key(TableRouteKey::new(1029).to_bytes())
+                    .with_value(split_by_time.try_as_raw_value().unwrap()),
+            )
+            .await
+            .unwrap();
+        routes
+            .invalidate(&[CacheIdent::TableId(1029)])
+            .await
+            .unwrap();
+
+        for (query, plan) in &plans {
+            let error =
+                crate::error::Error::from(state.create_physical_plan(plan).await.unwrap_err());
+            assert_eq!(
+                error.status_code(),
+                StatusCode::RequestOutdated,
+                "{query}: {error}"
+            );
+            assert_eq!(error.retry_hint(), RetryHint::Retryable, "{query}: {error}");
+        }
+        for plan in [&topk_plan, &sql_plan] {
+            let error =
+                crate::error::Error::from(state.create_physical_plan(plan).await.unwrap_err());
+            assert_eq!(error.status_code(), StatusCode::RequestOutdated, "{error}");
+            assert_eq!(error.retry_hint(), RetryHint::Retryable, "{error}");
+        }
+
+        backend
+            .delete(&TableRouteKey::new(1029).to_bytes(), false)
+            .await
+            .unwrap();
+        routes
+            .invalidate(&[CacheIdent::TableId(1029)])
+            .await
+            .unwrap();
+        for (query, plan) in &plans {
+            let error = state.create_physical_plan(plan).await.unwrap_err();
+            assert!(
+                error.to_string().contains("Partition rule manager error"),
+                "{query}: {error}"
+            );
+        }
+    }
+
+    /// A single-source prefix ranks per region as a `topk` candidate, and the
+    /// matching global ranking consumes the candidate frame before `sum`; a route that splits a
+    /// series across regions ranks raw fragments with no candidate frame.
+    #[tokio::test]
+    async fn test_native_topk_candidate_placement_requires_proven_whole_series_routes() {
+        use promql::native::plan::{BoundVectorOp, NativeExpr};
+
+        let (engine, _, _) = create_routed_promql_test_engine(crate::options::QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .await;
+        let query_ctx = native_promql_query_ctx();
+        for (query, under_sum, candidates_expected, sourced) in [
+            ("sum(topk(1, abs(some_metric)))", true, true, false),
+            ("topk(2, rate(some_metric[5m]))", false, true, false),
+            ("sum(topk(1, abs(ts_routed_metric)))", true, false, true),
+            ("topk(2, rate(ts_routed_metric[5m]))", false, false, true),
+            (
+                r#"topk(1, abs(label_join(some_metric, "l", "-", "tag_0")))"#,
+                false,
+                false,
+                false,
+            ),
+        ] {
+            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+            let display = plan.display_indent().to_string();
+            assert_eq!(
+                display.contains("RawSeriesSource"),
+                sourced,
+                "{query}: {display}"
+            );
+            let candidates = topk_candidates(&plan);
+            let fused = fused_series_nodes(&plan);
+            let root = fused[0].tree().root();
+            if !candidates_expected {
+                assert!(
+                    candidates.is_empty(),
+                    "{query}: no isolated regional ranking candidate: {display}"
+                );
+                if !sourced {
+                    assert!(
+                        matches!(&root.expr, NativeExpr::Vector { input, op: BoundVectorOp::TopK { .. } }
+                            if matches!(input.expr, NativeExpr::Input(_))),
+                        "{query}: the frontend ranks the regional frame: {display}"
+                    );
+                }
+                continue;
+            }
+            let [candidate] = candidates.as_slice() else {
+                panic!("{query}: the region runs one topk candidate: {display}");
+            };
+            let NativeExpr::Vector { op, .. } = &candidate.tree().root().expr else {
+                unreachable!("topk_candidates matched a ranking");
+            };
+            let global = match (&root.expr, under_sum) {
+                (NativeExpr::Aggregate { input, .. }, true) => &input.expr,
+                (expr, false) => expr,
+                _ => panic!("{query}: sum stays above the ranking: {display}"),
+            };
+            assert!(
+                matches!(
+                    global,
+                    NativeExpr::Vector { op: global_op, input }
+                        if global_op == op && matches!(input.expr, NativeExpr::Input(_))
+                ),
+                "{query}: the matching global ranking reads the candidate frame: {display}"
+            );
+        }
+    }
+
+    fn fused_node(plan: &LogicalPlan) -> Option<&promql::extension_plan::FusedSeries> {
+        match plan {
+            LogicalPlan::Extension(extension) => extension
+                .node
+                .as_any()
+                .downcast_ref::<promql::extension_plan::FusedSeries>(
+            ),
+            _ => None,
+        }
+    }
+
+    fn fused_stage(
+        fused: &promql::extension_plan::FusedSeries,
+        stage: promql::native::plan::AggregateStage,
+    ) -> bool {
+        matches!(
+            &fused.tree().root().expr,
+            promql::native::plan::NativeExpr::Aggregate { op, .. } if op.stage == stage
+        )
+    }
+
+    /// The `Final` node one side of a composed statement reads, and the state producer below it.
+    fn side_state_split<'a>(
+        child: &'a LogicalPlan,
+        query: &str,
+        side: &str,
+        display: &str,
+    ) -> (
+        &'a promql::extension_plan::FusedSeries,
+        &'a promql::extension_plan::FusedSeries,
+    ) {
+        let final_node = fused_node(child)
+            .unwrap_or_else(|| panic!("{query}: {side} reads no frame: {display}"));
+        let [partial_plan] = final_node.children() else {
+            panic!("{query}: {side} `Final` reads one state producer: {display}");
+        };
+        let partial = fused_node(partial_plan)
+            .unwrap_or_else(|| panic!("{query}: {side} reads no state producer: {display}"));
+        (final_node, partial)
+    }
+
+    /// Each fold either side of a binary is a subtree of its own: both prove the routes of their
+    /// own scan, push their own `Partial` state from the regions, and publish the `Final` frame
+    /// the frontend matches by label.
+    #[tokio::test]
+    async fn test_native_subtree_aggregates_push_each_side() {
+        use promql::native::plan::{AggregateStage, NativeExpr};
+
+        let (engine, _backend, _routes) =
+            create_routed_promql_test_engine(crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        for query in [
+            "sum by (tag_0) (rate(some_metric[5m])) / sum by (tag_0) (rate(other_metric[5m]))",
+            "sum by (tag_0) (rate(some_metric[5m])) / \
+             sum by (tag_0) (rate(other_metric[5m])) * 100",
+        ] {
+            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+            let display = plan.display_indent().to_string();
+            let root = fused_series_nodes(&plan)
+                .first()
+                .copied()
+                .unwrap_or_else(|| panic!("{query}: {display}"));
+            let root = if let NativeExpr::Binary { left, right, .. } = &root.tree().root().expr {
+                if matches!(left.expr, NativeExpr::Scalar(_))
+                    || matches!(right.expr, NativeExpr::Scalar(_))
+                {
+                    let [frame] = root.children() else {
+                        panic!("{query}: the broadcast reads one frame: {display}");
+                    };
+                    fused_node(frame).unwrap_or_else(|| {
+                        panic!("{query}: the frame is one fused node: {display}")
+                    })
+                } else {
+                    root
+                }
+            } else {
+                panic!("{query}: the root matches the two frames: {display}");
+            };
+            let NativeExpr::Binary { left, right, .. } = &root.tree().root().expr else {
+                panic!("{query}: the root matches the two frames: {display}");
+            };
+            assert!(
+                matches!(left.expr, NativeExpr::Input(_))
+                    && matches!(right.expr, NativeExpr::Input(_)),
+                "{query}: {display}"
+            );
+            let [left_plan, right_plan] = root.children() else {
+                panic!("{query}: the root reads the two frames: {display}");
+            };
+            for (side, child, metric) in [
+                ("left", left_plan, "some_metric"),
+                ("right", right_plan, "other_metric"),
+            ] {
+                let (final_node, partial) = side_state_split(child, query, side, &display);
+                assert!(
+                    final_node.reads_aggregate_state()
+                        && fused_stage(final_node, AggregateStage::Final),
+                    "{query}: {side} answers the `Final` stage: {display}"
+                );
+                assert!(
+                    fused_stage(partial, AggregateStage::Partial),
+                    "{query}: {side} answers the `Partial` stage: {display}"
+                );
+                assert_eq!(
+                    Some(metric),
+                    partial.binding().metric_name.as_deref(),
+                    "{query}: {side} folds its own metric: {display}"
+                );
+                let [scan] = partial.children() else {
+                    panic!("{query}: {side} `Partial` reads one input: {display}");
+                };
+                // The routes keep each series in one region, so the region folds the prefix itself.
+                assert!(
+                    matches!(scan, LogicalPlan::TableScan(_)),
+                    "{query}: {side} `Partial` reads the bare scan: {display}"
+                );
+            }
+            let expression = promql_parser::parser::parse(query).unwrap().to_string();
+            assert_eq!(
+                vec!["timestamp", expression.as_str(), "tag_0", "__name__"],
+                plan.schema()
+                    .fields()
+                    .iter()
+                    .map(|field| field.name().as_str())
+                    .collect::<Vec<_>>(),
+                "{query}: {display}"
+            );
+        }
+    }
+
+    /// A side whose routes may split a series keeps its raw source merging the fragments above
+    /// the regions, while the other side folds on the regions: each subtree decides its own
+    /// placement, and neither answer changes.
+    #[tokio::test]
+    async fn test_native_subtree_aggregates_fall_back_per_side() {
+        use promql::native::plan::AggregateStage;
+
+        let (engine, _backend, _routes) =
+            create_routed_promql_test_engine(crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        for (query, pushed_side_reads_a_scan) in [
+            // `ts_routed_metric` is partitioned by `tag_0` in its metadata, but its routes split
+            // each series by time: the right side's fragments merge above the regions.
+            (
+                "sum by (tag_0) (rate(some_metric[5m])) / sum by (tag_0) (rate(ts_routed_metric[5m]))",
+                [true, false],
+            ),
+            // `split_metric` is partitioned on a field, so a series spans regions on the left.
+            (
+                "sum by (tag_0) (rate(split_metric[5m])) / sum by (tag_0) (rate(some_metric[5m]))",
+                [false, true],
+            ),
+        ] {
+            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+            let display = plan.display_indent().to_string();
+            let root = fused_series_nodes(&plan)
+                .first()
+                .copied()
+                .unwrap_or_else(|| panic!("{query}: {display}"));
+            let [left_plan, right_plan] = root.children() else {
+                panic!("{query}: the root reads the two frames: {display}");
+            };
+            for (side, child, reads_a_scan) in [
+                ("left", left_plan, pushed_side_reads_a_scan[0]),
+                ("right", right_plan, pushed_side_reads_a_scan[1]),
+            ] {
+                let (final_node, partial) = side_state_split(child, query, side, &display);
+                assert!(
+                    fused_stage(final_node, AggregateStage::Final),
+                    "{query}: {side} answers the `Final` stage: {display}"
+                );
+                assert!(
+                    fused_stage(partial, AggregateStage::Partial),
+                    "{query}: {side} answers the `Partial` stage: {display}"
+                );
+                let [input] = partial.children() else {
+                    panic!("{query}: {side} `Partial` reads one input: {display}");
+                };
+                assert_eq!(
+                    reads_a_scan,
+                    matches!(input, LogicalPlan::TableScan(_)),
+                    "{query}: {side} keeps the fragment-merge of its own routes: {display}"
+                );
+            }
+        }
+    }
+
+    /// A whole-series sibling ships evaluated frames while a split sibling ships raw frames and
+    /// evaluates its window on the frontend; the statement names the first operand's time column.
+    #[tokio::test]
+    async fn test_native_operand_windows_place_by_table_routes() {
+        let (engine, _backend, _routes) =
+            create_routed_promql_test_engine(crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .await;
+        let query_ctx = native_promql_query_ctx();
+        for (query, expected_time, expected_wires, mixed_frontend_root) in [
+            (
+                "abs(clamp_min(rate(some_metric[5m]), 0)) / rate(split_ts_metric[5m])",
+                "timestamp",
+                vec![(999, FrameContent::Evaluated), (1030, FrameContent::Raw)],
+                false,
+            ),
+            (
+                "rate(split_ts_metric[5m]) / abs(clamp_min(rate(some_metric[5m]), 0))",
+                "ts",
+                vec![(999, FrameContent::Evaluated), (1030, FrameContent::Raw)],
+                false,
+            ),
+            (
+                "abs(rate(some_metric[5m]) / on(tag_0, tag_1) rate(other_metric[5m]))",
+                "timestamp",
+                vec![(999, FrameContent::Evaluated); 2],
+                false,
+            ),
+            (
+                "rate(some_metric[5m]) / quantile_over_time(time() / 120, split_metric[5m])",
+                "timestamp",
+                vec![(999, FrameContent::Evaluated), (1026, FrameContent::Raw)],
+                true,
+            ),
+            (
+                "quantile_over_time(time() / 120, split_metric[5m]) / rate(some_metric[5m])",
+                "timestamp",
+                vec![(999, FrameContent::Evaluated), (1026, FrameContent::Raw)],
+                true,
+            ),
+            (
+                "rate(some_metric[5m]) / quantile_over_time(time() / 120, split_ts_metric[5m])",
+                "timestamp",
+                vec![(999, FrameContent::Evaluated), (1030, FrameContent::Raw)],
+                true,
+            ),
+            (
+                "quantile_over_time(time() / 120, split_ts_metric[5m]) / rate(some_metric[5m])",
+                "ts",
+                vec![(999, FrameContent::Evaluated), (1030, FrameContent::Raw)],
+                true,
+            ),
+        ] {
+            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+            let physical = engine
+                .engine_state()
+                .session_state()
+                .create_physical_plan(&plan)
+                .await
+                .unwrap_or_else(|error| panic!("{query}: physical planning failed: {error}"));
+            let mut wires = Vec::new();
+            let mut frontend_roots = Vec::new();
+            physical
+                .apply(|node| {
+                    if let Some(fused) =
+                        node.downcast_ref::<promql::extension_plan::FusedSeriesExec>()
+                        && !fused.hands_over_series()
+                        && fused.children().len() == 2
+                    {
+                        frontend_roots.push(
+                            fused
+                                .children()
+                                .iter()
+                                .map(|child| frame_content(child, query))
+                                .collect::<Vec<_>>(),
+                        );
+                    }
+                    if let Some(merge) = node.downcast_ref::<crate::dist_plan::MergeScanExec>() {
+                        assert_eq!(1, merge.regions().len(), "{query}: one fixture region");
+                        wires.push((merge.regions()[0].table_id(), frame_content(node, query)));
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+                .unwrap();
+            wires.sort_by_key(|(table, _)| *table);
+            assert_eq!(
+                expected_wires, wires,
+                "{query}: merge scan wire content by table"
+            );
+            let root_contents = frontend_roots.first().unwrap_or_else(|| {
+                panic!("{query}: the division runs on the frontend: {physical:?}")
+            });
+            if mixed_frontend_root {
+                assert!(
+                    root_contents.contains(&FrameContent::Raw)
+                        && root_contents.contains(&FrameContent::Evaluated),
+                    "{query}: the frontend root mixes raw and evaluated frames: {root_contents:?}"
+                );
+            }
+            assert_eq!(
+                expected_time,
+                plan.schema().field(0).name().as_str(),
+                "{query}: statement time column"
+            );
+        }
+    }
+
+    /// A nested three-window match keeps both frontend matching policies while every window ships
+    /// evaluated from its region.
+    #[tokio::test]
+    async fn test_native_nested_match_keeps_frontend_policies_and_evaluated_windows() {
+        use promql::extension_plan::{InputLocality, input_locality};
+        use promql::native::plan::NativeExpr;
+        use promql::vector_match::{BinaryOp, MatchingLabels};
+
+        let (engine, _backend, _routes) =
+            create_routed_promql_test_engine(crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .await;
+        let query_ctx = native_promql_query_ctx();
+        let query = "(rate(some_metric[5m]) + on(tag_0) rate(other_metric[5m])) / \
+                     on(tag_1) rate(some_metric[5m])";
+        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+        let policies = fused_series_nodes(&plan)
+            .into_iter()
+            .filter_map(|fused| {
+                let root = fused.tree().root();
+                match (&root.expr, input_locality(root)) {
+                    (NativeExpr::Binary { matching, .. }, InputLocality::MatchingLocal(policy)) => {
+                        Some((matching.op, policy))
+                    }
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            policies,
+            [
+                (BinaryOp::Div, MatchingLabels::On(vec![Arc::from("tag_1")])),
+                (BinaryOp::Add, MatchingLabels::On(vec![Arc::from("tag_0")])),
+            ],
+            "{query}: {}",
+            plan.display_indent()
+        );
+
+        let physical = engine
+            .engine_state()
+            .session_state()
+            .create_physical_plan(&plan)
+            .await
+            .unwrap_or_else(|error| panic!("{query}: physical planning failed: {error}"));
+        let mut wires = Vec::new();
+        let mut frontend_matches = 0;
+        physical
+            .apply(|node| {
+                if let Some(fused) = node.downcast_ref::<promql::extension_plan::FusedSeriesExec>()
+                {
+                    frontend_matches += usize::from(fused.children().len() == 2);
+                }
+                if let Some(merge) = node.downcast_ref::<crate::dist_plan::MergeScanExec>() {
+                    assert_eq!(1, merge.regions().len(), "{query}: one fixture region");
+                    wires.push((merge.regions()[0].table_id(), frame_content(node, query)));
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .unwrap();
+        assert_eq!(
+            vec![(999, FrameContent::Evaluated); 3],
+            wires,
+            "{query}: three evaluated frames from the regions"
+        );
+        assert_eq!(2, frontend_matches, "{query}: {physical:?}");
+    }
+
+    /// A side whose fold may not run on the regions keeps its own shape above them, while the
+    /// other side still folds on the regions.
+    ///
+    /// A histogram's skipped-sample infos go to the collector of the process that folds it, so its
+    /// `Partial` reads the merged raw source; a selector matching no table is a canonical
+    /// label-set merge, which no split crosses, so that side keeps the segment it plans itself.
+    #[tokio::test]
+    async fn test_native_subtree_aggregates_keep_unpushed_sides_above_regions() {
+        use promql::native::plan::AggregateStage;
+
+        let (engine, _backend, _routes) =
+            create_routed_promql_test_engine(crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        let query = "sum by (tag_0) (hist_metric) / sum by (tag_0) (rate(some_metric[5m]))";
+        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+        let display = plan.display_indent().to_string();
+        assert!(display.contains("RawSeriesSource"), "{query}: {display}");
+        let root = fused_series_nodes(&plan)
+            .first()
+            .copied()
+            .unwrap_or_else(|| panic!("{query}: {display}"));
+        let [left_plan, right_plan] = root.children() else {
+            panic!("{query}: the root reads the two frames: {display}");
+        };
+        for (side, child, folds_on_regions) in
+            [("left", left_plan, false), ("right", right_plan, true)]
+        {
+            let (final_node, partial) = side_state_split(child, query, side, &display);
+            assert!(
+                fused_stage(final_node, AggregateStage::Final),
+                "{query}: {side} answers the `Final` stage: {display}"
+            );
+            assert!(
+                fused_stage(partial, AggregateStage::Partial),
+                "{query}: {side} answers the `Partial` stage: {display}"
+            );
+            let [input] = partial.children() else {
+                panic!("{query}: {side} `Partial` reads one input: {display}");
+            };
+            assert_eq!(
+                folds_on_regions,
+                matches!(input, LogicalPlan::TableScan(_)),
+                "{query}: {side}: {display}"
+            );
+        }
+
+        let query = "sum by (tag_0) (rate(missing_metric[5m])) / \
+                     sum by (tag_0) (rate(some_metric[5m]))";
+        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+        let display = plan.display_indent().to_string();
+        assert!(display.contains("EmptyRelation"), "{query}: {display}");
+        let root = fused_series_nodes(&plan)
+            .first()
+            .copied()
+            .unwrap_or_else(|| panic!("{query}: {display}"));
+        let [left_plan, right_plan] = root.children() else {
+            panic!("{query}: the root reads the two frames: {display}");
+        };
+        let left = fused_node(left_plan).unwrap_or_else(|| panic!("{query}: {display}"));
+        assert!(
+            !left.reads_aggregate_state() && fused_stage(left, AggregateStage::Complete),
+            "{query}: the empty side folds in the one execution it plans itself: {display}"
+        );
+        let [segment_plan] = left.children() else {
+            panic!("{query}: the empty side folds one segment: {display}");
+        };
+        let segment = fused_node(segment_plan).unwrap_or_else(|| panic!("{query}: {display}"));
+        assert!(
+            segment.is_canonical_producer()
+                && segment
+                    .tree()
+                    .to_string()
+                    .contains("Merge: canonical label-set merge"),
+            "{query}: the empty side keeps its canonical merge above the regions: {display}"
+        );
+        let (final_node, partial) = side_state_split(right_plan, query, "right", &display);
+        assert!(
+            fused_stage(final_node, AggregateStage::Final)
+                && fused_stage(partial, AggregateStage::Partial),
+            "{query}: the proven side still folds on the regions: {display}"
+        );
+        let [scan] = partial.children() else {
+            panic!("{query}: right `Partial` reads one input: {display}");
+        };
+        assert!(
+            matches!(scan, LogicalPlan::TableScan(_)),
+            "{query}: right `Partial` reads the bare scan: {display}"
+        );
+    }
+
+    /// A chain of folds the route refuses costs one composition attempt per operator, whatever
+    /// hangs below it.
+    ///
+    /// `abs` over a histogram fold declares no field kind, so the leaf refuses the route and so
+    /// does every `+` above it: both the composition and the whole-expression attempt of each
+    /// level decline. Offering the composition again below the whole-expression attempt plans each
+    /// level's subtree twice, which is one attempt per operator path instead of per operator.
+    #[tokio::test]
+    async fn test_native_subtree_aggregates_offer_each_composition_once() {
+        let (engine, _backend, _routes) =
+            create_routed_promql_test_engine(crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        let mut query = "abs(sum(hist_metric))".to_string();
+        let mut attempts = Vec::new();
+        for _ in 0..5 {
+            query = format!("{query} + sum by (tag_0) (rate(other_metric[5m]))");
+            let _ = take_native_attempts();
+            let _ = take_reported_decline();
+            let stmt = QueryLanguageParser::parse_promql(
+                &PromQuery {
+                    query: query.clone(),
+                    start: "0".to_string(),
+                    end: "10".to_string(),
+                    step: "5s".to_string(),
+                    lookback: "300s".to_string(),
+                    alias: None,
+                },
+                &query_ctx,
+            )
+            .unwrap();
+            let error = engine
+                .planner()
+                .plan(&stmt, query_ctx.clone())
+                .await
+                .expect_err("the native route refuses a fold with no field kind");
+            assert_eq!(
+                Some("root_declares_no_field_kind"),
+                take_reported_decline(),
+                "`{query}` reports the cause its composition gives: {error}"
+            );
+            attempts.push(take_native_attempts());
+        }
+        assert_eq!(
+            vec![2, 3, 4, 5, 6],
+            attempts,
+            "one native attempt per operator above the refused leaf"
+        );
+    }
+
+    /// A bare same-table pair that no matching key routes together requires the complete physical
+    /// route to have one region. A flow node plans without a distributed planner, so the frontend
+    /// places the encoded pair; a two-region route must reject it even when the route still matches
+    /// the captured layout, rather than falling back locally.
+    #[tokio::test]
+    async fn test_native_same_table_pair_requires_single_region_route() {
+        use common_error::ext::{ErrorExt, RetryHint};
+        use common_error::status_code::StatusCode;
+        use common_meta::instruction::CacheIdent;
+        use common_meta::key::table_route::{TableRouteKey, TableRouteValue};
+        use common_meta::key::{MetadataKey, MetadataValue};
+        use common_meta::kv_backend::KvBackend;
+        use common_meta::rpc::store::PutRequest;
+
+        let query_options = crate::options::QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        };
+        let (engine, backend, routes) =
+            create_routed_promql_test_engine(query_options.clone()).await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        let flow_engine = create_promql_test_engine_with(query_options, false);
+        let mut plans = Vec::new();
+        for query in [
+            "rerouted_metric + rerouted_metric offset 1m",
+            r#"rerouted_metric{tag_1="a"} + ignoring(tag_1) rerouted_metric{tag_1="b"}"#,
+        ] {
+            let plan = plan_remote_native_promql(&flow_engine, &query_ctx, query).await;
+            let fused = fused_series_nodes(&plan);
+            assert_eq!(1, fused.len(), "{query}: {}", plan.display_indent());
+            let children = fused[0].children();
+            assert_eq!(2, children.len(), "{query}: {}", plan.display_indent());
+            assert!(
+                children
+                    .iter()
+                    .all(|child| matches!(child, LogicalPlan::TableScan(_))),
+                "{query}: {}",
+                plan.display_indent()
+            );
+            plans.push(plan);
+        }
+
+        let state = engine.engine_state().session_state();
+        for plan in &plans {
+            state.create_physical_plan(plan).await.unwrap();
+        }
+
+        // Both legacy bounds match the unpartitioned captured layout, so the route layout check
+        // passes and only the single-region requirement can reject the pair.
+        let mut first = test_region_route(1029, 1, None);
+        first.region.partition_expr = r#"{"Value":{"UInt32":10}}"#.to_string();
+        let mut second = test_region_route(1029, 2, None);
+        second.region.partition_expr = r#""MaxValue""#.to_string();
+        let two_regions = TableRouteValue::physical(vec![first, second]);
+        backend
+            .put(
+                PutRequest::new()
+                    .with_key(TableRouteKey::new(1029).to_bytes())
+                    .with_value(two_regions.try_as_raw_value().unwrap()),
+            )
+            .await
+            .unwrap();
+        routes
+            .invalidate(&[CacheIdent::TableId(1029)])
+            .await
+            .unwrap();
+
+        for plan in &plans {
+            let error =
+                crate::error::Error::from(state.create_physical_plan(plan).await.unwrap_err());
+            assert_eq!(error.status_code(), StatusCode::RequestOutdated, "{error}");
+            assert_eq!(error.retry_hint(), RetryHint::Retryable, "{error}");
+        }
     }
 
     /// A query context that asks for the native route and states what a nameless selector may
@@ -2842,6 +4419,280 @@ mod tests {
         ));
     }
 
+    /// A TQL CTE's declared column list is applied to the columns the TQL plan publishes, each
+    /// referenced by the name it stores: `Tag` and `tag` are two different tag columns. The
+    /// delimiters a declaration carries stay in the statement: the alias is the declared
+    /// identifier's value, so an outer select names the column without them.
+    #[tokio::test]
+    async fn a_tql_cte_projects_the_columns_it_aliases() {
+        let engine = create_promql_test_engine_with_tags(
+            crate::options::QueryOptions::default(),
+            false,
+            ["Tag", "tag"],
+        );
+        let query_ctx = QueryContext::arc();
+        let prom_query = |query: &str| PromQuery {
+            query: query.to_string(),
+            start: "0".to_string(),
+            end: "10".to_string(),
+            step: "5s".to_string(),
+            lookback: "300s".to_string(),
+            alias: None,
+        };
+
+        let tql_stmt =
+            QueryLanguageParser::parse_promql(&prom_query("some_metric"), &query_ctx).unwrap();
+        let tql_plan = engine
+            .planner()
+            .plan(&tql_stmt, query_ctx.clone())
+            .await
+            .unwrap();
+        let fields = tql_plan
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>();
+        assert!(fields.iter().any(|field| field == "Tag"), "{fields:?}");
+
+        let aliases = fields
+            .iter()
+            .enumerate()
+            .map(|(index, field)| match field.as_str() {
+                "Tag" | "tag" => format!("\"{field}\""),
+                _ => format!("\"c{index}\""),
+            })
+            .collect::<Vec<_>>();
+        let stmt = QueryLanguageParser::parse_sql(
+            &format!(
+                "WITH tql ({}) AS (TQL EVAL (0, 10, '5s') some_metric) SELECT \"Tag\", \"tag\" FROM tql",
+                aliases.join(", ")
+            ),
+            &query_ctx,
+        )
+        .unwrap();
+        let plan = engine
+            .planner()
+            .plan(&stmt, query_ctx.clone())
+            .await
+            .unwrap();
+
+        let cte = logical_plan_nodes(&plan)
+            .into_iter()
+            .find_map(|node| match node {
+                LogicalPlan::SubqueryAlias(alias) if alias.alias.table() == "tql" => {
+                    Some(alias.input.clone())
+                }
+                _ => None,
+            })
+            .expect("the CTE is registered under its own name");
+        let LogicalPlan::Projection(projection) = cte.as_ref() else {
+            panic!("the CTE aliases its columns: {cte}");
+        };
+        let sources = projection
+            .expr
+            .iter()
+            .map(|expr| match expr {
+                DfExpr::Alias(alias) => match alias.expr.as_ref() {
+                    DfExpr::Column(column) => column.name().to_string(),
+                    other => panic!("the CTE projects a column: {other}"),
+                },
+                other => panic!("the CTE aliases every column: {other}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sources, fields, "each alias binds its own column: {plan}");
+
+        // The outer select names both columns without the delimiters of their declaration.
+        let returned = plan
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            vec!["Tag", "tag"],
+            returned,
+            "the aliases are read by name: {plan}"
+        );
+        let selected = logical_plan_nodes(&plan)
+            .into_iter()
+            .find_map(|node| match node {
+                LogicalPlan::Projection(projection)
+                    if projection
+                        .expr
+                        .iter()
+                        .all(|expr| matches!(expr, DfExpr::Column(_))) =>
+                {
+                    Some(
+                        projection
+                            .expr
+                            .iter()
+                            .map(|expr| match expr {
+                                DfExpr::Column(column) => column.flat_name(),
+                                other => panic!("the select reads a column: {other}"),
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                }
+                _ => None,
+            })
+            .expect("the select projects its columns");
+        assert_eq!(
+            vec!["tql.Tag".to_string(), "tql.tag".to_string()],
+            selected,
+            "each select resolves to the alias it spells: {plan}"
+        );
+
+        let (physical, _) = execute_plan(&engine, plan, &query_ctx).await;
+        let answered = physical.schema();
+        let answered = answered
+            .fields()
+            .iter()
+            .map(|field| (field.name().as_str(), field.data_type().clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            vec![("Tag", DataType::Utf8), ("tag", DataType::Utf8)],
+            answered,
+            "the answer carries the aliased columns: {physical:?}"
+        );
+    }
+
+    /// A TQL CTE's declared column list holds the outer SQL's identifiers: an unquoted `Foo` and a
+    /// quoted `"Foo"` name two different columns, and each binds the source column at its position.
+    #[tokio::test]
+    async fn a_tql_cte_declaration_normalizes_like_the_outer_sql() {
+        let engine = create_promql_test_engine_with_tags(
+            crate::options::QueryOptions::default(),
+            false,
+            ["Tag", "tag"],
+        );
+        let query_ctx = QueryContext::arc();
+        let prom_query = PromQuery {
+            query: "1".to_string(),
+            start: "0".to_string(),
+            end: "10".to_string(),
+            step: "5s".to_string(),
+            lookback: "300s".to_string(),
+            alias: None,
+        };
+
+        let tql_stmt = QueryLanguageParser::parse_promql(&prom_query, &query_ctx).unwrap();
+        let fields = engine
+            .planner()
+            .plan(&tql_stmt, query_ctx.clone())
+            .await
+            .unwrap()
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(vec!["time", "value"], fields);
+
+        let count_stmt = QueryLanguageParser::parse_sql(
+            r#"WITH c(Foo, "Foo") AS (TQL EVAL (0, 10, '5s') 1) SELECT count(*) FROM c"#,
+            &query_ctx,
+        )
+        .unwrap();
+        let count_plan = engine
+            .planner()
+            .plan(&count_stmt, query_ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(1, count_plan.schema().fields().len(), "{count_plan}");
+
+        let stmt = QueryLanguageParser::parse_sql(
+            r#"WITH c(Foo, "Foo") AS (TQL EVAL (0, 10, '5s') 1) SELECT foo, "Foo" FROM c"#,
+            &query_ctx,
+        )
+        .unwrap();
+        let plan = engine
+            .planner()
+            .plan(&stmt, query_ctx.clone())
+            .await
+            .unwrap();
+
+        let cte = logical_plan_nodes(&plan)
+            .into_iter()
+            .find_map(|node| match node {
+                LogicalPlan::SubqueryAlias(alias) if alias.alias.table() == "c" => {
+                    Some(alias.input.clone())
+                }
+                _ => None,
+            })
+            .expect("the CTE is registered under its own name");
+        let LogicalPlan::Projection(projection) = cte.as_ref() else {
+            panic!("the CTE aliases its columns: {cte}");
+        };
+        let aliases = projection
+            .expr
+            .iter()
+            .map(|expr| match expr {
+                DfExpr::Alias(alias) => {
+                    let DfExpr::Column(column) = alias.expr.as_ref() else {
+                        panic!("the CTE projects a column, not {}", alias.expr);
+                    };
+                    (alias.name.clone(), column.name().to_string())
+                }
+                other => panic!("the CTE aliases every column: {other}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            vec![
+                ("foo".to_string(), fields[0].clone()),
+                ("Foo".to_string(), fields[1].clone()),
+            ],
+            aliases,
+            "each declared name binds the column at its position: {cte}"
+        );
+
+        let selected = logical_plan_nodes(&plan)
+            .into_iter()
+            .find_map(|node| match node {
+                LogicalPlan::Projection(projection)
+                    if projection
+                        .expr
+                        .iter()
+                        .all(|expr| matches!(expr, DfExpr::Column(_))) =>
+                {
+                    Some(
+                        projection
+                            .expr
+                            .iter()
+                            .map(|expr| match expr {
+                                DfExpr::Column(column) => column.flat_name(),
+                                other => panic!("the select reads a column: {other}"),
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                }
+                _ => None,
+            })
+            .expect("the select projects its columns");
+        assert_eq!(
+            vec!["c.foo".to_string(), "c.Foo".to_string()],
+            selected,
+            "the select resolves to the names it spells: {plan}"
+        );
+
+        let (_, batches) = execute_plan(&engine, plan, &query_ctx).await;
+        let time = batches
+            .first()
+            .expect("the answer carries rows")
+            .column_by_name("foo")
+            .expect("the answer names the declared column");
+        assert!(
+            matches!(time.data_type(), DataType::Timestamp(..)),
+            "the first declared name carries the time column: {:?}",
+            time.data_type()
+        );
+        assert_eq!(
+            vec![1.0, 1.0, 1.0],
+            numeric_values(&batches, "Foo"),
+            "the second declared name carries the value column"
+        );
+    }
+
     /// A statement whose columns do not pair publishes no plan.
     ///
     /// Publishing a column this cannot fill would change what the CTE means, so such a shape maps
@@ -2982,5 +4833,26 @@ mod tests {
         assert_eq!(types.get("$1"), Some(&Some(DataType::Int64)));
         assert_eq!(types.get("$2"), Some(&Some(DataType::Float64)));
         assert_eq!(types.get("$3"), Some(&Some(DataType::Int16)));
+    }
+
+    /// A derived column keeps the name the subquery published, so a reference to
+    /// it must fold the same way: an alias folded on one side only leaves the
+    /// column unresolved.
+    #[tokio::test]
+    async fn test_subquery_alias_and_reference_fold_together() {
+        for (sql, expected) in [
+            ("SELECT KPI FROM (SELECT 1 AS KPI) t", "kpi"),
+            ("SELECT Значение FROM (SELECT 1 AS Значение) t", "Значение"),
+        ] {
+            let plan = parse_sql_to_plan(sql).await;
+
+            assert_eq!(1, plan.schema().fields().len(), "{sql}");
+            assert_eq!(
+                expected,
+                plan.schema().field(0).name(),
+                "{sql}\n{}",
+                plan.display_indent()
+            );
+        }
     }
 }

@@ -161,7 +161,7 @@ impl Display for RegionIdent {
 }
 
 /// The result of downgrade leader region.
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct DowngradeRegionReply {
     /// The [RegionId].
     /// For compatibility, it is defaulted to [RegionId::new(0, 0)].
@@ -175,6 +175,19 @@ pub struct DowngradeRegionReply {
     pub exists: bool,
     /// Return error if any during the operation.
     pub error: Option<InstructionError>,
+    /// Whether rows written without the WAL, which a takeover cannot recover, may remain on the
+    /// region, so the migration rolls back instead; false from a datanode that sets the field means
+    /// none remained when the reply was built. A datanode that predates the field never sets it,
+    /// and a metasrv that predates it ignores it, so the rollback protects such rows only once
+    /// both are upgraded. Omitted from the serialized form when false.
+    #[serde(default, skip_serializing_if = "store_api::is_false")]
+    pub has_skip_wal_writes: bool,
+    /// Whether the role change that fences a leader's writes ended in an invalid transition or an
+    /// error, so the datanode could not confirm that the region stopped accepting writes; the
+    /// fence may be in place all the same. A datanode that predates the field never sets it, and a
+    /// metasrv that predates it ignores it. Omitted from the serialized form when false.
+    #[serde(default, skip_serializing_if = "store_api::is_false")]
+    pub write_fence_unconfirmed: bool,
 }
 
 impl Display for DowngradeRegionReply {
@@ -349,9 +362,9 @@ impl OpenRegion {
 pub struct DowngradeRegion {
     /// The [RegionId].
     pub region_id: RegionId,
-    /// The timeout of waiting for flush the region.
+    /// The timeout of the whole downgrade: the flush and the change to follower.
     ///
-    /// `None` stands for don't flush before downgrading the region.
+    /// `None` stands for don't flush before downgrading the region, with no timeout.
     #[serde(default)]
     pub flush_timeout: Option<Duration>,
 }
@@ -1018,6 +1031,9 @@ pub struct RemapManifest {
     /// routes are published.
     #[serde(default)]
     pub validate_only: bool,
+    /// Use `RemapStagingBlob` only when all staging peers advertised support.
+    #[serde(default, skip_serializing_if = "store_api::is_false")]
+    pub use_remap_staging_blob: bool,
 }
 
 impl Display for RemapManifest {
@@ -1286,11 +1302,17 @@ pub struct EnterStagingRegionReply {
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
 pub struct EnterStagingRegionsReply {
     pub replies: Vec<EnterStagingRegionReply>,
+    /// Older datanodes can only apply a standalone manifest per target.
+    #[serde(default, skip_serializing_if = "store_api::is_false")]
+    pub supports_remap_staging_blob: bool,
 }
 
 impl EnterStagingRegionsReply {
     pub fn new(replies: Vec<EnterStagingRegionReply>) -> Self {
-        Self { replies }
+        Self {
+            replies,
+            supports_remap_staging_blob: true,
+        }
     }
 }
 
@@ -1584,6 +1606,32 @@ mod tests {
     }
 
     #[test]
+    fn test_remap_staging_blob_wire_compatibility() {
+        let legacy = concat!(
+            r#"{"type":"enter_staging_regions","replies":["#,
+            r#"{"region_id":4398046511105,"ready":true,"exists":true,"error":null}]}"#,
+        );
+        let reply: InstructionReply = serde_json::from_str(legacy).unwrap();
+        assert_eq!(serde_json::to_string(&reply).unwrap(), legacy);
+        let InstructionReply::EnterStagingRegions(reply) = reply else {
+            panic!("expected staging reply");
+        };
+        assert!(!reply.supports_remap_staging_blob);
+
+        let legacy = concat!(
+            r#"{"RemapManifest":{"region_id":4398046511105,"input_regions":[4398046511105],"#,
+            r#""region_mapping":{"4398046511105":[4398046511105,4398046511106]},"#,
+            r#""new_partition_exprs":{},"validate_only":false}}"#,
+        );
+        let remap: Instruction = serde_json::from_str(legacy).unwrap();
+        assert_eq!(serde_json::to_string(&remap).unwrap(), legacy);
+        let Instruction::RemapManifest(remap) = remap else {
+            panic!("expected remap request");
+        };
+        assert!(!remap.use_remap_staging_blob);
+    }
+
+    #[test]
     fn test_remap_manifest_wire_accepts_a_metasrv_without_validate_only() {
         // A metasrv that predates the pre-publication check sends no `validate_only` key. A new
         // datanode has to read that as an ordinary remap - the old behaviour - so a mixed
@@ -1599,6 +1647,7 @@ mod tests {
                 "col(x) >= 0 AND col(x) < 100".to_string(),
             )]),
             validate_only: true,
+            use_remap_staging_blob: false,
         }))
         .unwrap();
         wire["RemapManifest"]
@@ -1622,6 +1671,7 @@ mod tests {
             region_mapping: HashMap::from([(region_id, vec![new_region_id])]),
             new_partition_exprs: HashMap::new(),
             validate_only: true,
+            use_remap_staging_blob: false,
         }))
         .unwrap();
         assert_eq!(
@@ -1731,6 +1781,8 @@ mod tests {
                 metadata_last_entry_id: None,
                 exists: true,
                 error: None,
+                has_skip_wal_writes: false,
+                write_fence_unconfirmed: false,
             }),
         );
 
@@ -1752,6 +1804,46 @@ mod tests {
             r#"{"type":"upgrade_regions","replies":[{"region_id":4398046511105,"ready":true,"exists":true,"error":null}]}"#,
             serialized
         );
+    }
+
+    #[test]
+    fn test_downgrade_region_reply_flags_wire() {
+        // A generated encoding in the layout before the field (see the fixture's README), not a
+        // capture from a release.
+        let legacy: &[u8] = include_bytes!(
+            "../../../../tests/compatibility/wire/downgrade_region_skip_wal_writes/legacy_downgrade_regions_reply.json"
+        );
+        let reply: InstructionReply = serde_json::from_slice(legacy).unwrap();
+        assert_eq!(serde_json::to_vec(&reply).unwrap(), legacy);
+        let replies = reply.expect_downgrade_regions_reply();
+        assert!(!replies[0].has_skip_wal_writes);
+        assert!(!replies[0].write_fence_unconfirmed);
+
+        let flagged = DowngradeRegionReply {
+            has_skip_wal_writes: true,
+            write_fence_unconfirmed: true,
+            ..replies[0].clone()
+        };
+        let encoded = serde_json::to_value(&flagged).unwrap();
+        assert_eq!(
+            encoded["has_skip_wal_writes"],
+            serde_json::Value::Bool(true)
+        );
+        assert_eq!(
+            encoded["write_fence_unconfirmed"],
+            serde_json::Value::Bool(true)
+        );
+        #[allow(dead_code)]
+        #[derive(Deserialize)]
+        struct LegacyDowngradeRegionReply {
+            #[serde(default)]
+            region_id: RegionId,
+            last_entry_id: Option<u64>,
+            metadata_last_entry_id: Option<u64>,
+            exists: bool,
+            error: Option<InstructionError>,
+        }
+        serde_json::from_value::<LegacyDowngradeRegionReply>(encoded).unwrap();
     }
 
     #[test]
@@ -1865,6 +1957,8 @@ mod tests {
                 metadata_last_entry_id: None,
                 exists: true,
                 error: None,
+                has_skip_wal_writes: false,
+                write_fence_unconfirmed: false,
             }),
         );
         assert_eq!(downgrade_region_instruction_reply, downgrade_region_reply);

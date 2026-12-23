@@ -21,7 +21,7 @@
 //! outside the range are pruned). It is not row-level `TABLESAMPLE` in either
 //! case.
 //!
-//! # Why the clause is decoded by hand
+//! # How the clause is recognized
 //!
 //! sqlparser has no node for a series fraction. It parses any `SAMPLE`/`TABLESAMPLE`
 //! clause into [`TableSample`] and accepts a sample method word only from the
@@ -43,11 +43,12 @@
 //!        })) }
 //! ```
 //!
-//! So the existing [`TableSample`] AST does carry our fraction, and this module
-//! decodes exactly that shape and strips the clause from the statement.
-//! DataFusion's default relation planning drops `sample` on the floor, so a
-//! clause we decoded and then left in the AST would be silently ignored; the
-//! clause is removed instead and the fraction is applied explicitly.
+//! [`SeriesSampleRelationPlanner`] recognizes that shape on a [`TableFactor`].
+//! It removes the clause and the factor's alias, then hands the bare factor back
+//! to DataFusion's relation planning through [`RelationPlannerContext::plan`], so
+//! CTE shadowing and catalog resolution stay DataFusion's own. Only a real
+//! `TableScan` is sampled; its engine is read from
+//! the table source the scan actually resolved to.
 //!
 //! Everything else (`TABLESAMPLE (10 PERCENT)`, `SAMPLE SYSTEM (25 PERCENT)`,
 //! `REPEATABLE (42)`, ...) is left untouched: those forms are still planned by
@@ -64,138 +65,125 @@
 //! The node carries the *method* too: [`sample_method`] picks
 //! [`scan::SampleMethod::Series`] for a metric-engine table and
 //! [`scan::SampleMethod::PrimaryKey`] for a mito-engine table, because those are
-//! the keys the region can prune on. The method is chosen while the table
-//! metadata is at hand, so nothing downstream has to guess the engine back from
-//! the plan.
+//! the keys the region can prune on. The method is chosen while the resolved
+//! table source is at hand, so nothing downstream has to guess the engine back
+//! from the plan.
 
 pub mod scan;
 
-use std::collections::VecDeque;
-use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
 use datafusion::datasource::DefaultTableSource;
-use datafusion::logical_expr::LogicalPlan;
-use datafusion_common::{DataFusionError, TableReference};
-use datafusion_expr::TableSource;
-use snafu::ResultExt;
+use datafusion::logical_expr::{LogicalPlan, TableSource};
+use datafusion_common::{DataFusionError, Result as DfResult};
+use datafusion_expr::planner::{
+    PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning,
+};
 use sqlparser::ast::{
-    BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectName, Statement,
-    TableFactor, TableSample, TableSampleKind, TableSampleModifier, Value, VisitMut, VisitorMut,
+    BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, TableAlias, TableFactor,
+    TableSample, TableSampleKind, TableSampleModifier, Value,
 };
 use store_api::storage::SeriesSample;
-use table::TableRef;
 use table::table::adapter::DfTableProviderAdapter;
 
-use crate::error::{PlanSqlSnafu, Result};
 use crate::series_sample::scan::{SampleMethod, SeriesSampleScan};
 
 /// The sample method word of `SAMPLE SERIES (<fraction>)`.
 pub const SERIES_METHOD: &str = "SERIES";
 
-/// Returns a planning error with a user-visible message.
-fn plan_error(message: impl Into<String>) -> crate::error::Error {
-    // `Error::DataFusion` is transparent, so this keeps the message intact.
-    DataFusionError::Plan(message.into()).into()
-}
-
-/// A decoded `SAMPLE SERIES (<fraction>)` clause.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SeriesSampleClause {
-    /// The sampled table, as written in the `FROM` clause.
-    pub table: ObjectName,
-    /// The fraction of the series to keep.
-    pub sample: SeriesSample,
-}
-
-/// Removes every `SAMPLE SERIES (<fraction>)` clause of `statement` and returns
-/// the sampled tables together with their fractions.
+/// Plans a table factor carrying a `SAMPLE SERIES (<fraction>)` clause.
 ///
-/// The returned clauses are removed from the AST: a clause left in place would
-/// be dropped by DataFusion's relation planning and the query would silently
-/// read every series.
-pub fn take_series_samples(statement: &mut Statement) -> Result<Vec<SeriesSampleClause>> {
-    let mut collector = SeriesSampleCollector::default();
-    // The traversal stops at the first malformed clause.
-    let _ = statement.visit(&mut collector);
-    if let Some(error) = collector.error {
-        return Err(plan_error(error));
+/// The clause is removed together with the factor alias before the factor is
+/// replayed through DataFusion's full relation planning. That keeps CTE
+/// shadowing and catalog resolution in DataFusion's hands; the resolved scan's
+/// own source decides which engine samples it. The original alias is returned
+/// on the [`PlannedRelation`] so DataFusion applies it over the sampled plan.
+#[derive(Debug)]
+pub(crate) struct SeriesSampleRelationPlanner;
+
+impl RelationPlanner for SeriesSampleRelationPlanner {
+    fn plan_relation(
+        &self,
+        mut relation: TableFactor,
+        context: &mut dyn RelationPlannerContext,
+    ) -> DfResult<RelationPlanning> {
+        let Some((alias, table_sample)) = take_series_sample(&mut relation) else {
+            return Ok(RelationPlanning::Original(Box::new(relation)));
+        };
+        let fraction = decode_series_sample(&table_sample).map_err(DataFusionError::Plan)?;
+        let plan = context.plan(relation)?;
+        let LogicalPlan::TableScan(scan) = &plan else {
+            return Err(unsupported_relation());
+        };
+        let engine = engine_of_source(&scan.source)?;
+        let method = sample_method(&scan.table_name.to_string(), &engine, fraction)?;
+        let sampled = SeriesSampleScan::new(plan, method).into_logical_plan();
+        Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(
+            sampled, alias,
+        ))))
     }
-    Ok(collector.samples)
 }
 
-/// Attaches the decoded samples to the scans they name.
-///
-/// The plan is built from the statement with the clauses already removed, so the
-/// scans are matched here by the name of the table they read. A query may sample
-/// one table more than once (a self-join), so the samples of one table are
-/// consumed in the order the clauses were written, which is the order
-/// DataFusion builds the table factors in.
-///
-/// The [`SampleMethod`] of each entry was chosen while the table metadata was at
-/// hand (see [`sample_method`]), so this function never looks at an engine.
-pub fn sample_scans(
-    plan: LogicalPlan,
-    samples: &[(TableReference, SampleMethod)],
-) -> Result<LogicalPlan> {
-    if samples.is_empty() {
-        return Ok(plan);
-    }
+/// Returns the source table's engine, rejecting scans DataFusion cannot map to
+/// a GreptimeDB base table.
+fn engine_of_source(source: &Arc<dyn TableSource>) -> DfResult<String> {
+    let Some(source) = source.as_ref().downcast_ref::<DefaultTableSource>() else {
+        return Err(unsupported_relation());
+    };
+    let Some(adapter) = source
+        .table_provider
+        .downcast_ref::<DfTableProviderAdapter>()
+    else {
+        return Err(unsupported_relation());
+    };
+    Ok(adapter.table().table_info().meta.engine.clone())
+}
 
-    let mut remaining: Vec<(TableReference, VecDeque<SampleMethod>)> = Vec::new();
-    for (table, sample) in samples {
-        match remaining
-            .iter_mut()
-            .find(|(sampled, _)| sampled.resolved_eq(table))
-        {
-            Some((_, fractions)) => fractions.push_back(*sample),
-            None => remaining.push((table.clone(), VecDeque::from([*sample]))),
+/// Whether `error` is a series-sample diagnostic that callers must surface
+/// without the generic SQL planning wrapper.
+pub(crate) fn is_plan_error(error: &DataFusionError) -> bool {
+    matches!(
+        error.find_root(),
+        DataFusionError::Plan(message)
+            if message.starts_with("SAMPLE SERIES ")
+                || message.starts_with("invalid series sample")
+    )
+}
+
+/// Rejects relations whose scan cannot be sampled.
+fn unsupported_relation() -> DataFusionError {
+    DataFusionError::Plan(
+        "SAMPLE SERIES is not supported on this relation: it needs a base table of the \
+         metric engine or the mito engine, whose regions can prune by series or by \
+         primary-key range"
+            .to_string(),
+    )
+}
+
+/// Removes a `SAMPLE SERIES (<fraction>)` clause and the factor alias from
+/// `relation`, returning both.
+///
+/// Returns `None` for a factor without a series sample, leaving it untouched so
+/// other sampling syntax keeps its existing DataFusion planning.
+fn take_series_sample(relation: &mut TableFactor) -> Option<(Option<TableAlias>, TableSample)> {
+    let (alias, sample) = match relation {
+        TableFactor::Table { alias, sample, .. } | TableFactor::Derived { alias, sample, .. } => {
+            (alias, sample)
         }
+        _ => return None,
+    };
+    let table_sample = match sample.as_ref()? {
+        TableSampleKind::BeforeTableAlias(sample) | TableSampleKind::AfterTableAlias(sample) => {
+            sample.as_ref()
+        }
+    };
+    if !is_series_sample(table_sample) {
+        return None;
     }
-
-    let mut rewriter = SampleScanRewriter { remaining };
-    let plan = plan.rewrite(&mut rewriter).context(PlanSqlSnafu)?.data;
-    // A clause that names no scan would sample nothing, which is exactly the
-    // silent no-op the node exists to avoid.
-    if let Some(table) = rewriter
-        .remaining
-        .iter()
-        .find(|(_, fractions)| !fractions.is_empty())
-        .map(|(table, _)| table.to_string())
-    {
-        return Err(plan_error(format!(
-            "SAMPLE SERIES names table `{table}`, but the query does not scan it"
-        )));
-    }
-    Ok(plan)
-}
-
-/// Wraps the scan of a sampled table in [`SeriesSampleScan`].
-struct SampleScanRewriter {
-    /// The fractions of each sampled table that no scan has claimed yet.
-    remaining: Vec<(TableReference, VecDeque<SampleMethod>)>,
-}
-
-impl TreeNodeRewriter for SampleScanRewriter {
-    type Node = LogicalPlan;
-
-    fn f_down(&mut self, node: LogicalPlan) -> datafusion_common::Result<Transformed<LogicalPlan>> {
-        let LogicalPlan::TableScan(scan) = node else {
-            return Ok(Transformed::no(node));
-        };
-        let Some(fraction) = self
-            .remaining
-            .iter_mut()
-            .find(|(sampled, _)| sampled.resolved_eq(&scan.table_name))
-            .and_then(|(_, fractions)| fractions.pop_front())
-        else {
-            return Ok(Transformed::no(LogicalPlan::TableScan(scan)));
-        };
-        Ok(Transformed::yes(
-            SeriesSampleScan::new(LogicalPlan::TableScan(scan), fraction).into_logical_plan(),
-        ))
-    }
+    let table_sample = table_sample.clone();
+    let alias = alias.take();
+    *sample = None;
+    Some((alias, table_sample))
 }
 
 /// Rejects a table whose storage cannot honour a sample.
@@ -208,7 +196,7 @@ impl TreeNodeRewriter for SampleScanRewriter {
 ///
 /// Rejecting those engines here means the user gets a planning error instead of a
 /// full scan that was asked to be sampled.
-pub fn sample_method(table: &str, engine: &str, sample: SeriesSample) -> Result<SampleMethod> {
+pub fn sample_method(table: &str, engine: &str, sample: SeriesSample) -> DfResult<SampleMethod> {
     let method = match engine {
         common_catalog::consts::METRIC_ENGINE => SampleMethod::Series {
             num: sample.num,
@@ -219,7 +207,7 @@ pub fn sample_method(table: &str, engine: &str, sample: SeriesSample) -> Result<
             den: sample.den,
         },
         _ => {
-            return Err(plan_error(format!(
+            return Err(DataFusionError::Plan(format!(
                 "SAMPLE SERIES is not supported on table `{table}`: it uses the `{engine}` \
                  engine, but the clause samples by an ordered key, which only metric-engine \
                  tables (pruned by series) and mito-engine tables (pruned by primary-key range) \
@@ -230,100 +218,49 @@ pub fn sample_method(table: &str, engine: &str, sample: SeriesSample) -> Result<
     Ok(method)
 }
 
-/// Returns the table provider of `source`, rejecting relations that cannot be sampled.
-fn adapter_of_source(source: &Arc<dyn TableSource>) -> Result<&DfTableProviderAdapter> {
-    let unsupported = || {
-        plan_error(
-            "SAMPLE SERIES is not supported on this relation: it needs a base table of the \
-             metric engine or the mito engine, whose regions can prune by series or by \
-             primary-key range",
-        )
-    };
-    let Some(source) = source.as_ref().downcast_ref::<DefaultTableSource>() else {
-        return Err(unsupported());
-    };
-    let Some(adapter) = source
-        .table_provider
-        .downcast_ref::<DfTableProviderAdapter>()
-    else {
-        return Err(unsupported());
-    };
-    Ok(adapter)
-}
-
-/// Returns the table behind `source`.
-pub fn table_of_source(source: &Arc<dyn TableSource>) -> Result<TableRef> {
-    Ok(adapter_of_source(source)?.table())
-}
-
-/// The `SeriesSampleCollector` receives every table factor of a statement.
-#[derive(Default)]
-struct SeriesSampleCollector {
-    samples: Vec<SeriesSampleClause>,
-    error: Option<String>,
-}
-
-impl VisitorMut for SeriesSampleCollector {
-    type Break = ();
-
-    fn pre_visit_table_factor(&mut self, table_factor: &mut TableFactor) -> ControlFlow<()> {
-        let TableFactor::Table { name, sample, .. } = table_factor else {
-            return ControlFlow::Continue(());
-        };
-        let Some(kind) = sample.as_ref() else {
-            return ControlFlow::Continue(());
-        };
-        let table_sample = match kind {
-            TableSampleKind::BeforeTableAlias(sample)
-            | TableSampleKind::AfterTableAlias(sample) => sample.as_ref(),
-        };
-        if !is_series_sample(table_sample) {
-            // Another sampling form: DataFusion plans it exactly as it did before.
-            return ControlFlow::Continue(());
-        }
-        match decode_series_sample(table_sample) {
-            Ok(decoded) => self.samples.push(SeriesSampleClause {
-                table: name.clone(),
-                sample: decoded,
-            }),
-            Err(reason) => {
-                self.error = Some(reason);
-                return ControlFlow::Break(());
-            }
-        }
-        *sample = None;
-        ControlFlow::Continue(())
-    }
-}
-
-/// Returns whether `table_sample` is the `SAMPLE SERIES (<fraction>)` shape.
-pub fn is_series_sample(table_sample: &TableSample) -> bool {
-    if table_sample.modifier != TableSampleModifier::Sample
-        || table_sample.name.is_some()
-        || table_sample.bucket.is_some()
-        || table_sample.seed.is_some()
-        || table_sample.offset.is_some()
-    {
+/// Returns whether `table_sample` is the `SAMPLE SERIES ...` shape.
+///
+/// The SERIES method is recognized before its modifiers or arguments are
+/// validated, so an invalid call is rejected by [`decode_series_sample`]
+/// instead of being left for default planning to drop.
+fn is_series_sample(table_sample: &TableSample) -> bool {
+    if table_sample.modifier != TableSampleModifier::Sample || table_sample.name.is_some() {
         return false;
     }
     let Some(quantity) = table_sample.quantity.as_ref() else {
         return false;
     };
-    // `SERIES (1/16)` is one expression: the method word parses as a function
-    // call, so the quantity itself is not parenthesized and carries no unit.
-    if quantity.parenthesized || quantity.unit.is_some() {
-        return false;
-    }
-    series_method_args(&quantity.value).is_some()
+    is_series_method(&quantity.value)
 }
 
-/// Returns the single argument of a `SERIES(<arg>)` call.
+/// Returns whether `expr` names the `SERIES` sample method.
+fn is_series_method(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function(function) => function
+            .name
+            .to_string()
+            .eq_ignore_ascii_case(SERIES_METHOD),
+        Expr::Identifier(identifier) => identifier.value.eq_ignore_ascii_case(SERIES_METHOD),
+        _ => false,
+    }
+}
+
+/// Returns the single argument of a valid `SERIES(1/16)` call.
+///
+/// Every unsupported function modifier is rejected here, as is an argument list
+/// of any other shape.
 fn series_method_args(expr: &Expr) -> Option<&Expr> {
     let Expr::Function(function) = expr else {
         return None;
     };
-    let name = function.name.to_string();
-    if !name.eq_ignore_ascii_case(SERIES_METHOD) {
+    if !is_series_method(expr)
+        || function.uses_odbc_syntax
+        || !matches!(&function.parameters, FunctionArguments::None)
+        || function.filter.is_some()
+        || function.null_treatment.is_some()
+        || function.over.is_some()
+        || !function.within_group.is_empty()
+    {
         return None;
     }
     let FunctionArguments::List(list) = &function.args else {
@@ -339,7 +276,26 @@ fn series_method_args(expr: &Expr) -> Option<&Expr> {
 }
 
 /// Decodes the fraction of a `SAMPLE SERIES (<fraction>)` clause.
+///
+/// The caller has already recognized the SERIES method. Every unsupported table
+/// modifier is rejected here before the fraction and function arguments are
+/// decoded.
 fn decode_series_sample(table_sample: &TableSample) -> std::result::Result<SeriesSample, String> {
+    if table_sample.modifier != TableSampleModifier::Sample || table_sample.name.is_some() {
+        return Err("invalid series sample: expected `SAMPLE SERIES (<fraction>)`".to_string());
+    }
+    if table_sample.bucket.is_some() {
+        return Err("invalid series sample: `SAMPLE SERIES` does not support BUCKET".to_string());
+    }
+    if table_sample.seed.is_some() {
+        return Err(
+            "invalid series sample: `SAMPLE SERIES` does not support REPEATABLE or SEED"
+                .to_string(),
+        );
+    }
+    if table_sample.offset.is_some() {
+        return Err("invalid series sample: `SAMPLE SERIES` does not support OFFSET".to_string());
+    }
     let Some(quantity) = table_sample.quantity.as_ref() else {
         return Err(
             "invalid series sample: `SAMPLE SERIES` needs a fraction, e.g. \
@@ -347,6 +303,17 @@ fn decode_series_sample(table_sample: &TableSample) -> std::result::Result<Serie
                 .to_string(),
         );
     };
+    if quantity.parenthesized {
+        return Err(
+            "invalid series sample: `SAMPLE SERIES` does not accept a parenthesized quantity"
+                .to_string(),
+        );
+    }
+    if quantity.unit.is_some() {
+        return Err(
+            "invalid series sample: `SAMPLE SERIES` does not support ROWS or PERCENT".to_string(),
+        );
+    }
     let Some(expr) = series_method_args(&quantity.value) else {
         return Err(format!(
             "invalid series sample `{expr}`: `SAMPLE SERIES` takes one fraction, e.g. \
@@ -368,7 +335,7 @@ fn fraction_from_expr(expr: &Expr) -> std::result::Result<SeriesSample, String> 
         } => {
             let num = integer_literal(left)?;
             let den = integer_literal(right)?;
-            validate_fraction(num, den)
+            validate_fraction(num.into(), den.into())
         }
         Expr::Value(value) => {
             let Value::Number(text, _) = &value.value else {
@@ -413,7 +380,7 @@ fn integer_literal(expr: &Expr) -> std::result::Result<u64, String> {
 }
 
 /// Turns the digits of a decimal literal into an exact fraction.
-fn decimal_fraction(text: &str) -> Option<(u64, u64)> {
+fn decimal_fraction(text: &str) -> Option<(u128, u128)> {
     let (integral, fractional) = match text.split_once('.') {
         Some((integral, fractional)) => (integral, fractional),
         None => (text, ""),
@@ -426,19 +393,17 @@ fn decimal_fraction(text: &str) -> Option<(u64, u64)> {
     {
         return None;
     }
-    // A fraction with more decimal places than this cannot be represented
-    // exactly in `u64` (nor reduced into a `u32` denominator).
-    if fractional.len() > 9 {
-        return None;
-    }
+    // Trailing fractional zeros do not change the value, and stripping them
+    // keeps a long literal such as `0.5000000000` exactly representable.
+    let fractional = fractional.trim_end_matches('0');
     let digits = format!("{integral}{fractional}");
-    let num = digits.parse::<u64>().ok()?;
-    let den = 10u64.checked_pow(fractional.len() as u32)?;
+    let num = digits.parse::<u128>().ok()?;
+    let den = 10u128.checked_pow(u32::try_from(fractional.len()).ok()?)?;
     Some((num, den))
 }
 
 /// Validates and reduces a fraction to the lowest terms.
-fn validate_fraction(num: u64, den: u64) -> std::result::Result<SeriesSample, String> {
+fn validate_fraction(num: u128, den: u128) -> std::result::Result<SeriesSample, String> {
     if den == 0 {
         return Err(format!(
             "invalid series sample {num}/{den}: the denominator must be greater than 0"
@@ -458,7 +423,7 @@ fn validate_fraction(num: u64, den: u64) -> std::result::Result<SeriesSample, St
     }
     let divisor = gcd(num, den);
     let (num, den) = (num / divisor, den / divisor);
-    if num > u32::MAX.into() || den > u32::MAX.into() {
+    if num > u128::from(u32::MAX) || den > u128::from(u32::MAX) {
         return Err(format!(
             "invalid series sample {num}/{den}: the numerator and the denominator must fit in 32 \
              bits"
@@ -470,74 +435,159 @@ fn validate_fraction(num: u64, den: u64) -> std::result::Result<SeriesSample, St
     })
 }
 
-fn gcd(a: u64, b: u64) -> u64 {
+fn gcd(a: u128, b: u128) -> u128 {
     if b == 0 { a } else { gcd(b, a % b) }
-}
-
-/// Converts a table name of the `FROM` clause to a table reference.
-pub fn table_reference(
-    name: &ObjectName,
-    enable_ident_normalization: bool,
-) -> Result<TableReference> {
-    datafusion_sql::planner::object_name_to_table_reference(
-        name.clone(),
-        enable_ident_normalization,
-    )
-    .context(PlanSqlSnafu)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::ops::ControlFlow;
+
     use sql::dialect::GreptimeDbDialect;
+    use sqlparser::ast::{Visit, Visitor};
+    use sqlparser::parser::Parser;
 
     use super::*;
 
-    fn parse(sql: &str) -> Statement {
-        sqlparser::parser::Parser::parse_sql(&GreptimeDbDialect {}, sql)
+    fn parse_factor(sql: &str) -> TableFactor {
+        struct FindFactor(Option<TableFactor>);
+
+        impl Visitor for FindFactor {
+            type Break = ();
+
+            fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+                self.0 = Some(factor.clone());
+                ControlFlow::Break(())
+            }
+        }
+
+        let statement = Parser::parse_sql(&GreptimeDbDialect {}, sql)
             .unwrap()
             .pop()
-            .unwrap()
+            .unwrap();
+        let mut finder = FindFactor(None);
+        let _ = statement.visit(&mut finder);
+        finder.0.expect("query has a table factor")
     }
 
-    fn samples_of(sql: &str) -> Vec<(String, SeriesSample)> {
-        let mut statement = parse(sql);
-        take_series_samples(&mut statement)
-            .unwrap()
-            .into_iter()
-            .map(|clause| (clause.table.to_string(), clause.sample))
-            .collect()
+    fn sample_of(sql: &str) -> (Option<String>, SeriesSample) {
+        let mut factor = parse_factor(sql);
+        let (alias, table_sample) =
+            take_series_sample(&mut factor).expect("query carries a series sample");
+        let sample = decode_series_sample(&table_sample).unwrap();
+        (alias.map(|alias| alias.name.value), sample)
+    }
+
+    fn decode_error(sql: &str) -> String {
+        let mut factor = parse_factor(sql);
+        let (_, table_sample) =
+            take_series_sample(&mut factor).expect("query carries a series sample");
+        decode_series_sample(&table_sample).unwrap_err()
     }
 
     #[test]
     fn test_take_series_sample_division() {
         assert_eq!(
-            vec![("metrics".to_string(), SeriesSample { num: 1, den: 16 })],
-            samples_of("SELECT * FROM metrics SAMPLE SERIES (1/16)")
+            (None, SeriesSample { num: 1, den: 16 }),
+            sample_of("SELECT * FROM metrics SAMPLE SERIES (1/16)")
         );
     }
 
     #[test]
     fn test_take_series_sample_decimal() {
         assert_eq!(
-            vec![("metrics".to_string(), SeriesSample { num: 1, den: 16 })],
-            samples_of("SELECT ts, v FROM metrics SAMPLE SERIES (0.0625) WHERE v > 0")
+            (None, SeriesSample { num: 1, den: 16 }),
+            sample_of("SELECT ts, v FROM metrics SAMPLE SERIES (0.0625) WHERE v > 0")
         );
+    }
+
+    #[test]
+    fn test_take_series_sample_decimal_long_and_trailing_zeros() {
+        assert_eq!(
+            (None, SeriesSample { num: 1, den: 1024 }),
+            sample_of("SELECT * FROM metrics SAMPLE SERIES (0.0009765625)")
+        );
+        assert_eq!(
+            (
+                None,
+                SeriesSample {
+                    num: 1,
+                    den: 1_048_576
+                }
+            ),
+            sample_of("SELECT * FROM metrics SAMPLE SERIES (0.00000095367431640625)")
+        );
+        assert_eq!(
+            (None, SeriesSample { num: 1, den: 2 }),
+            sample_of("SELECT * FROM metrics SAMPLE SERIES (0.5000000000)")
+        );
+        let error =
+            decode_error("SELECT * FROM metrics SAMPLE SERIES (0.123456789012345678901234567890)");
+        assert!(error.contains("invalid series sample"), "{error}");
+        let error = decode_error("SELECT * FROM metrics SAMPLE SERIES (0.0000000001)");
+        assert!(error.contains("must fit in 32 bits"), "{error}");
+        let error = decode_error(&format!(
+            "SELECT * FROM metrics SAMPLE SERIES (0.{}1)",
+            "0".repeat(40)
+        ));
+        assert!(error.contains("invalid series sample"), "{error}");
+    }
+
+    #[test]
+    fn test_invalid_series_method_calls_are_rejected() {
+        for sql in [
+            "SELECT * FROM metrics SAMPLE SERIES ()",
+            "SELECT * FROM metrics SAMPLE SERIES (1/4, 1/8)",
+            "SELECT * FROM metrics SAMPLE SERIES",
+            "SELECT * FROM metrics SAMPLE SERIES (1/4, 1/8) REPEATABLE (42)",
+            "SELECT * FROM metrics SAMPLE SERIES () ROWS",
+            "SELECT * FROM metrics SAMPLE SERIES (1/4) OVER ()",
+            "SELECT * FROM metrics SAMPLE SERIES (1/4) OFFSET 1",
+        ] {
+            let mut factor = parse_factor(sql);
+            let (_, table_sample) = take_series_sample(&mut factor)
+                .unwrap_or_else(|| panic!("SERIES method must be recognized: {sql}"));
+            let error = decode_series_sample(&table_sample).unwrap_err();
+            assert!(error.contains("invalid series sample"), "{sql}: {error}");
+        }
     }
 
     #[test]
     fn test_take_series_sample_after_alias() {
         assert_eq!(
-            vec![("metrics".to_string(), SeriesSample { num: 1, den: 4 })],
-            samples_of("SELECT m.v FROM metrics AS m SAMPLE SERIES (2/8)")
+            (Some("m".to_string()), SeriesSample { num: 1, den: 4 }),
+            sample_of("SELECT m.v FROM metrics AS m SAMPLE SERIES (2/8)")
         );
     }
 
     #[test]
-    fn test_take_series_sample_is_removed_from_the_statement() {
-        let mut statement = parse("SELECT * FROM metrics SAMPLE SERIES (1/16)");
-        take_series_samples(&mut statement).unwrap();
-        let rendered = statement.to_string();
-        assert!(!rendered.to_uppercase().contains("SAMPLE"), "{rendered}");
+    fn test_take_series_sample_before_alias() {
+        let mut factor = parse_factor("SELECT m.v FROM metrics AS m SAMPLE SERIES (1/16)");
+        let TableFactor::Table { sample, .. } = &mut factor else {
+            panic!("expected a table factor");
+        };
+        let TableSampleKind::AfterTableAlias(table_sample) = sample.take().unwrap() else {
+            panic!("expected a sample after the alias");
+        };
+        *sample = Some(TableSampleKind::BeforeTableAlias(table_sample));
+        let (alias, table_sample) =
+            take_series_sample(&mut factor).expect("query carries a series sample");
+        assert_eq!(Some("m".to_string()), alias.map(|alias| alias.name.value));
+        assert_eq!(
+            SeriesSample { num: 1, den: 16 },
+            decode_series_sample(&table_sample).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_take_series_sample_leaves_bare_factor() {
+        let mut factor = parse_factor("SELECT m.v FROM metrics AS m SAMPLE SERIES (1/16)");
+        take_series_sample(&mut factor).unwrap();
+        let TableFactor::Table { alias, sample, .. } = factor else {
+            panic!("expected a table factor");
+        };
+        assert!(alias.is_none());
+        assert!(sample.is_none());
     }
 
     #[test]
@@ -547,13 +597,17 @@ mod tests {
             "SELECT COUNT(*) FROM t TABLESAMPLE SYSTEM (25 PERCENT)",
             "SELECT COUNT(*) FROM t TABLESAMPLE (100 ROWS)",
             "SELECT COUNT(*) FROM t SAMPLE (10)",
+            "SELECT COUNT(*) FROM t SAMPLE SYSTEM (25 PERCENT)",
         ] {
-            let mut statement = parse(sql);
+            let mut factor = parse_factor(sql);
             assert!(
-                take_series_samples(&mut statement).unwrap().is_empty(),
-                "{sql}"
+                take_series_sample(&mut factor).is_none(),
+                "TABLESAMPLE must stay on the factor: {sql}"
             );
-            assert_eq!(sql, statement.to_string());
+            let TableFactor::Table { sample, .. } = factor else {
+                panic!("expected a table factor");
+            };
+            assert!(sample.is_some(), "{sql}");
         }
     }
 
@@ -589,8 +643,7 @@ mod tests {
                 "the numerator and the denominator must be unsigned integers",
             ),
         ] {
-            let mut statement = parse(sql);
-            let error = take_series_samples(&mut statement).unwrap_err().to_string();
+            let error = decode_error(sql);
             assert!(error.contains(expected), "{sql}: {error}");
         }
     }

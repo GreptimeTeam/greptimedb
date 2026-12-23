@@ -1,0 +1,8 @@
+name = "row_sequence_provenance_old_manifest"
+reason = "Verify that a manifest written by an old binary, which cannot carry the FileMeta row_sequence_provenance field, reopens on a binary that has the field for reads, flush, and compaction."
+introduced_by = "PR #10822"
+topologies = ["distributed", "standalone"]
+from_range = ["*"]
+to_range = [">=v1.4.0-alpha.0"]
+features = ["table", "metadata", "sst", "flush", "compaction"]
+owner = "storage"

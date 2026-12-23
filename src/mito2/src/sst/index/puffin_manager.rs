@@ -44,7 +44,6 @@ pub type SstPuffinManager =
 pub type SstPuffinReader = <SstPuffinManager as PuffinManager>::Reader;
 pub type SstPuffinWriter = <SstPuffinManager as PuffinManager>::Writer;
 pub type SstPuffinBlob = <SstPuffinReader as PuffinReader>::Blob;
-pub type SstPuffinDir = <SstPuffinReader as PuffinReader>::Dir;
 pub type BlobReader = <SstPuffinBlob as BlobGuard>::Reader;
 
 const STAGING_DIR: &str = "staging";
@@ -126,15 +125,6 @@ impl PuffinManagerFactory {
     }
 
     /// Overrides only this task's upload buffers, sharing the existing stager.
-    #[cfg(feature = "enterprise")]
-    pub(crate) fn with_upload_limits(
-        mut self,
-        limits: crate::sst::upload::buffered::UploadLimits,
-    ) -> Self {
-        self.write_buffer = IndexWriteBuffer::Bounded(limits);
-        self
-    }
-
     pub fn build(
         &self,
         store: ObjectStore,

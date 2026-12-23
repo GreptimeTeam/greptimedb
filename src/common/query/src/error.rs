@@ -83,13 +83,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to convert DataFusion's recordbatch stream"))]
-    ConvertDfRecordBatchStream {
-        #[snafu(implicit)]
-        location: Location,
-        source: common_recordbatch::error::Error,
-    },
-
     #[snafu(display("Failed to cast array to {:?}", typ))]
     TypeCast {
         #[snafu(source)]
@@ -105,13 +98,6 @@ pub enum Error {
         error: ArrowError,
         #[snafu(implicit)]
         location: Location,
-    },
-
-    #[snafu(display("Query engine fail to cast value"))]
-    ToScalarValue {
-        #[snafu(implicit)]
-        location: Location,
-        source: DataTypeError,
     },
 
     #[snafu(display("Failed to get scalar vector"))]
@@ -248,7 +234,6 @@ impl ErrorExt for Error {
         match self {
             Error::StorageWrite { source, .. } => source.status_code(),
             Error::InvalidInputState { .. }
-            | Error::ToScalarValue { .. }
             | Error::GetScalarVector { .. }
             | Error::ArrowCompute { .. }
             | Error::FlownodeNotFound { .. } => StatusCode::EngineExecuteQuery,
@@ -274,8 +259,6 @@ impl ErrorExt for Error {
             // An unrepresentable dynamic predicate is a transport limitation, not a
             // server failure: callers omit the initial snapshot or reset the remote predicate.
             Error::DynFilterUnsupported { .. } => StatusCode::Unsupported,
-
-            Error::ConvertDfRecordBatchStream { source, .. } => source.status_code(),
 
             Error::DecodePlan { source, .. }
             | Error::Execute { source, .. }
@@ -304,21 +287,39 @@ impl From<Error> for DataFusionError {
     }
 }
 
-/// Try to get the proper [`StatusCode`] of [`DataFusionError].
-pub fn datafusion_status_code<T: ErrorExt + 'static>(
-    e: &DataFusionError,
-    default_status: Option<StatusCode>,
-) -> StatusCode {
+fn unwrap_datafusion_error(e: &DataFusionError) -> &DataFusionError {
     let mut error = e;
     loop {
         error = match error {
             DataFusionError::Shared(inner) => inner,
             DataFusionError::Context(_, inner) | DataFusionError::Diagnostic(_, inner) => inner,
-            _ => break,
+            _ => return error,
         };
     }
+}
 
-    match error {
+/// The [`RetryHint`] of the error a [`DataFusionError`] carries; other errors are not retryable.
+pub fn datafusion_retry_hint<T: ErrorExt + 'static>(e: &DataFusionError) -> RetryHint {
+    match unwrap_datafusion_error(e) {
+        DataFusionError::External(error) => {
+            if let Some(ext) = (*error).downcast_ref::<T>() {
+                ext.retry_hint()
+            } else if let Some(ext) = (*error).downcast_ref::<BoxedError>() {
+                ext.retry_hint()
+            } else {
+                RetryHint::NonRetryable
+            }
+        }
+        _ => RetryHint::NonRetryable,
+    }
+}
+
+/// Try to get the proper [`StatusCode`] of [`DataFusionError].
+pub fn datafusion_status_code<T: ErrorExt + 'static>(
+    e: &DataFusionError,
+    default_status: Option<StatusCode>,
+) -> StatusCode {
+    match unwrap_datafusion_error(e) {
         DataFusionError::Internal(_) => StatusCode::Internal,
         DataFusionError::NotImplemented(_) => StatusCode::Unsupported,
         DataFusionError::Plan(_) => StatusCode::PlanQuery,

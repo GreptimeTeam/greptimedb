@@ -43,7 +43,7 @@ use crate::go_sort;
 use crate::grid_series::{
     GridSeriesBuilder, LabelSet, METADATA_LABELS, external, label_set, merge_same_labelset,
 };
-use crate::map::validate_grid_series;
+use crate::map::{drop_metric_name, validate_grid_series};
 
 pub(crate) const BUCKET_LABEL: &str = "le";
 
@@ -190,10 +190,7 @@ pub(crate) fn evaluate_histograms_with_annotations(
                 classic_buckets.clear();
                 for (member, &(upper_bound, series)) in group.classic.iter().enumerate() {
                     let count = series.time.row_of(point).and_then(|row| {
-                        match cursors[member][field]
-                            .at(row)
-                            .expect("a row never goes back")
-                        {
+                        match cursors[member][field].at(row) {
                             SampleRef::Float(count) => Some(count),
                             _ => None,
                         }
@@ -208,10 +205,7 @@ pub(crate) fn evaluate_histograms_with_annotations(
                 go_sort::sort_by(&mut classic_buckets, |a, b| a.upper_bound < b.upper_bound);
                 let native = group.native.and_then(|series| {
                     let row = series.time.row_of(point)?;
-                    match cursors[classic_members][field]
-                        .at(row)
-                        .expect("a row never goes back")
-                    {
+                    match cursors[classic_members][field].at(row) {
                         SampleRef::Histogram(h) => Some(h),
                         _ => None,
                     }
@@ -332,8 +326,9 @@ pub enum NativeHistogramFunction {
 }
 
 /// Applies `function` to the native histogram samples of `series`; float samples are dropped and
-/// so is `__name__`. `None` when the series has no histogram sample. Series that share a label
-/// set once their names are dropped must then go through [`merge_same_labelset`].
+/// so are `__name__`, `__type__` and `__unit__`. `None` when the series has no histogram sample.
+/// Series that share a label set once these labels are dropped must then go through
+/// [`merge_same_labelset`].
 pub fn map_native_histogram(
     function: NativeHistogramFunction,
     schema: &Arc<SeriesSchema>,
@@ -350,20 +345,14 @@ pub fn map_native_histogram(
         .collect::<Vec<_>>();
     for (point, row) in series.time.positions() {
         for (field, value) in values.iter_mut().enumerate() {
-            *value = match cursors[field]
-                .at(row)
-                .expect("the axis and the fields are aligned")
-            {
+            *value = match cursors[field].at(row) {
                 SampleRef::Histogram(h) => Some(function.apply(&h, &mut buckets)?),
                 _ => None,
             };
         }
         builder.push(point, &values)?;
     }
-    let mut metric = series.metric.clone();
-    // Prometheus `simpleHistogramFunc` drops only `__name__`, unlike `histogram_quantile`.
-    metric.remove("__name__");
-    builder.finish(metric)
+    builder.finish(drop_metric_name(&series.metric)?)
 }
 
 impl NativeHistogramFunction {

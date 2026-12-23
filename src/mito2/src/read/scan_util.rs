@@ -39,7 +39,8 @@ use crate::error::{ComputeArrowSnafu, Result};
 use crate::memtable::MemScanMetrics;
 use crate::metrics::{
     IN_PROGRESS_SCAN, PRECISE_FILTER_ROWS_TOTAL, READ_BATCHES_RETURN, READ_ROW_GROUPS_TOTAL,
-    READ_ROWS_IN_ROW_GROUP_TOTAL, READ_ROWS_RETURN, READ_STAGE_ELAPSED,
+    READ_ROWS_IN_ROW_GROUP_TOTAL, READ_ROWS_RETURN, READ_STAGE_ELAPSED, observe_bytes,
+    observe_count, observe_elapsed,
 };
 use crate::read::dedup::{DedupMetrics, DedupMetricsReport};
 use crate::read::flat_merge::{MergeMetrics, MergeMetricsReport};
@@ -47,6 +48,7 @@ use crate::read::last_row::FlatLastTimestampSelector;
 use crate::read::pk_sample;
 use crate::read::pruner::PartitionPruner;
 use crate::read::range::{RangeMeta, RowGroupIndex};
+use crate::read::read_ahead::{MAX_ROW_GROUPS, ReadAhead, read_ahead_enabled};
 use crate::read::scan_region::{ScanInput, StreamContext};
 use crate::read::{BoxedRecordBatchStream, ScannerMetrics};
 use crate::sst::file::{FileTimeRange, RegionFileId};
@@ -114,6 +116,8 @@ impl FileScanMetrics {
 /// Verbose scan metrics for a partition.
 #[derive(Default)]
 pub(crate) struct ScanMetricsSet {
+    /// Narthex stage totals allocated on the first verbose report.
+    narthex_metrics: Option<Box<NarthexMetrics>>,
     /// Duration to prepare the scan task.
     prepare_scan_cost: Duration,
     /// Duration to build the (merge) reader.
@@ -226,6 +230,10 @@ pub(crate) struct ScanMetricsSet {
     /// Dedup metrics.
     dedup_metrics: DedupMetrics,
 
+    /// Independent prepared readers share this partition, including disjoint ordinal ranges.
+    active_outputs: usize,
+    /// Stays true once any prepared reader ends without reaching EOF.
+    incomplete_output: bool,
     /// The stream reached EOF
     stream_eof: bool,
 
@@ -337,6 +345,8 @@ impl fmt::Debug for ScanMetricsSet {
             distributor_divider_cost,
             merge_metrics,
             dedup_metrics,
+            active_outputs: _,
+            incomplete_output: _,
             stream_eof,
             mem_scan_cost,
             mem_rows,
@@ -350,6 +360,7 @@ impl fmt::Debug for ScanMetricsSet {
             fetch_metrics,
             metadata_cache_metrics,
             per_file_metrics,
+            narthex_metrics,
             build_ranges_mem_size: _,
             build_ranges_peak_mem_size,
             num_range_builders: _,
@@ -540,13 +551,17 @@ impl fmt::Debug for ScanMetricsSet {
             write!(f, ", \"metadata_cache_metrics\":{:?}", metrics)?;
         }
 
+        if let Some(metrics) = narthex_metrics {
+            write!(f, ", \"narthex_metrics\":{metrics:?}")?;
+        }
+
         // Write merge metrics if not empty
         if !merge_metrics.scan_cost.is_zero() {
             write!(f, ", \"merge_metrics\":{:?}", merge_metrics)?;
         }
 
         // Write dedup metrics if not empty
-        if !dedup_metrics.dedup_cost.is_zero() {
+        if !dedup_metrics.is_empty() {
             write!(f, ", \"dedup_metrics\":{:?}", dedup_metrics)?;
         }
 
@@ -854,6 +869,277 @@ impl ScanMetricsSet {
     }
 }
 
+/// Partition totals are plain data. Only a stream-local reporter publishes on drop.
+#[derive(Default)]
+pub(crate) struct NarthexMetrics {
+    preparation: PreparationMetrics,
+    series: SeriesReadMetrics,
+    samples: SamplesReadMetrics,
+}
+
+impl std::fmt::Debug for NarthexMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(r#"{"counts":"#)?;
+        let mut counts = f.debug_map();
+        self.preparation.fmt_counts(&mut counts);
+        self.series.fmt_counts(&mut counts);
+        self.samples.fmt_counts(&mut counts);
+        counts.finish()?;
+
+        f.write_str(r#","bytes":"#)?;
+        let mut bytes = f.debug_map();
+        self.preparation.fmt_bytes(&mut bytes);
+        self.series.fmt_bytes(&mut bytes);
+        self.samples.fmt_bytes(&mut bytes);
+        bytes.finish()?;
+
+        f.write_str(r#","elapsed":"#)?;
+        let mut elapsed = f.debug_map();
+        self.preparation.fmt_elapsed(&mut elapsed);
+        self.series.fmt_elapsed(&mut elapsed);
+        self.samples.fmt_elapsed(&mut elapsed);
+        elapsed.finish()?;
+        f.write_str("}")
+    }
+}
+
+/// Keeps field declarations, partition sums and verbose output in sync.
+/// Byte labels are explicit because `ipc_group_read` is also a count.
+macro_rules! columnar_metrics {
+    ($name:ident, $reporter:ident, $group:ident {
+        counts: [$($count:ident),* $(,)?],
+        bytes: [$($bytes:ident => $label:literal),* $(,)?],
+        elapsed: [$($time:ident),* $(,)?],
+    }) => {
+        #[doc = concat!("Accumulates Narthex ", stringify!($group), " measurements. Verbose output omits zeros.")]
+        #[derive(Default)]
+        pub(crate) struct $name {
+            $(pub(crate) $count: u64,)*
+            $(pub(crate) $bytes: u64,)*
+            $(pub(crate) $time: Duration,)*
+        }
+
+        impl $name {
+            /// Collects Prometheus measurements for every scan and partition totals for verbose scans.
+            pub(crate) fn for_scan(metrics: Option<&PartitionMetrics>) -> $reporter {
+                $reporter {
+                    data: Self::default(),
+                    partition: metrics.filter(|m| m.explain_verbose()).cloned(),
+                }
+            }
+
+            fn merge(&mut self, other: &Self) {
+                $(self.$count += other.$count;)*
+                $(self.$bytes += other.$bytes;)*
+                $(self.$time += other.$time;)*
+            }
+
+            fn fmt_counts(&self, map: &mut std::fmt::DebugMap<'_, '_>) {
+                $(if self.$count != 0 {
+                    map.entry(&stringify!($count), &self.$count);
+                })*
+            }
+
+            fn fmt_bytes(&self, _map: &mut std::fmt::DebugMap<'_, '_>) {
+                $(if self.$bytes != 0 {
+                    _map.entry(&$label, &self.$bytes);
+                })*
+            }
+
+            fn fmt_elapsed(&self, map: &mut std::fmt::DebugMap<'_, '_>) {
+                $(if !self.$time.is_zero() {
+                    map.entry(&stringify!($time), &format_args!(r#""{:?}""#, self.$time));
+                })*
+            }
+        }
+
+        /// Merges local measurements into verbose totals and publishes selected metrics on drop.
+        pub(crate) struct $reporter {
+            /// Measurements accumulated by this reader.
+            pub(crate) data: $name,
+            partition: Option<PartitionMetrics>,
+        }
+
+        impl Drop for $reporter {
+            fn drop(&mut self) {
+                if let Some(partition) = &self.partition {
+                    partition.report_columnar(|totals| totals.$group.merge(&self.data));
+                }
+                self.data.observe();
+            }
+        }
+    };
+}
+
+// Stream-local counters avoid contended metric updates for every tiny sample block.
+// Stage durations sum elapsed work within a stream, not CPU time or query wall latency.
+// Stages ending in `_wall` include awaits; concurrent streams can overlap.
+// Preparation components partition the work inside `columnar_prepare_wall`; reader
+// stages (`columnar_series_*`) are nested within preparation's discovery stage.
+// `columnar_prepare_acquire_wall` is per caller and includes waiting for shared
+// preparation, so overlapping caller times must not be summed as execution time.
+// Series decode includes decompression and integrity validation; materialization
+// includes dictionary expansion into projected Arrow arrays. Counters are aggregated
+// per stream/preparation, never labeled by query, file, column name, or series ID.
+columnar_metrics! {
+    PreparationMetrics, PreparationReporter, preparation {
+        counts: [
+            prepare_batch_series,
+            prepare_discovered_rows,
+            prepare_discovery_batches,
+            prepare_duplicate_rows,
+            prepare_executions,
+            prepare_fallback_duplicate_keys,
+            prepare_index_readers,
+            prepare_retained_rows,
+            prepare_sample_dropped_series,
+            prepare_sample_readers,
+            prepare_selected_rows,
+            prepare_series_indexes,
+            prepare_tag_values,
+            prepare_unique_series,
+            prepare_unsorted_runs,
+        ],
+        bytes: [],
+        elapsed: [
+            columnar_prepare_acquire_wall,
+            columnar_prepare_candidates,
+            columnar_prepare_compile,
+            columnar_prepare_coverage,
+            columnar_prepare_discovery_wall,
+            columnar_prepare_merge,
+            columnar_prepare_residual,
+            columnar_prepare_schema,
+            columnar_prepare_sort,
+            columnar_prepare_wall,
+        ],
+    }
+}
+
+impl PreparationMetrics {
+    fn observe(&self) {
+        observe_count("prepare_executions", self.prepare_executions);
+        observe_count(
+            "prepare_fallback_duplicate_keys",
+            self.prepare_fallback_duplicate_keys,
+        );
+        observe_count("prepare_unique_series", self.prepare_unique_series);
+        observe_elapsed(
+            "columnar_prepare_acquire_wall",
+            self.columnar_prepare_acquire_wall,
+        );
+        observe_elapsed(
+            "columnar_prepare_discovery_wall",
+            self.columnar_prepare_discovery_wall,
+        );
+        observe_elapsed("columnar_prepare_wall", self.columnar_prepare_wall);
+    }
+}
+
+columnar_metrics! {
+    SeriesReadMetrics, SeriesReadReporter, series {
+        counts: [
+            series_block_projection,
+            series_blocks_considered,
+            series_blocks_read,
+            series_blocks_sample_pruned,
+            series_column_reads,
+            series_columns_served,
+            series_filter_columns,
+            series_parts,
+            series_payload_reads,
+            series_projection_columns,
+            series_rows_examined,
+            series_rows_output,
+            series_time_pruned,
+        ],
+        bytes: [
+            series_payload_fetched_bytes => "series_payload_fetched",
+        ],
+        elapsed: [
+            columnar_series_decode,
+            columnar_series_fetch_wall,
+            columnar_series_filter,
+            columnar_series_materialize,
+            columnar_series_metadata_wall,
+        ],
+    }
+}
+
+impl SeriesReadMetrics {
+    fn observe(&self) {
+        observe_count("series_rows_examined", self.series_rows_examined);
+        observe_count("series_rows_output", self.series_rows_output);
+        observe_count(
+            "series_blocks_sample_pruned",
+            self.series_blocks_sample_pruned,
+        );
+        observe_bytes("series_payload_fetched", self.series_payload_fetched_bytes);
+        observe_elapsed("columnar_series_decode", self.columnar_series_decode);
+        observe_elapsed(
+            "columnar_series_fetch_wall",
+            self.columnar_series_fetch_wall,
+        );
+    }
+}
+
+columnar_metrics! {
+    SamplesReadMetrics, SamplesReadReporter, samples {
+        counts: [
+            batches,
+            blocks,
+            column_ranges,
+            decoded_rows,
+            float_put_blocks,
+            ipc_flat_batches,
+            ipc_group_read,
+            output_rows,
+            payload_cache_hits,
+            payload_cache_misses,
+            payload_reads,
+        ],
+        bytes: [
+            fetched_bytes => "fetched",
+            ipc_group_read_bytes => "ipc_group_read",
+            requested_bytes => "requested",
+        ],
+        elapsed: [
+            columnar_decode,
+            columnar_ipc_key_and_batch,
+            columnar_key_page_decode,
+            columnar_metadata_wall,
+            columnar_payload_fetch_wall,
+            columnar_sample_adapt,
+            ipc_directory_prune,
+            ipc_directory_unpack,
+            ipc_group_range_wall,
+            samples_part_footer_read,
+            samples_part_index_decode,
+            samples_part_reader,
+        ],
+    }
+}
+
+impl SamplesReadMetrics {
+    fn observe(&self) {
+        observe_count("decoded_rows", self.decoded_rows);
+        observe_count("output_rows", self.output_rows);
+        observe_count("payload_cache_hits", self.payload_cache_hits);
+        observe_count("payload_cache_misses", self.payload_cache_misses);
+        observe_count("payload_reads", self.payload_reads);
+        observe_bytes("fetched", self.fetched_bytes);
+        observe_bytes("ipc_group_read", self.ipc_group_read_bytes);
+        observe_bytes("requested", self.requested_bytes);
+        observe_elapsed("columnar_decode", self.columnar_decode);
+        observe_elapsed("columnar_metadata_wall", self.columnar_metadata_wall);
+        observe_elapsed(
+            "columnar_payload_fetch_wall",
+            self.columnar_payload_fetch_wall,
+        );
+        observe_elapsed("columnar_sample_adapt", self.columnar_sample_adapt);
+    }
+}
+
 struct PartitionMetricsInner {
     region_id: RegionId,
     /// Index of the partition to scan.
@@ -1031,7 +1317,9 @@ impl PartitionMetrics {
 
     pub(crate) fn on_first_poll(&self) {
         let mut metrics = self.0.metrics.lock().unwrap();
-        metrics.first_poll = self.0.query_start.elapsed();
+        if metrics.first_poll.is_zero() {
+            metrics.first_poll = self.0.query_start.elapsed();
+        }
     }
 
     pub(crate) fn inc_num_mem_ranges(&self, num: usize) {
@@ -1059,9 +1347,53 @@ impl PartitionMetrics {
         metrics.build_reader_cost += cost;
     }
 
+    /// Conversion inside a measured output poll is already charged to elapsed_compute.
+    pub(crate) fn convert_cost(&self) -> Time {
+        self.0.convert_cost.clone()
+    }
+
     pub(crate) fn inc_convert_batch_cost(&self, cost: Duration) {
         self.0.convert_cost.add_duration(cost);
         self.record_elapsed_compute(cost);
+    }
+
+    fn report_columnar(&self, update: impl FnOnce(&mut NarthexMetrics)) {
+        let mut set = self.0.metrics.lock().unwrap();
+        update(set.narthex_metrics.get_or_insert_default());
+    }
+
+    /// Adds SST totals and retains per-file detail for verbose scans.
+    /// Direct `FloatPut` blocks count as batches but do not produce Arrow record batches.
+    pub(crate) fn report_narthex_file(
+        &self,
+        id: RegionFileId,
+        file: &FileScanMetrics,
+        batches: usize,
+        record_batches: usize,
+    ) {
+        let mut set = self.0.metrics.lock().unwrap();
+        set.num_file_ranges += file.num_ranges;
+        set.num_sst_rows += file.num_rows;
+        set.num_sst_batches += batches;
+        set.num_sst_record_batches += record_batches;
+        set.sst_scan_cost += file.scan_cost;
+        if self.explain_verbose() {
+            set.per_file_metrics
+                .get_or_insert_default()
+                .entry(id)
+                .or_default()
+                .merge_from(file);
+        }
+    }
+
+    /// Charges shared discovery once to the initializing partition, excluding other callers' waits.
+    pub(crate) fn record_prepared_discovery(&self, cost: Duration) {
+        self.0.build_parts_cost.add_duration(cost);
+        self.0.scan_cost.add_duration(cost);
+        self.record_elapsed_compute(cost);
+        let mut metrics = self.0.metrics.lock().unwrap();
+        metrics.build_parts_cost += cost;
+        metrics.scan_cost += cost;
     }
 
     /// Reports memtable scan metrics.
@@ -1075,13 +1407,35 @@ impl PartitionMetrics {
         metrics.mem_prefilter_rows_filtered += data.prefilter_rows_filtered;
     }
 
-    /// Merges [ScannerMetrics], `build_reader_cost`, `scan_cost` and `yield_cost`.
-    pub(crate) fn merge_metrics(&self, metrics: &ScannerMetrics) {
+    /// Registers a reader at stream creation so a pending reader prevents premature EOF.
+    pub(crate) fn start_prepared_output(&self) {
+        let mut set = self.0.metrics.lock().unwrap();
+        set.active_outputs += 1;
+        set.stream_eof = false;
+    }
+
+    /// Records elapsed time even on early drop. The partition reaches EOF only if all readers drain.
+    pub(crate) fn finish_prepared_output(&self, metrics: &ScannerMetrics, eof: bool) {
+        self.record_scan_times(metrics);
+        let mut set = self.0.metrics.lock().unwrap();
+        set.merge_scanner_metrics(metrics);
+        set.active_outputs -= 1;
+        set.incomplete_output |= !eof;
+        set.stream_eof = set.active_outputs == 0 && !set.incomplete_output;
+        // Later ordinal reads can extend an already drained partition.
+        set.total_cost = self.0.query_start.elapsed();
+    }
+
+    fn record_scan_times(&self, metrics: &ScannerMetrics) {
         self.0.scan_cost.add_duration(metrics.scan_cost);
         self.record_elapsed_compute(metrics.scan_cost);
         self.0.yield_cost.add_duration(metrics.yield_cost);
         self.record_elapsed_compute(metrics.yield_cost);
+    }
 
+    /// Merges [ScannerMetrics] and charges scan and yield time to elapsed compute.
+    pub(crate) fn merge_metrics(&self, metrics: &ScannerMetrics) {
+        self.record_scan_times(metrics);
         let mut metrics_set = self.0.metrics.lock().unwrap();
         metrics_set.merge_scanner_metrics(metrics);
     }
@@ -1292,9 +1646,9 @@ pub(crate) fn should_split_flat_batches_for_merge(
             let file = &stream_ctx.input.files[file_index];
             let file_meta = file.meta_ref();
             // Only L1 compaction outputs guarantee a published, non-overlapping layout.
-            // L0 and shared inputs may carry short series whose tiny batches
-            // would otherwise be retained by the merge.
-            if file_meta.level != 1 {
+            // L0 inputs may carry short series whose tiny batches would otherwise be
+            // retained by the merge.
+            if file_meta.level == 0 {
                 // Short series can leave too many tiny batches retained by the merge.
                 if file_meta.num_series > 0 {
                     if !can_split_series(file_meta.num_rows, file_meta.num_series) {
@@ -1439,6 +1793,7 @@ mod split_tests {
                 row_group_index: 0,
             }],
             num_rows: 1024,
+            num_rows_unknown: false,
         }
     }
 
@@ -1488,7 +1843,9 @@ pub(crate) fn new_filter_metrics(explain_verbose: bool) -> ReaderFilterMetrics {
 /// This is the row-group half of both samples: the row groups of a file record the
 /// encoded key range of their rows, so a group entirely outside the interval never
 /// builds a reader. A group without statistics is kept (the sample over-shoots)
-/// because dropping it could lose rows.
+/// because dropping it could lose rows. A group that needs schema compatibility is
+/// kept too: its raw statistics use the file's key encoding and order, which the
+/// compat batch may rewrite before the exact row-level test.
 fn prune_file_ranges_by_sample(
     input: &ScanInput,
     ranges: SmallVec<[FileRange; 2]>,
@@ -1503,12 +1860,16 @@ fn prune_file_ranges_by_sample(
     let mut checked = 0u64;
     for range in ranges {
         checked += 1;
-        let misses = match range.primary_key_range() {
-            Some((min, max)) => {
-                pk_sample.is_some_and(|sample| !sample.overlaps(&min, &max))
-                    || series_sample.is_some_and(|sample| !sample.overlaps(&min, &max))
+        let misses = if range.compat_batch().is_some() {
+            false
+        } else {
+            match range.primary_key_range() {
+                Some((min, max)) => {
+                    pk_sample.is_some_and(|sample| !sample.overlaps(&min, &max))
+                        || series_sample.is_some_and(|sample| !sample.overlaps(&min, &max))
+                }
+                None => false,
             }
-            None => false,
         };
         if misses {
             pruned += 1;
@@ -1662,10 +2023,23 @@ pub fn build_flat_file_range_scan_stream(
             fetch_metrics: fetch_metrics.clone(),
             ..Default::default()
         };
-        for range in ranges {
+        let mut ranges = ranges;
+        let mut read_ahead = (ranges.len() > 1 && read_ahead_enabled(&stream_ctx.input))
+            .then(ReadAhead::default);
+        for i in 0..ranges.len() {
+            let mut prefetched = ranges[i].take_prefetched();
+            if let Some(read_ahead) = read_ahead.as_mut() {
+                prefetched = read_ahead.take(i as u64).or(prefetched);
+                for (j, next) in ranges.iter().enumerate().skip(i + 1).take(MAX_ROW_GROUPS) {
+                    if !read_ahead.try_read(j as u64, next) {
+                        break;
+                    }
+                }
+            }
+            let range = &ranges[i];
             let build_reader_start = Instant::now();
             let Some(mut reader) = range
-                .flat_reader(
+                .flat_reader_with_prefetched(
                     match stream_ctx.input.series_row_selector {
                         Some(TimeSeriesRowSelector::LastRow { after_merge: false })
                             if stream_ctx.input.sequence_range.is_none() =>
@@ -1675,6 +2049,7 @@ pub fn build_flat_file_range_scan_stream(
                         _ => None,
                     },
                     fetch_metrics.as_deref(),
+                    prefetched,
                 )
                 .await?
             else {
@@ -1688,10 +2063,11 @@ pub fn build_flat_file_range_scan_stream(
                 .is_effective_target_sequence_trusted(stream_ctx.input.region_metadata().region_id);
 
             while let Some(batch) = next_aligned_file_batch(
-                &range, &mut reader, stream_ctx.input.sequence_range, file_sequence_trusted,
+                range, &mut reader, stream_ctx.input.sequence_range, file_sequence_trusted,
             ).await? {
-                // The exact interval test on the encoded key: a straddling row group
-                // keeps only its rows that fall inside the sample.
+                // The exact interval test runs on the aligned key, after any
+                // compatibility rewrite: a straddling row group keeps only its
+                // rows that fall inside the sample.
                 let batch = match stream_ctx.input.pk_sample.as_ref() {
                     Some(sample) => match pk_sample::filter_flat_batch(batch, sample)? {
                         Some(batch) => batch,
@@ -1858,32 +2234,52 @@ pub(crate) fn split_record_batch(record_batch: RecordBatch, batches: &mut VecDeq
 
 #[cfg(test)]
 mod tests {
+    use api::v1::SemanticType;
     use arrow_select::concat::concat_batches;
     use common_time::Timestamp;
     use datatypes::arrow::array::{BinaryArray, TimestampMillisecondArray, UInt64Array};
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema};
     use datatypes::types::json_type::JsonNativeType;
+    use datatypes::value::Value;
     use futures::TryStreamExt;
     use smallvec::{SmallVec, smallvec};
     use std::sync::Arc;
     use std::time::Instant;
+    use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+    use store_api::region_request::PathType;
     use store_api::storage::RegionId;
 
     use super::*;
+    use crate::access_layer::{Metrics, RegionFilePathFactory, WriteType};
     use crate::cache::CacheStrategy;
+    use crate::config::IndexConfig;
     use crate::memtable::bulk::context::BulkIterContext;
     use crate::memtable::bulk::part_reader::BulkPartBatchIter;
     use crate::memtable::{
         BoxedBatchIterator, BoxedRecordBatchIterator, IterBuilder, MemtableRange,
         MemtableRangeContext, MemtableStats,
     };
+    use crate::read::compat::FlatCompatBatch;
     use crate::read::flat_projection::FlatProjectionMapper;
-    use crate::read::range::{MemRangeBuilder, SourceIndex};
+    use crate::read::pk_sample::PkSampleInterval;
+    use crate::read::range::{FileRangeBuilder, MemRangeBuilder, SourceIndex};
     use crate::read::read_columns::ReadColumns;
     use crate::read::scan_region::ScanInput;
-    use crate::sst::file::{FileHandle, FileMeta};
+    use crate::sst::file::{FileHandle, FileMeta, RegionFileId};
     use crate::sst::file_purger::NoopFilePurger;
+    use crate::sst::index::{Indexer, IndexerBuilder};
+    use crate::sst::parquet::WriteOptions;
+    use crate::sst::parquet::reader::ParquetReaderBuilder;
+    use crate::sst::parquet::writer::ParquetWriter;
+    use crate::sst::primary_key::PrimaryKeyRangeMapper;
+    use crate::test_util::TestEnv;
     use crate::test_util::memtable_util::metadata_for_test;
     use crate::test_util::scheduler_util::SchedulerEnv;
+    use crate::test_util::sst_util::{
+        new_flat_source_from_record_batches, new_record_batch_with_custom_sequence,
+        sst_region_metadata,
+    };
 
     #[test]
     fn test_range_cache_reporter_preserves_metrics_and_lifetime() {
@@ -2006,6 +2402,7 @@ mod tests {
             indices,
             row_group_indices,
             num_rows: 0,
+            num_rows_unknown: false,
         }
     }
 
@@ -2380,6 +2777,145 @@ mod tests {
         assert!(batches.is_empty());
 
         assert_eq!(split_ts(&[42]), vec![vec![42]]);
+    }
+
+    struct NoopSampleIndexBuilder;
+
+    #[async_trait::async_trait]
+    impl IndexerBuilder for NoopSampleIndexBuilder {
+        async fn build(
+            &self,
+            _region_file_id: RegionFileId,
+            _index_version: u64,
+            _row_group_size: Option<usize>,
+        ) -> Indexer {
+            Indexer::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sample_pruning_keeps_ranges_needing_compat() {
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        let actual = Arc::new(sst_region_metadata());
+        let mut expected_builder = RegionMetadataBuilder::from_existing(actual.as_ref().clone());
+        expected_builder.push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new("tag_2", ConcreteDataType::string_datatype(), true)
+                .with_default_constraint(Some(ColumnDefaultConstraint::Value(Value::String(
+                    "m".into(),
+                ))))
+                .unwrap(),
+            semantic_type: SemanticType::Tag,
+            column_id: 4,
+        });
+        expected_builder.primary_key(vec![0, 1, 4]);
+        let expected = Arc::new(expected_builder.build().unwrap());
+
+        let file_path = RegionFilePathFactory::new("/".to_string(), PathType::Bare);
+        let mut write_metrics = Metrics::new(WriteType::Flush);
+        let mut writer = ParquetWriter::new_with_object_store(
+            object_store.clone(),
+            actual.clone(),
+            IndexConfig::default(),
+            NoopSampleIndexBuilder,
+            file_path,
+            &mut write_metrics,
+        )
+        .await;
+        let info = writer
+            .write_all_flat(
+                new_flat_source_from_record_batches(vec![
+                    new_record_batch_with_custom_sequence(&["a", "d"], 0, 5, 1),
+                    new_record_batch_with_custom_sequence(&["c", "d"], 0, 5, 1),
+                ]),
+                None,
+                &WriteOptions {
+                    row_group_size: 5,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .remove(0);
+        let handle = FileHandle::new(
+            FileMeta {
+                region_id: actual.region_id,
+                file_id: info.file_id,
+                time_range: info.time_range,
+                file_size: info.file_size,
+                num_rows: info.num_rows as u64,
+                num_row_groups: info.num_row_groups,
+                ..Default::default()
+            },
+            Arc::new(NoopFilePurger),
+        );
+
+        let mapper = FlatProjectionMapper::new(&expected, [0, 2, 3]).unwrap();
+        let (mut context, selection) = ParquetReaderBuilder::new(
+            "/".to_string(),
+            PathType::Bare,
+            handle.clone(),
+            object_store.clone(),
+        )
+        .projection(Some(mapper.read_columns().clone()))
+        .expected_metadata(Some(expected.clone()))
+        .cache(CacheStrategy::Disabled)
+        .build_reader_input(&mut ReaderMetrics::default())
+        .await
+        .unwrap()
+        .unwrap();
+        let compat = FlatCompatBatch::try_new(&mapper, context.read_format(), false)
+            .unwrap()
+            .expect("the expected schema appends a primary key column");
+        context.set_compat_batch(Some(compat));
+        let mut ranges = SmallVec::new();
+        FileRangeBuilder::new(Arc::new(context), selection).build_ranges(-1, &mut ranges);
+        assert_eq!(2, ranges.len());
+
+        let raw_a = ranges[0].primary_key_range().unwrap().0;
+        let aligned_a = PrimaryKeyRangeMapper::new(expected)
+            .map((raw_a.clone(), raw_a.clone()))
+            .unwrap()
+            .unwrap()
+            .0;
+        assert!(raw_a < aligned_a);
+        let input = ScanInput::builder(SchedulerEnv::new().await.access_layer.clone(), mapper)
+            .with_pk_sample(Some(PkSampleInterval {
+                lo: aligned_a.clone(),
+                hi: aligned_a,
+            }))
+            .build();
+        let num_ranges = ranges.len();
+        let kept = prune_file_ranges_by_sample(&input, ranges);
+        assert_eq!(
+            num_ranges,
+            kept.len(),
+            "a range whose raw key stats miss the interval must be kept while compat may rewrite the key"
+        );
+
+        let old_mapper = FlatProjectionMapper::new(&actual, [0, 2, 3]).unwrap();
+        let (context, selection) =
+            ParquetReaderBuilder::new("/".to_string(), PathType::Bare, handle, object_store)
+                .projection(Some(old_mapper.read_columns().clone()))
+                .expected_metadata(Some(actual))
+                .cache(CacheStrategy::Disabled)
+                .build_reader_input(&mut ReaderMetrics::default())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(context.compat_batch().is_none());
+        let mut ordinary_ranges = SmallVec::new();
+        FileRangeBuilder::new(Arc::new(context), selection).build_ranges(-1, &mut ordinary_ranges);
+        assert_eq!(2, ordinary_ranges.len());
+        let raw_c = ordinary_ranges[1].primary_key_range().unwrap().0;
+        let input = ScanInput::builder(SchedulerEnv::new().await.access_layer.clone(), old_mapper)
+            .with_pk_sample(Some(PkSampleInterval {
+                lo: raw_c.clone(),
+                hi: raw_c,
+            }))
+            .build();
+        let kept = prune_file_ranges_by_sample(&input, ordinary_ranges);
+        assert_eq!(1, kept.len(), "ranges without compat still prune by sample");
     }
 }
 

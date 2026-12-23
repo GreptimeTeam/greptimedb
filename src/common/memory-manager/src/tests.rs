@@ -73,6 +73,73 @@ async fn test_acquire_blocks_and_unblocks() {
     waiter.await.unwrap();
 }
 
+#[tokio::test]
+async fn test_unqueued_admission_wakes_on_fifo_cancellation() {
+    let unit = PERMIT_GRANULARITY_BYTES;
+    let manager = MemoryManager::new(2 * unit, NoOpMetrics);
+    let _active = manager.try_acquire(unit).unwrap();
+    let mut queued = Box::pin(manager.acquire(2 * unit));
+    tokio::select! { biased;
+        _ = &mut queued => panic!("cannot fit"),
+        _ = std::future::ready(()) => (),
+    }
+    assert_eq!(manager.available_bytes(), 0);
+    let admission = manager.acquire_unqueued_with_policy(unit, Default::default());
+    tokio::pin!(admission);
+    tokio::select! { biased;
+        _ = &mut admission => panic!("permit assigned to FIFO waiter"),
+        _ = std::future::ready(()) => (),
+    }
+    drop(queued);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), admission)
+            .await
+            .unwrap()
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn test_unqueued_admission_counts_rejection_not_wait_probes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Default)]
+    struct Rejections(Arc<AtomicUsize>);
+
+    impl crate::MemoryMetrics for Rejections {
+        fn set_limit(&self, _: i64) {}
+        fn set_in_use(&self, _: i64) {}
+        fn inc_exhausted(&self, _: &str) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let unit = PERMIT_GRANULARITY_BYTES;
+    let rejections = Rejections::default();
+    let manager = MemoryManager::new(2 * unit, rejections.clone());
+    let first = manager.try_acquire(unit).unwrap();
+    let second = manager.try_acquire(unit).unwrap();
+    let admission = manager.acquire_unqueued_with_policy(2 * unit, Default::default());
+    tokio::pin!(admission);
+    for held in [first, second] {
+        tokio::select! { biased;
+            _ = &mut admission => panic!("not enough permits yet"),
+            _ = std::future::ready(()) => (),
+        }
+        drop(held);
+    }
+    let _grant = admission.await.unwrap();
+    assert_eq!(rejections.0.load(Ordering::Relaxed), 0);
+    assert!(
+        manager
+            .acquire_unqueued_with_policy(unit, crate::OnExhaustedPolicy::Fail)
+            .await
+            .is_err()
+    );
+    assert_eq!(rejections.0.load(Ordering::Relaxed), 1);
+}
+
 #[test]
 fn test_request_additional_success() {
     let limit = 10 * PERMIT_GRANULARITY_BYTES; // 10MB limit
@@ -414,4 +481,43 @@ async fn test_acquire_additional_unlimited() {
         .unwrap();
     assert_eq!(guard.granted_bytes(), 1000 * PERMIT_GRANULARITY_BYTES);
     assert_eq!(manager.used_bytes(), 1000 * PERMIT_GRANULARITY_BYTES);
+}
+
+#[test]
+fn test_split_off_preserves_permits_until_each_guard_is_dropped() {
+    let unit = PERMIT_GRANULARITY_BYTES;
+    let manager = MemoryManager::new(3 * unit, NoOpMetrics);
+    let mut guard = manager.try_acquire(3 * unit).unwrap();
+    assert!(guard.split_off(3 * unit + 1).is_none());
+    assert_eq!(guard.granted_bytes(), 3 * unit);
+
+    let mut part = guard.split_off(unit + 1).unwrap();
+    assert_eq!(guard.granted_bytes(), unit);
+    assert_eq!(part.granted_bytes(), 2 * unit);
+    assert_eq!(manager.used_bytes(), 3 * unit);
+    assert!(manager.try_acquire(1).is_none());
+    drop(guard);
+    assert_eq!(manager.available_bytes(), unit);
+
+    let all = part.split_off(2 * unit).unwrap();
+    assert_eq!(part.granted_bytes(), 0);
+    drop(part);
+    assert_eq!(manager.used_bytes(), 2 * unit);
+    drop(all);
+    assert_eq!(manager.available_bytes(), 3 * unit);
+}
+
+#[test]
+fn test_split_off_unlimited_tracks_exact_bytes() {
+    let manager = MemoryManager::new(0, NoOpMetrics);
+    let mut grant = manager.try_acquire(37).unwrap();
+    assert_eq!(grant.split_off(0).unwrap().granted_bytes(), 0);
+    let part = grant.split_off(9).unwrap();
+    assert_eq!(part.granted_bytes(), 9);
+    assert!(grant.split_off(29).is_none());
+    assert_eq!(manager.used_bytes(), 37);
+    drop(part);
+    assert_eq!(manager.used_bytes(), 28);
+    drop(grant);
+    assert_eq!(manager.used_bytes(), 0);
 }

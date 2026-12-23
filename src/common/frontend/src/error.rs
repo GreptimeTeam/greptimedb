@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use common_error::ext::{BoxedError, ErrorExt, RetryHint};
+use common_error::ext::{ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use snafu::{Location, Snafu};
@@ -21,13 +21,6 @@ use snafu::{Location, Snafu};
 #[snafu(visibility(pub))]
 #[stack_trace_debug]
 pub enum Error {
-    #[snafu(display("External error"))]
-    External {
-        #[snafu(implicit)]
-        location: Location,
-        source: BoxedError,
-    },
-
     #[snafu(display("Failed to list nodes from metasrv"))]
     Meta {
         source: Box<common_meta::error::Error>,
@@ -64,7 +57,6 @@ impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         use Error::*;
         match self {
-            External { source, .. } => source.status_code(),
             Meta { source, .. } => source.status_code(),
             ParseProcessId { .. } => StatusCode::InvalidArguments,
             InvokeFrontend { .. } => StatusCode::Unexpected,
@@ -80,7 +72,6 @@ impl ErrorExt for Error {
         use Error::*;
 
         match self {
-            External { source, .. } => source.retry_hint(),
             Meta { source, .. } => source.retry_hint(),
             CreateChannel { source, .. } => source.retry_hint(),
             _ => RetryHint::NonRetryable,

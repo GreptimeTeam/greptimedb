@@ -29,7 +29,7 @@ generator is involved.
 From the GreptimeDB checkout:
 
 ```shell
-cargo nextest run -p servers -E 'test(native_histogram_remote_read_wire_fixture)'
+cargo nextest run -p servers-api -E 'test(native_histogram_remote_read_wire_fixture)'
 ```
 
 This constructs stored arrays from independent Rust inputs, checks fixed
@@ -61,7 +61,7 @@ shasum -a 256 "$NH_SCRATCH/response.pb"
 cmp "$NH_SCRATCH/response.pb" "$GREPTIMEDB_CHECKOUT/tests/compatibility/wire/native_histogram_remote_read/response.pb"
 cd "$GREPTIMEDB_CHECKOUT"
 GREPTIME_NATIVE_HISTOGRAM_REMOTE_READ_OUTPUT="$NH_SCRATCH/greptime-response.snappy" \
-  cargo nextest run -p servers -E 'test(native_histogram_remote_read_wire_fixture)'
+  cargo nextest run -p servers-api -E 'test(native_histogram_remote_read_wire_fixture)'
 cd "$NH_SCRATCH"
 go run -mod=mod . check "$NH_SCRATCH/greptime-response.snappy"
 ```

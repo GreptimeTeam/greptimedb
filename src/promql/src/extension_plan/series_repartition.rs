@@ -114,14 +114,13 @@
 //! partition can still claim its queue; the execution going away as a whole, which no later `execute`
 //! can reach, is the other point at which everything is released.
 
-use std::any::Any;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::{self, Formatter};
 use std::hash::{Hash, Hasher};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use common_error::ext::BoxedError;
 use common_query::series_frame::{
@@ -146,6 +145,7 @@ use datatypes::series::frame::{
     FrameContent, FrameLabelMode, LabelDecodeSpec, SeriesFrameDeclaration, SeriesFrameDecoder,
 };
 use datatypes::series::raw::RawSeriesChunk;
+use datatypes::series::raw::SeriesIdentity;
 use datatypes::series::samples::{Series, SeriesSchema};
 use datatypes::series::{SeriesLabels, SeriesOrdering};
 use futures::{Stream, StreamExt};
@@ -345,30 +345,27 @@ impl HeldSeriesCharges {
         })
     }
 
-    /// The next chunk, with the charge of the previous one released first.
-    fn next_chunk(
+    /// The next chunk as `T`, with the charge of the previous one released first. A chunk `pick`
+    /// hands back is another content than this stream is read as, and is refused.
+    fn next_as<T>(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<SeriesChunk, BoxedError>>> {
+        pick: impl FnOnce(SeriesChunk) -> Result<T, SeriesChunk>,
+    ) -> Poll<Option<Result<T, BoxedError>>> {
         self.held = None;
-        match self.chunks.as_mut().poll_next(cx) {
-            Poll::Ready(Some(Ok(handed))) => {
-                let (chunk, charge) = handed.into_parts();
-                self.held = charge;
-                Poll::Ready(Some(Ok(chunk)))
-            }
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(error))),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-
-    /// The error a child hands over a content this stream is not read as.
-    fn refused(&self, chunk: &SeriesChunk) -> BoxedError {
-        boxed(DataFusionError::Execution(format!(
-            "a {} input handed over {chunk:?}",
-            self.content.as_str()
-        )))
+        let Some(handed) = ready!(self.chunks.as_mut().poll_next(cx)) else {
+            return Poll::Ready(None);
+        };
+        Poll::Ready(Some(handed.and_then(|handed| {
+            let (chunk, charge) = handed.into_parts();
+            self.held = charge;
+            pick(chunk).map_err(|other| {
+                boxed(DataFusionError::Execution(format!(
+                    "a {} input handed over {other:?}",
+                    self.content.as_str()
+                )))
+            })
+        })))
     }
 }
 
@@ -381,19 +378,10 @@ impl Stream for HeldEvaluated {
     type Item = Result<(Series, bool), BoxedError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        match this.inner.next_chunk(cx) {
-            Poll::Ready(Some(Ok(SeriesChunk::Evaluated(chunk)))) => {
-                Poll::Ready(Some(Ok((chunk.series, chunk.is_last))))
-            }
-            Poll::Ready(Some(Ok(other))) => {
-                let error = this.inner.refused(&other);
-                Poll::Ready(Some(Err(error)))
-            }
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(error))),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
+        self.get_mut().inner.next_as(cx, |chunk| match chunk {
+            SeriesChunk::Evaluated(chunk) => Ok((chunk.series, chunk.is_last)),
+            other => Err(other),
+        })
     }
 }
 
@@ -422,17 +410,10 @@ impl Stream for HeldRaw {
     type Item = Result<RawSeriesChunk, BoxedError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        match this.inner.next_chunk(cx) {
-            Poll::Ready(Some(Ok(SeriesChunk::Raw(chunk)))) => Poll::Ready(Some(Ok(chunk))),
-            Poll::Ready(Some(Ok(other))) => {
-                let error = this.inner.refused(&other);
-                Poll::Ready(Some(Err(error)))
-            }
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(error))),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
+        self.get_mut().inner.next_as(cx, |chunk| match chunk {
+            SeriesChunk::Raw(chunk) => Ok(chunk),
+            other => Err(other),
+        })
     }
 }
 
@@ -630,7 +611,10 @@ impl SeriesRepartitionExec {
                 .map_err(|error| DataFusionError::Plan(error.to_string()))?,
             )
         };
-        if rebuilt_input.is_some_and(|rebuilt| rebuilt != input.schema()) {
+        let encoding =
+            datatypes::series::frame::SeriesIdentityEncoding::from_schema(&input.schema());
+        let declared = encoding.declare(declared);
+        if rebuilt_input.is_some_and(|rebuilt| encoding.declare(rebuilt) != input.schema()) {
             return Err(DataFusionError::Plan(
                 "SeriesRepartition input frame carries a schema this node cannot re-declare"
                     .to_string(),
@@ -908,6 +892,9 @@ impl ExecutionPlan for SeriesRepartitionExec {
             )?,
             FrameContent::Raw => {
                 let raw = RawOutputStream {
+                    identity: datatypes::series::frame::SeriesIdentityEncoding::from_schema(
+                        &self.input.schema(),
+                    ),
                     inner: Some(Box::pin(inner)),
                     schema: Arc::clone(&self.series_schema),
                     ordering: if self.ordering == SeriesOrdering::Interleaved {
@@ -934,10 +921,6 @@ impl ExecutionPlan for SeriesRepartitionExec {
 }
 
 impl SeriesExecutionPlan for SeriesRepartitionExec {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     /// One owner's publications, as the chunks they are.
     ///
     /// This is [`ExecutionPlan::execute`] without the encode: the same claim of the same output of
@@ -1262,11 +1245,12 @@ impl SharedExecution {
         // of it has to be held to.
         let declared_ordering = series_frame_ordering(input.schema().as_ref())?;
         let partitions = input.properties().partitioning.partition_count();
-        // The child is asked for its chunks only when a reader of them claimed this read: the other
-        // claim publishes frames, and a chunk read would have to be packed again.
-        let hand_over = match read {
-            InputRead::Chunks => series_execution_plan(input.as_ref()),
-            InputRead::Frames => None,
+        // Raw frames can be packed from the merged chunks. Aggregate-state frame
+        // output forwards the child's state batches directly.
+        let hand_over = if read == InputRead::Chunks || content == FrameContent::Raw {
+            series_execution_plan(input.as_ref())
+        } else {
+            None
         };
         let mut streams = Vec::with_capacity(partitions);
         for child_partition in 0..partitions {
@@ -2028,10 +2012,10 @@ async fn route_partition(
     // The variant is the content: decoding the input's declared frame is what produced it.
     let stop = match &mut stream {
         RoutedInput::Evaluated(stream) => {
-            read_evaluated_chains(stream, partition, &routing, &senders, &read_ahead).await
+            read_chains(stream, partition, &routing, &senders, &read_ahead).await
         }
         RoutedInput::Raw(stream) => {
-            read_raw_chains(stream, partition, &routing, &senders, &read_ahead).await
+            read_chains(stream, partition, &routing, &senders, &read_ahead).await
         }
         RoutedInput::StateChunks(stream, state, series) => {
             read_state_chunks(
@@ -2167,258 +2151,172 @@ pub(crate) fn histogram_table_slice_bytes(
     Ok(bytes)
 }
 
+/// A chunk the chain reader routes: where its chain goes and what holding it costs.
+trait ChainChunk: Sized {
+    fn is_last(&self) -> bool;
+    /// The output the chain this chunk opens belongs on.
+    fn output(&self, routing: &Routing) -> DataFusionResult<usize>;
+    /// The bytes a queued chunk keeps alive.
+    fn retained_bytes(&self) -> DataFusionResult<usize>;
+    fn into_routed(chain: Vec<(Self, MemoryReservation)>) -> RoutedChain;
+}
+
+impl ChainChunk for (Series, bool) {
+    fn is_last(&self) -> bool {
+        self.1
+    }
+
+    fn output(&self, routing: &Routing) -> DataFusionResult<usize> {
+        Ok(routing.output_labels(&self.0.metric))
+    }
+
+    fn retained_bytes(&self) -> DataFusionResult<usize> {
+        let mut tables = 0usize;
+        for segment in self.0.fields.iter().flat_map(|field| field.segments()) {
+            let batch = match segment.dense() {
+                Some(DenseSamplesRef::Histogram(histograms)) => Some(histograms.batch()),
+                Some(DenseSamplesRef::Mixed(mixed)) => Some(mixed.histograms().batch()),
+                _ => None,
+            };
+            if let Some(batch) = batch {
+                tables = tables.saturating_add(histogram_table_slice_bytes(batch)?);
+            }
+        }
+        Ok(operand_chunk_bytes(&self.0).saturating_add(tables))
+    }
+
+    fn into_routed(chain: Vec<(Self, MemoryReservation)>) -> RoutedChain {
+        RoutedChain::Evaluated(chain)
+    }
+}
+
+impl ChainChunk for RawSeriesChunk {
+    fn is_last(&self) -> bool {
+        self.is_last
+    }
+
+    fn output(&self, routing: &Routing) -> DataFusionResult<usize> {
+        match &routing.policy {
+            SeriesRouting::Matching(_) | SeriesRouting::RawLabelSet => {
+                let labels = self.metric.as_ref().ok_or_else(|| {
+                    DataFusionError::Execution("a label-routed raw chain carries no labels".into())
+                })?;
+                Ok(routing.output_labels(labels))
+            }
+            _ => Ok(routing.output_key(&self.identity)),
+        }
+    }
+
+    fn retained_bytes(&self) -> DataFusionResult<usize> {
+        raw_chunk_slice_bytes(self)
+    }
+
+    fn into_routed(chain: Vec<(Self, MemoryReservation)>) -> RoutedChain {
+        RoutedChain::Raw(chain)
+    }
+}
+
 /// Reads one input partition to its end, one whole chain at a time, routing each chain as it closes.
 ///
 /// A chain is assembled here and handed over atomically after it closes; its growing memory is charged
 /// to the pool. Output queues are unbounded, so routing does not wait for output polling. Each queued
 /// chain retains its pool charge until the owner consumes it or the queue is dropped. This function
 /// otherwise waits only on its own child.
-async fn read_evaluated_chains(
-    stream: &mut SendableEvaluatedSeriesStream,
+async fn read_chains<C, S>(
+    stream: &mut S,
     partition: usize,
     routing: &Routing,
     senders: &[mpsc::UnboundedSender<Queued>],
     read_ahead: &MemoryReservation,
-) -> Stop {
+) -> Stop
+where
+    C: ChainChunk,
+    S: Stream<Item = Result<C, BoxedError>> + Unpin,
+{
     loop {
-        // One whole chain, assembled here: the chunk that closes the series ends it, and so does a
-        // stream that ends between two chains.
-        let mut chain: Vec<(Series, bool, MemoryReservation)> = Vec::new();
-        let mut chain_output: Option<usize> = None;
+        let mut chain: Vec<(C, MemoryReservation)> = Vec::new();
+        let mut destination: Option<usize> = None;
+        // Set once the destination closed: the rest of the chain is still read and validated, but
+        // neither retained nor charged.
         let mut discarding = false;
-        let mut ended = false;
-        loop {
+        let output = loop {
             // Input streams may return a long run of ready chunks without yielding to Tokio. Consume
             // the normal task budget per chunk so sibling producers can run and report failures.
             tokio::task::coop::consume_budget().await;
-            let next = match (chain_output, discarding) {
-                (Some(output), false) if !chain.is_empty() => {
-                    tokio::select! {
-                        biased;
-                        _ = senders[output].closed() => {
-                            chain.clear();
-                            discarding = true;
-                            continue;
-                        }
-                        next = stream.next() => next,
-                    }
-                }
-                _ => stream.next().await,
-            };
-            match next {
-                Some(Ok((series, is_last))) => {
-                    let output = match chain_output {
-                        Some(output) => output,
-                        None => {
-                            let output = routing.output_labels(&series.metric);
-                            chain_output = Some(output);
-                            output
-                        }
-                    };
-                    // A dropped output is no longer a destination. Still read and validate its
-                    // entire chain, but do not retain or reserve its chunks.
-                    if senders[output].is_closed() {
+            let next = match (destination, discarding) {
+                (Some(output), false) if !chain.is_empty() => tokio::select! {
+                    biased;
+                    _ = senders[output].closed() => {
                         chain.clear();
                         discarding = true;
-                        if is_last {
-                            break;
-                        }
                         continue;
                     }
-                    // Charged as the chain grows, so a chain that does not fit the pool is refused
-                    // here rather than after it has been held.
-                    if discarding {
-                        if is_last {
-                            break;
-                        }
-                        continue;
-                    }
-                    let charge = read_ahead.new_empty();
-                    let mut tables = 0usize;
-                    for segment in series.fields.iter().flat_map(|field| field.segments()) {
-                        let batch = match segment.dense() {
-                            Some(DenseSamplesRef::Histogram(histograms)) => {
-                                Some(histograms.batch())
-                            }
-                            Some(DenseSamplesRef::Mixed(mixed)) => Some(mixed.histograms().batch()),
-                            _ => None,
-                        };
-                        if let Some(batch) = batch {
-                            match histogram_table_slice_bytes(batch) {
-                                Ok(bytes) => tables = tables.saturating_add(bytes),
-                                Err(error) => return Stop::Failed(Arc::new(error)),
-                            }
-                        }
-                    }
-                    let bytes = operand_chunk_bytes(&series).saturating_add(tables);
-                    if let Err(error) = charge.try_grow(bytes) {
-                        if senders[output].is_closed() {
-                            chain.clear();
-                            discarding = true;
-                            if is_last {
-                                break;
-                            }
-                            continue;
-                        }
-                        return Stop::Failed(Arc::new(error));
-                    }
-                    chain.push((series, is_last, charge));
-                    if is_last {
-                        break;
-                    }
-                }
+                    next = stream.next() => next,
+                },
+                _ => stream.next().await,
+            };
+            let chunk = match next {
+                Some(Ok(chunk)) => chunk,
                 Some(Err(error)) => {
                     // The error is the last thing this partition says: it is handed to every output
                     // rather than ending this one task quietly.
                     return Stop::Failed(Arc::new(DataFusionError::External(Box::new(error))));
                 }
                 None => {
-                    ended = true;
-                    break;
-                }
-            }
-        }
-        if ended {
-            // A partition that ends is a partition with nothing left to route - unless it ended
-            // inside a chain, which no later chunk can close. The decoders refuse that, so this is a
-            // producer that bypassed them, and its output would hold a series no chunk can close.
-            return if chain_output.is_none() {
-                Stop::Ended
-            } else {
-                Stop::Failed(Arc::new(DataFusionError::Execution(
-                    "series repartition input ended with its series open".to_string(),
-                )))
-            };
-        }
-        // One hash per chain, over the labels of its first chunk: the chunks of a chain are one
-        // series, so the first of them names the output for all of them.
-        let Some(output) = chain_output else {
-            return Stop::Failed(Arc::new(DataFusionError::Internal(
-                "series repartition completed a chain without a routing destination".into(),
-            )));
-        };
-        if !discarding && {
-            let metadata = read_ahead.new_empty();
-            if let Err(error) = metadata.try_grow(std::mem::size_of::<Queued>()) {
-                return Stop::Failed(Arc::new(error));
-            }
-            senders[output]
-                .send(Queued::Chain {
-                    input: partition,
-                    chain: RoutedChain::Evaluated(chain),
-                    _metadata: metadata,
-                })
-                .is_err()
-        } {
-            // A closed output is no longer a destination. Drop this chain and keep consuming.
-            continue;
-        }
-    }
-}
-
-async fn read_raw_chains(
-    stream: &mut SendableRawSeriesStream,
-    partition: usize,
-    routing: &Routing,
-    senders: &[mpsc::UnboundedSender<Queued>],
-    read_ahead: &MemoryReservation,
-) -> Stop {
-    loop {
-        let mut chain: Vec<(RawSeriesChunk, MemoryReservation)> = Vec::new();
-        let mut destination: Option<usize> = None;
-        let mut discarding = false;
-        loop {
-            tokio::task::coop::consume_budget().await;
-            let next = match (destination, discarding) {
-                (Some(output), false) if !chain.is_empty() => tokio::select! {
-                    biased;
-                    _ = senders[output].closed() => { chain.clear(); discarding = true; continue; }
-                    item = stream.next() => item,
-                },
-                _ => stream.next().await,
-            };
-            match next {
-                Some(Ok(chunk)) => {
-                    let output = match destination {
-                        Some(output) => output,
-                        None => {
-                            let output = match &routing.policy {
-                                SeriesRouting::Matching(_) | SeriesRouting::RawLabelSet => {
-                                    let Some(labels) = chunk.metric.as_ref() else {
-                                        return Stop::Failed(Arc::new(DataFusionError::Execution(
-                                            "a label-routed raw chain carries no labels".into(),
-                                        )));
-                                    };
-                                    routing.output_labels(labels)
-                                }
-                                _ => routing.output_key(chunk.primary_key.as_slice()),
-                            };
-                            *destination.insert(output)
-                        }
-                    };
-                    let final_chunk = chunk.is_last;
-                    if senders[output].is_closed() {
-                        chain.clear();
-                        discarding = true;
-                        if final_chunk {
-                            break;
-                        }
-                        continue;
-                    }
-                    if discarding {
-                        if final_chunk {
-                            break;
-                        }
-                        continue;
-                    }
-                    let charge = read_ahead.new_empty();
-                    let bytes = match raw_chunk_slice_bytes(&chunk) {
-                        Ok(bytes) => bytes,
-                        Err(error) => return Stop::Failed(Arc::new(error)),
-                    };
-                    if let Err(error) = charge.try_grow(bytes) {
-                        return Stop::Failed(Arc::new(error));
-                    }
-                    chain.push((chunk, charge));
-                    if final_chunk {
-                        break;
-                    }
-                }
-                Some(Err(error)) => {
-                    return Stop::Failed(Arc::new(DataFusionError::External(Box::new(error))));
-                }
-                None => {
+                    // Ending inside a chain leaves a series no later chunk can close. The decoders
+                    // refuse that, so this is a producer that bypassed them.
                     return if destination.is_none() {
                         Stop::Ended
                     } else {
                         Stop::Failed(Arc::new(DataFusionError::Execution(
-                            "raw series ended without is_last".into(),
+                            "series repartition input ended with its series open".to_string(),
                         )))
                     };
                 }
+            };
+            // One hash per chain, over its first chunk: the chunks of a chain are one series.
+            let output = match destination {
+                Some(output) => output,
+                None => match chunk.output(routing) {
+                    Ok(output) => *destination.insert(output),
+                    Err(error) => return Stop::Failed(Arc::new(error)),
+                },
+            };
+            let is_last = chunk.is_last();
+            if senders[output].is_closed() {
+                chain.clear();
+                discarding = true;
             }
-        }
-        let Some(output) = destination else {
-            return Stop::Failed(Arc::new(DataFusionError::Internal(
-                "raw chain has no destination".into(),
-            )));
+            if !discarding {
+                let charge = read_ahead.new_empty();
+                let bytes = match chunk.retained_bytes() {
+                    Ok(bytes) => bytes,
+                    Err(error) => return Stop::Failed(Arc::new(error)),
+                };
+                // Charged as the chain grows, so a chain that does not fit the pool is refused here
+                // rather than after it has been held.
+                if let Err(error) = charge.try_grow(bytes) {
+                    return Stop::Failed(Arc::new(error));
+                }
+                chain.push((chunk, charge));
+            }
+            if is_last {
+                break output;
+            }
         };
-        if !discarding {
-            let metadata = read_ahead.new_empty();
-            if let Err(error) = metadata.try_grow(std::mem::size_of::<Queued>()) {
-                return Stop::Failed(Arc::new(error));
-            }
-            if senders[output]
-                .send(Queued::Chain {
-                    input: partition,
-                    chain: RoutedChain::Raw(chain),
-                    _metadata: metadata,
-                })
-                .is_err()
-            {
-                continue;
-            }
+        if discarding {
+            continue;
         }
+        let metadata = read_ahead.new_empty();
+        if let Err(error) = metadata.try_grow(std::mem::size_of::<Queued>()) {
+            return Stop::Failed(Arc::new(error));
+        }
+        // A send to an output closed since is dropped; the next chain is read either way.
+        let _ = senders[output].send(Queued::Chain {
+            input: partition,
+            chain: C::into_routed(chain),
+            _metadata: metadata,
+        });
     }
 }
 
@@ -2505,7 +2403,7 @@ enum RoutedInput {
 }
 
 enum RoutedChain {
-    Evaluated(Vec<(Series, bool, MemoryReservation)>),
+    Evaluated(Vec<((Series, bool), MemoryReservation)>),
     Raw(Vec<(RawSeriesChunk, MemoryReservation)>),
 }
 
@@ -2605,6 +2503,7 @@ impl Stream for EvaluatedOutputStream {
 
 /// Turns an owner's raw publications into the raw frame stream the packer consumes.
 struct RawOutputStream {
+    identity: datatypes::series::frame::SeriesIdentityEncoding,
     inner: Option<Pin<Box<RepartitionStream>>>,
     schema: Arc<SeriesSchema>,
     ordering: SeriesOrdering,
@@ -2640,6 +2539,9 @@ impl Stream for RawOutputStream {
 }
 
 impl RawSeriesStream for RawOutputStream {
+    fn identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        self.identity
+    }
     fn schema(&self) -> &Arc<SeriesSchema> {
         &self.schema
     }
@@ -2664,7 +2566,7 @@ impl RawSeriesStream for RawOutputStream {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum OwnerKey {
     Evaluated(ExactIdentity),
-    Raw(Vec<u8>),
+    Raw(SeriesIdentity),
     /// The Prometheus label set every stored series of one [`SeriesRouting::RawLabelSet`] owner
     /// shares.
     RawLabelSet(LabelSet),
@@ -2676,6 +2578,8 @@ impl OwnerKey {
     }
 }
 
+/// Unless routing by label set, send all fragments of a physical series to the same
+/// owner so it can detect disagreements between their labels.
 fn raw_identity(chunk: &RawSeriesChunk, by_label_set: bool) -> DataFusionResult<OwnerKey> {
     if by_label_set {
         let labels = chunk.metric.as_ref().ok_or_else(|| {
@@ -2683,14 +2587,16 @@ fn raw_identity(chunk: &RawSeriesChunk, by_label_set: bool) -> DataFusionResult<
         })?;
         return Ok(OwnerKey::RawLabelSet(label_set(labels)));
     }
-    Ok(OwnerKey::Raw(chunk.primary_key.as_slice().to_vec()))
+    // A frame slice can pin every other key for the lifetime of the owner.
+    Ok(OwnerKey::Raw(match &chunk.identity {
+        SeriesIdentity::PrimaryKey(key) => {
+            SeriesIdentity::PrimaryKey(key.as_slice().to_vec().into())
+        }
+        SeriesIdentity::Metric(id) => SeriesIdentity::Metric(*id),
+    }))
 }
 
-/// The raw identity of one chunk: its complete stored primary key and nothing else.
-///
-/// Labels are deliberately not part of the key. Two pieces of one physical key must always meet in
-/// the same owner so a label disagreement can be rejected there, instead of being split across
-/// owners that would each look consistent on its own.
+/// Charges one chunk for its visible slice. Inline IDs are included in the chunk size.
 fn raw_chunk_slice_bytes(chunk: &RawSeriesChunk) -> DataFusionResult<usize> {
     use datafusion::arrow::array::Array;
 
@@ -2737,7 +2643,7 @@ fn raw_chunk_slice_bytes(chunk: &RawSeriesChunk) -> DataFusionResult<usize> {
         fields_bytes = fields_bytes.saturating_add(field_bytes);
     }
     Ok(std::mem::size_of::<RawSeriesChunk>()
-        .saturating_add(chunk.primary_key.len())
+        .saturating_add(chunk.identity.primary_key().map_or(0, |key| key.len()))
         .saturating_add(metric_bytes)
         .saturating_add(
             chunk
@@ -2757,6 +2663,24 @@ struct PendingGroup {
     metadata: MemoryReservation,
 }
 
+impl PendingGroup {
+    fn push_raw(&mut self, chunk: RawSeriesChunk, charge: MemoryReservation, by_label_set: bool) {
+        // Keep the first labels for a metric ID. Rejecting a chunk here also
+        // releases its reservation without waiting for the group to finish.
+        if !by_label_set
+            && matches!(chunk.identity, SeriesIdentity::Metric(_))
+            && let Some(first) = self.raw_chunks.first()
+            && let (Some(kept), Some(incoming)) = (&first.metric, &chunk.metric)
+            && kept != incoming
+        {
+            crate::metrics::TSID_COLLISION_SAMPLES_DROPPED.inc_by(chunk.time.len() as u64);
+            return;
+        }
+        self.raw_chunks.push(chunk);
+        self.charges.push(charge);
+    }
+}
+
 /// Whether this owner may publish `group` now.
 ///
 /// A key-then-time raw frame promises its keys arrive in order, and this owner publishes in key
@@ -2767,7 +2691,7 @@ struct PendingGroup {
 fn group_ready(
     group: &PendingGroup,
     eof: &[bool],
-    last_key_from: &[Option<Vec<u8>>],
+    last_key_from: &[Option<SeriesIdentity>],
     ordering: SeriesOrdering,
     completion: IdentityCompletion,
     key: &OwnerKey,
@@ -2924,7 +2848,7 @@ struct RepartitionStream {
     by_label_set: bool,
     groups: BTreeMap<OwnerKey, PendingGroup>,
     eof: Vec<bool>,
-    last_key_from: Vec<Option<Vec<u8>>>,
+    last_key_from: Vec<Option<SeriesIdentity>>,
     eof_metadata: Option<MemoryReservation>,
     inputs: usize,
     output: VecDeque<ReadySeries>,
@@ -3087,24 +3011,13 @@ impl RepartitionStream {
     /// reconstruction needs is charged as it runs and rides with the output until the packer
     /// hands the batch off, like any other owner output.
     fn finish_raw_group(&mut self, group: PendingGroup) -> DataFusionResult<()> {
-        let labels = group
-            .raw_chunks
-            .first()
-            .and_then(|chunk| chunk.metric.clone())
-            .ok_or_else(|| {
-                DataFusionError::Execution("raw identity has no explicit labels".to_string())
-            })?;
-        if group
-            .raw_chunks
-            .iter()
-            .any(|chunk| chunk.metric.as_ref() != Some(&labels))
-        {
-            return Err(DataFusionError::Execution(
-                "raw identity pieces disagree on their explicit labels".to_string(),
-            ));
-        }
         if group.raw_chunks.len() == 1 {
             let mut chunk = group.raw_chunks.into_iter().next().expect("one raw chunk");
+            if chunk.metric.is_none() {
+                return Err(DataFusionError::Execution(
+                    "raw identity has no explicit labels".into(),
+                ));
+            }
             chunk.is_last = true;
             self.output.push_back(ReadySeries {
                 series: ReadyOutput::Raw(chunk),
@@ -3320,7 +3233,7 @@ impl Stream for RepartitionStream {
                             let Some(first) = chain.first() else {
                                 continue;
                             };
-                            let key = exact_identity(&first.0);
+                            let key = exact_identity(&first.0.0);
                             (OwnerKey::Evaluated(key), RoutedChain::Evaluated(chain))
                         }
                         RoutedChain::Raw(chain) => {
@@ -3366,7 +3279,7 @@ impl Stream for RepartitionStream {
                                                 .sum::<usize>(),
                                         )
                                 }
-                                OwnerKey::Raw(key) => key.capacity(),
+                                OwnerKey::Raw(key) => key.retained_bytes(),
                                 OwnerKey::RawLabelSet(labels) => labels
                                     .capacity()
                                     .saturating_mul(std::mem::size_of::<(Arc<str>, Arc<str>)>())
@@ -3423,15 +3336,14 @@ impl Stream for RepartitionStream {
                             group.received[input] = true;
                             match pieces {
                                 RoutedChain::Evaluated(chain) => {
-                                    for (series, _, charge) in chain {
+                                    for ((series, _), charge) in chain {
                                         group.fragments.push(series);
                                         group.charges.push(charge);
                                     }
                                 }
                                 RoutedChain::Raw(chain) => {
                                     for (chunk, charge) in chain {
-                                        group.raw_chunks.push(chunk);
-                                        group.charges.push(charge);
+                                        group.push_raw(chunk, charge, this.by_label_set);
                                     }
                                 }
                             }
@@ -3541,11 +3453,6 @@ impl Routing {
     }
 
     /// The output a label-carrying chunk belongs on.
-    #[cfg(test)]
-    fn output(&self, metric: &SeriesLabels) -> usize {
-        self.output_labels(metric)
-    }
-
     fn output_labels(&self, metric: &SeriesLabels) -> usize {
         let mut hasher = XxHash64::with_seed(self.seed);
         match &self.policy {
@@ -3570,7 +3477,7 @@ impl Routing {
         (hasher.finish() % self.outputs as u64) as usize
     }
 
-    fn output_key(&self, key: &[u8]) -> usize {
+    fn output_key(&self, key: &(impl Hash + ?Sized)) -> usize {
         let mut hasher = XxHash64::with_seed(self.seed);
         key.hash(&mut hasher);
         (hasher.finish() % self.outputs as u64) as usize

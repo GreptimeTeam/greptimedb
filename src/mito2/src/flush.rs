@@ -67,8 +67,15 @@ use crate::request::{
 };
 use crate::schedule::CancellableTaskState;
 use crate::schedule::scheduler::{Job, SchedulerRef};
-use crate::sst::file::{FileMeta, UncommittedSsts};
+use crate::series_index::samples::NarthexFlushOutputs;
+use crate::sst::file::{
+    FileMeta, FileMetaRef, RegionFileId, RowSequenceProvenance, UncommittedSsts,
+};
+use crate::sst::index::build::IndexBuildInputs;
+use crate::sst::index::handler::IndexKindProviderRef;
+use crate::sst::index::registry::IndexRegistry;
 use crate::sst::parquet::metadata::{extract_primary_key_range, has_deduped_sst_marker};
+use crate::sst::parquet::writer::SstWriteContext;
 use crate::sst::parquet::{
     DEFAULT_READ_BATCH_SIZE, DEFAULT_ROW_GROUP_SIZE, SstInfo, WriteOptions, flat_format,
     row_group_size_for,
@@ -308,6 +315,7 @@ pub(crate) struct MemtableSstWriter {
     /// Hook told of the written SSTs.
     hook: Option<RegionHookRef>,
 
+    index_provider: Option<IndexKindProviderRef>,
     /// Index options for the region.
     index_options: IndexOptions,
     /// Semaphore to control concurrent SST writes.
@@ -447,7 +455,7 @@ impl RegionFlushTask {
                     .memtables
                     .immutables()
                     .iter()
-                    .map(|m| m.id())
+                    .map(|(mem, _)| mem.id())
                     .collect();
                 let flush_finished = FlushFinished {
                     region_id: self.region_id,
@@ -498,7 +506,7 @@ impl RegionFlushTask {
     ) -> Result<RegionEdit> {
         // We must use the immutable memtables list and entry ids from the `version_data`
         // for consistency as others might already modify the version in the `version_control`.
-        let file_metas = self
+        let output = self
             .sst_writer
             .write_ssts(&version_data.version, state, uncommitted)
             .await?;
@@ -514,8 +522,9 @@ impl RegionFlushTask {
             result = self.durability_barrier.wait(version_data.last_entry_id) => result?,
         }
 
-        let edit = RegionEdit {
-            files_to_add: file_metas,
+        let mut edit = RegionEdit {
+            files_to_add: output.samples,
+            series_indexes_to_add: output.series_indexes,
             files_to_remove: Vec::new(),
             timestamp_ms: Some(chrono::Utc::now().timestamp_millis()),
             compaction_time_window: None,
@@ -527,6 +536,7 @@ impl RegionFlushTask {
         };
         info!("Applying {edit:?} to region {}", self.region_id);
 
+        self.manifest_ctx.intern_edit_partition_exprs(&mut edit);
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
 
         // Stop accepting cancellation once the flush is about to publish its manifest edit.
@@ -551,6 +561,9 @@ impl RegionFlushTask {
             }
             Err(e) => {
                 if e.may_have_persisted_manifest_update() {
+                    for (memtable, _) in version_data.version.memtables.immutables() {
+                        memtable.mark_possibly_flushed();
+                    }
                     uncommitted.disarm_cleanup();
                 } else {
                     info!(
@@ -671,10 +684,42 @@ impl MemtableSstWriter {
             row_group_size: row_group_size.or(region.version().options.max_row_group_row_count),
             cache_manager,
             hook: region.manifest_ctx.hook(),
+            index_provider: None,
             index_options: region.version().options.index_options.clone(),
             write_semaphore,
             partition_expr: region.metadata().partition_expr.clone(),
         }
+    }
+
+    pub(crate) fn with_index_provider(mut self, provider: Option<IndexKindProviderRef>) -> Self {
+        self.index_provider = provider;
+        self
+    }
+
+    fn sample_index_inputs(&self, version: &VersionRef) -> Result<Option<IndexBuildInputs>> {
+        if version.options.sst_format != Some(FormatType::Narthex) {
+            return Ok(None);
+        }
+        let Some(provider) = &self.index_provider else {
+            return Ok(None);
+        };
+        let registry = IndexRegistry::from_config(&self.engine_config, Some(provider.clone()))?;
+        let plan = registry.plan_narthex_sample_indexes(
+            &version.metadata,
+            &self.index_options,
+            crate::sst::index::IndexBuildType::Flush,
+        );
+        if plan.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(IndexBuildInputs {
+            plan: Arc::new(plan),
+            inputs: Arc::from([]),
+            input_puffin_manager: self.access_layer.build_puffin_manager(),
+            can_merge_inputs: false,
+            memory_limit: None,
+            output_rows: None,
+        }))
     }
 
     /// Returns the cache manager the written SSTs go through.
@@ -690,7 +735,7 @@ impl MemtableSstWriter {
         version: &VersionRef,
         state: &CancellableTaskState,
         uncommitted: &UncommittedSsts,
-    ) -> Result<Vec<FileMeta>> {
+    ) -> Result<FlushedSsts> {
         let timer = self.write_elapsed().start_timer();
 
         let mut write_opts = WriteOptions {
@@ -704,6 +749,7 @@ impl MemtableSstWriter {
 
         let DoFlushMemtablesResult {
             file_metas,
+            series_indexes,
             flushed_bytes,
             series_count,
             encoded_part_count,
@@ -755,7 +801,10 @@ impl MemtableSstWriter {
                 .await;
         }
 
-        Ok(file_metas)
+        Ok(FlushedSsts {
+            samples: file_metas,
+            series_indexes,
+        })
     }
 
     async fn do_flush_memtables(
@@ -767,13 +816,15 @@ impl MemtableSstWriter {
     ) -> Result<DoFlushMemtablesResult> {
         let memtables = version.memtables.immutables();
         let mut file_metas = Vec::with_capacity(memtables.len());
+        let mut series_indexes = Vec::new();
         let mut flushed_bytes = 0;
         let mut series_count = 0;
         let mut encoded_part_count = 0;
         let mut flush_metrics = Metrics::new(self.kind.write_type());
         let partition_expr = parse_partition_expr(self.partition_expr.as_deref())?;
         let mut all_sst_infos = Vec::new();
-        for mem in memtables {
+        let sample_indexes = self.sample_index_inputs(version)?;
+        for (mem, _) in memtables {
             if mem.is_empty() {
                 // Skip empty memtables.
                 continue;
@@ -819,11 +870,29 @@ impl MemtableSstWriter {
                 num_sources,
                 results,
             } = self
-                .flush_flat_mem_ranges(version, &mem_write_opts, mem_ranges, state, uncommitted)
+                .flush_flat_mem_ranges(
+                    version,
+                    &mem_write_opts,
+                    mem_ranges,
+                    state,
+                    uncommitted,
+                    mem.is_possibly_flushed(),
+                    sample_indexes.as_ref(),
+                )
                 .await?;
             encoded_part_count += num_encoded;
             for (source_idx, result) in results.into_iter().enumerate() {
-                let (max_sequence, ssts_written, metrics) = result?;
+                let FlushedSource {
+                    max_sequence,
+                    ssts: ssts_written,
+                    index,
+                    metrics,
+                    original_row_sequences,
+                } = result?;
+                if let Some(mut index) = index {
+                    index.partition_expr = partition_expr.clone().map(Into::into);
+                    series_indexes.push(index.into());
+                }
                 if ssts_written.is_empty() {
                     // No data written.
                     continue;
@@ -851,16 +920,19 @@ impl MemtableSstWriter {
                             .file_metadata
                             .as_deref()
                             .is_some_and(has_deduped_sst_marker);
-                    file_metas.push(Self::new_file_meta(
-                        self.region_id,
-                        max_sequence,
-                        sst_info,
-                        partition_expr.clone(),
-                        pk_range,
-                        version.options.preserve_row_sequence
-                            || version.options.sst_format == Some(FormatType::Narthex),
-                        dedup_marker_trusted,
-                    )?);
+                    file_metas.push(
+                        Self::new_file_meta(
+                            self.region_id,
+                            max_sequence,
+                            sst_info,
+                            partition_expr.clone(),
+                            pk_range,
+                            version.options.preserve_row_sequence,
+                            dedup_marker_trusted,
+                            original_row_sequences.then_some(RowSequenceProvenance::Original),
+                        )?
+                        .into(),
+                    );
                 }
                 if self.hook.is_some() {
                     all_sst_infos.extend(ssts_written);
@@ -882,6 +954,7 @@ impl MemtableSstWriter {
 
         Ok(DoFlushMemtablesResult {
             file_metas,
+            series_indexes,
             flushed_bytes,
             series_count,
             encoded_part_count,
@@ -890,6 +963,7 @@ impl MemtableSstWriter {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn flush_flat_mem_ranges(
         &self,
         version: &VersionRef,
@@ -897,6 +971,8 @@ impl MemtableSstWriter {
         mem_ranges: MemtableRanges,
         state: &CancellableTaskState,
         uncommitted: &UncommittedSsts,
+        preserve_encoded_ssts: bool,
+        sample_indexes: Option<&IndexBuildInputs>,
     ) -> Result<FlushFlatMemResult> {
         let batch_schema = to_flat_sst_arrow_schema(
             &version.metadata,
@@ -918,8 +994,16 @@ impl MemtableSstWriter {
             && !version.options.append_mode)
             .then(|| version.options.merge_mode());
         for (source, max_sequence) in flat_sources.sources {
-            let write_request =
-                self.new_write_request(version, max_sequence, source.with_dedup_mode(dedup_mode));
+            let write_request = self.new_write_request(
+                version,
+                max_sequence,
+                source.with_dedup_mode(dedup_mode),
+                sample_indexes.cloned(),
+            );
+            // Flush sources are this region's own memtable rows, so their `__sequence`
+            // values are the numbers its allocator assigned. The writer keeps them only
+            // when it does not stamp a uniform sequence.
+            let original_row_sequences = write_request.keeps_source_row_sequences();
             let access_layer = self.access_layer.clone();
             let write_opts = write_opts.clone();
             let semaphore = self.write_semaphore.clone();
@@ -928,12 +1012,42 @@ impl MemtableSstWriter {
             let task = common_runtime::spawn_global(async move {
                 let _permit = semaphore.acquire().await.unwrap();
                 let mut metrics = Metrics::new(write_type);
-                let ssts = access_layer
-                    .write_sst(write_request, &write_opts, &mut metrics)
-                    .await?;
+                // A cancellation can abort the write after a file exists, so each file is tracked
+                // before it is created.
+                let context = SstWriteContext {
+                    guard: Some(Arc::new(uncommitted.clone())),
+                    ..Default::default()
+                };
+                let (ssts, index) = if write_request.sst_write_format
+                    == crate::sst::FormatType::Narthex
+                {
+                    crate::sst::narthex::write_samples(&access_layer, write_request, context, true)
+                        .await?
+                } else {
+                    (
+                        access_layer
+                            .write_sst_with_context(
+                                write_request,
+                                &write_opts,
+                                &mut metrics,
+                                context,
+                            )
+                            .await?,
+                        None,
+                    )
+                };
+                if let Some(index) = &index {
+                    uncommitted.track_series_index(index);
+                }
                 uncommitted.track(&ssts);
                 file_total.inc_by(ssts.len() as u64);
-                Ok((max_sequence, ssts, metrics))
+                Ok(FlushedSource {
+                    max_sequence,
+                    ssts,
+                    index,
+                    metrics,
+                    original_row_sequences,
+                })
             });
             tasks.push(task);
         }
@@ -946,32 +1060,92 @@ impl MemtableSstWriter {
             let semaphore = self.write_semaphore.clone();
             let uncommitted = uncommitted.clone();
             let write_type = self.kind.write_type();
-            let index_build_params = build_index.then(|| EncodedSstIndexBuildParams {
-                metadata: version.metadata.clone(),
-                index_options: self.index_options.clone(),
-                inverted_index_config: self.engine_config.inverted_index.clone(),
-                fulltext_index_config: self.engine_config.fulltext_index.clone(),
-                bloom_filter_index_config: self.engine_config.bloom_filter_index.clone(),
-            });
-            // Index creation runs after the SST is uploaded, so cancellation can land after the
-            // upload. Own the files before uploading them.
-            match &encoded.data {
-                EncodedData::Parquet(_) => uncommitted
-                    .track_before_upload(encoded.sst_info.file_id, index_build_params.is_some()),
-                EncodedData::Narthex(..) => {
-                    uncommitted.track(std::slice::from_ref(&encoded.sst_info))
+            let sample_indexes = sample_indexes.cloned();
+            let index_build_params =
+                (build_index || sample_indexes.is_some()).then(|| EncodedSstIndexBuildParams {
+                    metadata: version.metadata.clone(),
+                    index_options: self.index_options.clone(),
+                    inverted_index_config: self.engine_config.inverted_index.clone(),
+                    fulltext_index_config: self.engine_config.fulltext_index.clone(),
+                    bloom_filter_index_config: self.engine_config.bloom_filter_index.clone(),
+                });
+            // A Parquet part is uploaded byte-for-byte, so it keeps the numbers the memtable's
+            // encoder wrote. A Narthex part folds rows into sample blocks and has no such column.
+            let original_row_sequences = matches!(&encoded.data, EncodedData::Parquet(_));
+            // Encoded parts reuse their file IDs across retries. An earlier edit may already
+            // reference these files. Otherwise track them before upload in case it is cancelled.
+            if !preserve_encoded_ssts {
+                match &encoded.data {
+                    EncodedData::Parquet(_) => uncommitted.track_before_upload(
+                        encoded.sst_info.file_id,
+                        index_build_params.is_some(),
+                    ),
+                    EncodedData::Narthex(_) => {
+                        uncommitted.track(std::slice::from_ref(&encoded.sst_info))
+                    }
                 }
             }
+            let metadata = version.metadata.clone();
             let task = common_runtime::spawn_global(async move {
                 let _permit = semaphore.acquire().await.unwrap();
                 let mut metrics = Metrics::new(write_type);
-                match &encoded.data {
+                let index = match &encoded.data {
                     EncodedData::Narthex(part) => {
                         let start = Instant::now();
                         access_layer
-                            .put_narthex_part(region_id, part, &cache_manager)
+                            .put_narthex_part(
+                                region_id,
+                                part,
+                                &cache_manager,
+                                preserve_encoded_ssts,
+                            )
                             .await?;
                         metrics.write_batch = start.elapsed();
+                        // Both artifacts come from the attempt that uploaded this part, so a
+                        // retry reuses that attempt's outputs instead of rebuilding them.
+                        let cached = preserve_encoded_ssts
+                            .then(|| part.flush_outputs())
+                            .flatten();
+                        let (index, samples_index) = match cached {
+                            Some(outputs) => (outputs.series_index, outputs.samples_index),
+                            None => {
+                                let samples_index = match (sample_indexes, index_build_params) {
+                                    (Some(inputs), Some(params)) => {
+                                        let start = Instant::now();
+                                        let output = crate::sst::narthex::build_part_indexes(
+                                            &access_layer,
+                                            params,
+                                            inputs,
+                                            RegionFileId::new(region_id, part.file_id()),
+                                            part,
+                                        )
+                                        .await?;
+                                        metrics.update_index = start.elapsed();
+                                        Some(output)
+                                    }
+                                    _ => None,
+                                };
+                                let index = crate::sst::narthex::write_bulk_series(
+                                    &access_layer,
+                                    cache_manager.write_cache(),
+                                    metadata,
+                                    part,
+                                    encoded.sst_info.time_range,
+                                    &uncommitted,
+                                )
+                                .await?;
+                                part.set_flush_outputs(NarthexFlushOutputs {
+                                    series_index: Some(index.clone()),
+                                    samples_index: samples_index.clone(),
+                                });
+                                uncommitted.track_series_index(&index);
+                                (Some(index), samples_index)
+                            }
+                        };
+                        if let Some(samples_index) = samples_index {
+                            encoded.sst_info.index_metadata = samples_index;
+                        }
+                        index
                     }
                     EncodedData::Parquet(data) => {
                         access_layer
@@ -982,14 +1156,24 @@ impl MemtableSstWriter {
                                 &cache_manager,
                                 write_buffer_size,
                                 index_build_params,
+                                preserve_encoded_ssts,
                                 &mut metrics,
                             )
-                            .await?
+                            .await?;
+                        if !preserve_encoded_ssts {
+                            uncommitted.track(std::slice::from_ref(&encoded.sst_info));
+                        }
+                        None
                     }
-                }
-                uncommitted.track(std::slice::from_ref(&encoded.sst_info));
+                };
                 file_total.inc();
-                Ok((max_sequence, smallvec![encoded.sst_info], metrics))
+                Ok(FlushedSource {
+                    max_sequence,
+                    ssts: smallvec![encoded.sst_info],
+                    index,
+                    metrics,
+                    original_row_sequences,
+                })
             });
             tasks.push(task);
         }
@@ -1027,6 +1211,7 @@ impl MemtableSstWriter {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_file_meta(
         region_id: RegionId,
         max_sequence: u64,
@@ -1035,6 +1220,7 @@ impl MemtableSstWriter {
         primary_key_range: Option<(Bytes, Bytes)>,
         preserve_row_sequence: bool,
         dedup_marker_trusted: bool,
+        row_sequence_provenance: Option<RowSequenceProvenance>,
     ) -> Result<FileMeta> {
         let (primary_key_min, primary_key_max) = match primary_key_range {
             Some((min, max)) => (Some(min), Some(max)),
@@ -1050,6 +1236,7 @@ impl MemtableSstWriter {
             max_row_group_decoded_size: sst_info.max_row_group_decoded_size,
             available_indexes: sst_info.index_metadata.build_available_indexes(),
             indexes: sst_info.index_metadata.build_indexes()?,
+            json_path_index_skips: Vec::new(),
             index_file_size: sst_info.index_metadata.file_size,
             index_version: 0,
             num_rows: sst_info.num_rows as u64,
@@ -1061,6 +1248,7 @@ impl MemtableSstWriter {
             primary_key_max,
             preserve_row_sequence,
             dedup_marker_trusted,
+            row_sequence_provenance,
             format: sst_info.format.clone(),
         })
     }
@@ -1070,6 +1258,7 @@ impl MemtableSstWriter {
         version: &VersionRef,
         max_sequence: u64,
         source: FlatSource,
+        index_build_inputs: Option<IndexBuildInputs>,
     ) -> SstWriteRequest {
         let flat_format = version
             .options
@@ -1077,7 +1266,7 @@ impl MemtableSstWriter {
             .map(|f| f == FormatType::Flat)
             .unwrap_or(self.engine_config.default_flat_format);
         SstWriteRequest {
-            index_build_inputs: None,
+            index_build_inputs,
             op_type: OperationType::Flush,
             metadata: version.metadata.clone(),
             source,
@@ -1129,14 +1318,37 @@ impl MemtableSstWriter {
     }
 }
 
+/// Sample SSTs and series indexes that must be published together.
+#[derive(Debug, Default)]
+pub(crate) struct FlushedSsts {
+    pub(crate) samples: Vec<FileMetaRef>,
+    pub(crate) series_indexes: Vec<FileMetaRef>,
+}
+
+impl FlushedSsts {
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.samples.extend(other.samples);
+        self.series_indexes.extend(other.series_indexes);
+    }
+}
+
 struct FlushFlatMemResult {
     num_encoded: usize,
     num_sources: usize,
-    results: Vec<Result<(SequenceNumber, SstInfoArray, Metrics)>>,
+    results: Vec<Result<FlushedSource>>,
+}
+
+struct FlushedSource {
+    max_sequence: SequenceNumber,
+    ssts: SstInfoArray,
+    index: Option<FileMeta>,
+    metrics: Metrics,
+    original_row_sequences: bool,
 }
 
 struct DoFlushMemtablesResult {
-    file_metas: Vec<FileMeta>,
+    file_metas: Vec<FileMetaRef>,
+    series_indexes: Vec<FileMetaRef>,
     flushed_bytes: u64,
     series_count: usize,
     encoded_part_count: usize,
@@ -1886,15 +2098,22 @@ impl FlushStatus {
 #[cfg(test)]
 mod tests {
     use api::v1::{OpType, Rows};
+    use common_base::readable_size::ReadableSize;
     use common_error::ext::{ErrorExt, RetryHint};
     use common_error::status_code::StatusCode;
     use datatypes::arrow::datatypes::Schema;
     use datatypes::arrow::record_batch::RecordBatch;
     use mito_codec::row_converter::build_primary_key_codec;
+    use object_store::ObjectStore;
+    use object_store::layers::mock::{
+        Buffer, Metadata, MockLayer, MockLayerBuilder, Result as MockResult, Write, Writer,
+    };
+    use object_store::services::Memory;
     use tokio::sync::oneshot;
 
     use super::*;
     use crate::cache::CacheManager;
+    use crate::cache::write_cache::{WriteCache, WriteCacheUploadStoreWrapper};
     use crate::error::InvalidSchedulerStateSnafu;
     use crate::memtable::bulk::part::BulkPartConverter;
     use crate::memtable::time_series::TimeSeriesMemtableBuilder;
@@ -1935,19 +2154,34 @@ mod tests {
             request_sender,
             listener: WorkerListener::default(),
             manifest_ctx,
-            sst_writer: MemtableSstWriter {
+            sst_writer: new_test_sst_writer(
+                env,
                 region_id,
-                kind: MemtableWriteKind::Flush(reason),
-                access_layer: env.access_layer.clone(),
-                engine_config: Arc::new(MitoConfig::default()),
-                row_group_size: None,
-                cache_manager: Arc::new(CacheManager::default()),
-                hook: None,
-                index_options: IndexOptions::default(),
-                write_semaphore: Arc::new(Semaphore::new(2)),
-                partition_expr: None,
-            },
+                reason,
+                Arc::new(CacheManager::default()),
+            ),
             durability_barrier: DurabilityBarrier::noop(),
+        }
+    }
+
+    fn new_test_sst_writer(
+        env: &SchedulerEnv,
+        region_id: RegionId,
+        reason: FlushReason,
+        cache_manager: CacheManagerRef,
+    ) -> MemtableSstWriter {
+        MemtableSstWriter {
+            region_id,
+            kind: MemtableWriteKind::Flush(reason),
+            access_layer: env.access_layer.clone(),
+            engine_config: Arc::new(MitoConfig::default()),
+            row_group_size: None,
+            cache_manager,
+            hook: None,
+            index_provider: None,
+            index_options: IndexOptions::default(),
+            write_semaphore: Arc::new(Semaphore::new(2)),
+            partition_expr: None,
         }
     }
 
@@ -2381,6 +2615,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_uncommitted_ssts_cleanup_cancelled_narthex_series() {
+        use crate::sst::file::{NarthexFileKind, RegionFileId};
+        use crate::sst::location;
+        use crate::sst::parquet::writer::SstWriteGuard;
+
+        let env = SchedulerEnv::new().await;
+        let region_id = RegionId::new(1, 1);
+        let file_id = store_api::storage::FileId::random();
+        let dir = location::narthex_series_index_dir(
+            &env.access_layer.build_region_dir(region_id),
+            file_id,
+        );
+        let part = location::narthex_part_path(&dir, 0, "series");
+        let store = env.access_layer.object_store();
+        let uncommitted = UncommittedSsts::new(region_id, env.access_layer.clone(), None);
+
+        let (uploaded, first_part) = oneshot::channel();
+        let task = tokio::spawn({
+            let uncommitted = uncommitted.clone();
+            let store = store.clone();
+            let part = part.clone();
+            async move {
+                uncommitted
+                    .before_create_narthex(
+                        RegionFileId::new(region_id, file_id),
+                        NarthexFileKind::SeriesIndex,
+                    )
+                    .await
+                    .unwrap();
+                store
+                    .write(&part, Bytes::from_static(b"series"))
+                    .await
+                    .unwrap();
+                uploaded.send(()).unwrap();
+                std::future::pending::<()>().await;
+            }
+        });
+        // Cancel after the upload and before any finalized metadata can be tracked.
+        first_part.await.unwrap();
+        assert_eq!(
+            store.read(&part).await.unwrap().to_bytes(),
+            b"series".as_slice()
+        );
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+
+        uncommitted.cleanup_for_test().await.unwrap();
+        assert!(!store.exists(&part).await.unwrap());
+        assert!(!store.exists(&dir).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn test_uncommitted_ssts_cleanup_finalized_file() {
         let env = SchedulerEnv::new().await;
         let region_id = RegionId::new(1, 1);
@@ -2415,6 +2701,118 @@ mod tests {
             .await
             .unwrap();
         assert!(entries.iter().all(|entry| entry.path() != path));
+    }
+
+    /// Completes an upload, cancels `state`, then stalls, so the writing task is aborted after
+    /// its object exists.
+    struct StallAfterUploadWriter {
+        inner: Writer,
+        state: CancellableTaskState,
+    }
+
+    impl Write for StallAfterUploadWriter {
+        async fn write(&mut self, bs: Buffer) -> MockResult<()> {
+            self.inner.write(bs).await
+        }
+
+        async fn close(&mut self) -> MockResult<Metadata> {
+            self.inner.close().await?;
+            self.state.request_cancel();
+            std::future::pending().await
+        }
+
+        async fn abort(&mut self) -> MockResult<()> {
+            self.inner.abort().await
+        }
+    }
+
+    struct StallAfterUploadStoreWrapper(MockLayer);
+
+    impl WriteCacheUploadStoreWrapper for StallAfterUploadStoreWrapper {
+        fn wrap(&self, store: ObjectStore, _op_type: OperationType) -> ObjectStore {
+            store.layer(self.0.clone())
+        }
+    }
+
+    async fn count_parquet_files(store: &ObjectStore) -> usize {
+        let entries = store.list_with("/").recursive(true).await.unwrap();
+        entries
+            .iter()
+            .filter(|entry| entry.path().ends_with(".parquet"))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_write_deletes_uploaded_sst() {
+        let env = SchedulerEnv::new().await;
+        let state = CancellableTaskState::new();
+        let writer_state = state.clone();
+        let layer = MockLayerBuilder::default()
+            .writer_factory(Arc::new(move |_, _, inner| {
+                Box::new(StallAfterUploadWriter {
+                    inner,
+                    state: writer_state.clone(),
+                })
+            }))
+            .build()
+            .unwrap();
+        let local_store = ObjectStore::new(Memory::default()).unwrap();
+        let write_cache = WriteCache::new(
+            local_store.clone(),
+            ReadableSize::mb(10),
+            None,
+            None,
+            false,
+            env.access_layer.puffin_manager_factory().clone(),
+            env.access_layer.intermediate_manager().clone(),
+            None,
+        )
+        .await
+        .unwrap()
+        .with_upload_store_wrapper(Some(Arc::new(StallAfterUploadStoreWrapper(layer))));
+        let cache_manager = Arc::new(
+            CacheManager::builder()
+                .write_cache(Some(Arc::new(write_cache)))
+                .build(),
+        );
+
+        let mut builder = VersionControlBuilder::new();
+        builder.set_memtable_builder(Arc::new(TimeSeriesMemtableBuilder::default()));
+        let version_control = builder.build();
+        write_rows_to_version(&version_control.current().version, "host0", 0, 10);
+        version_control.freeze_mutable().unwrap();
+        let version = version_control.current().version;
+        let writer = new_test_sst_writer(
+            &env,
+            builder.region_id(),
+            FlushReason::Manual,
+            cache_manager.clone(),
+        );
+        let uncommitted = UncommittedSsts::new(
+            builder.region_id(),
+            env.access_layer.clone(),
+            Some(cache_manager),
+        );
+
+        // The write returns once its task, cancelled after the parquet upload, is aborted.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            writer.write_ssts(&version, &state, &uncommitted),
+        )
+        .await
+        .expect("cancelled write must return");
+        assert!(
+            matches!(result, Err(Error::FlushCancelled { .. })),
+            "{result:?}"
+        );
+        let remote_store = env.access_layer.object_store();
+        assert_eq!(1, count_parquet_files(remote_store).await);
+        assert_eq!(1, count_parquet_files(&local_store).await);
+        assert_eq!(1, uncommitted.num_tracked_files());
+
+        uncommitted.cleanup_for_test().await.unwrap();
+        assert_eq!(0, count_parquet_files(remote_store).await);
+        assert_eq!(0, count_parquet_files(&local_store).await);
     }
 
     #[tokio::test]
@@ -2491,7 +2889,7 @@ mod tests {
         assert_eq!(1, job_scheduler.num_jobs());
         // Check the new version.
         let version_data = version_control.current();
-        assert_eq!(0, version_data.version.memtables.immutables()[0].id());
+        assert_eq!(0, version_data.version.memtables.immutables()[0].0.id());
         // Schedule remaining tasks.
         let output_rxs: Vec<_> = tasks
             .into_iter()
@@ -2973,7 +3371,7 @@ mod tests {
 
         // Check the new version.
         let version_data = version_control.current();
-        assert_eq!(0, version_data.version.memtables.immutables()[0].id());
+        assert_eq!(0, version_data.version.memtables.immutables()[0].0.id());
         // Assumes the flush job is finished.
         version_control.apply_edit(
             Some(RegionEdit {

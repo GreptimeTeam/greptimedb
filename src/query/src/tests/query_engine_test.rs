@@ -138,7 +138,7 @@ async fn test_query_validate() -> Result<()> {
         disallow_cross_catalog_query: true,
     });
 
-    let factory = QueryEngineFactory::new_with_plugins(
+    let factory = QueryEngineFactory::try_new_with_plugins(
         catalog_list,
         None,
         None,
@@ -148,7 +148,8 @@ async fn test_query_validate() -> Result<()> {
         false,
         plugins,
         QueryOptionsNew::default(),
-    );
+    )
+    .unwrap();
     let engine = factory.query_engine();
 
     let stmt =
@@ -242,6 +243,41 @@ fn sampled_scans(plan: &datafusion_expr::LogicalPlan) -> Vec<SampleMethod> {
     methods
 }
 
+/// The samples of `plan` keyed by the alias of the table factor they came from.
+fn sampled_scans_by_alias(
+    plan: &datafusion_expr::LogicalPlan,
+) -> Vec<(Option<String>, SampleMethod)> {
+    fn visit(
+        plan: &datafusion_expr::LogicalPlan,
+        alias: Option<&str>,
+        samples: &mut Vec<(Option<String>, SampleMethod)>,
+    ) {
+        match plan {
+            datafusion_expr::LogicalPlan::SubqueryAlias(subquery_alias) => {
+                let alias = subquery_alias.alias.table();
+                visit(&subquery_alias.input, Some(alias), samples);
+            }
+            datafusion_expr::LogicalPlan::Extension(extension) => {
+                if let Some(sample) = extension.node.as_any().downcast_ref::<SeriesSampleScan>() {
+                    samples.push((alias.map(str::to_string), sample.method()));
+                }
+                for input in plan.inputs() {
+                    visit(input, alias, samples);
+                }
+            }
+            _ => {
+                for input in plan.inputs() {
+                    visit(input, alias, samples);
+                }
+            }
+        }
+    }
+
+    let mut samples = vec![];
+    visit(plan, None, &mut samples);
+    samples
+}
+
 /// Builds a query engine over the tables a `SAMPLE SERIES` clause can meet: the
 /// metric-engine base table `metrics`, the mito-engine (classic) table `classic`,
 /// and the file-engine table `files`, which keeps no key a sample could prune.
@@ -272,6 +308,225 @@ fn series_sample_engine() -> Result<QueryEngineRef> {
         QueryOptionsNew::default(),
     );
     Ok(factory.query_engine())
+}
+
+/// An unrelated catalog view cannot be decoded; resolving it as a table must fail.
+async fn catalog_with_broken_view(name: &str) -> catalog::CatalogManagerRef {
+    use cache::{build_fundamental_cache_registry, with_default_composite_cache_registry};
+    use catalog::information_schema::NoopInformationExtension;
+    use catalog::kvbackend::KvBackendCatalogManagerBuilder;
+    use common_meta::cache::LayeredCacheRegistryBuilder;
+    use common_meta::key::TableMetadataManager;
+    use common_meta::kv_backend::memory::MemoryKvBackend;
+    use table::metadata::TableType;
+    use table::test_util::table_info::test_table_info;
+
+    let backend = Arc::new(MemoryKvBackend::default());
+    let caches = LayeredCacheRegistryBuilder::default()
+        .add_cache_registry(build_fundamental_cache_registry(backend.clone()));
+    let caches = with_default_composite_cache_registry(caches)
+        .unwrap()
+        .build();
+    let mut info = test_table_info(
+        1024,
+        name,
+        DEFAULT_SCHEMA_NAME,
+        DEFAULT_CATALOG_NAME,
+        NumbersTable::table(NUMBERS_TABLE_ID).schema(),
+    );
+    info.table_type = TableType::View;
+    TableMetadataManager::new(backend.clone())
+        .create_view_metadata(
+            info,
+            vec![0xff],
+            Default::default(),
+            vec![],
+            vec![],
+            "SELECT 1".to_string(),
+        )
+        .await
+        .unwrap();
+    KvBackendCatalogManagerBuilder::new(
+        Arc::new(NoopInformationExtension),
+        backend,
+        Arc::new(caches),
+    )
+    .build()
+}
+
+#[tokio::test]
+async fn test_catalog_table_function_binding() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use arrow::array::Int64Array;
+    use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef};
+    use common_recordbatch::{DfRecordBatch, DfSendableRecordBatchStream};
+    use datafusion::catalog::TableProvider;
+    use datafusion::catalog::streaming::StreamingTable;
+    use datafusion::execution::TaskContext;
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+    use datafusion::physical_plan::streaming::PartitionStream;
+    use datafusion_common::{Result as DfResult, ScalarValue};
+    use session::context::QueryContextRef;
+
+    use crate::query_engine::{TableFunctionArg, TableFunctionBinder, TableFunctionBinderRef};
+    use crate::tests::exec_selection;
+
+    #[derive(Debug)]
+    struct ProbePartition {
+        schema: SchemaRef,
+        value: i64,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl PartitionStream for ProbePartition {
+        fn schema(&self) -> &SchemaRef {
+            &self.schema
+        }
+
+        fn execute(&self, _: Arc<TaskContext>) -> DfSendableRecordBatchStream {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let array = Arc::new(Int64Array::from(vec![self.value]));
+            let batch = DfRecordBatch::try_new(self.schema.clone(), vec![array]).unwrap();
+            Box::pin(RecordBatchStreamAdapter::new(
+                self.schema.clone(),
+                futures::stream::iter([Ok(batch)]),
+            ))
+        }
+    }
+
+    struct ProbeBinder {
+        reads: Arc<AtomicUsize>,
+        binds: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl TableFunctionBinder for ProbeBinder {
+        fn supports(&self, name: &str) -> bool {
+            name == "catalog_probe"
+        }
+
+        async fn bind(
+            &self,
+            _: &str,
+            args: Vec<TableFunctionArg>,
+            _: QueryContextRef,
+        ) -> DfResult<Arc<dyn TableProvider>> {
+            self.binds.fetch_add(1, Ordering::Relaxed);
+            let [
+                TableFunctionArg {
+                    name: None,
+                    value: ScalarValue::Utf8(Some(column)),
+                },
+                TableFunctionArg {
+                    name: Some(option),
+                    value: ScalarValue::Int64(Some(value)),
+                },
+            ] = args.as_slice()
+            else {
+                return datafusion_common::plan_err!(
+                    "probe expects a column name and a named BIGINT"
+                );
+            };
+            assert_eq!(option, "value");
+            let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+                column,
+                DataType::Int64,
+                false,
+            )]));
+            let partition = ProbePartition {
+                schema: schema.clone(),
+                value: *value,
+                reads: self.reads.clone(),
+            };
+            Ok(Arc::new(StreamingTable::try_new(
+                schema,
+                vec![Arc::new(partition)],
+            )?))
+        }
+    }
+
+    sql::util::register_table_literal_functions(&["catalog_probe"]);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let binds = Arc::new(AtomicUsize::new(0));
+    let plugins = Plugins::new();
+    plugins.insert::<TableFunctionBinderRef>(Arc::new(ProbeBinder {
+        reads: reads.clone(),
+        binds: binds.clone(),
+    }));
+    let engine = QueryEngineFactory::new_with_plugins(
+        catalog_with_broken_view("catalog_probe").await,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        plugins,
+        QueryOptionsNew::default(),
+    )
+    .query_engine();
+    let sql = "SELECT a.x + b.y AS result FROM catalog_probe('x', value => CAST(7 AS BIGINT)) AS a \
+               CROSS JOIN catalog_probe('y', value => CAST(9 AS BIGINT)) AS b";
+    exec_selection(engine.clone(), &format!("EXPLAIN {sql}")).await;
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        0,
+        "EXPLAIN must not open a partition"
+    );
+    let batches = exec_selection(engine.clone(), sql).await;
+    let expected: ArrayRef = Arc::new(Int64Array::from(vec![16]));
+    assert_eq!(batches[0].column(0), &expected);
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+
+    let repeated = "SELECT a.x + b.x FROM catalog_probe('x', value => CAST(1 AS BIGINT)) AS a \
+                    CROSS JOIN catalog_probe('x', value => CAST(1 AS BIGINT)) AS b";
+    for _ in 0..2 {
+        let before = (binds.load(Ordering::Relaxed), reads.load(Ordering::Relaxed));
+        let result = exec_selection(engine.clone(), repeated).await;
+        let expected: ArrayRef = Arc::new(Int64Array::from(vec![2]));
+        assert_eq!(result[0].column(0), &expected);
+        assert_eq!(binds.load(Ordering::Relaxed), before.0 + 1);
+        assert_eq!(reads.load(Ordering::Relaxed), before.1 + 2);
+    }
+
+    // Calling the function above ignored the broken view. The bare name in the
+    // same FROM clause still denotes that view and must report its decode error.
+    let ctx = QueryContext::arc();
+    let stmt = QueryLanguageParser::parse_sql(
+        "SELECT * FROM catalog_probe('x', value => CAST(1 AS BIGINT)) a CROSS JOIN catalog_probe b",
+        &ctx,
+    )
+    .unwrap();
+    let err = engine.planner().plan(&stmt, ctx).await.unwrap_err();
+    assert!(
+        format!("{err:?}").contains("Failed to decode logical plan for view: catalog_probe"),
+        "{err:?}"
+    );
+
+    for (sql, message) in [
+        (
+            "SELECT * FROM catalog_probe('x', value => CAST(1 AS BIGINT)) WITH ORDINALITY",
+            "WITH ORDINALITY",
+        ),
+        (
+            "SELECT * FROM catalog_probe(concat('x', 'y'), value => 1)",
+            "single-quoted table name",
+        ),
+        (
+            "EXPLAIN SELECT * FROM catalog_probe('x', value => (SELECT number FROM numbers))",
+            "must be literals",
+        ),
+        (
+            "SELECT * FROM catalog_probe('x', value => abs(-1))",
+            "must be literals",
+        ),
+    ] {
+        let ctx = QueryContext::arc();
+        let stmt = QueryLanguageParser::parse_sql(sql, &ctx).unwrap();
+        let err = engine.planner().plan(&stmt, ctx).await.unwrap_err();
+        assert!(err.to_string().contains(message), "{sql}: {err}");
+    }
 }
 
 /// The `SAMPLE SERIES (<fraction>)` surface of a metric table: the clause is
@@ -368,6 +623,55 @@ async fn test_series_sample_clause() -> Result<()> {
     Ok(())
 }
 
+/// Invalid `SAMPLE SERIES` calls fail while planning instead of being ignored,
+/// and exact decimal fractions reduce after their trailing zeros.
+#[tokio::test]
+async fn test_series_sample_fraction_parsing() -> Result<()> {
+    common_telemetry::init_default_ut_logging();
+    let engine = series_sample_engine()?;
+
+    for sql in [
+        "SELECT v FROM metrics SAMPLE SERIES ()",
+        "SELECT v FROM metrics SAMPLE SERIES (1/4, 1/8)",
+        "SELECT v FROM metrics SAMPLE SERIES (1/4, 1/8) REPEATABLE (42)",
+        "SELECT v FROM metrics SAMPLE SERIES () ROWS",
+        "SELECT v FROM metrics SAMPLE SERIES (1/4) OVER ()",
+        "SELECT v FROM metrics SAMPLE SERIES (1/4) OFFSET 1",
+        "SELECT v FROM metrics SAMPLE SERIES (0.123456789012345678901234567890)",
+        "SELECT v FROM metrics SAMPLE SERIES (0.0000000001)",
+    ] {
+        let stmt = QueryLanguageParser::parse_sql(sql, &QueryContext::arc()).unwrap();
+        let error = engine
+            .planner()
+            .plan(&stmt, QueryContext::arc())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("invalid series sample"), "{sql}: {error}");
+    }
+
+    for (sql, expected) in [
+        (
+            "SELECT v FROM metrics SAMPLE SERIES (0.0009765625)",
+            SampleMethod::series(1, 1024),
+        ),
+        (
+            "SELECT v FROM metrics SAMPLE SERIES (0.00000095367431640625)",
+            SampleMethod::series(1, 1_048_576),
+        ),
+        (
+            "SELECT v FROM metrics SAMPLE SERIES (0.5000000000)",
+            SampleMethod::series(1, 2),
+        ),
+    ] {
+        let stmt = QueryLanguageParser::parse_sql(sql, &QueryContext::arc()).unwrap();
+        let plan = engine.planner().plan(&stmt, QueryContext::arc()).await?;
+        assert_eq!(vec![expected], sampled_scans(&plan), "{sql}: {plan}");
+    }
+
+    Ok(())
+}
+
 /// An alias yields a distinct plan node; a self-join reads one table twice with a
 /// fraction of its own each, so the two scans keep their own fractions and the
 /// query plans without an error.
@@ -390,6 +694,73 @@ async fn test_two_series_samples_of_one_table_are_two_nodes() -> Result<()> {
         "{methods:?}"
     );
     assert!(methods.contains(&SampleMethod::series(1, 4)), "{methods:?}");
+
+    Ok(())
+}
+
+/// A join alias keeps its own fraction: sampling only the right side leaves the
+/// left unsampled, and two sampled sides keep their own fractions.
+#[tokio::test]
+async fn test_sample_series_binds_per_join_alias() -> Result<()> {
+    common_telemetry::init_default_ut_logging();
+    let engine = series_sample_engine()?;
+
+    let stmt = QueryLanguageParser::parse_sql(
+        "SELECT a.v FROM metrics AS a JOIN metrics AS b SAMPLE SERIES (1/4) ON a.v = b.v",
+        &QueryContext::arc(),
+    )
+    .unwrap();
+    let plan = engine.planner().plan(&stmt, QueryContext::arc()).await?;
+    assert_eq!(
+        vec![(Some("b".to_string()), SampleMethod::series(1, 4))],
+        sampled_scans_by_alias(&plan),
+        "{plan}"
+    );
+
+    let stmt = QueryLanguageParser::parse_sql(
+        "SELECT a.v FROM metrics AS a SAMPLE SERIES (1/16) \
+         JOIN metrics AS b SAMPLE SERIES (1/4) ON a.v = b.v",
+        &QueryContext::arc(),
+    )
+    .unwrap();
+    let plan = engine.planner().plan(&stmt, QueryContext::arc()).await?;
+    let samples = sampled_scans_by_alias(&plan);
+    assert_eq!(2, samples.len(), "{plan}");
+    assert!(
+        samples.contains(&(Some("a".to_string()), SampleMethod::series(1, 16))),
+        "{samples:?}"
+    );
+    assert!(
+        samples.contains(&(Some("b".to_string()), SampleMethod::series(1, 4))),
+        "{samples:?}"
+    );
+
+    Ok(())
+}
+
+/// A CTE named like a catalog table shadows it: the clause is applied to the
+/// CTE's relation, not to the catalog table of the same name.
+#[tokio::test]
+async fn test_sample_series_respects_cte_shadowing() -> Result<()> {
+    common_telemetry::init_default_ut_logging();
+    let engine = series_sample_engine()?;
+
+    let stmt = QueryLanguageParser::parse_sql(
+        "WITH metrics AS (SELECT number AS v FROM numbers) \
+         SELECT v FROM metrics SAMPLE SERIES (1/16)",
+        &QueryContext::arc(),
+    )
+    .unwrap();
+    let error = engine
+        .planner()
+        .plan(&stmt, QueryContext::arc())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("SAMPLE SERIES is not supported on this relation"),
+        "{error}"
+    );
 
     Ok(())
 }

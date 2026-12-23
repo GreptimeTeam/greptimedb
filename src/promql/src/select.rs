@@ -63,7 +63,10 @@ pub enum SortOrder {
 ///
 /// At every point each group keeps the `k` largest (or smallest) values, NaN ranking last for
 /// both; histogram samples are ignored, as in Prometheus. Prometheus breaks ties by storage order;
-/// here ties go to the series whose label set sorts first.
+/// here ties go to the series whose label set sorts first. A single-point grid orders the result as
+/// Prometheus' instant vector is ordered: each group's kept series in one run, ranked by value,
+/// descending for `topk` and ascending for `bottomk`; the order of the groups themselves is
+/// unspecified. A grid of several points answers one series per input, in the input's order.
 pub fn topk(
     k: f64,
     top: bool,
@@ -75,7 +78,7 @@ pub fn topk(
     topk_at(|_| Ok(k), top, grouping, schema, series)
 }
 
-/// `topk`/`bottomk` with `k` evaluated independently at each grid point.
+/// `topk`/`bottomk` with `k` evaluated independently at each grid point, ordered as [`topk`] does.
 pub fn topk_at(
     k_at: impl Fn(usize) -> Result<Option<usize>>,
     top: bool,
@@ -84,7 +87,7 @@ pub fn topk_at(
     series: &[Series],
 ) -> Result<Vec<Series>> {
     single_field(schema, "topk/bottomk")?;
-    grid_points(schema, series)?;
+    let points = grid_points(schema, series)?;
     let mut order: Vec<usize> = (0..series.len()).collect();
     // Built once per series and shared by the sort and the grouping.
     let mut label_sets: Vec<Vec<(Arc<str>, Arc<str>)>> = series
@@ -93,17 +96,21 @@ pub fn topk_at(
         .collect();
     order.sort_by(|&a, &b| label_sets[a].cmp(&label_sets[b]));
     let mut groups: HashMap<GroupKey, Vec<usize>> = HashMap::new();
-    for index in order {
+    for &index in &order {
         groups
             .entry(group_key_from(&label_sets[index], grouping))
             .or_default()
             .push(index);
     }
     label_sets.clear();
+    // `order` becomes the order the result is emitted in.
+    order.clear();
 
     let mut selected: Vec<Vec<(usize, usize)>> = vec![Vec::new(); series.len()];
     let mut candidates: Vec<(usize, usize, f64)> = Vec::new();
     let mut values: Vec<f64> = Vec::new();
+    // The kept candidates of a point, in label order until they are ranked.
+    let mut kept: Vec<(usize, f64)> = Vec::new();
     for members in groups.values() {
         let mut cursors: Vec<RowCursor<'_>> = members
             .iter()
@@ -111,14 +118,12 @@ pub fn topk_at(
             .collect();
         for point in union_positions(members.iter().map(|&member| &series[member].time)) {
             candidates.clear();
+            kept.clear();
             for (slot, &member) in members.iter().enumerate() {
                 let Some(row) = series[member].time.row_of(point) else {
                     continue;
                 };
-                if let SampleRef::Float(value) = cursors[slot]
-                    .at(row)
-                    .expect("the axis and the fields are aligned")
-                {
+                if let SampleRef::Float(value) = cursors[slot].at(row) {
                     candidates.push((member, row, value));
                 }
             }
@@ -154,14 +159,26 @@ pub fn topk_at(
                     }
                 }
                 selected[member].push((point, row));
+                if points == 1 {
+                    kept.push((member, value));
+                }
+            }
+            if points == 1 {
+                // `candidates` is in label order, so a stable sort leaves tied values in that order.
+                kept.sort_by(|(_, a), (_, b)| rank(*a, *b, top));
+                order.extend(kept.iter().map(|&(member, _)| member));
             }
         }
+    }
+    if points != 1 {
+        order.extend(0..series.len());
     }
 
     let output = Arc::new(schema.clone());
     let mut builder = GridSeriesBuilder::try_new(output)?;
     let mut result = Vec::new();
-    for (index, points) in selected.into_iter().enumerate() {
+    for index in order {
+        let points = std::mem::take(&mut selected[index]);
         if points.is_empty() {
             continue;
         }
@@ -223,12 +240,7 @@ pub fn limitk(
                 let Some(row) = series[member].time.row_of(point) else {
                     continue;
                 };
-                if !matches!(
-                    cursors[slot]
-                        .at(row)
-                        .expect("the axis and the fields are aligned"),
-                    SampleRef::Missing
-                ) {
+                if !matches!(cursors[slot].at(row), SampleRef::Missing) {
                     selected[member].push((point, row));
                     taken += 1;
                 }
@@ -246,7 +258,7 @@ pub fn limitk(
         builder.begin_series();
         let mut cursor = series[index].fields.as_slice()[0].cursor();
         for &(point, row) in points {
-            let sample = cursor.at(row).expect("the axis and the fields are aligned");
+            let sample = cursor.at(row);
             builder.push_refs(point, &[sample])?;
         }
         result.extend(builder.finish(series[index].metric.clone())?);
@@ -286,11 +298,7 @@ pub fn limit_ratio(ratio: f64, schema: &SeriesSchema, series: &[Series]) -> Resu
         for (point, index) in item.time.positions() {
             row.clear();
             for cursor in &mut cursors {
-                row.push(
-                    cursor
-                        .at(index)
-                        .expect("the axis and the fields are aligned"),
-                );
+                row.push(cursor.at(index));
             }
             builder.push_refs(point, &row)?;
         }
@@ -340,7 +348,7 @@ pub fn scalar(schema: &SeriesSchema, series: &[Series]) -> Result<Series> {
     for item in series {
         let mut field = item.fields.as_slice()[0].cursor();
         for (point, row) in item.time.positions() {
-            match field.at(row).expect("the axis and the fields are aligned") {
+            match field.at(row) {
                 SampleRef::Float(value) => {
                     let count = &mut counts[point];
                     values[point] = if *count == 0 { value } else { GO_NAN };
@@ -377,10 +385,7 @@ pub fn absent(
         for (field, samples) in item.fields.iter().enumerate() {
             let mut cursor = samples.cursor();
             for (point, row) in item.time.positions() {
-                if !matches!(
-                    cursor.at(row).expect("the axis and the fields are aligned"),
-                    SampleRef::Missing
-                ) {
+                if !matches!(cursor.at(row), SampleRef::Missing) {
                     present[point * fields + field] = true;
                 }
             }
@@ -496,6 +501,7 @@ pub fn sort_instant(
             go_sort::sort_by(&mut keyed, |(a, _), (b, _)| {
                 b.is_nan() || if descending { b < a } else { b > a }
             });
+            order_equal_runs(&mut keyed);
             Ok(keyed.into_iter().map(|(_, item)| item).collect())
         }
         SortOrder::ByLabel(labels) | SortOrder::ByLabelDesc(labels) => {
@@ -523,6 +529,23 @@ pub fn sort_instant(
     }
 }
 
+/// Orders each run of equal values by the full label set: both zero signs form one run, and NaNs
+/// form one too, ordered descending by label in both sort directions. Prometheus leaves a tie to
+/// the storage order; the label order keeps the result from changing with the order its series
+/// arrived in.
+fn order_equal_runs(keyed: &mut [(f64, Series)]) {
+    for run in keyed.chunk_by_mut(|(a, _), (b, _)| (a.is_nan() && b.is_nan()) || a == b) {
+        let descending = run[0].0.is_nan();
+        run.sort_unstable_by(|(_, a), (_, b)| {
+            if descending {
+                compare_labels(&b.metric, &a.metric)
+            } else {
+                compare_labels(&a.metric, &b.metric)
+            }
+        });
+    }
+}
+
 /// `series` without its histogram samples, `None` when nothing else is left. One field, as `sort`
 /// reads.
 fn float_samples(schema: &SeriesSchema, series: Series) -> Result<Option<Series>> {
@@ -536,7 +559,7 @@ fn float_samples(schema: &SeriesSchema, series: Series) -> Result<Option<Series>
     let mut builder = GridSeriesBuilder::try_new(Arc::new(schema.clone()))?;
     let mut cursor = field.cursor();
     for (point, row) in series.time.positions() {
-        let value = match cursor.at(row).expect("the axis and the fields are aligned") {
+        let value = match cursor.at(row) {
             SampleRef::Float(value) => Some(value),
             SampleRef::Missing | SampleRef::Histogram(_) => None,
         };
@@ -654,7 +677,22 @@ fn labels_with_name(metric: &SeriesLabels) -> Vec<(Arc<str>, Arc<str>)> {
 
 /// Prometheus `labels.Compare`: label pairs in name order, then the shorter set first.
 fn compare_labels(a: &SeriesLabels, b: &SeriesLabels) -> Ordering {
-    labels_with_name(a).cmp(&labels_with_name(b))
+    labels_in_name_order(a).cmp(labels_in_name_order(b))
+}
+
+/// `SeriesLabels::tags` is sorted by name and excludes `__name__`.
+fn labels_in_name_order(metric: &SeriesLabels) -> impl Iterator<Item = (&str, &str)> {
+    let tags = metric.tags();
+    let at = tags.partition_point(|tag| tag.name.as_ref() < "__name__");
+    tags[..at]
+        .iter()
+        .map(|tag| (tag.name.as_ref(), tag.value.as_ref()))
+        .chain(metric.name().map(|name| ("__name__", name)))
+        .chain(
+            tags[at..]
+                .iter()
+                .map(|tag| (tag.name.as_ref(), tag.value.as_ref())),
+        )
 }
 
 /// `github.com/facette/natsort.Compare`, which `sort_by_label` uses: digit runs compare as
@@ -754,7 +792,7 @@ fn into_value(sample: SampleRef<'_>) -> Result<Option<f64>> {
 
 /// The value a forward cursor reads at compact `row`; the rows asked for only increase.
 fn cursor_value(cursor: &mut RowCursor<'_>, row: usize) -> Result<Option<f64>> {
-    into_value(cursor.at(row).expect("the axis and the fields are aligned"))
+    into_value(cursor.at(row))
 }
 
 /// Per-thread counts of label lists built and candidates compared, so tests can bound `topk`'s work.

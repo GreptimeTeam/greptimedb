@@ -26,14 +26,13 @@ use tests_integration::test_util::{
 
 fn config() -> MitoConfig {
     MitoConfig {
-        experimental_enable_series_index: true,
         experimental_series_index_maintenance_interval: Duration::from_secs(3600),
         ..Default::default()
     }
 }
 
 async fn exercise_admin(frontend: &Arc<Instance>) {
-    execute_sql(
+    tests_integration::test_util::create_legacy_narthex_table(
         frontend,
         r#"
         CREATE TABLE series_physical (ts TIMESTAMP TIME INDEX, host STRING PRIMARY KEY, val DOUBLE)
@@ -45,6 +44,7 @@ async fn exercise_admin(frontend: &Arc<Instance>) {
             'compaction.twcs.inactive_window.trigger_file_num' = '100'
         )
     "#,
+        session::context::QueryContext::arc(),
     )
     .await;
     execute_sql(
@@ -55,7 +55,6 @@ async fn exercise_admin(frontend: &Arc<Instance>) {
     "#,
     )
     .await;
-    // The default build threshold is four SSTs per window.
     for timestamp in [1000, 2000, 3000, 4000] {
         execute_sql(
             frontend,
@@ -66,6 +65,14 @@ async fn exercise_admin(frontend: &Arc<Instance>) {
         .await;
         execute_sql(frontend, "ADMIN FLUSH_TABLE('series_physical')").await;
     }
+    let error = try_execute_sql(
+        frontend,
+        "ALTER TABLE series_physical SPLIT PARTITION (host < 'm') INTO (host < 'b', host >= 'b' AND host < 'm')",
+    )
+    .await
+    .unwrap_err();
+    let root = common_error::root_source(&error).unwrap_or(&error);
+    assert!(root.to_string().contains("Narthex requires"), "{root}");
     for _ in 0..2 {
         let output = execute_sql(frontend, "ADMIN BUILD_SERIES_INDEX('series_physical')").await;
         assert!(output.data.pretty_print().await.contains("| 0"));

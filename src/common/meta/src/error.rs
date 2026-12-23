@@ -282,14 +282,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("Failed to decode protobuf"))]
-    DecodeProto {
-        #[snafu(implicit)]
-        location: Location,
-        #[snafu(source)]
-        error: prost::DecodeError,
-    },
-
     #[snafu(display("Failed to decode packed file references"))]
     DecodePackedFileRefs {
         #[snafu(implicit)]
@@ -407,6 +399,15 @@ pub enum Error {
 
     #[snafu(display("Metasrv election has no leader at this moment"))]
     ElectionNoLeader {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("Candidate discovery failed to list object store prefix {path}"))]
+    ElectionCandidateStorage {
+        path: String,
+        #[snafu(source)]
+        error: object_store::Error,
         #[snafu(implicit)]
         location: Location,
     },
@@ -896,14 +897,6 @@ pub enum Error {
         location: Location,
     },
 
-    #[cfg(feature = "pg_kvbackend")]
-    #[snafu(display("Invalid TLS configuration: {}", reason))]
-    InvalidTlsConfig {
-        reason: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[cfg(feature = "mysql_kvbackend")]
     #[snafu(display("Failed to execute via MySql, sql: {}", sql))]
     MySqlExecution {
@@ -1376,7 +1369,8 @@ impl ErrorExt for Error {
             }
             AuthorityReadHead { source, .. } => source.status_code(),
             AuthorityCapability { .. } | AuthorityProbe { .. } => StatusCode::Unsupported,
-            AuthorityMissing { .. }
+            ElectionCandidateStorage { .. }
+            | AuthorityMissing { .. }
             | AuthorityMetadata { .. }
             | AuthorityStorage { .. }
             | AuthorityOpen { .. }
@@ -1414,7 +1408,6 @@ impl ErrorExt for Error {
             | DecodeJson { .. }
             | PayloadNotExist { .. }
             | ConvertRawKey { .. }
-            | DecodeProto { .. }
             | DecodePackedFileRefs { .. }
             | InvalidPackedFileRefs { .. }
             | BuildTableMeta { .. }
@@ -1442,8 +1435,9 @@ impl ErrorExt for Error {
 
             SchemaAlreadyExists { .. } => StatusCode::DatabaseAlreadyExists,
 
-            ProcedureNotFound { .. }
-            | InvalidViewInfo { .. }
+            ProcedureNotFound { .. } => StatusCode::ResourceNotFound,
+
+            InvalidViewInfo { .. }
             | InvalidFlowOption { .. }
             | PrimaryKeyNotFound { .. }
             | EmptyKey { .. }
@@ -1519,8 +1513,7 @@ impl ErrorExt for Error {
             | GetPostgresConnection { .. }
             | GetPostgresClient { .. }
             | PostgresTransaction { .. }
-            | PostgresTlsConfig { .. }
-            | InvalidTlsConfig { .. } => StatusCode::Internal,
+            | PostgresTlsConfig { .. } => StatusCode::Internal,
             #[cfg(feature = "mysql_kvbackend")]
             MySqlExecution { .. }
             | CreateMySqlPool { .. }
@@ -1555,9 +1548,9 @@ impl ErrorExt for Error {
             ConnectEtcd { error, .. } | EtcdFailed { error, .. } | EtcdTxnFailed { error, .. } => {
                 retry_hint_from_etcd_error(error)
             }
-            WriteObject { error, .. } | ReadObject { error, .. } => {
-                retry_hint_from_opendal_error(error)
-            }
+            WriteObject { error, .. }
+            | ReadObject { error, .. }
+            | ElectionCandidateStorage { error, .. } => retry_hint_from_opendal_error(error),
             BuildKafkaClient { error, .. }
             | BuildKafkaCtrlClient { error, .. }
             | KafkaPartitionClient { error, .. }

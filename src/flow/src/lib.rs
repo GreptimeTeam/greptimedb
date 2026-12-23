@@ -26,18 +26,17 @@ pub(crate) mod batching_mode;
 mod df_optimizer;
 pub(crate) mod engine;
 pub mod error;
-mod expr;
+pub mod flow_admin;
 pub mod heartbeat;
 mod metrics;
-mod repr;
 mod server;
 mod utils;
 
 #[cfg(test)]
 mod test_utils;
 
-pub use adapter::flownode_impl::FlowDualEngineRef;
-pub use adapter::{FlowConfig, FlowStreamingEngineRef, StreamingEngine};
+pub use adapter::FlowConfig;
+pub use adapter::flownode_impl::FlownodeEngineRef;
 pub use batching_mode::BatchingModeOptions;
 pub use batching_mode::batching_execution::{BatchingExecution, BatchingExecutionFactory};
 pub use batching_mode::frontend_client::{
@@ -54,6 +53,9 @@ pub use batching_mode::utils::{
 };
 pub(crate) use engine::{CreateFlowArgs, FlowId, TableName};
 pub use error::{Error, Result};
+pub use flow_admin::{
+    AdminArg, FlowAdminHandler, FlowAdminRegistry, FlowAdminRegistryRef, FlowAdminRequest,
+};
 pub use server::{FlownodeBuilder, FlownodeInstance, FlownodeServer, FlownodeServiceBuilder};
 
 pub use crate::adapter::FlownodeOptions;

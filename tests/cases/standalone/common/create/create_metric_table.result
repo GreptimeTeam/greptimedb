@@ -13,12 +13,14 @@ SHOW TABLES;
 
 DESC TABLE phy;
 
-+--------+----------------------+-----+------+---------+---------------+
-| Column | Type                 | Key | Null | Default | Semantic Type |
-+--------+----------------------+-----+------+---------+---------------+
-| ts     | TimestampMillisecond | PRI | NO   |         | TIMESTAMP     |
-| val    | Float64              |     | YES  |         | FIELD         |
-+--------+----------------------+-----+------+---------+---------------+
++------------+----------------------+-----+------+---------+---------------+
+| Column     | Type                 | Key | Null | Default | Semantic Type |
++------------+----------------------+-----+------+---------+---------------+
+| ts         | TimestampMillisecond | PRI | NO   |         | TIMESTAMP     |
+| val        | Float64              |     | YES  |         | FIELD         |
+| __table_id | UInt32               | PRI | NO   |         | TAG           |
+| __tsid     | UInt64               | PRI | NO   |         | TAG           |
++------------+----------------------+-----+------+---------+---------------+
 
 -- create table with duplicate column def
 CREATE TABLE t1(ts timestamp time index, val double, host text, host string) engine=metric with ("on_physical_table" = "phy");
@@ -36,12 +38,12 @@ Affected Rows: 0
 -- create logical table with different data type on field column
 CREATE TABLE t3 (ts timestamp time index, val string, host string, primary key (host)) engine=metric with ("on_physical_table" = "phy");
 
-Error: 1004(InvalidArguments), Column type mismatch. Expect Float64(Float64Type), got String(StringType { size_type: Utf8 })
+Error: 1011(SchemaTypeMismatch), Column 'val' type mismatch: expected Float64(Float64Type), got String(StringType { size_type: Utf8 })
 
 -- create logical table with different data type on tag column
 CREATE TABLE t4 (ts timestamp time index, val double, host double, primary key (host)) engine=metric with ("on_physical_table" = "phy");
 
-Error: 1004(InvalidArguments), Column type mismatch. Expect String(StringType { size_type: Utf8 }), got Float64(Float64Type)
+Error: 1011(SchemaTypeMismatch), Column 'host' type mismatch: expected String(StringType { size_type: Utf8 }), got Float64(Float64Type)
 
 -- create logical table with different column name on field column
 CREATE TABLE t5 (ts timestamp time index, valval double, host string primary key) engine = metric with ("on_physical_table" = "phy");
@@ -155,14 +157,16 @@ Affected Rows: 0
 
 DESC TABLE phy2;
 
-+--------+----------------------+-----+------+---------+---------------+
-| Column | Type                 | Key | Null | Default | Semantic Type |
-+--------+----------------------+-----+------+---------+---------------+
-| ts     | TimestampMillisecond | PRI | NO   |         | TIMESTAMP     |
-| val    | Float64              |     | YES  |         | FIELD         |
-| abc    | String               | PRI | YES  |         | TAG           |
-| def    | String               | PRI | YES  |         | TAG           |
-+--------+----------------------+-----+------+---------+---------------+
++------------+----------------------+-----+------+---------+---------------+
+| Column     | Type                 | Key | Null | Default | Semantic Type |
++------------+----------------------+-----+------+---------+---------------+
+| ts         | TimestampMillisecond | PRI | NO   |         | TIMESTAMP     |
+| val        | Float64              |     | YES  |         | FIELD         |
+| abc        | String               | PRI | YES  |         | TAG           |
+| def        | String               | PRI | YES  |         | TAG           |
+| __table_id | UInt32               | PRI | NO   |         | TAG           |
+| __tsid     | UInt64               | PRI | NO   |         | TAG           |
++------------+----------------------+-----+------+---------+---------------+
 
 DROP TABLE phy2;
 
@@ -188,6 +192,8 @@ DESC TABLE `auT`;
 | REPREHenDERIt | Float64              |     | YES  | 0.70978713 | FIELD         |
 | cOMmodi       | String               | PRI | YES  |            | TAG           |
 | PERfERENdIS   | String               | PRI | YES  |            | TAG           |
+| __table_id    | UInt32               | PRI | NO   |            | TAG           |
+| __tsid        | UInt64               | PRI | NO   |            | TAG           |
 +---------------+----------------------+-----+------+------------+---------------+
 
 DROP TABLE `auT`;

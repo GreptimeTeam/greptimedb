@@ -20,7 +20,9 @@ use std::sync::atomic::{AtomicI64, AtomicU64};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
-use api::v1::WalEntry;
+use api::helper::{ColumnDataTypeWrapper, pb_value_to_value_ref};
+use api::v1::value::ValueData;
+use api::v1::{Rows, WalEntry};
 use arrow_schema::extension::ExtensionType;
 use common_telemetry::{debug, error, info, warn};
 use common_wal::options::WalOptions;
@@ -30,12 +32,13 @@ use futures::future::BoxFuture;
 use log_store::kafka::log_store::KafkaLogStore;
 use log_store::noop::log_store::NoopLogStore;
 use log_store::raft_engine::log_store::RaftEngineLogStore;
+use mito_codec::key_values::decoded_columns;
 use object_store::ObjectStore;
 use object_store::manager::ObjectStoreManagerRef;
 use object_store::util::{is_object_storage, normalize_dir};
 use parquet::file::metadata::PageIndexPolicy;
 use snafu::{OptionExt, ResultExt, ensure};
-use store_api::codec::PrimaryKeyEncoding;
+use store_api::codec::{PrimaryKeyEncoding, infer_primary_key_encoding_from_hint};
 use store_api::logstore::LogStore;
 use store_api::logstore::provider::Provider;
 use store_api::metadata::{
@@ -46,15 +49,16 @@ use store_api::region_request::{PathType, RegionRequirements};
 use store_api::storage::{ColumnId, RegionId};
 use tokio::sync::Semaphore;
 
-use crate::access_layer::{AccessLayer, AccessLayerRef};
+use crate::access_layer::AccessLayer;
 use crate::cache::file_cache::{FileCache, FileType, IndexKey};
 use crate::cache::{CacheManagerRef, SstMetaPreparation, prepare_sst_meta};
 use crate::config::MitoConfig;
 use crate::engine::region_hook::RegionHookRef;
 use crate::error;
 use crate::error::{
-    DataTypeMismatchSnafu, EmptyRegionDirSnafu, InvalidMetadataSnafu, InvalidRegionOptionsSnafu,
-    ObjectStoreNotFoundSnafu, RegionCorruptedSnafu, Result, StaleLogEntrySnafu,
+    ConvertColumnDataTypeSnafu, DataTypeMismatchSnafu, EmptyRegionDirSnafu, InvalidMetadataSnafu,
+    InvalidRegionOptionsSnafu, ObjectStoreNotFoundSnafu, RegionCorruptedSnafu, Result,
+    StaleLogEntrySnafu,
 };
 use crate::lease::NodeLease;
 use crate::manifest::action::{RegionManifest, cap_wal_release};
@@ -62,21 +66,19 @@ use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::memtable::bulk::part::BulkPart;
 use crate::memtable::time_partition::TimePartitions;
 use crate::memtable::{MemtableBuilderProvider, ensure_json2_uses_flat_format};
-use crate::metrics::{
-    CACHE_FILL_DOWNLOADED_FILES, CACHE_FILL_PENDING_FILES, WRITE_CACHE_INFLIGHT_DOWNLOAD,
-};
+use crate::metrics::{CACHE_FILL_DOWNLOADED_FILES, CACHE_FILL_PENDING_FILES};
 use crate::region::options::RegionOptions;
 use crate::region::version::{Version, VersionBuilder, VersionControl, VersionControlRef};
 use crate::region::{
     ManifestContext, ManifestStats, MitoRegion, MitoRegionRef, RegionLeaderState, RegionRoleState,
-    RegionStats,
+    RegionStats, StorageStatsSnapshot,
 };
 use crate::region_write_ctx::{RegionWriteCtx, WriteSource};
 use crate::request::OptionOutputTx;
 use crate::schedule::scheduler::SchedulerRef;
 use crate::sst::FormatType;
-use crate::sst::file::FileHandle;
-use crate::sst::file_purger::{FilePurgerRef, create_file_purger};
+use crate::sst::file::{FileFormat, FileHandle};
+use crate::sst::file_purger::create_file_purger;
 use crate::sst::file_ref::FileReferenceManagerRef;
 use crate::sst::index::IndexBuildType;
 use crate::sst::index::handler::PlanContext;
@@ -86,11 +88,10 @@ use crate::sst::index::registry::IndexRegistryRef;
 use crate::sst::location::{self, region_dir_from_table_dir};
 use crate::sst::parquet::metadata::{MetadataLoader, extract_primary_key_range};
 use crate::sst::parquet::reader::MetadataCacheMetrics;
+use crate::sst::version::SstStatistics;
 use crate::time_provider::TimeProviderRef;
 use crate::wal::entry_reader::WalEntryReader;
 use crate::wal::{EntryId, Wal};
-
-use crate::worker::WorkerListener;
 
 const PARQUET_META_PRELOAD_CONCURRENCY: usize = 8;
 
@@ -164,6 +165,7 @@ pub(crate) struct RegionOpener {
     options: Option<RegionOptions>,
     cache_manager: Option<CacheManagerRef>,
     skip_wal_replay: bool,
+    defer_cache_preload: bool,
     node_lease: Arc<NodeLease>,
     puffin_manager_factory: PuffinManagerFactory,
     intermediate_manager: IntermediateManager,
@@ -206,6 +208,7 @@ impl RegionOpener {
             options: None,
             cache_manager: None,
             skip_wal_replay: false,
+            defer_cache_preload: false,
             node_lease,
             puffin_manager_factory,
             intermediate_manager,
@@ -321,6 +324,13 @@ impl RegionOpener {
     /// Sets the `skip_wal_replay`.
     pub(crate) fn skip_wal_replay(mut self, skip: bool) -> Self {
         self.skip_wal_replay = skip;
+        self
+    }
+
+    /// Sets whether an opened region leaves its cache preloads to the caller, which starts them
+    /// with [maybe_preload_caches] once it decides to keep the region.
+    pub(crate) fn defer_cache_preload(mut self, defer: bool) -> Self {
+        self.defer_cache_preload = defer;
         self
     }
 
@@ -450,16 +460,13 @@ impl RegionOpener {
             .flushed_entry_id(flushed_entry_id)
             .build();
         let version_control = Arc::new(VersionControl::new(version));
-        let access_layer = Arc::new(
-            AccessLayer::new(
-                self.table_dir.clone(),
-                self.path_type,
-                object_store,
-                self.puffin_manager_factory,
-                self.intermediate_manager,
-            )
-            .with_file_protection(self.hook.clone()),
-        );
+        let access_layer = Arc::new(AccessLayer::new(
+            self.table_dir.clone(),
+            self.path_type,
+            object_store,
+            self.puffin_manager_factory,
+            self.intermediate_manager,
+        ));
         let now = self.time_provider.current_time_millis();
 
         Ok(Arc::new(MitoRegion {
@@ -487,6 +494,7 @@ impl RegionOpener {
             last_schedule_compaction_millis: AtomicI64::new(now),
             time_provider: self.time_provider.clone(),
             topic_latest_entry_id: AtomicU64::new(flushed_entry_id),
+            storage_stats: Default::default(),
             region_stats: RegionStats::new(),
             stats: self.stats,
         }))
@@ -593,16 +601,13 @@ impl RegionOpener {
             region_id, self.table_dir, self.options
         );
 
-        let access_layer = Arc::new(
-            AccessLayer::new(
-                self.table_dir.clone(),
-                self.path_type,
-                object_store,
-                self.puffin_manager_factory.clone(),
-                self.intermediate_manager.clone(),
-            )
-            .with_file_protection(self.hook.clone()),
-        );
+        let access_layer = Arc::new(AccessLayer::new(
+            self.table_dir.clone(),
+            self.path_type,
+            object_store,
+            self.puffin_manager_factory.clone(),
+            self.intermediate_manager.clone(),
+        ));
         let file_purger = create_file_purger(
             config.gc.enable,
             self.path_type,
@@ -626,14 +631,26 @@ impl RegionOpener {
             TimePartitions::new(metadata.clone(), memtable_builder.clone(), 0, part_duration);
 
         // Updates region options by manifest before creating version.
-        let version_builder = version_builder_from_manifest(
-            &manifest,
-            metadata,
-            file_purger.clone(),
-            mutable,
-            region_options,
-        );
-        let version = version_builder.build();
+        let mut sst_stats = SstStatistics::default();
+        let version =
+            version_builder_from_manifest_fields(&manifest, metadata, mutable, region_options)
+                .add_series_indexes(
+                    file_purger.clone(),
+                    manifest
+                        .series_indexes
+                        .values()
+                        .cloned()
+                        .inspect(|meta| sst_stats.add_series_index(region_id, meta)),
+                )
+                .add_files(
+                    file_purger.clone(),
+                    manifest
+                        .files
+                        .values()
+                        .cloned()
+                        .inspect(|meta| sst_stats.add_file(region_id, meta)),
+                )
+                .build();
         let flushed_entry_id = version.flushed_entry_id;
         let version_control = Arc::new(VersionControl::new(version));
 
@@ -727,14 +744,17 @@ impl RegionOpener {
             last_schedule_compaction_millis: AtomicI64::new(now),
             time_provider: self.time_provider.clone(),
             topic_latest_entry_id: AtomicU64::new(topic_latest_entry_id),
+            storage_stats: StorageStatsSnapshot::new(&version_control.current().version, sst_stats)
+                .into(),
             region_stats: RegionStats::new(),
             stats: self.stats.clone(),
         };
 
         let region = Arc::new(region);
 
-        maybe_load_cache(&region, config, &self.cache_manager);
-        maybe_preload_sst_meta_cache(&region, config, &self.cache_manager);
+        if !self.defer_cache_preload {
+            maybe_preload_caches(&region, config, &self.cache_manager);
+        }
 
         Ok(Some(region))
     }
@@ -806,25 +826,18 @@ fn supports_open_region_object_storage_requirement(object_store: &ObjectStore) -
         || object_store.info().scheme() == object_store::services::FS_SCHEME
 }
 
-/// Creates a version builder from a region manifest.
-pub(crate) fn version_builder_from_manifest(
+/// Restores the version fields other than files and series indexes.
+pub(crate) fn version_builder_from_manifest_fields(
     manifest: &RegionManifest,
     metadata: RegionMetadataRef,
-    file_purger: FilePurgerRef,
     mutable: TimePartitions,
     region_options: RegionOptions,
 ) -> VersionBuilder {
     VersionBuilder::new(metadata, mutable)
-        .add_series_indexes(
-            file_purger.clone(),
-            manifest.series_indexes.values().cloned(),
-        )
-        .add_files(file_purger, manifest.files.values().cloned())
         .flushed_entry_id(manifest.flushed_entry_id)
         .flushed_sequence(manifest.flushed_sequence)
         .truncated_entry_id(manifest.truncated_entry_id)
         .compaction_time_window(manifest.compaction_time_window)
-        .series_window_seconds(manifest.series_window_seconds)
         .options(region_options)
         .pending_tails(manifest.pending_tails.clone())
 }
@@ -1075,7 +1088,12 @@ pub(crate) async fn replay_entry(
         None,
         WriteSource::WalReplay,
     );
-    for mutation in entry.mutations {
+    let region_metadata = region_write_ctx.version().metadata.clone();
+    for mut mutation in entry.mutations {
+        if let Some(rows) = &mut mutation.rows {
+            let encoding = infer_primary_key_encoding_from_hint(mutation.write_hint.as_ref());
+            normalize_replayed_rows(region_id, &region_metadata, rows, encoding)?;
+        }
         rows_replayed += mutation
             .rows
             .as_ref()
@@ -1092,7 +1110,6 @@ pub(crate) async fn replay_entry(
         );
     }
 
-    let region_metadata = region_write_ctx.version().metadata.clone();
     for bulk_entry in entry.bulk_entries {
         let mut part = BulkPart::try_from(bulk_entry)?;
         // The entry may miss columns added by a concurrent alter if it was
@@ -1127,63 +1144,72 @@ pub(crate) async fn replay_entry(
     Ok(rows_replayed)
 }
 
+/// Gives each column of a replayed mutation that `KeyValues` decodes the protobuf type of the
+/// region column it is read as; the WAL column type is never converted. Columns that `KeyValues`
+/// doesn't decode are left as they are. A list or struct value that can't be decoded with the
+/// region type fails the replay with an error.
+fn normalize_replayed_rows(
+    region_id: RegionId,
+    metadata: &RegionMetadata,
+    rows: &mut Rows,
+    primary_key_encoding: PrimaryKeyEncoding,
+) -> Result<()> {
+    let region_columns: Vec<_> = decoded_columns(metadata, rows, primary_key_encoding)
+        .into_iter()
+        .filter_map(|(index, region_column)| Some((index, region_column?)))
+        .collect();
+    for &(index, region_column) in &region_columns {
+        let region_type = &region_column.column_schema.data_type;
+        let (datatype, datatype_extension) = ColumnDataTypeWrapper::try_from(region_type.clone())
+            .with_context(|_| ConvertColumnDataTypeSnafu {
+                reason: format!(
+                    "no protobuf type for column {} ({region_type:?})",
+                    region_column.column_schema.name
+                ),
+            })?
+            .into_parts();
+        let column = &mut rows.schema[index];
+        column.datatype = datatype as i32;
+        column.datatype_extension = datatype_extension;
+    }
+
+    for row in &rows.rows {
+        for &(index, _) in &region_columns {
+            let value = &row.values[index];
+            if !matches!(
+                value.value_data,
+                Some(ValueData::ListValue(_) | ValueData::StructValue(_))
+            ) {
+                continue;
+            }
+            let column = &rows.schema[index];
+            pb_value_to_value_ref(value, column.datatype_extension.as_ref()).map_err(|err| {
+                RegionCorruptedSnafu {
+                    region_id,
+                    reason: format!("invalid value in WAL column {}: {err}", column.column_name),
+                }
+                .build()
+            })?;
+        }
+    }
+    Ok(())
+}
+
 /// A task to load and fill the region file cache.
 pub(crate) enum RegionLoadCacheTask {
     Open(MitoRegionRef),
-    NarthexEdit {
-        permit: tokio::sync::OwnedSemaphorePermit,
-        layer: AccessLayerRef,
-        files: Vec<FileHandle>,
-        listener: WorkerListener,
-    },
+    /// A test-only barrier that completes after every earlier queued task ran.
+    #[cfg(test)]
+    Barrier(tokio::sync::oneshot::Sender<()>),
 }
 
 impl RegionLoadCacheTask {
     pub(crate) async fn fill_cache(self, file_cache: &FileCache) {
         match self {
             Self::Open(region) => Self::fill_region_indexes(&region, file_cache).await,
-            Self::NarthexEdit {
-                permit: _permit,
-                layer,
-                files,
-                listener,
-            } => {
-                for handle in files {
-                    let file = handle.meta_ref();
-                    let inventory =
-                        IndexKey::narthex_objects(file, &layer.build_region_dir(file.region_id));
-                    WRITE_CACHE_INFLIGHT_DOWNLOAD.inc();
-                    let mut downloaded = false;
-                    for (key, object) in &inventory {
-                        if !file_cache.can_retain(*key, object.file_size) {
-                            continue;
-                        }
-                        match file_cache
-                            .download_if_absent(
-                                *key,
-                                &object.path,
-                                layer.object_store(),
-                                object.file_size,
-                            )
-                            .await
-                        {
-                            Ok(new) => downloaded |= new,
-                            Err(error) => {
-                                warn!(error; "Failed to preload Narthex object {}", object.path);
-                                downloaded = false;
-                                break;
-                            }
-                        }
-                    }
-                    WRITE_CACHE_INFLIGHT_DOWNLOAD.dec();
-                    if downloaded
-                        && inventory
-                            .iter()
-                            .all(|(key, _)| file_cache.contains_key(key))
-                    {
-                        listener.on_file_cache_filled(file.file_id);
-                    }
-                }
+            #[cfg(test)]
+            Self::Barrier(done) => {
+                let _ = done.send(());
             }
         }
     }
@@ -1232,15 +1258,15 @@ impl RegionLoadCacheTask {
             for handle in version.ssts.series_indexes().values() {
                 let meta = handle.meta_ref();
                 let dir = region.access_layer.build_region_dir(meta.region_id);
-                for (key, object) in IndexKey::narthex_objects(meta, &dir) {
+                for (key, path, size) in IndexKey::narthex_objects(meta, &dir) {
                     if file_cache.contains_key(&key) {
                         files_already_cached += 1;
                     } else {
                         files_to_download.push((
                             key,
-                            object.file_size,
+                            size,
                             meta.time_range.1,
-                            object.path,
+                            path,
                             Some(handle.clone()),
                         ));
                     }
@@ -1267,46 +1293,44 @@ impl RegionLoadCacheTask {
 
         let mut remaining = files_to_download.into_iter();
         while let Some((index_key, file_size, _max_timestamp, path, _pin)) = remaining.next() {
-            let current_size = file_cache.puffin_cache_size();
-            let capacity = file_cache.puffin_cache_capacity();
             let region_state = region.state();
             if !can_load_cache(region_state) {
                 info!(
-                    "Stopping index cache by state: {:?}, region: {}, current_size: {}, capacity: {}",
-                    region_state, region_id, current_size, capacity
+                    "Stopping index cache preload by state: {:?}, region: {}",
+                    region_state, region_id
                 );
                 CACHE_FILL_PENDING_FILES.sub((remaining.len() + 1) as i64);
                 break;
             }
 
             // Checks if adding this file would exceed capacity
-            if file_size > capacity.saturating_sub(current_size) {
+            if !file_cache.can_preload(index_key, file_size) {
                 files_skipped_for_capacity += 1;
                 CACHE_FILL_PENDING_FILES.dec();
                 continue;
             }
 
             match file_cache
-                .download(index_key, &path, object_store, file_size)
+                .download_preload(index_key, &path, object_store, file_size, None)
                 .await
             {
-                Ok(_) => {
+                Ok(true) => {
                     debug!(
                         "Downloaded index file to write cache, region: {}, file_id: {}",
                         region_id, index_key.file_id
                     );
                     files_downloaded += 1;
                     CACHE_FILL_DOWNLOADED_FILES.inc_by(1);
-                    CACHE_FILL_PENDING_FILES.dec();
                 }
+                Ok(false) => {}
                 Err(e) => {
                     warn!(
                         e; "Failed to download index file to write cache, region: {}, file_id: {}",
                         region_id, index_key.file_id
                     );
-                    CACHE_FILL_PENDING_FILES.dec();
                 }
             }
+            CACHE_FILL_PENDING_FILES.dec();
         }
 
         info!(
@@ -1318,6 +1342,17 @@ impl RegionLoadCacheTask {
             files_skipped_for_capacity
         );
     }
+}
+
+/// Preloads the index and SST metadata caches of an opened region in the background, as
+/// configured.
+pub(crate) fn maybe_preload_caches(
+    region: &MitoRegionRef,
+    config: &MitoConfig,
+    cache_manager: &Option<CacheManagerRef>,
+) {
+    maybe_load_cache(region, config, cache_manager);
+    maybe_preload_sst_meta_cache(region, config, cache_manager);
 }
 
 /// Loads all index (Puffin) files from the version into the write cache.
@@ -1342,28 +1377,36 @@ fn maybe_load_cache(
     write_cache.load_region_cache(task);
 }
 
-/// Uses only a resident manifest or a local region backend during startup.
+/// Loads descriptors from resident objects or a local region backend during startup.
 async fn preload_narthex_descriptor(
     manager: &CacheManagerRef,
     file: FileHandle,
     region_dir: &str,
     local_store: Option<&object_store::ObjectStore>,
 ) -> Result<bool> {
-    let id = file.file_id();
     let Some(context) = crate::cache::columnar::MetadataCache::preload(manager) else {
         return Ok(false);
     };
-    let series = file.meta_ref().series_window().is_some();
+    let series = matches!(&file.meta_ref().format, FileFormat::NarthexSeriesIndex(_));
     let source = if let Some(store) = local_store {
         store.clone()
     } else if let Some(write) = manager.write_cache() {
         let disk = write.file_cache();
-        let kind = if series {
-            FileType::Series(None)
-        } else {
-            FileType::Samples(None)
+        let id = file.file_id();
+        let is_resident =
+            |kind| disk.contains_key(&IndexKey::new(id.region_id(), id.file_id(), kind));
+        let resident = match &file.meta_ref().format {
+            FileFormat::NarthexSamples(meta) => {
+                (0..meta.parts.len()).all(|part| is_resident(FileType::Samples(part as u32)))
+            }
+            FileFormat::NarthexSeriesIndex(meta) => meta
+                .parts
+                .len()
+                .checked_sub(1)
+                .is_some_and(|part| is_resident(FileType::Series(part as u32))),
+            FileFormat::Parquet => false,
         };
-        if !disk.contains_key(&IndexKey::new(id.region_id(), id.file_id(), kind)) {
+        if !resident {
             return Ok(false);
         }
         disk.local_store()
@@ -1644,7 +1687,6 @@ fn can_load_cache(state: RegionRoleState) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Arc;
     use store_api::codec::PrimaryKeyEncoding;
 
@@ -1694,7 +1736,7 @@ mod tests {
     fn build_test_manifest(sst_format: FormatType) -> RegionManifest {
         RegionManifest {
             metadata: Arc::new(sst_region_metadata()),
-            files: HashMap::new(),
+            files: Default::default(),
             removed_files: RemovedFilesRecord::default(),
             flushed_entry_id: 0,
             flushed_sequence: 0,
@@ -1706,7 +1748,6 @@ mod tests {
             append_mode: None,
             pending_tails: Default::default(),
             series_indexes: Default::default(),
-            series_window_seconds: None,
             handoff_floors: Default::default(),
         }
     }
@@ -1919,6 +1960,7 @@ mod tests {
     #[rstest::rstest]
     #[case::known_size(7, true)]
     #[case::unknown_size(0, false)]
+    #[case::exceeds_budget(1024 * 1024, false)]
     #[tokio::test]
     async fn test_preload_column_only_index(
         #[case] index_file_size: u64,
@@ -1977,7 +2019,7 @@ mod tests {
             .unwrap();
         region.version_control.apply_edit(
             Some(RegionEdit {
-                files_to_add: vec![meta],
+                files_to_add: vec![meta.into()],
                 ..Default::default()
             }),
             &[],

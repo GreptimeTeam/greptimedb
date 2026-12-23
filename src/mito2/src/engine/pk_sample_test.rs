@@ -44,6 +44,7 @@ use crate::metrics::PK_SAMPLE_STATS;
 use crate::read::scan_region::Scanner;
 use crate::sst::file::FileMeta;
 use crate::sst::parquet::WriteOptions;
+use crate::sst::parquet::metadata::extract_primary_key_range;
 use crate::sst::{FlatSchemaOptions, FormatType, to_flat_sst_arrow_schema};
 use crate::test_util::sst_util::new_flat_source_from_record_batches;
 use crate::test_util::{CreateRequestBuilder, TestEnv, flush_region, put_rows, rows_schema};
@@ -791,24 +792,20 @@ async fn create_empty_region(
     schema
 }
 
-/// Writes one SST holding `keys` at `ts` into `region_id` and publishes it **without
-/// encoded-key statistics**.
-///
-/// The SST data is written by the production writer, so the rows are readable and
-/// their row groups carry column statistics; only the manifest entry leaves
-/// `primary_key_min`/`primary_key_max` unset, which is what a file whose key range
-/// was never recorded (a legacy or externally written SST) looks like. The write
-/// path itself is untouched: this test composes a manifest entry, it does not change
-/// how mito2 records statistics.
-async fn publish_file_without_key_stats(
+/// Writes `keys` at `ts` into `region_id` as a flat SST and publishes its manifest
+/// entry, optionally keeping encoded-key statistics and overriding the recorded row
+/// count.
+async fn publish_manual_file(
     engine: &MitoEngine,
     region_id: RegionId,
     keys: std::ops::Range<usize>,
     ts: u64,
-) {
+    with_key_stats: bool,
+    num_rows: Option<u64>,
+) -> FileMeta {
     let region = engine.get_region(region_id).unwrap();
     let metadata = region.version().metadata.clone();
-    let num_rows = keys.len();
+    let num_keys = keys.len();
     let ts = ts as i64;
 
     // The rows as a writer receives them, in the region's own schema.
@@ -817,7 +814,7 @@ async fn publish_file_without_key_stats(
     )) as ArrayRef;
     let field = Arc::new(Float64Array::from_iter_values(keys.map(|i| i as f64))) as ArrayRef;
     let timestamps = Arc::new(TimestampMillisecondArray::from_iter_values(
-        std::iter::repeat_n(ts, num_rows),
+        std::iter::repeat_n(ts, num_keys),
     )) as ArrayRef;
     let rows = DfRecordBatch::try_new(
         Arc::new(Schema::new(vec![
@@ -862,7 +859,7 @@ async fn publish_file_without_key_stats(
             SstWriteRequest {
                 index_build_inputs: None,
                 op_type: OperationType::Flush,
-                metadata,
+                metadata: metadata.clone(),
                 source: new_flat_source_from_record_batches(vec![part.batch]),
                 cache_manager: Default::default(),
                 max_sequence: Some(1),
@@ -882,6 +879,17 @@ async fn publish_file_without_key_stats(
         .unwrap()
         .remove(0);
 
+    let key_range = if with_key_stats {
+        extract_primary_key_range(
+            info.file_metadata
+                .as_ref()
+                .expect("the writer must return parquet metadata"),
+            &metadata,
+        )
+    } else {
+        None
+    };
+
     let file = FileMeta {
         region_id,
         file_id: info.file_id,
@@ -890,12 +898,42 @@ async fn publish_file_without_key_stats(
         file_size: info.file_size,
         max_row_group_uncompressed_size: info.max_row_group_uncompressed_size,
         max_row_group_decoded_size: info.max_row_group_decoded_size,
-        num_rows: info.num_rows as u64,
+        num_rows: num_rows.unwrap_or(info.num_rows as u64),
         num_row_groups: info.num_row_groups,
         num_series: info.num_series,
-        // `primary_key_min`/`primary_key_max` stay `None`: no key statistics.
+        primary_key_min: key_range.as_ref().map(|(min, _)| min.clone()),
+        primary_key_max: key_range.as_ref().map(|(_, max)| max.clone()),
         ..Default::default()
     };
+    engine
+        .edit_region(
+            region_id,
+            RegionEdit {
+                files_to_add: vec![file.clone().into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    file
+}
+
+/// Writes one SST holding `keys` at `ts` into `region_id` and publishes it **without
+/// encoded-key statistics**.
+///
+/// The SST data is written by the production writer, so the rows are readable and
+/// their row groups carry column statistics; only the manifest entry leaves
+/// `primary_key_min`/`primary_key_max` unset, which is what a file whose key range
+/// was never recorded (a legacy or externally written SST) looks like. The write
+/// path itself is untouched: this test composes a manifest entry, it does not change
+/// how mito2 records statistics.
+async fn publish_file_without_key_stats(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    keys: std::ops::Range<usize>,
+    ts: u64,
+) {
+    let file = publish_manual_file(engine, region_id, keys, ts, false, None).await;
     // Guards the fixture: `FileHandle::primary_key_range` reports exactly this as
     // unknown bounds, so the sampler cannot place the file on the key axis.
     assert_eq!(
@@ -903,16 +941,6 @@ async fn publish_file_without_key_stats(
         file.primary_key_range(),
         "the published manifest entry must carry no encoded-key statistics"
     );
-    engine
-        .edit_region(
-            region_id,
-            RegionEdit {
-                files_to_add: vec![file],
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
 
     // Guards the fixture: the handle the next scan sees reports unknown key bounds,
     // which is exactly the state the sampler must count as "no statistics".
@@ -923,13 +951,44 @@ async fn publish_file_without_key_stats(
         .levels()
         .iter()
         .flat_map(|level| level.files.values())
-        .find(|handle| handle.meta_ref().file_id == info.file_id)
+        .find(|handle| handle.meta_ref().file_id == file.file_id)
         .expect("the published file must be visible in the region");
     assert_eq!(
         None,
         handle.raw_primary_key_range(),
         "the region must not know the key range of the published file"
     );
+}
+
+/// Publishes a legacy SST whose manifest entry keeps encoded-key statistics but
+/// records `num_rows = 0`, which old manifests use for an unknown row count.
+async fn publish_file_with_unknown_num_rows(
+    engine: &MitoEngine,
+    region_id: RegionId,
+    keys: std::ops::Range<usize>,
+    ts: u64,
+) {
+    let file = publish_manual_file(engine, region_id, keys, ts, true, Some(0)).await;
+    assert!(
+        file.primary_key_range().is_some(),
+        "the legacy fixture must carry encoded-key statistics"
+    );
+    assert_eq!(0, file.num_rows);
+
+    let region = engine.get_region(region_id).unwrap();
+    let version = region.version();
+    let handle = version
+        .ssts
+        .levels()
+        .iter()
+        .flat_map(|level| level.files.values())
+        .find(|handle| handle.meta_ref().file_id == file.file_id)
+        .expect("the published file must be visible in the region");
+    assert!(
+        handle.raw_primary_key_range().is_some(),
+        "the region must still know the key range of the legacy file"
+    );
+    assert_eq!(0, handle.num_rows());
 }
 
 /// A region whose candidate files all lack encoded-key statistics cannot honor a
@@ -993,6 +1052,65 @@ async fn test_pk_sample_without_key_statistics_is_rejected() {
     assert!(
         message.contains("0 rows in the key order"),
         "the error must report how many rows entered the key order: {message}"
+    );
+}
+
+/// A legacy SST whose manifest records `num_rows = 0` (unknown) while carrying
+/// encoded-key statistics is still a candidate file: the sample must be rejected
+/// instead of treating the zero as an empty key order.
+#[tokio::test]
+#[allow(clippy::print_stdout)] // The rejection message is this test's evidence; report it.
+async fn test_pk_sample_rejects_legacy_file_with_unknown_row_count() {
+    let _guard = lock_pk_sample_stats().await;
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(one_file_per_flush_config()).await;
+    let region_id = RegionId::new(1024, 13);
+    create_empty_region(&engine, region_id).await;
+    publish_file_with_unknown_num_rows(&engine, region_id, 0..KEYS_PER_FILE, 1000).await;
+
+    let before = counters();
+    let err = engine
+        .scanner(region_id, quarter_sample(vec![]))
+        .await
+        .err()
+        .expect("a legacy file with an unknown row count must not be sampled");
+    let after = counters();
+
+    assert_eq!(
+        0,
+        delta(&before, &after, "row_groups_checked"),
+        "the rejected scan must not read any row group"
+    );
+    assert_eq!(
+        0,
+        delta(&before, &after, "files_without_stats"),
+        "the legacy file carries key statistics"
+    );
+    assert!(
+        matches!(err, crate::error::Error::InvalidRequest { .. }),
+        "the sample must be rejected as an invalid request, got: {err}"
+    );
+    let message = err.to_string();
+    println!("rejected legacy sample: {message}");
+    assert!(
+        message.contains(&region_id.to_string()),
+        "the error must name the region: {message}"
+    );
+    assert!(
+        message.contains("1 candidate files"),
+        "the error must name the candidate file: {message}"
+    );
+    assert!(
+        message.contains("0 of them without encoded primary-key statistics"),
+        "the error must distinguish the unknown row count from missing statistics: {message}"
+    );
+    assert!(
+        message.contains("0 rows in the key order"),
+        "the error must report how many rows entered the key order: {message}"
+    );
+    assert!(
+        message.contains("num_rows = 0"),
+        "the error must explain the legacy unknown row count: {message}"
     );
 }
 
@@ -1093,6 +1211,65 @@ async fn test_pk_sample_keeps_rows_of_files_without_key_statistics() {
     );
 }
 
+/// An append-only unordered scan that projects only a field and not the time index
+/// must keep the encoded primary-key fixed column while a sample filters on it.
+#[tokio::test]
+async fn test_pk_sample_of_append_only_field_projection_keeps_encoded_key() {
+    let _guard = lock_pk_sample_stats().await;
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(one_file_per_flush_config()).await;
+    let region_id = RegionId::new(1024, 14);
+    let create = CreateRequestBuilder::new()
+        .insert_option("append_mode", "true")
+        .build();
+    let schema = rows_schema(&create);
+    engine
+        .handle_request(region_id, RegionRequest::Create(create))
+        .await
+        .unwrap();
+    for file in 0..2 {
+        let start = file * KEYS_PER_FILE;
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: schema.clone(),
+                rows: key_rows(start..start + KEYS_PER_FILE, ((file + 1) * 1000) as i64),
+            },
+        )
+        .await;
+        flush_region(&engine, region_id, Some(ROW_GROUP_ROWS)).await;
+    }
+
+    // Columns: tag_0, field_0, ts. Projecting only the field leaves the time index out
+    // of the read columns, so the unordered scan would skip the fixed columns unless
+    // the primary-key sample keeps the encoded key it filters on.
+    let request = ScanRequest {
+        projection: Some(vec![1]),
+        pk_sample: Some(PkSample { num: 1, den: 4 }),
+        ..Default::default()
+    };
+    let stream = engine.scan_to_stream(region_id, request).await.unwrap();
+    let batches = RecordBatches::try_collect(stream).await.unwrap();
+    let mut values = Vec::new();
+    for batch in batches.iter() {
+        let batch = batch.df_record_batch();
+        assert_eq!(1, batch.num_columns(), "only field_0 is projected");
+        let field = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        values.extend(field.iter().map(|value| value.unwrap() as usize));
+    }
+    values.sort_unstable();
+    assert_eq!(
+        (0..KEYS_PER_FILE).collect::<Vec<_>>(),
+        values,
+        "the sample keeps the first key-disjoint file and returns its field_0 values"
+    );
+}
+
 /// An empty region, and a key predicate that excludes every file, read no row and are
 /// not errors: there is nothing to sample in either case.
 #[tokio::test]
@@ -1134,5 +1311,39 @@ async fn test_pk_sample_of_nothing_is_not_an_error() {
         0,
         delta(&before, &after, "files_without_stats"),
         "the excluded files carry statistics, they are simply out of range"
+    );
+}
+
+/// A memtable-only classic region has no SST key order to sample: the request must be
+/// rejected instead of reading every memtable row.
+#[tokio::test]
+async fn test_pk_sample_rejects_memtable_without_sst_interval() {
+    let _guard = lock_pk_sample_stats().await;
+    let mut env = TestEnv::new().await;
+    let engine = env.create_engine(one_file_per_flush_config()).await;
+    let region_id = RegionId::new(1024, 11);
+    let schema = create_empty_region(&engine, region_id).await;
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema,
+            rows: key_rows(0..4, 1000),
+        },
+    )
+    .await;
+
+    let err = engine
+        .scanner(region_id, quarter_sample(vec![]))
+        .await
+        .err()
+        .expect("a sample over memtable rows without an SST interval must be rejected");
+    assert!(
+        matches!(err, crate::error::Error::InvalidRequest { .. }),
+        "the sample must be rejected as an invalid request, got: {err}"
+    );
+    assert!(
+        err.to_string().contains("memtable"),
+        "the error must name the candidate memtable ranges: {err}"
     );
 }

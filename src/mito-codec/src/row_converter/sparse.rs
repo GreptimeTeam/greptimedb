@@ -38,7 +38,7 @@ use crate::error::{
 use crate::key_values::KeyValue;
 use crate::primary_key_filter::SparsePrimaryKeyFilter;
 use crate::row_converter::dense::SortField;
-pub use crate::row_converter::sparse::checked::SparsePrimaryKeyView;
+pub use crate::row_converter::sparse::checked::{SparseLabel, SparsePrimaryKeyView};
 use crate::row_converter::{CompositeValues, PrimaryKeyCodec, PrimaryKeyFilter};
 
 /// A codec for sparse keys with reserved table ID and TSID columns.
@@ -55,6 +55,7 @@ use crate::row_converter::{CompositeValues, PrimaryKeyCodec, PrimaryKeyFilter};
 ///
 /// ## Requirements
 /// Encoders supply columns in the layout's order using stable physical-region IDs.
+/// New keys keep the longest prefix of whole labels that fits [`MAX_SPARSE_KEY_BYTES`].
 #[derive(Clone, Debug)]
 pub struct SparsePrimaryKeyCodec {
     inner: Arc<SparsePrimaryKeyCodecInner>,
@@ -136,6 +137,13 @@ pub const RESERVED_COLUMN_ID_TSID: ColumnId = ReservedColumnId::tsid();
 pub const RESERVED_COLUMN_ID_TABLE_ID: ColumnId = ReservedColumnId::table_id();
 /// The size of the column id in the encoded sparse row.
 pub const COLUMN_ID_ENCODE_SIZE: usize = 4;
+/// Maximum size of a newly encoded sparse primary key, including its reserved prefix.
+pub const MAX_SPARSE_KEY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Column ID, non-null and nonempty markers, plus nine bytes per eight string bytes.
+fn encoded_label_len(value_len: usize) -> usize {
+    6 + value_len.div_ceil(8) * 9
+}
 
 // Fixed byte offsets for reserved columns in the sparse encoding.
 // Layout: [table_id_col_id: 4B][marker: 1B][table_id: 4B][tsid_col_id: 4B][marker: 1B][tsid: 8B]
@@ -145,6 +153,42 @@ const TABLE_ID_VALUE_OFFSET: usize = COLUMN_ID_ENCODE_SIZE;
 const TSID_VALUE_OFFSET: usize = COLUMN_ID_ENCODE_SIZE + 5 + COLUMN_ID_ENCODE_SIZE;
 /// Byte offset where tag columns start (after 9-byte table_id + 13-byte tsid entries).
 const TAGS_START_OFFSET: usize = COLUMN_ID_ENCODE_SIZE + 5 + COLUMN_ID_ENCODE_SIZE + 9;
+
+/// Returns the encoded byte length and number of non-null labels that fit in a new
+/// sparse key, given the byte length of each label. Columnar merges need the same
+/// whole-label cutoff as `encode_to_vec` without materializing the key. Labels must
+/// be in encoding order.
+pub fn sparse_key_size(label_lens: impl Iterator<Item = usize>) -> (usize, usize) {
+    let mut bytes = TAGS_START_OFFSET;
+    let mut count = 0;
+    for label_len in label_lens {
+        // Every label encodes to at least its own length; checking first keeps
+        // `encoded_label_len` from overflowing on huge lengths.
+        if label_len > MAX_SPARSE_KEY_BYTES - bytes {
+            break;
+        }
+        let len = encoded_label_len(label_len);
+        if len > MAX_SPARSE_KEY_BYTES - bytes {
+            break;
+        }
+        bytes += len;
+        count += 1;
+    }
+    (bytes, count)
+}
+
+/// Order-preserving sparse key containing only the reserved series columns.
+pub fn encode_series_prefix(table_id: u32, tsid: u64) -> [u8; TAGS_START_OFFSET] {
+    let mut prefix = [0; TAGS_START_OFFSET];
+    let mut out = prefix.as_mut_slice();
+    out.put_u32(RESERVED_COLUMN_ID_TABLE_ID);
+    out.put_u8(1);
+    out.put_u32(table_id);
+    out.put_u32(RESERVED_COLUMN_ID_TSID);
+    out.put_u8(1);
+    out.put_u64(tsid);
+    prefix
+}
 
 /// Reads IDs from a sparse key whose encoding has already been established.
 pub fn read_prevalidated_series_ids(key: &[u8]) -> Option<(u32, u64)> {
@@ -357,13 +401,19 @@ impl SparsePrimaryKeyCodec {
     where
         I: Iterator<Item = (ColumnId, ValueRef<'a>)>,
     {
-        let mut serializer = Serializer::new(buffer);
         for (column_id, value) in row {
             if value.is_null() {
                 continue;
             }
 
             if let Some(field) = self.get_field(column_id) {
+                if let ValueRef::String(value) = &value
+                    && encoded_label_len(value.len())
+                        > MAX_SPARSE_KEY_BYTES.saturating_sub(buffer.len())
+                {
+                    break;
+                }
+                let mut serializer = Serializer::new(&mut *buffer);
                 column_id
                     .serialize(&mut serializer)
                     .context(SerializeFieldSnafu)?;
@@ -376,13 +426,28 @@ impl SparsePrimaryKeyCodec {
         Ok(())
     }
 
+    /// Appends raw labels to a sparse key, stopping before the first label that does not fit.
     pub fn encode_raw_tag_value<'a, I>(&self, row: I, buffer: &mut Vec<u8>) -> Result<()>
     where
         I: Iterator<Item = (ColumnId, &'a [u8])>,
     {
+        self.encode_raw_tags(row, buffer, MAX_SPARSE_KEY_BYTES);
+        Ok(())
+    }
+
+    fn encode_raw_tags<'a>(
+        &self,
+        row: impl Iterator<Item = (ColumnId, &'a [u8])>,
+        buffer: &mut Vec<u8>,
+        max_end: usize,
+    ) {
         for (tag_column_id, tag_value) in row {
             let value_len = tag_value.len();
-            buffer.reserve(6 + value_len.div_ceil(8) * 9);
+            let encoded_len = encoded_label_len(value_len);
+            if encoded_len > max_end.saturating_sub(buffer.len()) {
+                break;
+            }
+            buffer.reserve(encoded_len);
             buffer.put_u32(tag_column_id);
             buffer.put_u8(1);
             buffer.put_u8(!tag_value.is_empty() as u8);
@@ -409,18 +474,11 @@ impl SparsePrimaryKeyCodec {
                 buffer.put_u8(remainder as u8);
             }
         }
-        Ok(())
     }
 
     /// Encodes the given bytes into a [`SparseValues`].
     pub fn encode_internal(&self, table_id: u32, tsid: u64, buffer: &mut Vec<u8>) -> Result<()> {
-        buffer.reserve_exact(22);
-        buffer.put_u32(RESERVED_COLUMN_ID_TABLE_ID);
-        buffer.put_u8(1);
-        buffer.put_u32(table_id);
-        buffer.put_u32(RESERVED_COLUMN_ID_TSID);
-        buffer.put_u8(1);
-        buffer.put_u64(tsid);
+        buffer.extend_from_slice(&encode_series_prefix(table_id, tsid));
         Ok(())
     }
 
@@ -437,8 +495,10 @@ impl SparsePrimaryKeyCodec {
     where
         I: IntoIterator<Item = (ColumnId, &'a [u8])>,
     {
+        let max_end = buffer.len().saturating_add(MAX_SPARSE_KEY_BYTES);
         self.encode_internal(table_id, tsid, buffer)?;
-        self.encode_raw_tag_value(ordered_tags.into_iter(), buffer)
+        self.encode_raw_tags(ordered_tags.into_iter(), buffer, max_end);
+        Ok(())
     }
 
     /// Decodes the reserved `(table_id, tsid)` prefix from a sparse primary key.
@@ -990,6 +1050,70 @@ mod tests {
             )
             .unwrap();
         assert_eq!(appended, expected);
+    }
+
+    #[test]
+    fn sparse_encoding_stops_at_the_key_size_limit() {
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        let large_label = "x".repeat((MAX_SPARSE_KEY_BYTES - TAGS_START_OFFSET - 6) / 9 * 8);
+        let labels = [(1, large_label.as_str()), (2, "suffix")];
+
+        let mut raw = Vec::new();
+        codec
+            .encode_raw(
+                42,
+                7,
+                labels.map(|(id, value)| (id, value.as_bytes())),
+                &mut raw,
+            )
+            .unwrap();
+        assert_eq!(MAX_SPARSE_KEY_BYTES, raw.len());
+        assert_eq!(
+            sparse_key_size(labels.into_iter().map(|(_, v)| v.len())),
+            (raw.len(), 1)
+        );
+
+        let mut typed = Vec::new();
+        codec.encode_internal(42, 7, &mut typed).unwrap();
+        codec
+            .encode_to_vec(
+                labels
+                    .map(|(id, value)| (id, ValueRef::String(value)))
+                    .into_iter(),
+                &mut typed,
+            )
+            .unwrap();
+        assert_eq!(raw, typed);
+        let decoded = codec.decode_sparse(&raw).unwrap();
+        assert_eq!(codec.decode_ids(&raw).unwrap(), (42, 7));
+        assert!(decoded.get(&1).is_some());
+        assert!(decoded.get(&2).is_none());
+
+        let mut skipped = Vec::new();
+        codec
+            .encode_raw(
+                42,
+                7,
+                [
+                    (3, b"first".as_slice()),
+                    (1, large_label.as_bytes()),
+                    (2, b"suffix"),
+                ],
+                &mut skipped,
+            )
+            .unwrap();
+        assert_eq!(
+            sparse_key_size(
+                ["first", large_label.as_str(), "suffix"]
+                    .map(str::len)
+                    .into_iter()
+            ),
+            (skipped.len(), 1)
+        );
+        let decoded = codec.decode_sparse(&skipped).unwrap();
+        assert!(decoded.get(&3).is_some());
+        assert!(decoded.get(&1).is_none());
+        assert!(decoded.get(&2).is_none());
     }
 
     #[test]

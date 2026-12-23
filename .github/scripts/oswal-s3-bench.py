@@ -44,8 +44,8 @@ WAL_CONFIGS = {
     "E": {"PROVIDER": "experimental_object_store", "ACK_MODE": "enqueued"},
 }
 BASELINES = ("R", "R0")
-# Restart cells seal ten times as often as the default so recovery has thousands of objects.
-RESTART_FLUSH_INTERVAL = "10ms"
+# Restart cells set the object store WAL seal interval to its 100ms default.
+RESTART_FLUSH_INTERVAL = "100ms"
 # The loader's CREATE TABLE for the agent observability workload at the pinned runtime image.
 AGENT_TABLE = """CREATE TABLE `agent_observations` (
   `event_time` TIMESTAMP(3) NOT NULL,
@@ -166,9 +166,11 @@ def parse_extra_env(text: str) -> dict:
 
 
 def partitioned_table(summary: dict, partitions: int) -> str:
-    """The loader's table split into equal event_time ranges over the corpus window. The
-    generator draws event times uniformly from that window, so every range gets an equal
-    share of the rows and every batch writes to every region."""
+    """The loader's table split into equal-width event_time ranges over the corpus window,
+    from which the generator draws event times uniformly. One partition is the loader's own
+    table, without a PARTITION clause."""
+    if partitions == 1:
+        return AGENT_TABLE.format(partitions="")
     def millis(text):
         return int(datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp() * 1000)
     start, end = millis(summary["start"]), millis(summary["end"])
@@ -223,13 +225,17 @@ def group_cells(group: dict, smoke: bool, labels: list) -> list:
     extra = group.get("extra_env", "")
     env = parse_extra_env(json.dumps(extra) if isinstance(extra, dict) else str(extra))
     restart = group.get("restart", False) is True
+    # A restart cell checks that every loaded row is back, which an enqueued WAL does not promise
+    # for writes it acknowledged but had not yet made durable at the kill.
+    if restart and "E" in chosen:
+        raise ValueError(f"group {name!r}: restart needs durable acknowledgement, so E cannot restart")
     rows = SMOKE_ROWS if smoke else positive("rows", str(group["rows"]), 100_000_000)
     rounds = 1 if smoke else positive("rounds", str(group["rounds"]), 10)
     idle = int(group.get("idle_seconds", 0))
     common = {"group": name, "mode": mode, "restart": restart, "idle_seconds": idle}
-    partitions = int(group.get("partitions", 1))
-    if partitions != 1 and (mode != "load" or not 2 <= partitions <= 64):
-        raise ValueError(f"group {name!r}: partitions must be in 2..64 and needs mode load")
+    partitions = positive("partitions", str(group.get("partitions", 1)), 500)
+    if partitions != 1 and mode != "load":
+        raise ValueError(f"group {name!r}: partitions above 1 need mode load")
     if mode == "load":
         if not 0 <= idle <= 600:
             raise ValueError(f"group {name!r}: idle_seconds must be in 0..600")

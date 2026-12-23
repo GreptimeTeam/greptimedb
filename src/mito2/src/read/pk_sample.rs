@@ -107,8 +107,10 @@ impl SeriesSampleInterval {
 /// Result of planning a sample over the files a scan would read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PkSamplePlan {
-    /// The chosen interval, or `None` if no file carries key statistics, which the
-    /// scan rejects unless there is nothing to sample at all.
+    /// The chosen interval, or `None` if no interval can be ordered from the
+    /// statistics (no file carries key statistics, or every file with statistics
+    /// records `num_rows == 0`); the scan rejects the request if a candidate file
+    /// remains.
     pub interval: Option<PkSampleInterval>,
     /// In-range files without primary-key statistics. They cannot be ordered by
     /// key, so the scan keeps them whole (over-sampling) and counts them.
@@ -171,8 +173,9 @@ impl PkSampleStats {
 
 /// Chooses the key interval covering about `num/den` of the rows of `files`.
 ///
-/// The files are ordered by their minimum key and the row counts are summed in
-/// that order, which yields the step function `F(key) = rows before key`. The
+/// The files are ordered by `(min, max, num_rows)` and the row counts are summed
+/// in that order, which yields the step function `F(key) = rows before key` and
+/// makes the result independent of the input order even when key bounds tie. The
 /// deterministic proof-of-concept start is `s = 0`, so the interval is the
 /// prefix whose cumulative row count first reaches `num/den` of the total.
 ///
@@ -182,7 +185,13 @@ impl PkSampleStats {
 /// keys twice would inflate the interval. They are still scanned, so the sample
 /// can over- instead of under-shoot.
 ///
-/// Returns `None` if there is nothing to sample.
+/// Entries with `num_rows == 0` are ignored while planning: a legacy manifest
+/// records zero for an unknown row count, so such an entry cannot claim a key
+/// range in the chain and hide a file whose count is known. The scan still keeps
+/// those files as candidates; only the interval does not account for them.
+///
+/// Returns `None` if there is nothing to sample, including when every file records
+/// an unknown or zero row count.
 pub(crate) fn choose_interval(
     files: &[PkSampleFileStat],
     num: u32,
@@ -192,8 +201,17 @@ pub(crate) fn choose_interval(
         return None;
     }
 
-    let mut sorted: Vec<&PkSampleFileStat> = files.iter().collect();
-    sorted.sort_by(|a, b| a.min.cmp(&b.min));
+    let mut sorted: Vec<&PkSampleFileStat> =
+        files.iter().filter(|file| file.num_rows > 0).collect();
+    if sorted.is_empty() {
+        return None;
+    }
+    sorted.sort_by(|a, b| {
+        a.min
+            .cmp(&b.min)
+            .then_with(|| a.max.cmp(&b.max))
+            .then_with(|| a.num_rows.cmp(&b.num_rows))
+    });
 
     // Greedy key-disjoint chain: a file that starts at or before the maximum key
     // of the last accepted file overlaps it.
@@ -221,10 +239,6 @@ pub(crate) fn choose_interval(
     let mut lo: Option<Bytes> = None;
     let mut hi: Option<Bytes> = None;
     for file in &chain {
-        if file.num_rows == 0 {
-            // A zero-row file contributes no rows; keep it out of the bounds.
-            continue;
-        }
         lo.get_or_insert_with(|| file.min.clone());
         hi = Some(file.max.clone());
         covered += u128::from(file.num_rows);
@@ -240,8 +254,10 @@ pub(crate) fn choose_interval(
 ///
 /// `files_without_stats` counts the in-range files that carry no key statistics;
 /// they cannot be ordered by key, so the scan keeps them whole and only counts
-/// them. When no file carries statistics at all, `interval` is `None` and the
-/// caller must reject the request instead of reading every row.
+/// them. `interval` is `None` when no file carries statistics or all files with
+/// statistics record `num_rows == 0` (a legacy manifest's unknown count), and the
+/// caller rejects the request if a candidate file remains instead of reading
+/// every row.
 pub(crate) fn plan_from_stats(
     stats: Vec<PkSampleFileStat>,
     num: u32,
@@ -417,7 +433,8 @@ mod tests {
         assert_eq!(b"c099".as_slice(), three_quarters.hi.as_ref());
         assert_eq!(200, covered_rows(&files, &three_quarters));
 
-        // The un-sorted list gives the same answer: files are ordered by their minimum.
+        // The un-sorted list gives the same answer: files are ordered by their key
+        // range and row count.
         let mut shuffled = files.clone();
         shuffled.reverse();
         assert_eq!(Some(three_quarters), choose_interval(&shuffled, 3, 4));
@@ -434,6 +451,73 @@ mod tests {
         let interval = choose_interval(&files, 1, 3).unwrap();
         assert_eq!(b"a000".as_slice(), interval.lo.as_ref());
         assert_eq!(b"a099".as_slice(), interval.hi.as_ref());
+    }
+
+    #[test]
+    fn test_choose_interval_breaks_ties_deterministically() {
+        // Same minimum, different maximum: the smaller range sorts first and its
+        // maximum bounds the interval, whichever order the files arrive in.
+        let by_max = vec![stat(b"a", b"a9", 100), stat(b"a", b"az", 200)];
+        let forward = choose_interval(&by_max, 1, 4).unwrap();
+        assert_eq!(b"a".as_slice(), forward.lo.as_ref());
+        assert_eq!(b"a9".as_slice(), forward.hi.as_ref());
+        let mut reversed = by_max.clone();
+        reversed.reverse();
+        assert_eq!(Some(forward), choose_interval(&reversed, 1, 4));
+
+        // Same bounds, different row counts: the smaller count sorts first, so the
+        // half sample reaches the later file instead of stopping at the larger one.
+        let by_rows = vec![
+            stat(b"b", b"bz", 10),
+            stat(b"b", b"bz", 100),
+            stat(b"c", b"cz", 100),
+        ];
+        let forward = choose_interval(&by_rows, 1, 2).unwrap();
+        assert_eq!(b"b".as_slice(), forward.lo.as_ref());
+        assert_eq!(b"cz".as_slice(), forward.hi.as_ref());
+        let mut reversed = by_rows;
+        reversed.reverse();
+        assert_eq!(Some(forward), choose_interval(&reversed, 1, 2));
+    }
+
+    #[test]
+    fn test_choose_interval_ignores_unknown_row_counts_in_chain() {
+        // A legacy entry with an unknown row count and the same range must not claim
+        // the range and hide the file whose row count is known.
+        let same_range = vec![stat(b"a", b"b", 0), stat(b"a", b"b", 100)];
+        for files in [same_range.clone(), same_range.into_iter().rev().collect()] {
+            let interval = choose_interval(&files, 1, 2).expect("known rows plan an interval");
+            assert_eq!(b"a".as_slice(), interval.lo.as_ref());
+            assert_eq!(b"b".as_slice(), interval.hi.as_ref());
+        }
+
+        // An unknown wide range must not cover and drop a known narrower file.
+        let wide_unknown = vec![stat(b"a", b"z", 0), stat(b"b", b"c", 100)];
+        for files in [
+            wide_unknown.clone(),
+            wide_unknown.into_iter().rev().collect(),
+        ] {
+            let interval = choose_interval(&files, 1, 2).expect("known rows plan an interval");
+            assert_eq!(b"b".as_slice(), interval.lo.as_ref());
+            assert_eq!(b"c".as_slice(), interval.hi.as_ref());
+        }
+
+        // All-unknown files still have no row count to plan an interval from.
+        let all_unknown = vec![stat(b"a", b"b", 0), stat(b"c", b"d", 0)];
+        assert_eq!(None, choose_interval(&all_unknown, 1, 2));
+        assert_eq!(
+            None,
+            choose_interval(&all_unknown.into_iter().rev().collect::<Vec<_>>(), 1, 2)
+        );
+    }
+
+    #[test]
+    fn test_plan_of_zero_row_statistics_has_no_interval() {
+        let plan = plan_from_stats(vec![stat(b"a", b"b", 0)], 1, 2, 0);
+        assert!(plan.interval.is_none());
+        assert_eq!(0, plan.rows_total);
+        assert_eq!(0, plan.rows_target);
+        assert_eq!(0, plan.rows_covered);
     }
 
     #[test]

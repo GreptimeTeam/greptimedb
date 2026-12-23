@@ -17,23 +17,26 @@ use std::sync::Arc;
 
 use common_query::prometheus::is_prometheus_stale_nan;
 use datafusion::error::{DataFusionError, Result};
+use datatypes::arrow::array::Array;
 use datatypes::series::SeriesLabels;
-use datatypes::series::samples::{SampleRef, Series, SeriesFields, SeriesSchema};
+use datatypes::series::samples::{DenseSamplesRef, SampleRef, Series, SeriesFields, SeriesSchema};
 
 use crate::grid_series::{GridSeriesBuilder, label_set, render_label_set};
 use crate::map::drop_metric_name;
+use crate::source::is_stale_sample;
 
 #[cfg(test)]
 mod tests;
 
-/// Source rows [`select_instants`] examined, so tests can assert it makes one pass over the axis.
 #[cfg(test)]
-pub(crate) static AXIS_ROWS_READ: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    /// Source rows consumed by the selection cursor on this thread.
+    pub(crate) static AXIS_ROWS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 fn row_read() {
     #[cfg(test)]
-    AXIS_ROWS_READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    AXIS_ROWS_READ.with(|count| count.set(count.get() + 1));
 }
 
 /// Selects the one source row an anchored instant reads, with the lookback, offset and staleness
@@ -159,8 +162,33 @@ pub fn select_instants(
         lookback_ms,
         offset_ms,
     );
-    let mut sample_iters: Vec<_> = fields.iter().map(|field| field.iter()).collect();
+    // A single positive-lookback point reads only its candidate row; chunked fields have no direct
+    // row access, so they keep the scan below. Zero lookback keeps its all-matches scan.
+    if span.count == 1 && lookback_ms > 0 && fields.iter().all(|field| field.dense().is_some()) {
+        let expected = span.start;
+        let source_expected = expected - offset_ms as i128;
+        let Some(candidate) = timestamps
+            .partition_point(|&timestamp| timestamp as i128 <= source_expected)
+            .checked_sub(1)
+        else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let candidate_ts = timestamps[candidate] as i128 + offset_ms as i128;
+        let lower = expected - lookback_ms as i128;
+        if candidate_ts != expected && candidate_ts <= lower {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        row_read();
+        if fields
+            .iter()
+            .any(|field| is_stale_sample(&field.sample(candidate)))
+        {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        return Ok((vec![candidate as u64], vec![expected as i64]));
+    }
     if lookback_ms == 0 {
+        let mut sample_iters: Vec<_> = fields.iter().map(|field| field.iter()).collect();
         // Without a lookback a point selects only a sample exactly at it, so the samples are walked
         // instead of the points: a fine grid over a sparse series, such as the one-millisecond grid a
         // range selector's samples are answered on, would otherwise cost a step per point.
@@ -170,9 +198,7 @@ pub fn select_instants(
             let mut stale = false;
             for samples in &mut sample_iters {
                 stale |= match samples.next() {
-                    Some(SampleRef::Float(value)) => is_prometheus_stale_nan(value),
-                    Some(SampleRef::Histogram(histogram)) => is_prometheus_stale_nan(histogram.sum),
-                    Some(SampleRef::Missing) => false,
+                    Some(sample) => is_stale_sample(&sample),
                     None => {
                         return Err(DataFusionError::Execution(
                             "series sample iterator ended before the time axis".into(),
@@ -192,6 +218,20 @@ pub fn select_instants(
         }
         return Ok((indices, evaluation_timestamps));
     }
+    // Dense floats can check staleness directly at the selected row. Advancing the
+    // timestamp cursor does not need to visit the values of the rows it skips.
+    let dense_float = match fields.as_slice() {
+        [field] => match field.dense() {
+            Some(DenseSamplesRef::Float(values)) => Some(values),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut sample_iters = if dense_float.is_some() {
+        Vec::new()
+    } else {
+        fields.iter().map(|field| field.iter()).collect()
+    };
     let mut indices = Vec::with_capacity(span.count as usize);
     let mut evaluation_timestamps = Vec::with_capacity(span.count as usize);
     let mut current_stale = false;
@@ -223,7 +263,9 @@ pub fn select_instants(
         let lower = expected - lookback_ms as i128;
         if (candidate_ts == expected || candidate_ts > lower)
             && candidate_ts <= expected
-            && !current_stale
+            && !dense_float.map_or(current_stale, |values| {
+                values.is_valid(candidate) && is_prometheus_stale_nan(values.value(candidate))
+            })
         {
             indices.push(candidate as u64);
             evaluation_timestamps.push(expected as i64);
@@ -317,9 +359,7 @@ pub fn timestamp_of_evaluated(
         let seconds = timestamps[point] as f64 / 1000.0;
         row.clear();
         for cursor in &mut cursors {
-            let sample = cursor
-                .at(index)
-                .expect("the axis and the fields are aligned");
+            let sample = cursor.at(index);
             row.push((!matches!(sample, SampleRef::Missing)).then_some(seconds));
         }
         builder.push(point, collapsed(schema, &mut row))?;
@@ -400,9 +440,7 @@ fn project_selection(
                 let time = time[index];
                 row.clear();
                 for cursor in &mut cursors {
-                    let sample = cursor
-                        .at(index)
-                        .expect("rows increase and lie in fields as long as the axis");
+                    let sample = cursor.at(index);
                     row.push(match sample {
                         SampleRef::Missing => None,
                         sample => Some(value(sample, time)?),

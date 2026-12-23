@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use bytes::Bytes;
-use catalog::CatalogManagerRef;
+use catalog_api::CatalogManagerRef;
 use common_error::ext::BoxedError;
 use common_function::function::FunctionContext;
 use common_function::function_registry::FUNCTION_REGISTRY;
@@ -25,7 +25,6 @@ use datafusion::catalog::{CatalogProviderList, TableProvider};
 use datafusion::common::{DFSchema, DataFusionError, TableReference, not_impl_err, substrait_err};
 use datafusion::error::Result;
 use datafusion::execution::context::SessionState;
-use datafusion::execution::registry::SerializerRegistry;
 use datafusion::execution::{FunctionRegistry, SessionStateBuilder};
 use datafusion::logical_expr::{Extension, LogicalPlan};
 use datafusion_expr::{Expr, UserDefinedLogicalNode};
@@ -34,32 +33,48 @@ use promql::functions::register_promql_functions;
 use prost::Message;
 use session::context::{QueryContext, QueryContextRef};
 use snafu::ResultExt;
+use substrait::DefaultSerializer as SubstraitDefaultSerializer;
+#[cfg(test)]
+use substrait::SubstraitPlan;
 use substrait::df_logical_plan::consumer::{DefaultSubstraitConsumer, SubstraitConsumer};
 use substrait::error::{DecodeDfPlanSnafu, DecodeRelSnafu};
-use substrait::extension_serializer::ExtensionSerializer;
 use substrait::substrait_proto_df::proto::{
     ExtensionLeafRel, ExtensionMultiRel, ExtensionSingleRel, Plan, Type,
 };
-use substrait::{DFLogicalSubstraitConvertor, Extensions, SubstraitPlan};
+use substrait::{DFLogicalSubstraitConvertor, Extensions, LogicalPlanEncoder, SerializerRegistry};
 
-use crate::dist_plan::MergeScanLogicalPlan;
+use crate::dist_plan::{MaterializedInput, MergeScanLogicalPlan};
 use crate::query_engine::QueryEngineState;
 use crate::series_sample::scan::SeriesSampleScan;
 
-/// Extended [`substrait::extension_serializer::ExtensionSerializer`] but supports the nodes of this
-/// crate: [`MergeScanLogicalPlan`] and [`SeriesSampleScan`].
+/// Extended [`substrait::DefaultSerializer`] that also carries [`SeriesSampleScan`].
 ///
-/// The extension nodes this crate owns cannot be serialized by the shared
-/// `ExtensionSerializer`: it lives below this crate, so it cannot name a type
-/// defined here. Every region payload is encoded and decoded with this registry
-/// (the frontend encodes with it and the region decoder installs it), so a node
-/// this crate defines is handled here and everything else is delegated.
+/// The shared registry lives below this crate and cannot name the node, so this
+/// crate's own extension node is encoded and decoded here and everything else is
+/// delegated. A `MergeScan` payload is encoded with this registry so a sampled
+/// scan nested inside the payload keeps its node as well.
 #[derive(Debug)]
 pub struct DefaultSerializer;
 
+impl DefaultSerializer {
+    /// Returns the shared encoder for distributed plans.
+    pub fn encoder() -> &'static LogicalPlanEncoder {
+        static ENCODER: LazyLock<LogicalPlanEncoder> =
+            LazyLock::new(|| LogicalPlanEncoder::new(DefaultSerializer));
+        &ENCODER
+    }
+}
+
 impl SerializerRegistry for DefaultSerializer {
     fn serialize_logical_plan(&self, node: &dyn UserDefinedLogicalNode) -> Result<Vec<u8>> {
-        if node.name() == MergeScanLogicalPlan::name() {
+        if node.name() == SeriesSampleScan::name() {
+            let sample = node
+                .as_any()
+                .downcast_ref::<SeriesSampleScan>()
+                .expect("Failed to downcast to SeriesSampleScan");
+            // The payload is JSON, so a new node needs no protobuf message.
+            Ok(sample.serialize())
+        } else if node.name() == MergeScanLogicalPlan::name() {
             let merge_scan = node
                 .as_any()
                 .downcast_ref::<MergeScanLogicalPlan>()
@@ -67,8 +82,8 @@ impl SerializerRegistry for DefaultSerializer {
 
             let input = merge_scan.input();
             let is_placeholder = merge_scan.is_placeholder();
-            let input = DFLogicalSubstraitConvertor
-                .encode(input, DefaultSerializer)
+            let input = Self::encoder()
+                .encode(input)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?
                 .to_vec();
 
@@ -77,15 +92,8 @@ impl SerializerRegistry for DefaultSerializer {
                 input,
             }
             .encode_to_vec())
-        } else if node.name() == SeriesSampleScan::name() {
-            let sample = node
-                .as_any()
-                .downcast_ref::<SeriesSampleScan>()
-                .expect("Failed to downcast to SeriesSampleScan");
-            // The payload is JSON, so a new node needs no protobuf message.
-            Ok(sample.serialize())
         } else {
-            ExtensionSerializer.serialize_logical_plan(node)
+            SubstraitDefaultSerializer.serialize_logical_plan(node)
         }
     }
 
@@ -94,15 +102,10 @@ impl SerializerRegistry for DefaultSerializer {
         name: &str,
         bytes: &[u8],
     ) -> Result<Arc<dyn UserDefinedLogicalNode>> {
-        if name == MergeScanLogicalPlan::name() {
-            // This registry has no session state; the query engine decodes `MergeScan` payloads.
-            Err(DataFusionError::Substrait(format!(
-                "Unsupported plan node: {name}"
-            )))
-        } else if name == SeriesSampleScan::name() {
+        if name == SeriesSampleScan::name() {
             Ok(Arc::new(SeriesSampleScan::deserialize(bytes)?))
         } else {
-            ExtensionSerializer.deserialize_logical_plan(name, bytes)
+            SubstraitDefaultSerializer.deserialize_logical_plan(name, bytes)
         }
     }
 }
@@ -152,7 +155,7 @@ impl SubstraitConsumer for MergeScanSubstraitConsumer<'_> {
                 .await;
         };
         let catalog_list: Arc<dyn CatalogProviderList> = Arc::new(
-            catalog::table_source::dummy_catalog::DummyCatalogList::new_with_query_ctx(
+            catalog_api::table_source::dummy_catalog::DummyCatalogList::new_with_query_ctx(
                 manager.clone(),
                 query_ctx,
             ),
@@ -213,6 +216,15 @@ impl SubstraitConsumer for MergeScanSubstraitConsumer<'_> {
         let Some(detail) = rel.detail.as_ref() else {
             return self.inner.consume_extension_leaf(rel).await;
         };
+        if detail.type_url == MaterializedInput::NAME {
+            let batches = MaterializedInput::decode_batches(detail.value.as_ref())?;
+            let schema = batches
+                .first()
+                .map(|b| b.schema())
+                .unwrap_or_else(|| Arc::new(arrow_schema::Schema::empty()));
+            let schema = DFSchema::try_from(schema.as_ref().clone())?;
+            return Ok(MaterializedInput::new(Arc::new(schema), batches).into_logical_plan());
+        }
         if detail.type_url != MergeScanLogicalPlan::name() {
             return self.inner.consume_extension_leaf(rel).await;
         }
@@ -390,7 +402,8 @@ mod tests {
     use datafusion::optimizer::AnalyzerRule;
     use datafusion_expr::expr::{AggregateFunction, Cast, InSubquery, ScalarFunction, Sort};
     use datafusion_expr::{
-        AggregateUDF, Expr, LogicalPlanBuilder, LogicalTableSource, ScalarUDF, Subquery, col, lit,
+        AggregateUDF, Expr, LogicalPlanBuilder, LogicalTableSource, ScalarUDF, Subquery,
+        UserDefinedLogicalNode, col, lit,
     };
     use datatypes::arrow::datatypes::{
         DataType as ArrowDataType, Field, Schema, SchemaRef, TimeUnit,

@@ -71,18 +71,27 @@ pub struct DedupMetrics {
 
 impl fmt::Debug for DedupMetrics {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Skip output if dedup_cost is zero
-        if self.dedup_cost.is_zero() {
-            return write!(f, "{{}}");
+        write!(f, "{{")?;
+        let mut separator = "";
+        if !self.dedup_cost.is_zero() {
+            write!(f, r#""dedup_cost":"{:?}""#, self.dedup_cost)?;
+            separator = ", ";
         }
-
-        write!(f, r#"{{"dedup_cost":"{:?}""#, self.dedup_cost)?;
 
         if self.num_unselected_rows > 0 {
-            write!(f, r#", "num_unselected_rows":{}"#, self.num_unselected_rows)?;
+            write!(
+                f,
+                r#"{separator}"num_unselected_rows":{}"#,
+                self.num_unselected_rows
+            )?;
+            separator = ", ";
         }
         if self.num_deleted_rows > 0 {
-            write!(f, r#", "num_deleted_rows":{}"#, self.num_deleted_rows)?;
+            write!(
+                f,
+                r#"{separator}"num_deleted_rows":{}"#,
+                self.num_deleted_rows
+            )?;
         }
 
         write!(f, "}}")
@@ -90,6 +99,11 @@ impl fmt::Debug for DedupMetrics {
 }
 
 impl DedupMetrics {
+    /// Returns whether there is any dedup work to report.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.dedup_cost.is_zero() && self.num_unselected_rows == 0 && self.num_deleted_rows == 0
+    }
+
     /// Merges metrics from another DedupMetrics instance.
     pub(crate) fn merge(&mut self, other: &DedupMetrics) {
         let DedupMetrics {

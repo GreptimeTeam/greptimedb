@@ -25,3 +25,6 @@ serde.workspace = true
 serde_json.workspace = true
 snafu.workspace = true
 standalone.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

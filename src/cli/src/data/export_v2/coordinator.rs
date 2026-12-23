@@ -12,9 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use common_telemetry::{error, info};
+use std::fmt;
+use std::time::{Duration, Instant};
+
+use chrono::SecondsFormat;
+use common_base::readable_size::ReadableSize;
+use common_telemetry::{error, info, warn};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
+use tokio::time::MissedTickBehavior;
 
 use crate::common::ObjectStoreConfig;
 use crate::data::export_v2::data::{CopyOptions, build_copy_target, execute_copy_database};
@@ -75,6 +81,19 @@ pub async fn export_data(
         resume: options.resume,
     };
 
+    let already_done = manifest.completed_count() + manifest.skipped_count();
+    let chunks_left = manifest.chunks.len() - already_done;
+    if let Some(warning) = chunk_parallelism_warning(
+        options.chunk_parallelism,
+        chunks_left,
+        manifest.chunks.len(),
+    ) {
+        warn!("{warning}");
+    }
+    // A chunk runs its schemas' COPYs one after another, so each chunk in
+    // flight holds at most one COPY.
+    let max_copies_in_flight = options.chunk_parallelism.max(1).min(chunks_left);
+
     // One progress unit per chunk. Already completed/skipped chunks from a
     // previous run count up front so the reported total matches the chunk plan
     // regardless of resume position; each chunk finalized in this run (completed,
@@ -84,26 +103,225 @@ pub async fn export_data(
         "Export data chunks",
         Some(manifest.chunks.len() as u64),
     );
-    let already_done = (manifest.completed_count() + manifest.skipped_count()) as u64;
     if already_done > 0 {
-        progress.inc(already_done);
+        progress.inc(already_done as u64);
     }
 
+    let started = Instant::now();
+    let mut stats = Vec::new();
     let result = if options.chunk_parallelism <= 1 {
-        export_data_serial(&context, storage, manifest, progress).await
+        export_data_serial(&context, storage, manifest, progress, &mut stats).await
     } else {
         export_data_concurrent(
             storage,
             manifest,
             options.chunk_parallelism,
             progress,
+            &mut stats,
             |id, range| export_chunk(&context, id, range),
         )
         .await
     };
 
     progress_phase.finish();
+    info!(
+        "{}",
+        summarize_data_phase(&stats, started.elapsed(), max_copies_in_flight)
+    );
     result
+}
+
+/// Explains why `--chunk-parallelism` cannot run as many chunks at once as it
+/// asks for, if it cannot.
+fn chunk_parallelism_warning(
+    chunk_parallelism: usize,
+    chunks_left: usize,
+    total_chunks: usize,
+) -> Option<String> {
+    if chunk_parallelism <= 1 || chunks_left == 0 || chunks_left >= chunk_parallelism {
+        return None;
+    }
+    Some(if total_chunks == 1 {
+        format!(
+            "--chunk-parallelism {chunk_parallelism} has no effect because the export is one chunk; \
+             split it with a --chunk-time-window shorter than the --start-time to --end-time range"
+        )
+    } else if chunks_left == 1 {
+        format!(
+            "--chunk-parallelism {chunk_parallelism} has no effect because only 1 chunk is left to export"
+        )
+    } else {
+        format!(
+            "--chunk-parallelism {chunk_parallelism} exceeds the {chunks_left} chunks left to export, \
+             so at most {chunks_left} run at once"
+        )
+    })
+}
+
+/// Interval between logs that show one schema's COPY DATABASE is still running.
+const COPY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Number of slowest chunks the data phase summary names.
+const SLOWEST_CHUNK_COUNT: usize = 5;
+
+/// What one `COPY DATABASE ... TO` request reported.
+struct SchemaCopy {
+    schema: String,
+    rows: u64,
+    /// Execution time the server reported.
+    server: Duration,
+    /// Time the client waited for the response.
+    wall: Duration,
+    /// Hostname of the server that ran the COPY, if it reported one.
+    host: Option<String>,
+}
+
+/// What one chunk export observed.
+struct ChunkStats {
+    id: u32,
+    time_range: TimeRange,
+    copies: Vec<SchemaCopy>,
+    /// File listing plus packed index verification.
+    finalize: Duration,
+    /// Sum of the file lengths the chunk listing reported.
+    bytes: u64,
+    /// Time from the start of the chunk export to its end.
+    wall: Duration,
+}
+
+impl fmt::Display for ChunkStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "chunk {} {} in {:.2?}:",
+            self.id,
+            format_time_range(&self.time_range),
+            self.wall
+        )?;
+        for copy in &self.copies {
+            write!(
+                f,
+                " {} (wall {:.2?}, server {:.2?}, rows {}",
+                copy.schema, copy.wall, copy.server, copy.rows
+            )?;
+            if let Some(host) = &copy.host {
+                write!(f, ", host {host}")?;
+            }
+            write!(f, "),")?;
+        }
+        write!(
+            f,
+            " finalize {:.2?}, {} ({}/s)",
+            self.finalize,
+            ReadableSize(self.bytes),
+            ReadableSize(per_sec(self.bytes, self.wall) as u64)
+        )
+    }
+}
+
+/// Totals over the chunks one `export_data` call finished.
+#[derive(Debug)]
+struct DataPhaseSummary {
+    chunks: usize,
+    rows: u64,
+    /// Wall time of the whole data phase.
+    elapsed: Duration,
+    rows_per_sec: f64,
+    bytes: u64,
+    bytes_per_sec: f64,
+    /// Server time summed over all COPYs, which may overlap.
+    server: Duration,
+    /// COPY wall time summed over all COPYs, which may overlap.
+    copy_wall: Duration,
+    /// `copy_wall / elapsed`.
+    avg_copies_in_flight: f64,
+    max_copies_in_flight: usize,
+    /// `(chunk id, time range, wall time)`, slowest first.
+    slowest: Vec<(u32, TimeRange, Duration)>,
+}
+
+impl fmt::Display for DataPhaseSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Data phase: {} chunks this run, {} rows, {}; phase_wall {:.2?} ({:.0} rows/s, {}/s), \
+             copy_wall_sum {:.2?}, server_time_sum {:.2?}, avg_copies_in_flight {:.2}, \
+             max_copies_in_flight {}",
+            self.chunks,
+            self.rows,
+            ReadableSize(self.bytes),
+            self.elapsed,
+            self.rows_per_sec,
+            ReadableSize(self.bytes_per_sec as u64),
+            self.copy_wall,
+            self.server,
+            self.avg_copies_in_flight,
+            self.max_copies_in_flight
+        )?;
+        if !self.slowest.is_empty() {
+            let slowest = self
+                .slowest
+                .iter()
+                .map(|(id, range, wall)| format!("#{id} {} {wall:.2?}", format_time_range(range)))
+                .collect::<Vec<_>>();
+            write!(f, "; slowest: {}", slowest.join(", "))?;
+        }
+        Ok(())
+    }
+}
+
+fn summarize_data_phase(
+    stats: &[ChunkStats],
+    elapsed: Duration,
+    max_copies_in_flight: usize,
+) -> DataPhaseSummary {
+    let copies = || stats.iter().flat_map(|chunk| &chunk.copies);
+    let rows = copies().map(|copy| copy.rows).sum();
+    let bytes = stats.iter().map(|chunk| chunk.bytes).sum();
+    let copy_wall: Duration = copies().map(|copy| copy.wall).sum();
+    let mut slowest = stats
+        .iter()
+        .map(|chunk| (chunk.id, chunk.time_range.clone(), chunk.wall))
+        .collect::<Vec<_>>();
+    slowest.sort_by_key(|(_, _, wall)| std::cmp::Reverse(*wall));
+    slowest.truncate(SLOWEST_CHUNK_COUNT);
+    DataPhaseSummary {
+        chunks: stats.len(),
+        rows,
+        elapsed,
+        rows_per_sec: per_sec(rows, elapsed),
+        bytes,
+        bytes_per_sec: per_sec(bytes, elapsed),
+        server: copies().map(|copy| copy.server).sum(),
+        copy_wall,
+        avg_copies_in_flight: if elapsed.is_zero() {
+            0.0
+        } else {
+            copy_wall.div_duration_f64(elapsed)
+        },
+        max_copies_in_flight,
+        slowest,
+    }
+}
+
+/// Returns `amount / elapsed` per second, or 0 for a zero `elapsed`.
+fn per_sec(amount: u64, elapsed: Duration) -> f64 {
+    let secs = elapsed.as_secs_f64();
+    if secs > 0.0 {
+        amount as f64 / secs
+    } else {
+        0.0
+    }
+}
+
+fn format_time_range(range: &TimeRange) -> String {
+    let bound = |bound: Option<chrono::DateTime<chrono::Utc>>| {
+        bound.map_or_else(
+            || "unbounded".to_string(),
+            |time| time.to_rfc3339_opts(SecondsFormat::Secs, true),
+        )
+    };
+    format!("[{}, {})", bound(range.start), bound(range.end))
 }
 
 /// Exports chunks one at a time, preserving the original serial behavior.
@@ -112,6 +330,7 @@ async fn export_data_serial(
     storage: &dyn SnapshotStorage,
     manifest: &mut Manifest,
     progress: &dyn ProgressReporter,
+    stats: &mut Vec<ChunkStats>,
 ) -> Result<()> {
     for idx in 0..manifest.chunks.len() {
         if matches!(
@@ -128,8 +347,9 @@ async fn export_data_serial(
         let export_result = export_chunk(context, chunk_id, time_range).await;
 
         let result = match export_result {
-            Ok(files) => {
+            Ok((files, chunk_stats)) => {
                 mark_chunk_completed(manifest, idx, files);
+                stats.push(chunk_stats);
                 Ok(())
             }
             Err(err) => {
@@ -171,11 +391,12 @@ async fn export_data_concurrent<F, Fut>(
     manifest: &mut Manifest,
     chunk_parallelism: usize,
     progress: &dyn ProgressReporter,
+    stats: &mut Vec<ChunkStats>,
     export: F,
 ) -> Result<()>
 where
     F: Fn(u32, TimeRange) -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<String>>>,
+    Fut: std::future::Future<Output = Result<(Vec<String>, ChunkStats)>>,
 {
     let mut pending = FuturesUnordered::new();
     let mut next_idx = 0;
@@ -211,7 +432,10 @@ where
         };
 
         match export_result {
-            Ok(files) => mark_chunk_completed(manifest, idx, files),
+            Ok((files, chunk_stats)) => {
+                mark_chunk_completed(manifest, idx, files);
+                stats.push(chunk_stats);
+            }
             Err(err) => {
                 mark_chunk_failed(manifest, idx, err.to_string());
                 if first_error.is_none() {
@@ -274,7 +498,8 @@ async fn export_chunk(
     context: &ExportContext<'_>,
     chunk_id: u32,
     time_range: TimeRange,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, ChunkStats)> {
+    let started = Instant::now();
     if context.packed {
         context
             .storage
@@ -285,34 +510,22 @@ async fn export_chunk(
     let needs_dir = matches!(scheme, StorageScheme::File);
     let copy_options = CopyOptions {
         format: context.format,
-        time_range,
+        time_range: time_range.clone(),
         parallelism: context.parallelism,
         packed: context.packed,
     };
 
+    let mut copies = Vec::with_capacity(context.schemas.len());
     for schema in &context.schemas {
         let prefix = data_dir_for_schema_chunk(schema, chunk_id);
         if needs_dir {
             context.storage.create_dir_all(&prefix).await?;
         }
-
-        let target = build_copy_target(
-            context.snapshot_uri,
-            context.storage_config,
-            schema,
-            chunk_id,
-        )?;
-        execute_copy_database(
-            context.database_client,
-            &context.catalog,
-            schema,
-            &target,
-            &copy_options,
-        )
-        .await?;
+        copies.push(copy_schema(context, chunk_id, schema, &copy_options).await?);
     }
 
-    let files = list_chunk_files(context.storage, &context.schemas, chunk_id).await?;
+    let finalize_started = Instant::now();
+    let (files, bytes) = list_chunk_files(context.storage, &context.schemas, chunk_id).await?;
     if context.packed {
         use common_datasource::packed_snapshot::{PACK_INDEX_FILE, PackIndex};
         let mut expected = Vec::new();
@@ -346,30 +559,215 @@ async fn export_chunk(
             .fail();
         }
     }
-    info!("Collected {} files for chunk {}", files.len(), chunk_id);
-    Ok(files)
+    let stats = ChunkStats {
+        id: chunk_id,
+        time_range,
+        copies,
+        finalize: finalize_started.elapsed(),
+        bytes,
+        wall: started.elapsed(),
+    };
+    info!("Exported {stats}, {} files", files.len());
+    Ok((files, stats))
 }
 
+/// Runs one schema's COPY DATABASE for a chunk, logging every
+/// [`COPY_HEARTBEAT_INTERVAL`] until the server answers.
+async fn copy_schema(
+    context: &ExportContext<'_>,
+    chunk_id: u32,
+    schema: &str,
+    copy_options: &CopyOptions,
+) -> Result<SchemaCopy> {
+    let target = build_copy_target(
+        context.snapshot_uri,
+        context.storage_config,
+        schema,
+        chunk_id,
+    )?;
+    let started = Instant::now();
+    let copy = execute_copy_database(
+        context.database_client,
+        &context.catalog,
+        schema,
+        &target,
+        copy_options,
+    );
+    tokio::pin!(copy);
+    let mut heartbeat = tokio::time::interval_at(
+        tokio::time::Instant::now() + COPY_HEARTBEAT_INTERVAL,
+        COPY_HEARTBEAT_INTERVAL,
+    );
+    // The default `Burst` would log every missed heartbeat at once after a stall.
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let output = loop {
+        tokio::select! {
+            output = &mut copy => break output?,
+            _ = heartbeat.tick() => info!(
+                "Chunk {chunk_id} schema {schema} still copying, elapsed {:.0?}",
+                started.elapsed()
+            ),
+        }
+    };
+    Ok(SchemaCopy {
+        schema: schema.to_string(),
+        rows: output.rows,
+        server: output.server_time,
+        wall: started.elapsed(),
+        host: output.host,
+    })
+}
+
+/// Returns the chunk's sorted file paths and the sum of their lengths.
 async fn list_chunk_files(
     storage: &dyn SnapshotStorage,
     schemas: &[String],
     chunk_id: u32,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, u64)> {
     let mut files = Vec::new();
+    let mut bytes = 0;
 
     for schema in schemas {
         let prefix = data_dir_for_schema_chunk(schema, chunk_id);
-        files.extend(storage.list_files_recursive(&prefix).await?);
+        for (path, size) in storage.list_file_sizes_recursive(&prefix).await? {
+            files.push(path);
+            bytes += size;
+        }
     }
 
     files.sort();
-    Ok(files)
+    Ok((files, bytes))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::data::export_v2::manifest::ChunkMeta;
+
+    fn chunk_stats(id: u32, wall_secs: u64) -> ChunkStats {
+        ChunkStats {
+            id,
+            time_range: TimeRange::unbounded(),
+            copies: Vec::new(),
+            finalize: Duration::ZERO,
+            bytes: 0,
+            wall: Duration::from_secs(wall_secs),
+        }
+    }
+
+    fn schema_copy(rows: u64, server_secs: u64, wall_secs: u64) -> SchemaCopy {
+        SchemaCopy {
+            schema: "public".to_string(),
+            rows,
+            server: Duration::from_secs(server_secs),
+            wall: Duration::from_secs(wall_secs),
+            host: None,
+        }
+    }
+
+    #[test]
+    fn test_summarize_data_phase_totals_and_slowest_chunks() {
+        let walls = [3, 9, 1, 7, 5, 8, 2];
+        let stats = walls
+            .iter()
+            .enumerate()
+            .map(|(idx, wall)| {
+                let mut stats = chunk_stats(idx as u32 + 1, *wall);
+                stats.copies = vec![schema_copy(100, 1, 2), schema_copy(50, 2, 3)];
+                stats.bytes = 1024;
+                stats
+            })
+            .collect::<Vec<_>>();
+
+        let summary = summarize_data_phase(&stats, Duration::from_secs(10), 4);
+
+        assert_eq!(summary.chunks, 7);
+        assert_eq!(summary.rows, 7 * 150);
+        assert_eq!(summary.rows_per_sec, 105.0);
+        assert_eq!(summary.bytes, 7 * 1024);
+        assert_eq!(summary.bytes_per_sec, 716.8);
+        assert_eq!(summary.server, Duration::from_secs(7 * 3));
+        assert_eq!(summary.copy_wall, Duration::from_secs(7 * 5));
+        assert_eq!(summary.avg_copies_in_flight, 3.5);
+        assert_eq!(summary.max_copies_in_flight, 4);
+        let slowest = summary
+            .slowest
+            .iter()
+            .map(|(id, _, wall)| (*id, wall.as_secs()))
+            .collect::<Vec<_>>();
+        assert_eq!(slowest, vec![(2, 9), (6, 8), (4, 7), (5, 5), (1, 3)]);
+    }
+
+    #[test]
+    fn test_summarize_data_phase_without_chunks_or_elapsed_time() {
+        let summary = summarize_data_phase(&[chunk_stats(1, 4)], Duration::ZERO, 1);
+
+        assert_eq!(summary.chunks, 1);
+        assert_eq!(summary.rows, 0);
+        assert_eq!(summary.rows_per_sec, 0.0);
+        assert_eq!(summary.bytes_per_sec, 0.0);
+        assert_eq!(summary.avg_copies_in_flight, 0.0);
+
+        let summary = summarize_data_phase(&[], Duration::from_secs(1), 0);
+        assert_eq!(summary.chunks, 0);
+        assert!(summary.slowest.is_empty());
+    }
+
+    #[test]
+    fn test_data_phase_summary_labels_sums_next_to_phase_wall() {
+        let mut stats = chunk_stats(2, 4);
+        stats.copies = vec![schema_copy(1000, 15, 16)];
+        stats.bytes = 4 * 1024 * 1024;
+
+        let summary = summarize_data_phase(&[stats], Duration::from_secs(8), 4);
+
+        assert_eq!(
+            summary.to_string(),
+            "Data phase: 1 chunks this run, 1000 rows, 4.0MiB; phase_wall 8.00s (125 rows/s, \
+             512.0KiB/s), copy_wall_sum 16.00s, server_time_sum 15.00s, avg_copies_in_flight 2.00, \
+             max_copies_in_flight 4; slowest: #2 [unbounded, unbounded) 4.00s"
+        );
+    }
+
+    #[test]
+    fn test_chunk_stats_display_reports_bytes_and_throughput() {
+        let mut stats = chunk_stats(3, 2);
+        stats.copies = vec![schema_copy(10, 1, 2)];
+        stats.bytes = 2048;
+
+        assert_eq!(
+            stats.to_string(),
+            "chunk 3 [unbounded, unbounded) in 2.00s: public (wall 2.00s, server 1.00s, rows 10), \
+             finalize 0.00ns, 2.0KiB (1.0KiB/s)"
+        );
+
+        stats.copies[0].host = Some("frontend-2".to_string());
+        assert!(
+            stats
+                .to_string()
+                .contains("public (wall 2.00s, server 1.00s, rows 10, host frontend-2), finalize")
+        );
+    }
+
+    #[test]
+    fn test_chunk_parallelism_warning() {
+        assert_eq!(chunk_parallelism_warning(1, 1, 1), None);
+        assert_eq!(chunk_parallelism_warning(4, 4, 10), None);
+        assert_eq!(chunk_parallelism_warning(4, 0, 1), None);
+        assert_eq!(
+            chunk_parallelism_warning(4, 1, 1).unwrap(),
+            "--chunk-parallelism 4 has no effect because the export is one chunk; split it with \
+             a --chunk-time-window shorter than the --start-time to --end-time range"
+        );
+        assert_eq!(
+            chunk_parallelism_warning(8, 3, 10).unwrap(),
+            "--chunk-parallelism 8 exceeds the 3 chunks left to export, so at most 3 run at once"
+        );
+        assert_eq!(
+            chunk_parallelism_warning(8, 1, 2).unwrap(),
+            "--chunk-parallelism 8 has no effect because only 1 chunk is left to export"
+        );
+    }
 
     fn pending_manifest(n: u32) -> Manifest {
         let mut manifest = Manifest::new_full(
@@ -436,6 +834,9 @@ mod tests {
         async fn list_files_recursive(&self, _: &str) -> Result<Vec<String>> {
             unreachable!()
         }
+        async fn list_file_sizes_recursive(&self, _: &str) -> Result<Vec<(String, u64)>> {
+            unreachable!()
+        }
         async fn delete_snapshot(&self) -> Result<()> {
             unreachable!()
         }
@@ -461,6 +862,7 @@ mod tests {
                     &mut manifest,
                     2,
                     &crate::data::progress::NoopProgress,
+                    &mut Vec::new(),
                     |id, _| {
                         let (started, finished, second_started, storage) =
                             (&started, &finished, &second_started, &storage);
@@ -475,7 +877,10 @@ mod tests {
                                 _ => panic!("new chunk started after manifest persistence failed"),
                             }
                             finished.fetch_add(1, Ordering::SeqCst);
-                            Ok(vec![format!("data/public/{id}/a.parquet")])
+                            Ok((
+                                vec![format!("data/public/{id}/a.parquet")],
+                                chunk_stats(id, 1),
+                            ))
                         }
                     },
                 ),
@@ -586,24 +991,27 @@ mod tests {
             let mut manifest = pending_manifest(1);
             manifest.version = 2;
             manifest.data_layout = Some(common_datasource::packed_snapshot::PACKED_LAYOUT.into());
+            let mut stats = Vec::new();
             let export = export_data_concurrent(
                 &storage,
                 &mut manifest,
                 2,
                 &crate::data::progress::NoopProgress,
+                &mut stats,
                 |_, _| async {
-                    let mut packed = packed.lock().await;
                     let result = packed.finish(&token).await;
                     if result.is_err() {
                         packed.abort().await.unwrap();
                     }
-                    result.map_err(|error| {
-                        crate::data::export_v2::error::IoSnafu {
-                            operation: "exporting packed chunk",
-                            error: std::io::Error::other(error),
-                        }
-                        .build()
-                    })
+                    result
+                        .map(|files| (files, chunk_stats(1, 1)))
+                        .map_err(|error| {
+                            crate::data::export_v2::error::IoSnafu {
+                                operation: "exporting packed chunk",
+                                error: std::io::Error::other(error),
+                            }
+                            .build()
+                        })
                 },
             );
             tokio::pin!(export);

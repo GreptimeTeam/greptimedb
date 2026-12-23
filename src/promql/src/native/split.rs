@@ -26,12 +26,13 @@ use std::sync::Arc;
 
 use datafusion::error::{DataFusionError, Result as DfResult};
 use datatypes::series::SeriesOrdering;
+use datatypes::series::aggregate_state::{AggregateStateKind, StateComponent};
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
 
 use crate::map::MathOp;
 use crate::native::plan::{
-    AggregateKind, AggregateStage, AggregateStateSchema, BoundAggregate, BoundInput, BoundVectorOp,
-    Grouping, MapOp, NativeExpr, NativeNode, NativeTree, NativeType, aggregate_state_binding,
+    AggregateStage, AggregateStateSchema, BoundAggregate, BoundInput, BoundVectorOp, Grouping,
+    MapOp, NativeExpr, NativeNode, NativeTree, NativeType, aggregate_state_binding,
 };
 
 pub(crate) struct Split {
@@ -42,6 +43,8 @@ pub(crate) struct Split {
     op: BoundAggregate,
     /// The cut aggregate's output, which the exported state is indexed by.
     schema: Arc<SeriesSchema>,
+    /// The state the cut aggregate exports.
+    state: Arc<AggregateStateSchema>,
     /// The suffix reads whole histograms rather than individual groups.
     histogram: bool,
     /// The suffix rewrites at least one label of the histogram routing key.
@@ -102,7 +105,7 @@ pub(crate) fn split(
             Ok(Some(inner))
         }
         NativeExpr::Aggregate { input, op } => {
-            check_cut(op, fields, time_index)?;
+            let (kind, components) = check_cut(op, fields, time_index)?;
             match split(input, fields, time_index)? {
                 Some(_) => Err(declined("an aggregate above a split aggregate")),
                 None => {
@@ -110,9 +113,16 @@ pub(crate) fn split(
                     let NativeType::Samples(schema) = &node.output else {
                         return Err(declined("an aggregate that produces no values"));
                     };
-                    if schema.eval_grid.is_none() {
+                    let Some(grid) = &schema.eval_grid else {
                         return Err(declined("an aggregate that produces no values"));
-                    }
+                    };
+                    let state = Arc::new(AggregateStateSchema {
+                        group: op.group.clone(),
+                        kind,
+                        components: components.into(),
+                        accumulators: schema.fields.clone(),
+                        grid: Arc::clone(grid),
+                    });
                     Ok(Some(Split {
                         prefix: (**input).clone(),
                         // Source indices are local to one execution; the suffix has one input.
@@ -127,6 +137,7 @@ pub(crate) fn split(
                         },
                         op: op.clone(),
                         schema: Arc::clone(schema),
+                        state,
                         histogram: false,
                         label_rewrite: false,
                     }))
@@ -239,6 +250,11 @@ pub(crate) fn split(
         }
         // Always a `quantile`, whose state is its group's samples however its argument is read.
         NativeExpr::ParameterizedAggregate { .. } => Err(declined("a `quantile` aggregate")),
+        // The fold reads a parameter bound on the statement's grid, which a split state does not
+        // answer.
+        NativeExpr::ParameterizedWindow { .. } => Err(declined(
+            "a window folding a per-point parameter above an aggregate",
+        )),
         // A merge in the prefix would see one partition's pieces only, so colliding series in
         // different partitions would be folded instead of reported as
         // `vector cannot contain metrics with the same labelset`. The merge must stay a boundary
@@ -351,19 +367,19 @@ pub(crate) fn prefix_fields(tree: &NativeTree) -> DfResult<Vec<FieldSpec>> {
         .ok_or_else(|| declined("a tree that reads no raw series"))
 }
 
-/// Refuses a non-`Complete` aggregate, a `quantile` (no fixed-width state), and a `by(...)` naming
-/// a value field or the time index.
+/// The state `op` exports when it is cut. Refuses a non-`Complete` aggregate, a `quantile` (no
+/// fixed-width state), and a `by(...)` naming a value field or the time index.
 pub(crate) fn check_cut(
     op: &BoundAggregate,
     fields: &[FieldSpec],
     time_index: &str,
-) -> DfResult<()> {
+) -> DfResult<(AggregateStateKind, Vec<StateComponent>)> {
     if op.stage != AggregateStage::Complete {
         return Err(declined("an aggregate that is not `Complete`"));
     }
-    if matches!(op.kind, AggregateKind::Quantile { .. }) {
+    let Some(state) = aggregate_state_binding(op.kind, op.field_kind) else {
         return Err(declined("a `quantile` aggregate"));
-    }
+    };
     if let Grouping::By(labels) = &op.group
         && labels.iter().any(|label| {
             label.as_ref() == time_index
@@ -374,7 +390,7 @@ pub(crate) fn check_cut(
     {
         return Err(declined("an aggregate grouped by a value field"));
     }
-    Ok(())
+    Ok(state)
 }
 
 /// Checks that the prefix answers one series from one series' samples: maps and constant-sided
@@ -447,31 +463,16 @@ pub struct SplitTrees {
 }
 
 impl Split {
-    /// `Ok(None)` when the aggregate has no mergeable state.
-    pub fn into_trees(self) -> DfResult<Option<SplitTrees>> {
+    pub fn into_trees(self) -> DfResult<SplitTrees> {
         let Self {
             prefix,
             suffix,
             op,
             schema,
+            state,
             histogram: _,
             label_rewrite: _,
         } = self;
-        let Some((kind, components)) = aggregate_state_binding(op.kind, op.field_kind) else {
-            return Ok(None);
-        };
-        let Some(grid) = schema.eval_grid.clone() else {
-            return Err(DataFusionError::Internal(
-                "a split aggregate has no evaluation grid".into(),
-            ));
-        };
-        let state = Arc::new(AggregateStateSchema {
-            group: op.group.clone(),
-            kind,
-            components: components.into(),
-            accumulators: schema.fields.clone(),
-            grid,
-        });
         let partial = NativeTree::try_new(NativeNode {
             expr: NativeExpr::Aggregate {
                 input: Box::new(prefix),
@@ -500,82 +501,16 @@ impl Split {
             },
             output: NativeType::Samples(Arc::clone(&schema)),
         };
-        let root = enter_suffix(suffix, &merged)?;
-        Ok(Some(SplitTrees {
+        // `split` built the suffix over one input leaf, the cut; its parameters read no series.
+        let root = suffix.map_inputs(&mut |_, _| merged.clone());
+        Ok(SplitTrees {
             partial,
             final_tree: NativeTree::try_new(root)?,
-        }))
+        })
     }
 }
 
-/// Puts `merged` at the cut and returns the suffix above it.
-fn enter_suffix(node: NativeNode, merged: &NativeNode) -> DfResult<NativeNode> {
-    let NativeNode { expr, output } = node;
-    let rejected = || {
-        DataFusionError::Internal("the split suffix holds an operation it does not build".into())
-    };
-    let expr = match expr {
-        NativeExpr::Input(_) => return Ok(merged.clone()),
-        NativeExpr::Scalar(_) | NativeExpr::EvalTime { .. } => {
-            return Ok(NativeNode { expr, output });
-        }
-        NativeExpr::Window { input, op } => NativeExpr::Window {
-            input: Box::new(enter_suffix(*input, merged)?),
-            op,
-        },
-        NativeExpr::Map { input, op } => NativeExpr::Map {
-            input: Box::new(enter_suffix(*input, merged)?),
-            op,
-        },
-        NativeExpr::Vector {
-            input,
-            op: op @ BoundVectorOp::Histogram(_),
-        } => NativeExpr::Vector {
-            input: Box::new(enter_suffix(*input, merged)?),
-            op,
-        },
-        NativeExpr::Vector {
-            input,
-            op: op @ BoundVectorOp::TopK { .. },
-        } => NativeExpr::Vector {
-            input: Box::new(enter_suffix(*input, merged)?),
-            op,
-        },
-        NativeExpr::ParameterizedTopK {
-            input,
-            op,
-            parameter,
-        } => NativeExpr::ParameterizedTopK {
-            input: Box::new(enter_suffix(*input, merged)?),
-            op,
-            parameter,
-        },
-        // `split` checked the parameters read no series, so they are kept as they are.
-        NativeExpr::ParameterizedHistogram {
-            input,
-            op,
-            parameters,
-        } => NativeExpr::ParameterizedHistogram {
-            input: Box::new(enter_suffix(*input, merged)?),
-            op,
-            parameters,
-        },
-        NativeExpr::Binary {
-            left,
-            right,
-            matching,
-        } => NativeExpr::Binary {
-            left: Box::new(enter_suffix(*left, merged)?),
-            right: Box::new(enter_suffix(*right, merged)?),
-            matching,
-        },
-        _ => return Err(rejected()),
-    };
-    Ok(NativeNode { expr, output })
-}
-
-/// Whether [`enter_suffix`] rebuilds this subtree from constants alone. It accepts a subset of the
-/// shapes `enter_suffix` builds; a shape outside them would become an `Internal` error there.
+/// Whether this subtree is built from constants alone, so it reads no series below the cut.
 fn suffix_carries(node: &NativeNode) -> bool {
     match &node.expr {
         NativeExpr::Scalar(_) | NativeExpr::EvalTime { .. } => true,

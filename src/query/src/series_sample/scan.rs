@@ -43,6 +43,7 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::logical_expr::{
     EmptyRelation, Expr, Extension, LogicalPlan, UserDefinedLogicalNodeCore,
 };
+use datafusion_optimizer::optimizer::ApplyOrder;
 use datafusion_optimizer::{OptimizerConfig, OptimizerRule};
 use serde::{Deserialize, Serialize};
 
@@ -291,6 +292,10 @@ impl OptimizerRule for SeriesSampleScanRule {
         "SeriesSampleScanRule"
     }
 
+    fn apply_order(&self) -> Option<ApplyOrder> {
+        Some(ApplyOrder::BottomUp)
+    }
+
     fn rewrite(
         &self,
         plan: LogicalPlan,
@@ -314,6 +319,7 @@ mod tests {
     use datafusion::datasource::{MemTable, provider_as_source};
     use datafusion::logical_expr::LogicalPlanBuilder;
     use datafusion::prelude::{col, lit};
+    use datafusion_optimizer::optimizer::{Optimizer, OptimizerContext};
     use datatypes::arrow::datatypes::{DataType, Field, Schema};
     use store_api::storage::{
         PkSample, RegionId, ScanRequest, SeriesSample, TimeSeriesDistribution,
@@ -454,6 +460,35 @@ mod tests {
         assert!(
             error.contains("cannot apply SeriesSampleScan to a plan that is not a table scan"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn test_optimizer_lowers_a_sample_below_a_projection() {
+        let plan = LogicalPlanBuilder::from(sampled_plan(mock_region_plan(), FRACTION))
+            .project(vec![col("v0")])
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let optimized = Optimizer::with_rules(vec![Arc::new(SeriesSampleScanRule::new(false))])
+            .optimize(plan, &OptimizerContext::new(), |_, _| {})
+            .unwrap();
+
+        let LogicalPlan::Projection(projection) = &optimized else {
+            panic!("expected the projection to remain, got: {optimized}");
+        };
+        assert!(
+            !matches!(
+                projection.input.as_ref(),
+                LogicalPlan::Extension(extension)
+                    if extension.node.as_any().is::<SeriesSampleScan>()
+            ),
+            "the nested sample node must be lowered: {optimized}"
+        );
+        assert_eq!(
+            scan_request(projection.input.as_ref()).sample,
+            Some(SeriesSample { num: 1, den: 16 })
         );
     }
 

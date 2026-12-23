@@ -189,6 +189,11 @@ impl CheckpointTaskBlocker {
         (blocker, layer)
     }
 
+    /// Blocks the first write to a checkpoint object.
+    pub(crate) fn block_checkpoint_object_write() -> (Self, MockLayer) {
+        Self::block_write(".checkpoint".to_string(), false)
+    }
+
     /// Blocks publication of `_last_checkpoint` at writer close.
     pub(crate) fn block_last_checkpoint_write() -> (Self, MockLayer) {
         Self::block_write(LAST_CHECKPOINT_FILE.to_string(), true)
@@ -304,7 +309,7 @@ impl object_store::layers::mock::Write for BlockingManifestWriter {
 }
 
 /// Parks the first task that passes it once armed, until released.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Gate {
     armed: AtomicBool,
     entered: Notify,
@@ -341,6 +346,8 @@ pub struct DeltaFaults {
     lose_response: Arc<AtomicBool>,
     /// Whether the next delta write fails without landing.
     fail_write: Arc<AtomicBool>,
+    /// Whether the next delta write is refused as unsupported, an error that cannot have landed.
+    reject_write: Arc<AtomicBool>,
     /// Whether the next deletion of a staging path fails.
     fail_staging_delete: Arc<AtomicBool>,
 }
@@ -353,6 +360,11 @@ impl DeltaFaults {
     /// Fails the next manifest delta write before it lands.
     pub fn fail_next_write(&self) {
         self.fail_write.store(true, Ordering::Relaxed);
+    }
+
+    /// Refuses the next manifest delta write as unsupported.
+    pub(crate) fn reject_next_write(&self) {
+        self.reject_write.store(true, Ordering::Relaxed);
     }
 
     /// Fails the next deletion of a staging path, such as the clearing of the staging manifest
@@ -370,7 +382,9 @@ impl DeltaFaults {
                 if !is_delta_file(path.rsplit('/').next().unwrap_or_default()) {
                     inner
                 } else if faults.fail_write.swap(false, Ordering::Relaxed) {
-                    Box::new(FailedWriter)
+                    Box::new(FailedWriter(ErrorKind::Unexpected))
+                } else if faults.reject_write.swap(false, Ordering::Relaxed) {
+                    Box::new(FailedWriter(ErrorKind::Unsupported))
                 } else {
                     Box::new(LostResponseWriter {
                         inner,
@@ -431,16 +445,16 @@ impl object_store::layers::mock::Write for LostResponseWriter {
     }
 }
 
-/// A write that fails without touching the store.
-struct FailedWriter;
+/// A write that fails with an error of its kind without touching the store.
+pub(crate) struct FailedWriter(pub(crate) ErrorKind);
 
 impl object_store::layers::mock::Write for FailedWriter {
     async fn write(&mut self, _: Buffer) -> MockResult<()> {
-        Err(MockError::new(ErrorKind::Unexpected, "mock failed write"))
+        Err(MockError::new(self.0, "mock failed write"))
     }
 
     async fn close(&mut self) -> MockResult<Metadata> {
-        Err(MockError::new(ErrorKind::Unexpected, "mock failed write"))
+        Err(MockError::new(self.0, "mock failed write"))
     }
 
     async fn abort(&mut self) -> MockResult<()> {
@@ -1677,6 +1691,34 @@ pub(crate) fn build_series_index_request() -> RegionRequest {
     })
 }
 
+/// Waits for the background series-index maintenance to accept a reconciliation request.
+pub(crate) async fn reconcile_series_indexes(engine: &MitoEngine, region_id: RegionId) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match engine
+            .handle_request(region_id, build_series_index_request())
+            .await
+        {
+            Ok(_) => return,
+            Err(error) => {
+                let inner = error.into_inner();
+                if matches!(
+                    inner.as_any().downcast_ref::<crate::error::Error>(),
+                    Some(crate::error::Error::RegionBusy { .. })
+                ) {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "series-index maintenance remained busy for region {region_id}"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    continue;
+                }
+                panic!("series-index reconciliation failed: {inner}");
+            }
+        }
+    }
+}
+
 /// Builds an encoded sparse metric put, including an explicitly nullable field.
 pub fn sparse_metric_put(key: Vec<u8>, ts: i64, value: Option<f64>) -> RegionRequest {
     use api::v1::ColumnDataType;
@@ -1802,7 +1844,16 @@ pub async fn reopen_region(
     writable: bool,
     options: HashMap<String, String>,
 ) {
-    reopen_region_with(engine, region_id, table_dir, writable, options, false).await;
+    reopen_region_with(
+        engine,
+        region_id,
+        table_dir,
+        PathType::Bare,
+        writable,
+        options,
+        false,
+    )
+    .await;
 }
 
 /// Reopens the region as [reopen_region] does, skipping the WAL replay if `skip_wal_replay`.
@@ -1810,6 +1861,7 @@ pub(crate) async fn reopen_region_with(
     engine: &MitoEngine,
     region_id: RegionId,
     table_dir: String,
+    path_type: PathType,
     writable: bool,
     options: HashMap<String, String>,
     skip_wal_replay: bool,
@@ -1832,7 +1884,7 @@ pub(crate) async fn reopen_region_with(
                 table_dir,
                 options,
                 skip_wal_replay,
-                path_type: PathType::Bare,
+                path_type,
                 checkpoint: None,
                 requirements: Default::default(),
             }),

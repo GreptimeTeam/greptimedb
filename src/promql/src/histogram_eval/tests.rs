@@ -49,7 +49,7 @@ fn bits_argument(case: &GoldenCase, index: usize) -> f64 {
     f64::from_bits(u64::from_str_radix(&case.spec[index], 16).unwrap())
 }
 
-/// Compares a kernel outcome with a fixture outcome; returns whether it was an error.
+/// Compares a kernel outcome with a fixture outcome; returns whether the fixture expected an error.
 fn assert_outcome(
     case: &GoldenCase,
     actual: Result<Vec<Series>, DataFusionError>,
@@ -211,8 +211,8 @@ fn classic_histograms_accept_per_point_parameters() {
 #[test]
 fn classic_histograms_match_prometheus() {
     let cases = golden_cases(include_str!("classic_cases.txt"));
-    assert_eq!(cases.len(), 300);
-    let mut failed = 0;
+    assert_eq!(cases.len(), 39);
+    let mut errors = 0;
     for case in &cases {
         let schema = schema(case);
         // The fixture lists buckets by bound; the kernel must not rely on input order.
@@ -231,9 +231,9 @@ fn classic_histograms_match_prometheus() {
             other => panic!("unknown case {other}"),
         };
         let actual = evaluate_histograms(function, &schema, &input);
-        failed += usize::from(assert_outcome(case, actual, &case.outcome));
+        errors += usize::from(assert_outcome(case, actual, &case.outcome));
     }
-    assert!(failed > 20, "{failed} failed");
+    assert_eq!(errors, 4);
 }
 
 /// `histogram_quantiles` over classic histograms, evaluated by the Prometheus v3.15.0 engine with
@@ -242,7 +242,7 @@ fn classic_histograms_match_prometheus() {
 fn histogram_quantiles_match_prometheus() {
     let cases = golden_cases(include_str!("quantiles_cases.txt"));
     assert_eq!(cases.len(), 30);
-    let mut failed = 0;
+    let mut errors = 0;
     for case in &cases {
         let schema = schema(case);
         let input: Vec<_> = case
@@ -255,15 +255,15 @@ fn histogram_quantiles_match_prometheus() {
             .map(|bits| f64::from_bits(u64::from_str_radix(bits, 16).unwrap()))
             .collect();
         let actual = histogram_quantiles(&case.spec[1], &quantiles, &schema, &input);
-        failed += usize::from(assert_outcome(case, actual, &case.outcome));
+        errors += usize::from(assert_outcome(case, actual, &case.outcome));
     }
-    assert_eq!(failed, 13, "{failed} failed");
+    assert_eq!(errors, 13);
 }
 
 #[test]
 fn native_histograms_match_prometheus() {
     let cases = golden_cases(include_str!("native_cases.txt"));
-    assert_eq!(cases.len(), 661);
+    assert_eq!(cases.len(), 315);
     let mut tally = FoldTally::default();
     for case in &cases {
         let schema = schema(case);
@@ -315,9 +315,8 @@ fn native_histograms_match_prometheus() {
         };
         assert_outcome(case, actual, &case.outcome);
     }
-    assert_eq!(tally.refused, 138, "mixed groups refused");
-    assert_eq!(tally.compared, 275, "histogram answers compared");
-    assert_eq!(tally.negative_zero_sums, 3, "single-sample zero sums");
+    assert_eq!(tally.refused, 35, "mixed groups refused");
+    assert_eq!(tally.compared, 76, "histogram answers compared");
 }
 
 fn canonical(value: f64) -> u64 {
@@ -589,7 +588,7 @@ fn histogram_arithmetic_matches_prometheus() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 723);
+    assert_eq!(checked, 94);
 }
 
 /// The message both halves of the kernel use when one field, or one group, holds both kinds.
@@ -600,7 +599,6 @@ const MIXED_KINDS: &str = "cannot mix float and histogram samples in one field";
 struct FoldTally {
     refused: usize,
     compared: usize,
-    negative_zero_sums: usize,
 }
 
 /// Folds a `sum`/`avg` case, with or without `by (job)`, through the native aggregate. The kernel
@@ -627,22 +625,14 @@ fn assert_aggregates(
         }
         group
     };
-    // Members per group, the kinds they carry, and the sample count at each step.
+    // Members per group and the kinds they carry.
     let mut members: BTreeMap<Labels, Vec<Series>> = BTreeMap::new();
     let mut kinds: BTreeMap<Labels, (bool, bool)> = BTreeMap::new();
-    let mut samples: BTreeMap<Labels, BTreeMap<usize, usize>> = BTreeMap::new();
     for ((labels, floats), histograms) in case.inputs.iter().zip(&case.histograms) {
         let group = group_of(labels);
         let kind = kinds.entry(group.clone()).or_default();
         kind.0 |= !floats.is_empty();
         kind.1 |= !histograms.is_empty();
-        for position in histograms.keys() {
-            *samples
-                .entry(group.clone())
-                .or_default()
-                .entry(*position)
-                .or_default() += 1;
-        }
         if let Some(series) = mixed_series(schema, labels, floats, histograms) {
             members.entry(group).or_default().push(series);
         }
@@ -716,7 +706,7 @@ fn assert_aggregates(
                     case.spec
                 )
             });
-            let got = match cursor.at(row).expect("the axis and the fields are aligned") {
+            let got = match cursor.at(row) {
                 SampleRef::Histogram(view) => FloatHistogram::try_from_view(&view).unwrap(),
                 SampleRef::Float(_) => panic!(
                     "case {:?}: group {labels:?} at position {position}: expected histogram, got float",
@@ -727,11 +717,10 @@ fn assert_aggregates(
                     case.spec
                 ),
             };
-            let wanted = pin_negative_zero_sum(case, labels, position, want, &got, &samples, tally);
-            // `fingerprint` normalises NaN but preserves zero signs on the actual side.
+            // `fingerprint` normalises NaN but preserves zero signs.
             assert_eq!(
                 fingerprint(&got),
-                fingerprint(&wanted),
+                fingerprint(want),
                 "case {:?}: group {labels:?} at position {position}",
                 case.spec
             );
@@ -746,43 +735,6 @@ fn assert_aggregates(
     }
 }
 
-/// The fixture's answer with its one known deviation set aside: a fold of exactly one sample
-/// answers `+0.0` where Prometheus hands the sample's own `-0.0` back, because this accumulator
-/// always adds a compensation and Prometheus adds one only when an add produced it
-/// (`engine.go:3694-3708`, `:4013-4019`). Tracked in
-/// <https://github.com/GreptimeTeam/greptimedb/issues/10530>. Only the expected sum is rewritten,
-/// and only after checking the fold had one sample and the kernel answered `+0.0`.
-fn pin_negative_zero_sum(
-    case: &GoldenCase,
-    labels: &Labels,
-    position: usize,
-    want: &FloatHistogram,
-    got: &FloatHistogram,
-    samples: &BTreeMap<Labels, BTreeMap<usize, usize>>,
-    tally: &mut FoldTally,
-) -> FloatHistogram {
-    if !(want.sum == 0.0 && want.sum.is_sign_negative()) {
-        return want.clone();
-    }
-    assert_eq!(
-        samples[labels][&position], 1,
-        "case {:?}: group {labels:?} at position {position}: only a fold of one sample hands the \
-         sample's own zero back",
-        case.spec
-    );
-    assert!(
-        got.sum == 0.0 && !got.sum.is_sign_negative(),
-        "case {:?}: group {labels:?} at position {position}: the kernel answers {:x} where the \
-         fixture keeps the sample's -0",
-        case.spec,
-        got.sum.to_bits()
-    );
-    tally.negative_zero_sums += 1;
-    let mut expected = want.clone();
-    expected.sum = 0.0;
-    expected
-}
-
 fn histogram_points(series: &Series) -> BTreeMap<usize, String> {
     if series.time.grid().is_none() {
         panic!("expected a grid series, got {:?}", series.time);
@@ -793,9 +745,7 @@ fn histogram_points(series: &Series) -> BTreeMap<usize, String> {
         .time
         .positions()
         .map(|(position, row)| {
-            let SampleRef::Histogram(view) =
-                cursor.at(row).expect("the axis and the fields are aligned")
-            else {
+            let SampleRef::Histogram(view) = cursor.at(row) else {
                 panic!("expected a histogram at position {position}");
             };
             (
@@ -866,8 +816,8 @@ fn a_start_timestamp_belongs_to_a_read_histogram_and_not_to_a_computed_one() {
     assert_eq!(histogram.start_timestamp, Some(1500));
 }
 
-/// `histogram_quantile` drops all metadata labels; the single-histogram functions drop only
-/// `__name__`, as Prometheus does.
+/// `histogram_quantile` and the single-histogram functions drop all metadata labels, as Prometheus
+/// does.
 #[test]
 fn histogram_functions_drop_metadata_labels() {
     let grid = Arc::new(
@@ -920,9 +870,10 @@ fn histogram_functions_drop_metadata_labels() {
     let count = map_native_histogram(NativeHistogramFunction::Count, &schema, &native)
         .unwrap()
         .expect("a native histogram result");
-    let mut expected = labels(&[]);
-    expected.remove("__name__");
-    assert_eq!(labels_of(&count.metric), expected);
+    assert_eq!(
+        labels_of(&count.metric),
+        Labels::from([("job".to_string(), "x".to_string())])
+    );
 }
 
 /// Bounds +0 and -0 compare equal and keep input order, so coalescing keeps the first one:

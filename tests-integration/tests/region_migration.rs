@@ -12,11 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use client::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, Database, OutputData};
+use client::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, OutputData};
 use common_catalog::consts::DEFAULT_PRIVATE_SCHEMA_NAME;
+use common_error::ext::ErrorExt;
+use common_error::status_code::StatusCode;
 use common_event_recorder::event_table::{
     ACTOR_COLUMN, REGION_ID_COLUMN, REGION_MIGRATION_DST_NODE_ID_COLUMN,
     REGION_MIGRATION_SRC_NODE_ID_COLUMN, REGION_MIGRATION_TRIGGER_REASON_COLUMN,
@@ -38,13 +42,15 @@ use common_recordbatch::RecordBatches;
 use common_telemetry::info;
 use common_test_util::recordbatch::check_output_stream;
 use common_test_util::temp_dir::create_temp_dir;
+use common_time::util::current_time_millis;
 use common_wal::config::kafka::common::{KafkaConnectionConfig, KafkaTopicConfig};
 use common_wal::config::kafka::{DatanodeKafkaConfig, MetasrvKafkaConfig};
 use common_wal::config::{DatanodeWalConfig, MetasrvWalConfig};
 use datatypes::arrow::array::AsArray;
-use datatypes::arrow::datatypes::UInt64Type;
+use datatypes::arrow::datatypes::{Int64Type, UInt64Type};
 use frontend::instance::Instance;
 use futures::future::BoxFuture;
+use futures::stream::StreamExt;
 use meta_srv::error;
 use meta_srv::error::Result as MetaResult;
 use meta_srv::event::region_migration::REGION_MIGRATION_EVENT_TYPE;
@@ -58,12 +64,16 @@ use sea_query::{Alias, Expr, Iden, Order, PostgresQueryBuilder, Query};
 use servers::error::Result as ServerResult;
 use servers::query_handler::sql::SqlQueryHandler;
 use session::context::{QueryContext, QueryContextRef};
-use store_api::storage::RegionId;
+use store_api::region_engine::{RegionEngine, RegionRole};
+use store_api::storage::{RegionId, ScanRequest};
 use table::metadata::TableId;
+use tests_integration::cluster::migration;
 use tests_integration::cluster::{GreptimeDbCluster, GreptimeDbClusterBuilder};
 use tests_integration::test_util::{
-    PEER_PLACEHOLDER_ADDR, StorageType, get_test_store_config, setup_authenticated_grpc_database,
+    PEER_PLACEHOLDER_ADDR, StorageType, TempDirGuard, get_test_store_config,
+    setup_authenticated_grpc_database,
 };
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 const TEST_TABLE_NAME: &str = "migration_target";
@@ -111,6 +121,7 @@ macro_rules! region_migration_tests {
                 test_region_migration_incorrect_from_peer,
                 test_region_migration_incorrect_region_id,
                 test_metric_table_region_migration_by_sql,
+                test_region_migration_with_live_writes,
             );
         )*
     };
@@ -118,48 +129,8 @@ macro_rules! region_migration_tests {
 
 /// A naive region migration test.
 pub async fn test_region_migration(store_type: StorageType, endpoints: Vec<String>) {
-    let cluster_name = "test_region_migration";
-    let peer_factory = |id| Peer {
-        id,
-        addr: PEER_PLACEHOLDER_ADDR.to_string(),
-    };
-
-    // Prepares test cluster.
-    let (store_config, _guard) = get_test_store_config(&store_type);
-    let home_dir = create_temp_dir("test_migration_data_home");
-    let datanodes = 5u64;
-    let builder = GreptimeDbClusterBuilder::new(cluster_name).await;
-    let const_selector = Arc::new(ConstNodeSelector::new(vec![
-        peer_factory(1),
-        peer_factory(2),
-        peer_factory(3),
-    ]));
-    let cluster = builder
-        .with_datanodes(datanodes as u32)
-        .with_store_config(store_config)
-        .with_datanode_wal_config(DatanodeWalConfig::Kafka(DatanodeKafkaConfig {
-            connection: KafkaConnectionConfig {
-                broker_endpoints: endpoints.clone(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }))
-        .with_metasrv_wal_config(MetasrvWalConfig::Kafka(MetasrvKafkaConfig {
-            connection: KafkaConnectionConfig {
-                broker_endpoints: endpoints,
-                ..Default::default()
-            },
-            kafka_topic: KafkaTopicConfig {
-                num_topics: 3,
-                topic_name_prefix: Uuid::new_v4().to_string(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }))
-        .with_shared_home_dir(Arc::new(home_dir))
-        .with_meta_selector(const_selector.clone())
-        .build(true)
-        .await;
+    let (cluster, _guard) =
+        build_kafka_cluster("test_region_migration", &store_type, endpoints, [1, 2, 3]).await;
     let mut logical_timer = 1685508715000;
     let table_metadata_manager = cluster.metasrv.table_metadata_manager().clone();
 
@@ -198,8 +169,8 @@ pub async fn test_region_migration(store_type: StorageType, endpoints: Vec<Strin
             )),
             RegionMigrationProcedureTask::new(
                 region_id,
-                peer_factory(from_peer_id),
-                peer_factory(to_peer_id),
+                peer(from_peer_id),
+                peer(to_peer_id),
                 Duration::from_millis(1000),
                 RegionMigrationTriggerReason::Manual,
             ),
@@ -255,8 +226,8 @@ pub async fn test_region_migration(store_type: StorageType, endpoints: Vec<Strin
             )),
             RegionMigrationProcedureTask::new(
                 region_id,
-                peer_factory(from_peer_id),
-                peer_factory(to_peer_id),
+                peer(from_peer_id),
+                peer(to_peer_id),
                 Duration::from_millis(1000),
                 RegionMigrationTriggerReason::Manual,
             ),
@@ -281,48 +252,8 @@ pub async fn test_metric_table_region_migration_by_sql(
     store_type: StorageType,
     endpoints: Vec<String>,
 ) {
-    let cluster_name = "test_region_migration";
-    let peer_factory = |id| Peer {
-        id,
-        addr: PEER_PLACEHOLDER_ADDR.to_string(),
-    };
-
-    // Prepares test cluster.
-    let (store_config, _guard) = get_test_store_config(&store_type);
-    let home_dir = create_temp_dir("test_migration_data_home");
-    let datanodes = 5u64;
-    let builder = GreptimeDbClusterBuilder::new(cluster_name).await;
-    let const_selector = Arc::new(ConstNodeSelector::new(vec![
-        peer_factory(1),
-        peer_factory(2),
-        peer_factory(3),
-    ]));
-    let cluster = builder
-        .with_datanodes(datanodes as u32)
-        .with_store_config(store_config)
-        .with_datanode_wal_config(DatanodeWalConfig::Kafka(DatanodeKafkaConfig {
-            connection: KafkaConnectionConfig {
-                broker_endpoints: endpoints.clone(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }))
-        .with_metasrv_wal_config(MetasrvWalConfig::Kafka(MetasrvKafkaConfig {
-            connection: KafkaConnectionConfig {
-                broker_endpoints: endpoints,
-                ..Default::default()
-            },
-            kafka_topic: KafkaTopicConfig {
-                num_topics: 3,
-                topic_name_prefix: Uuid::new_v4().to_string(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }))
-        .with_shared_home_dir(Arc::new(home_dir))
-        .with_meta_selector(const_selector.clone())
-        .build(true)
-        .await;
+    let (cluster, _guard) =
+        build_kafka_cluster("test_region_migration", &store_type, endpoints, [1, 2, 3]).await;
     // Prepares test metric tables.
     let table_id = prepare_testing_metric_table(&cluster).await;
     let query_ctx = QueryContext::arc();
@@ -361,22 +292,10 @@ pub async fn test_metric_table_region_migration_by_sql(
     info!("Started region procedure: {}!", procedure_id);
 
     // Waits condition by checking procedure state
-    let frontend = cluster.fe_instance().clone();
-    let procedure_id_for_closure = procedure_id.clone();
-    wait_condition(
+    migration::wait_for_migration(
+        cluster.fe_instance(),
+        &procedure_id,
         Duration::from_secs(10),
-        Box::pin(async move {
-            loop {
-                let state = query_procedure_by_sql(&frontend, &procedure_id_for_closure).await;
-                if state == "{\"status\":\"Done\"}" {
-                    info!("Migration done: {state}");
-                    break;
-                } else {
-                    info!("Migration not finished: {state}");
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-            }
-        }),
     )
     .await;
 
@@ -441,48 +360,8 @@ async fn test_region_migration_by_sql_inner(
     endpoints: Vec<String>,
     simulate_offline_source: bool,
 ) {
-    let cluster_name = "test_region_migration";
-    let peer_factory = |id| Peer {
-        id,
-        addr: PEER_PLACEHOLDER_ADDR.to_string(),
-    };
-
-    // Prepares test cluster.
-    let (store_config, _guard) = get_test_store_config(&store_type);
-    let home_dir = create_temp_dir("test_migration_data_home");
-    let datanodes = 5u64;
-    let builder = GreptimeDbClusterBuilder::new(cluster_name).await;
-    let const_selector = Arc::new(ConstNodeSelector::new(vec![
-        peer_factory(1),
-        peer_factory(2),
-        peer_factory(3),
-    ]));
-    let mut cluster = builder
-        .with_datanodes(datanodes as u32)
-        .with_store_config(store_config)
-        .with_datanode_wal_config(DatanodeWalConfig::Kafka(DatanodeKafkaConfig {
-            connection: KafkaConnectionConfig {
-                broker_endpoints: endpoints.clone(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }))
-        .with_metasrv_wal_config(MetasrvWalConfig::Kafka(MetasrvKafkaConfig {
-            connection: KafkaConnectionConfig {
-                broker_endpoints: endpoints,
-                ..Default::default()
-            },
-            kafka_topic: KafkaTopicConfig {
-                num_topics: 3,
-                topic_name_prefix: Uuid::new_v4().to_string(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }))
-        .with_shared_home_dir(Arc::new(home_dir))
-        .with_meta_selector(const_selector.clone())
-        .build(true)
-        .await;
+    let (mut cluster, _guard) =
+        build_kafka_cluster("test_region_migration", &store_type, endpoints, [1, 2, 3]).await;
     let table_metadata_manager = cluster.metasrv.table_metadata_manager().clone();
     let (actor_db, _actor_grpc_server) = setup_authenticated_grpc_database(
         cluster.fe_instance().clone(),
@@ -523,27 +402,15 @@ async fn test_region_migration_by_sql_inner(
     let region_id = RegionId::new(table_id, from_regions.leader_regions[0]);
     // Trigger region migration.
     let procedure_id =
-        trigger_migration_by_grpc(&actor_db, region_id.as_u64(), from_peer_id, to_peer_id).await;
+        migration::migrate_region(&actor_db, region_id.as_u64(), from_peer_id, to_peer_id).await;
 
     info!("Started region procedure: {}!", procedure_id);
 
     // Waits condition by checking procedure state
-    let frontend = cluster.fe_instance().clone();
-    let procedure_id_for_closure = procedure_id.clone();
-    wait_condition(
+    migration::wait_for_migration(
+        cluster.fe_instance(),
+        &procedure_id,
         Duration::from_secs(10),
-        Box::pin(async move {
-            loop {
-                let state = query_procedure_by_sql(&frontend, &procedure_id_for_closure).await;
-                if state == "{\"status\":\"Done\"}" {
-                    info!("Migration done: {state}");
-                    break;
-                } else {
-                    info!("Migration not finished: {state}");
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-            }
-        }),
     )
     .await;
 
@@ -610,21 +477,10 @@ async fn test_region_migration_by_sql_inner(
             from_peer_id,
         )
         .await;
-        let frontend = cluster.fe_instance().clone();
-        let procedure_id_for_closure = offline_procedure_id.clone();
-        wait_condition(
+        migration::wait_for_migration(
+            cluster.fe_instance(),
+            &offline_procedure_id,
             default_distributed_time_constants().region_lease + Duration::from_secs(10),
-            Box::pin(async move {
-                loop {
-                    let state = query_procedure_by_sql(&frontend, &procedure_id_for_closure).await;
-                    if state == "{\"status\":\"Done\"}" {
-                        info!("Offline-source migration done: {state}");
-                        break;
-                    }
-                    info!("Offline-source migration not finished: {state}");
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-            }),
         )
         .await;
 
@@ -682,8 +538,8 @@ async fn test_region_migration_by_sql_inner(
             )),
             RegionMigrationProcedureTask::new(
                 region_id,
-                peer_factory(from_peer_id),
-                peer_factory(to_peer_id),
+                peer(from_peer_id),
+                peer(to_peer_id),
                 Duration::from_millis(1000),
                 RegionMigrationTriggerReason::Manual,
             ),
@@ -702,48 +558,13 @@ pub async fn test_region_migration_multiple_regions(
     store_type: StorageType,
     endpoints: Vec<String>,
 ) {
-    let cluster_name = "test_region_migration_multiple_regions";
-    let peer_factory = |id| Peer {
-        id,
-        addr: PEER_PLACEHOLDER_ADDR.to_string(),
-    };
-
-    // Prepares test cluster.
-    let (store_config, _guard) = get_test_store_config(&store_type);
-    let home_dir = create_temp_dir("test_region_migration_multiple_regions_data_home");
-    let datanodes = 5u64;
-    let builder = GreptimeDbClusterBuilder::new(cluster_name).await;
-    let const_selector = Arc::new(ConstNodeSelector::new(vec![
-        peer_factory(1),
-        peer_factory(2),
-        peer_factory(2),
-    ]));
-    let cluster = builder
-        .with_datanodes(datanodes as u32)
-        .with_store_config(store_config)
-        .with_datanode_wal_config(DatanodeWalConfig::Kafka(DatanodeKafkaConfig {
-            connection: KafkaConnectionConfig {
-                broker_endpoints: endpoints.clone(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }))
-        .with_metasrv_wal_config(MetasrvWalConfig::Kafka(MetasrvKafkaConfig {
-            connection: KafkaConnectionConfig {
-                broker_endpoints: endpoints,
-                ..Default::default()
-            },
-            kafka_topic: KafkaTopicConfig {
-                num_topics: 3,
-                topic_name_prefix: Uuid::new_v4().to_string(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }))
-        .with_shared_home_dir(Arc::new(home_dir))
-        .with_meta_selector(const_selector.clone())
-        .build(true)
-        .await;
+    let (cluster, _guard) = build_kafka_cluster(
+        "test_region_migration_multiple_regions",
+        &store_type,
+        endpoints,
+        [1, 2, 2],
+    )
+    .await;
     let mut logical_timer = 1685508715000;
     let table_metadata_manager = cluster.metasrv.table_metadata_manager().clone();
 
@@ -792,8 +613,8 @@ pub async fn test_region_migration_multiple_regions(
             )),
             RegionMigrationProcedureTask::new(
                 region_id,
-                peer_factory(from_peer_id),
-                peer_factory(to_peer_id),
+                peer(from_peer_id),
+                peer(to_peer_id),
                 Duration::from_millis(1000),
                 RegionMigrationTriggerReason::Manual,
             ),
@@ -859,8 +680,8 @@ pub async fn test_region_migration_multiple_regions(
             )),
             RegionMigrationProcedureTask::new(
                 region_id,
-                peer_factory(from_peer_id),
-                peer_factory(to_peer_id),
+                peer(from_peer_id),
+                peer(to_peer_id),
                 Duration::from_millis(1000),
                 RegionMigrationTriggerReason::Manual,
             ),
@@ -872,48 +693,13 @@ pub async fn test_region_migration_multiple_regions(
 
 /// A region migration test for a region server contains all regions of the table.
 pub async fn test_region_migration_all_regions(store_type: StorageType, endpoints: Vec<String>) {
-    let cluster_name = "test_region_migration_all_regions";
-    let peer_factory = |id| Peer {
-        id,
-        addr: PEER_PLACEHOLDER_ADDR.to_string(),
-    };
-
-    // Prepares test cluster.
-    let (store_config, _guard) = get_test_store_config(&store_type);
-    let home_dir = create_temp_dir("test_region_migration_all_regions_data_home");
-    let datanodes = 5u64;
-    let builder = GreptimeDbClusterBuilder::new(cluster_name).await;
-    let const_selector = Arc::new(ConstNodeSelector::new(vec![
-        peer_factory(2),
-        peer_factory(2),
-        peer_factory(2),
-    ]));
-    let cluster = builder
-        .with_datanodes(datanodes as u32)
-        .with_store_config(store_config)
-        .with_datanode_wal_config(DatanodeWalConfig::Kafka(DatanodeKafkaConfig {
-            connection: KafkaConnectionConfig {
-                broker_endpoints: endpoints.clone(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }))
-        .with_metasrv_wal_config(MetasrvWalConfig::Kafka(MetasrvKafkaConfig {
-            connection: KafkaConnectionConfig {
-                broker_endpoints: endpoints,
-                ..Default::default()
-            },
-            kafka_topic: KafkaTopicConfig {
-                num_topics: 3,
-                topic_name_prefix: Uuid::new_v4().to_string(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }))
-        .with_shared_home_dir(Arc::new(home_dir))
-        .with_meta_selector(const_selector.clone())
-        .build(true)
-        .await;
+    let (cluster, _guard) = build_kafka_cluster(
+        "test_region_migration_all_regions",
+        &store_type,
+        endpoints,
+        [2, 2, 2],
+    )
+    .await;
     let mut logical_timer = 1685508715000;
     let table_metadata_manager = cluster.metasrv.table_metadata_manager().clone();
 
@@ -954,8 +740,8 @@ pub async fn test_region_migration_all_regions(store_type: StorageType, endpoint
             )),
             RegionMigrationProcedureTask::new(
                 region_id,
-                peer_factory(from_peer_id),
-                peer_factory(to_peer_id),
+                peer(from_peer_id),
+                peer(to_peer_id),
                 Duration::from_millis(1000),
                 RegionMigrationTriggerReason::Manual,
             ),
@@ -1019,8 +805,8 @@ pub async fn test_region_migration_all_regions(store_type: StorageType, endpoint
             )),
             RegionMigrationProcedureTask::new(
                 region_id,
-                peer_factory(from_peer_id),
-                peer_factory(to_peer_id),
+                peer(from_peer_id),
+                peer(to_peer_id),
                 Duration::from_millis(1000),
                 RegionMigrationTriggerReason::Manual,
             ),
@@ -1034,48 +820,13 @@ pub async fn test_region_migration_incorrect_from_peer(
     store_type: StorageType,
     endpoints: Vec<String>,
 ) {
-    let cluster_name = "test_region_migration_incorrect_from_peer";
-    let peer_factory = |id| Peer {
-        id,
-        addr: PEER_PLACEHOLDER_ADDR.to_string(),
-    };
-
-    // Prepares test cluster.
-    let (store_config, _guard) = get_test_store_config(&store_type);
-    let home_dir = create_temp_dir("test_region_migration_incorrect_from_peer_data_home");
-    let datanodes = 5u64;
-    let builder = GreptimeDbClusterBuilder::new(cluster_name).await;
-    let const_selector = Arc::new(ConstNodeSelector::new(vec![
-        peer_factory(1),
-        peer_factory(2),
-        peer_factory(3),
-    ]));
-    let cluster = builder
-        .with_datanodes(datanodes as u32)
-        .with_store_config(store_config)
-        .with_datanode_wal_config(DatanodeWalConfig::Kafka(DatanodeKafkaConfig {
-            connection: KafkaConnectionConfig {
-                broker_endpoints: endpoints.clone(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }))
-        .with_metasrv_wal_config(MetasrvWalConfig::Kafka(MetasrvKafkaConfig {
-            connection: KafkaConnectionConfig {
-                broker_endpoints: endpoints,
-                ..Default::default()
-            },
-            kafka_topic: KafkaTopicConfig {
-                num_topics: 3,
-                topic_name_prefix: Uuid::new_v4().to_string(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }))
-        .with_shared_home_dir(Arc::new(home_dir))
-        .with_meta_selector(const_selector.clone())
-        .build(true)
-        .await;
+    let (cluster, _guard) = build_kafka_cluster(
+        "test_region_migration_incorrect_from_peer",
+        &store_type,
+        endpoints,
+        [1, 2, 3],
+    )
+    .await;
     let logical_timer = 1685508715000;
     let table_metadata_manager = cluster.metasrv.table_metadata_manager().clone();
 
@@ -1103,8 +854,8 @@ pub async fn test_region_migration_incorrect_from_peer(
             )),
             RegionMigrationProcedureTask::new(
                 region_id,
-                peer_factory(5),
-                peer_factory(1),
+                peer(5),
+                peer(1),
                 Duration::from_millis(1000),
                 RegionMigrationTriggerReason::Manual,
             ),
@@ -1122,48 +873,13 @@ pub async fn test_region_migration_incorrect_region_id(
     store_type: StorageType,
     endpoints: Vec<String>,
 ) {
-    let cluster_name = "test_region_migration_incorrect_region_id";
-    let peer_factory = |id| Peer {
-        id,
-        addr: PEER_PLACEHOLDER_ADDR.to_string(),
-    };
-
-    // Prepares test cluster.
-    let (store_config, _guard) = get_test_store_config(&store_type);
-    let home_dir = create_temp_dir("test_region_migration_incorrect_region_id_data_home");
-    let datanodes = 5u64;
-    let builder = GreptimeDbClusterBuilder::new(cluster_name).await;
-    let const_selector = Arc::new(ConstNodeSelector::new(vec![
-        peer_factory(1),
-        peer_factory(2),
-        peer_factory(3),
-    ]));
-    let cluster = builder
-        .with_datanodes(datanodes as u32)
-        .with_store_config(store_config)
-        .with_datanode_wal_config(DatanodeWalConfig::Kafka(DatanodeKafkaConfig {
-            connection: KafkaConnectionConfig {
-                broker_endpoints: endpoints.clone(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }))
-        .with_metasrv_wal_config(MetasrvWalConfig::Kafka(MetasrvKafkaConfig {
-            connection: KafkaConnectionConfig {
-                broker_endpoints: endpoints,
-                ..Default::default()
-            },
-            kafka_topic: KafkaTopicConfig {
-                num_topics: 3,
-                topic_name_prefix: Uuid::new_v4().to_string(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }))
-        .with_shared_home_dir(Arc::new(home_dir))
-        .with_meta_selector(const_selector.clone())
-        .build(true)
-        .await;
+    let (cluster, _guard) = build_kafka_cluster(
+        "test_region_migration_incorrect_region_id",
+        &store_type,
+        endpoints,
+        [1, 2, 3],
+    )
+    .await;
     let logical_timer = 1685508715000;
     let table_metadata_manager = cluster.metasrv.table_metadata_manager().clone();
 
@@ -1191,8 +907,8 @@ pub async fn test_region_migration_incorrect_region_id(
             )),
             RegionMigrationProcedureTask::new(
                 region_id,
-                peer_factory(2),
-                peer_factory(1),
+                peer(2),
+                peer(1),
                 Duration::from_millis(1000),
                 RegionMigrationTriggerReason::Manual,
             ),
@@ -1204,6 +920,216 @@ pub async fn test_region_migration_incorrect_region_id(
         err,
         meta_srv::error::Error::RegionRouteNotFound { .. }
     ));
+}
+
+/// Migrates a region while writers keep inserting rows, then checks that the new leader
+/// has every acknowledged row.
+pub async fn test_region_migration_with_live_writes(
+    store_type: StorageType,
+    endpoints: Vec<String>,
+) {
+    const WRITERS: usize = 4;
+    let (cluster, _guard) = build_kafka_cluster(
+        "test_region_migration_with_live_writes",
+        &store_type,
+        endpoints,
+        [1, 2, 3],
+    )
+    .await;
+    let table_metadata_manager = cluster.metasrv.table_metadata_manager().clone();
+    let instance = cluster.fe_instance().clone();
+
+    run_sql(
+        &instance,
+        "CREATE TABLE live_writes (row_id BIGINT PRIMARY KEY, ts TIMESTAMP TIME INDEX)",
+        QueryContext::arc(),
+    )
+    .await
+    .unwrap();
+    let table = instance
+        .catalog_manager()
+        .table(
+            DEFAULT_CATALOG_NAME,
+            DEFAULT_SCHEMA_NAME,
+            "live_writes",
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let table_id = table.table_info().table_id();
+    let (from_peer_id, from_regions) = find_region_distribution(&table_metadata_manager, table_id)
+        .await
+        .pop_first()
+        .unwrap();
+    let region_id = RegionId::new(table_id, from_regions.leader_regions[0]);
+    let to_peer_id = *cluster
+        .datanode_instances
+        .keys()
+        .filter(|id| **id != from_peer_id)
+        .min()
+        .unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let (ready_tx, mut ready_rx) = tokio::sync::mpsc::unbounded_channel();
+    // Dropping the set on a failure aborts the writers before the cluster is torn down.
+    let mut writers = JoinSet::new();
+    for writer in 0..WRITERS {
+        let (instance, stop, ready_tx) = (instance.clone(), stop.clone(), ready_tx.clone());
+        writers.spawn(async move {
+            let mut acked = Vec::new();
+            let mut id = writer as i64;
+            while !stop.load(Ordering::Relaxed) {
+                let sql = format!("INSERT INTO live_writes VALUES ({id}, {id})");
+                let start = current_time_millis();
+                let result = instance.do_query(&sql, QueryContext::arc()).await.remove(0);
+                let end = current_time_millis();
+                match result {
+                    Ok(output) => {
+                        assert!(
+                            matches!(output.data, OutputData::AffectedRows(1)),
+                            "writer {writer}: inserting id {id} did not affect one row"
+                        );
+                        if acked.is_empty() {
+                            ready_tx.send(writer).unwrap();
+                        }
+                        acked.push((id, start, end));
+                    }
+                    Err(err) => {
+                        assert!(
+                            matches!(
+                                err.status_code(),
+                                StatusCode::RegionNotFound
+                                    | StatusCode::RegionNotReady
+                                    | StatusCode::RegionReadonly
+                                    | StatusCode::RegionBusy
+                            ) || err.is_retryable(),
+                            "writer {writer}: unexpected error inserting id {id}: {err:?}"
+                        );
+                    }
+                }
+                id += WRITERS as i64;
+            }
+            acked
+        });
+    }
+    let mut ready = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while ready.len() < WRITERS {
+            tokio::select! {
+                Some(writer) = ready_rx.recv() => ready.push(writer),
+                Some(exited) = writers.join_next() => {
+                    panic!("a writer exited before every writer was ready: {exited:?}")
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("only writers {ready:?} had an insert acknowledged within 30s"));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let procedure_id = tokio::time::timeout_at(
+        deadline,
+        trigger_migration_by_sql(&cluster, region_id.as_u64(), from_peer_id, to_peer_id),
+    )
+    .await
+    .expect("submitting the migration timed out");
+    let (procedure_start, procedure_end) = tokio::time::timeout_at(deadline, async {
+        loop {
+            let procedure = cluster
+                .metasrv
+                .procedure_manager()
+                .list_procedures()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|procedure| procedure.id.to_string() == procedure_id)
+                .unwrap();
+            let state = &procedure.state;
+            assert!(
+                !state.is_failed() && !state.is_poisoned(),
+                "migration {procedure_id} failed: {:?}",
+                state.error()
+            );
+            // The runner reports Done before it stamps the end time.
+            if state.is_done() && procedure.end_time_ms != 0 {
+                return (procedure.start_time_ms, procedure.end_time_ms);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("migration {procedure_id} did not finish within 30s"));
+    stop.store(true, Ordering::Relaxed);
+
+    // Every acknowledged id. Writers own disjoint id sequences, so its size is the count.
+    let mut expected = HashSet::new();
+    let mut overlapping = 0;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(joined) = writers.join_next().await {
+            let writer_acked = joined.unwrap();
+            // The procedure and the writers read the same millisecond clock. Strict
+            // comparisons keep an insert that shares only a boundary millisecond from counting.
+            overlapping += writer_acked
+                .iter()
+                .filter(|(_, start, end)| *start < procedure_end && *end > procedure_start)
+                .count();
+            expected.extend(writer_acked.into_iter().map(|(id, _, _)| id));
+        }
+    })
+    .await
+    .expect("writers did not stop within 30s after the migration");
+    let acked = expected.len();
+    info!(
+        "Migrated {region_id} from {from_peer_id} to {to_peer_id}, procedure ran {} ms; acked inserts overlapping it: {overlapping}; writers got {acked} acked inserts",
+        procedure_end - procedure_start
+    );
+    assert!(
+        overlapping > 0,
+        "no acknowledged insert overlapped the migration procedure"
+    );
+
+    assert_eq!(
+        find_region_distribution(&table_metadata_manager, table_id).await,
+        RegionDistribution::from([(to_peer_id, from_regions)])
+    );
+    let target = cluster.datanode_instances[&to_peer_id]
+        .region_server()
+        .mito_engine()
+        .unwrap();
+    assert_eq!(target.role(region_id), Some(RegionRole::Leader));
+
+    // -1 is outside every writer's sequence, so no earlier attempt can have written it.
+    let output = run_sql(
+        &instance,
+        "INSERT INTO live_writes VALUES (-1, 0)",
+        QueryContext::arc(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(output.data, OutputData::AffectedRows(1)));
+    expected.insert(-1);
+
+    // Scans the target's engine directly, so the check does not depend on the frontend's
+    // route cache. The frontend insert above must have landed there too.
+    let mut stream = target
+        .scan_to_stream(region_id, ScanRequest::default())
+        .await
+        .unwrap();
+    while let Some(batch) = stream.next().await {
+        let batch = batch.unwrap();
+        let ids = batch
+            .column_by_name("row_id")
+            .unwrap()
+            .as_primitive::<Int64Type>();
+        for id in ids.iter() {
+            expected.remove(&id.expect("row_id is null"));
+        }
+    }
+    assert!(
+        expected.is_empty(),
+        "acknowledged ids missing on the target: {expected:?}"
+    );
 }
 
 struct ConstNodeSelector {
@@ -1228,6 +1154,55 @@ impl Selector for ConstNodeSelector {
     ) -> MetaResult<Self::Output> {
         Ok(self.peers.clone())
     }
+}
+
+fn peer(id: u64) -> Peer {
+    Peer {
+        id,
+        addr: PEER_PLACEHOLDER_ADDR.to_string(),
+    }
+}
+
+/// Starts a 5-datanode cluster on Kafka WAL whose metasrv places new regions on `region_peers`.
+async fn build_kafka_cluster(
+    name: &str,
+    store_type: &StorageType,
+    endpoints: Vec<String>,
+    region_peers: [u64; 3],
+) -> (GreptimeDbCluster, TempDirGuard) {
+    let (store_config, guard) = get_test_store_config(store_type);
+    let home_dir = create_temp_dir(&format!("{name}_data_home"));
+    let selector = Arc::new(ConstNodeSelector::new(
+        region_peers.into_iter().map(peer).collect(),
+    ));
+    let cluster = GreptimeDbClusterBuilder::new(name)
+        .await
+        .with_datanodes(5)
+        .with_store_config(store_config)
+        .with_datanode_wal_config(DatanodeWalConfig::Kafka(DatanodeKafkaConfig {
+            connection: KafkaConnectionConfig {
+                broker_endpoints: endpoints.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }))
+        .with_metasrv_wal_config(MetasrvWalConfig::Kafka(MetasrvKafkaConfig {
+            connection: KafkaConnectionConfig {
+                broker_endpoints: endpoints,
+                ..Default::default()
+            },
+            kafka_topic: KafkaTopicConfig {
+                num_topics: 3,
+                topic_name_prefix: Uuid::new_v4().to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }))
+        .with_shared_home_dir(Arc::new(home_dir))
+        .with_meta_selector(selector)
+        .build(true)
+        .await;
+    (cluster, guard)
 }
 
 async fn wait_condition(timeout: Duration, condition: BoxFuture<'static, ()>) {
@@ -1426,55 +1401,7 @@ async fn trigger_migration_by_sql(
     column.value(0).to_string()
 }
 
-/// Triggers region migration through the authenticated public gRPC SQL endpoint.
-async fn trigger_migration_by_grpc(
-    database: &Database,
-    region_id: u64,
-    from_peer_id: u64,
-    to_peer_id: u64,
-) -> String {
-    let output = database
-        .sql(format!(
-            "admin migrate_region({region_id}, {from_peer_id}, {to_peer_id})"
-        ))
-        .await
-        .unwrap();
-    let recordbatches = match output.data {
-        OutputData::RecordBatches(recordbatches) => recordbatches,
-        OutputData::Stream(stream) => RecordBatches::try_collect(stream).await.unwrap(),
-        OutputData::AffectedRows(_) => unreachable!(),
-    };
-
-    let record_batch = &recordbatches.take()[0];
-    record_batch
-        .column(0)
-        .as_string::<i32>()
-        .value(0)
-        .to_string()
-}
-
 /// Query procedure state by SQL.
-async fn query_procedure_by_sql(instance: &Arc<Instance>, pid: &str) -> String {
-    let OutputData::RecordBatches(recordbatches) = run_sql(
-        instance,
-        &format!("admin procedure_state('{pid}')"),
-        QueryContext::arc(),
-    )
-    .await
-    .unwrap()
-    .data
-    else {
-        unreachable!();
-    };
-
-    info!("SQL result:\n {}", recordbatches.pretty_print().unwrap());
-
-    let record_batch = &recordbatches.take()[0];
-    let column = record_batch.column(0);
-    let column = column.as_string::<i32>();
-    column.value(0).to_string()
-}
-
 async fn insert_values(instance: &Arc<Instance>, ts: u64) -> Vec<ServerResult<Output>> {
     let query_ctx = QueryContext::arc();
 

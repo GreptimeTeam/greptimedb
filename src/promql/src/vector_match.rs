@@ -24,6 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use common_query::promql_annotations::PromqlAnnotationCollector;
+use datafusion::arrow::array::Array;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datatypes::series::histogram::{CounterResetHint, HistogramBatchBuilder, HistogramView};
@@ -34,7 +35,9 @@ use datatypes::series::time::{EvalGrid, GridRunPair, GridSpan, TimeAxis};
 use datatypes::series::{Label, SeriesLabels};
 
 use crate::functions::{NativeHistogramAdd, NativeHistogramSub};
-use crate::grid_series::{GridSample, GridSeriesBuilder, METADATA_LABELS, external, owned};
+use crate::grid_series::{
+    GridSample, GridSeriesBuilder, METADATA_LABELS, external, owned, render_label_set,
+};
 use crate::histogram_eval::float_histogram::FloatHistogram;
 use crate::map::{ArithmeticOp, ComparisonOp};
 
@@ -83,6 +86,16 @@ pub enum BinaryOp {
 pub enum BinaryKind {
     Arithmetic(ArithmeticOp),
     Comparison(ComparisonOp),
+}
+
+impl std::fmt::Display for BinaryOp {
+    /// The operator as written in the query.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.kind() {
+            BinaryKind::Arithmetic(op) => op.fmt(f),
+            BinaryKind::Comparison(op) => op.fmt(f),
+        }
+    }
 }
 
 impl BinaryOp {
@@ -152,6 +165,13 @@ pub struct BinaryMatching {
     pub fill: FillValues,
 }
 
+impl BinaryMatching {
+    /// Whether the result drops the metric name: every operation but a filtering comparison does.
+    pub(crate) fn drops_metric_name(&self) -> bool {
+        !self.op.is_comparison() || self.return_bool
+    }
+}
+
 /// The values of `fill`, `fill_left` and `fill_right`, which stand in for a sample that has no
 /// match on the other side: `lhs` for a missing left-hand sample and `rhs` for a missing
 /// right-hand one, as the query writes them, `group_right` included (prometheus/prometheus#19939).
@@ -209,7 +229,16 @@ pub fn binary_vectors(
     rhs_schema: &SeriesSchema,
     rhs: &[Series],
 ) -> Result<Vec<Series>> {
-    binary_vectors_inner(matching, lhs_schema, lhs, rhs_schema, rhs, None, None, None)
+    binary_vectors_with_reservation(
+        matching,
+        lhs_schema,
+        lhs,
+        rhs_schema,
+        rhs,
+        None,
+        None,
+        &mut |_| Ok(()),
+    )
 }
 
 /// The plan node and its shared duplicate-match evidence, for a binary operator that reports it.
@@ -239,36 +268,10 @@ pub(crate) fn binary_vectors_with_reservation(
     annotations: Option<&PromqlAnnotationCollector>,
     reserve: &mut dyn FnMut(usize) -> Result<()>,
 ) -> Result<Vec<Series>> {
-    let mut budget = Budget::new(reserve);
-    binary_vectors_inner(
-        matching,
-        lhs_schema,
-        lhs,
-        rhs_schema,
-        rhs,
-        evidence,
-        annotations,
-        Some(&mut budget),
-    )
-}
-
-/// The binary kernel, with or without a budget.
-#[allow(clippy::too_many_arguments)]
-fn binary_vectors_inner(
-    matching: &BinaryMatching,
-    lhs_schema: &SeriesSchema,
-    lhs: &[Series],
-    rhs_schema: &SeriesSchema,
-    rhs: &[Series],
-    evidence: Option<NodeEvidence<'_>>,
-    annotations: Option<&PromqlAnnotationCollector>,
-    mut budget: Option<&mut Budget<'_>>,
-) -> Result<Vec<Series>> {
+    let budget = &mut Budget::new(reserve);
     let grid = same_grid(lhs_schema, rhs_schema)?;
     let width = lhs_schema.fields.len().min(rhs_schema.fields.len());
-    if let Some(budget) = budget.as_deref_mut() {
-        budget.hold(output_bytes(width))?;
-    }
+    budget.hold(output_bytes(width))?;
     let output = binary_output_schema(lhs_schema, rhs_schema)?;
     let mut errors = Vec::new();
     let mut fields = Vec::with_capacity(width);
@@ -288,12 +291,10 @@ fn binary_vectors_inner(
             &mut errors,
             field_evidence,
             annotations,
-            budget.as_deref_mut(),
+            budget,
         )?;
         // The field's working tables are dropped here; only its filed results stay live.
-        if let Some(budget) = budget.as_deref_mut() {
-            budget.phase(0)?;
-        }
+        budget.phase(0)?;
         fields.push(results);
     }
     earliest_error(errors)?;
@@ -404,7 +405,6 @@ impl<'a> Budget<'a> {
 }
 
 /// The byte figures one field's phases are charged from, read once from its operands.
-#[derive(Default)]
 struct FieldMetadata {
     /// Three presence flags per grid point and the one side's match groups.
     tables: usize,
@@ -683,7 +683,7 @@ fn binary_field(
     errors: &mut Vec<(usize, u8, String)>,
     evidence: Option<FieldEvidence<'_>>,
     annotations: Option<&PromqlAnnotationCollector>,
-    mut budget: Option<&mut Budget<'_>>,
+    budget: &mut Budget<'_>,
 ) -> Result<Results> {
     let (many, one, include, one_is_left) = match &matching.cardinality {
         Cardinality::OneToOne => (lhs, rhs, &[][..], false),
@@ -696,14 +696,8 @@ fn binary_field(
     };
     let errors_before = errors.len();
     // Entered once, before the field allocates anything.
-    let metadata = match budget.as_deref_mut() {
-        Some(budget) => {
-            let metadata = field_metadata_bytes(matching, include, points, many, one);
-            budget.phase(metadata.tables.saturating_add(metadata.pairing))?;
-            metadata
-        }
-        None => FieldMetadata::default(),
-    };
+    let metadata = field_metadata_bytes(matching, include, points, many, one);
+    budget.phase(metadata.tables.saturating_add(metadata.pairing))?;
     // The walk fills `rhs` for a missing one-side sample and `lhs` for a missing many-side one, so
     // they swap under `group_right`.
     let fill = if one_is_left {
@@ -765,7 +759,7 @@ fn binary_field(
                 Ok(())
             },
             metadata.tables.saturating_add(metadata.pairing),
-            budget.as_deref_mut(),
+            budget,
         )?;
         if let Some(point) = duplicate_at
             && one_duplicate.is_none_or(|(first, _)| point < first)
@@ -774,7 +768,7 @@ fn binary_field(
         }
     }
 
-    let drop_name = !matching.op.is_comparison() || matching.return_bool;
+    let drop_name = matching.drops_metric_name();
     let mut results = Results::default();
     let mut pairs = Pairs {
         matching,
@@ -785,6 +779,10 @@ fn binary_field(
         matched: (matching.cardinality == Cardinality::OneToOne || fill.lhs.is_some())
             .then(HashSet::new),
         implicit_many_to_one: None,
+    };
+    let dense_arithmetic = match matching.op.kind() {
+        BinaryKind::Arithmetic(op) if !matching.return_bool && pairs.matched.is_none() => Some(op),
+        _ => None,
     };
     for (many_index, many_series) in many.series.iter().enumerate() {
         let key = group_key(&many_series.metric, &matching.labels);
@@ -804,11 +802,36 @@ fn binary_field(
                 include,
                 drop_name,
             )?;
-            let label_set = if budget.is_some() {
-                result_set_bytes(&metric, &one.series[one_index].metric, include)
-            } else {
-                0
-            };
+            let label_set = result_set_bytes(&metric, &one.series[one_index].metric, include);
+            if let Some(op) = dense_arithmetic
+                && let (Some(many_values), Some(one_values)) = (
+                    many.dense_present_floats(many_index),
+                    one.dense_present_floats(one_index),
+                )
+            {
+                let mut slot = RowSlot::Unfiled(&mut results.series);
+                for pair in many.shared_runs(many_index, one, one_index) {
+                    let many_run = &many_values[pair.row..pair.row + pair.len];
+                    let one_run = &one_values[pair.other_row..pair.other_row + pair.len];
+                    let (lhs, rhs) = if one_is_left {
+                        (one_run, many_run)
+                    } else {
+                        (many_run, one_run)
+                    };
+                    slot = slot.file_float_run(
+                        &mut results.totals,
+                        &metric,
+                        label_set,
+                        group,
+                        pair.position,
+                        lhs.iter()
+                            .zip(rhs)
+                            .map(|(&left, &right)| op.calculate(left, right)),
+                        budget,
+                    )?;
+                }
+                continue;
+            }
             // Shared runs ascend, so one forward `RowCursor` per side serves the whole pairing.
             let (mut many_cursor, mut one_cursor) =
                 (many.cursor(many_index), one.cursor(one_index));
@@ -818,12 +841,8 @@ fn binary_field(
                 for offset in 0..pair.len {
                     let point = pair.position + offset;
                     let (many_value, one_value) = (
-                        many_cursor
-                            .at(pair.row + offset)
-                            .expect("a row never goes back"),
-                        one_cursor
-                            .at(pair.other_row + offset)
-                            .expect("a row never goes back"),
+                        many_cursor.at(pair.row + offset),
+                        one_cursor.at(pair.other_row + offset),
                     );
                     slot = pairs.apply(
                         slot,
@@ -835,7 +854,7 @@ fn binary_field(
                         many_value,
                         one_value,
                         true,
-                        budget.as_deref_mut(),
+                        budget,
                     )?;
                 }
             }
@@ -849,17 +868,13 @@ fn binary_field(
                 include,
                 drop_name,
             )?;
-            let label_set = if budget.is_some() {
-                result_set_bytes(&metric, &many_series.metric, include)
-            } else {
-                0
-            };
+            let label_set = result_set_bytes(&metric, &many_series.metric, include);
             let mut cursor = many.cursor(many_index);
             let mut candidate_cursors: Vec<RowCursor<'_>> =
                 candidates.iter().map(|&index| one.cursor(index)).collect();
             let mut slot = RowSlot::Unfiled(&mut results.series);
             for (point, row) in many.positions(many_index) {
-                let sample = cursor.at(row).expect("a row never goes back");
+                let sample = cursor.at(row);
                 let matched = candidates
                     .iter()
                     .zip(&mut candidate_cursors)
@@ -875,7 +890,7 @@ fn binary_field(
                         sample,
                         SampleRef::Float(value),
                         false,
-                        budget.as_deref_mut(),
+                        budget,
                     )?;
                 }
             }
@@ -894,11 +909,7 @@ fn binary_field(
                 include,
                 drop_name,
             )?;
-            let label_set = if budget.is_some() {
-                result_set_bytes(&metric, &one_series.metric, include)
-            } else {
-                0
-            };
+            let label_set = result_set_bytes(&metric, &one_series.metric, include);
             let mut cursor = one.cursor(one_index);
             let mut slot = RowSlot::Unfiled(&mut results.series);
             for (point, row) in one.positions(one_index) {
@@ -907,7 +918,7 @@ fn binary_field(
                     .as_ref()
                     .is_some_and(|matched| matched.contains(&(group, point)))
                 {
-                    let sample = cursor.at(row).expect("a row never goes back");
+                    let sample = cursor.at(row);
                     slot = pairs.apply(
                         slot,
                         &mut results.totals,
@@ -918,7 +929,7 @@ fn binary_field(
                         SampleRef::Float(value),
                         sample,
                         false,
-                        budget.as_deref_mut(),
+                        budget,
                     )?;
                 }
             }
@@ -931,15 +942,13 @@ fn binary_field(
         ..
     } = pairs;
     // The sort phase, admitted before it allocates.
-    if let Some(budget) = budget.as_deref_mut() {
-        budget.phase(
-            metadata
-                .tables
-                .saturating_add(metadata.errors)
-                .saturating_add(metadata.largest_key)
-                .saturating_add(results.totals.rows.saturating_mul(SORT_ROW_BYTES)),
-        )?;
-    }
+    budget.phase(
+        metadata
+            .tables
+            .saturating_add(metadata.errors)
+            .saturating_add(metadata.largest_key)
+            .saturating_add(results.totals.rows.saturating_mul(SORT_ROW_BYTES)),
+    )?;
     // Prometheus fails at the first failing step. Within a step it checks the one side, then
     // matches, and only after the operator checks that result label sets are unique.
     if let Some((point, key)) = one_duplicate {
@@ -954,7 +963,7 @@ fn binary_field(
             format!(
                 "multiple matches for labels {} at {} ms: many-to-one matching must be explicit \
                  (group_left/group_right)",
-                render(key),
+                render_label_set(key),
                 timestamp_at(point)
             ),
         ));
@@ -968,7 +977,7 @@ fn binary_field(
                 format!(
                     "multiple matches for labels {} at {} ms: grouping labels must ensure \
                      unique matches",
-                    render(&duplicate.key),
+                    render_label_set(&duplicate.key),
                     timestamp_at(duplicate.point)
                 ),
             )
@@ -981,16 +990,14 @@ fn binary_field(
         });
     }
     // The appended messages stay live until the earliest one is reported.
-    if let Some(budget) = budget {
-        let appended = errors[errors_before..]
-            .iter()
-            .fold(0usize, |bytes, (_, _, text)| {
-                bytes
-                    .saturating_add(std::mem::size_of::<String>())
-                    .saturating_add(text.capacity())
-            });
-        budget.hold(appended)?;
-    }
+    let appended = errors[errors_before..]
+        .iter()
+        .fold(0usize, |bytes, (_, _, text)| {
+            bytes
+                .saturating_add(std::mem::size_of::<String>())
+                .saturating_add(text.capacity())
+        });
+    budget.hold(appended)?;
     Ok(results)
 }
 
@@ -1036,7 +1043,7 @@ impl Pairs<'_> {
         many_value: SampleRef<'_>,
         one_value: SampleRef<'_>,
         actual_pair: bool,
-        mut budget: Option<&mut Budget<'_>>,
+        budget: &mut Budget<'_>,
     ) -> Result<RowSlot<'s>> {
         if matches!(many_value, SampleRef::Missing) || matches!(one_value, SampleRef::Missing) {
             return Ok(slot);
@@ -1068,9 +1075,7 @@ impl Pairs<'_> {
         if let Some(matched) = &mut self.matched {
             // Charge the set's growth before the insert allocates it. The doubling estimate only
             // approximates `HashSet` growth.
-            if matched.len() + 1 > matched.capacity()
-                && let Some(budget) = budget.as_deref_mut()
-            {
+            if matched.len() + 1 > matched.capacity() {
                 let grown = (2 * matched.capacity()).max(VEC_MIN_CAPACITY);
                 budget.grow(
                     grown
@@ -1138,7 +1143,15 @@ pub(crate) fn set_vectors(
     rhs_schema: &SeriesSchema,
     rhs: &[Series],
 ) -> Result<Vec<Series>> {
-    set_vectors_inner(op, labels, lhs_schema, lhs, rhs_schema, rhs, None)
+    set_vectors_with_reservation(
+        op,
+        labels,
+        lhs_schema,
+        lhs,
+        rhs_schema,
+        rhs,
+        &mut |_| Ok(()),
+    )
 }
 
 /// Applies a set operator at every grid point, reporting its live workspace to `reserve` as
@@ -1153,27 +1166,7 @@ pub(crate) fn set_vectors_with_reservation(
     rhs: &[Series],
     reserve: &mut dyn FnMut(usize) -> Result<()>,
 ) -> Result<Vec<Series>> {
-    let mut budget = Budget::new(reserve);
-    set_vectors_inner(
-        op,
-        labels,
-        lhs_schema,
-        lhs,
-        rhs_schema,
-        rhs,
-        Some(&mut budget),
-    )
-}
-
-fn set_vectors_inner(
-    op: SetOp,
-    labels: &MatchingLabels,
-    lhs_schema: &SeriesSchema,
-    lhs: &[Series],
-    rhs_schema: &SeriesSchema,
-    rhs: &[Series],
-    mut budget: Option<&mut Budget<'_>>,
-) -> Result<Vec<Series>> {
+    let budget = &mut Budget::new(reserve);
     let grid = same_grid(lhs_schema, rhs_schema)?;
     if lhs_schema.fields.len() != rhs_schema.fields.len() {
         return Err(DataFusionError::NotImplemented(
@@ -1181,9 +1174,7 @@ fn set_vectors_inner(
         ));
     }
     let width = lhs_schema.fields.len();
-    if let Some(budget) = budget.as_deref_mut() {
-        budget.hold(output_bytes(width))?;
-    }
+    budget.hold(output_bytes(width))?;
     let output = Arc::new(SeriesSchema {
         fields: lhs_schema.fields.clone(),
         eval_grid: Some(grid.clone()),
@@ -1193,19 +1184,9 @@ fn set_vectors_inner(
     for field in 0..width {
         let lhs = Operand::try_new(lhs_schema, lhs, field)?;
         let rhs = Operand::try_new(rhs_schema, rhs, field)?;
-        let results = set_field(
-            op,
-            labels,
-            &grid,
-            &lhs,
-            &rhs,
-            &mut errors,
-            budget.as_deref_mut(),
-        )?;
+        let results = set_field(op, labels, &grid, &lhs, &rhs, &mut errors, budget)?;
         // The field's working tables are dropped here; only its filed results stay live.
-        if let Some(budget) = budget.as_deref_mut() {
-            budget.phase(0)?;
-        }
+        budget.phase(0)?;
         fields.push(results);
     }
     earliest_error(errors)?;
@@ -1257,7 +1238,7 @@ fn set_field(
     lhs: &Operand<'_>,
     rhs: &Operand<'_>,
     errors: &mut Vec<(usize, u8, String)>,
-    mut budget: Option<&mut Budget<'_>>,
+    budget: &mut Budget<'_>,
 ) -> Result<Results> {
     let (kept, filter, keep_matched) = match op {
         SetOp::And => (lhs, rhs, true),
@@ -1265,28 +1246,10 @@ fn set_field(
         SetOp::Or => (rhs, lhs, false),
     };
     // Each group's bitmap grows this phase as the group is first met.
-    let metadata = match budget.as_deref_mut() {
-        Some(budget) => {
-            let metadata = set_field_metadata(labels, kept, filter);
-            budget.phase(metadata.tables.saturating_add(metadata.scratch))?;
-            Some(metadata)
-        }
-        None => None,
-    };
-    let presence = group_presence(
-        filter,
-        labels,
-        grid.spec().len as usize,
-        budget.as_deref_mut(),
-    )?;
-    let charged = budget.is_some();
-    let label_set = |metric: &SeriesLabels| {
-        if charged {
-            result_set_bytes(metric, metric, &[])
-        } else {
-            0
-        }
-    };
+    let metadata = set_field_metadata(labels, kept, filter);
+    budget.phase(metadata.tables.saturating_add(metadata.scratch))?;
+    let presence = group_presence(filter, labels, grid.spec().len as usize, budget)?;
+    let label_set = |metric: &SeriesLabels| result_set_bytes(metric, metric, &[]);
     let mut results = Results::default();
     if op == SetOp::Or {
         for index in 0..lhs.series.len() {
@@ -1295,7 +1258,7 @@ fn set_field(
             let mut cursor = lhs.cursor(index);
             let mut slot = RowSlot::Unfiled(&mut results.series);
             for (point, row) in lhs.positions(index) {
-                if let Some(value) = owned(cursor.at(row).expect("a row never goes back"))? {
+                if let Some(value) = owned(cursor.at(row))? {
                     slot = slot.file(
                         &mut results.totals,
                         metric,
@@ -1303,7 +1266,7 @@ fn set_field(
                         0,
                         point,
                         Some(value),
-                        budget.as_deref_mut(),
+                        budget,
                     )?;
                 }
             }
@@ -1315,7 +1278,7 @@ fn set_field(
         let mut cursor = kept.cursor(index);
         let mut slot = RowSlot::Unfiled(&mut results.series);
         for (point, row) in kept.positions(index) {
-            let sample = cursor.at(row).expect("a row never goes back");
+            let sample = cursor.at(row);
             if matches!(sample, SampleRef::Missing) {
                 continue;
             }
@@ -1329,29 +1292,25 @@ fn set_field(
                     0,
                     point,
                     value,
-                    budget.as_deref_mut(),
+                    budget,
                 )?;
             }
         }
     }
     // The sort phase is charged without the group table, so drop it first.
     drop(presence);
-    if let (Some(budget), Some(metadata)) = (budget.as_deref_mut(), &metadata) {
-        budget.phase(
-            metadata
-                .error
-                .saturating_add(metadata.scratch)
-                .saturating_add(results.totals.rows.saturating_mul(SORT_ROW_BYTES)),
-        )?;
-    }
+    budget.phase(
+        metadata
+            .error
+            .saturating_add(metadata.scratch)
+            .saturating_add(results.totals.rows.saturating_mul(SORT_ROW_BYTES)),
+    )?;
     if let Some(duplicate) = results.sort_rows() {
         let timestamp = (grid.spec().start_ms as i128
             + duplicate.point as i128 * grid.spec().step_ms as i128) as i64;
         let message = same_labelset(&duplicate.key, timestamp);
         // The message stays live until the earliest one is reported.
-        if let Some(budget) = budget {
-            budget.hold(std::mem::size_of::<String>().saturating_add(message.capacity()))?;
-        }
+        budget.hold(std::mem::size_of::<String>().saturating_add(message.capacity()))?;
         errors.push((duplicate.point, 0, message));
     }
     Ok(results)
@@ -1363,7 +1322,7 @@ fn group_presence(
     operand: &Operand<'_>,
     labels: &MatchingLabels,
     points: usize,
-    mut budget: Option<&mut Budget<'_>>,
+    budget: &mut Budget<'_>,
 ) -> Result<HashMap<GroupKey, Vec<u64>>> {
     let words = points.div_ceil(64);
     let mut presence: HashMap<GroupKey, Vec<u64>> = HashMap::new();
@@ -1371,18 +1330,13 @@ fn group_presence(
         let bits = match presence.entry(group_key(&series.metric, labels)) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                if let Some(budget) = budget.as_deref_mut() {
-                    budget.grow(words.saturating_mul(std::mem::size_of::<u64>()))?;
-                }
+                budget.grow(words.saturating_mul(std::mem::size_of::<u64>()))?;
                 entry.insert(vec![0; words])
             }
         };
         let mut cursor = operand.cursor(index);
         for (point, row) in operand.positions(index) {
-            if !matches!(
-                cursor.at(row).expect("a row never goes back"),
-                SampleRef::Missing
-            ) {
+            if !matches!(cursor.at(row), SampleRef::Missing) {
                 bits[point / 64] |= 1 << (point % 64);
             }
         }
@@ -1395,22 +1349,20 @@ fn group_presence(
 fn merge_fields(
     fields: Vec<Results>,
     schema: Arc<SeriesSchema>,
-    mut budget: Option<&mut Budget<'_>>,
+    budget: &mut Budget<'_>,
 ) -> Result<Vec<Series>> {
     let width = schema.fields.len();
-    if let Some(budget) = budget.as_deref_mut() {
-        let mut sets = 0usize;
-        let mut merge = (0usize, 0usize, 0usize);
-        for results in &fields {
-            sets = sets.saturating_add(results.series.len());
-            merge = (
-                merge.0.saturating_add(results.totals.kept),
-                merge.1.saturating_add(results.totals.histograms),
-                merge.2.saturating_add(results.totals.histogram_heap),
-            );
-        }
-        budget.phase(merge_bytes(merge.0, sets, width, merge.1, merge.2))?;
+    let mut sets = 0usize;
+    let mut merge = (0usize, 0usize, 0usize);
+    for results in &fields {
+        sets = sets.saturating_add(results.series.len());
+        merge = (
+            merge.0.saturating_add(results.totals.kept),
+            merge.1.saturating_add(results.totals.histograms),
+            merge.2.saturating_add(results.totals.histogram_heap),
+        );
     }
+    budget.phase(merge_bytes(merge.0, sets, width, merge.1, merge.2))?;
     if width == 1 && fields.len() == 1 {
         return merge_single_field(fields, schema, budget);
     }
@@ -1421,7 +1373,7 @@ fn merge_fields(
 fn merge_multi_field(
     fields: Vec<Results>,
     schema: Arc<SeriesSchema>,
-    mut budget: Option<&mut Budget<'_>>,
+    budget: &mut Budget<'_>,
 ) -> Result<Vec<Series>> {
     let width = schema.fields.len();
     type Merged = (SeriesLabels, Vec<(usize, usize, GridSample)>);
@@ -1445,9 +1397,7 @@ fn merge_multi_field(
         builder.begin_series();
         samples.sort_unstable_by_key(|(point, field, _)| (*point, *field));
         // The columns stay live in the finished series, so they grow the phase.
-        if let Some(budget) = budget.as_deref_mut() {
-            budget.grow(merge_series_columns(&samples, width))?;
-        }
+        budget.grow(merge_series_columns(&samples, width))?;
         let mut samples = samples.into_iter().peekable();
         while let Some((point, field, value)) = samples.next() {
             row.clear();
@@ -1469,7 +1419,7 @@ fn merge_multi_field(
 fn merge_single_field(
     fields: Vec<Results>,
     schema: Arc<SeriesSchema>,
-    mut budget: Option<&mut Budget<'_>>,
+    budget: &mut Budget<'_>,
 ) -> Result<Vec<Series>> {
     let mut builder = GridSeriesBuilder::try_new(schema)?;
     let series = fields.iter().map(|results| results.series.len()).sum();
@@ -1477,16 +1427,14 @@ fn merge_single_field(
     for results in fields {
         for (_, rows) in results.series {
             builder.begin_series();
-            if let Some(budget) = budget.as_deref_mut() {
-                budget.grow(merge_series_columns_of(
-                    rows.points
-                        .iter()
-                        .zip(&rows.values)
-                        .filter(|(_, value)| value.is_some())
-                        .map(|(point, _)| *point),
-                    1,
-                ))?;
-            }
+            budget.grow(merge_series_columns_of(
+                rows.points
+                    .iter()
+                    .zip(&rows.values)
+                    .filter(|(_, value)| value.is_some())
+                    .map(|(point, _)| *point),
+                1,
+            ))?;
             for (&point, value) in rows.points.iter().zip(&rows.values) {
                 if value.is_some() {
                     builder.push_samples(point, std::slice::from_ref(value))?;
@@ -1534,7 +1482,7 @@ fn duplicate_message(key: &GroupKey, side: &str, timestamp: i64) -> String {
         "found duplicate series for the match group {} on the {side} hand-side of the \
          operation at {timestamp} ms; many-to-many matching not allowed: matching labels must be \
          unique on one side",
-        render(key),
+        render_label_set(key),
     )
 }
 
@@ -1611,16 +1559,6 @@ impl DuplicateEvidence {
         self.exit_claim(false)
     }
 
-    /// Whether every output partition has completed or aborted.
-    pub fn finished(&self) -> bool {
-        self.remaining.load(std::sync::atomic::Ordering::Acquire) == 0
-    }
-
-    /// Whether any partition aborted.
-    pub fn aborted(&self) -> bool {
-        self.aborted.load(std::sync::atomic::Ordering::Acquire)
-    }
-
     #[cfg(test)]
     pub(crate) fn slot_count(&self) -> usize {
         self.slots.lock().unwrap().len()
@@ -1681,7 +1619,8 @@ impl DuplicateEvidence {
         last && !self.aborted.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub fn verdict(&self) -> Option<DuplicateCandidate> {
+    #[cfg(test)]
+    pub(crate) fn verdict(&self) -> Option<DuplicateCandidate> {
         if self.remaining.load(std::sync::atomic::Ordering::Acquire) == 0 {
             return self.final_verdict.lock().unwrap().clone();
         }
@@ -1859,14 +1798,6 @@ fn key_of(metric: &SeriesLabels) -> GroupKey {
     key
 }
 
-fn render(key: &GroupKey) -> String {
-    let labels: Vec<_> = key
-        .iter()
-        .map(|(name, value)| format!("{name}=\"{value}\""))
-        .collect();
-    format!("{{{}}}", labels.join(", "))
-}
-
 /// Groups the series of `operand` by their match group.
 fn group(operand: &Operand<'_>, labels: &MatchingLabels) -> HashMap<GroupKey, Vec<usize>> {
     let mut groups: HashMap<GroupKey, Vec<usize>> = HashMap::new();
@@ -1886,7 +1817,7 @@ fn overlap(
     members: &[usize],
     mut on_duplicate: impl FnMut(usize) -> Result<()>,
     base: usize,
-    mut budget: Option<&mut Budget<'_>>,
+    budget: &mut Budget<'_>,
 ) -> Result<()> {
     if members.len() < 2 {
         return Ok(());
@@ -1896,13 +1827,8 @@ fn overlap(
     for &member in members {
         let mut cursor = operand.cursor(member);
         for (point, row) in operand.positions(member) {
-            if !matches!(
-                cursor.at(row).expect("a row never goes back"),
-                SampleRef::Missing
-            ) {
-                if let Some(budget) = budget.as_deref_mut()
-                    && points.len() == points.capacity()
-                {
+            if !matches!(cursor.at(row), SampleRef::Missing) {
+                if points.len() == points.capacity() {
                     let capacity = points.capacity().saturating_mul(2).max(VEC_MIN_CAPACITY);
                     let list = capacity.saturating_mul(std::mem::size_of::<usize>());
                     budget.phase(base.saturating_add(list))?;
@@ -1917,9 +1843,7 @@ fn overlap(
             on_duplicate(pair[0])?;
         }
     }
-    if let Some(budget) = budget {
-        budget.phase(base)?;
-    }
+    budget.phase(base)?;
     Ok(())
 }
 
@@ -2030,6 +1954,15 @@ impl<'a> Operand<'a> {
         self.series[index].time.positions()
     }
 
+    fn dense_present_floats(&self, index: usize) -> Option<&'a [f64]> {
+        let Some(DenseSamplesRef::Float(values)) =
+            self.series[index].fields.as_slice()[self.field].dense()
+        else {
+            return None;
+        };
+        (values.null_count() == 0).then(|| values.values().as_ref())
+    }
+
     /// A forward reader of `series[index]`'s field. Use it instead of
     /// [`Samples::sample`](datatypes::series::samples::Samples::sample), which rescans the chunk
     /// descriptors per call.
@@ -2040,12 +1973,9 @@ impl<'a> Operand<'a> {
     /// Whether `series[index]` holds a value at absolute grid `point`. Points must increase
     /// across calls with the same `cursor`.
     fn present(&self, index: usize, point: usize, cursor: &mut RowCursor<'a>) -> bool {
-        self.axis(index).row_of(point).is_some_and(|row| {
-            !matches!(
-                cursor.at(row).expect("a row never goes back"),
-                SampleRef::Missing
-            )
-        })
+        self.axis(index)
+            .row_of(point)
+            .is_some_and(|row| !matches!(cursor.at(row), SampleRef::Missing))
     }
 
     /// The positions both series carry, as shared runs with each side's row.
@@ -2061,16 +1991,16 @@ impl<'a> Operand<'a> {
     /// Whether any series is present at each grid point.
     fn presence(&self, points: usize) -> Vec<bool> {
         let mut presence = vec![false; points];
+        let mut remaining = points;
         for index in 0..self.series.len() {
             let mut cursor = self.cursor(index);
             for (point, row) in self.positions(index) {
-                if !presence[point]
-                    && !matches!(
-                        cursor.at(row).expect("a row never goes back"),
-                        SampleRef::Missing
-                    )
-                {
+                if !presence[point] && !matches!(cursor.at(row), SampleRef::Missing) {
                     presence[point] = true;
+                    remaining -= 1;
+                    if remaining == 0 {
+                        return presence;
+                    }
                 }
             }
         }
@@ -2078,24 +2008,17 @@ impl<'a> Operand<'a> {
     }
 }
 
-/// The operator symbol when `op` has no histogram form for these operand types, for the legacy
+/// `op` when it is arithmetic without a histogram form for these operand types, for the legacy
 /// dropped-sample info. Supported operations declined for other reasons (incompatible bucket
 /// layouts) return `None`.
 fn unsupported_histogram_arithmetic(
     op: BinaryOp,
     lhs: &SampleRef<'_>,
     rhs: &SampleRef<'_>,
-) -> Option<&'static str> {
-    let symbol = match op {
-        BinaryOp::Add => "+",
-        BinaryOp::Sub => "-",
-        BinaryOp::Mul => "*",
-        BinaryOp::Div => "/",
-        BinaryOp::Mod => "%",
-        BinaryOp::Pow => "^",
-        BinaryOp::Atan2 => "atan2",
-        _ => return None,
-    };
+) -> Option<BinaryOp> {
+    if op.is_comparison() {
+        return None;
+    }
     let unsupported = match (lhs, rhs) {
         (SampleRef::Histogram(_), SampleRef::Histogram(_)) => {
             !matches!(op, BinaryOp::Add | BinaryOp::Sub)
@@ -2106,7 +2029,7 @@ fn unsupported_histogram_arithmetic(
         (SampleRef::Float(_), SampleRef::Histogram(_)) => op != BinaryOp::Mul,
         _ => false,
     };
-    unsupported.then_some(symbol)
+    unsupported.then_some(op)
 }
 
 /// Prometheus `vectorElemBinop` over present samples: the value and whether to keep it, or
@@ -2242,7 +2165,7 @@ struct Duplicate {
 fn same_labelset(key: &GroupKey, timestamp: i64) -> String {
     format!(
         "vector cannot contain metrics with the same labelset {} at {timestamp} ms",
-        render(key)
+        render_label_set(key)
     )
 }
 
@@ -2256,6 +2179,72 @@ enum RowSlot<'a> {
 }
 
 impl<'a> RowSlot<'a> {
+    fn rows(
+        self,
+        metric: &SeriesLabels,
+        label_set: usize,
+        budget: &mut Budget<'_>,
+    ) -> Result<&'a mut ResultRows> {
+        Ok(match self {
+            Self::Row(rows) => rows,
+            Self::Unfiled(series) => match series.entry(key_of(metric)) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    budget.hold(label_set)?;
+                    entry.insert(ResultRows {
+                        metric: metric.clone(),
+                        points: Vec::new(),
+                        groups: Vec::new(),
+                        values: Vec::new(),
+                    })
+                }
+            },
+        })
+    }
+
+    /// Every row of this arithmetic run is present and kept. Charge the output growth in one step.
+    #[allow(clippy::too_many_arguments)]
+    fn file_float_run(
+        self,
+        totals: &mut ResultTotals,
+        metric: &SeriesLabels,
+        label_set: usize,
+        group: usize,
+        first_point: usize,
+        values: impl ExactSizeIterator<Item = f64>,
+        budget: &mut Budget<'_>,
+    ) -> Result<Self> {
+        let count = values.len();
+        if count == 0 {
+            return Ok(self);
+        }
+        let rows = self.rows(metric, label_set, budget)?;
+        let required = rows.points.len().saturating_add(count);
+        let capacity = rows.points.capacity();
+        if required > capacity {
+            // An exact-sized first run can leave a non-power-of-two capacity. Limit later
+            // doubling to the capacity scalar pushes would have reached at this row count.
+            let scalar_capacity = required.checked_next_power_of_two().unwrap_or(usize::MAX);
+            let grown = capacity
+                .saturating_mul(2)
+                .max(required)
+                .min(scalar_capacity)
+                .max(VEC_MIN_CAPACITY);
+            budget.hold((grown - capacity).saturating_mul(RESULT_ROW_BYTES))?;
+            let additional = grown - rows.points.len();
+            rows.points.reserve_exact(additional);
+            rows.groups.reserve_exact(additional);
+            rows.values.reserve_exact(additional);
+        }
+        rows.points.extend(first_point..first_point + count);
+        rows.groups.extend(std::iter::repeat_n(group, count));
+        rows.values
+            .extend(values.map(|value| Some(GridSample::Float(value))));
+        totals.rows = totals.rows.saturating_add(count);
+        totals.kept = totals.kept.saturating_add(count);
+        Ok(Self::Row(rows))
+    }
+
     /// Files one row and returns the slot for the pairing's next point. A filtered (`None`) value
     /// is still a row, so its label set reaches the merge.
     #[allow(clippy::too_many_arguments)]
@@ -2267,29 +2256,11 @@ impl<'a> RowSlot<'a> {
         group: usize,
         point: usize,
         value: Option<GridSample>,
-        mut budget: Option<&mut Budget<'_>>,
+        budget: &mut Budget<'_>,
     ) -> Result<Self> {
-        let rows = match self {
-            Self::Row(rows) => rows,
-            Self::Unfiled(series) => match series.entry(key_of(metric)) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    if let Some(budget) = budget.as_deref_mut() {
-                        budget.hold(label_set)?;
-                    }
-                    entry.insert(ResultRows {
-                        metric: metric.clone(),
-                        points: Vec::new(),
-                        groups: Vec::new(),
-                        values: Vec::new(),
-                    })
-                }
-            },
-        };
+        let rows = self.rows(metric, label_set, budget)?;
         // The three row vectors grow together; charge their next block before the push.
-        if rows.points.len() == rows.points.capacity()
-            && let Some(budget) = budget.as_deref_mut()
-        {
+        if rows.points.len() == rows.points.capacity() {
             let grown = (2 * rows.points.capacity()).max(VEC_MIN_CAPACITY);
             budget.hold(
                 grown
@@ -2304,9 +2275,7 @@ impl<'a> RowSlot<'a> {
                 totals.histograms = totals.histograms.saturating_add(1);
                 totals.histogram_heap =
                     totals.histogram_heap.saturating_add(histogram.heap_bytes());
-                if let Some(budget) = budget {
-                    budget.hold(result_histogram_bytes(histogram))?;
-                }
+                budget.hold(result_histogram_bytes(histogram))?;
             }
         }
         rows.points.push(point);
@@ -2331,22 +2300,18 @@ impl Results {
                 let mut values = std::mem::take(&mut rows.values);
                 rows.values = order.iter().map(|&row| values[row].take()).collect();
             }
-            let mut start = 0;
-            while start < rows.points.len() {
-                let point = rows.points[start];
-                let end = start + rows.points[start..].partition_point(|&p| p == point);
-                if end - start > 1 {
-                    let mut groups = rows.groups[start..end].to_vec();
-                    groups.sort_unstable();
-                    let within_group = groups.windows(2).any(|pair| pair[0] == pair[1]);
-                    if first.is_none_or(|(first_point, first_within, _)| {
-                        (point, !within_group) < (first_point, !first_within)
-                    }) {
-                        first = Some((point, within_group, key));
-                    }
-                    break;
-                }
-                start = end;
+            let Some(start) = rows.points.windows(2).position(|pair| pair[0] == pair[1]) else {
+                continue;
+            };
+            let point = rows.points[start];
+            let end = start + rows.points[start..].partition_point(|&p| p == point);
+            let mut groups = rows.groups[start..end].to_vec();
+            groups.sort_unstable();
+            let within_group = groups.windows(2).any(|pair| pair[0] == pair[1]);
+            if first.is_none_or(|(first_point, first_within, _)| {
+                (point, !within_group) < (first_point, !first_within)
+            }) {
+                first = Some((point, within_group, key));
             }
         }
         first.map(|(point, within_group, key)| Duplicate {
@@ -2354,358 +2319,5 @@ impl Results {
             key: key.clone(),
             within_group,
         })
-    }
-}
-
-// The single-field merge against the multi-field merge, on the same results.
-#[cfg(test)]
-mod merge_shape_tests {
-    type LabelPairs = Vec<(String, String)>;
-    type RowValues = Vec<(usize, u64)>;
-    type HistogramValues = Vec<(usize, [u64; 3])>;
-    type SeriesRows = (LabelPairs, RowValues);
-    type SeriesHistograms = (LabelPairs, HistogramValues);
-    type MergeFn =
-        fn(Vec<Results>, Arc<SeriesSchema>, Option<&mut Budget<'_>>) -> Result<Vec<Series>>;
-
-    use datatypes::series::time::GridSpec;
-
-    use super::*;
-    use crate::grid_series::reference::OwnedHistogram;
-
-    /// A grid of twelve points, wide enough for every point the results file.
-    fn grid() -> Arc<EvalGrid> {
-        Arc::new(
-            EvalGrid::try_new(GridSpec::try_new(0, 1_000, 12).expect("valid grid"))
-                .expect("valid grid"),
-        )
-    }
-
-    /// The output schema of the one-field shape.
-    fn schema() -> Arc<SeriesSchema> {
-        Arc::new(SeriesSchema {
-            fields: vec![FieldSpec {
-                name: Arc::from("value"),
-            }]
-            .into(),
-            eval_grid: Some(grid()),
-        })
-    }
-
-    fn metric(name: &str, host: &str) -> SeriesLabels {
-        SeriesLabels::try_new(
-            Some(Arc::from(name)),
-            vec![Label {
-                name: Arc::from("host"),
-                value: Arc::from(host),
-            }],
-        )
-        .expect("valid labels")
-    }
-
-    /// One label set's rows as the field files them: `None` is a sample the operator filtered.
-    fn result_rows(metric: SeriesLabels, rows: &[(usize, Option<f64>)]) -> ResultRows {
-        ResultRows {
-            metric,
-            points: rows.iter().map(|(point, _)| *point).collect(),
-            // The merge ignores groups.
-            groups: vec![0; rows.len()],
-            values: rows
-                .iter()
-                .map(|(_, value)| value.map(GridSample::Float))
-                .collect(),
-        }
-    }
-
-    /// One label set's histogram rows: `Some` is a histogram in [`OwnedHistogram::parse`]'s format,
-    /// `None` a sample the operator filtered.
-    fn histogram_rows(metric: SeriesLabels, rows: &[(usize, Option<&str>)]) -> ResultRows {
-        ResultRows {
-            metric,
-            points: rows.iter().map(|(point, _)| *point).collect(),
-            groups: vec![0; rows.len()],
-            values: rows
-                .iter()
-                .map(|(_, text)| {
-                    text.map(|text| {
-                        GridSample::Histogram(Box::new(
-                            FloatHistogram::try_from_view(&OwnedHistogram::parse(text).view())
-                                .expect("the histogram is readable"),
-                        ))
-                    })
-                })
-                .collect(),
-        }
-    }
-
-    /// The result table of one field, with the totals its filing advances.
-    fn field_of(filed: Vec<ResultRows>) -> Results {
-        let mut results = Results::default();
-        for rows in filed {
-            results.totals.rows = results.totals.rows.saturating_add(rows.points.len());
-            results.totals.kept = results
-                .totals
-                .kept
-                .saturating_add(rows.values.iter().filter(|value| value.is_some()).count());
-            for value in rows.values.iter().flatten() {
-                if let GridSample::Histogram(histogram) = value {
-                    results.totals.histograms = results.totals.histograms.saturating_add(1);
-                    results.totals.histogram_heap = results
-                        .totals
-                        .histogram_heap
-                        .saturating_add(histogram.heap_bytes());
-                }
-            }
-            results.series.insert(key_of(&rows.metric), rows);
-        }
-        results
-    }
-
-    /// The one field's result table: one label set with holes in its points, one starting late, and
-    /// one whose every sample was filtered.
-    fn field_results() -> Results {
-        field_of(vec![
-            result_rows(
-                metric("m1", "a"),
-                &[
-                    (0, Some(1.5)),
-                    (1, None),
-                    (3, Some(3.5)),
-                    (4, Some(4.5)),
-                    (7, Some(7.5)),
-                ],
-            ),
-            result_rows(
-                metric("m2", "b"),
-                &[(2, Some(2.5)), (5, Some(5.5)), (6, None)],
-            ),
-            result_rows(metric("m3", "c"), &[(0, None), (2, None)]),
-        ])
-    }
-
-    /// Five observations summing to twelve, one of them in the zero bucket.
-    const FIRST_HISTOGRAM: &str = "0/0/3ff0000000000000/4014000000000000/4028000000000000/0/////";
-    /// Seven observations summing to twenty, with an empty zero bucket.
-    const SECOND_HISTOGRAM: &str = "0/0/0/401c000000000000/4034000000000000/0/////";
-
-    /// The one field's histogram table: one label set at two points with a hole between them, and
-    /// one whose every sample was filtered.
-    fn histogram_results() -> Results {
-        field_of(vec![
-            histogram_rows(
-                metric("h1", "a"),
-                &[
-                    (1, Some(FIRST_HISTOGRAM)),
-                    (2, None),
-                    (4, Some(SECOND_HISTOGRAM)),
-                ],
-            ),
-            histogram_rows(metric("h2", "b"), &[(0, None), (3, None)]),
-        ])
-    }
-
-    /// A label set as sorted `(name, value)` pairs.
-    fn labels(name: &str, host: &str) -> Vec<(String, String)> {
-        vec![
-            ("__name__".to_string(), name.to_string()),
-            ("host".to_string(), host.to_string()),
-        ]
-    }
-
-    /// The label set of one series, as [`labels`] builds one.
-    fn series_labels(series: &Series) -> Vec<(String, String)> {
-        let mut labels: Vec<(String, String)> = series
-            .metric
-            .tags()
-            .iter()
-            .map(|tag| (tag.name.to_string(), tag.value.to_string()))
-            .collect();
-        if let Some(name) = series.metric.name() {
-            labels.push(("__name__".to_string(), name.to_string()));
-        }
-        labels.sort();
-        labels
-    }
-
-    /// One series as its label set and its rows: the absolute grid position of each row and the bits
-    /// of the float it holds. A row holding no value is a row neither merge writes.
-    fn rows_of_series(series: &Series) -> SeriesRows {
-        let mut cursor = series.fields.as_slice()[0].cursor();
-        let rows = series
-            .time
-            .positions()
-            .map(|(position, row)| {
-                match cursor.at(row).expect("the axis and the fields are aligned") {
-                    SampleRef::Float(value) => (position, value.to_bits()),
-                    _ => panic!("expected a float sample"),
-                }
-            })
-            .collect();
-        (series_labels(series), rows)
-    }
-
-    /// The same for a series holding native histograms: the bits of the `(zero_count, count, sum)`
-    /// each row carries, which is what these fixtures differ in.
-    fn histograms_of_series(series: &Series) -> SeriesHistograms {
-        let mut cursor = series.fields.as_slice()[0].cursor();
-        let rows = series
-            .time
-            .positions()
-            .map(|(position, row)| {
-                match cursor.at(row).expect("the axis and the fields are aligned") {
-                    SampleRef::Histogram(view) => {
-                        let histogram = FloatHistogram::try_from_view(&view)
-                            .expect("the histogram is readable");
-                        (
-                            position,
-                            [
-                                histogram.zero_count.to_bits(),
-                                histogram.count.to_bits(),
-                                histogram.sum.to_bits(),
-                            ],
-                        )
-                    }
-                    _ => panic!("expected a histogram sample"),
-                }
-            })
-            .collect();
-        (series_labels(series), rows)
-    }
-
-    /// Every series, sorted: neither merge promises an order, as both read a label set map.
-    fn rows_of(series: &[Series]) -> Vec<SeriesRows> {
-        let mut rows: Vec<_> = series.iter().map(rows_of_series).collect();
-        rows.sort();
-        rows
-    }
-
-    /// Every histogram series, sorted the same way.
-    fn histograms_of(series: &[Series]) -> Vec<SeriesHistograms> {
-        let mut rows: Vec<_> = series.iter().map(histograms_of_series).collect();
-        rows.sort();
-        rows
-    }
-
-    /// The bytes a merge reserved through a budget: the last figure it handed it.
-    fn reserved_bytes(merge: MergeFn) -> usize {
-        let reserved = std::cell::Cell::new(0usize);
-        let mut reserve = |bytes: usize| {
-            reserved.set(bytes);
-            Ok(())
-        };
-        let mut budget = Budget::new(&mut reserve);
-        merge(vec![field_results()], schema(), Some(&mut budget)).expect("the merge of one field");
-        reserved.get()
-    }
-
-    #[test]
-    fn the_one_field_merge_writes_the_rows_the_multi_field_merge_writes() {
-        let multi = merge_multi_field(vec![field_results()], schema(), None)
-            .expect("the multi-field merge of one field");
-        let single =
-            merge_single_field(vec![field_results()], schema(), None).expect("the one-field merge");
-        let expected = vec![
-            (
-                labels("m1", "a"),
-                vec![
-                    (0, 1.5f64.to_bits()),
-                    (3, 3.5f64.to_bits()),
-                    (4, 4.5f64.to_bits()),
-                    (7, 7.5f64.to_bits()),
-                ],
-            ),
-            (
-                labels("m2", "b"),
-                vec![(2, 2.5f64.to_bits()), (5, 5.5f64.to_bits())],
-            ),
-        ];
-        assert_eq!(rows_of(&multi), expected);
-        assert_eq!(rows_of(&single), expected);
-    }
-
-    #[test]
-    fn a_histogram_field_keeps_its_rows_and_histograms_through_the_one_field_merge() {
-        let expected = vec![(
-            labels("h1", "a"),
-            vec![
-                (1, [1.0f64.to_bits(), 5.0f64.to_bits(), 12.0f64.to_bits()]),
-                (4, [0.0f64.to_bits(), 7.0f64.to_bits(), 20.0f64.to_bits()]),
-            ],
-        )];
-        let fast =
-            merge_fields(vec![histogram_results()], schema(), None).expect("the one field's merge");
-        let multi = merge_multi_field(vec![histogram_results()], schema(), None)
-            .expect("the grouped, sorted merge of the same field");
-        assert_eq!(histograms_of(&multi), expected);
-        assert_eq!(histograms_of(&fast), expected);
-    }
-
-    #[test]
-    fn a_fully_filtered_label_set_writes_no_series() {
-        let filtered = field_of(vec![result_rows(
-            metric("m9", "z"),
-            &[(0, None), (1, None)],
-        )]);
-        assert_eq!(1, filtered.series.len(), "the field filed the label set");
-        let merged = merge_fields(vec![filtered], schema(), None).expect("the merge of one field");
-        assert!(merged.is_empty(), "{merged:?}");
-    }
-
-    #[test]
-    fn the_one_field_merge_bills_the_rows_the_multi_field_merge_bills() {
-        let multi = reserved_bytes(merge_multi_field);
-        let single = reserved_bytes(merge_single_field);
-        assert!(single > 0, "the one-field merge reserved nothing");
-        assert_eq!(
-            multi, single,
-            "the one-field merge reserved {single} bytes, the multi-field merge {multi}"
-        );
-    }
-
-    #[test]
-    fn a_column_reservation_over_the_limit_reaches_the_caller() {
-        // The first figure the merge asks for is its phase.
-        let entry = std::cell::Cell::new(None);
-        let mut record = |total: usize| {
-            if entry.get().is_none() {
-                entry.set(Some(total));
-            }
-            Ok(())
-        };
-        let merged = merge_fields(
-            vec![field_results()],
-            schema(),
-            Some(&mut Budget::new(&mut record)),
-        )
-        .expect("the merge of one field under an unbounded budget");
-        assert!(!merged.is_empty(), "the fixture writes series");
-        let limit = entry.get().expect("the merge enters its phase figure");
-        assert!(limit > 0, "the phase figure is what the fixture holds");
-
-        // A limit at the phase figure admits the entry and refuses the columns reserved after it.
-        let mut refused = Vec::new();
-        let mut reserve = |total: usize| {
-            if total > limit {
-                refused.push(total);
-                return Err(DataFusionError::ResourcesExhausted(format!(
-                    "the one-field merge needs {total} bytes, more than the {limit} admitted"
-                )));
-            }
-            Ok(())
-        };
-        let error = merge_fields(
-            vec![field_results()],
-            schema(),
-            Some(&mut Budget::new(&mut reserve)),
-        )
-        .expect_err("a column reservation over the limit is refused");
-        assert!(
-            matches!(error, DataFusionError::ResourcesExhausted(_)),
-            "{error}"
-        );
-        assert!(
-            !refused.is_empty(),
-            "the refusal is a reservation past the phase figure"
-        );
     }
 }

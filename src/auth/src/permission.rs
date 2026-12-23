@@ -145,6 +145,9 @@ impl PermissionAction {
     }
 }
 
+/// Cluster administration, authorized independently of database access.
+pub const METASRV_ADMIN: PermissionAction = PermissionAction::write("metasrv.admin");
+
 pub const COPY_TO: PermissionAction = PermissionAction::read("copy.to");
 pub const PROMQL_QUERY: PermissionAction = PermissionAction::read("promql.query");
 pub const LOG_QUERY: PermissionAction = PermissionAction::read("log.query");
@@ -171,6 +174,7 @@ pub const SEMANTIC_GRAPH_QUERY: PermissionAction = PermissionAction::read("seman
 /// Downstream crates may define additional actions with [`PermissionAction::read`] and
 /// [`PermissionAction::write`].
 pub const ALL_ACTIONS: &[PermissionAction] = &[
+    METASRV_ADMIN,
     COPY_TO,
     PROMQL_QUERY,
     LOG_QUERY,
@@ -195,10 +199,58 @@ pub enum PermissionReq<'a> {
     GrpcRequest(&'a Request),
     SqlStatement(&'a Statement),
     Action(PermissionAction),
+    /// Accesses a catalog-scoped pipeline management endpoint.
+    ///
+    /// For read actions, `name` is `None` for untargeted checks such as inline `_dryrun`,
+    /// which succeed when the caller may read any pipeline in `catalog`.
+    Pipeline {
+        catalog: &'a str,
+        action: PermissionAction,
+        name: Option<&'a str>,
+    },
+    /// Accesses a catalog-scoped dashboard management endpoint.
+    ///
+    /// For read actions, `name` is `None` for the initial list-endpoint gate before per-item
+    /// filtering, which succeeds when the caller may read any dashboard in `catalog`.
+    Dashboard {
+        catalog: &'a str,
+        action: PermissionAction,
+        name: Option<&'a str>,
+    },
     /// Enumerates a schema's metadata without accessing any table data.
     SchemaRead {
         catalog: &'a str,
         schema: &'a str,
+    },
+    /// Reads one table's or view's catalog metadata (its row in
+    /// `information_schema.tables` / `columns` / `views`) without reading its
+    /// data. Checked per row while those tables are scanned.
+    TableMetadataRead {
+        catalog: &'a str,
+        schema: &'a str,
+        table: &'a str,
+        /// Physical metric tables back several logical tables; checkers that
+        /// distinguish them read this flag.
+        is_physical_metric_table: bool,
+    },
+    /// Like [`PermissionReq::TableMetadataRead`], for an object that lives in a
+    /// system schema (`information_schema`, `greptime_private`, `pg_catalog`).
+    /// Checkers decide it with the system-table policy (the rule that governs
+    /// `SELECT ... FROM <schema>.<table>`), not with ordinary table ACLs.
+    SystemTableMetadataRead {
+        catalog: &'a str,
+        schema: &'a str,
+        table: &'a str,
+    },
+    /// Reads the definition or statistics of a catalog-scoped flow.
+    FlowRead {
+        catalog: &'a str,
+        name: &'a str,
+    },
+    /// Reads the definition or active alerts of a catalog-scoped trigger.
+    TriggerRead {
+        catalog: &'a str,
+        name: &'a str,
     },
     BulkInsert {
         catalog: &'a str,
@@ -215,8 +267,14 @@ impl<'a> PermissionReq<'a> {
                 !matches!(query_request.query, Some(Query::InsertIntoPlan(_)))
             }
             PermissionReq::SqlStatement(stmt) => stmt.is_readonly(),
-            PermissionReq::Action(action) => action.access_mode() == AccessMode::Read,
-            PermissionReq::SchemaRead { .. } => true,
+            PermissionReq::Action(action)
+            | PermissionReq::Pipeline { action, .. }
+            | PermissionReq::Dashboard { action, .. } => action.access_mode() == AccessMode::Read,
+            PermissionReq::SchemaRead { .. }
+            | PermissionReq::TableMetadataRead { .. }
+            | PermissionReq::SystemTableMetadataRead { .. }
+            | PermissionReq::FlowRead { .. }
+            | PermissionReq::TriggerRead { .. } => true,
 
             PermissionReq::GrpcRequest(_) | PermissionReq::BulkInsert { .. } => false,
         }
@@ -719,6 +777,37 @@ mod tests {
                 "{}",
                 action.name()
             );
+
+            if matches!(action, PIPELINE_QUERY | PIPELINE_INSERT | PIPELINE_DELETE) {
+                for name in [None, Some("etl")] {
+                    let pipeline_req = PermissionReq::Pipeline {
+                        catalog: "greptime",
+                        action,
+                        name,
+                    };
+                    assert_eq!(
+                        access_mode == AccessMode::Read,
+                        pipeline_req.is_readonly(),
+                        "{} ({name:?})",
+                        action.name()
+                    );
+                }
+            }
+            if matches!(action, DASHBOARD_QUERY | DASHBOARD_SAVE | DASHBOARD_DELETE) {
+                for name in [None, Some("ops")] {
+                    let dashboard_req = PermissionReq::Dashboard {
+                        catalog: "greptime",
+                        action,
+                        name,
+                    };
+                    assert_eq!(
+                        access_mode == AccessMode::Read,
+                        dashboard_req.is_readonly(),
+                        "{} ({name:?})",
+                        action.name()
+                    );
+                }
+            }
 
             for (permission_mode, allowed) in [
                 (PermissionMode::ReadOnly, access_mode == AccessMode::Read),

@@ -43,9 +43,9 @@ use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::SchemaRef;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use smallvec::SmallVec;
-use snafu::{OptionExt, ResultExt, ensure};
+use snafu::{IntoError, OptionExt, ResultExt, ensure};
 use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::is_metric_engine_internal_column;
 use store_api::region_engine::{
@@ -58,10 +58,11 @@ use tokio::sync::Semaphore;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 
+use crate::compaction::format_panic_reason;
 use crate::error::{
     Error, InvalidRecordBatchSnafu, InvalidRequestSnafu, InvalidSenderSnafu, JoinSnafu,
     PartitionOutOfRangeSnafu, Result, ScanMultiTimesSnafu, ScanSeriesSnafu,
-    TooManyFilesToReadSnafu,
+    TooManyFilesToReadSnafu, UnexpectedSnafu,
 };
 use crate::metrics::SCAN_MAX_CONCURRENT_FILES;
 use crate::read::ScannerMetrics;
@@ -116,6 +117,9 @@ pub struct SeriesScan {
     /// Implementation used by this scan.
     mode: SeriesScanMode,
     prepared: Arc<prepared::Preparation>,
+    /// Whether `prepare` replaced the ranges with ones that are not a regrouping of the
+    /// ranges the scanner was built with. Once set it stays set.
+    ranges_narrowed: bool,
     /// Properties of the scanner.
     properties: ScannerProperties,
     /// Context of streams.
@@ -161,6 +165,7 @@ impl SeriesScan {
         Self {
             mode,
             prepared: Arc::new(prepared::Preparation::default()),
+            ranges_narrowed: false,
             properties,
             stream_ctx,
             pruner,
@@ -216,6 +221,10 @@ impl SeriesScan {
         &self,
         label_source: &RawLabelSource,
     ) -> Result<Option<RawScanPreparation>, BoxedError> {
+        self.stream_ctx
+            .input
+            .reject_metadata_tag_scan()
+            .map_err(BoxedError::new)?;
         if let Some(cached) = self.cached_preflight(label_source) {
             return Ok(cached);
         }
@@ -432,12 +441,27 @@ impl SeriesScan {
         }))
     }
 
+    /// Returns the sample-coverage counter handle for this partition's metrics set.
+    ///
+    /// The counters are registered by the shared preparation, which runs once per scan,
+    /// so building the handle for each caller costs nothing.
+    fn sample_metrics(
+        &self,
+        metrics_set: &ExecutionPlanMetricsSet,
+    ) -> Option<prepared::SeriesSampleMetrics> {
+        self.stream_ctx
+            .input
+            .sample
+            .map(|_| prepared::SeriesSampleMetrics::new(metrics_set))
+    }
+
     /// Starts scanner-wide preparation from the preflight already performed by the caller.
     fn prepare_series_with_raw(
         &self,
         ctx: &QueryScanContext,
         metrics_set: &ExecutionPlanMetricsSet,
         label_source: &RawLabelSource,
+        partition: usize,
         preparation: Result<Option<RawScanPreparation>, BoxedError>,
     ) -> futures::future::BoxFuture<
         'static,
@@ -458,16 +482,10 @@ impl SeriesScan {
             &self.stream_ctx,
             ctx.explain_verbose,
             metrics_set,
-            0,
+            partition,
             &self.metrics_list,
         );
-        // The counters are registered by the shared preparation, which runs once per scan,
-        // so building the handle for each caller costs nothing.
-        let sample_metrics = self
-            .stream_ctx
-            .input
-            .sample
-            .map(|_| prepared::SeriesSampleMetrics::new(metrics_set));
+        let sample_metrics = self.sample_metrics(metrics_set);
         Box::pin(async move {
             let Some(preparation) = preparation? else {
                 return Ok(None);
@@ -507,6 +525,41 @@ impl SeriesScan {
             partition,
             &self.metrics_list,
         );
+
+        if let Some(hint) = self.stream_ctx.input.metadata_tag_scan.as_ref() {
+            ensure!(
+                partition < self.properties.num_partitions(),
+                PartitionOutOfRangeSnafu {
+                    given: partition,
+                    all: self.properties.num_partitions(),
+                }
+            );
+            let ranges = self
+                .properties
+                .partitions
+                .get(partition)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let output_schema = self.stream_ctx.input.mapper.output_schema();
+            let plan = prepared::narthex::MetadataTagPlan::new(
+                self.stream_ctx.clone(),
+                hint,
+                ranges,
+                partition,
+                self.properties.num_partitions(),
+                self.ranges_narrowed,
+                self.properties.is_logical_region(),
+            )?;
+            let stream = plan
+                .into_stream(ctx.memory_pool.clone(), metrics)
+                .map_err(|error| {
+                    common_recordbatch::error::ExternalSnafu.into_error(BoxedError::new(error))
+                });
+            return Ok(Box::pin(RecordBatchStreamWrapper::new(
+                output_schema,
+                stream,
+            )));
+        }
 
         let batch_stream =
             self.scan_batch_in_partition(ctx, partition, metrics.clone(), metrics_set)?;
@@ -556,7 +609,7 @@ impl SeriesScan {
         );
 
         match self.mode {
-            SeriesScanMode::Prepared => Ok(prepared::scan_batches(
+            SeriesScanMode::Prepared => Ok(prepared::scan_batches_with_sample_metrics(
                 self.prepared.clone(),
                 self.stream_ctx.clone(),
                 self.properties
@@ -568,6 +621,7 @@ impl SeriesScan {
                 partition,
                 self.properties.num_partitions().max(1),
                 part_metrics,
+                self.sample_metrics(metrics_set),
                 ctx.memory_pool.clone(),
             )),
             SeriesScanMode::Legacy => self.scan_legacy_batch_in_partition(
@@ -649,7 +703,11 @@ impl SeriesScan {
         let span = tracing::info_span!("SeriesScan::distributor", region_id = %region_id);
         common_runtime::spawn_query(
             async move {
-                distributor.execute().await;
+                // A panic would drop the senders and every partition would end as
+                // if the scan were complete, so report it to the partitions instead.
+                if let Err(e) = catch_distributor_panic(distributor.execute()).await {
+                    distributor.senders.send_error(e).await;
+                }
             }
             .instrument(span),
         );
@@ -675,6 +733,7 @@ impl SeriesScan {
 
     /// Scan [`Batch`] in all partitions one by one.
     pub(crate) fn scan_all_partitions(&self) -> Result<ScanBatchStream> {
+        self.stream_ctx.input.reject_metadata_tag_scan()?;
         let metrics_set = ExecutionPlanMetricsSet::new();
 
         let ctx = QueryScanContext::default();
@@ -731,6 +790,20 @@ impl SeriesScan {
     }
 }
 
+/// Runs the distributor and turns a panic into an error for its partitions.
+async fn catch_distributor_panic(run: impl Future<Output = ()>) -> Result<()> {
+    std::panic::AssertUnwindSafe(run)
+        .catch_unwind()
+        .await
+        .map_err(|payload| {
+            let reason = format!(
+                "Series distributor panicked: {}",
+                format_panic_reason(payload.as_ref())
+            );
+            UnexpectedSnafu { reason }.build()
+        })
+}
+
 fn new_legacy_channel_list(num_partitions: usize) -> (SenderList, LegacyReceiverList) {
     let (senders, receivers): (Vec<_>, Vec<_>) = (0..num_partitions)
         .map(|_| {
@@ -769,6 +842,10 @@ impl RegionScanner for SeriesScan {
     }
 
     fn raw_series_ordering(&self) -> Result<SeriesOrdering, BoxedError> {
+        self.stream_ctx
+            .input
+            .reject_metadata_tag_scan()
+            .map_err(BoxedError::new)?;
         // Both prepared-columnar and ordinary scans guarantee key/time order.
         Ok(SeriesOrdering::KeyThenTime)
     }
@@ -782,14 +859,16 @@ impl RegionScanner for SeriesScan {
             .map(|preparation| preparation.schema))
     }
 
+    fn raw_series_identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        if self.mode == SeriesScanMode::Prepared {
+            datatypes::series::frame::SeriesIdentityEncoding::MetricId
+        } else {
+            Default::default()
+        }
+    }
+
     fn raw_series_has_explicit_labels(&self, labels: &RawLabelSource) -> Result<bool, BoxedError> {
-        let Some(mut raw) = self.prepare_raw_scan(labels)? else {
-            return Ok(false);
-        };
-        Ok(self.mode == SeriesScanMode::Prepared
-            && prepared::sample_merge_schema(&self.stream_ctx, &mut raw)
-                .map_err(BoxedError::new)?
-                .is_some())
+        Ok(self.mode == SeriesScanMode::Prepared && self.prepare_raw_scan(labels)?.is_some())
     }
 
     fn scan_series_partition(
@@ -813,18 +892,18 @@ impl RegionScanner for SeriesScan {
                     .build(),
                 ));
             }
-            // Preflight needs the declaration before the stream is polled, while preparation
-            // needs the original field indices and predicates to derive its own merge schema.
-            let explicit_labels =
-                prepared::sample_merge_schema(&self.stream_ctx, &mut preparation.clone())
-                    .map_err(BoxedError::new)?
-                    .is_some();
             let schema = preparation.schema.clone();
             let preparation = self
                 .check_scan_limit()
                 .map_err(BoxedError::new)
                 .map(|_| Some(preparation));
-            let future = self.prepare_series_with_raw(ctx, metrics_set, label_source, preparation);
+            let future = self.prepare_series_with_raw(
+                ctx,
+                metrics_set,
+                label_source,
+                partition,
+                preparation,
+            );
             let labels = label_source.clone();
             let stream = async_stream::try_stream! {
                 let source = future.await?.ok_or_else(|| BoxedError::new(InvalidRecordBatchSnafu { reason: "columnar prepared capability disappeared" }.build()))?;
@@ -838,7 +917,6 @@ impl RegionScanner for SeriesScan {
                 schema,
                 labels,
                 SeriesOrdering::KeyThenTime,
-                explicit_labels,
                 Box::pin(stream),
             )));
         }
@@ -858,7 +936,7 @@ impl RegionScanner for SeriesScan {
             preparation.schema,
             label_source.clone(),
             preparation.fields,
-            metrics,
+            move |cost| metrics.inc_convert_batch_cost(cost),
             preparation.predicates,
             SeriesOrdering::KeyThenTime,
             self.stream_ctx.input.append_mode,
@@ -881,13 +959,13 @@ impl RegionScanner for SeriesScan {
             .check_scan_limit()
             .map_err(BoxedError::new)
             .and_then(|_| self.prepare_raw_scan(label_source));
-        self.prepare_series_with_raw(ctx, metrics_set, label_source, preparation)
+        self.prepare_series_with_raw(ctx, metrics_set, label_source, 0, preparation)
     }
 
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
         self.prepared = Arc::new(prepared::Preparation::default());
         self.clear_preflight_cache();
-        self.properties.prepare(request);
+        self.ranges_narrowed |= !self.properties.prepare(request);
 
         self.check_scan_limit().map_err(BoxedError::new)?;
 
@@ -903,6 +981,16 @@ impl RegionScanner for SeriesScan {
         predicate.is_some()
     }
 
+    fn time_range_fingerprints(
+        &self,
+        ranges: &[(common_time::Timestamp, common_time::Timestamp)],
+    ) -> Vec<store_api::region_engine::TimeRangeRows> {
+        if self.ranges_narrowed {
+            return vec![store_api::region_engine::TimeRangeRows::Unknown; ranges.len()];
+        }
+        self.stream_ctx.time_range_fingerprints(ranges)
+    }
+
     fn add_dyn_filter_to_predicate(
         &mut self,
         filter_exprs: Vec<Arc<dyn datafusion::physical_plan::PhysicalExpr>>,
@@ -910,14 +998,17 @@ impl RegionScanner for SeriesScan {
         if self.stream_ctx.input.requires_narthex_preparation() {
             return vec![false; filter_exprs.len()];
         }
-        self.properties.clear_exact_num_rows();
         let matched = self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs);
-        // The added filters change the predicate group the preflight inspects.
-        self.clear_preflight_cache();
+        if matched.iter().copied().any(std::convert::identity) {
+            self.properties.mask_for_dyn_filters();
+            // The added filters change the predicate group the preflight inspects.
+            self.clear_preflight_cache();
+        }
         matched
     }
 
     fn reset_state(&mut self) {
+        self.properties.clear_dyn_filters_mask();
         self.prepared = Arc::new(prepared::Preparation::default());
         self.clear_preflight_cache();
         self.stream_ctx.input.predicate.clear_dyn_filters();
@@ -942,24 +1033,8 @@ impl RegionScanner for SeriesScan {
 
 impl DisplayAs for SeriesScan {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "SeriesScan: region={}, ",
-            self.stream_ctx.input.mapper.metadata().region_id
-        )?;
-        match t {
-            DisplayFormatType::Default | DisplayFormatType::TreeRender => {
-                self.stream_ctx.format_for_explain(false, f)?;
-            }
-            DisplayFormatType::Verbose => {
-                self.stream_ctx.format_for_explain(true, f)?;
-            }
-        }
-        write!(f, ", \"mode\":\"{}\"", self.mode.as_str())?;
-        if matches!(t, DisplayFormatType::Verbose) {
-            self.metrics_list.format_verbose_metrics(f)?;
-        }
-        Ok(())
+        self.stream_ctx
+            .format_scan(self, &self.metrics_list, Some(self.mode.as_str()), t, f)
     }
 }
 
@@ -1281,10 +1356,15 @@ impl SenderList {
 
     async fn send_error(&self, error: Error) {
         let error = Arc::new(error);
-        for sender in self.senders.iter().flatten() {
+        // Sends to every partition at once, so a full partition that nobody
+        // reads doesn't hold the error back from the others.
+        futures::future::join_all(self.senders.iter().flatten().map(|sender| {
             let result = Err(error.clone()).context(ScanSeriesSnafu);
-            let _ = sender.send(result).await;
-        }
+            async move {
+                let _ = sender.send(result).await;
+            }
+        }))
+        .await;
     }
 
     fn fetch_add_sender_idx(&mut self) -> usize {
@@ -1470,6 +1550,81 @@ mod tests {
             .expect("the distributor stalled on partitions the consumer was not reading");
         producer.await.unwrap();
         assert_eq!(NUM_BATCHES, received);
+    }
+
+    #[tokio::test]
+    async fn distributor_panic_is_reported_to_every_partition() {
+        let (mut senders, receivers) = new_legacy_channel_list(2);
+        let result = catch_distributor_panic(async {
+            senders
+                .send_batch(SeriesBatch::Flat(FlatSeriesBatch::default()))
+                .await
+                .unwrap();
+            panic!("distributor failed");
+        })
+        .await;
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("distributor failed"), "{error}");
+        // Partitions are read while the error is sent, as during a query.
+        let report = async move {
+            senders.send_error(error).await;
+        };
+        let read = async {
+            let mut errors = 0;
+            let mut batches = 0;
+            for mut receiver in receivers.into_iter().flatten() {
+                // The partition that already got a batch sees the error after it.
+                let mut last = None;
+                while let Some(item) = receiver.recv().await {
+                    if item.is_ok() {
+                        batches += 1;
+                    }
+                    last = Some(item);
+                }
+                if last.is_some_and(|item| item.is_err()) {
+                    errors += 1;
+                }
+            }
+            (batches, errors)
+        };
+        let ((), (batches, errors)) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(report, read)
+            })
+            .await
+            .unwrap();
+        assert_eq!(1, batches);
+        assert_eq!(2, errors);
+    }
+
+    #[tokio::test]
+    async fn distributor_error_reaches_a_partition_while_another_is_full() {
+        let (mut senders, mut receivers) = new_legacy_channel_list(2);
+        // Fills partition 0, which nobody reads in this test.
+        senders
+            .send_batch(SeriesBatch::Flat(FlatSeriesBatch::default()))
+            .await
+            .unwrap();
+        let mut partition_1 = receivers[1].take().unwrap();
+        let report = async move {
+            senders
+                .send_error(
+                    UnexpectedSnafu {
+                        reason: "distributor failed",
+                    }
+                    .build(),
+                )
+                .await;
+        };
+        let read = async move { partition_1.recv().await };
+        let report = tokio::spawn(report);
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), read)
+            .await
+            .expect("partition 1 never got the error");
+        assert!(first.is_some_and(|item| item.is_err()));
+        // Partition 0's pending send ends once its receiver is dropped.
+        drop(receivers);
+        report.await.unwrap();
     }
 
     fn new_test_record_batch(

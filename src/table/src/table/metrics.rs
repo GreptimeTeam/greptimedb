@@ -14,7 +14,7 @@
 
 use std::time::Duration;
 
-use datafusion::physical_plan::metrics::{
+use datafusion_physical_plan::metrics::{
     Count, ExecutionPlanMetricsSet, MetricBuilder, ScopedTimerGuard, Time, Timestamp,
 };
 

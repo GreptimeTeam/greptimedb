@@ -19,7 +19,7 @@
 //! functions to `Map` or `Vector`, operators to `Binary` or `Set`, aggregators to `Aggregate` or
 //! `Vector`.
 //! Constant arguments are folded by [`constant_value`]. Any other shape is a
-//! [`DataFusionError::NotImplemented`] that quotes the accepted shapes.
+//! [`DataFusionError::NotImplemented`] that names the unsupported expression.
 //!
 //! Aggregates are bound as [`AggregateStage::Complete`]: the caller must feed every contribution to
 //! a group into one execution, or split the aggregation into `Partial` and `Final`.
@@ -123,43 +123,6 @@ pub struct CompiledTree {
     pub tree: NativeTree,
     pub inputs: Arc<[CompiledInput]>,
 }
-
-/// The shapes this compiler accepts, quoted in every rejection.
-const SUPPORTED: &str = "a selector — `x`, optionally with an `offset` — a range function over \
-                         a matrix, where a matrix is `<selector>[<range>]` as in `rate(x[5m])` or \
-                         `<expression>[<range>:<step>]` as in `rate(x[5m:1m])`, with the step \
-                         optionally omitted as `[<range>:]`, where the subquery's `<expression>` \
-                         is any shape here, so a subquery nests on a grid of its own as in \
-                         `rate(rate(x[5m:1m])[10m:30s])`, and where either matrix shape carries the \
-                         `offset` and `@` anchor written on it as in `rate(x[5m] @ 1234)`; a math \
-                         function over any of them (`abs(rate(x[5m]))`, `clamp_min(x, 0)`), with \
-                         `round` and the `clamp` functions also taking scalars \
-                         (`round(x, time() / 10)`), a native \
-                         histogram function over any of them (`histogram_count(x)`), a label \
-                         function over any of them \
-                         (`label_replace(x, \"a\", \"$1\", \"b\", \"(.*)\")`), a binary \
-                         operation between one of them and a scalar (`2 / (x + 1)`, \
-                         `x > bool time()`, `time() - timestamp(x)`), a scalar — a constant, \
-                         `time()`, `scalar(<expression>)` or a binary operation between \
-                         scalars — \
-                         `vector(<scalar>)`, a date function without an argument (`hour()`), a \
-                         negation of one of them (`-x`), a set operation between two of them \
-                         (`x and on(job) y`, `x or y`, `x unless y`), `info` over any of them with \
-                         one info metric (`info(x, {version=~\".+\"})`), or one of the \
-                         aggregators that folds a group's values into one value per grid point — \
-                         `sum`, `avg`, `count`, `min`, `max`, `group`, `stddev`, `stdvar` and \
-                         `quantile(<scalar>, <expression>)` — over any of them, optionally \
-                         grouped by `by` or `without` as in `avg by(job)(rate(x[5m]) * 100)`; \
-                         `topk`, `bottomk`, `limitk`, `limit_ratio` or `count_values` over any of \
-                         them, as in `topk(3, x) by(job)` and `count_values(\"v\", x)`; a \
-                         sort, `absent`, `absent_over_time` or `histogram_quantile` / \
-                         `histogram_fraction` over any of them (`sort_desc(x)`, \
-                         `absent(x{job=\"a\"})`, `absent_over_time(x{job=\"a\"}[5m])`, \
-                         `histogram_quantile(0.9, rate(x[5m]))`); a range function's own \
-                         constants sit where that function takes them, before \
-                         the matrix for `quantile_over_time(0.9, x[5m])` and after it for \
-                         `predict_linear(x[5m], 300)` and \
-                         `double_exponential_smoothing(x[5m], 0.5, 0.1)`";
 
 /// Compiles a single-selector `stmt` into a tree that reads `input`, bound as floats.
 ///
@@ -484,15 +447,6 @@ fn binary_operation(context: &Context, binary: &BinaryExpr) -> Result<NativeNode
         let right = compile_expr(context, &binary.rhs)?;
         return bind_vector_binary(binary, left, right, op);
     }
-    // One side is a scalar. Prometheus drops an empty `on()`/`ignoring()` here and rejects one with
-    // labels or a fill at parse time; this refuses all of them.
-    if refuses_modifier(binary.modifier.as_ref()) {
-        return Err(not_implemented(&format!(
-            "the vector matching in `{binary}`, which a constant operand has nothing to match: \
-             `on`, `ignoring`, `group_left` and `group_right` name labels of a vector, and a fill \
-             value fills in a match group that could miss"
-        )));
-    }
     // Prometheus refuses to parse a scalar–scalar comparison without `bool`. Two constants never
     // reach here: they fold.
     if binary.lhs.value_type() == ValueType::Scalar
@@ -505,12 +459,11 @@ fn binary_operation(context: &Context, binary: &BinaryExpr) -> Result<NativeNode
              comparison of two scalars is written with `bool` to say whether it holds"
         )));
     }
-    Ok(broadcast(
+    let (left, right) = (
         compile_expr(context, &binary.lhs)?,
         compile_expr(context, &binary.rhs)?,
-        op,
-        binary.return_bool(),
-    ))
+    );
+    bind_scalar_binary(binary, left, right, op)
 }
 
 /// Binds the same vector operation over compiled or already evaluated operands.
@@ -536,6 +489,26 @@ fn bind_vector_binary(
     })
 }
 
+/// Binds `op` between two operands, at least one of them a scalar, in written order.
+///
+/// Prometheus drops an empty `on()`/`ignoring()` here and rejects one with labels or a fill at parse
+/// time; this refuses all of them.
+fn bind_scalar_binary(
+    binary: &BinaryExpr,
+    left: NativeNode,
+    right: NativeNode,
+    op: BinaryOp,
+) -> Result<NativeNode> {
+    if refuses_modifier(binary.modifier.as_ref()) {
+        return Err(not_implemented(&format!(
+            "the vector matching in `{binary}`, which a constant operand has nothing to match: \
+             `on`, `ignoring`, `group_left` and `group_right` name labels of a vector, and a fill \
+             value fills in a match group that could miss"
+        )));
+    }
+    Ok(broadcast(left, right, op, binary.return_bool()))
+}
+
 /// Uses the ordinary binary binder for two evaluated frame inputs.
 pub(crate) fn bind_evaluated_binary(
     binary: &BinaryExpr,
@@ -549,6 +522,23 @@ pub(crate) fn bind_evaluated_binary(
         ))
     })?;
     NativeTree::try_new(bind_vector_binary(binary, left, right, op)?)
+}
+
+/// Uses the ordinary broadcast binder for one evaluated frame and one scalar operand: Prometheus
+/// broadcasts a scalar over the vector it meets rather than matching series, so such a pair carries
+/// no `on`, `ignoring`, `group_left`, `group_right` or fill value.
+pub(crate) fn bind_evaluated_broadcast(
+    binary: &BinaryExpr,
+    left: NativeNode,
+    right: NativeNode,
+) -> Result<NativeTree> {
+    let op = binary_op(&binary.op).ok_or_else(|| {
+        not_implemented(&format!(
+            "the binary operator `{}` in `{binary}`",
+            binary.op
+        ))
+    })?;
+    NativeTree::try_new(bind_scalar_binary(binary, left, right, op)?)
 }
 
 /// Compiles `and`, `or` or `unless` between two vectors, matched by the labels the query wrote.
@@ -1450,17 +1440,60 @@ fn window_call(
     }
     let selector_index = signature.selector_index();
     let argument = &args[selector_index];
-    let function = signature.bind(name, args)?;
-    match unparen(argument) {
+    // Whether the fold reads its number at every output point, as
+    // `quantile_over_time(scalar(a), m[5m])` does. Decided before anything is bound: the compiler
+    // records one input per selector in binding order, and the matrix comes before the φ.
+    let per_point = signature.reads_a_parameter(args);
+    let function = match per_point {
+        // Unused: the fold reads φ from its parameter, as a per-point `topk` carries an unused `k`.
+        true => RangeFunction::QuantileOverTime(0.0),
+        false => signature.bind(name, args)?,
+    };
+    let node = match unparen(argument) {
         PromExpr::MatrixSelector(MatrixSelector { vs, range }) => {
-            window_selection(context, function, vs, range)
+            window_selection(context, function, vs, range)?
         }
-        PromExpr::Subquery(subquery) => subquery_window(context, name, function, subquery),
-        other => Err(not_implemented(&format!(
-            "a call to `{name}` whose matrix is `{other}`, where it has to be a range \
-             selector like `x[5m]` or a subquery like `x[5m:1m]`"
-        ))),
+        PromExpr::Subquery(subquery) => subquery_window(context, name, function, subquery)?,
+        other => {
+            return Err(not_implemented(&format!(
+                "a call to `{name}` whose matrix is `{other}`, where it has to be a range \
+                 selector like `x[5m]` or a subquery like `x[5m:1m]`"
+            )));
+        }
+    };
+    if !per_point {
+        return Ok(node);
     }
+    parameterized_window(node, compile_expr(context, unparen(&args[0]))?)
+}
+
+/// Rebinds the window `node` to read `parameter` at every output grid point instead of a constant
+/// fold argument, as `quantile_over_time(scalar(a), m[5m])` does.
+fn parameterized_window(node: NativeNode, parameter: NativeNode) -> Result<NativeNode> {
+    let NativeExpr::Window { input, op } = node.expr else {
+        return Err(DataFusionError::Internal(
+            "a range function's argument did not compile to a window".to_string(),
+        ));
+    };
+    let NativeType::Scalar(grid) = &parameter.output else {
+        return Err(not_implemented(&format!(
+            "a range function whose parameter `{parameter:?}` does not evaluate to a scalar"
+        )));
+    };
+    if grid.spec() != op.output_grid.spec() {
+        return Err(not_implemented(
+            "a range function whose parameter is evaluated on a grid other than its own",
+        ));
+    }
+    let output = node.output;
+    Ok(NativeNode {
+        expr: NativeExpr::ParameterizedWindow {
+            input,
+            op,
+            parameter: Box::new(parameter),
+        },
+        output,
+    })
 }
 
 /// Wraps the pointwise `op` (math, native histogram or label function) over `vector`; the output
@@ -2118,6 +2151,14 @@ impl RangeSignature {
         }
     }
 
+    /// Whether this signature reads its number at every output grid point rather than binding it as
+    /// a constant, as `quantile_over_time(scalar(a), m[5m])` does. Prometheus reads a function's
+    /// arguments at every step, so such a fold takes the φ of the point it answers.
+    fn reads_a_parameter(self, args: &[Box<PromExpr>]) -> bool {
+        matches!(self, Self::ConstantBeforeSelector(_))
+            && constant_value(unparen(&args[0])).is_none()
+    }
+
     /// Binds the function from arguments that already passed the arity check.
     fn bind(self, name: &str, args: &[Box<PromExpr>]) -> Result<RangeFunction> {
         Ok(match self {
@@ -2418,10 +2459,10 @@ fn unparen(mut expr: &PromExpr) -> &PromExpr {
     expr
 }
 
-/// A rejection of a shape outside [`SUPPORTED`].
+/// A rejection of a shape this compiler does not accept.
 fn not_implemented(found: &str) -> DataFusionError {
     DataFusionError::NotImplemented(format!(
-        "the native PromQL compiler supports only {SUPPORTED} for now, but found {found}"
+        "the native PromQL compiler does not support {found}"
     ))
 }
 

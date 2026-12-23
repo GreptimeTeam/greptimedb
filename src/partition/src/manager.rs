@@ -51,13 +51,15 @@ pub struct PartitionRuleManager {
 #[derive(Debug, Clone)]
 pub struct PartitionInfo {
     pub id: RegionId,
-    pub partition_expr: Option<PartitionExpr>,
+    /// Parsed partition expression, shared with other views of the same route.
+    pub partition_expr: Option<Arc<PartitionExpr>>,
 }
 
 #[derive(Debug, Clone)]
 pub struct PartitionInfoWithVersion {
     pub id: RegionId,
-    pub partition_expr: Option<PartitionExpr>,
+    /// Parsed partition expression, shared with other views of the same route.
+    pub partition_expr: Option<Arc<PartitionExpr>>,
     pub partition_expr_version: Option<u64>,
 }
 
@@ -224,7 +226,7 @@ impl PartitionRuleManager {
                 partition
                     .partition_expr
                     .as_ref()
-                    .map(|expr| (partition.id.region_number(), expr.clone()))
+                    .map(|expr| (partition.id.region_number(), (**expr).clone()))
             })
             .unzip();
         // Empty expressions belong to the default region. Keep it after the
@@ -356,7 +358,8 @@ pub fn create_partitions_from_region_routes(
 ) -> Result<Vec<PartitionInfo>> {
     let mut partitions = Vec::with_capacity(region_routes.len());
     for r in region_routes {
-        let partition_expr = PartitionExpr::from_json_str(&r.region.partition_expr())?;
+        let partition_expr =
+            PartitionExpr::from_json_str(&r.region.partition_expr())?.map(Arc::new);
 
         // The region routes belong to the physical table but are shared among all logical tables.
         // That it to say, the region id points to the physical table, so we need to use the actual

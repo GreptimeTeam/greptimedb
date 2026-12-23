@@ -26,7 +26,6 @@
 //! scan partition is re-labelled independently, keeping its place in the partition layout and
 //! each series contiguous within its scan partition.
 
-use std::any::Any;
 use std::fmt::{self, Formatter};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -330,6 +329,7 @@ impl UserDefinedLogicalNodeCore for RawSeriesSource {
 /// one the scan states, because the node fixed its schema at plan time and cannot repeat the scan's
 /// promise.
 struct DeclaredSeries {
+    identity: datatypes::series::frame::SeriesIdentityEncoding,
     /// The chunks this node hands over in process.
     chunks: SendableSeriesStream,
     /// The raw schema every chunk of that stream is bound to.
@@ -362,6 +362,9 @@ impl Stream for DeclaredSeries {
 }
 
 impl RawSeriesStream for DeclaredSeries {
+    fn identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        self.identity
+    }
     fn schema(&self) -> &Arc<SeriesSchema> {
         &self.schema
     }
@@ -384,18 +387,39 @@ impl RawSeriesStream for DeclaredSeries {
 /// That rule wraps the scan and rebuilds this node over the wrapper, which forwards each partition
 /// unchanged, so the scan's partition-per-identity guarantee still holds behind it.
 fn is_series_scan(plan: &dyn ExecutionPlan) -> bool {
+    series_scan(plan).is_some()
+}
+
+fn series_scan(plan: &dyn ExecutionPlan) -> Option<&SeriesScanExec> {
     match plan.downcast_ref::<CooperativeExec>() {
-        Some(cooperative) => is_series_scan(cooperative.input().as_ref()),
-        None => plan.downcast_ref::<SeriesScanExec>().is_some(),
+        Some(cooperative) => series_scan(cooperative.input().as_ref()),
+        None => plan.downcast_ref::<SeriesScanExec>(),
     }
+}
+
+pub(super) fn typed_scan_chunks(
+    plan: &dyn ExecutionPlan,
+    partition: usize,
+    context: &TaskContext,
+) -> DataFusionResult<Option<SendableSeriesStream>> {
+    let Some(scan) = series_scan(plan) else {
+        return Ok(None);
+    };
+    let Some(raw) = scan.execute_raw_series(partition, context)? else {
+        return Ok(None);
+    };
+    let raw =
+        materialize_raw_labels(raw).map_err(|error| DataFusionError::External(Box::new(error)))?;
+    Ok(Some(
+        raw.map(|chunk| chunk.map(|chunk| HandedSeriesChunk::uncharged(SeriesChunk::Raw(chunk))))
+            .boxed(),
+    ))
 }
 
 /// The physical node: the region's raw-series leaf, re-labelling each scan partition in place.
 ///
-/// It decodes the scan's frames once. A consumer behind a boundary reads the frames it publishes; a
-/// consumer in this process asks for the chunks instead
-/// ([`SeriesExecutionPlan::execute_series`]),
-/// which is that same decode without the encode on the way out.
+/// Local consumers can hand over the scan's validated chunks directly. Frame inputs are decoded
+/// when the child requires frame execution.
 #[derive(Debug)]
 pub struct RawSeriesSourceExec {
     input: Arc<dyn ExecutionPlan>,
@@ -453,7 +477,9 @@ fn pass_through_frame(
     // after it was decoded and re-encoded.
     let canonical =
         frame_schema_with(series_schema, FrameLabelMode::Explicit, None, ordering).ok()?;
-    (*canonical == **child).then(|| Arc::clone(child))
+    (*datatypes::series::frame::SeriesIdentityEncoding::from_schema(child).declare(canonical)
+        == **child)
+        .then(|| Arc::clone(child))
 }
 
 impl RawSeriesSourceExec {
@@ -480,7 +506,9 @@ impl RawSeriesSourceExec {
             )),
             Some(Arc::clone(&series_schema)),
         )?;
-        let published_frame = frame_schema(&fields)?;
+        let published_frame =
+            datatypes::series::frame::SeriesIdentityEncoding::from_schema(&input.schema())
+                .declare(frame_schema(&fields)?);
         // That preflight is all this node validates before it runs; a child that already writes
         // this node's frame then needs nothing but a re-declaration per batch.
         let pass_through = pass_through_frame(&input, &input.schema(), &series_schema);
@@ -629,6 +657,9 @@ impl ExecutionPlan for RawSeriesSourceExec {
         // time driver, so the packer may hold a partially filled batch across a pending period.
         pack_raw_series_with(
             Box::pin(DeclaredSeries {
+                identity: datatypes::series::frame::SeriesIdentityEncoding::from_schema(
+                    &self.frame_schema,
+                ),
                 chunks: self.execute_series(partition, context)?,
                 schema: Arc::clone(&self.series_schema),
             }),
@@ -638,21 +669,16 @@ impl ExecutionPlan for RawSeriesSourceExec {
 }
 
 impl SeriesExecutionPlan for RawSeriesSourceExec {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    /// The child's frames decoded once, named by their complete labels, and handed over as the
-    /// chunks they are.
-    ///
-    /// [`ExecutionPlan::execute`] packs exactly this stream when its consumer reads frames, so the two
-    /// entry points cannot decode differently: there is one decode, and the in-process one skips
-    /// only the encode at the end of it.
+    /// Hands over validated raw chunks with complete labels. Frame inputs use the same label
+    /// materialization after decoding.
     fn execute_series(
         &self,
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableSeriesStream> {
+        if let Some(chunks) = typed_scan_chunks(self.input.as_ref(), partition, &context)? {
+            return Ok(chunks);
+        }
         let frames = self.child_frames(partition, context)?;
         let raw = unpack_raw_series(frames, Some(Arc::clone(&self.series_schema)))?;
         let relabelled = materialize_raw_labels(raw)
@@ -681,7 +707,7 @@ pub(crate) mod tests {
     use datafusion::physical_plan::execution_plan::{
         ChildrenPropertiesMode, ReplaceChildrenOptions,
     };
-    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+    use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricValue};
     use datafusion::prelude::SessionContext;
     use datatypes::data_type::ConcreteDataType;
     use datatypes::prelude::Value;
@@ -1140,7 +1166,7 @@ pub(crate) mod tests {
     }
 
     /// The dense key bytes of `{host=host}`.
-    fn key_of(host: &str) -> Buffer {
+    pub(crate) fn key_of(host: &str) -> Buffer {
         let mut bytes = Vec::new();
         DensePrimaryKeyCodec::with_fields(vec![(
             1,
@@ -1365,6 +1391,31 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_cooperative_scan_hands_over_the_original_timestamp_buffer() {
+        let input = series_chunk("a", &[1000, 2000], true);
+        let timestamps = input.time.as_buffer().clone();
+        let scan = per_series_scan_with(1, vec![input], true, SeriesOrdering::KeyThenTime);
+        let root = raw_source(Arc::new(CooperativeExec::new(Arc::clone(&scan))));
+        let raw_source = root.downcast_ref::<RawSeriesSourceExec>().unwrap();
+        let mut chunks = raw_source
+            .execute_series(0, SessionContext::new().task_ctx())
+            .unwrap();
+
+        let first = chunks.next().await.unwrap().unwrap();
+        let SeriesChunk::Raw(raw) = first.chunk() else {
+            panic!("expected raw series");
+        };
+        assert_eq!(raw.time.as_buffer().as_ptr(), timestamps.as_ptr());
+        assert_eq!(raw.time.as_buffer(), &timestamps);
+        assert!(raw.is_last);
+        assert!(chunks.next().await.is_none());
+        let metrics = scan.metrics().unwrap();
+        assert!(metrics.iter().any(|metric| {
+            matches!(metric.value(), MetricValue::OutputBytes(bytes) if bytes.value() > 0)
+        }));
+    }
+
     /// A child whose frame is this node's own is still decoded when nothing vouches for it.
     ///
     /// This is the case the shortcut must refuse: byte-identical declaration, unverified payload.
@@ -1571,7 +1622,7 @@ pub(crate) mod tests {
         assert_eq!(vec![expected], published);
     }
 
-    /// A child that is not a raw frame is refused while the plan is built, as it always was.
+    /// A child that is not a raw frame is refused while the plan is built.
     #[test]
     fn a_non_raw_child_is_refused_before_the_plan_runs() {
         let evaluated = Arc::new(SeriesSchema {
