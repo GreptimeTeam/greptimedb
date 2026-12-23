@@ -396,6 +396,14 @@ impl ReadyWake {
     }
 }
 
+/// Wake state a scheduling pass carries into the attempt it starts.
+struct AttemptWake {
+    /// The manual request this attempt answers.
+    manual: Option<oneshot::Sender<Result<()>>>,
+    /// Background wake no running attempt recorded; a manual pass owes it when it ends.
+    woken_during: Option<MaintenanceTrigger>,
+}
+
 struct SeriesIndexTask {
     merge_fan_in: usize,
     max_remote_merges: usize,
@@ -958,23 +966,31 @@ impl SeriesIndexTask {
     }
 
     /// Records a background wake on every attempt currently running for the region.
-    fn record_background_wake(&mut self, region_id: RegionId, background: MaintenanceTrigger) {
+    ///
+    /// Returns the wake when no running attempt records it, so a manual pass can carry it
+    /// into the attempt it starts instead of losing it while the slot is busy.
+    fn record_background_wake(
+        &mut self,
+        region_id: RegionId,
+        background: MaintenanceTrigger,
+    ) -> Option<MaintenanceTrigger> {
         // `Refill` only asks for another disjoint group and a manual request is carried by
         // `pending_manual`; neither describes a wake the region still owes itself.
-        if matches!(
-            background,
-            MaintenanceTrigger::Refill | MaintenanceTrigger::Manual
-        ) {
-            return;
-        }
-        let Some(active) = self.active_by_region.get(&region_id) else {
-            return;
+        let background = match background {
+            MaintenanceTrigger::Refill | MaintenanceTrigger::Manual => return None,
+            background => background,
         };
+        let Some(active) = self.active_by_region.get(&region_id) else {
+            return Some(background);
+        };
+        let mut recorded = false;
         for attempt_id in active.clone() {
             if let Some(record) = self.attempts.get_mut(&attempt_id) {
                 record.woken_during = record.woken_during.max(Some(background));
+                recorded = true;
             }
         }
+        (!recorded).then_some(background)
     }
 
     /// Whether the event loop can await a node-wide dispatch permit for the ready queue.
@@ -1025,11 +1041,10 @@ impl SeriesIndexTask {
                 continue;
             }
             // The background part must not be lost when a manual request wins the queue
-            // entry: record it on the running attempts before `reserved_inputs` folds the
-            // collapsed trigger into their wake.
-            if let Some(background) = wake.background {
-                self.record_background_wake(region_id, background);
-            }
+            // entry: the running attempts owe it, or the attempt this pass starts does.
+            let unowed = wake
+                .background
+                .and_then(|background| self.record_background_wake(region_id, background));
             let reserved = match self.reserved_inputs(&region, trigger) {
                 Reservation::Ready(reserved) => reserved,
                 // Attempts of this instance hold the region; the wake rides on them.
@@ -1139,12 +1154,21 @@ impl SeriesIndexTask {
                 None
             };
             let manual = self.next_pending_manual(region_id);
+            // A background pass is its own wake; only a manual pass owes the wake that no
+            // running attempt recorded.
+            let woken_during = match trigger {
+                MaintenanceTrigger::Manual => unowed,
+                _ => None,
+            };
             self.spawn_attempt(
                 region,
                 selected,
                 dispatch_permit,
                 local_permit,
-                manual,
+                AttemptWake {
+                    manual,
+                    woken_during,
+                },
                 parallel,
             );
             if parallel {
@@ -1174,7 +1198,7 @@ impl SeriesIndexTask {
         selected: SelectedMerge,
         dispatch_permit: OwnedSemaphorePermit,
         local_permit: Option<OwnedSemaphorePermit>,
-        manual: Option<oneshot::Sender<Result<()>>>,
+        wake: AttemptWake,
         parallel: bool,
     ) {
         let SelectedMerge {
@@ -1217,9 +1241,9 @@ impl SeriesIndexTask {
                 }),
                 rank,
                 state: task_state,
-                manual,
+                manual: wake.manual,
                 origin: Arc::downgrade(&region),
-                woken_during: None,
+                woken_during: wake.woken_during,
             },
         );
         self.active_by_region
@@ -4689,6 +4713,76 @@ mod tests {
         assert!(wake.manual);
         assert_eq!(wake.background, Some(MaintenanceTrigger::Periodic));
         assert!(task.deferred_wakes.is_empty());
+
+        // The manual pass that starts now must carry the periodic wake, or a skipped
+        // attempt would drop the stale-scope repair the wake was parked for.
+        task.try_schedule_ready(None);
+        let attempt_id = *task
+            .active_by_region
+            .get(&region_id)
+            .and_then(|active| active.first())
+            .expect("the manual pass starts");
+        let record = task.attempts.get(&attempt_id).unwrap();
+        assert!(
+            record.manual.is_some(),
+            "the queued request owns this attempt"
+        );
+        assert_eq!(record.woken_during, Some(MaintenanceTrigger::Periodic));
+        task.handle_completion(DriverCompletion {
+            attempt_id,
+            region_id,
+            outcome: AttemptOutcome::Skipped(RegionBusySnafu { region_id }.build()),
+        });
+        assert_eq!(
+            task.ready_wakes
+                .get(&region_id)
+                .and_then(|wake| wake.background),
+            Some(MaintenanceTrigger::Periodic),
+            "a skipped manual pass still owes the periodic repair"
+        );
+        engine.stop().await.unwrap();
+    }
+
+    /// A parked refill is internal scheduling state, so the manual attempt it rides with
+    /// must not owe it a background pass.
+    #[tokio::test]
+    async fn test_manual_attempt_ignores_a_parked_refill() {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        let region = create_mergeable_series_region(&engine, region_id).await;
+        let regions = Arc::new(RegionMap::default());
+        regions.insert_region(region.clone());
+        let resources = series_task_resources(&env, regions, Plugins::new());
+        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
+        drop(state);
+        let mut task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
+
+        let (sender, _receiver) = oneshot::channel();
+        task.pending_manual
+            .entry(region_id)
+            .or_default()
+            .push_back(PendingManual {
+                origin: Arc::downgrade(&region),
+                sender,
+            });
+        task.enqueue_ready(region_id, MaintenanceTrigger::Refill);
+        task.enqueue_ready(region_id, MaintenanceTrigger::Manual);
+        task.try_schedule_ready(None);
+
+        let record = task
+            .attempts
+            .values()
+            .next()
+            .expect("the manual pass starts");
+        assert!(record.manual.is_some());
+        assert_eq!(record.woken_during, None, "a refill is not an owed wake");
         engine.stop().await.unwrap();
     }
 
