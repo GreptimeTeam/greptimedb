@@ -46,7 +46,7 @@ use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use uuid::Uuid;
 
-use crate::access_layer::{build_fs_cache_store, clean_fs_cache_dirs};
+use crate::access_layer::build_fs_cache_store;
 use crate::cache::file_cache::{FileCache, IndexKey, IndexValue};
 use crate::error::Error as EngineError;
 
@@ -385,8 +385,9 @@ async fn initialize(
             path: directory.root.display().to_string(),
         })?
         .to_owned();
-    // Shares the write cache's staging layout so both paths clean and name the same directories.
-    clean_fs_cache_dirs(&root_path).await.context(StoreSnafu)?;
+    // Shares the write cache's staging directory name, but only removes the files this cache
+    // wrote; the write cache's earlier cleanups stay its own business.
+    clean_staged_files(&directory.root).await?;
     let store = {
         let path = root_path.clone();
         // OpenDAL reads the root and creates `atomic_write_dir` with synchronous calls.
@@ -418,7 +419,16 @@ async fn initialize(
 /// Both run on a blocking worker and before the store cleans `tmp/`.
 fn prepare_root(root: PathBuf) -> Result<Arc<Directory>, LocalFileError> {
     fs::create_dir_all(&root).context(IoSnafu)?;
-    let root = std::path::absolute(&root).context(IoSnafu)?;
+    // Resolve `.`, `..` and symlinks before deciding whether this directory is safe to own.
+    let root = fs::canonicalize(&root).context(IoSnafu)?;
+    let cwd = std::env::current_dir().context(IoSnafu)?;
+    let cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
+    if root.parent().is_none() || root == cwd {
+        return InvalidConfigSnafu {
+            reason: "root must be a cache directory, not the working directory or a filesystem root",
+        }
+        .fail();
+    }
     // Locking requires read and write access; an append-only handle cannot be locked on Windows.
     let lock = File::options()
         .read(true)
@@ -438,6 +448,32 @@ fn prepare_root(root: PathBuf) -> Result<Arc<Directory>, LocalFileError> {
         Err(std::fs::TryLockError::Error(error)) => return Err(error).context(IoSnafu),
     }
     Ok(Arc::new(Directory { root, _lock: lock }))
+}
+
+/// Removes the staging files this cache wrote before it was stopped.
+///
+/// Only `<uuid>.tmp` regular files are ours. Everything else below the root stays untouched, so a
+/// root that also holds other data cannot lose it at startup.
+async fn clean_staged_files(root: &Path) -> Result<(), LocalFileError> {
+    let dir = root.join(ATOMIC_WRITE_DIR);
+    let mut entries = match tokio::fs::read_dir(&dir).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context(IoSnafu),
+    };
+    while let Some(entry) = entries.next_entry().await.context(IoSnafu)? {
+        let name = entry.file_name();
+        let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".tmp")) else {
+            continue;
+        };
+        if Uuid::parse_str(stem).is_err() || !entry.file_type().await.context(IoSnafu)?.is_file() {
+            continue;
+        }
+        tokio::fs::remove_file(entry.path())
+            .await
+            .context(IoSnafu)?;
+    }
+    Ok(())
 }
 
 /// Removes the files of names whose deletion failed earlier.
@@ -1482,10 +1518,11 @@ mod tests {
         // A file published by another writer of the same layout is recovered as it is.
         let external = key(2, 3);
         std::fs::write(path(dir.path(), external), b"direct").unwrap();
-        // Staging leftovers and foreign names are not indexed.
+        // A staging file this cache wrote and a foreign name are not indexed.
         let staging = dir.path().join(ATOMIC_WRITE_DIR);
         std::fs::create_dir_all(&staging).unwrap();
-        std::fs::write(staging.join("abandoned.tmp"), b"partial").unwrap();
+        let abandoned = staging.join(format!("{}.tmp", Uuid::new_v4()));
+        std::fs::write(&abandoned, b"partial").unwrap();
         let foreign = dir.path().join(FILE_DIR).join("not-a-cache-name");
         std::fs::write(&foreign, b"ignored").unwrap();
 
@@ -1493,7 +1530,7 @@ mod tests {
 
         assert_eq!(cache.usage().files, 3);
         assert_eq!(cache.usage().occupied_bytes, 12);
-        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+        assert!(!abandoned.exists());
         assert!(foreign.exists());
         let mut reader = cache.open(second).await.unwrap().unwrap();
         assert_eq!(reader.read_range(0..3).await.unwrap().as_ref(), b"two");
@@ -1996,6 +2033,52 @@ mod tests {
         // Rejected options never touch the directory.
         assert!(!dir.path().join(LOCK_FILE).exists());
         assert!(!dir.path().join(ATOMIC_WRITE_DIR).exists());
+    }
+
+    #[tokio::test]
+    async fn rejects_the_working_directory_and_a_filesystem_root() {
+        for root in [PathBuf::from("."), PathBuf::from("/")] {
+            assert!(
+                matches!(
+                    LocalFileCache::new(&root, options(1024 * 1024)).await,
+                    Err(LocalFileError::InvalidConfig { .. })
+                ),
+                "{root:?}"
+            );
+        }
+        // A directory below the working directory is a cache directory.
+        let dir = create_temp_dir("local-file-cache-root");
+        let nested = dir.path().join("nested").join("cache");
+        assert!(
+            LocalFileCache::new(&nested, options(1024 * 1024))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_removes_only_the_staging_files_it_wrote() {
+        let dir = create_temp_dir("local-file-cache-own-stage");
+        let staging = dir.path().join(ATOMIC_WRITE_DIR);
+        std::fs::create_dir_all(&staging).unwrap();
+        let ours = staging.join(format!("{}.tmp", Uuid::new_v4()));
+        std::fs::write(&ours, b"partial").unwrap();
+        let foreign = staging.join("keep.tmp");
+        std::fs::write(&foreign, b"other").unwrap();
+        let legacy = dir.path().join(".tmp");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("legacy.tmp"), b"legacy").unwrap();
+        let narthex = dir.path().join("cache/staging/narthex");
+        std::fs::create_dir_all(&narthex).unwrap();
+        std::fs::write(narthex.join("part-0.samples"), b"samples").unwrap();
+
+        let _cache = open_cache(dir.path(), 1024 * 1024).await;
+
+        // Only the file this cache left behind is removed; the other staging areas stay.
+        assert!(!ours.exists());
+        assert!(foreign.exists());
+        assert!(legacy.join("legacy.tmp").exists());
+        assert!(narthex.join("part-0.samples").exists());
     }
 
     #[tokio::test]
