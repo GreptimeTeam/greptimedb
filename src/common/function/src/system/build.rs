@@ -23,8 +23,9 @@ use crate::function::Function;
 use crate::system::define_nullary_udf;
 
 define_nullary_udf!(
-/// Generates build information
-BuildFunction);
+    /// Generates build information
+    BuildFunction
+);
 
 impl Function for BuildFunction {
     fn name(&self) -> &str {

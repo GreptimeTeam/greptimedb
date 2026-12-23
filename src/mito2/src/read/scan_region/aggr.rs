@@ -46,7 +46,8 @@ use store_api::storage::{ColumnId, ColumnStatFlags, FileId, MetadataAggrHint, Sc
 use crate::cache::CachedSstMeta;
 use crate::read::scan_region::aggr::overlap::{Extent, find_overlaps};
 use crate::read::scan_region::{ScanInput, request_preserves_rows};
-use crate::sst::file::FileHandle;
+use crate::sst::file::{FileHandle, IndexType};
+use crate::sst::index::fulltext_index::FULLTEXT_NATIVE_VERSION;
 use crate::sst::index::fulltext_index::applier::FulltextIndexApplierRef;
 use crate::sst::parquet::metadata::{
     extract_primary_key_range, extract_time_range, has_deduped_sst_marker, has_only_puts,
@@ -123,6 +124,11 @@ async fn prepare_with_cold_footer_budget(
     }
     let check_keys = classification.key_filter || check_overlap;
     let time_id = input.region_metadata().time_index_column().column_id;
+    let term_column = classification
+        .terms
+        .as_ref()
+        .and_then(|terms| input.region_metadata().column_by_name(&terms.column))
+        .map(|column| column.column_id);
     let mut proven = vec![false; classification.exact.len()];
     let mut cold_candidates = Vec::new();
     for (pos, &index) in classification.exact.iter().enumerate() {
@@ -132,8 +138,15 @@ async fn prepare_with_cold_footer_budget(
             .load_sst_meta_from_memory(file.file_id(), PageIndexPolicy::Skip)
             .await
         {
-            proven[pos] =
-                verify_candidate_sst(file, &sst, time_id, check_keys, input.append_mode).ok()?;
+            proven[pos] = verify_candidate_sst(
+                file,
+                &sst,
+                time_id,
+                check_keys,
+                input.append_mode,
+                term_column,
+            )
+            .ok()?;
         } else if cold_candidates.len() < max_cold_footer_reads {
             cold_candidates.push((pos, file.clone()));
         } else if !allow_partial || (check_overlap && !input.can_manifest_prune_file(file)) {
@@ -145,7 +158,7 @@ async fn prepare_with_cold_footer_budget(
     if !cold_candidates.is_empty() {
         let fetched: Vec<(usize, bool)> = futures::stream::iter(cold_candidates)
             .map(|(pos, file)| {
-                let future = file_evidence(input, file, check_keys);
+                let future = file_evidence(input, file, check_keys, term_column);
                 async move { future.await.map(|ok| (pos, ok)) }
             })
             .buffered(input.max_concurrent_scan_files.max(1))
@@ -189,7 +202,7 @@ async fn count_term_rows(
         .map(|index| {
             let file = &input.files[index];
             let count = match applier {
-                Some(applier) if file.meta_ref().fulltext_index_available() => {
+                Some(applier) => {
                     let file_id = file.file_id();
                     let rows = applier.exact_term_rows(
                         file.index_id(),
@@ -210,7 +223,7 @@ async fn count_term_rows(
                     }
                     .boxed()
                 }
-                _ => futures::future::ready(None).boxed(),
+                None => futures::future::ready(None).boxed(),
             };
             count.map(move |count| (index, count))
         })
@@ -606,21 +619,30 @@ fn verify_candidate_sst(
     time_id: ColumnId,
     check_keys: bool,
     append_mode: bool,
+    term_column: Option<ColumnId>,
 ) -> Result<bool, ()> {
     if !bounds_match(file, sst, time_id, check_keys) {
         return Err(());
     }
-    Ok(footer_proves_visible_rows(
-        &sst.parquet_metadata(),
-        file.num_rows(),
-        append_mode,
-    ))
+    Ok(
+        footer_proves_visible_rows(&sst.parquet_metadata(), file.num_rows(), append_mode)
+            && term_column.is_none_or(|column_id| sst_has_string_column(sst, column_id)),
+    )
+}
+
+/// A rebuild indexes a column the SST predates as empty text, while the scan
+/// fills in the column's default, so such postings cannot count the rows.
+fn sst_has_string_column(sst: &CachedSstMeta, column_id: ColumnId) -> bool {
+    sst.region_metadata()
+        .column_by_id(column_id)
+        .is_some_and(|column| column.column_schema.data_type.is_string())
 }
 
 fn file_evidence(
     input: &ScanInput,
     file: FileHandle,
     check_keys: bool,
+    term_column: Option<ColumnId>,
 ) -> BoxFuture<'static, Result<bool, ()>> {
     let time_id = input.region_metadata().time_index_column().column_id;
     let append_mode = input.append_mode;
@@ -635,7 +657,7 @@ fn file_evidence(
                 file.file_id()
             );
         })?;
-        verify_candidate_sst(&file, &sst, time_id, check_keys, append_mode)
+        verify_candidate_sst(&file, &sst, time_id, check_keys, append_mode, term_column)
     }
     .boxed()
 }
@@ -691,6 +713,17 @@ impl Classification {
     }
 }
 
+/// Only a whole-column index that records the native format version holds
+/// postings for the column. Manifests before per-column records list none.
+fn has_column_fulltext_index(file: &FileHandle, column_id: ColumnId) -> bool {
+    file.meta_ref().indexes.iter().any(|index| {
+        index.column_id == column_id
+            && index.json_path.is_none()
+            && index.created_indexes.contains(&IndexType::FulltextIndex)
+            && index.fulltext_bloom_version == FULLTEXT_NATIVE_VERSION
+    })
+}
+
 /// A file is an exact candidate if all of the following hold:
 /// - The query time range covers it and every other static filter holds for
 ///   all of its rows (see [`AggrFilters`]).
@@ -710,10 +743,25 @@ fn classify(
         return None;
     }
     let filters = AggrFilters::new(input.region_metadata(), &request.filters)?;
-    // In other regions the postings also hold deleted and duplicate rows.
-    if filters.terms.is_some() && !input.append_mode {
+    // In other regions the postings also hold deleted and duplicate rows. A
+    // term count is only returned as a split, and needs an applier to read
+    // postings.
+    if filters.terms.is_some()
+        && (!input.append_mode
+            || !allow_partial
+            || input.fulltext_index_appliers.iter().all(Option::is_none))
+    {
         return None;
     }
+    let term_column = match &filters.terms {
+        Some(terms) => Some(
+            input
+                .region_metadata()
+                .column_by_name(&terms.column)?
+                .column_id,
+        ),
+        None => None,
+    };
     let range = input.time_range.as_ref()?;
 
     let mut intersecting = Vec::new();
@@ -728,7 +776,9 @@ fn classify(
         // Zero is unknown in legacy manifests.
         let candidate = file.num_rows() > 0
             && (input.append_mode || file.num_rows() == 1 || file.dedup_marker_trusted())
-            && rows_satisfy_filters(input, &filters, file);
+            && rows_satisfy_filters(input, &filters, file)
+            // Keep footer reads for files that may hold postings of the column.
+            && term_column.is_none_or(|column_id| has_column_fulltext_index(file, column_id));
         if !candidate && !allow_partial {
             return None;
         }
@@ -1007,6 +1057,7 @@ fn term_leaf(expr: &Expr) -> Option<TermLeaf<'_>> {
         && lower.name() == "lower"
         && !column.name.is_empty()
         && !term.is_empty()
+        && index::fulltext_index::native::is_indexed_term(term)
         && term
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
@@ -1072,8 +1123,7 @@ impl AggrFilters {
             if terms.positives.is_empty() || !column.column_schema.data_type.is_string() {
                 return None;
             }
-            // Only lowered native postings can count, and counting forces a
-            // sequential scan, so don't ask for it without them.
+            // Only lowered native postings can count.
             let options = column.column_schema.fulltext_options().ok()??;
             if !options.enable
                 || options.backend == FulltextBackend::Bloom
@@ -1786,6 +1836,58 @@ mod tests {
         input.append_mode = true;
         assert_eq!(exact_count(&input, &ScanRequest::default()), None);
     }
+    #[test]
+    fn test_term_candidates_need_column_fulltext_index() {
+        use crate::sst::file::ColumnIndexMetadata;
+        use crate::sst::index::fulltext_index::FULLTEXT_BLOOM_VERSION;
+
+        let with_indexes = |indexes: Vec<ColumnIndexMetadata>| {
+            FileHandle::new(
+                FileMeta {
+                    available_indexes: [IndexType::FulltextIndex].into_iter().collect(),
+                    indexes,
+                    ..Default::default()
+                },
+                new_noop_file_purger(),
+            )
+        };
+        let index = |column_id, json_path: Option<&str>, kind| ColumnIndexMetadata {
+            column_id,
+            json_path: json_path.map(|path| vec![path.to_string()]),
+            created_indexes: [kind].into_iter().collect(),
+            fulltext_bloom_version: FULLTEXT_NATIVE_VERSION,
+        };
+        for (indexes, expected) in [
+            // Manifests before per-column records.
+            (vec![], false),
+            (vec![index(2, None, IndexType::FulltextIndex)], false),
+            (vec![index(1, Some("a"), IndexType::FulltextIndex)], false),
+            (vec![index(1, None, IndexType::InvertedIndex)], false),
+            // Bloom and legacy Tantivy indexes.
+            (
+                vec![ColumnIndexMetadata {
+                    fulltext_bloom_version: FULLTEXT_BLOOM_VERSION,
+                    ..index(1, None, IndexType::FulltextIndex)
+                }],
+                false,
+            ),
+            (
+                vec![ColumnIndexMetadata {
+                    fulltext_bloom_version: 0,
+                    ..index(1, None, IndexType::FulltextIndex)
+                }],
+                false,
+            ),
+            (vec![index(1, None, IndexType::FulltextIndex)], true),
+        ] {
+            assert_eq!(
+                has_column_fulltext_index(&with_indexes(indexes.clone()), 1),
+                expected,
+                "{indexes:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_metadata_aggr_classifies_files() {
         for (files, exact_rows, exact, remaining) in [

@@ -25,7 +25,6 @@ use store_api::metadata::RegionMetadataRef;
 use store_api::storage::FileRef;
 
 use crate::error::InvalidRequestSnafu;
-use crate::sst::FormatType;
 use crate::sst::file::FileHandle;
 use crate::sst::index::puffin_manager::{SstPuffinManager, SstPuffinReader};
 use crate::sst::version::SstVersionRef;
@@ -33,7 +32,6 @@ use crate::sst::version::SstVersionRef;
 /// Pins the region metadata and SST version used to resolve index files.
 pub(crate) struct MitoIndexSnapshot {
     metadata: RegionMetadataRef,
-    format: FormatType,
     ssts: SstVersionRef,
     manager: SstPuffinManager,
 }
@@ -41,27 +39,24 @@ pub(crate) struct MitoIndexSnapshot {
 impl MitoIndexSnapshot {
     pub(crate) fn new(
         metadata: RegionMetadataRef,
-        format: FormatType,
         ssts: SstVersionRef,
         manager: SstPuffinManager,
     ) -> Self {
         Self {
             metadata,
-            format,
             ssts,
             manager,
         }
     }
 
-    /// Narthex persists the write distribution on series indexes independently of sample rewrites.
+    /// Every format persists its statistics on the data files it describes. A Narthex
+    /// samples file owns the sketch of the rows it stores, so series indexes are never
+    /// candidates.
     pub(crate) fn sketch_files(
         &self,
         range: TimestampRange,
     ) -> Box<dyn Iterator<Item = Result<SnapshotFile, BoxedError>> + Send + '_> {
-        match self.format {
-            FormatType::Narthex => Self::snapshot_files(self.ssts.series_indexes().values(), range),
-            FormatType::PrimaryKey | FormatType::Flat => self.files(range, None),
-        }
+        self.files(range, None)
     }
 
     fn snapshot_files<'a>(
@@ -109,15 +104,6 @@ impl MitoIndexSnapshot {
                 && handle.meta_ref().exists_index()
                 && handle.index_id().version == version
         };
-        if self.format == FormatType::Narthex
-            && let Some(handle) = self
-                .ssts
-                .series_indexes()
-                .get(&file.file_id)
-                .filter(matches_ref)
-        {
-            return Ok(handle);
-        }
         self.ssts
             .levels()
             .iter()
@@ -238,7 +224,6 @@ mod tests {
         ssts.add_files(new_noop_file_purger(), files.into_iter());
         MitoIndexSnapshot::new(
             metadata,
-            region.version().options.sst_format.unwrap_or_default(),
             ssts.into(),
             region.access_layer.build_puffin_manager(),
         )
