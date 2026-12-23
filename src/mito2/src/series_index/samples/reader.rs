@@ -748,7 +748,15 @@ impl SamplesFormatReader for SamplesReader {
                     let payload = PartArea::new(reader.clone(), cache.clone(), object.clone(), group.start..group.payload_end);
                     let keys = PartArea::new(reader.clone(), cache.clone(), object.clone(), group.payload_end..group.key_end);
                     let (mut active, children) = match root.as_ref() { Page::Leaf(_) => (Some(root.clone()), Vec::new()), Page::Internal(children) => (None, children.clone()) };
-                    let mut children = children.into_iter(); let mut row_count = 0u64; let mut block_count = 0u64;
+                    let leaves = futures::stream::iter(
+                        (0..children.len()).filter(|&i| matches(children[i].bounds, &request, ids)),
+                    ).map(|i| {
+                        let page = load_metadata_page(cache.as_ref(), reader, object.clone(), &children[i], 1, group.areas(), &manifest);
+                        async move { Ok::<_, crate::error::Error>((i, page.await?)) }
+                    }).buffered(LEAF_READ_AHEAD);
+                    futures::pin_mut!(leaves);
+                    let mut next_leaf = 0;
+                    let mut row_count = 0u64; let mut block_count = 0u64;
                     let mut payload_position = group.start;
                     // Exact keys live in the group's key area, outside every metadata page. Every
                     // block of one series references the same copy, so one load serves them all.
@@ -760,11 +768,15 @@ impl SamplesFormatReader for SamplesReader {
                     let mut frames = GroupKeyReader::default();
                     loop {
                         let page = if let Some(page) = active.take() { page } else {
-                            let Some(child) = children.next() else { break; };
-                            if !matches(child.bounds, &request, ids) { adjacent = false; continue; }
                             let started = Instant::now();
-                            let page = load_metadata_page(cache.as_ref(), reader, object.clone(), &child, 1, group.areas(), &manifest).await?;
+                            let leaf = leaves.try_next().await?;
                             metrics.columnar_metadata_wall += started.elapsed();
+                            let Some((leaf_index, page)) = leaf else {
+                                adjacent &= next_leaf == children.len();
+                                break;
+                            };
+                            adjacent &= leaf_index == next_leaf;
+                            next_leaf = leaf_index + 1;
                             page
                         };
                         let blocks = match page.as_ref() { Page::Leaf(blocks) => blocks, Page::Internal(_) => Err(unsupported("internal child in sample depth-two tree"))? };
@@ -1869,6 +1881,9 @@ async fn fetch_ranges(
 
 const MAX_READ_GAP: u64 = 4 * 1024;
 const MAX_READ_BYTES: u64 = 256 * 1024;
+
+/// Leaf pages of one group requested before the scan reaches them.
+const LEAF_READ_AHEAD: usize = 8;
 
 /// A full scan can skip a value column between every pair of timestamp blocks.
 /// Full-scan read-ahead shares Parquet's `MERGE_GAP` with the series reader

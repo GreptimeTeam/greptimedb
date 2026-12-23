@@ -14,8 +14,8 @@
 
 //! Lazy range reads with per-stream traversal and dictionary predicate evaluation.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use common_recordbatch::filter::SimpleFilterEvaluator;
@@ -32,13 +32,15 @@ use futures::stream::BoxStream;
 use mito_codec::row_converter::{SparseOffsetsCache, SparsePrimaryKeyCodec};
 use object_store::ObjectStore;
 use snafu::ResultExt;
+use tokio::sync::Semaphore;
 
 use crate::cache::columnar::{
     self as metadata_cache, MetadataCache, MetadataIdentity, MetadataPart, ObjectReader, PartArea,
 };
-use crate::error::{NewRecordBatchSnafu, OpenDalSnafu, RecordBatchSnafu, Result};
+use crate::error::{JoinSnafu, NewRecordBatchSnafu, OpenDalSnafu, RecordBatchSnafu, Result};
 use crate::metrics::columnar_timer;
 use crate::read::scan_util::SeriesReadMetrics;
+use crate::read::stream::AbortOnDrop;
 use crate::series_index::columnar::codec::{self, Dictionary};
 use crate::series_index::columnar::metadata::{self, Block, Column, Page, PageReference, Trailer};
 use crate::series_index::columnar::{
@@ -218,17 +220,16 @@ impl ColumnarReader {
             size,
         )
         .await?;
-        let version = metadata::validate_header(
-            &object
-                .read(0..metadata::HEADER_SIZE)
-                .await
-                .context(OpenDalSnafu)?,
-        )?;
-        let tail = if index.catalog_tail_size <= catalog::IO_CHUNK {
-            Some((start, object.read(start..size).await.context(OpenDalSnafu)?))
-        } else {
-            None
-        };
+        let (header, tail) = futures::try_join!(object.read(0..metadata::HEADER_SIZE), async {
+            if index.catalog_tail_size <= catalog::IO_CHUNK {
+                object.read(start..size).await.map(Some)
+            } else {
+                Ok(None)
+            }
+        })
+        .context(OpenDalSnafu)?;
+        let version = metadata::validate_header(&header)?;
+        let tail = tail.map(|tail| (start, tail));
         let reader = catalog::CatalogReader {
             reader: &object,
             tail,
@@ -367,15 +368,46 @@ impl FormatReader for ColumnarReader {
             let mut reporter = SeriesReadMetrics::for_scan(request.metrics.as_ref());
             let metrics = &mut reporter.data;
             while let Some((area, page)) = pages.try_next().await? {
-                for block in page.blocks()? {
+                let mut selected = Vec::new();
+                for (i, block) in page.blocks()?.iter().enumerate() {
                     if !matches_range(block.first_id(), block.last_id(), &request)
                         || !matches_statistics(block, &request.filters)
                     {
                         continue;
                     }
-                    metrics.series_blocks_read += 1;
-                    metrics.series_rows_examined += u64::from(block.rows);
-                    if let Some(mut output) = read_block(&area, block, &request, time_range, projected.clone(), metrics).await? {
+                    selected.push(i);
+                }
+                let mut selected = selected.into_iter();
+                let mut blocks = VecDeque::new();
+                loop {
+                    while blocks.len() < BLOCK_READ_AHEAD {
+                        // The next block is always read. Those after it need a permit.
+                        let permit = if blocks.is_empty() {
+                            None
+                        } else {
+                            match READ_AHEAD_PERMITS.try_acquire() {
+                                Ok(permit) => Some(permit),
+                                Err(_) => break,
+                            }
+                        };
+                        let Some(i) = selected.next() else { break; };
+                        let (area, page) = (area.clone(), page.clone());
+                        let (request, projected) = (request.clone(), projected.clone());
+                        // A block load can hold a cache initializer that other queries wait on.
+                        // It runs in a task so that a paused stream cannot stall them.
+                        let task = common_runtime::spawn_query(async move {
+                            let mut reporter = SeriesReadMetrics::for_scan(request.metrics.as_ref());
+                            let metrics = &mut reporter.data;
+                            let block = &page.blocks()?[i];
+                            metrics.series_blocks_read += 1;
+                            metrics.series_rows_examined += u64::from(block.rows);
+                            read_block(&area, block, &request, time_range, projected, metrics).await
+                        });
+                        let abort = AbortOnDrop(task.abort_handle());
+                        blocks.push_back((task, abort, permit));
+                    }
+                    let Some((task, _abort, _permit)) = blocks.pop_front() else { break; };
+                    if let Some(mut output) = task.await.context(JoinSnafu)?? {
                         loop {
                             let started = Instant::now();
                             let batch = output.next_batch()?;
@@ -1350,6 +1382,12 @@ async fn get_query_column(
     get_column(area, block, name, metrics).await.map(Arc::new)
 }
 
+/// Blocks of one leaf page whose columns are read before the query consumes them.
+const BLOCK_READ_AHEAD: usize = 4;
+/// Bounds the tasks and decoded blocks that all queries of the process hold ahead of consumption.
+/// A read that gets no permit waits until it is needed.
+pub(crate) static READ_AHEAD_PERMITS: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(common_stat::get_total_cpu_cores().clamp(1, 64) * 4));
 const SERIES_PROJECTION_CHUNKS: usize = 64;
 const SERIES_PROJECTION_BYTES: u64 = 512 * 1024;
 
