@@ -283,7 +283,6 @@ impl Scanner {
 pub(crate) struct ScanRegion {
     /// Version of the region at scan.
     version: VersionRef,
-    /// Pinned index snapshot and its storage for candidate discovery.
     /// Access layer of the region.
     access_layer: AccessLayerRef,
     /// Scan request.
@@ -294,7 +293,6 @@ pub(crate) struct ScanRegion {
     max_concurrent_scan_files: usize,
     scan_memory_tracker: Option<QueryMemoryTracker>,
     experimental_metadata_aggr: bool,
-    /// Whether to ignore range indexes during scans.
     /// Whether to ignore inverted index.
     ignore_inverted_index: bool,
     /// Whether to ignore fulltext index.
@@ -1141,8 +1139,6 @@ pub struct ScanInput {
     row_preserving_request: bool,
     /// Exact and residual sources of a hinted metadata aggregate, taken by the scanner.
     pub(crate) statistics_split: Option<StatisticsSplitPlan>,
-    /// Pinned series-index snapshot and its storage, when configured.
-    /// Whether to ignore range indexes while retaining series-index candidate discovery.
     /// Region SST access layer.
     pub(crate) access_layer: AccessLayerRef,
     /// Maps projected Batches to RecordBatches.
