@@ -233,8 +233,6 @@ fn redeclared_schema(input: &Schema, field: Option<&str>) -> datafusion::error::
 #[derive(Debug)]
 pub struct FrameRedeclareExec {
     input: Arc<dyn ExecutionPlan>,
-    /// The layout the child must publish.
-    input_schema: SchemaRef,
     /// The value field this node renames to, when it renames one.
     field: Option<String>,
     /// The unit the child's ticks are read in and the unit they are published in.
@@ -250,8 +248,10 @@ impl FrameRedeclareExec {
         time_unit: Option<(RawTimeUnit, RawTimeUnit)>,
     ) -> datafusion::error::Result<Self> {
         let time_unit = checked_time_unit(time_unit)?;
-        let input_schema = input.schema();
-        let schema = Arc::new(redeclared_schema(input_schema.as_ref(), field.as_deref())?);
+        let schema = Arc::new(redeclared_schema(
+            input.schema().as_ref(),
+            field.as_deref(),
+        )?);
         let partition_count = input.properties().partitioning.partition_count().max(1);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&schema)),
@@ -261,7 +261,6 @@ impl FrameRedeclareExec {
         ));
         Ok(Self {
             input,
-            input_schema,
             field,
             time_unit,
             schema,
@@ -340,33 +339,25 @@ fn widened_time(
         Arc::new(values),
         timestamps.nulls().cloned(),
     );
-    Ok(Arc::new(StructArray::new(
+    Ok(Arc::new(StructArray::try_new(
         times.fields().clone(),
         vec![Arc::new(widened) as ArrayRef],
         times.nulls().cloned(),
-    )))
+    )?))
 }
 
 /// `batch` republished under `members` and `schema`: its value fields re-bound over the arrays it
 /// already holds and, from `time_unit`, its ticks widened, so the batch is assembled once.
 fn redeclare_batch(
     batch: &RecordBatch,
-    input_schema: &SchemaRef,
     members: &Fields,
     time_unit: Option<(RawTimeUnit, RawTimeUnit)>,
     schema: &SchemaRef,
 ) -> datafusion::error::Result<RecordBatch> {
-    if batch.schema() != *input_schema {
-        return Err(DataFusionError::Execution(
-            "a re-declared frame's child published another schema".to_string(),
-        ));
-    }
     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
-    let (index, _) = input_schema
-        .column_with_name(FIELDS_COLUMN)
-        .ok_or_else(|| {
-            DataFusionError::Execution("a re-declared frame has no value fields column".to_string())
-        })?;
+    let (index, _) = schema.column_with_name(FIELDS_COLUMN).ok_or_else(|| {
+        DataFusionError::Execution("a re-declared frame has no value fields column".to_string())
+    })?;
     let array = batch.column(index);
     let values = array
         .as_any()
@@ -377,14 +368,14 @@ fn redeclare_batch(
             )
         })?;
     if members != values.fields() {
-        columns[index] = Arc::new(StructArray::new(
+        columns[index] = Arc::new(StructArray::try_new(
             members.clone(),
             values.columns().to_vec(),
             values.nulls().cloned(),
-        ));
+        )?);
     }
     if let Some(time_unit) = time_unit {
-        let (index, _) = input_schema.column_with_name(TIME_COLUMN).ok_or_else(|| {
+        let (index, _) = schema.column_with_name(TIME_COLUMN).ok_or_else(|| {
             DataFusionError::Execution("a widened frame has no time column".to_string())
         })?;
         columns[index] = widened_time(batch.column(index), batch.num_rows(), time_unit)?;
@@ -454,12 +445,11 @@ impl ExecutionPlan for FrameRedeclareExec {
         context: Arc<TaskContext>,
     ) -> datafusion::error::Result<SendableRecordBatchStream> {
         let input = self.input.execute(partition, context)?;
-        let input_schema = Arc::clone(&self.input_schema);
         let members = value_members(self.schema.as_ref())?;
         let time_unit = self.time_unit;
         let schema = Arc::clone(&self.schema);
         let batches = input.map(move |batch| match batch {
-            Ok(batch) => redeclare_batch(&batch, &input_schema, &members, time_unit, &schema),
+            Ok(batch) => redeclare_batch(&batch, &members, time_unit, &schema),
             Err(error) => Err(error),
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(

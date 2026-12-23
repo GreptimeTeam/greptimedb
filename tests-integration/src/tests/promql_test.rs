@@ -3572,8 +3572,8 @@ async fn native_promql_tql_flow_keeps_writing_a_sink_with_the_name_column_impl()
 ///
 /// The matcher decides which of a scan's field columns a selection keeps, and no table was left for
 /// this one - no name matcher matched a table, or no table's one value field passed the field
-/// matcher - so the field names the empty input declares are exactly the ones the matcher states.
-/// The statement answers the empty vector rather than the existing planner's missing-table error,
+/// matcher. The empty input declares the field the `=` matcher names, or the default field, and the
+/// statement answers the empty vector rather than the existing planner's missing-table error,
 /// under the layout every one-field selection publishes.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_field_selector_over_no_table_answers_empty() {
@@ -3624,7 +3624,21 @@ async fn native_promql_field_selector_over_no_table_answers_empty() {
             r#"TQL EVAL (0, 0, '1s') {__name__=~"native_fs_.+", __field__!~"v"}"#,
             false,
         ),
+        // The name matcher reads both metric tables, but neither carries `pressure`, so a `=` or
+        // `=~` selection of it reads no table either.
+        (
+            r#"TQL EVAL (0, 0, '1s') {__name__=~"native_fs_.+", __field__="pressure"}"#,
+            false,
+        ),
+        (
+            r#"TQL EVAL (0, 0, '1s') {__name__=~"native_fs_.+", __field__=~"pressure"}"#,
+            false,
+        ),
         // A selection that does read a table, for the layout both empty answers have to match.
+        (
+            r#"TQL EVAL (0, 0, '1s') {__name__=~"native_fs_.+", __field__="v"}"#,
+            true,
+        ),
         (r#"TQL EVAL (0, 0, '1s') {host=~"a|b"}"#, true),
     ] {
         observer.clear();
@@ -8021,11 +8035,9 @@ async fn distributed_native_promql_metric_discovery_reconciles_mixed_ordering() 
 /// A discovered selector over two metrics whose value fields are named differently re-declares
 /// one metric's field above its merge scan, and the distributed plan executes that node.
 ///
-/// `dist_rename_a` stores its field as `temperature` while `dist_rename_b` stores `humidity`; the
-/// union needs one layout, so the second metric is renamed before the fused producer reads it. The
-/// plan keeps the re-declaration on the frontend over the metric's merge scan, and the aggregate
-/// answers the same values whether or not the rename runs: a plan that skipped or misplaced the
-/// node would fail to execute or report the wrong rows.
+/// `dist_rename_a` stores its field as `temperature` while `dist_rename_b` stores `humidity`;
+/// without the rename the union has no one layout to plan. The plan keeps the re-declaration on
+/// the frontend over the metric's merge scan.
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_native_promql_discovery_redeclares_fields_above_merge_scans() {
     common_telemetry::init_default_ut_logging();
