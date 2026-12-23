@@ -2162,12 +2162,26 @@ mod tests {
                 .partition_insert_requests(encoded.clone(), false)
                 .is_err()
         );
-        for insert in [true, false] {
+        // The refreshed physical snapshot lacks tag IDs. Both row and bulk retries
+        // must use the TSID stored in the key rather than hash an empty tag set.
+        let refreshed = TablePartitioner::try_new(&manager, &info).await.unwrap();
+        assert!(refreshed.metric.is_none());
+        for (partitioner, insert) in [
+            (&router, true),
+            (&router, false),
+            (&refreshed, true),
+            (&refreshed, false),
+        ] {
             let stale = build_row_request(encoded.clone(), insert, 0, None);
-            let rebuilt = router.rebuild_write_requests(stale, &info).unwrap();
+            let rebuilt = partitioner.rebuild_write_requests(stale, &info).unwrap();
             assert_eq!(rebuilt.len(), 2);
-            for req in rebuilt {
-                let (id, _, payload) = row_request_parts(&req);
+            for original in &requests.requests {
+                let (id, _, payload) = rebuilt
+                    .iter()
+                    .map(row_request_parts)
+                    .find(|(id, _, _)| *id == original.region_id)
+                    .unwrap();
+                assert_eq!(Some(payload), original.rows.as_ref());
                 assert_eq!(
                     payload.schema[0].column_name,
                     consts::PRIMARY_KEY_COLUMN_NAME
@@ -2193,10 +2207,6 @@ mod tests {
         .unwrap();
         let (encoded, _) = router.prepare_bulk(&batch).unwrap();
         let encoded = encoded.unwrap();
-        // The refreshed physical snapshot lacks tag IDs. The stored TSID still
-        // distinguishes west from the empty tag set.
-        let refreshed = TablePartitioner::try_new(&manager, &info).await.unwrap();
-        assert!(refreshed.metric.is_none());
         let masks = refreshed.retry_masks(&encoded, &info).unwrap();
         let expected = router.retry_masks(&encoded, &info).unwrap();
         for (region, mask) in &expected {

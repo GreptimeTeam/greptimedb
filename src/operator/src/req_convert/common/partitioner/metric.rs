@@ -232,44 +232,33 @@ impl TablePartitioner {
         insert: bool,
     ) -> Result<Vec<RowGroup>> {
         let splitter = RowSplitter::new(self.rule.clone());
-        let encoded = rows
-            .schema
-            .iter()
-            .any(|c| c.column_name == PRIMARY_KEY_COLUMN_NAME);
         let logical = matches!(
             self.rule.eval_context(),
             PartitionEvalContext::WithTableId { .. }
         );
-        if logical {
-            ensure!(
-                !encoded || retry && self.metric.is_some(),
-                error::InvalidInsertRequestSnafu {
-                    reason: "Cannot supply a logical metric primary key"
-                }
-            );
-        }
-        if insert && !(logical && encoded) {
+        let encoded = logical
+            && rows
+                .schema
+                .iter()
+                .any(|c| c.column_name == PRIMARY_KEY_COLUMN_NAME);
+        ensure!(
+            !encoded || retry,
+            error::InvalidInsertRequestSnafu {
+                reason: "Cannot supply a logical metric primary key"
+            }
+        );
+        if insert && !encoded {
             self.fill_partition_defaults(&mut rows, logical && retry)?;
         }
-        let Some(metric) = &self.metric else {
-            let groups = if insert {
-                splitter.split(rows).context(error::SplitInsertSnafu)?
-            } else {
-                splitter.split(rows).context(error::SplitDeleteSnafu)?
-            };
-            return Ok(groups
-                .into_iter()
-                .map(|(r, rows)| (r, rows, Vec::new()))
-                .collect());
-        };
-        if rows.rows.is_empty() {
+        if rows.rows.is_empty() && (encoded || self.metric.is_some()) {
             return Ok(Vec::new());
         }
-        let routing = splitter
-            .routing_batch(&rows)
-            .context(error::SplitInsertSnafu)?;
         let mut keys = Vec::new();
         let masks = if encoded {
+            // A refreshed route can decode an existing key even if it can't encode new rows.
+            let routing = splitter
+                .routing_batch(&rows)
+                .context(error::SplitInsertSnafu)?;
             let pks =
                 BinaryArray::from_iter(rows.rows.iter().map(
                     |row| match &row.values[0].value_data {
@@ -288,7 +277,10 @@ impl TablePartitioner {
             let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
                 .context(error::ComputeArrowSnafu)?;
             self.encoded_masks(&batch)?
-        } else {
+        } else if let Some(metric) = &self.metric {
+            let routing = splitter
+                .routing_batch(&rows)
+                .context(error::SplitInsertSnafu)?;
             let (tags, _) =
                 metric.columns(rows.schema.iter().map(|col| col.column_name.as_str()))?;
             for col in &rows.schema {
@@ -353,6 +345,16 @@ impl TablePartitioner {
                 keys.push(key);
             }
             self.metric_masks(&routing, Some(UInt64Array::from(tsids)))?
+        } else {
+            let groups = if insert {
+                splitter.split(rows).context(error::SplitInsertSnafu)?
+            } else {
+                splitter.split(rows).context(error::SplitDeleteSnafu)?
+            };
+            return Ok(groups
+                .into_iter()
+                .map(|(r, rows)| (r, rows, Vec::new()))
+                .collect());
         };
         let mut groups = Vec::with_capacity(masks.len());
         for (region, mask) in masks {
