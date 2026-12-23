@@ -404,9 +404,10 @@ impl NarthexSeriesWriter {
 /// `region_dir` is the full region path, not the table directory. On success the caller owns
 /// both artifacts and must publish them together.
 ///
-/// `use_file_sequence` must be true, otherwise the call fails before writing anything, so that every row is read at the destination's admission
-/// sequence. Flush and compaction can give all rows of a file its largest sequence, so rows
-/// admitted later with their own lower sequences would lose to older versions.
+/// `use_file_sequence` must be true, otherwise the call fails before writing anything, so that
+/// every row is read at the destination's admission sequence. Flush and compaction can give all
+/// rows of a file its largest sequence, so rows admitted later with their own lower sequences would
+/// lose to older versions.
 pub async fn write_narthex_pair(
     store: &ObjectStore,
     region_dir: &str,

@@ -858,7 +858,7 @@ fn output_sequence_metadata(
 /// SSTs: none of the others overlap the inputs. Memtable rows and readable snapshots are at or
 /// above the flushed sequence, so the new one must not exceed it. An imported SST can, until the
 /// next flush. SSTs imported later are read at their admission sequence, which is above every
-/// input's.
+/// input's. Copied SSTs are numbered by their source region, so a copy needs an empty target.
 ///
 /// Both checks hold only for the Version the inputs were picked from, so the output carries them:
 /// a later flush raises the flushed sequence and can add an overlapping SST.
@@ -1119,6 +1119,7 @@ impl DefaultSstMerger {
                     primary_key_min,
                     primary_key_max,
                     preserve_row_sequence: sequence_metadata.exact_sequence_trusted,
+                    copied_row_sequence: None,
                     dedup_marker_trusted: sst_info
                         .file_metadata
                         .as_deref()

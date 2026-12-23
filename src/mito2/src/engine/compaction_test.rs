@@ -961,6 +961,7 @@ fn serialized_pick_of_all_files(
 }
 
 /// Runs `picked` on a region opened from its manifest, then reopens the region on the engine.
+/// The engine closes the region first: its background jobs write the same manifest.
 async fn compact_remotely(
     env: &TestEnv,
     engine: &MitoEngine,
@@ -974,6 +975,13 @@ async fn compact_remotely(
     use crate::compaction::picker::PickerOutput;
 
     let region = engine.get_region(region_id).unwrap();
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Close(store_api::region_request::RegionCloseRequest::default()),
+        )
+        .await
+        .unwrap();
     let mut config = MitoConfig::default();
     config.index.aux_path = env.data_home().join("remote").display().to_string();
     let job = CompactionRegionOpener::new(config, env.get_object_store_manager().unwrap())

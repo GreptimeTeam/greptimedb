@@ -319,6 +319,7 @@ fn file_meta_from_sst_info(
         preserve_row_sequence: false,
         dedup_marker_trusted: false,
         row_sequence_provenance: None,
+        copied_row_sequence: None,
         format: Default::default(),
     }
 }

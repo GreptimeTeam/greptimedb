@@ -1149,6 +1149,7 @@ fn prepare_region_edit(
             let file = sample.make_mut();
             file.partition_expr = ingest_scope.clone();
             file.row_sequence_provenance = None;
+            file.copied_row_sequence = None;
             file.sequence = NonZeroU64::new(last);
             file.preserve_row_sequence = false;
             file.dedup_marker_trusted = false;
@@ -1187,11 +1188,13 @@ fn prepare_region_edit(
             if matches!(file.format, file::FileFormat::NarthexSamples(_)) {
                 file.sequence = existing.sequence;
                 file.preserve_row_sequence = existing.preserve_row_sequence;
+                file.copied_row_sequence = existing.copied_row_sequence;
                 file.dedup_marker_trusted = existing.dedup_marker_trusted;
                 return true;
             }
         } else if external {
             file.row_sequence_provenance = None;
+            file.copied_row_sequence = None;
             if is_ingest {
                 if !single_file && !seen.insert(file.file_id()) {
                     return false;
