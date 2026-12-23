@@ -1513,7 +1513,7 @@ mod tests {
             raw_partition_info_cache
                 .insert(
                     (0, PHYSICAL_TABLE_ID),
-                    CachedPartitionInfo::Physical(Arc::new(stale)),
+                    CachedPartitionInfo::Physical(Arc::new(stale), Default::default()),
                 )
                 .await;
         }
