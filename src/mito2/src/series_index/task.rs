@@ -922,10 +922,12 @@ impl SeriesIndexTask {
             }
             let event = tokio::select! {
                 biased;
+                // A slot the pinned waiter already obtained must be used before another
+                // command consumes the loop, or a steady command backlog could hold it.
+                granted = recv_local_slot(&mut self.local_waiter), if local_branch => Event::LocalSlot(granted),
                 command = self.receiver.recv() => Event::Command(command),
                 joined = self.drivers.next(), if drivers_branch => Event::Driver(joined),
                 _ = tokio::time::sleep_until(fallback) => Event::Periodic,
-                granted = recv_local_slot(&mut self.local_waiter), if local_branch => Event::LocalSlot(granted),
                 permit = self.dispatch_semaphore.clone().acquire_owned(), if permit_branch => Event::Permit(permit),
             };
             match event {
@@ -1118,7 +1120,8 @@ impl SeriesIndexTask {
     }
 
     fn try_schedule_ready(&mut self, permit: Option<OwnedSemaphorePermit>) {
-        let permit = permit.or_else(|| self.reserved_dispatch.take());
+        // The reservation is not spare admission: it belongs to the region parked on the
+        // local slot, so only the grant that slot produces may spend it.
         self.schedule_ready(permit, None);
     }
 
@@ -1134,6 +1137,9 @@ impl SeriesIndexTask {
         // They are set aside so remote work queued behind them still starts, and go back
         // in front of the queue when the pass ends.
         let mut parked = Vec::new();
+        // One parked candidate per pass is examined closely enough to know whether it has a
+        // group, so node-wide admission is never taken for work that cannot use it.
+        let mut examined_parked_candidate = false;
         // One pass looks at the regions queued when it started. Anything it requeues waits
         // for the next pass, so a busy slot cannot spin here.
         let mut budget = self.ready.len();
@@ -1206,11 +1212,20 @@ impl SeriesIndexTask {
                 && trigger != MaintenanceTrigger::Manual
                 && self.resources.local_semaphore.available_permits() == 0
                 && self.runs_only_locally(&region)
+                && (self.reserved_dispatch.is_some() || examined_parked_candidate)
             {
-                // Nothing is reserved here: the region has not selected a group yet, so
-                // admission for it could sit behind work that can already run.
                 parked.push((region_id, wake));
                 continue;
+            }
+            if local.is_none()
+                && trigger != MaintenanceTrigger::Manual
+                && self.resources.local_semaphore.available_permits() == 0
+                && self.runs_only_locally(&region)
+            {
+                // First parked candidate of this pass: select for it so a reservation and a
+                // pinned slot wait are only taken when a group really exists. Selecting here
+                // also drops the wake of a region with nothing to merge.
+                examined_parked_candidate = true;
             }
             let dispatch_permit = match permit.take() {
                 Some(permit) => permit,
@@ -1290,7 +1305,14 @@ impl SeriesIndexTask {
                             // dispatch permit still bounds the attempts in flight. The driver
                             // holding the slot reports its completion, which resumes the queue.
                             permit = Some(dispatch_permit);
-                            self.reserve_dispatch(&mut permit);
+                            // Keep the node's last permit for work that can run now: this
+                            // region cannot start until the slot frees, and the release
+                            // notification resumes it.
+                            let free = self.dispatch_semaphore.available_permits()
+                                + usize::from(permit.is_some());
+                            if self.ready.is_empty() || free > 1 {
+                                self.reserve_dispatch(&mut permit);
+                            }
                             // The selection consumed a planned group; re-plan on the next pass.
                             self.planned.remove(&region_id);
                             parked.push((region_id, wake));
@@ -1346,6 +1368,10 @@ impl SeriesIndexTask {
             self.arm_local_waiter();
         } else {
             self.local_waiter = None;
+            if !self.parked_on_local_slot {
+                // Nothing is waiting for the slot, so its admission goes back.
+                self.reserved_dispatch = None;
+            }
         }
     }
 
@@ -4378,21 +4404,21 @@ mod tests {
         );
         assert_eq!(
             dispatch.available_permits(),
-            NODE_PERMITS,
-            "a parked region holds no node-wide permit before it selects a group"
+            NODE_PERMITS - 1,
+            "only the examined candidate reserves a node-wide permit"
         );
         assert!(task.waits_for_local_slot);
         assert!(
-            !task.awaits_local_slot(),
-            "background work parks without admission, so it cannot wait on the slot yet"
+            task.awaits_local_slot(),
+            "the examined candidate pins a wait for the slot"
         );
         assert!(
             !task.awaits_dispatch_permit(),
-            "a queue of parked background work cannot use a node-wide permit"
+            "a queue of parked background work cannot use another node-wide permit"
         );
         assert_eq!(
             resources.selection_calls.load(AtomicOrdering::Relaxed),
-            0,
+            1,
             "a busy local slot must not select a group per queued region"
         );
 
@@ -5929,7 +5955,7 @@ mod tests {
             periodic_maintenance_runs: AtomicUsize::new(0),
             selection_calls: AtomicUsize::new(0),
         });
-        let dispatch = Arc::new(Semaphore::new(2));
+        let dispatch = Arc::new(Semaphore::new(3));
         let mut task = test_series_index_task_with_dispatch(
             resources.clone(),
             receiver,
@@ -5956,8 +5982,8 @@ mod tests {
             "the local region is parked on the busy slot"
         );
         assert!(
-            !task.awaits_local_slot(),
-            "background parking arms no slot wait before it selects a group"
+            task.awaits_local_slot(),
+            "the parked region selected a group and pins a wait for the slot"
         );
         let handle = tokio::spawn(task.run());
 
