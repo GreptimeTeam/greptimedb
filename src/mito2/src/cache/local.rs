@@ -31,6 +31,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use common_base::readable_size::ReadableSize;
+use common_error::ext::{ErrorExt, RetryHint, retry_hint_from_io_error};
+use common_error::status_code::StatusCode;
+use common_macro::stack_trace_debug;
 use common_runtime::runtime::RuntimeTrait;
 use common_telemetry::{info, warn};
 use futures::Stream;
@@ -1220,8 +1223,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Errors of a [`LocalFileCache`].
-#[derive(Debug, Snafu)]
+#[derive(Snafu)]
 #[snafu(visibility(pub(crate)))]
+#[stack_trace_debug]
 pub enum LocalFileError {
     #[snafu(display("Invalid local file cache configuration: {reason}"))]
     InvalidConfig {
@@ -1308,7 +1312,7 @@ pub enum LocalFileError {
     #[snafu(display("Local file cache I/O failed"))]
     Io {
         #[snafu(source)]
-        source: io::Error,
+        error: io::Error,
         #[snafu(implicit)]
         location: Location,
     },
@@ -1316,7 +1320,7 @@ pub enum LocalFileError {
     #[snafu(display("Local file cache task failed"))]
     Join {
         #[snafu(source)]
-        source: tokio::task::JoinError,
+        error: tokio::task::JoinError,
         #[snafu(implicit)]
         location: Location,
     },
@@ -1973,6 +1977,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn errors_carry_a_status_code_and_a_retry_hint() {
+        let config = InvalidConfigSnafu { reason: "root" }.build();
+        assert_eq!(config.status_code(), StatusCode::InvalidArguments);
+        assert_eq!(config.retry_hint(), RetryHint::NonRetryable);
+
+        let unsupported = UnsupportedTypeSnafu {
+            file_type: "0.samples",
+        }
+        .build();
+        assert_eq!(unsupported.status_code(), StatusCode::Unsupported);
+        assert_eq!(unsupported.retry_hint(), RetryHint::NonRetryable);
+
+        for error in [
+            LockedSnafu { path: "root" }.build(),
+            ExistsSnafu { key: "key" }.build(),
+            ClosedWriterSnafu.build(),
+        ] {
+            assert_eq!(error.status_code(), StatusCode::IllegalState);
+        }
+
+        let large = TooLargeSnafu {
+            key: "key",
+            size: 2u64,
+            capacity: 1u64,
+        }
+        .build();
+        assert_eq!(large.status_code(), StatusCode::RuntimeResourcesExhausted);
+
+        // A transient I/O failure stays retryable, a permanent one does not.
+        let transient = Err::<(), _>(io::Error::from(io::ErrorKind::TimedOut))
+            .context(IoSnafu)
+            .unwrap_err();
+        assert_eq!(transient.status_code(), StatusCode::StorageUnavailable);
+        assert_eq!(transient.retry_hint(), RetryHint::Retryable);
+        let permanent = Err::<(), _>(io::Error::from(io::ErrorKind::PermissionDenied))
+            .context(IoSnafu)
+            .unwrap_err();
+        assert_eq!(permanent.retry_hint(), RetryHint::NonRetryable);
+        assert!(std::error::Error::source(&permanent).is_some());
+
+        let join = tokio::task::spawn_blocking(|| panic!("boom"))
+            .await
+            .unwrap_err();
+        let join = Err::<(), _>(join).context(JoinSnafu).unwrap_err();
+        assert_eq!(join.status_code(), StatusCode::Internal);
+
+        // A store failure keeps the classification of the engine error behind it.
+        let engine = Err::<(), _>(crate::error::Error::Unexpected {
+            reason: "x".into(),
+            location: Location::new(file!(), line!(), column!()),
+        })
+        .context(StoreSnafu)
+        .unwrap_err();
+        assert_eq!(engine.status_code(), StatusCode::Unexpected);
+        assert_eq!(engine.retry_hint(), RetryHint::NonRetryable);
+    }
+
+    #[tokio::test]
     async fn reports_every_charge_and_release_once() {
         let dir = create_temp_dir("local-file-cache-events");
         let recorder = Arc::new(Recorder::default());
@@ -2005,5 +2067,38 @@ mod tests {
         wait_until(|| recorder.events.lock().unwrap().len() == 4).await;
         let events = recorder.events.lock().unwrap().clone();
         assert_eq!(events[3], format!("released {} 400", first.file_id));
+    }
+}
+
+impl ErrorExt for LocalFileError {
+    fn status_code(&self) -> StatusCode {
+        match self {
+            LocalFileError::InvalidConfig { .. }
+            | LocalFileError::NonUtf8Path { .. }
+            | LocalFileError::EmptyFile { .. }
+            | LocalFileError::EmptyChunk { .. }
+            | LocalFileError::SizeMismatch { .. }
+            | LocalFileError::InvalidRange { .. } => StatusCode::InvalidArguments,
+            LocalFileError::UnsupportedType { .. } => StatusCode::Unsupported,
+            LocalFileError::Locked { .. }
+            | LocalFileError::Exists { .. }
+            | LocalFileError::ClosedWriter { .. } => StatusCode::IllegalState,
+            LocalFileError::TooLarge { .. } => StatusCode::RuntimeResourcesExhausted,
+            LocalFileError::Io { .. } => StatusCode::StorageUnavailable,
+            LocalFileError::Join { .. } => StatusCode::Internal,
+            LocalFileError::Store { source, .. } => source.status_code(),
+        }
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn retry_hint(&self) -> RetryHint {
+        match self {
+            LocalFileError::Io { error, .. } => retry_hint_from_io_error(error),
+            LocalFileError::Store { source, .. } => source.retry_hint(),
+            _ => RetryHint::NonRetryable,
+        }
     }
 }
