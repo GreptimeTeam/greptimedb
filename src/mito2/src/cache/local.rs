@@ -1434,6 +1434,39 @@ pub enum LocalFileError {
     },
 }
 
+impl ErrorExt for LocalFileError {
+    fn status_code(&self) -> StatusCode {
+        match self {
+            LocalFileError::InvalidConfig { .. }
+            | LocalFileError::NonUtf8Path { .. }
+            | LocalFileError::EmptyFile { .. }
+            | LocalFileError::EmptyChunk { .. }
+            | LocalFileError::SizeMismatch { .. }
+            | LocalFileError::InvalidRange { .. } => StatusCode::InvalidArguments,
+            LocalFileError::UnsupportedType { .. } => StatusCode::Unsupported,
+            LocalFileError::Locked { .. }
+            | LocalFileError::Exists { .. }
+            | LocalFileError::ClosedWriter { .. } => StatusCode::IllegalState,
+            LocalFileError::TooLarge { .. } => StatusCode::RuntimeResourcesExhausted,
+            LocalFileError::Io { .. } => StatusCode::StorageUnavailable,
+            LocalFileError::Join { .. } => StatusCode::Internal,
+            LocalFileError::Store { source, .. } => source.status_code(),
+        }
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn retry_hint(&self) -> RetryHint {
+        match self {
+            LocalFileError::Io { error, .. } => retry_hint_from_io_error(error),
+            LocalFileError::Store { source, .. } => source.retry_hint(),
+            _ => RetryHint::NonRetryable,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::future::{Future, poll_fn};
@@ -1865,7 +1898,7 @@ mod tests {
             std::fs::read(path(dir.path(), object)).unwrap(),
             vec![9; 200]
         );
-        let mut reader = cache.open(object).await.unwrap().unwrap();
+        let reader = cache.open(object).await.unwrap().unwrap();
         assert_eq!(reader.size(), 200);
     }
 
@@ -2337,38 +2370,5 @@ mod tests {
         wait_until(|| recorder.events.lock().unwrap().len() == 4).await;
         let events = recorder.events.lock().unwrap().clone();
         assert_eq!(events[3], format!("released {} 400", first.file_id));
-    }
-}
-
-impl ErrorExt for LocalFileError {
-    fn status_code(&self) -> StatusCode {
-        match self {
-            LocalFileError::InvalidConfig { .. }
-            | LocalFileError::NonUtf8Path { .. }
-            | LocalFileError::EmptyFile { .. }
-            | LocalFileError::EmptyChunk { .. }
-            | LocalFileError::SizeMismatch { .. }
-            | LocalFileError::InvalidRange { .. } => StatusCode::InvalidArguments,
-            LocalFileError::UnsupportedType { .. } => StatusCode::Unsupported,
-            LocalFileError::Locked { .. }
-            | LocalFileError::Exists { .. }
-            | LocalFileError::ClosedWriter { .. } => StatusCode::IllegalState,
-            LocalFileError::TooLarge { .. } => StatusCode::RuntimeResourcesExhausted,
-            LocalFileError::Io { .. } => StatusCode::StorageUnavailable,
-            LocalFileError::Join { .. } => StatusCode::Internal,
-            LocalFileError::Store { source, .. } => source.status_code(),
-        }
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    fn retry_hint(&self) -> RetryHint {
-        match self {
-            LocalFileError::Io { error, .. } => retry_hint_from_io_error(error),
-            LocalFileError::Store { source, .. } => source.retry_hint(),
-            _ => RetryHint::NonRetryable,
-        }
     }
 }
