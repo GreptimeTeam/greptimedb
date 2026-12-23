@@ -1,0 +1,297 @@
+name: General Logs Benchmark
+on:
+  workflow_dispatch:
+    inputs:
+      workload:
+        description: Five-target workload to run
+        type: choice
+        options: [all, logbench-lite, searchbench, logbench-hdfs]
+        default: all
+      scale:
+        description: Quick uses 100k / 100k / 500k rows. Large uses 10M / 10M / full HDFS.
+        type: choice
+        options: [quick, large]
+        default: quick
+      o11ybench_ref:
+        description: O11yBench main or full commit SHA with general logs and Explorer export
+        type: string
+        required: true
+        default: main
+      greptimedb_tag:
+        description: GreptimeDB image tag
+        type: string
+        default: latest
+        required: true
+      provider:
+        description: Cloud provider for the benchmark runner
+        type: choice
+        options: [Aliyun, AWS]
+        default: Aliyun
+        required: true
+      instance_type:
+        description: 'Instance type; auto = Aliyun: ecs.c9i.2xlarge, AWS: c7i.2xlarge (both 8 vCPU / 16 GiB). Enter a specific type to override.'
+        type: string
+        default: auto
+        required: true
+      system_disk_gib:
+        description: 'System disk GiB: auto (or 0) = 80; enter 20..2048 to override'
+        type: string
+        default: auto
+        required: true
+      benchmark_timeout_minutes:
+        description: Benchmark job timeout in minutes (1..360)
+        type: number
+        default: 360
+        required: true
+      janitor_ttl_hours:
+        description: Instance lifetime before janitor eligibility (1..168 hours; at least timeout + 2h)
+        type: number
+        default: 8
+        required: true
+permissions:
+  contents: read
+env:
+  WORKLOAD: ${{ inputs.workload }}
+  SCALE: ${{ inputs.scale }}
+  GREPTIMEDB_TAG: ${{ inputs.greptimedb_tag }}
+  BENCHMARK_TIMEOUT_MINUTES: ${{ inputs.benchmark_timeout_minutes }}
+  SYSTEM_DISK_GIB: ${{ inputs.system_disk_gib }}
+  JANITOR_TTL_HOURS: ${{ inputs.janitor_ttl_hours }}
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      instance_type: ${{ steps.runner.outputs.instance_type }}
+      system_disk_gib: ${{ steps.inputs.outputs.system_disk_gib }}
+      o11ybench_ref: ${{ steps.plan.outputs.o11ybench_ref }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: greptimedb
+        persist-credentials: false
+    - name: Validate inputs and runner budgets
+      id: inputs
+      env:
+        O11YBENCH_REF: ${{ inputs.o11ybench_ref }}
+      run: |
+        set -euo pipefail
+        [[ "$O11YBENCH_REF" == main || "$O11YBENCH_REF" =~ ^[0-9a-f]{40}$ ]]
+        [[ "$GREPTIMEDB_TAG" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}(@sha256:[0-9a-f]{64})?$ ]]
+        if [[ "$SYSTEM_DISK_GIB" == auto || "$SYSTEM_DISK_GIB" == 0 ]]; then
+          SYSTEM_DISK_GIB=80
+        fi
+        for value in "$SYSTEM_DISK_GIB" "$BENCHMARK_TIMEOUT_MINUTES" "$JANITOR_TTL_HOURS"; do
+          [[ "$value" =~ ^[1-9][0-9]{0,3}$ ]] || { echo 'Resource budgets must be positive integers'; exit 1; }
+        done
+        ((SYSTEM_DISK_GIB >= 20 && SYSTEM_DISK_GIB <= 2048))
+        ((BENCHMARK_TIMEOUT_MINUTES <= 360 && JANITOR_TTL_HOURS <= 168))
+        # Match the existing ECS workflow's provision, teardown and queue headroom.
+        ((JANITOR_TTL_HOURS * 60 >= BENCHMARK_TIMEOUT_MINUTES + 120))
+        echo "system_disk_gib=$SYSTEM_DISK_GIB" >> "$GITHUB_OUTPUT"
+    - name: Resolve CI runner
+      id: runner
+      env:
+        PROVIDER: ${{ inputs.provider }}
+        REQUESTED_INSTANCE_TYPE: ${{ inputs.instance_type }}
+      run: python3 greptimedb/.github/scripts/ci-runner-config.py --provider "$PROVIDER" --instance-type "$REQUESTED_INSTANCE_TYPE"
+    - uses: actions/checkout@v4
+      with:
+        repository: GreptimeTeam/o11ybench
+        ref: ${{ inputs.o11ybench_ref }}
+        path: o11ybench
+        persist-credentials: false
+    - name: Check workload and report support before provisioning
+      id: plan
+      working-directory: o11ybench
+      run: |
+        python3 scripts/run_general_logs.py --workload "$WORKLOAD" --scale "$SCALE" --output-root "$RUNNER_TEMP/plan"
+        python3 scripts/build_query_performance_report.py --help | grep -F -- '--catalog-output'
+        echo "o11ybench_ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+  provision:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      label: ${{ steps.ecs.outputs.label || steps.aws.outputs.label }}
+      instance_id: ${{ steps.ecs.outputs.instance_id || steps.aws.outputs.instance_id }}
+      runner_name: ${{ steps.ecs.outputs.runner_name || steps.aws.outputs.runner_name }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: greptimedb
+        persist-credentials: false
+    - name: Create ephemeral ECS runner
+      if: inputs.provider == 'Aliyun'
+      id: ecs
+      uses: ./greptimedb/.github/actions/aliyun-ecs-create
+      with:
+        access-key-id: ${{ secrets.ALICLOUD_ECS_ACCESS_KEY_ID }}
+        access-key-secret: ${{ secrets.ALICLOUD_ECS_ACCESS_KEY_SECRET }}
+        github-token: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
+        region-id: ${{ vars.ALIYUN_ECS_REGION_ID }}
+        vswitch-id: ${{ vars.ALIYUN_ECS_VSWITCH_ID }}
+        security-group-id: ${{ vars.ALIYUN_ECS_SECURITY_GROUP_ID }}
+        image-id: ${{ vars.QUERY_REGRESSION_ECS_IMAGE_ID }}
+        instance-type: ${{ needs.validate.outputs.instance_type }}
+        enable-docker: 'true'
+        system-disk-gib: ${{ needs.validate.outputs.system_disk_gib }}
+        ttl-hours: ${{ inputs.janitor_ttl_hours }}
+        resource-group-id: ${{ vars.ALIYUN_ECS_RESOURCE_GROUP_ID }}
+        runner-uid: ${{ vars.QUERY_REGRESSION_RUNNER_UID || '1001' }}
+        runner-gid: ${{ vars.QUERY_REGRESSION_RUNNER_GID || '1001' }}
+    - uses: aws-actions/configure-aws-credentials@v4
+      if: inputs.provider == 'AWS'
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ vars.EC2_RUNNER_REGION }}
+    - uses: astral-sh/setup-uv@v6
+      if: inputs.provider == 'AWS'
+    - name: Create ephemeral EC2 runner
+      if: inputs.provider == 'AWS'
+      id: aws
+      env:
+        GH_PERSONAL_ACCESS_TOKEN: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
+        AWS_REGION: ${{ vars.EC2_RUNNER_REGION }}
+        AWS_EC2_IMAGE_ID: ${{ vars.BENCHMARK_EC2_IMAGE_ID || 'auto' }}
+        AWS_EC2_INSTANCE_TYPE: ${{ needs.validate.outputs.instance_type }}
+        AWS_EC2_SUBNET_ID: ${{ vars.EC2_RUNNER_SUBNET_ID }}
+        AWS_EC2_SECURITY_GROUP_ID: ${{ vars.EC2_RUNNER_SECURITY_GROUP_ID }}
+        AWS_EC2_SYSTEM_DISK_GIB: ${{ needs.validate.outputs.system_disk_gib }}
+        AWS_EC2_TTL_HOURS: ${{ inputs.janitor_ttl_hours }}
+        AWS_EC2_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+      run: uv run greptimedb/.github/scripts/aws-ec2-runner-provision.py
+  benchmark:
+    needs: [validate, provision]
+    runs-on: ${{ needs.provision.outputs.label }}
+    timeout-minutes: ${{ fromJSON(format('{0}', inputs.benchmark_timeout_minutes)) }}
+    env:
+      PROVIDER: ${{ inputs.provider }}
+      INSTANCE_TYPE: ${{ needs.validate.outputs.instance_type }}
+      SYSTEM_DISK_GIB: ${{ needs.validate.outputs.system_disk_gib }}
+      O11YBENCH_REF: ${{ needs.validate.outputs.o11ybench_ref }}
+      ARTIFACT_ROOT: ${{ github.workspace }}/benchmark-data/${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: greptimedb
+        persist-credentials: false
+    - name: Set up benchmark dependencies
+      uses: ./greptimedb/.github/actions/setup-linux-runner
+      with:
+        tools: curl jq python3
+        expected-architecture: x86_64
+    - uses: actions/checkout@v4
+      with:
+        repository: GreptimeTeam/o11ybench
+        ref: ${{ env.O11YBENCH_REF }}
+        path: o11ybench
+        persist-credentials: false
+    - uses: astral-sh/setup-uv@v6
+    - name: Verify checkout and prepare disk-backed scratch
+      run: |
+        test "$(git -C o11ybench rev-parse HEAD)" = "$O11YBENCH_REF"
+        docker info
+        mkdir -p "$ARTIFACT_ROOT" "$GITHUB_WORKSPACE/bench-tmp"
+        test "$(stat -f -c %T "$ARTIFACT_ROOT")" != tmpfs
+        df -h "$ARTIFACT_ROOT" /var/lib/docker
+        echo "TMPDIR=$GITHUB_WORKSPACE/bench-tmp" >> "$GITHUB_ENV"
+        uv venv --python 3.13 .venv
+        if [[ "$WORKLOAD" == all || "$WORKLOAD" == searchbench ]]; then
+          uv pip install --constraint o11ybench/scripts/requirements.txt pyarrow
+        fi
+    - name: Resolve and pull the five workload images
+      run: |
+        set -euo pipefail
+        reference="greptime/greptimedb:$GREPTIMEDB_TAG"
+        bash greptimedb/.github/scripts/pull-benchmark-image.sh "$reference"
+        image=$(docker image inspect "$reference" | jq -er '.[0].RepoDigests[0]')
+        echo "GREPTIMEDB_IMAGE=$image" >> "$GITHUB_ENV"
+        .venv/bin/python o11ybench/scripts/run_general_logs.py --workload "$WORKLOAD" --scale "$SCALE" \
+          --greptimedb-image "$image" --output-root "$ARTIFACT_ROOT/results" > "$ARTIFACT_ROOT/plan.json"
+        while read -r image; do
+          bash greptimedb/.github/scripts/pull-benchmark-image.sh "$image"
+        done < <(jq -r '.targets | del(.greptimedb) | .[].image' "$ARTIFACT_ROOT/plan.json")
+        jq -n --arg sha "$O11YBENCH_REF" --arg tag "$GREPTIMEDB_TAG" \
+          --arg provider "$PROVIDER" --arg instance_type "$INSTANCE_TYPE" --argjson disk_gib "$SYSTEM_DISK_GIB" \
+          --argjson timeout_minutes "$BENCHMARK_TIMEOUT_MINUTES" --argjson ttl_hours "$JANITOR_TTL_HOURS" \
+          '{o11ybench_sha:$sha, greptimedb_tag:$tag, workflow_sha:env.GITHUB_SHA,
+            run_id:env.GITHUB_RUN_ID, run_attempt:env.GITHUB_RUN_ATTEMPT, workload:env.WORKLOAD, scale:env.SCALE,
+            ($provider | if . == "AWS" then "ec2" else "ecs" end):{instance_type:$instance_type,
+              system_disk_gib:$disk_gib, benchmark_timeout_minutes:$timeout_minutes, janitor_ttl_hours:$ttl_hours}}' \
+          > "$ARTIFACT_ROOT/run-manifest.json"
+    - name: Load and check selected workloads
+      run: |
+        set -euo pipefail
+        .venv/bin/python o11ybench/scripts/run_general_logs.py --workload "$WORKLOAD" --scale "$SCALE" \
+          --greptimedb-image "$GREPTIMEDB_IMAGE" --output-root "$ARTIFACT_ROOT/results" --execute \
+          2>&1 | tee "$ARTIFACT_ROOT/run.log"
+    - name: Rebuild the report from retained evidence
+      run: |
+        inputs=()
+        while read -r workload; do
+          inputs+=("--$workload" "$ARTIFACT_ROOT/results/$workload")
+        done < <(jq -r '.workloads | keys[]' "$ARTIFACT_ROOT/plan.json")
+        .venv/bin/python o11ybench/scripts/build_query_performance_report.py "${inputs[@]}" \
+          --output "$ARTIFACT_ROOT/index.html" --json-output "$ARTIFACT_ROOT/report.json" \
+          --catalog-output "$ARTIFACT_ROOT/catalog"
+        cmp "$ARTIFACT_ROOT/results/report.json" "$ARTIFACT_ROOT/report.json"
+        python3 greptimedb/.github/scripts/o11ybench-storage.py overview "$ARTIFACT_ROOT/report.json" \
+          | tee "$ARTIFACT_ROOT/ci-summary.md" >> "$GITHUB_STEP_SUMMARY"
+        python3 greptimedb/.github/scripts/o11ybench-storage.py audit --root "$ARTIFACT_ROOT" \
+          --report "$ARTIFACT_ROOT/report.json" --targets "$(jq -r '.targets | keys | join(",")' "$ARTIFACT_ROOT/plan.json")"
+    - name: Upload reports and raw attempts
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: general-logs-${{ github.run_id }}-${{ github.run_attempt }}
+        # Scratch inputs can survive an interrupted download or process kill.
+        path: |
+          ${{ env.ARTIFACT_ROOT }}/results
+          ${{ env.ARTIFACT_ROOT }}/catalog
+          ${{ env.ARTIFACT_ROOT }}/*.json
+          ${{ env.ARTIFACT_ROOT }}/*.html
+          ${{ env.ARTIFACT_ROOT }}/*.md
+          ${{ env.ARTIFACT_ROOT }}/run.log
+        if-no-files-found: warn
+        retention-days: 14
+  teardown:
+    needs:
+    - provision
+    - benchmark
+    if: ${{ always() && (needs.provision.outputs.instance_id != '' || (inputs.provider == 'AWS' && needs.provision.result != 'skipped')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: greptimedb
+        persist-credentials: false
+    - name: Delete ECS and unregister runner
+      if: inputs.provider == 'Aliyun'
+      uses: ./greptimedb/.github/actions/aliyun-ecs-delete
+      with:
+        access-key-id: ${{ secrets.ALICLOUD_ECS_ACCESS_KEY_ID }}
+        access-key-secret: ${{ secrets.ALICLOUD_ECS_ACCESS_KEY_SECRET }}
+        github-token: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
+        region-id: ${{ vars.ALIYUN_ECS_REGION_ID }}
+        instance-id: ${{ needs.provision.outputs.instance_id }}
+        runner-name: ${{ needs.provision.outputs.runner_name }}
+    - uses: aws-actions/configure-aws-credentials@v4
+      if: inputs.provider == 'AWS'
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ vars.EC2_RUNNER_REGION }}
+    - uses: astral-sh/setup-uv@v6
+      if: inputs.provider == 'AWS'
+    - name: Delete EC2 and unregister runner
+      if: inputs.provider == 'AWS'
+      env:
+        GH_PERSONAL_ACCESS_TOKEN: ${{ secrets.GH_PERSONAL_ACCESS_TOKEN }}
+        AWS_REGION: ${{ vars.EC2_RUNNER_REGION }}
+        AWS_EC2_INSTANCE_ID: ${{ needs.provision.outputs.instance_id }}
+        AWS_EC2_RUNNER_NAME: ${{ needs.provision.outputs.runner_name }}
+        AWS_EC2_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+      run: uv run greptimedb/.github/scripts/aws-ec2-runner-teardown.py
