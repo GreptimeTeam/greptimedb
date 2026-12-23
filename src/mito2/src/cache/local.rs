@@ -1124,7 +1124,7 @@ impl LocalLedger {
     }
 
     /// Reserves `key` until the descriptor of its generation is open.
-    pub(crate) fn begin_open(self: &Arc<Self>, key: FileCacheKey) -> OpenGuard {
+    fn begin_open(self: &Arc<Self>, key: FileCacheKey) -> OpenGuard {
         *lock(&self.state).reserved.entry(key).or_default() += 1;
         OpenGuard {
             ledger: self.clone(),
