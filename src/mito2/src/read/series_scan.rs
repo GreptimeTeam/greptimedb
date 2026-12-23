@@ -66,6 +66,7 @@ use crate::error::{
 };
 use crate::metrics::SCAN_MAX_CONCURRENT_FILES;
 use crate::read::ScannerMetrics;
+use crate::read::last_row::FlatLastRowReader;
 use crate::read::pruner::{PartitionPruner, Pruner};
 use crate::read::scan_region::{ScanInput, StreamContext};
 use crate::read::scan_util::{
@@ -1123,6 +1124,10 @@ impl SeriesDistributor {
         // Create PartitionPruner covering all partitions
         let all_partition_ranges: Vec<_> = self.partitions.iter().flatten().cloned().collect();
         let needs_merge = all_partition_ranges.len() > 1;
+        let defer_after_merge_selector = matches!(
+            self.stream_ctx.input.series_row_selector,
+            Some(TimeSeriesRowSelector::LastRow { after_merge: true })
+        );
         let partition_pruner = Arc::new(PartitionPruner::new(
             self.pruner.clone(),
             &all_partition_ranges,
@@ -1155,7 +1160,7 @@ impl SeriesDistributor {
                     SeqScan::build_flat_partition_range_read(
                         &stream_ctx,
                         &part_range,
-                        if needs_merge {
+                        if needs_merge || defer_after_merge_selector {
                             FlatReadMode::CrossRangeMerge
                         } else {
                             FlatReadMode::Sequential
@@ -1189,6 +1194,11 @@ impl SeriesDistributor {
         // Each partition range stream is already deduped, so skip dedup here.
         // Use a separate semaphore for the final merge to avoid deadlock with
         // range-level merge tasks that share the range_semaphore.
+        let selector = if defer_after_merge_selector {
+            None
+        } else {
+            self.stream_ctx.input.series_row_selector
+        };
         let mut reader = SeqScan::build_flat_reader_from_sources(
             &self.stream_ctx,
             range_streams,
@@ -1196,8 +1206,16 @@ impl SeriesDistributor {
             Some(&part_metrics),
             true,
             channel_size,
+            selector,
         )
         .await?;
+        if defer_after_merge_selector {
+            reader = Box::pin(
+                FlatLastRowReader::new(reader)
+                    .with_input_row_flush()
+                    .into_stream(),
+            );
+        }
         let mut metrics = SeriesDistributorMetrics::default();
 
         let mut divider = FlatSeriesBatchDivider::default();
