@@ -3568,12 +3568,13 @@ async fn native_promql_tql_flow_keeps_writing_a_sink_with_the_name_column_impl()
         .unwrap();
 }
 
-/// A `__field__` selection that matches no metric table answers the empty vector.
+/// A `__field__` selection that leaves no metric table answers the empty vector.
 ///
-/// The matcher decides which of a scan's field columns a selection keeps, and no table matched this
-/// one, so the field names the empty input declares are exactly the ones the matcher states. The
-/// statement answers the empty vector rather than the existing planner's missing-table error, under
-/// the layout every one-field selection publishes.
+/// The matcher decides which of a scan's field columns a selection keeps, and no table was left for
+/// this one - no name matcher matched a table, or no table's one value field passed the field
+/// matcher - so the field names the empty input declares are exactly the ones the matcher states.
+/// The statement answers the empty vector rather than the existing planner's missing-table error,
+/// under the layout every one-field selection publishes.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_field_selector_over_no_table_answers_empty() {
     common_telemetry::init_default_ut_logging();
@@ -3617,6 +3618,12 @@ async fn native_promql_field_selector_over_no_table_answers_empty() {
             r#"TQL EVAL (0, 0, '1s') {__name__=~"no_such_metric_.+"}"#,
             false,
         ),
+        // Both metric tables carry their one value in `v`, which the negative matcher drops, so
+        // the selection reads no table and answers the empty vector.
+        (
+            r#"TQL EVAL (0, 0, '1s') {__name__=~"native_fs_.+", __field__!~"v"}"#,
+            false,
+        ),
         // A selection that does read a table, for the layout both empty answers have to match.
         (r#"TQL EVAL (0, 0, '1s') {host=~"a|b"}"#, true),
     ] {
@@ -3629,7 +3636,7 @@ async fn native_promql_field_selector_over_no_table_answers_empty() {
         } else {
             assert_eq!(
                 0, rows,
-                "{query}: a selection that matches no metric answers the empty vector"
+                "{query}: a selection that reads no table answers the empty vector"
             );
             assert_native_rows_plan(&observer);
         }
@@ -7947,6 +7954,99 @@ async fn distributed_native_promql_metric_discovery_reconciles_mixed_ordering() 
         });
         assert_eq!(expected, rows, "{expression}");
     }
+}
+
+/// A discovered selector over two metrics whose value fields are named differently re-declares
+/// one metric's field above its merge scan, and the distributed plan executes that node.
+///
+/// `dist_rename_a` stores its field as `temperature` while `dist_rename_b` stores `humidity`; the
+/// union needs one layout, so the second metric is renamed before the fused producer reads it. The
+/// plan keeps the re-declaration on the frontend over the metric's merge scan, and the aggregate
+/// answers the same values whether or not the rename runs: a plan that skipped or misplaced the
+/// node would fail to execute or report the wrong rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_native_promql_discovery_redeclares_fields_above_merge_scans() {
+    common_telemetry::init_default_ut_logging();
+    let cluster = GreptimeDbClusterBuilder::new("distributed_native_promql_rename")
+        .await
+        .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .build(false)
+        .await;
+    let instance = cluster.fe_instance().clone();
+    execute_all(
+        &instance,
+        r#"
+        CREATE TABLE dist_rename_a_phy (job STRING, ts TIMESTAMP TIME INDEX, temperature DOUBLE, PRIMARY KEY (job))
+            ENGINE=metric WITH ("physical_metric_table" = "true");
+        CREATE TABLE dist_rename_a (job STRING, ts TIMESTAMP TIME INDEX, temperature DOUBLE, PRIMARY KEY (job))
+            ENGINE=metric WITH ("on_physical_table" = "dist_rename_a_phy");
+        CREATE TABLE dist_rename_b_phy (job STRING, ts TIMESTAMP TIME INDEX, humidity DOUBLE, PRIMARY KEY (job))
+            ENGINE=metric WITH ("physical_metric_table" = "true");
+        CREATE TABLE dist_rename_b (job STRING, ts TIMESTAMP TIME INDEX, humidity DOUBLE, PRIMARY KEY (job))
+            ENGINE=metric WITH ("on_physical_table" = "dist_rename_b_phy");
+        INSERT INTO dist_rename_a (job, ts, temperature) VALUES ('api', 0, 2);
+        INSERT INTO dist_rename_b (job, ts, humidity) VALUES ('api', 0, 3);
+        "#,
+        QueryContext::arc(),
+    )
+    .await;
+
+    for (expression, expected) in [
+        (r#"sum({job="api"})"#, vec![(0, BTreeMap::new(), 5.0)]),
+        (
+            r#"sum by (__name__) ({job="api"})"#,
+            vec![
+                (
+                    0,
+                    BTreeMap::from([("__name__".to_string(), "dist_rename_a".to_string())]),
+                    2.0,
+                ),
+                (
+                    0,
+                    BTreeMap::from([("__name__".to_string(), "dist_rename_b".to_string())]),
+                    3.0,
+                ),
+            ],
+        ),
+    ] {
+        let output = instance
+            .do_promql_query(
+                &PromQuery {
+                    query: expression.to_string(),
+                    start: "0".to_string(),
+                    end: "0".to_string(),
+                    step: "1s".to_string(),
+                    ..PromQuery::default()
+                },
+                native_query_context(true, 2),
+            )
+            .await
+            .remove(0)
+            .unwrap();
+        let plan = output.meta.plan.as_ref().expect("frontend physical plan");
+        let redeclare = find_plan_node(plan, "FrameRedeclareExec")
+            .unwrap_or_else(|| panic!("{expression}: no frame re-declaration: {plan:?}"));
+        let children = redeclare.children();
+        assert_eq!(
+            1,
+            children.len(),
+            "{expression}: the re-declaration has one input: {plan:?}"
+        );
+        let child = *children.first().expect("one child");
+        assert!(
+            find_plan_node(child, "MergeScanExec").is_some(),
+            "{expression}: the re-declaration does not run above its merge scan: {plan:?}"
+        );
+        let (_, rows) = native_labelled_rows(output).await;
+        assert_eq!(expected, rows, "{expression}");
+    }
+    assert_eq!(cluster.network_do_get_active(), 0, "every body is drained");
 }
 
 /// A union composed under a grouping by the metric name reports one group per metric, over the

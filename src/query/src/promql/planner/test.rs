@@ -1227,28 +1227,29 @@ async fn metric_discovery_provider(names: &[&str]) -> DfTableSourceProvider {
     build_test_table_provider_with_tsid_tag_names(&specs, &tags, None).await
 }
 
-/// One more metric table than discovery admits: `metric_0000` carries `field_0` and `field_1`,
-/// every other table only `field_0`.
+/// One more metric table than discovery admits: `metric_0000` carries `field_1`, every other table
+/// `field_0`.
 async fn discovery_limit_provider() -> DfTableSourceProvider {
-    let names = (0..=MAX_DISCOVERED_METRICS)
+    let names = (0..=MAX_DISCOVERED_METRICS + 1)
         .map(|index| format!("metric_{index:04}"))
         .collect::<Vec<_>>();
-    let specs = names
+    let tables = names
         .iter()
         .enumerate()
         .map(|(index, name)| {
+            let fields: &[&str] = if index == 0 {
+                &["field_1"]
+            } else {
+                &["field_0"]
+            };
             (
-                (DEFAULT_SCHEMA_NAME.to_string(), name.clone()),
-                1,
-                if index == 0 { 2 } else { 1 },
+                name.as_str(),
+                fields,
+                ConcreteDataType::timestamp_millisecond_datatype(),
             )
         })
         .collect::<Vec<_>>();
-    let tags = names
-        .iter()
-        .map(|_| vec!["tag_0".to_string()])
-        .collect::<Vec<_>>();
-    build_test_table_provider_with_tsid_tag_names(&specs, &tags, None).await
+    value_fields_provider_with_units(&tables).await
 }
 
 async fn build_test_table_provider(
@@ -2815,7 +2816,7 @@ async fn native_metric_discovery_redeclares_the_value_field_two_tables_name_diff
         .as_any()
         .downcast_ref::<FrameRedeclare>()
         .unwrap_or_else(|| panic!("the second metric has no re-declaration: {display}"));
-    assert_eq!(redeclare.fields(), ["temperature"], "{display}");
+    assert_eq!(redeclare.field(), "temperature", "{display}");
     let [LogicalPlan::Extension(source)] = redeclare.inputs().as_slice() else {
         panic!("the re-declaration does not sit on one source: {display}");
     };
@@ -2924,8 +2925,8 @@ async fn native_metric_discovery_selects_the_field_the_metric_carries() {
 }
 
 /// The discovery limit counts the candidates left after a `=` `__field__` matcher narrows them:
-/// 1025 tables with one carrying `field_1` read that one, while a field every table carries still
-/// refuses.
+/// 1026 tables with one carrying `field_1` read that one, while a field every other table carries
+/// still refuses.
 #[tokio::test]
 async fn native_metric_discovery_limit_counts_the_tables_a_field_selects() {
     let query = r#"{__name__=~"metric_.*", __field__="field_1"}"#;
@@ -2953,7 +2954,7 @@ async fn native_metric_discovery_limit_counts_the_tables_a_field_selects() {
         true,
     )
     .await
-    .expect_err("every table carries `field_0`, over the discovery limit");
+    .expect_err("every other table carries `field_0`, over the discovery limit");
     assert_eq!(
         format!(
             "the selector matches {} metric tables, over the {MAX_DISCOVERED_METRICS} one query may scan; narrow it",
@@ -3062,58 +3063,60 @@ async fn native_metric_discovery_selects_the_named_field_within_the_scope() {
 }
 
 /// A `__field__` selection a candidate cannot resolve states the refusal one table alone states
-/// instead of being dropped: `=` keeps its missing column, and a table a positive regex drops
-/// still raises the missing column a literal `!=` names.
+/// instead of being dropped: `=` keeps its missing column, and a literal `!=` (a known limitation:
+/// discovery does not treat it as a literal `!~`) names a column a discovered table's one value
+/// field satisfies only by being that column, so it keeps every candidate for the per-table
+/// refusal.
 #[tokio::test]
 async fn native_metric_discovery_refuses_a_field_selection_one_table_cannot_resolve() {
     for query in [
         r#"{__name__=~"sensor_a|sensor_b", __field__="temperature", __field__!="pressure"}"#,
         r#"{__name__=~"sensor_a|sensor_b", __field__="temperature", __field__="pressure"}"#,
         r#"{__name__=~"sensor_a|sensor_b", __field__!="pressure"}"#,
+        r#"{__name__=~"sensor_a|sensor_b", __field__=~"temperature", __field__!="pressure"}"#,
     ] {
         assert_eq!(
             "field_selector_names_a_column_the_table_lacks",
             native_decline_reason(
                 query,
                 distinctly_named_value_fields_provider(&[
-                    ("sensor_a", &["temperature", "pressure"]),
-                    ("sensor_b", &["temperature"]),
+                    ("sensor_a", &["temperature"]),
+                    ("sensor_b", &["humidity"]),
                 ])
                 .await,
             )
             .await,
-            "`{query}`: `sensor_b` lacks `pressure`, which the selection names"
+            "`{query}`: `sensor_a` lacks `pressure`, which the selection names"
         );
     }
 
+    // The same literal `!=` naming a candidate's own one value field reads no field there.
     assert_eq!(
-        "field_selector_names_a_column_the_table_lacks",
+        "selector_reads_no_field",
         native_decline_reason(
-            r#"{__name__=~"sensor_a|sensor_b", __field__=~"pressure", __field__!="humidity"}"#,
+            r#"{__name__=~"sensor_a|sensor_b", __field__!="temperature"}"#,
             distinctly_named_value_fields_provider(&[
-                ("sensor_a", &["pressure", "humidity"]),
-                ("sensor_b", &["temperature"]),
+                ("sensor_a", &["temperature"]),
+                ("sensor_b", &["humidity"]),
             ])
             .await,
         )
         .await,
-        "`sensor_b` matches no positive regex but still lacks the literal `!=` column"
+        "`sensor_a`'s one value field is the column `!=` excludes"
     );
 }
 
 /// A selection every candidate can resolve reads the same field from each; a positive `=~` matcher
-/// drops candidates carrying no matching field, even beside a `!~` matcher, before any
-/// re-declaration.
+/// drops the candidates whose one field it does not match before any re-declaration.
 #[tokio::test]
 async fn native_metric_discovery_resolves_a_field_selection_per_table() {
-    let query =
-        r#"{__name__=~"sensor_a|sensor_b", __field__="temperature", __field__!="pressure"}"#;
+    let query = r#"{__name__=~"sensor_a|sensor_b", __field__="temperature"}"#;
     let plan = build_native_fused_plan_with_provider(
         query,
         true,
         distinctly_named_value_fields_provider(&[
-            ("sensor_a", &["temperature", "pressure"]),
-            ("sensor_b", &["temperature", "pressure"]),
+            ("sensor_a", &["temperature"]),
+            ("sensor_b", &["temperature"]),
         ])
         .await,
     )
@@ -3135,7 +3138,7 @@ async fn native_metric_discovery_resolves_a_field_selection_per_table() {
         query,
         true,
         distinctly_named_value_fields_provider(&[
-            ("sensor_a", &["temperature", "pressure"]),
+            ("sensor_a", &["pressure"]),
             ("sensor_b", &["temperature"]),
         ])
         .await,
@@ -3147,7 +3150,7 @@ async fn native_metric_discovery_resolves_a_field_selection_per_table() {
     assert_eq!(
         vec![("sensor_a".to_string(), vec!["pressure".to_string()])],
         bindings,
-        "`{query}`: `sensor_b` carries no matching field and is not a source, while `sensor_a` keeps its matching field: {display}"
+        "`{query}`: `sensor_b`'s one field matches the regex nowhere, so it is no source, while `sensor_a` reads `pressure`: {display}"
     );
     assert!(
         discovered_union(&plan).is_none(),
@@ -3171,7 +3174,7 @@ async fn native_metric_discovery_resolves_a_field_selection_per_table() {
     assert_eq!(
         vec![("sensor_a".to_string(), vec!["pressure".to_string()])],
         bindings,
-        "`{query}`: the positive regex picks the field, while `sensor_b` carries none: {display}"
+        "`{query}`: the positive regex picks the field, while `sensor_b`'s one field matches it nowhere: {display}"
     );
     assert!(
         discovered_union(&plan).is_none(),
@@ -3179,8 +3182,57 @@ async fn native_metric_discovery_resolves_a_field_selection_per_table() {
     );
 }
 
-/// Separate positive `=~` `__field__` matchers are an OR over fields: a table matching either
-/// regex is a candidate, and one matching neither is no source.
+/// A negative `__field__` matcher drops the tables whose one value field it matches: over
+/// `sensor_a(temperature)` and `sensor_b(humidity)`, `!~"temperature"` reads `sensor_b` alone, and
+/// a positive regex beside it selects among the tables the negative matcher leaves.
+#[tokio::test]
+async fn native_metric_discovery_drops_the_tables_a_negative_field_matcher_matches() {
+    for (query, expected) in [
+        (
+            r#"sum({__name__=~"sensor_a|sensor_b", __field__!~"temperature"})"#,
+            ("sensor_b", "humidity"),
+        ),
+        (
+            r#"{__name__=~"sensor_a|sensor_b", __field__=~"temperature|humidity", __field__!~"humidity"}"#,
+            ("sensor_a", "temperature"),
+        ),
+        (
+            r#"{__name__=~"sensor_a|sensor_b", __field__=~"temperature", __field__!~"humidity"}"#,
+            ("sensor_a", "temperature"),
+        ),
+        (
+            r#"{__name__=~"sensor_a|sensor_b", __field__!~"humidity|pressure"}"#,
+            ("sensor_a", "temperature"),
+        ),
+    ] {
+        let plan = build_native_fused_plan_with_provider(
+            query,
+            true,
+            distinctly_named_value_fields_provider(&[
+                ("sensor_a", &["temperature"]),
+                ("sensor_b", &["humidity"]),
+            ])
+            .await,
+        )
+        .await;
+        let display = plan.display_indent().to_string();
+        let mut bindings = Vec::new();
+        discovered_bindings(&plan, &mut bindings);
+        assert_eq!(
+            vec![(expected.0.to_string(), vec![expected.1.to_string()])],
+            bindings,
+            "`{query}`: only the metric whose field the negative matcher leaves is read: {display}"
+        );
+        assert!(
+            discovered_union(&plan).is_none(),
+            "`{query}`: one metric is left, so there is nothing to union: {display}"
+        );
+    }
+}
+
+/// Separate positive `=~` `__field__` matchers are a union, as the existing planner's selection
+/// unions them: a table whose one field either regex selects is a source, and a table neither
+/// selects is not one.
 #[tokio::test]
 async fn native_metric_discovery_positive_field_regexes_or_keeps_each_matching_table() {
     let plan = build_native_fused_plan_with_provider(
@@ -3202,18 +3254,18 @@ async fn native_metric_discovery_positive_field_regexes_or_keeps_each_matching_t
             ("sensor_b".to_string(), vec!["temperature".to_string()]),
         ],
         bindings,
-        "each metric matching one positive regex is a source: {}",
+        "each metric whose one field either regex selects is a source: {}",
         plan.display_indent()
     );
 }
 
-/// A positive `=~` `__field__` matcher that matches no candidate field reads no field and refuses
-/// instead of falling back to every candidate's fields, whether or not a `!~` matcher accompanies
-/// it.
+/// A `__field__` selection no candidate's one value field satisfies reads no table: it is the empty
+/// input a selector matching no metric is, and declines only where the empty frame has no field
+/// name to declare.
 #[tokio::test]
-async fn native_metric_discovery_refuses_a_field_regex_no_metric_matches() {
+async fn native_metric_discovery_reads_no_table_for_a_field_selection_no_field_passes() {
     assert_eq!(
-        "selector_reads_no_field",
+        "field_matcher_has_no_empty_layout",
         native_decline_reason(
             r#"{__name__=~"sensor_a|sensor_b", __field__=~"pressure|humidity"}"#,
             distinctly_named_value_fields_provider(&[
@@ -3223,21 +3275,31 @@ async fn native_metric_discovery_refuses_a_field_regex_no_metric_matches() {
             .await,
         )
         .await,
-        "no candidate carries a field matching the regex"
+        "no candidate's field matches the regex, and the empty frame cannot name one"
     );
 
-    assert_eq!(
-        "selector_reads_no_field",
-        native_decline_reason(
-            r#"{__name__=~"sensor_a|sensor_b", __field__=~"pressure", __field__!~"humidity"}"#,
-            distinctly_named_value_fields_provider(&[
-                ("sensor_a", &["temperature"]),
-                ("sensor_b", &["temperature"]),
-            ])
-            .await,
-        )
+    // A `!~` that leaves no table still keeps the default field, so the selection is the empty
+    // input instead of falling back to the planner that reads every field of every table.
+    let plan = build_native_fused_plan_with_provider(
+        r#"{__name__=~"sensor_a|sensor_b", __field__!~"temperature|humidity"}"#,
+        true,
+        distinctly_named_value_fields_provider(&[
+            ("sensor_a", &["temperature"]),
+            ("sensor_b", &["humidity"]),
+        ])
         .await,
-        "no candidate carries `pressure`, and the negative regex names no field"
+    )
+    .await;
+    let display = plan.display_indent().to_string();
+    assert!(
+        find_fused_series(&plan).is_some(),
+        "the selection stays on the native route: {display}"
+    );
+    let mut bindings = Vec::new();
+    discovered_bindings(&plan, &mut bindings);
+    assert!(
+        bindings.is_empty(),
+        "every candidate's one field is excluded, so the selection reads no table: {display}"
     );
 }
 
@@ -3334,45 +3396,6 @@ async fn native_metric_discovery_keeps_the_value_field_redeclaration_on_the_fron
         remote_source_metrics(&analyzed),
         "{display}"
     );
-}
-
-/// Discovered metrics whose value layouts differ by more than a name still refuse the statement:
-/// the union answers one frame layout, and one selector reads one value per timestamp.
-#[tokio::test]
-async fn native_metric_discovery_refuses_layouts_that_differ_by_more_than_a_name() {
-    for (tables, expected) in [
-        // Two value fields against one.
-        (
-            vec![
-                ("sensor_a", &["temperature", "pressure"][..]),
-                ("sensor_b", &["humidity"][..]),
-            ],
-            r#"discovered metric sensor_b has an unsupported field layout; expected ["temperature", "pressure"], found ["humidity"]"#,
-        ),
-        // One value field against two.
-        (
-            vec![
-                ("sensor_a", &["temperature"][..]),
-                ("sensor_b", &["humidity", "pressure"][..]),
-            ],
-            r#"discovered metric sensor_b has an unsupported field layout; expected ["temperature"], found ["humidity", "pressure"]"#,
-        ),
-    ] {
-        let error = PromPlanner::stmt_to_plan_with_annotations(
-            distinctly_named_value_fields_provider(&tables).await,
-            &build_eval_stmt(r#"{__name__=~"sensor_a|sensor_b", host="h"}"#),
-            &build_query_engine_state(),
-            None,
-            true,
-        )
-        .await
-        .expect_err("layouts that differ by more than a name are refused");
-        assert_eq!(
-            expected,
-            planning_error_message(error).as_str(),
-            "{tables:?}"
-        );
-    }
 }
 
 /// Discovered metrics whose tables store their time index in different units still refuse the
