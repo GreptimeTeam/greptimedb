@@ -15,10 +15,28 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use datatypes::series::samples::{FieldSpec, SeriesSchema};
+use datafusion::error::Result;
+use datatypes::series::samples::{Series, SeriesSchema};
+use datatypes::series::time::{EvalGrid, GridSpec};
 
-use super::{label_join, label_replace};
-use crate::grid_series::reference::{canonical_bits, golden_cases, points_by_labels, series_of};
+use super::{LabelRewrite, LabelRewriteError};
+use crate::grid_series::merge_same_labelset;
+use crate::grid_series::reference::{
+    Labels, Points, assert_result_eq, canonical_bits, field_schema, golden_cases, metric_of,
+    points_by_labels, run_ranges, series_of, sparse_series,
+};
+
+fn rewrite(
+    schema: &Arc<SeriesSchema>,
+    mut series: Vec<Series>,
+    rewrite: std::result::Result<LabelRewrite, LabelRewriteError>,
+) -> Result<Vec<Series>> {
+    let rewrite = rewrite?;
+    for series in &mut series {
+        rewrite.apply(&mut series.metric)?;
+    }
+    merge_same_labelset(schema, series)
+}
 
 #[test]
 fn label_functions_match_prometheus() {
@@ -26,13 +44,7 @@ fn label_functions_match_prometheus() {
     assert_eq!(cases.len(), 200);
     let (mut answers, mut merged, mut errors) = (0, 0, 0);
     for case in cases {
-        let schema = Arc::new(SeriesSchema {
-            fields: vec![FieldSpec {
-                name: Arc::from("value"),
-            }]
-            .into(),
-            eval_grid: Some(case.grid.clone()),
-        });
+        let schema = field_schema(1, &case.grid);
         let input = case
             .inputs
             .iter()
@@ -41,8 +53,16 @@ fn label_functions_match_prometheus() {
         let inputs = input.len();
         let spec: Vec<&str> = case.spec.iter().map(String::as_str).collect();
         let actual = match spec[0] {
-            "label_replace" => label_replace(&schema, input, spec[1], spec[2], spec[3], spec[4]),
-            "label_join" => label_join(&schema, input, spec[1], spec[2], &spec[3..]),
+            "label_replace" => rewrite(
+                &schema,
+                input,
+                LabelRewrite::replace(spec[1], spec[2], spec[3], spec[4]),
+            ),
+            "label_join" => rewrite(
+                &schema,
+                input,
+                LabelRewrite::join(spec[1], spec[2], &spec[3..]),
+            ),
             other => panic!("unknown case {other}"),
         };
         match (actual, case.outcome) {
@@ -115,24 +135,9 @@ fn replacements_expand_like_go() {
 /// come back with the same runs and the same values, at the same absolute grid positions.
 #[test]
 fn a_label_function_keeps_the_runs_of_a_sparse_series() {
-    use crate::grid_series::reference::{
-        Dense, Labels, assert_result_eq, metric_of, run_ranges, sparse_series,
-    };
-
-    let grid = Arc::new(
-        datatypes::series::time::EvalGrid::try_new(
-            datatypes::series::time::GridSpec::try_new(0, 1_000, 10).unwrap(),
-        )
-        .unwrap(),
-    );
-    let schema = Arc::new(SeriesSchema {
-        fields: vec![FieldSpec {
-            name: Arc::from("value"),
-        }]
-        .into(),
-        eval_grid: Some(grid),
-    });
-    let mut points = crate::grid_series::reference::Points::new();
+    let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1_000, 10).unwrap()).unwrap());
+    let schema = field_schema(1, &grid);
+    let mut points = Points::new();
     for (position, value) in [(1, 1.0), (2, 2.0), (6, 6.0)] {
         points.insert(position, f64::to_bits(value));
     }
@@ -141,37 +146,36 @@ fn a_label_function_keeps_the_runs_of_a_sparse_series() {
         ("host".to_string(), "a.example.com".to_string()),
     ]);
     let input = sparse_series(&schema, &labels, &points).expect("three positions hold a value");
-    assert_eq!(run_ranges(&input), vec![(1, 2), (6, 1)]);
 
-    let output = label_replace(
+    let output = rewrite(
         &schema,
         vec![input.clone()],
-        "instance",
-        "$1",
-        "host",
-        "(.*)\\.example\\.com",
+        LabelRewrite::replace("instance", "$1", "host", "(.*)\\.example\\.com"),
     )
     .unwrap();
     assert_eq!(output.len(), 1, "one input label set, one output");
     assert_eq!(
         run_ranges(&output[0]),
-        run_ranges(&input),
+        vec![(1, 2), (6, 1)],
         "a label function moved the rows"
     );
-    assert_eq!(output[0].time.len(), 3);
     assert_eq!(output[0].metric.get("instance"), Some("a"));
     // The value keeps its labels except the rewritten one, and the values are unchanged.
     let mut expected = vec![vec![None]; 10];
     expected[1] = vec![Some(1.0)];
     expected[2] = vec![Some(2.0)];
     expected[6] = vec![Some(6.0)];
-    let expected: Dense = expected;
     let mut metric = labels.clone();
     metric.insert("instance".to_string(), "a".to_string());
     assert_result_eq(Some(&output[0]), &expected, &metric_of(&metric));
 
     // `label_join` likewise: the axis survives a function that only edits labels.
-    let joined = label_join(&schema, vec![input], "id", "-", &["host", "instance"]).unwrap();
+    let joined = rewrite(
+        &schema,
+        vec![input],
+        LabelRewrite::join("id", "-", &["host", "instance"]),
+    )
+    .unwrap();
     assert_eq!(joined.len(), 1);
     assert_eq!(run_ranges(&joined[0]), vec![(1, 2), (6, 1)]);
     assert_eq!(joined[0].metric.get("id"), Some("a.example.com-"));

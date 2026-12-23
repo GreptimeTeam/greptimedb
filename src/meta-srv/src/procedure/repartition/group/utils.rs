@@ -49,7 +49,7 @@ pub(crate) fn group_region_routes_by_peer(
 }
 
 /// Returns `true` if all results are successful.
-fn all_successful(results: &[Result<()>]) -> bool {
+fn all_successful<T>(results: &[Result<T>]) -> bool {
     results.iter().all(Result::is_ok)
 }
 
@@ -69,7 +69,7 @@ pub enum HandleMultipleResult<'a> {
 /// If all errors are retryable, returns `AllRetryable`.
 /// If all errors are non-retryable, returns `AllNonRetryable`.
 /// Otherwise, returns `PartialRetryable` with separate collections for retryable and non-retryable errors.
-pub(crate) fn handle_multiple_results<'a>(results: &'a [Result<()>]) -> HandleMultipleResult<'a> {
+pub(crate) fn handle_multiple_results<T>(results: &[Result<T>]) -> HandleMultipleResult<'_> {
     if all_successful(results) {
         return HandleMultipleResult::AllSuccessful;
     }
@@ -226,6 +226,7 @@ fn build_validate_only_instruction(
         region_mapping: HashMap::from([(region_id, targets)]),
         new_partition_exprs,
         validate_only: true,
+        use_remap_staging_blob: false,
     })
 }
 

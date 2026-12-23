@@ -20,61 +20,18 @@ use std::sync::{Arc, LazyLock};
 
 use datafusion::error::{DataFusionError, Result};
 use datatypes::series::SeriesLabels;
-use datatypes::series::samples::{Series, SeriesSchema};
 use regex::Regex;
-
-use crate::grid_series::merge_same_labelset;
 
 #[cfg(test)]
 mod tests;
 
-/// `label_replace(v, dst, replacement, src, regex)`: where `regex` matches the whole value of
-/// `src`, `dst` is set to `replacement` with `$1`, `${name}` and `$$` expanded.
-///
-/// `regex` compiles with the `regex` crate, whose dialect differs from Go's RE2 used by
-/// Prometheus: Perl classes (`\d`, `\w`, `\s`, `\b`) are Unicode-aware, `\Q...\E` is rejected,
-/// `(?x)` and repeat counts above 1000 are accepted, and `\<`, `\>` are word boundaries instead
-/// of literal characters.
-pub fn label_replace(
-    schema: &Arc<SeriesSchema>,
-    series: Vec<Series>,
-    dst: &str,
-    replacement: &str,
-    src: &str,
-    regex: &str,
-) -> Result<Vec<Series>> {
-    rewrite_all(
-        schema,
-        series,
-        &LabelRewrite::replace(dst, replacement, src, regex)?,
-    )
-}
-
-/// `label_join(v, dst, separator, src...)`: `dst` is set to the values of `src` joined by
-/// `separator`, an absent label joining as the empty string.
-pub fn label_join(
-    schema: &Arc<SeriesSchema>,
-    series: Vec<Series>,
-    dst: &str,
-    separator: &str,
-    src: &[&str],
-) -> Result<Vec<Series>> {
-    rewrite_all(schema, series, &LabelRewrite::join(dst, separator, src)?)
-}
-
-fn rewrite_all(
-    schema: &Arc<SeriesSchema>,
-    mut series: Vec<Series>,
-    rewrite: &LabelRewrite,
-) -> Result<Vec<Series>> {
-    for series in &mut series {
-        rewrite.apply(&mut series.metric)?;
-    }
-    merge_same_labelset(schema, series)
-}
-
 /// The validated, compiled label change of `label_replace` or `label_join`, applied per series.
 /// Merging series that end up with one label set is left to the caller.
+///
+/// The `label_replace` regex compiles with the `regex` crate, whose dialect differs from Go's RE2
+/// used by Prometheus: Perl classes (`\d`, `\w`, `\s`, `\b`) are Unicode-aware, `\Q...\E` is
+/// rejected, `(?x)` and repeat counts above 1000 are accepted, and `\<`, `\>` are word boundaries
+/// instead of literal characters.
 #[derive(Debug)]
 pub struct LabelRewrite(Change);
 impl serde::Serialize for LabelRewrite {

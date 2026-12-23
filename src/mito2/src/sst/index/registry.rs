@@ -187,8 +187,11 @@ impl IndexRegistry {
         })
     }
 
-    /// Plans extension sidecars for a Narthex series file.
-    pub(crate) fn plan_series_indexes(
+    /// Plans extension sidecars for a Narthex samples file.
+    ///
+    /// Narthex sidecars carry only extension indexes, so neither flush nor compaction
+    /// may use the format-agnostic [`Self::plan`] entry point.
+    pub(crate) fn plan_narthex_sample_indexes(
         &self,
         metadata: &RegionMetadataRef,
         index_options: &IndexOptions,
@@ -579,7 +582,7 @@ mod tests {
             existing_indexes: &[],
         };
         assert!(registry.plan(&context).is_empty());
-        let plan = registry.plan_series_indexes(&metadata, &options, IndexBuildType::Flush);
+        let plan = registry.plan_narthex_sample_indexes(&metadata, &options, IndexBuildType::Flush);
         plan.check_success().unwrap();
         assert_eq!(
             plan.entries().map(|entry| entry.kind).collect::<Vec<_>>(),

@@ -22,7 +22,7 @@ use serde_json::Value as JsonValue;
 
 use crate::http::header::{GREPTIME_DB_HEADER_EXECUTION_TIME, GREPTIME_DB_HEADER_FORMAT};
 use crate::http::result::error_result::ErrorResponse;
-use crate::http::{GreptimeQueryOutput, HttpResponse, ResponseFormat, handler, process_with_limit};
+use crate::http::{GreptimeQueryOutput, HttpResponse, ResponseFormat, handler};
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct CsvResponse {
@@ -66,15 +66,6 @@ impl CsvResponse {
 
     pub fn with_execution_time(mut self, execution_time: u64) -> Self {
         self.execution_time_ms = execution_time;
-        self
-    }
-
-    pub fn execution_time_ms(&self) -> u64 {
-        self.execution_time_ms
-    }
-
-    pub fn with_limit(mut self, limit: usize) -> Self {
-        self.output = process_with_limit(self.output, limit);
         self
     }
 

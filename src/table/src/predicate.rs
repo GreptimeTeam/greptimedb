@@ -25,10 +25,8 @@ use common_telemetry::{debug, warn};
 use common_time::Timestamp;
 use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit;
-use datafusion::common::ScalarValue;
-use datafusion::error::Result as DfResult;
-use datafusion::functions::datetime::date_trunc::DateTruncFunc;
-use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
+use datafusion_common::Result as DfResult;
+use datafusion_common::ScalarValue;
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::tree_node::TreeNode;
 use datafusion_common::{DFSchema, DataFusionError, ToDFSchema};
@@ -36,11 +34,13 @@ use datafusion_expr::ColumnarValue;
 use datafusion_expr::expr::{Expr, InList, ScalarFunction};
 use datafusion_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion_expr::{Between, BinaryExpr, Operator};
+use datafusion_functions::datetime::date_trunc::DateTruncFunc;
 use datafusion_physical_expr::execution_props::ExecutionProps;
 use datafusion_physical_expr::expressions::{
     BinaryExpr as PhysicalBinaryExpr, DynamicFilterPhysicalExpr,
 };
 use datafusion_physical_expr::{PhysicalExpr, create_physical_expr};
+use datafusion_physical_optimizer::pruning::PruningPredicateBuilder;
 use datatypes::arrow;
 use datatypes::arrow::array::{Array, BooleanArray};
 use datatypes::arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};

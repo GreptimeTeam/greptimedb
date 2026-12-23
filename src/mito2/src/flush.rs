@@ -67,7 +67,10 @@ use crate::request::{
 };
 use crate::schedule::CancellableTaskState;
 use crate::schedule::scheduler::{Job, SchedulerRef};
-use crate::sst::file::{FileMeta, RowSequenceProvenance, UncommittedSsts};
+use crate::series_index::samples::NarthexFlushOutputs;
+use crate::sst::file::{
+    FileMeta, FileMetaRef, RegionFileId, RowSequenceProvenance, UncommittedSsts,
+};
 use crate::sst::index::build::IndexBuildInputs;
 use crate::sst::index::handler::IndexKindProviderRef;
 use crate::sst::index::registry::IndexRegistry;
@@ -519,7 +522,7 @@ impl RegionFlushTask {
             result = self.durability_barrier.wait(version_data.last_entry_id) => result?,
         }
 
-        let edit = RegionEdit {
+        let mut edit = RegionEdit {
             files_to_add: output.samples,
             series_indexes_to_add: output.series_indexes,
             files_to_remove: Vec::new(),
@@ -533,6 +536,7 @@ impl RegionFlushTask {
         };
         info!("Applying {edit:?} to region {}", self.region_id);
 
+        self.manifest_ctx.intern_edit_partition_exprs(&mut edit);
         let action_list = RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone()));
 
         // Stop accepting cancellation once the flush is about to publish its manifest edit.
@@ -700,7 +704,7 @@ impl MemtableSstWriter {
             return Ok(None);
         };
         let registry = IndexRegistry::from_config(&self.engine_config, Some(provider.clone()))?;
-        let plan = registry.plan_series_indexes(
+        let plan = registry.plan_narthex_sample_indexes(
             &version.metadata,
             &self.index_options,
             crate::sst::index::IndexBuildType::Flush,
@@ -887,7 +891,7 @@ impl MemtableSstWriter {
                 } = result?;
                 if let Some(mut index) = index {
                     index.partition_expr = partition_expr.clone().map(Into::into);
-                    series_indexes.push(index);
+                    series_indexes.push(index.into());
                 }
                 if ssts_written.is_empty() {
                     // No data written.
@@ -916,16 +920,19 @@ impl MemtableSstWriter {
                             .file_metadata
                             .as_deref()
                             .is_some_and(has_deduped_sst_marker);
-                    file_metas.push(Self::new_file_meta(
-                        self.region_id,
-                        max_sequence,
-                        sst_info,
-                        partition_expr.clone(),
-                        pk_range,
-                        version.options.preserve_row_sequence,
-                        dedup_marker_trusted,
-                        original_row_sequences.then_some(RowSequenceProvenance::Original),
-                    )?);
+                    file_metas.push(
+                        Self::new_file_meta(
+                            self.region_id,
+                            max_sequence,
+                            sst_info,
+                            partition_expr.clone(),
+                            pk_range,
+                            version.options.preserve_row_sequence,
+                            dedup_marker_trusted,
+                            original_row_sequences.then_some(RowSequenceProvenance::Original),
+                        )?
+                        .into(),
+                    );
                 }
                 if self.hook.is_some() {
                     all_sst_infos.extend(ssts_written);
@@ -1011,32 +1018,24 @@ impl MemtableSstWriter {
                     guard: Some(Arc::new(uncommitted.clone())),
                     ..Default::default()
                 };
-                let (ssts, index) =
-                    if write_request.sst_write_format == crate::sst::FormatType::Narthex {
-                        let sequence = write_request.sequence_override();
-                        crate::sst::narthex::write_samples(
-                            &access_layer,
-                            write_request,
-                            sequence,
-                            context.guard,
-                            None,
-                            true,
-                            false,
-                        )
+                let (ssts, index) = if write_request.sst_write_format
+                    == crate::sst::FormatType::Narthex
+                {
+                    crate::sst::narthex::write_samples(&access_layer, write_request, context, true)
                         .await?
-                    } else {
-                        (
-                            access_layer
-                                .write_sst_with_context(
-                                    write_request,
-                                    &write_opts,
-                                    &mut metrics,
-                                    context,
-                                )
-                                .await?,
-                            None,
-                        )
-                    };
+                } else {
+                    (
+                        access_layer
+                            .write_sst_with_context(
+                                write_request,
+                                &write_opts,
+                                &mut metrics,
+                                context,
+                            )
+                            .await?,
+                        None,
+                    )
+                };
                 if let Some(index) = &index {
                     uncommitted.track_series_index(index);
                 }
@@ -1102,37 +1101,51 @@ impl MemtableSstWriter {
                             )
                             .await?;
                         metrics.write_batch = start.elapsed();
-                        if preserve_encoded_ssts && let Some(index) = part.flush_series_index() {
-                            Some(index)
-                        } else {
-                            let mut index = crate::sst::narthex::write_bulk_series(
-                                &access_layer,
-                                cache_manager.write_cache(),
-                                metadata,
-                                part,
-                                encoded.sst_info.time_range,
-                                &uncommitted,
-                            )
-                            .await?;
-                            if let (Some(inputs), Some(params)) =
-                                (sample_indexes, index_build_params)
-                            {
-                                let start = Instant::now();
-                                crate::sst::narthex::build_part_indexes(
+                        // Both artifacts come from the attempt that uploaded this part, so a
+                        // retry reuses that attempt's outputs instead of rebuilding them.
+                        let cached = preserve_encoded_ssts
+                            .then(|| part.flush_outputs())
+                            .flatten();
+                        let (index, samples_index) = match cached {
+                            Some(outputs) => (outputs.series_index, outputs.samples_index),
+                            None => {
+                                let samples_index = match (sample_indexes, index_build_params) {
+                                    (Some(inputs), Some(params)) => {
+                                        let start = Instant::now();
+                                        let output = crate::sst::narthex::build_part_indexes(
+                                            &access_layer,
+                                            params,
+                                            inputs,
+                                            RegionFileId::new(region_id, part.file_id()),
+                                            part,
+                                        )
+                                        .await?;
+                                        metrics.update_index = start.elapsed();
+                                        Some(output)
+                                    }
+                                    _ => None,
+                                };
+                                let index = crate::sst::narthex::write_bulk_series(
                                     &access_layer,
-                                    params,
-                                    inputs,
-                                    index.file_id(),
+                                    cache_manager.write_cache(),
+                                    metadata,
                                     part,
+                                    encoded.sst_info.time_range,
+                                    &uncommitted,
                                 )
-                                .await?
-                                .apply_to(&mut index)?;
-                                metrics.update_index = start.elapsed();
+                                .await?;
+                                part.set_flush_outputs(NarthexFlushOutputs {
+                                    series_index: Some(index.clone()),
+                                    samples_index: samples_index.clone(),
+                                });
+                                uncommitted.track_series_index(&index);
+                                (Some(index), samples_index)
                             }
-                            part.set_flush_series_index(index.clone());
-                            uncommitted.track_series_index(&index);
-                            Some(index)
+                        };
+                        if let Some(samples_index) = samples_index {
+                            encoded.sst_info.index_metadata = samples_index;
                         }
+                        index
                     }
                     EncodedData::Parquet(data) => {
                         access_layer
@@ -1308,8 +1321,8 @@ impl MemtableSstWriter {
 /// Sample SSTs and series indexes that must be published together.
 #[derive(Debug, Default)]
 pub(crate) struct FlushedSsts {
-    pub(crate) samples: Vec<FileMeta>,
-    pub(crate) series_indexes: Vec<FileMeta>,
+    pub(crate) samples: Vec<FileMetaRef>,
+    pub(crate) series_indexes: Vec<FileMetaRef>,
 }
 
 impl FlushedSsts {
@@ -1334,8 +1347,8 @@ struct FlushedSource {
 }
 
 struct DoFlushMemtablesResult {
-    file_metas: Vec<FileMeta>,
-    series_indexes: Vec<FileMeta>,
+    file_metas: Vec<FileMetaRef>,
+    series_indexes: Vec<FileMetaRef>,
     flushed_bytes: u64,
     series_count: usize,
     encoded_part_count: usize,

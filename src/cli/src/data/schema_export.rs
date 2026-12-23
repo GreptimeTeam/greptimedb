@@ -22,7 +22,7 @@ use crate::data::sql::escape_sql_identifier;
 use crate::database::DatabaseClient;
 use crate::error::{InvalidArgumentsSnafu, Result, UnexpectedSnafu};
 
-const MAX_STATEMENTS: usize = 128;
+pub(crate) const MAX_STATEMENTS: usize = 128;
 const MAX_SQL_BYTES: usize = 128 * 1024;
 
 /// Appends DDL in dependency order supplied by the caller using bounded requests.
@@ -51,7 +51,7 @@ pub(crate) fn append_schema_ddl<'a>(
                     }
                     .build()
                 })?;
-            append_results(&batch, &response, ddl)?;
+            append_results(&batch, &response.body, ddl)?;
         }
     }
 }
@@ -147,13 +147,13 @@ fn append_results(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     use super::*;
 
-    fn records(name: &str, ddl: &str) -> Value {
+    pub(crate) fn records(name: &str, ddl: &str) -> Value {
         json!({"records": {"schema": {"column_schemas": [
             {"name": "Table", "data_type": "String"},
             {"name": "Create Table", "data_type": "String"}
@@ -251,7 +251,7 @@ mod tests {
         }
     }
 
-    async fn start_mock_sql_server(
+    pub(crate) async fn start_mock_sql_server(
         bodies: Vec<(u16, String)>,
     ) -> (DatabaseClient, tokio::task::JoinHandle<Vec<String>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
