@@ -22,6 +22,7 @@ use arrow_schema::SortOptions;
 use async_trait::async_trait;
 use catalog_api::CatalogManagerRef;
 use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
+use common_meta::key::table_route::PhysicalTableRouteValue;
 use common_meta::rpc::router::RegionRoute;
 use common_telemetry::debug;
 use datafusion::catalog::Session;
@@ -59,6 +60,9 @@ use crate::dist_plan::merge_scan::{
 };
 use crate::dist_plan::merge_sort::{MergeSortExec, MergeSortLogicalPlan};
 use crate::dist_plan::region_pruner::{ConstraintPruner, partition_comparison_matches};
+use crate::dist_plan::scan_bounds::{
+    JoinScanBoundsQueryScope, occurrence_key_for_node, resolve_occurrence_scan_bounds,
+};
 use crate::dist_plan::{MaterializedInput, MergeScanLogicalPlan};
 use crate::error::{CatalogSnafu, PartitionRuleManagerSnafu, TableNotFoundSnafu};
 use crate::optimizer::expr_depth;
@@ -166,6 +170,9 @@ struct RegionReadPlan {
     series_disjoint: bool,
     route_layout: RouteLayout,
     raw_identity: Option<SeriesIdentityEncoding>,
+    table_info: Arc<TableInfo>,
+    physical_table_id: TableId,
+    physical_table_route: Arc<PhysicalTableRouteValue>,
 }
 
 /// The partition layout captured by a scan's table metadata, including physical
@@ -452,6 +459,26 @@ impl ExtensionPlanner for DistExtensionPlanner {
             .config()
             .get_extension()
             .unwrap_or_else(QueryContext::arc);
+        let resolved_scan_bounds = if let Some(scope) = session_state
+            .config()
+            .get_extension::<JoinScanBoundsQueryScope>()
+        {
+            let occurrence_key = occurrence_key_for_node(node, merge_scan);
+            resolve_occurrence_scan_bounds(
+                &scope,
+                occurrence_key,
+                input_plan,
+                route_plan.table_info.as_ref(),
+                route_plan.physical_table_id,
+                route_plan.physical_table_route.as_ref(),
+                &regions,
+                &query_ctx,
+                &self.region_query_handler,
+            )
+            .await
+        } else {
+            None
+        };
         // A source that merges label sets does so above this merge scan, where every region's
         // answer arrives; a region running that merge too would buffer its whole answer and
         // resolve a shared timestamp from its own share of the keys.
@@ -482,7 +509,8 @@ impl ExtensionPlanner for DistExtensionPlanner {
             self.enable_per_region_metrics,
         )?
         .with_raw_series_disjoint(series_disjoint)?
-        .with_route_layout(route_plan.route_layout);
+        .with_route_layout(route_plan.route_layout)
+        .with_resolved_scan_bounds(resolved_scan_bounds);
         let merge_scan_plan = Arc::new(merge_scan_plan) as Arc<dyn ExecutionPlan>;
         match label_set_source {
             Some(source) => source.merged_by_label_set(merge_scan_plan).map(Some),
@@ -797,7 +825,7 @@ impl DistExtensionPlanner {
             if extension.node.as_any().is::<promql::extension_plan::RawSeriesSource>())
         {
             let physical = if physical_table_id == table_info.table_id() {
-                table_info
+                table_info.clone()
             } else {
                 self.catalog_manager
                     .table_info_by_id(physical_table_id)
@@ -828,6 +856,9 @@ impl DistExtensionPlanner {
             regions,
             series_disjoint,
             route_layout,
+            table_info,
+            physical_table_id,
+            physical_table_route,
         })
     }
 
