@@ -2047,7 +2047,7 @@ impl PromPlanner {
         if required_placement {
             // Prefer the aggregate split, which exports state rather than samples; segmentation
             // below is the fallback.
-            if let Some((partial, final_tree)) = split {
+            if let Some(split) = split {
                 // Built from the complete tree, since the partial stage may add labels. The split
                 // is validated against the row layout in either format.
                 let Some(value_schema) =
@@ -2064,8 +2064,7 @@ impl PromPlanner {
                 let publish_grid = Arc::clone(&grid);
                 let node = plan_split_aggregate(
                     Arc::from(expression.as_str()),
-                    partial,
-                    final_tree,
+                    split,
                     FusedSeriesBinding {
                         grid: publish_grid,
                         time_index: time.clone(),
@@ -2834,8 +2833,7 @@ fn fused_output_schema(
 /// must match the partial state's accumulator count.
 fn plan_split_aggregate(
     promql: Arc<str>,
-    partial: NativeTree,
-    final_tree: NativeTree,
+    (partial, final_tree): (NativeTree, NativeTree),
     binding: FusedSeriesBinding,
     rawinput: LogicalPlan,
     value_schema: DFSchemaRef,
