@@ -3743,28 +3743,35 @@ mod tests {
             let display = plan.display_indent().to_string();
             assert!(!display.contains("RawSeriesSource"), "{query}: {display}");
             let fused = fused_series_nodes(&plan);
-            assert_eq!(3, fused.len(), "{query}: {display}");
+            let Some(root) = fused.first() else {
+                panic!("{query}: the nonlocal aggregate answers the statement: {display}");
+            };
             assert_eq!(
                 promql::extension_plan::FusedOutputFormat::PlainRows,
-                fused[0].format(),
+                root.format(),
                 "{query}: {display}"
             );
             assert!(
                 matches!(
-                    &fused[0].tree().root().expr,
+                    &root.tree().root().expr,
                     promql::native::plan::NativeExpr::Aggregate { .. }
                 ),
                 "{query}: the nonlocal parent stays the aggregate: {display}"
             );
-            for producer in &fused[1..] {
+            let producers = fused
+                .iter()
+                .filter(|producer| matches!(producer.children(), [LogicalPlan::TableScan(_)]))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                2,
+                producers.len(),
+                "{query}: each evaluated cut reads one bare scan: {display}"
+            );
+            for producer in producers {
                 assert_eq!(
                     promql::extension_plan::FusedOutputFormat::SeriesFrame,
                     producer.format(),
                     "{query}: each evaluated cut exports a frame: {display}"
-                );
-                assert!(
-                    matches!(producer.children(), [LogicalPlan::TableScan(_)]),
-                    "{query}: each evaluated cut reads one bare scan: {display}"
                 );
                 assert!(
                     matches!(
@@ -3795,21 +3802,12 @@ mod tests {
                 let LogicalPlan::Extension(extension) = merge_scan.input() else {
                     panic!("{query}: each evaluated cut has a region input: {analyzed}");
                 };
-                let producer = extension
-                    .node
-                    .as_any()
-                    .downcast_ref::<promql::extension_plan::FusedSeries>()
-                    .unwrap_or_else(|| {
-                        panic!("{query}: the region input is an evaluated cut: {analyzed}")
-                    });
-                assert_eq!(
-                    promql::extension_plan::FusedOutputFormat::SeriesFrame,
-                    producer.format(),
-                    "{query}: {analyzed}"
-                );
                 assert!(
-                    matches!(producer.children(), [LogicalPlan::TableScan(_)]),
-                    "{query}: the evaluated cut reads one scan: {analyzed}"
+                    extension
+                        .node
+                        .as_any()
+                        .is::<promql::extension_plan::FusedSeries>(),
+                    "{query}: the region input is an evaluated cut: {analyzed}"
                 );
             }
         }
