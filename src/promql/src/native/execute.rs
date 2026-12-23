@@ -18,7 +18,8 @@
 //! one tree builds independent executions. A caller registers the tree's per-node metric handles
 //! into its own metrics set once, before the execution starts.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::hash_map::RandomState;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use common_query::promql_annotations::PromqlAnnotationCollector;
@@ -1097,18 +1098,15 @@ fn known_start(slot: &Option<GridSample>) -> Option<i64> {
 /// the source, every slice would be billed its whole allocation; here each allocation — a raw
 /// chunk's key and timestamp buffers, a chunk's sample buffers and histogram tables — is billed
 /// once, and released when the last held chunk referencing it is handed on. The map remembering
-/// them is billed at its capacity, like the deque's slots.
+/// them is billed for its storage, like the deque's slots.
 #[derive(Default)]
 struct HeldInput {
     /// In arrival order.
     chunks: VecDeque<HeldChunk>,
     /// Per sample allocation and histogram table: its bytes and how many held chunks reference it.
-    allocations: HashMap<usize, (usize, usize)>,
-    /// Removing keys can reduce HashMap's reported capacity due to tombstones
-    /// without freeing any storage. Keep the charged capacity until the queue drains.
-    charged_capacity: usize,
-    /// The deque's slots and the allocation map's capacity, plus what each held chunk and each
-    /// referenced allocation is billed.
+    allocations: hashbrown::HashMap<usize, (usize, usize), RandomState>,
+    /// The deque's slots and the map storage, plus what each held chunk and each referenced
+    /// allocation is billed.
     bytes: usize,
 }
 
@@ -1122,15 +1120,12 @@ struct HeldChunk {
 }
 
 impl HeldInput {
-    /// The deque's slots and the allocation map's capacity.
+    /// The deque's slots and the map storage.
     fn container_bytes(&self) -> usize {
         self.chunks
             .capacity()
             .saturating_mul(std::mem::size_of::<HeldChunk>())
-            .saturating_add(
-                self.charged_capacity
-                    .saturating_mul(std::mem::size_of::<(usize, (usize, usize))>()),
-            )
+            .saturating_add(self.allocations.allocation_size())
     }
 
     /// Holds `chunk`, reserving its charge in `buffer` before keeping it. A failed hold is
@@ -1169,9 +1164,8 @@ impl HeldInput {
         }
         let container = self.container_bytes();
         self.allocations.try_reserve(fresh_count).map_err(|error| {
-            DataFusionError::Execution(format!("cannot hold a pending input chunk: {error}"))
+            DataFusionError::Execution(format!("cannot hold a pending input chunk: {error:?}"))
         })?;
-        self.charged_capacity = self.charged_capacity.max(self.allocations.capacity());
         self.chunks.try_reserve(1).map_err(|error| {
             DataFusionError::Execution(format!("cannot hold a pending input chunk: {error}"))
         })?;
@@ -1194,9 +1188,9 @@ impl HeldInput {
     }
 
     /// Hands out the oldest held chunk with the bytes billed for it (`charge`) and the bytes its
-    /// removal releases (`released`): the chunk's own charge, plus the deque's slots and the
-    /// allocation map's capacity when the last chunk goes. A fold of the chunk bills `charge`, not
-    /// the container `released` gives back; once the last one is out, [`Self::bytes`] is zero.
+    /// removal releases (`released`): the chunk's own charge, plus the deque's slots and the map
+    /// storage when the last chunk goes. A fold of the chunk bills `charge`, not the container
+    /// `released` gives back; once the last one is out, [`Self::bytes`] is zero.
     fn pop(&mut self) -> Option<(NativeChunk, usize, usize)> {
         let held = self.chunks.pop_front()?;
         let mut charge = held.beside;

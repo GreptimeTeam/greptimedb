@@ -109,6 +109,7 @@ rust.unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }
 #
 # See for more detaiils: https://github.com/rust-lang/cargo/issues/11329
 ahash = { version = "0.8", features = ["compile-time-rng"] }
+allocator-api2 = "0.2.21"
 aquamarine = "0.6"
 arrow = { version = "=59.2.0", features = ["prettyprint"] }
 arrow-array = { version = "=59.2.0", default-features = false, features = ["chrono-tz"] }

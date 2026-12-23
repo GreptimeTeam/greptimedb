@@ -43,7 +43,7 @@ fn is_resources_exhausted(error: &DataFusionError) -> bool {
 }
 
 use super::{
-    BinaryRuntime, HeldChunk, HeldInput, InputId, InputSlot, InstantRuntime, NativeChunk,
+    BinaryRuntime, HeldInput, InputId, InputSlot, InstantRuntime, NativeChunk,
     NativeExecutionState, NativeExecutor, NodeBuffer, NodeState, PairKernel, Reader, RetainedInput,
     RuntimeNode, RuntimeOp, Side, SourceFacts, TreeBuilder, buffered_fields, buffered_time,
     evaluated_bytes, grid_chunk_bytes, grid_end_ms, grid_position, map_chunk, map_workspace_bytes,
@@ -12118,9 +12118,9 @@ fn a_parameterized_window_bills_a_shared_raw_buffer_once() {
     drop(independent_output);
 }
 
-/// A drain keeps the allocation map's capacity charged while it still holds chunks, gives the map
-/// and the deque back with the last chunk, and returns that chunk's own charge rather than the
-/// container its drain released.
+/// A drain keeps the map storage charged while it still holds chunks, gives the map and the
+/// deque back with the last chunk, and returns that chunk's own charge rather than the container
+/// its drain released.
 #[test]
 fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
     let pool = pool();
@@ -12140,8 +12140,9 @@ fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
         )
         .unwrap();
     }
-    let entry = std::mem::size_of::<(usize, (usize, usize))>();
     let map_capacity = held.allocations.capacity();
+    let map_allocation = held.allocations.allocation_size();
+    assert!(map_allocation > 0, "the map storage is empty");
     while held.chunks.len() > 1 {
         let (_, charge, released) = held.pop().expect("the queue holds multiple chunks");
         assert_eq!(
@@ -12155,7 +12156,8 @@ fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
         "the allocation map has no spare capacity, so charging it is not what this checks"
     );
     assert_eq!(
-        held.charged_capacity, map_capacity,
+        held.allocations.allocation_size(),
+        map_allocation,
         "the partial drain released storage still owned by the allocation map"
     );
     assert_eq!(
@@ -12163,17 +12165,24 @@ fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
         held.bytes,
         "the node's reservation is not what the held queue still bills"
     );
+    let allocations = std::mem::take(&mut held.allocations);
+    let without_map = held.container_bytes();
+    held.allocations = allocations;
+    let container = held.container_bytes();
+    assert_eq!(
+        container - without_map,
+        map_allocation,
+        "the container does not bill the map storage"
+    );
     let owed = held.bytes;
-    let container =
-        held.chunks.capacity() * std::mem::size_of::<HeldChunk>() + map_capacity * entry;
     let (_, charge, released) = held.pop().expect("the queue holds one more chunk");
     assert_eq!(
         released, owed,
         "the last drain did not release everything the queue held"
     );
     assert_eq!(
-        charge,
-        owed - container,
+        released - charge,
+        container,
         "the last chunk was charged the container its drain released"
     );
     assert!(
@@ -12181,7 +12190,7 @@ fn draining_a_held_input_keeps_the_allocation_map_until_the_last_chunk() {
         "the last chunk's charge did not leave out the container"
     );
     assert_eq!(held.bytes, 0, "the drained queue kept a charge");
-    assert_eq!(held.charged_capacity, 0);
+    assert_eq!(held.allocations.allocation_size(), 0);
     state.buffer.shrink(released).unwrap();
     assert_eq!(pool.reserved(), 0, "the drained queue kept its map");
 }

@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
+use common_memory_manager::{TrackAlloc, TrackedVec};
 use common_query::prometheus::PROMETHEUS_STALE_NAN_BITS;
 use datafusion::arrow::array::builder::NullBufferBuilder;
 use datafusion::arrow::array::{ArrayRef, Float64Array, TimestampMillisecondArray, UInt32Array};
@@ -84,11 +85,12 @@ fn expiration_probe_matches_full_search() {
 #[test]
 fn accumulate_positioning_comparison_counts() {
     fn count(samples: usize, points: usize, window_samples: usize, cadence: i64) -> u64 {
-        let field = FieldSamples {
-            timestamps: (0..samples as i64).map(|sample| sample * cadence).collect(),
-            ..Default::default()
-        };
-        let mut pending = PendingBatch::with_fields(1);
+        let allocator = TrackAlloc::default();
+        let mut field = FieldSamples::new(false, &allocator);
+        field
+            .timestamps
+            .extend((0..samples as i64).map(|sample| sample * cadence));
+        let mut pending = PendingBatch::with_fields(1, &allocator);
         POSITION_COMPARISONS.with(|count| count.set(0));
         for point in 0..points {
             let eval_ts = point as i64 + window_samples as i64 - 1;
@@ -1734,6 +1736,50 @@ fn an_evicted_histogram_releases_its_payload() {
     );
 }
 
+/// The shared allocator charges the outer per-field arrays, multi-field growth shows up in
+/// `retained_bytes`, and dropping the evaluator releases all of it.
+#[test]
+fn retained_bytes_charges_the_outer_field_arrays_and_releases_them_on_drop() {
+    let fields = 4;
+    let schema = raw_schema(fields);
+    let mut evaluator = RangeEvaluator::try_new(
+        &schema,
+        grid(0, 10_000, 2),
+        RangeWindow {
+            range_ms: 600_000,
+            offset_ms: 0,
+            anchor_ms: None,
+            modifier: None,
+        },
+        RangeFunction::SumOverTime,
+    )
+    .unwrap();
+    let allocator = evaluator.fields.allocator().clone();
+    let outer = fields
+        * (std::mem::size_of::<FieldSamples>()
+            + std::mem::size_of::<TrackedVec<Range<usize>>>()
+            + std::mem::size_of::<TrackedVec<Option<f64>>>());
+    assert!(
+        allocator.requested_bytes() >= outer,
+        "an idle {fields}-field evaluator allocates {} bytes, less than the {outer} bytes of its \
+         field array and both outer pending arrays",
+        allocator.requested_bytes()
+    );
+    let idle = evaluator.retained_bytes();
+    evaluator
+        .push(&chunk(&[(0, vec![Some(1.0); fields])], fields, 0, false))
+        .unwrap();
+    let grown = evaluator.retained_bytes();
+    let samples = fields * (std::mem::size_of::<i64>() + std::mem::size_of::<f64>());
+    assert!(
+        grown >= idle + samples,
+        "retaining one sample per field grew the estimate from {idle} to {grown} bytes, less than \
+         the {samples} bytes the {fields} retained samples occupy"
+    );
+    drop(evaluator);
+    assert_eq!(allocator.requested_bytes(), 0);
+}
+
 /// A fixed window over a long series of histograms keeps a bounded estimate.
 #[test]
 fn a_fixed_window_over_histograms_keeps_the_estimate_bounded() {
@@ -2829,8 +2875,9 @@ fn bulk_reset_index_matches_scalar_across_chunks_and_float_edge_cases() {
                     _ => (i % period) as f64,
                 })
                 .collect();
-            let mut scalar = FieldSamples::new(true);
-            let mut bulk = FieldSamples::new(true);
+            let allocator = TrackAlloc::default();
+            let mut scalar = FieldSamples::new(true, &allocator);
+            let mut bulk = FieldSamples::new(true, &allocator);
             for field in [&mut scalar, &mut bulk] {
                 field.base = 700;
                 field.push(-1, None, 90.0);

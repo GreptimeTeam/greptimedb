@@ -8,6 +8,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+allocator-api2.workspace = true
 common-error = { workspace = true }
 common-macro = { workspace = true }
 humantime = { workspace = true }
@@ -16,4 +17,5 @@ snafu = { workspace = true }
 tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
+hashbrown.workspace = true
 tokio = { workspace = true, features = ["rt", "macros"] }

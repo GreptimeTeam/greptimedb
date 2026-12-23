@@ -26,6 +26,7 @@ use std::time::Instant;
 
 use api::v1::SemanticType;
 use common_error::ext::BoxedError;
+use common_memory_manager::TrackedVec;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion_expr::{Expr, utils::split_conjunction};
@@ -323,7 +324,7 @@ struct PreparedData {
     // Append-mode Narthex raw reads still require one row per series/timestamp.
     dedup_append_raw: bool,
     sample_partition: Option<Arc<SamplePartitionFilter>>,
-    candidates: Arc<Vec<Candidate>>,
+    candidates: Arc<TrackedVec<Candidate>>,
     samples: Arc<Vec<PreparedSamplesSource>>,
     scan_pool: Arc<dyn MemoryPool>,
     // Readers retain this reservation with the candidate set.

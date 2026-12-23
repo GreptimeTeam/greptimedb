@@ -28,6 +28,7 @@ datafusion-expr.workspace = true
 datatypes.workspace = true
 futures.workspace = true
 greptime-proto.workspace = true
+hashbrown.workspace = true
 lazy_static.workspace = true
 mito-codec.workspace = true
 postcard.workspace = true
