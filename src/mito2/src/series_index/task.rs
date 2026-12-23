@@ -5204,16 +5204,31 @@ mod tests {
             task.queue_manual(&region, sender);
             queued.push(receiver);
         }
-        let (sender, receiver) = oneshot::channel();
+        let (sender, mut receiver) = oneshot::channel();
         task.queue_manual(&region, sender);
         assert!(
-            matches!(receiver.await.unwrap(), Err(Error::RegionBusy { .. })),
+            matches!(receiver.try_recv(), Ok(Err(Error::RegionBusy { .. }))),
             "a caller past the limit is answered instead of queued"
         );
         assert_eq!(
             task.pending_manual[&region_id].senders.len(),
             MAX_PENDING_MANUAL_PER_REGION,
             "the queue keeps its bound"
+        );
+        // Popping one admitted request frees exactly one slot.
+        drop(task.next_pending_manual(region_id));
+        let (sender, mut receiver) = oneshot::channel();
+        task.queue_manual(&region, sender);
+        assert!(
+            matches!(
+                receiver.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ),
+            "the replacement request waits in FIFO order"
+        );
+        assert_eq!(
+            task.pending_manual[&region_id].senders.len(),
+            MAX_PENDING_MANUAL_PER_REGION
         );
         drop(queued);
         engine.stop().await.unwrap();
