@@ -396,8 +396,13 @@ impl SeriesIndexCache {
                 true
             }
         });
+        let empty = entry.buckets.is_empty();
         for id in dropped {
             registry.active.remove(&id);
+        }
+        // An owner without a window holds nothing and must not keep counting against capacity.
+        if empty {
+            registry.owners.remove(&owner);
         }
     }
 
@@ -624,6 +629,15 @@ impl SeriesIndexCache {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .owners
+            .len()
+    }
+
+    /// Windows across every owner.
+    pub fn scopes(&self) -> usize {
+        self.registry
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
             .len()
     }
 
@@ -1207,6 +1221,37 @@ mod tests {
         assert!(cache.acquire_scope(capacity as u64, 0, 0).is_none());
         // A known owner keeps working.
         assert!(cache.acquire_scope(0, 0, 1).is_some());
+
+        // Revoking one owner's windows releases its slot, so a new owner can take it.
+        cache.invalidate_buckets(0, |_| true);
+        assert_eq!(capacity - 1, cache.owners());
+        assert!(cache.acquire_scope(capacity as u64, 0, 0).is_some());
+        assert_eq!(capacity, cache.owners());
+    }
+
+    /// Revoking every window of an owner drops it instead of leaving an empty entry behind.
+    #[test]
+    fn revoking_the_last_window_drops_the_owner() {
+        let cache = cache();
+        let first = scope(&cache, 0);
+        let second = scope(&cache, 1);
+        assert_eq!(1, cache.owners());
+        assert_eq!(2, cache.scopes());
+
+        // One window left keeps the owner.
+        cache.invalidate_buckets(1, |bucket| bucket == 0);
+        assert_eq!(1, cache.owners());
+        assert_eq!(1, cache.scopes());
+        assert!(!cache.scope_is_active(first));
+        assert!(cache.scope_is_active(second));
+
+        cache.invalidate_buckets(1, |bucket| bucket == 1);
+        assert_eq!(0, cache.owners());
+        assert_eq!(0, cache.scopes());
+        assert!(!cache.scope_is_active(second));
+        let occupancy = cache.refresh_occupancy();
+        assert_eq!(0, occupancy.live);
+        assert_eq!(0, occupancy.owners);
     }
 
     #[test]
