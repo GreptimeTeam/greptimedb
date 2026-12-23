@@ -80,6 +80,13 @@ use crate::sst::parquet::format::PrimaryKeyArray;
 /// Legacy data receivers for output partitions.
 type LegacyReceiverList = Vec<Option<Receiver<Result<SeriesBatch>>>>;
 
+/// One-shot rendezvous after a series range-cache key is admitted.
+#[cfg(test)]
+pub(crate) struct SeriesRangeCachePause {
+    pub(crate) admitted: tokio::sync::oneshot::Sender<crate::read::range_cache::RangeScanCacheKey>,
+    pub(crate) resume: tokio::sync::oneshot::Receiver<()>,
+}
+
 #[derive(Clone)]
 pub(crate) struct RawScanPreparation {
     schema: Arc<SeriesSchema>,
@@ -147,12 +154,15 @@ pub struct SeriesScan {
 
 impl SeriesScan {
     /// Creates a new [SeriesScan].
-    pub(crate) fn new(input: ScanInput) -> Self {
+    pub(crate) fn new(mut input: ScanInput) -> Self {
         let mode = if input.requires_narthex_preparation() {
             SeriesScanMode::Prepared
         } else {
             SeriesScanMode::Legacy
         };
+        if Self::is_range_cache_capable_legacy(mode, &input) && !input.memtables.is_empty() {
+            input.predicate.preserve_memtable_predicate();
+        }
         let mut properties = input.scanner_properties();
         let stream_ctx = Arc::new(StreamContext::seq_scan_ctx(input));
         properties.partitions = vec![stream_ctx.partition_ranges()];
@@ -174,6 +184,29 @@ impl SeriesScan {
             #[cfg(test)]
             preflight_runs: AtomicUsize::new(0),
         }
+    }
+
+    fn is_range_cache_capable_legacy(mode: SeriesScanMode, input: &ScanInput) -> bool {
+        matches!(mode, SeriesScanMode::Legacy)
+            && input.cache_strategy.has_range_result_cache()
+            && input.scan_fingerprint().is_some()
+    }
+
+    /// Pauses the next legacy series range loader after static cache admission.
+    #[cfg(test)]
+    pub(crate) fn pause_range_cache_for_test(&self, pause: SeriesRangeCachePause) {
+        *self
+            .stream_ctx
+            .input
+            .series_range_cache_pause
+            .lock()
+            .unwrap() = Some(pause);
+    }
+
+    /// Returns this scanner's range-cache hit and miss counts.
+    #[cfg(test)]
+    pub(crate) fn range_cache_counts_for_test(&self) -> (usize, usize) {
+        self.metrics_list.range_cache_counts_for_test()
     }
 
     /// Returns the number of preflight computations this scanner has run.
@@ -964,6 +997,7 @@ impl RegionScanner for SeriesScan {
             return vec![false; filter_exprs.len()];
         }
         let matched = self.stream_ctx.add_dyn_filter_to_predicate(filter_exprs);
+        // Rejected offers leave the preflight inputs unchanged.
         if matched.iter().copied().any(std::convert::identity) {
             self.properties.mask_for_dyn_filters();
             // The added filters change the predicate group the preflight inspects.
@@ -976,7 +1010,22 @@ impl RegionScanner for SeriesScan {
         self.properties.clear_dyn_filters_mask();
         self.prepared = Arc::new(prepared::Preparation::default());
         self.clear_preflight_cache();
-        self.stream_ctx.input.predicate.clear_dyn_filters();
+        // A filter accepted by the previous execution must not prune the next one, and
+        // reused memtable ranges must not keep it either. A cache-capable legacy scan with
+        // a cache fingerprint retires the old group even before admission so a detached
+        // loader cannot admit a static key after the reset.
+        let retire = Self::is_range_cache_capable_legacy(self.mode, &self.stream_ctx.input);
+        if let Some(predicate) = self
+            .stream_ctx
+            .input
+            .predicate
+            .reset_series_execution(retire)
+        {
+            let input = self.stream_ctx.input.with_execution_predicate(predicate);
+            let ranges = self.stream_ctx.ranges.clone();
+            let query_start = self.stream_ctx.query_start;
+            self.stream_ctx = Arc::new(StreamContext::with_ranges(input, ranges, query_start));
+        }
         let num_workers = common_stat::get_total_cpu_cores().max(1);
         self.pruner = Arc::new(Pruner::new(self.stream_ctx.clone(), num_workers));
         self.legacy_receivers.lock().unwrap().clear();

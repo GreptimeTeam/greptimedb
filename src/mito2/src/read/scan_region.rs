@@ -23,7 +23,7 @@ pub use aggr::overlap as metadata_aggr_overlap;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU64;
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
 use api::v1::SemanticType;
@@ -103,6 +103,9 @@ use crate::sst::index::fulltext_index::applier::FulltextIndexApplierRef;
 use crate::sst::index::fulltext_index::applier::builder::FulltextIndexApplierBuilder;
 use crate::sst::index::inverted_index::applier::InvertedIndexApplierRef;
 use crate::sst::index::inverted_index::applier::builder::InvertedIndexApplierBuilder;
+use crate::sst::index::inverted_index::dynamic_applier::{
+    DynamicInvertedIndexApplier, DynamicInvertedIndexConfig,
+};
 use crate::sst::parquet::Json2RewriteTargets;
 use crate::sst::parquet::file_range::PreFilterMode;
 use crate::sst::parquet::reader::ReaderMetrics;
@@ -704,9 +707,17 @@ impl ScanRegion {
             .cache_strategy
             .with_read_policy(self.request.read_policy);
         let (non_field_filters, field_filters) = self.partition_by_field_filters();
+        let inverted_indexed_column_ids = self.version.metadata.inverted_indexed_column_ids(
+            self.version
+                .options
+                .index_options
+                .inverted_index
+                .ignore_column_ids
+                .iter(),
+        );
         let inverted_index_appliers = [
-            self.build_invereted_index_applier(&non_field_filters),
-            self.build_invereted_index_applier(&field_filters),
+            self.build_invereted_index_applier(&non_field_filters, &inverted_indexed_column_ids),
+            self.build_invereted_index_applier(&field_filters, &inverted_indexed_column_ids),
         ];
         let bloom_filter_appliers = [
             self.build_bloom_filter_applier(&non_field_filters),
@@ -717,6 +728,8 @@ impl ScanRegion {
             self.build_fulltext_index_applier(&field_filters),
         ];
 
+        let dynamic_indexed_column_ids =
+            (!self.ignore_inverted_index).then(|| inverted_indexed_column_ids.clone());
         let input = ScanInput::builder(self.access_layer, mapper)
             .with_time_range(Some(time_range))
             .with_predicate(predicate)
@@ -737,6 +750,7 @@ impl ScanRegion {
             .with_primary_key_mapper(self.version.ssts.primary_key_mapper())
             .with_cache(self.cache_strategy)
             .with_inverted_index_appliers(inverted_index_appliers)
+            .with_dynamic_indexed_column_ids(dynamic_indexed_column_ids)
             .with_bloom_filter_index_appliers(bloom_filter_appliers)
             .with_fulltext_index_appliers(fulltext_index_appliers)
             .with_max_concurrent_scan_files(self.max_concurrent_scan_files)
@@ -992,7 +1006,11 @@ impl ScanRegion {
     }
 
     /// Use the latest schema to build the inverted index applier.
-    fn build_invereted_index_applier(&self, filters: &[Expr]) -> Option<InvertedIndexApplierRef> {
+    fn build_invereted_index_applier(
+        &self,
+        filters: &[Expr],
+        indexed_column_ids: &HashSet<ColumnId>,
+    ) -> Option<InvertedIndexApplierRef> {
         if self.ignore_inverted_index {
             return None;
         }
@@ -1007,14 +1025,7 @@ impl ScanRegion {
             self.access_layer.path_type(),
             self.access_layer.object_store().clone(),
             self.version.metadata.as_ref(),
-            self.version.metadata.inverted_indexed_column_ids(
-                self.version
-                    .options
-                    .index_options
-                    .inverted_index
-                    .ignore_column_ids
-                    .iter(),
-            ),
+            indexed_column_ids.clone(),
             self.access_layer.puffin_manager_factory().clone(),
         )
         .with_file_cache(file_cache, self.cache_strategy.download_on_miss())
@@ -1162,6 +1173,12 @@ pub struct ScanInput {
     scan_memory_tracker: Option<QueryMemoryTracker>,
     /// Index appliers.
     inverted_index_appliers: [Option<InvertedIndexApplierRef>; 2],
+    /// Immutable eligibility/configuration; execution-specific state belongs to Pruner.
+    dynamic_indexed_column_ids: Option<HashSet<ColumnId>>,
+    /// Synchronizes one series range loader after cache admission in regression tests.
+    #[cfg(test)]
+    pub(crate) series_range_cache_pause:
+        Mutex<Option<crate::read::series_scan::SeriesRangeCachePause>>,
     bloom_filter_index_appliers: [Option<BloomFilterIndexApplierRef>; 2],
     fulltext_index_appliers: [Option<FulltextIndexApplierRef>; 2],
     /// Start time of the query.
@@ -1198,7 +1215,7 @@ pub struct ScanInput {
     /// Counters that should receive query-load metrics.
     pub(crate) query_stat_counters: Option<RegionQueryStatCounters>,
     #[cfg(feature = "enterprise")]
-    extension_ranges: Vec<BoxedExtensionRange>,
+    extension_ranges: Arc<Vec<BoxedExtensionRange>>,
 }
 
 /// Cached output of scan request analysis: the optional range-cache fingerprint
@@ -1222,20 +1239,17 @@ pub(crate) struct ScanInputBuilder {
 }
 
 impl ScanInput {
-    /// Returns this scan restricted to the given sources, sharing the read
-    /// view and every query setting. Opens no SST data.
-    pub(crate) fn with_sources(
+    /// Copies this input's immutable read view and settings with new sources and predicate.
+    fn copy_with_sources_and_predicate(
         &self,
         files: Vec<FileHandle>,
         memtables: Vec<MemRangeBuilder>,
-    ) -> Option<Self> {
-        #[cfg(feature = "enterprise")]
-        if !self.extension_ranges.is_empty() {
-            return None;
-        }
-        Some(Self {
-            metadata_aggr_stats: None,
+        predicate: PredicateGroup,
+    ) -> Self {
+        Self {
+            metadata_aggr_stats: self.metadata_aggr_stats.clone(),
             row_preserving_request: self.row_preserving_request,
+            // Split plans are one-shot SeqScan state; SeriesScan never carries one.
             statistics_split: None,
             metadata_tag_scan: self.metadata_tag_scan.clone(),
             access_layer: self.access_layer.clone(),
@@ -1243,7 +1257,7 @@ impl ScanInput {
             read_cols: self.read_cols.clone(),
             time_range: self.time_range,
             scan_analysis: self.scan_analysis.clone(),
-            predicate: self.predicate.clone(),
+            predicate,
             region_partition_expr: self.region_partition_expr.clone(),
             memtables,
             files,
@@ -1256,6 +1270,9 @@ impl ScanInput {
             max_concurrent_scan_files: self.max_concurrent_scan_files,
             scan_memory_tracker: self.scan_memory_tracker.clone(),
             inverted_index_appliers: self.inverted_index_appliers.clone(),
+            dynamic_indexed_column_ids: self.dynamic_indexed_column_ids.clone(),
+            #[cfg(test)]
+            series_range_cache_pause: Mutex::new(None),
             bloom_filter_index_appliers: self.bloom_filter_index_appliers.clone(),
             fulltext_index_appliers: self.fulltext_index_appliers.clone(),
             query_start: self.query_start,
@@ -1273,8 +1290,31 @@ impl ScanInput {
             json2_rewrite_targets: self.json2_rewrite_targets.clone(),
             query_stat_counters: self.query_stat_counters.clone(),
             #[cfg(feature = "enterprise")]
-            extension_ranges: Vec::new(),
-        })
+            extension_ranges: self.extension_ranges.clone(),
+        }
+    }
+
+    /// Returns a copy of this input with a fresh execution predicate.
+    pub(crate) fn with_execution_predicate(&self, predicate: PredicateGroup) -> Self {
+        self.copy_with_sources_and_predicate(self.files.clone(), self.memtables.clone(), predicate)
+    }
+
+    /// Returns this scan restricted to the given sources, sharing the read
+    /// view and every query setting. Opens no SST data.
+    pub(crate) fn with_sources(
+        &self,
+        files: Vec<FileHandle>,
+        memtables: Vec<MemRangeBuilder>,
+    ) -> Option<Self> {
+        #[cfg(feature = "enterprise")]
+        if !self.extension_ranges.is_empty() {
+            return None;
+        }
+        let mut input =
+            self.copy_with_sources_and_predicate(files, memtables, self.predicate.clone());
+        input.metadata_aggr_stats = None;
+        input.statistics_split = None;
+        Some(input)
     }
 
     /// Creates a new [ScanInputBuilder].
@@ -1307,6 +1347,9 @@ impl ScanInput {
                 max_concurrent_scan_files: DEFAULT_MAX_CONCURRENT_SCAN_FILES,
                 scan_memory_tracker: None,
                 inverted_index_appliers: [None, None],
+                dynamic_indexed_column_ids: None,
+                #[cfg(test)]
+                series_range_cache_pause: Mutex::new(None),
                 bloom_filter_index_appliers: [None, None],
                 fulltext_index_appliers: [None, None],
                 query_start: None,
@@ -1324,7 +1367,7 @@ impl ScanInput {
                 json2_rewrite_targets: Arc::default(),
                 query_stat_counters: None,
                 #[cfg(feature = "enterprise")]
-                extension_ranges: Vec::new(),
+                extension_ranges: Arc::new(Vec::new()),
             },
             read_policy: ScanReadPolicy::Default,
         }
@@ -1570,6 +1613,14 @@ impl ScanInputBuilder {
         self
     }
 
+    pub(crate) fn with_dynamic_indexed_column_ids(
+        mut self,
+        ids: Option<HashSet<ColumnId>>,
+    ) -> Self {
+        self.input.dynamic_indexed_column_ids = ids;
+        self
+    }
+
     /// Sets bloom filter appliers.
     #[must_use]
     pub(crate) fn with_bloom_filter_index_appliers(
@@ -1711,7 +1762,7 @@ impl ScanInputBuilder {
         mut self,
         extension_ranges: Vec<BoxedExtensionRange>,
     ) -> Self {
-        self.input.extension_ranges = extension_ranges;
+        self.input.extension_ranges = Arc::new(extension_ranges);
         self
     }
 }
@@ -1747,6 +1798,30 @@ impl ScanInput {
         let mut ranges = SmallVec::new();
         memtable.build_ranges(index.row_group_index, &mut ranges);
         ranges
+    }
+
+    /// Create one lazy dynamic applier per execution; never store it in ScanInput.
+    pub(crate) fn new_dynamic_inverted_applier(&self) -> Option<Arc<DynamicInvertedIndexApplier>> {
+        let indexed_column_ids = self.dynamic_indexed_column_ids.as_ref()?;
+        if indexed_column_ids.is_empty() || self.compaction {
+            return None;
+        }
+        Some(Arc::new(DynamicInvertedIndexApplier::new(
+            DynamicInvertedIndexConfig {
+                table_dir: self.access_layer.table_dir().to_string(),
+                path_type: self.access_layer.path_type(),
+                store: self.access_layer.object_store().clone(),
+                puffin_manager_factory: self.access_layer.puffin_manager_factory().clone(),
+                file_cache: self.cache_strategy.write_cache().map(|w| w.file_cache()),
+                download_on_miss: self.cache_strategy.download_on_miss(),
+                inverted_index_cache: self.cache_strategy.inverted_index_cache().cloned(),
+                puffin_metadata_cache: self.cache_strategy.puffin_metadata_cache().cloned(),
+                metadata: self.mapper.metadata().clone(),
+                output_schema: self.mapper.output_schema().arrow_schema().clone(),
+                indexed_column_ids: indexed_column_ids.clone(),
+                predicate: self.predicate.predicate_all.clone(),
+            },
+        )))
     }
 
     pub(crate) fn predicate_for_file(&self, file: &FileHandle) -> Option<Predicate> {
@@ -1886,7 +1961,7 @@ impl ScanInput {
             return Ok(FileRangeBuilder::default());
         }
 
-        self.prune_file_after_manifest_check(file, pre_filter_mode, predicate, reader_metrics)
+        self.prune_file_after_manifest_check(file, pre_filter_mode, predicate, None, reader_metrics)
             .await
     }
 
@@ -1902,6 +1977,7 @@ impl ScanInput {
         file: &FileHandle,
         pre_filter_mode: PreFilterMode,
         predicate: Option<Predicate>,
+        dynamic_inverted_index_applier: Option<Arc<DynamicInvertedIndexApplier>>,
         reader_metrics: &mut ReaderMetrics,
     ) -> Result<FileRangeBuilder> {
         let may_build_selective_row_selection = predicate.is_some();
@@ -1915,6 +1991,7 @@ impl ScanInput {
             .json2_rewrite_targets(self.json2_rewrite_targets.clone())
             .cache(self.cache_strategy.clone())
             .inverted_index_appliers(self.inverted_index_appliers.clone())
+            .dynamic_inverted_index_applier(dynamic_inverted_index_applier)
             .bloom_filter_index_appliers(self.bloom_filter_index_appliers.clone())
             .fulltext_index_appliers(self.fulltext_index_appliers.clone());
         let reader = reader.batch_size(self.batch_size);
@@ -2215,7 +2292,7 @@ impl ScanInput {
 impl ScanInput {
     #[cfg(feature = "enterprise")]
     pub(crate) fn extension_ranges(&self) -> &[BoxedExtensionRange] {
-        &self.extension_ranges
+        self.extension_ranges.as_slice()
     }
 
     /// Get a boxed [ExtensionRange] by the index in all ranges.
@@ -2911,19 +2988,32 @@ impl StreamContext {
             .into_iter()
             .filter_map(|expr| {
                 if let Ok(dyn_filter) = (expr as Arc<dyn std::any::Any + Send + Sync + 'static>)
-                .downcast::<datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr>()
-            {
-                supported.push(true);
-                Some(dyn_filter)
-            } else {
-                supported.push(false);
-                None
-            }
+                    .downcast::<DynamicFilterPhysicalExpr>()
+                {
+                    supported.push(true);
+                    Some(dyn_filter)
+                } else {
+                    supported.push(false);
+                    None
+                }
             })
             .collect();
-        self.input.predicate.add_dyn_filters(filter_expr);
+        if !self.input.predicate.add_dyn_filters(filter_expr) {
+            supported.fill(false);
+        }
         supported
     }
+}
+
+/// Admission state shared by a scanner's predicate and memtable ranges.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum DynamicInstallState {
+    #[default]
+    Open,
+    /// A static range-cache key was admitted during this execution.
+    CacheClosed,
+    /// The execution ended; its cache admission is permanently closed.
+    Retired,
 }
 
 /// Predicates to evaluate.
@@ -2937,6 +3027,10 @@ pub struct PredicateGroup {
     predicate_without_region: Predicate,
     /// Region partition expression restored from metadata.
     region_partition_expr: Option<PartitionExpr>,
+    /// Serializes cache admission against dynamic-filter installation.
+    dynamic_install_state: Arc<Mutex<DynamicInstallState>>,
+    /// Captured predicate shared with reused memtable ranges; never read by SST pruners.
+    memtable_predicate: Option<Predicate>,
 }
 
 impl PredicateGroup {
@@ -3000,6 +3094,8 @@ impl PredicateGroup {
             predicate_all,
             predicate_without_region,
             region_partition_expr,
+            dynamic_install_state: Arc::new(Mutex::new(DynamicInstallState::Open)),
+            memtable_predicate: None,
         })
     }
 
@@ -3026,16 +3122,111 @@ impl PredicateGroup {
         }
     }
 
-    /// Add dynamic filters in the predicates.
-    pub(crate) fn add_dyn_filters(&self, dyn_filters: Vec<Arc<DynamicFilterPhysicalExpr>>) {
-        self.predicate_all.add_dyn_filters(dyn_filters.clone());
-        self.predicate_without_region.add_dyn_filters(dyn_filters);
+    /// Keeps the original all-predicate live for captured memtable ranges while
+    /// giving SST pruning an independent predicate handle with the same filters.
+    pub(crate) fn preserve_memtable_predicate(&mut self) {
+        let memtable_predicate = self.predicate_all.clone();
+        let dyn_filters = memtable_predicate.dyn_filters();
+        self.predicate_all = Predicate::with_dyn_filters(
+            memtable_predicate.exprs().to_vec(),
+            dyn_filters.as_ref().clone(),
+        );
+        self.memtable_predicate = Some(memtable_predicate);
     }
 
-    /// Removes dynamic filters while preserving the static and region predicates.
-    pub(crate) fn clear_dyn_filters(&self) {
+    fn add_dyn_filter_handles(&self, dyn_filters: Vec<Arc<DynamicFilterPhysicalExpr>>) {
+        self.predicate_all.add_dyn_filters(dyn_filters.clone());
+        self.predicate_without_region
+            .add_dyn_filters(dyn_filters.clone());
+        if let Some(memtable_predicate) = &self.memtable_predicate {
+            memtable_predicate.add_dyn_filters(dyn_filters);
+        }
+    }
+
+    fn clear_dyn_filter_handles(&self) {
         self.predicate_all.clear_dyn_filters();
         self.predicate_without_region.clear_dyn_filters();
+        if let Some(memtable_predicate) = &self.memtable_predicate {
+            memtable_predicate.clear_dyn_filters();
+        }
+    }
+
+    /// Install atomically with static range-cache admission. A rejected filter remains
+    /// the responsibility of the residual filter above the scan.
+    pub(crate) fn add_dyn_filters(&self, dyn_filters: Vec<Arc<DynamicFilterPhysicalExpr>>) -> bool {
+        if dyn_filters.is_empty() {
+            return true;
+        }
+        let state = self.dynamic_install_state.lock().unwrap();
+        if matches!(
+            *state,
+            DynamicInstallState::CacheClosed | DynamicInstallState::Retired
+        ) {
+            for _ in &dyn_filters {
+                crate::metrics::DYNAMIC_INDEX_FILTER_TOTAL
+                    .with_label_values(&["range_cache", "rejected_install"])
+                    .inc();
+            }
+            return false;
+        }
+        self.add_dyn_filter_handles(dyn_filters);
+        true
+    }
+
+    /// Close installation only if the entire execution has no dynamic filters. A static
+    /// key then remains static through prefetch, shared loaders and both series phases.
+    pub(crate) fn close_dynamic_install_for_cache(&self) -> bool {
+        let mut state = self.dynamic_install_state.lock().unwrap();
+        if *state == DynamicInstallState::Retired {
+            return false;
+        }
+        if !self.predicate_all.dyn_filters().is_empty()
+            || !self.predicate_without_region.dyn_filters().is_empty()
+        {
+            return false;
+        }
+        if *state == DynamicInstallState::Open {
+            *state = DynamicInstallState::CacheClosed;
+        }
+        true
+    }
+
+    /// Clears dynamic filters for reused memtable ranges. Returns a fresh execution
+    /// predicate and retires the old group when `retire` is set or the previous execution
+    /// may have admitted a static range-cache key, so detached loaders can never admit
+    /// one or see the next execution's filters. The fresh group keeps publishing to the
+    /// same captured memtable predicate so reused ranges keep live pruning.
+    pub(crate) fn reset_series_execution(&self, retire: bool) -> Option<Self> {
+        let mut state = self.dynamic_install_state.lock().unwrap();
+        let isolate = retire
+            || matches!(
+                *state,
+                DynamicInstallState::CacheClosed | DynamicInstallState::Retired
+            );
+        self.clear_dyn_filter_handles();
+        if !isolate {
+            return None;
+        }
+        *state = DynamicInstallState::Retired;
+        Some(Self {
+            time_filters: self.time_filters.clone(),
+            predicate_all: Predicate::new(self.predicate_all.exprs().to_vec()),
+            predicate_without_region: Predicate::new(
+                self.predicate_without_region.exprs().to_vec(),
+            ),
+            region_partition_expr: self.region_partition_expr.clone(),
+            dynamic_install_state: Arc::new(Mutex::new(DynamicInstallState::Open)),
+            memtable_predicate: self.memtable_predicate.clone(),
+        })
+    }
+
+    /// Reset a sequential or unordered execution after its streams have been dropped.
+    pub(crate) fn clear_dyn_filters(&self) {
+        let mut state = self.dynamic_install_state.lock().unwrap();
+        self.clear_dyn_filter_handles();
+        if *state == DynamicInstallState::CacheClosed {
+            *state = DynamicInstallState::Open;
+        }
     }
 
     /// Returns the region partition expr from metadata, if any.

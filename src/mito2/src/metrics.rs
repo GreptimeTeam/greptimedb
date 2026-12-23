@@ -46,6 +46,13 @@ pub(crate) const INDEX_DISCARD_MEMORY_BUDGET_EXCEEDED: &str = "memory_budget_exc
 
 // Write metrics.
 lazy_static! {
+    /// Index-local decisions and scan/range-cache installation rejections.
+    pub static ref DYNAMIC_INDEX_FILTER_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_dynamic_index_filter_total",
+        "Dynamic filter offers and decisions by index, scan type or range-cache admission",
+        &["index", "decision"]
+    ).unwrap();
+
     /// Wall time per Narthex pair written by the bulk Remote Write frontend.
     pub static ref NARTHEX_PAIR_STAGE_SECONDS: HistogramVec = register_histogram_vec!(
         "greptime_mito_narthex_pair_stage_seconds",
@@ -565,6 +572,11 @@ lazy_static! {
         "index apply memory usage",
     )
     .unwrap();
+    /// Gauge of memory retained by dynamic inverted-index translations.
+    pub static ref DYNAMIC_INDEX_APPLY_MEMORY_USAGE: IntGauge = register_int_gauge!(
+        "greptime_dynamic_index_apply_memory_usage",
+        "dynamic index apply memory usage",
+    ).unwrap();
     /// Rows rejected by the ID-only sample writer's ordering check.
     pub static ref NARTHEX_OUT_OF_ORDER_SAMPLES_SKIPPED: IntCounter = register_int_counter!(
         "greptime_mito_narthex_out_of_order_samples_skipped_total",

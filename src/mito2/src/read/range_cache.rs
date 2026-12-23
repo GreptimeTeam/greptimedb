@@ -321,6 +321,17 @@ pub(crate) fn build_range_cache_key(
         fingerprint.clone()
     };
     scan.file_reads = Some(Arc::new(file_reads));
+    // Static-key shared streams must stay static from admission through prefetch,
+    // pruning and publication. Atomically close installation only after every other
+    // eligibility check; an already-installed filter instead bypasses the cache.
+    // A late producer receives `false` and its residual filter remains authoritative.
+    if !stream_ctx
+        .input
+        .predicate_group()
+        .close_dynamic_install_for_cache()
+    {
+        return None;
+    }
     Some(RangeScanCacheKey {
         region_id: stream_ctx.input.region_metadata().region_id,
         row_groups,
