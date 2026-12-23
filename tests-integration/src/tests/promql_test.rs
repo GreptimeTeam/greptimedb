@@ -18483,15 +18483,27 @@ async fn native_promql_real_query_q04_namespace_cpu_requests() {
         fixture.push_str(" ADMIN FLUSH_TABLE('real_q04_phy');");
     }
     setup_real_query_metric_fixture(&instance, &fixture).await;
+    check_q04_grid(&instance, &observer, 301, "1m").await;
+    // At 267 only app-3 still uses its first sample. Both samples are needed
+    // across the grid, so this also exercises the four independent scan ranges.
+    check_q04_grid(&instance, &observer, 267, "34s").await;
+}
+
+async fn check_q04_grid(
+    instance: &Arc<Instance>,
+    observer: &NativePlanObserver,
+    start: i64,
+    step: &str,
+) {
     let query = r#"sum(max by (cluster, namespace, pod, container) (node_namespace_pod_container:container_cpu_usage_seconds_total:sum_rate5m{cluster="eks-us-east-1-qa1"})) by (namespace) / sum(namespace_cpu:kube_pod_container_resource_requests:sum{cluster="eks-us-east-1-qa1"}) by (namespace)"#;
-    let sql = format!("TQL EVAL (301, 301, '1m') {query}");
+    let sql = format!("TQL EVAL ({start}, 301, '{step}') {query}");
     observer.clear();
     let (legacy_columns, legacy_rows) =
-        native_labelled_rows(native_tql_output(&instance, &sql, false).await).await;
+        native_labelled_rows(native_tql_output(instance, &sql, false).await).await;
     assert!(!legacy_rows.is_empty(), "Q04 legacy rows must be nonempty");
     observer.clear();
     let (native_columns, native_rows) =
-        native_labelled_rows(native_tql_output(&instance, &sql, true).await).await;
+        native_labelled_rows(native_tql_output(instance, &sql, true).await).await;
     let root = observer.root_plan();
     let root_display = datafusion::physical_plan::displayable(root.as_ref())
         .indent(true)
@@ -18512,14 +18524,40 @@ async fn native_promql_real_query_q04_namespace_cpu_requests() {
         root.name(),
         frontend_fused.len()
     );
-    // The work must be partition-wide on both sides of the boundary: every scan read rows on all
-    // four of its partitions, and every region-side fused prefix published values on all four.
-    let scan_report = assert_series_scan_partitions("Q04", &observer);
-    let partitions_report = assert_cross_partition_native_values("Q04", &observer);
+    let scan_report = if start == 301 {
+        // LastRow can coalesce the four selected series into one batch. The
+        // grouped requests side may also read all eight samples.
+        let scans = observed_series_scan_partitions(observer);
+        assert_eq!(scans.len(), 2, "Q04: {scans:?}");
+        let mut totals = scans
+            .iter()
+            .map(|scan| {
+                let rows = scan.as_ref().expect("Q04 scan output rows");
+                assert_eq!(rows.len(), DECLARED_PARTITIONS, "Q04: {scans:?}");
+                rows.iter().sum::<u64>()
+            })
+            .collect::<Vec<_>>();
+        totals.sort_unstable();
+        assert!(matches!(totals.as_slice(), [4, 4 | 8]), "Q04: {scans:?}");
+        format_series_scan_partitions(&scans)
+    } else {
+        assert_series_scan_partitions("Q04", observer)
+    };
+    let partitions_report = assert_cross_partition_native_values("Q04", observer);
     common_telemetry::info!(
         "Q04 series scan partitions: {scan_report} native partition vectors: {partitions_report}"
     );
     assert_eq!(native_rows, legacy_rows, "Q04 labelled rows");
+    let app3 = native_rows
+        .iter()
+        .filter(|(_, labels, _)| labels["namespace"] == "app-3")
+        .map(|(ts, _, value)| (*ts, *value))
+        .collect::<Vec<_>>();
+    if start == 301 {
+        assert_eq!(app3, [(301_000, 0.75)]);
+    } else {
+        assert_eq!(app3, [(267_000, 0.5), (301_000, 0.75)]);
+    }
     assert_eq!(root.name(), "FusedSeriesExec");
     assert_eq!(
         frontend_fused.len(),
