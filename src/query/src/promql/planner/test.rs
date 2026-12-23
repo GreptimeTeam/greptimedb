@@ -3808,19 +3808,19 @@ async fn build_native_fused_plan_with_provider(
 }
 
 fn find_metric_physical_scan(plan: &LogicalPlan) -> Option<datafusion::logical_expr::TableScan> {
-    match plan {
-        LogicalPlan::Extension(Extension { node }) => node
-            .as_any()
-            .downcast_ref::<FusedSeries>()
-            .and_then(|fused| match fused.inputs().first() {
-                Some(LogicalPlan::TableScan(scan)) => Some(scan.clone()),
-                _ => None,
-            }),
-        _ => plan
+    if let LogicalPlan::Extension(Extension { node }) = plan {
+        let fused = node.as_any().downcast_ref::<FusedSeries>()?;
+        if let Some(LogicalPlan::TableScan(scan)) = fused.inputs().first() {
+            return Some(scan.clone());
+        }
+        return fused
             .inputs()
             .into_iter()
-            .find_map(find_metric_physical_scan),
+            .find_map(find_metric_physical_scan);
     }
+    plan.inputs()
+        .into_iter()
+        .find_map(find_metric_physical_scan)
 }
 
 fn is_fused_series(plan: &LogicalPlan) -> bool {
@@ -20323,7 +20323,8 @@ async fn native_scalar_broadcast_of_a_match_stays_in_its_segment() {
 }
 
 /// The region hint reads the plan the native planner emits for a bare instant selector: a `Row`
-/// root with the planner's time predicate. A multi-point evaluation keeps no row selector.
+/// root with the planner's time predicate, and for a grouped single instant under the planner's
+/// regional `Partial` aggregate. A multi-point evaluation keeps no row selector.
 #[tokio::test]
 async fn native_instant_region_scan_hint_sets_last_row_for_the_planned_scan() {
     use crate::dummy_catalog::DummyTableProvider;
@@ -20373,11 +20374,32 @@ async fn native_instant_region_scan_hint_sets_last_row_for_the_planned_scan() {
             .expect("region provider")
             .scan_request()
     };
-    let mut instant = build_eval_stmt("some_metric");
-    instant.end = instant.start;
-    for (label, stmt, single_point) in [
-        ("instant", instant, true),
-        ("range", build_eval_stmt("some_metric"), false),
+    let instant_stmt = |query: &str| {
+        let mut stmt = build_eval_stmt(query);
+        stmt.end = stmt.start;
+        stmt
+    };
+    for (label, stmt, grouped, single_point) in [
+        ("instant", instant_stmt("some_metric"), false, true),
+        ("range", build_eval_stmt("some_metric"), false, false),
+        (
+            "grouped sum by instant",
+            instant_stmt("sum by (k0) (some_metric)"),
+            true,
+            true,
+        ),
+        (
+            "grouped avg without instant",
+            instant_stmt("avg without (k0) (some_metric)"),
+            true,
+            true,
+        ),
+        (
+            "grouped range",
+            build_eval_stmt("sum by (k0) (some_metric)"),
+            true,
+            false,
+        ),
     ] {
         let plan = PromPlanner::stmt_to_plan_with_annotations(
             provider(),
@@ -20388,14 +20410,74 @@ async fn native_instant_region_scan_hint_sets_last_row_for_the_planned_scan() {
         )
         .await
         .expect("native plan");
-        let fused = find_fused_series(&plan).expect("fused selector");
-        let NativeExpr::Instant { op, .. } = &fused.tree().root().expr else {
-            panic!("{label}: not an instant selector");
+        let final_split = find_final_split(&plan);
+        assert_eq!(
+            grouped,
+            final_split.is_some(),
+            "{label}: the planner placement is preserved: {}",
+            plan.display_indent()
+        );
+        let series = match final_split {
+            Some(final_node) => {
+                let partial = partial_below(final_node)
+                    .unwrap_or_else(|| panic!("{label}: final split without a partial producer"));
+                assert!(
+                    matches!(
+                        partial.format(),
+                        promql::extension_plan::FusedOutputFormat::SeriesFrame
+                    ),
+                    "{label}: the partial producer exports aggregate state"
+                );
+                assert!(
+                    matches!(partial.children(), [LogicalPlan::TableScan(_)]),
+                    "{label}: the partial producer reads the planned scan"
+                );
+                partial
+            }
+            None => find_fused_series(&plan).expect("fused selector"),
         };
-        assert_eq!(promql::native::plan::InstantValue::Row, op.value, "{label}");
+        let op = if grouped {
+            let NativeExpr::Aggregate { input, op } = &series.tree().root().expr else {
+                panic!(
+                    "{label}: partial producer root is not an aggregate: {}",
+                    series.tree()
+                );
+            };
+            assert_eq!(AggregateStage::Partial, op.stage, "{label}");
+            let NativeExpr::Instant {
+                input: selector,
+                op,
+            } = &input.expr
+            else {
+                panic!(
+                    "{label}: partial aggregate does not read an instant selector: {}",
+                    series.tree()
+                );
+            };
+            assert!(
+                matches!(&selector.expr, NativeExpr::Input(_)),
+                "{label}: the instant selector reads the scan input: {}",
+                series.tree()
+            );
+            op
+        } else {
+            let NativeExpr::Instant { op, .. } = &series.tree().root().expr else {
+                panic!("{label}: not an instant selector");
+            };
+            op
+        };
+        assert_eq!(
+            if grouped {
+                promql::native::plan::InstantValue::Sample
+            } else {
+                promql::native::plan::InstantValue::Row
+            },
+            op.value,
+            "{label}"
+        );
         assert_eq!(
             single_point,
-            fused.binding().grid.spec().len == 1,
+            series.binding().grid.spec().len == 1,
             "{label}"
         );
         if single_point {

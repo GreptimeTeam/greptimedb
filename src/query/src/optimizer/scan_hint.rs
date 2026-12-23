@@ -33,7 +33,7 @@ use datatypes::arrow::datatypes::{DataType, TimeUnit as ArrowTimeUnit};
 use promql::extension_plan::{
     FusedSeries, InstantManipulate, RawSeriesSource, SeriesDivide, SeriesNormalize,
 };
-use promql::native::plan::{AggregateKind, AggregateStage, Grouping, InstantValue, NativeExpr};
+use promql::native::plan::{AggregateStage, InstantValue, NativeExpr};
 use promql::raw_time::RawTimeUnit;
 use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 use store_api::storage::{
@@ -567,8 +567,8 @@ impl TreeNodeRewriter for ScanHintRewriter {
 }
 
 /// Returns the instant selection timestamp and raw time unit when `fused` is a direct
-/// single-point native instant selection over raw input, optionally under a regional ungrouped
-/// partial count aggregate.
+/// single-point native instant selection over raw input, optionally under a regional partial
+/// aggregate.
 ///
 /// A range evaluation, zero lookback, or an anchored/offset selector can read older or future rows
 /// for another selection window, so only a single-point, unshifted, positive-lookback selection
@@ -580,11 +580,7 @@ fn native_instant_selection(fused: &FusedSeries) -> Option<NativeInstantSelectio
     let root = fused.tree().root();
     let (input, op) = match &root.expr {
         NativeExpr::Instant { input, op } => (input, op),
-        NativeExpr::Aggregate { input, op }
-            if op.stage == AggregateStage::Partial
-                && op.kind == AggregateKind::Count
-                && matches!(&op.group, Grouping::By(labels) if labels.is_empty()) =>
-        {
+        NativeExpr::Aggregate { input, op } if op.stage == AggregateStage::Partial => {
             let NativeExpr::Instant { input, op } = &input.expr else {
                 return None;
             };
@@ -2608,41 +2604,97 @@ mod test {
     }
 
     #[test]
-    fn native_instant_under_partial_count_sets_last_row() {
-        let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
-        let plan = native_partial_plan(
-            provider.clone(),
+    fn native_instant_under_partial_aggregate_sets_last_row() {
+        for query in [
             "count(some_metric)",
-            0,
-            1000,
-            vec![planner_scan_bounds(ArrowTimeUnit::Millisecond, 0, 1000)],
-        );
-        let rewritten = ScanHintRule
-            .rewrite(plan, &OptimizerContext::default())
-            .unwrap()
-            .data;
-
-        assert_eq!(
-            scan_requests(&rewritten)[0].series_row_selector,
-            Some(TimeSeriesRowSelector::LastRow { after_merge: true })
-        );
-        assert_eq!(provider.scan_request().series_row_selector, None);
-    }
-
-    #[test]
-    fn native_instant_rejects_non_partial_count_ungrouped_shapes() {
-        let bounds = || vec![planner_scan_bounds(ArrowTimeUnit::Millisecond, 0, 1000)];
-        let provider = || Arc::new(mock_table_provider(RegionId::new(1, 1)));
-        for plan in [
-            native_instant_plan(provider(), "count(some_metric)", 0, 1000, bounds()),
-            native_partial_plan(provider(), "count by (k0) (some_metric)", 0, 1000, bounds()),
-            native_partial_plan(provider(), "sum(some_metric)", 0, 1000, bounds()),
+            "sum by (k0) (some_metric)",
+            "avg without (k0) (some_metric)",
         ] {
+            let provider = Arc::new(mock_table_provider(RegionId::new(1, 1)));
+            let plan = native_partial_plan(
+                provider.clone(),
+                query,
+                0,
+                1000,
+                vec![planner_scan_bounds(ArrowTimeUnit::Millisecond, 0, 1000)],
+            );
             let rewritten = ScanHintRule
                 .rewrite(plan, &OptimizerContext::default())
                 .unwrap()
                 .data;
-            assert_eq!(scan_requests(&rewritten)[0].series_row_selector, None);
+
+            assert_eq!(
+                scan_requests(&rewritten)[0].series_row_selector,
+                Some(TimeSeriesRowSelector::LastRow { after_merge: true }),
+                "{query}"
+            );
+            assert_eq!(provider.scan_request().series_row_selector, None, "{query}");
+        }
+    }
+
+    #[test]
+    fn native_instant_partial_aggregate_keeps_safety_and_placement_checks() {
+        let bounds = || vec![planner_scan_bounds(ArrowTimeUnit::Millisecond, 0, 1000)];
+        let provider = || Arc::new(mock_table_provider(RegionId::new(1, 1)));
+        let plans = [
+            (
+                "complete aggregate",
+                native_instant_plan(provider(), "count(some_metric)", 0, 1000, bounds()),
+            ),
+            (
+                "unsafe upper bound",
+                native_partial_plan(
+                    provider(),
+                    "sum by (k0) (some_metric)",
+                    0,
+                    1000,
+                    vec![ms_bounds(-1000, 1)],
+                ),
+            ),
+            (
+                "unsafe field filter",
+                native_partial_plan(
+                    provider(),
+                    "sum by (k0) (some_metric)",
+                    0,
+                    1000,
+                    vec![
+                        planner_scan_bounds(ArrowTimeUnit::Millisecond, 0, 1000),
+                        col("v0").gt(lit(1.0_f64)),
+                    ],
+                ),
+            ),
+            (
+                "offset selector",
+                native_partial_plan(
+                    provider(),
+                    "sum by (k0) (some_metric offset 1m)",
+                    0,
+                    1000,
+                    vec![ms_bounds(-61_000, -60_000)],
+                ),
+            ),
+            (
+                "range prefix",
+                native_partial_plan(
+                    provider(),
+                    "sum by (k0) (rate(some_metric[5m]))",
+                    0,
+                    1000,
+                    vec![ms_bounds(-300_000, 0)],
+                ),
+            ),
+        ];
+        for (label, plan) in plans {
+            let rewritten = ScanHintRule
+                .rewrite(plan, &OptimizerContext::default())
+                .unwrap()
+                .data;
+            assert_eq!(
+                scan_requests(&rewritten)[0].series_row_selector,
+                None,
+                "{label}"
+            );
         }
     }
 
