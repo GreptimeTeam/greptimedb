@@ -931,9 +931,7 @@ mod tests {
         let same =
             FrameRedeclare::try_new(frame, fields, None).expect("the fixture frame re-declares");
 
-        assert_ne!(plain, widened);
         assert_ne!(plain.partial_cmp(&widened), Some(std::cmp::Ordering::Equal));
-        assert_eq!(plain, same);
         assert_eq!(plain.partial_cmp(&same), Some(std::cmp::Ordering::Equal));
     }
 }

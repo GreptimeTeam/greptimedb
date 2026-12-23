@@ -97,13 +97,7 @@ impl RawTimeUnit {
                 target.as_str()
             )));
         }
-        i64::try_from(from / to).map_err(|_| {
-            DataFusionError::Internal(format!(
-                "the ratio between a {} tick and a {} tick does not fit a factor",
-                self.as_str(),
-                target.as_str()
-            ))
-        })
+        Ok((from / to) as i64)
     }
 
     /// `ticks` written in `target`, which is `self` or finer, each multiplied by the widening
