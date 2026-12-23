@@ -389,6 +389,7 @@ fn convert_remote_write_v2(
         let exemplar_schema = prom_ctx.schema.clone();
         if counts.samples > 0 || counts.histograms > 0 {
             ensure_no_internal_histogram_labels(&tags)?;
+            ensure_no_reserved_labels(&tags, counts.samples > 0)?;
             budget.reserve(
                 request
                     .symbols
@@ -421,12 +422,7 @@ fn convert_remote_write_v2(
                 }
             );
         }
-        tags.retain(|(name, value)| {
-            !value.is_empty()
-                || (counts.samples > 0
-                    && (*name == greptime_timestamp() || *name == greptime_value()))
-                || (counts.histograms > 0 && *name == greptime_timestamp())
-        });
+        tags.retain(|(_, value)| !value.is_empty());
         let column_count =
             tags.len()
                 .checked_add(2)
@@ -1010,6 +1006,19 @@ fn get_or_create_table_data(
         }
         Entry::Vacant(entry) => entry.insert(TableData::new(column_count, row_count)),
     }
+}
+
+fn ensure_no_reserved_labels(tags: &PromTags<'_>, has_samples: bool) -> Result<()> {
+    for (name, _) in tags {
+        ensure!(
+            *name != greptime_timestamp() && (!has_samples || *name != greptime_value()),
+            error::InvalidPromRemoteRequestSnafu {
+                msg: format!("remote write v2 label `{name}` conflicts with a reserved column"),
+            }
+        );
+    }
+
+    Ok(())
 }
 
 fn ensure_no_internal_histogram_labels(tags: &PromTags<'_>) -> Result<()> {
@@ -2477,6 +2486,14 @@ mod tests {
 
         for (name, request, column) in [
             (
+                "timestamp label on samples",
+                request_with_sample(vec![
+                    (METRIC_NAME_LABEL, "metric"),
+                    (greptime_timestamp(), "a"),
+                ]),
+                greptime_timestamp(),
+            ),
+            (
                 "empty timestamp label on samples",
                 request_with_sample(vec![
                     (METRIC_NAME_LABEL, "metric"),
@@ -2485,9 +2502,22 @@ mod tests {
                 greptime_timestamp(),
             ),
             (
+                "value label on samples",
+                request_with_sample(vec![(METRIC_NAME_LABEL, "metric"), (greptime_value(), "a")]),
+                greptime_value(),
+            ),
+            (
                 "empty value label on samples",
                 request_with_sample(vec![(METRIC_NAME_LABEL, "metric"), (greptime_value(), "")]),
                 greptime_value(),
+            ),
+            (
+                "timestamp label on histograms",
+                test_util::request_with_labels_and_histograms(
+                    vec![(METRIC_NAME_LABEL, "metric"), (greptime_timestamp(), "a")],
+                    vec![test_util::histogram(1000)],
+                ),
+                greptime_timestamp(),
             ),
             (
                 "empty timestamp label on histograms",
@@ -2502,7 +2532,10 @@ mod tests {
                 panic!("{name}: expected decoder error");
             };
             assert!(
-                error.to_string().contains("incompatible") && error.to_string().contains(column),
+                error
+                    .to_string()
+                    .contains("conflicts with a reserved column")
+                    && error.to_string().contains(column),
                 "{name}: {error}"
             );
         }

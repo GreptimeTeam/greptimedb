@@ -640,7 +640,7 @@ pub fn to_grpc_row_insert_requests(request: &WriteRequest) -> Result<(RowInsertR
 
         // labels
         let kvs = series.labels.iter().filter_map(|label| {
-            if label.name == METRIC_NAME_LABEL {
+            if label.name == METRIC_NAME_LABEL || label.value.is_empty() {
                 None
             } else {
                 Some((label.name.clone(), label.value.clone()))
@@ -1644,6 +1644,37 @@ mod tests {
             ],
             rows
         );
+    }
+
+    #[test]
+    fn test_write_request_to_row_insert_exprs_skips_empty_labels() {
+        let write_request = WriteRequest {
+            timeseries: vec![TimeSeries {
+                labels: vec![
+                    new_label(METRIC_NAME_LABEL.to_string(), "metric1".to_string()),
+                    new_label("empty".to_string(), String::new()),
+                    new_label("job".to_string(), "spark".to_string()),
+                ],
+                samples: vec![Sample {
+                    value: 1.0,
+                    timestamp: 1000,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let mut exprs = to_grpc_row_insert_requests(&write_request)
+            .unwrap()
+            .0
+            .inserts;
+        assert_eq!(1, exprs.len());
+        let rows = exprs.pop().unwrap().rows.unwrap();
+        assert_eq!(
+            column_schemas_with(vec![("job", ColumnDataType::String, SemanticType::Tag)]),
+            rows.schema
+        );
+        assert_eq!(vec![make_row_with_label("spark", 1.0, 1000)], rows.rows);
     }
 
     #[test]

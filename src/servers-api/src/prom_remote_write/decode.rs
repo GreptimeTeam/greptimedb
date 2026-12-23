@@ -888,11 +888,6 @@ mod tests {
                 label("host", ""),
                 label("host", "b"),
             ],
-            vec![
-                label("__name__", "metric"),
-                label("host", ""),
-                label("host", ""),
-            ],
         ] {
             let request = WriteRequest {
                 timeseries: vec![TimeSeries {
@@ -930,8 +925,6 @@ mod tests {
             (greptime_timestamp(), "", false),
             (greptime_value(), "a", true),
             (greptime_timestamp(), "a", true),
-            (greptime_value(), "", true),
-            (greptime_timestamp(), "", true),
         ] {
             let request = WriteRequest {
                 timeseries: vec![TimeSeries {
