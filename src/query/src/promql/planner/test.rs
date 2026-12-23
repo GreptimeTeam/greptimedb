@@ -19484,18 +19484,24 @@ async fn native_composed_binary_admits_a_source_free_frame_operand() {
 ///
 /// `(hist * on(tag_0) floats) * 2` composes because its two selectors carry different field kinds,
 /// and its scalar right side enters the node as the compiled scalar rather than as a second frame:
-/// the pair keeps the vector's labels, reads its one input, and answers a histogram.
+/// the pair keeps the vector's labels, reads its one input, and answers a histogram. `time()`
+/// enters the same broadcast as a per-point scalar, so `* time()` and `/ time()` over a histogram
+/// compose the pair as a histogram broadcast too.
 #[tokio::test]
 async fn native_composed_binary_broadcasts_a_scalar_operand() {
     for (query, scalar_on_the_left, histogram) in [
         ("(hist * on(tag_0) floats) * 2", false, true),
+        ("(hist * on(tag_0) floats) * time()", false, true),
+        ("(hist * on(tag_0) floats) / time()", false, true),
         ("(hist > on(tag_0) floats) / time()", false, false),
         ("2 * (hist * on(tag_0) floats)", true, true),
     ] {
+        take_reported_decline();
         let plan =
             build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
                 .await;
         let display = plan.display_indent().to_string();
+        assert_eq!(None, take_reported_decline(), "{query}: {display}");
         assert!(!display.contains("Join:"), "{query}: {display}");
         let fused = find_fused_series(&plan).unwrap_or_else(|| panic!("{query}: {display}"));
         let NativeExpr::Binary {
@@ -19541,6 +19547,20 @@ async fn native_composed_binary_broadcasts_a_scalar_operand() {
             "{query}: the pair answers the vector's kind: {display}"
         );
     }
+
+    let query = "hist * 2";
+    take_reported_decline();
+    let plan =
+        build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
+            .await;
+    let display = plan.display_indent().to_string();
+    assert_eq!(None, take_reported_decline(), "{query}: {display}");
+    let fused = find_fused_series(&plan).unwrap_or_else(|| panic!("{query}: {display}"));
+    assert_eq!(
+        &native_histogram_value_type().as_arrow_type(),
+        native_value_field(fused, query).data_type(),
+        "{query}: {display}"
+    );
 }
 
 /// A statement whose scalar side is read from data is refused: `scalar(sum(floats))` is a tree over
@@ -19556,38 +19576,6 @@ async fn native_composed_binary_refuses_a_scalar_operand_that_reads_data() {
             native_decline_reason(query, native_mixed_kind_provider().await).await,
             "`{query}`: the scalar side reads data rather than answering one value"
         );
-    }
-}
-
-/// A histogram meets only a constant scalar natively.
-///
-/// Prometheus does define a per-point scale of a histogram, but the dynamic-scalar kernel errors on
-/// a non-float sample rather than scaling it (`#10812`), so the pair is refused with that cause. A
-/// constant still scales a histogram: that is the literal kernel, which answers a histogram.
-#[tokio::test]
-async fn native_composed_binary_declines_a_histogram_over_a_dynamic_scalar() {
-    for query in [
-        "(hist * on(tag_0) floats) / time()",
-        "(hist * on(tag_0) floats) * time()",
-    ] {
-        assert_eq!(
-            "histogram_over_a_dynamic_scalar",
-            native_decline_reason(query, native_mixed_kind_provider().await).await,
-            "`{query}`: the dynamic-scalar kernel does not scale a histogram"
-        );
-    }
-
-    for query in ["(hist * on(tag_0) floats) * 2", "hist * 2"] {
-        take_reported_decline();
-        let plan =
-            build_native_fused_plan_with_provider(query, true, native_mixed_kind_provider().await)
-                .await;
-        let display = plan.display_indent().to_string();
-        assert!(
-            find_fused_series(&plan).is_some(),
-            "`{query}` scales a histogram by a constant: {display}"
-        );
-        assert_eq!(None, take_reported_decline(), "`{query}`: {display}");
     }
 }
 
