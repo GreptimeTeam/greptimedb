@@ -6663,18 +6663,10 @@ pub async fn test_remote_write_v2_histogram_native_arithmetic(store_type: Storag
             (expected_count.to_string(), expected_sum.to_string()),
             "{query}: {body}"
         );
-        // Scalar arithmetic over a histogram drops the metadata labels, and the labels prove that
-        // drop here: the table binds one metric and carries no metadata label among its tags, so
-        // nothing is collected and the statement runs as one fused node. A shape whose drop is not
-        // proved - a rewrite that folds label sets, or a tag such as `__unit__` - keeps the pair a
-        // canonical merge lowers to, a producer that scales each partition's histograms and the
-        // consumer above the router. Either way every node is the fused route, and the scaled counts
-        // and sums asserted above are what proves the payload survived.
-        let fused = observer.take_all(query);
-        assert!(
-            (1..=2).contains(&fused.len()),
-            "{query}: the statement is one node, or the producer and consumer of a boundary: {fused:?}"
-        );
+        // The scalar binary stays on the frontend and its instant selector runs in the region as
+        // an evaluated frame, so the scaled counts and sums above prove the histogram payload
+        // survived the boundary.
+        observer.take_frame_producer(query);
     }
 
     // `2 / h` admits but has no histogram answer: the position is dropped, so the query succeeds
@@ -6692,16 +6684,9 @@ pub async fn test_remote_write_v2_histogram_native_arithmetic(store_type: Storag
         Some(0),
         "`2 / h` should drop the histogram position: {body}"
     );
-    // `2 / h` drops the histogram position and answers nothing, but it is still the same statement
-    // kind on the same drop: the labels prove that drop here, so nothing is collected and the
-    // statement runs as one fused node that scales each partition's histograms, drops them and
-    // answers the empty result. A shape whose drop is not proved keeps the producer/consumer pair a
-    // canonical merge lowers to, which is why either count is the route's own.
-    let fused = observer.take_all("histogram arithmetic: scalar over histogram");
-    assert!(
-        (1..=2).contains(&fused.len()),
-        "`2 / h`: the statement is one node, or the producer and consumer of a boundary: {fused:?}"
-    );
+    // `2 / h` drops the histogram position and answers nothing from the same scalar boundary: the
+    // region evaluates the selector and the frontend drops the frames' histograms.
+    observer.take_frame_producer("histogram arithmetic: scalar over histogram");
 }
 
 /// Executes a public PromQL request and checks the binary node actually used, without assuming how

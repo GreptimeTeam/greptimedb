@@ -22301,6 +22301,34 @@ async fn distributed_native_promql_histogram_count_and_sum_over_two_datanodes() 
         Some(rows)
     }
 
+    /// The histogram payload at each minute, with the metric name both the bare selector and
+    /// `last_over_time` keep.
+    fn expected_histogram_rows(metric: &str) -> Vec<(i64, Vec<String>, f64, f64)> {
+        let mut rows = (0..4_i64)
+            .flat_map(|k| {
+                let step = k as f64;
+                let timestamp = k * 60_000;
+                let name = format!("__name__={metric}");
+                [
+                    (
+                        timestamp,
+                        vec![name.clone(), "job=api".to_string()],
+                        10.0 + step,
+                        1.5 * (step + 1.0),
+                    ),
+                    (
+                        timestamp,
+                        vec![name, "job=web".to_string()],
+                        14.0 * (step + 1.0),
+                        2.5 * (step + 1.0),
+                    ),
+                ]
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by(|left, right| (left.0, &left.1).cmp(&(right.0, &right.1)));
+        rows
+    }
+
     for function in [
         NativeHistogramFunction::Count,
         NativeHistogramFunction::Sum,
@@ -22478,6 +22506,129 @@ async fn distributed_native_promql_histogram_count_and_sum_over_two_datanodes() 
                 assert!(
                     served.iter().all(|(_, requests)| *requests > 0),
                     "{sql}: both datanodes hold and serve one series: {served:?}"
+                );
+            }
+        }
+    }
+
+    // Histogram-valued prefixes publish from the regions when the route proves every series stays
+    // whole, and reassemble raw samples above the regions when time partitioning splits them.
+    for (template, region_node) in [
+        ("{metric}", "Instant:"),
+        ("last_over_time({metric}[5m])", "Window: last_over_time"),
+    ] {
+        for metric in ["hist_probe", "hist_split"] {
+            let expression = template.replace("{metric}", metric);
+            let sql = format!("TQL EVAL (0, 180, '60s') {expression}");
+            let probe = metric == "hist_probe";
+            let output = instance
+                .do_query(&sql, native_query_context(true, 2))
+                .await
+                .remove(0)
+                .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+            let plan = output
+                .meta
+                .plan
+                .clone()
+                .unwrap_or_else(|| panic!("{sql}: no frontend physical plan"));
+            let display = datafusion::physical_plan::displayable(plan.as_ref())
+                .indent(true)
+                .to_string();
+            let nodes = native_plan_nodes(&plan);
+            let shape = native_plan_shape(&plan);
+            let rows = histogram_label_rows(output).await;
+            assert_eq!(
+                rows,
+                expected_histogram_rows(metric),
+                "{sql}: the histogram-valued answer carries the written payload"
+            );
+            assert!(
+                nodes.iter().any(|node| node.name() == "FusedSeriesExec"),
+                "{sql}: the native route must run: {display}"
+            );
+            let regions = if probe { "job" } else { "time" };
+            assert_eq!(
+                shape.regions_per_scan,
+                vec![2],
+                "{sql}: the scan reads both {regions} regions: {display}"
+            );
+            let declared_order = if probe { "contiguous" } else { "interleaved" };
+            let order_reason = if probe {
+                "the tag partition keeps every series whole in one region"
+            } else {
+                "a time partition splits every series across the regions"
+            };
+            assert!(
+                shape
+                    .scan_orderings
+                    .iter()
+                    .all(|ordering| ordering.as_deref() == Some(declared_order)),
+                "{sql}: {order_reason}: {display}"
+            );
+            let scans = nodes
+                .iter()
+                .filter_map(|node| node.downcast_ref::<MergeScanExec>())
+                .collect::<Vec<_>>();
+            assert_eq!(scans.len(), 1, "{sql}: one merge scan: {display}");
+            let scan = scans[0];
+            let declaration = SeriesFrameDeclaration::parse(scan.schema().as_ref())
+                .unwrap_or_else(|error| panic!("{sql}: wire schema: {error}"));
+            let (content, content_reason) = if probe {
+                (
+                    FrameContent::Evaluated,
+                    "the regions evaluate the histogram-valued prefix and ship evaluated frames",
+                )
+            } else {
+                (
+                    FrameContent::Raw,
+                    "a series split across regions keeps the raw reassembly",
+                )
+            };
+            assert_eq!(
+                declaration.content(),
+                content,
+                "{sql}: {content_reason}: {display}"
+            );
+            let remote = format!("{scan:?}");
+            if probe {
+                assert_eq!(
+                    shape.routers, 0,
+                    "{sql}: a per-series histogram prefix gathers nothing: {display}"
+                );
+                assert_eq!(
+                    declaration.labels(),
+                    FrameLabelMode::Explicit,
+                    "{sql}: named series cross the wire: {display}"
+                );
+                assert!(
+                    remote.contains("FusedSeries") && remote.contains(region_node),
+                    "{sql}: the regions run `{region_node}` and ship evaluated frames: {remote}"
+                );
+                assert!(
+                    !remote.contains("RawSeriesSource"),
+                    "{sql}: the frontend reads evaluated frames, not raw samples: {remote}"
+                );
+                assert!(
+                    display.contains("Input: evaluated samples")
+                        && !display.contains("Input: raw samples"),
+                    "{sql}: the frontend reads the shipped evaluated frames: {display}"
+                );
+            } else {
+                assert!(
+                    shape.routers_below_fused >= 1,
+                    "{sql}: the fragments of each series are put back together before the prefix \
+                     reads them: {display}"
+                );
+                assert!(
+                    remote.contains("RawSeriesSource"),
+                    "{sql}: the regions ship raw histogram samples to be assembled: {remote}"
+                );
+                assert!(
+                    display.contains("Input: raw samples")
+                        && display.contains(region_node)
+                        && !display.contains("Input: evaluated samples"),
+                    "{sql}: the frontend evaluates `{region_node}` over the reassembled raw \
+                     samples: {display}"
                 );
             }
         }

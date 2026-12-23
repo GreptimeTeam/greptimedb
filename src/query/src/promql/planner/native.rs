@@ -3983,31 +3983,46 @@ mod tests {
         }
     }
 
-    /// A histogram tree publishes its float prefixes only: a histogram-valued prefix would ship a
-    /// histogram for every grid point it answers.
+    /// A proven histogram tree places every per-series prefix its frames carry: the route keeps
+    /// each series complete in one region, and an evaluated frame carries both float and histogram
+    /// fields. Windows that record annotations stay on the frontend.
     #[test]
-    fn regional_placement_publishes_only_the_float_prefixes_of_a_histogram_tree() {
+    fn regional_placement_publishes_histogram_tree_prefixes_and_keeps_boundaries() {
         use promql::native::segment::{SelectorRoute, regional_placement};
 
         let routes = [SelectorRoute {
             whole_series: true,
             keys_survive_metadata_drop: true,
         }];
-        for (query, placed) in [
+        for (query, at_root) in [
+            ("x", true),
+            ("last_over_time(x[5m])", true),
+            ("first_over_time(x[5m])", true),
             ("histogram_count(x)", true),
             ("histogram_count(x) * 2", true),
             ("count_over_time(x[5m])", true),
-            ("topk(1, count_over_time(x[5m]))", true),
-            ("x", false),
-            ("last_over_time(x[5m])", false),
             ("timestamp(x)", true),
-            ("x * 2", false),
+            ("topk(1, count_over_time(x[5m]))", false),
+            ("histogram_quantile(0.9, x)", false),
             ("topk(1, x)", false),
+            ("x * 2", false),
         ] {
             let tree = compiled_histogram_tree(query);
             let placement =
                 regional_placement(&tree, &routes, FieldKind::Histogram, &[], true).unwrap();
-            assert_eq!(placed, placement.is_some(), "`{query}`: {tree}");
+            let placement =
+                placement.unwrap_or_else(|| panic!("`{query}` has a placeable prefix: {tree}"));
+            assert_eq!(at_root, placement.at_root(), "`{query}`: {tree}");
+        }
+
+        for query in ["rate(x[5m])", "min_over_time(x[5m])", "deriv(x[5m])"] {
+            let tree = compiled_histogram_tree(query);
+            let placement =
+                regional_placement(&tree, &routes, FieldKind::Histogram, &[], true).unwrap();
+            assert!(
+                placement.is_none(),
+                "`{query}` records histogram annotations and stays on the frontend: {tree}"
+            );
         }
     }
 

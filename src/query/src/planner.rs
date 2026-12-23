@@ -2322,8 +2322,7 @@ mod tests {
     /// and the consumer reads its evaluated frame as its one input.
     #[tokio::test]
     async fn test_direct_histogram_on_whole_series_routes_pushes_the_evaluated_frame() {
-        use promql::histogram_eval::NativeHistogramFunction;
-        use promql::native::plan::{InstantValue, MapOp, NativeExpr};
+        use promql::native::plan::NativeExpr;
 
         let options = crate::options::QueryOptions {
             experimental_native_promql: true,
@@ -2333,41 +2332,8 @@ mod tests {
         let query_ctx = native_promql_query_ctx();
         // The rows layout is the one the in-process engine publishes for the same statement.
         let standalone = create_promql_test_engine_with(options, false);
-        // Every other native histogram function pushes the same map over the proven scan.
-        for (query, function) in [
-            ("histogram_sum(hist_metric)", NativeHistogramFunction::Sum),
-            ("histogram_avg(hist_metric)", NativeHistogramFunction::Avg),
-            (
-                "histogram_stddev(hist_metric)",
-                NativeHistogramFunction::StdDev,
-            ),
-            (
-                "histogram_stdvar(hist_metric)",
-                NativeHistogramFunction::StdVar,
-            ),
-        ] {
-            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
-            let display = plan.display_indent().to_string();
-            let fused = fused_series_nodes(&plan);
-            assert_eq!(2, fused.len(), "{query}: {display}");
-            let producer = fused
-                .iter()
-                .find(|node| {
-                    node.format() == promql::extension_plan::FusedOutputFormat::SeriesFrame
-                })
-                .unwrap_or_else(|| panic!("{query}: the regional producer: {display}"));
-            assert!(
-                matches!(
-                    &producer.tree().root().expr,
-                    NativeExpr::Map { op, .. }
-                        if matches!(op.ops.as_ref(), [MapOp::Histogram(actual)] if *actual == function)
-                ),
-                "{query}: the producer runs the histogram map: {display}"
-            );
-        }
-
-        // One representative query checks the bindings, the producer's raw input, and the rows
-        // layout the in-process engine publishes.
+        // One representative query checks the bindings and the rows layout the in-process
+        // engine publishes.
         let query = "histogram_count(hist_metric)";
         let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
         let display = plan.display_indent().to_string();
@@ -2410,29 +2376,6 @@ mod tests {
             consumer.binding().metric_name.is_none(),
             "{query}: the consumer does not reinject the metric name: {display}"
         );
-        assert!(
-            matches!(
-                &producer.tree().root().expr,
-                NativeExpr::Map { input, op }
-                    if matches!(
-                        op.ops.as_ref(),
-                        [MapOp::Histogram(actual)] if *actual == NativeHistogramFunction::Count
-                    ) && matches!(
-                        &input.expr,
-                        NativeExpr::Instant { input, op }
-                            if op.value == InstantValue::Sample
-                                && matches!(
-                                    &input.expr,
-                                    NativeExpr::Input(bound) if bound.source_index == 0
-                                )
-                    )
-            ),
-            "{query}: the producer runs the histogram map over its raw input: {display}"
-        );
-        assert!(
-            matches!(producer.children(), [LogicalPlan::TableScan(_)]),
-            "{query}: the producer reads the bare scan: {display}"
-        );
         let value = plan
             .schema()
             .field_with_name(None, query)
@@ -2446,7 +2389,9 @@ mod tests {
             "{query}: the frontend consumer preserves the statement's rows layout"
         );
 
-        // A root subquery unwraps to the same map shape, but only a statement-level map pushes.
+        // A root subquery compiles its inner histogram map on the subquery's grid. The
+        // whole-series routes prove every series stays in one region, so the regions evaluate
+        // the map and the frontend publishes the rows from its evaluated frame.
         let subquery = QueryLanguageParser::parse_promql(
             &PromQuery {
                 query: "histogram_count(hist_metric)[5m:1m]".to_string(),
@@ -2465,12 +2410,50 @@ mod tests {
             .await
             .unwrap();
         let display = plan.display_indent().to_string();
-        assert!(display.contains("RawSeriesSource"), "{display}");
-        assert_eq!(1, fused_series_nodes(&plan).len(), "{display}");
+        assert!(!display.contains("RawSeriesSource"), "{display}");
+        let fused = fused_series_nodes(&plan);
+        assert_eq!(2, fused.len(), "{display}");
+        let rows = fused
+            .iter()
+            .find(|node| node.format() == promql::extension_plan::FusedOutputFormat::PlainRows)
+            .unwrap_or_else(|| panic!("the rows consumer: {display}"));
+        assert!(
+            matches!(rows.tree().root().expr, NativeExpr::Input(_)),
+            "{display}"
+        );
+        let [producer_plan] = rows.children() else {
+            panic!("the rows consumer reads the producer frame: {display}");
+        };
+        let producer = fused_node(producer_plan).expect("the rows consumer reads its producer");
+        assert_eq!(
+            promql::extension_plan::FusedOutputFormat::SeriesFrame,
+            producer.format(),
+            "{display}"
+        );
+        assert_eq!(
+            Some("hist_metric"),
+            producer.binding().metric_name.as_deref(),
+            "{display}"
+        );
+        let grid = producer.binding().grid.spec();
+        assert_eq!(
+            (-240_000, 60_000, 5),
+            (grid.start_ms, grid.step_ms, grid.len),
+            "the producer evaluates the inner map on the subquery's 5m/1m grid: {display}"
+        );
+        let expression = promql_parser::parser::parse("histogram_count(hist_metric)[5m:1m]")
+            .unwrap()
+            .to_string();
+        let value = plan
+            .schema()
+            .field_with_name(None, &expression)
+            .unwrap_or_else(|error| panic!("no value column: {error}: {display}"));
+        assert_eq!(&DataType::Float64, value.data_type(), "{display}");
     }
 
-    /// The unified regional placement pushes a proven native-histogram instant or map prefix and
-    /// keeps global consumers, annotated windows, binaries and subquery grids above it.
+    /// The unified regional placement pushes a proven per-series prefix of a histogram statement,
+    /// including histogram-valued frames. Annotated windows, binaries with a histogram operand,
+    /// histogram rankings and whole-vector consumers stay on the frontend above the frames.
     #[tokio::test]
     async fn test_native_histogram_consumers_keep_their_prefix_and_boundaries() {
         let options = crate::options::QueryOptions {
@@ -2487,6 +2470,12 @@ mod tests {
                 "Instant:",
                 Some("Vector: histogram_quantile 0.9"),
             ),
+            ("hist_metric", "Instant:", None),
+            (
+                "topk(1, hist_metric)",
+                "Instant:",
+                Some("Vector: topk 1 by []"),
+            ),
             (
                 "quantile(0.5, histogram_count(hist_metric))",
                 "Map: histogram_count",
@@ -2495,11 +2484,6 @@ mod tests {
             (
                 "topk(1, histogram_count(hist_metric))",
                 "Map: histogram_count",
-                Some("Vector: topk 1 by []"),
-            ),
-            (
-                "topk(1, hist_metric)",
-                "Instant:",
                 Some("Vector: topk 1 by []"),
             ),
             (
@@ -2565,6 +2549,27 @@ mod tests {
             }
         }
 
+        // A histogram-valued ranking is not a regional candidate: the frontend keeps the ranking
+        // over the histogram frame the region publishes.
+        let query = "topk(1, hist_metric)";
+        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+        let display = plan.display_indent().to_string();
+        assert!(
+            topk_candidates(&plan).is_empty(),
+            "{query}: a histogram ranking is not a regional candidate: {display}"
+        );
+        let producer = fused_series_nodes(&plan)
+            .into_iter()
+            .find(|node| {
+                node.format() == promql::extension_plan::FusedOutputFormat::SeriesFrame
+                    && matches!(node.children(), [LogicalPlan::TableScan(_)])
+            })
+            .unwrap_or_else(|| panic!("{query}: the histogram prefix producer: {display}"));
+        assert!(
+            !producer.tree().to_string().contains("Vector: topk"),
+            "{query}: the ranking stays on the frontend: {display}"
+        );
+
         // An annotated histogram window stays on the frontend, and a consumer above it reads the
         // raw source instead of evaluating the window in the regions.
         for (query, window) in [
@@ -2581,8 +2586,16 @@ mod tests {
             let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
             let display = plan.display_indent().to_string();
             assert!(display.contains("RawSeriesSource"), "{query}: {display}");
+            let fused = fused_series_nodes(&plan);
             assert!(
-                fused_series_nodes(&plan)
+                !fused.iter().any(|node| {
+                    node.format() == promql::extension_plan::FusedOutputFormat::SeriesFrame
+                        && matches!(node.children(), [LogicalPlan::TableScan(_)])
+                }),
+                "{query}: an annotated histogram window publishes no bare-scan frame: {display}"
+            );
+            assert!(
+                fused
                     .iter()
                     .any(|node| node.tree().to_string().contains(window)),
                 "{query}: the frontend owns `{window}`: {display}"
