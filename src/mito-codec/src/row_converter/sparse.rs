@@ -440,12 +440,12 @@ impl SparsePrimaryKeyCodec {
         row: impl Iterator<Item = (ColumnId, &'a [u8])>,
         buffer: &mut Vec<u8>,
         max_end: usize,
-    ) {
+    ) -> bool {
         for (tag_column_id, tag_value) in row {
             let value_len = tag_value.len();
             let encoded_len = encoded_label_len(value_len);
             if encoded_len > max_end.saturating_sub(buffer.len()) {
-                break;
+                return false;
             }
             buffer.reserve(encoded_len);
             buffer.put_u32(tag_column_id);
@@ -474,6 +474,7 @@ impl SparsePrimaryKeyCodec {
                 buffer.put_u8(remainder as u8);
             }
         }
+        true
     }
 
     /// Encodes the given bytes into a [`SparseValues`].
@@ -485,20 +486,20 @@ impl SparsePrimaryKeyCodec {
     /// Appends the reserved `(table_id, tsid)` prefix followed by ordered non-null raw tag values.
     ///
     /// Callers must pass non-null tags in the destination primary-key layout order.
+    /// Returns `false` if the key size limit omitted any tags.
     pub fn encode_raw<'a, I>(
         &self,
         table_id: u32,
         tsid: u64,
         ordered_tags: I,
         buffer: &mut Vec<u8>,
-    ) -> Result<()>
+    ) -> Result<bool>
     where
         I: IntoIterator<Item = (ColumnId, &'a [u8])>,
     {
         let max_end = buffer.len().saturating_add(MAX_SPARSE_KEY_BYTES);
         self.encode_internal(table_id, tsid, buffer)?;
-        self.encode_raw_tags(ordered_tags.into_iter(), buffer, max_end);
-        Ok(())
+        Ok(self.encode_raw_tags(ordered_tags.into_iter(), buffer, max_end))
     }
 
     /// Decodes the reserved `(table_id, tsid)` prefix from a sparse primary key.
