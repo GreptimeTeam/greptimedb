@@ -1868,10 +1868,7 @@ async fn overlaps_selected_sample_reads(#[case] ipc_pages: bool) {
         }))
         .build()
         .unwrap();
-    let reader = format
-        .reader(store.clone().layer(layer), handle)
-        .await
-        .unwrap();
+    let reader = format.reader(store.layer(layer), handle).await.unwrap();
     let stream = reader.read(request).unwrap();
     let batches = tokio::time::timeout(Duration::from_secs(5), stream.try_collect::<Vec<_>>())
         .await
@@ -3217,34 +3214,56 @@ async fn projected_prefetch_merges_across_values_only_for_full_scans() {
 }
 
 #[tokio::test]
-async fn blocks_cut_by_the_window_share_reads_unless_it_can_miss_their_samples() {
+async fn blocks_cut_by_the_window_share_reads_unless_it_may_miss_their_samples() {
     let store = store();
     let m = metadata();
     let format = ColumnarSamplesFormat::default();
     let regular = (0..100)
         .flat_map(|id| (0..20).map(move |i| (1, id, i * 10, 1, 1, Some(id))))
         .collect::<Vec<_>>();
-    // The window falls in the gap between the two samples of each series.
-    let sparse = (0..100)
-        .flat_map(|id| [0, 190].map(|ts| (1, id, ts, 1, 1, Some(id))))
-        .collect::<Vec<_>>();
-    let mut window = full_request();
-    window.start = Some(50);
-    window.end = Some(100);
-    for (input, max_reads, max_bytes) in [(regular, 4, u64::MAX), (sparse, 4, 8192)] {
+    // Each series has dense samples, a long gap and a last sample. The values compress poorly,
+    // so they keep the timestamps of adjacent blocks too far apart to share a read.
+    let gapped = |in_gap: Option<i64>| {
+        (0..20)
+            .flat_map(|id| {
+                (0..1000).chain(in_gap).chain([1_000_000]).map(move |ts| {
+                    let noise =
+                        (id * 1_000_003 + ts as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    (1, id, ts, 1, 1, Some(1.0f64.to_bits() | noise >> 12))
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let value_bytes = 20 * 1000 * 8;
+    for (input, start, end, max_reads, max_bytes) in [
+        (regular, 50, 100, 4, u64::MAX),
+        (gapped(None), 500_000, 500_100, usize::MAX, value_bytes / 4),
+        (
+            gapped(Some(500_050)),
+            500_000,
+            500_100,
+            usize::MAX,
+            u64::MAX,
+        ),
+        // Reaches the last sample, so no block needs a second read.
+        (gapped(None), 999_999, 1_000_100, 24, u64::MAX),
+    ] {
         let handle = build(&format, &store, m.clone(), &[batch(&m, &input, true)]).await;
         let (recorded, reads, _) = record_sample_io(store.clone());
         let reader = format.reader(recorded, handle).await.unwrap();
         reads.clear();
+        let mut window = full_request();
+        window.start = Some(start);
+        window.end = Some(end);
         let output = reader
-            .read(window.clone())
+            .read(window)
             .unwrap()
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
         let expected = input
             .iter()
-            .filter(|row| (50..100).contains(&row.2))
+            .filter(|row| (start..end).contains(&row.2))
             .cloned()
             .collect::<Vec<_>>();
         assert_eq!(expected, collect_rows(&output));
