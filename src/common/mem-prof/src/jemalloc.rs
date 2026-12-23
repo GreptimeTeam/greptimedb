@@ -26,6 +26,7 @@ use error::{
 use jemalloc_pprof_mappings::MAPPINGS;
 use jemalloc_pprof_utils::{FlamegraphOptions, StackProfile, parse_jeheap};
 use snafu::{ResultExt, ensure};
+use tikv_jemalloc_ctl::{background_thread, opt};
 use tokio::io::AsyncReadExt;
 
 use crate::error::{FlamegraphSnafu, ParseJeHeapSnafu, Result};
@@ -34,7 +35,6 @@ const PROF_DUMP: &[u8] = b"prof.dump\0";
 const OPT_PROF: &[u8] = b"opt.prof\0";
 const PROF_ACTIVE: &[u8] = b"prof.active\0";
 const PROF_GDUMP: &[u8] = b"prof.gdump\0";
-const OPT_BACKGROUND_THREAD: &[u8] = b"opt.background_thread\0";
 
 pub async fn dump_profile() -> Result<Vec<u8>> {
     ensure!(is_prof_enabled()?, ProfilingNotEnabledSnafu);
@@ -112,16 +112,17 @@ pub fn enable_background_threads() -> Result<bool> {
     }
 
     let configured = std::env::var("MALLOC_CONF").is_ok_and(|conf| sets_background_thread(&conf));
-    if configured {
-        // safety: OPT_BACKGROUND_THREAD, if present, is a boolean value.
-        let enabled = unsafe { tikv_jemalloc_ctl::raw::read::<bool>(OPT_BACKGROUND_THREAD) }
-            .context(ReadOptBackgroundThreadSnafu)?;
-        if !enabled {
-            return Ok(false);
-        }
+    if configured && !opt::background_thread::read().context(ReadOptBackgroundThreadSnafu)? {
+        return Ok(false);
     }
 
-    tikv_jemalloc_ctl::background_thread::write(true).context(EnableBackgroundThreadsSnafu)?;
+    let enabled = background_thread::write(true);
+    if enabled.is_err() {
+        // jemalloc keeps the flag set when it fails to create the thread, and application
+        // threads leave decay purging to background threads while the flag is set.
+        let _ = background_thread::write(false);
+    }
+    enabled.context(EnableBackgroundThreadsSnafu)?;
     Ok(true)
 }
 

@@ -42,7 +42,7 @@ lazy_static! {
     .unwrap();
     pub static ref SYS_JEMALLOC_RESIDEN: IntGauge = register_int_gauge!(
         "sys_jemalloc_resident",
-        "Total number of bytes in physically resident data pages mapped by the allocator."
+        "Maximum number of bytes in physically resident data pages mapped by the allocator. An upper bound: untouched demand-zeroed pages are counted."
     )
     .unwrap();
     pub static ref SYS_JEMALLOC_MAPPED: IntGauge = register_int_gauge!(
