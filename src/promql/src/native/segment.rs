@@ -967,7 +967,7 @@ pub fn discovered_raw_sources(plan: &LogicalPlan) -> Option<Vec<DiscoveredRawSou
             tags: source.tags().to_vec(),
         });
     }
-    (!scans.is_empty()).then_some(scans)
+    Some(scans)
 }
 
 fn find_input_node(node: &NativeNode, source_index: usize) -> Option<&BoundInput> {
