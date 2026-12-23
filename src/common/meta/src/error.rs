@@ -854,14 +854,6 @@ pub enum Error {
     },
 
     #[cfg(feature = "pg_kvbackend")]
-    #[snafu(display("Failed to get Postgres connection from pool: {}", reason))]
-    GetPostgresConnection {
-        reason: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[cfg(feature = "pg_kvbackend")]
     #[snafu(display("Failed to get Postgres client"))]
     GetPostgresClient {
         #[snafu(source)]
@@ -1510,7 +1502,6 @@ impl ErrorExt for Error {
             #[cfg(feature = "pg_kvbackend")]
             PostgresExecution { .. }
             | CreatePostgresPool { .. }
-            | GetPostgresConnection { .. }
             | GetPostgresClient { .. }
             | PostgresTransaction { .. }
             | PostgresTlsConfig { .. } => StatusCode::Internal,
