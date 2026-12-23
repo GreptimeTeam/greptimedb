@@ -1177,7 +1177,7 @@ mod tests {
         region
             .manifest_ctx
             .update_manifest_for_edit(
-                LeaderState::NORMAL.with_operation(RegionOperation::Edit),
+                LeaderState::EDITING,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit::default())),
             )
             .await
