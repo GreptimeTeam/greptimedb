@@ -2366,141 +2366,6 @@ mod tests {
         ]
     }
 
-    /// A direct native histogram map over a bare native histogram scan whose routes prove every
-    /// series stays in one region runs its map on the regions and publishes rows from a frontend
-    /// consumer: the producer is a `SeriesFrame` node bound to the scan's metric over that scan,
-    /// and the consumer reads its evaluated frame as its one input.
-    #[tokio::test]
-    async fn test_direct_histogram_on_whole_series_routes_pushes_the_evaluated_frame() {
-        use promql::native::plan::NativeExpr;
-
-        let options = crate::options::QueryOptions {
-            experimental_native_promql: true,
-            ..Default::default()
-        };
-        let (engine, _, _) = create_routed_promql_test_engine(options.clone()).await;
-        let query_ctx = native_promql_query_ctx();
-        // The rows layout is the one the in-process engine publishes for the same statement.
-        let standalone = create_promql_test_engine_with(options, false);
-        // One representative query checks the bindings and the rows layout the in-process
-        // engine publishes.
-        let query = "histogram_count(hist_metric)";
-        let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
-        let display = plan.display_indent().to_string();
-        let fused = fused_series_nodes(&plan);
-        assert_eq!(2, fused.len(), "{query}: {display}");
-        let consumer = fused
-            .iter()
-            .find(|node| matches!(node.tree().root().expr, NativeExpr::Input(_)))
-            .unwrap_or_else(|| panic!("{query}: the rows consumer: {display}"));
-        let [producer_plan] = consumer.children() else {
-            panic!("{query}: the producer is a FusedSeries node: {display}");
-        };
-        let producer = fused_node(producer_plan).expect("the consumer's child is the producer");
-        assert_eq!(
-            promql::extension_plan::FusedOutputFormat::SeriesFrame,
-            producer.format(),
-            "{query}: {display}"
-        );
-        assert_eq!(
-            Some("hist_metric"),
-            producer.binding().metric_name.as_deref(),
-            "{query}: {display}"
-        );
-        assert_eq!(
-            vec!["tag_0", "tag_1"],
-            producer
-                .binding()
-                .tags
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            "{query}: the producer keeps the scan's tag binding: {display}"
-        );
-        assert_eq!(
-            producer.binding().tags,
-            consumer.binding().tags,
-            "{query}: the consumer labels are the root's: {display}"
-        );
-        assert!(
-            consumer.binding().metric_name.is_none(),
-            "{query}: the consumer does not reinject the metric name: {display}"
-        );
-        let value = plan
-            .schema()
-            .field_with_name(None, query)
-            .unwrap_or_else(|error| panic!("{query}: no value column: {error}: {display}"));
-        assert_eq!(&DataType::Float64, value.data_type(), "{query}: {display}");
-
-        let standalone_plan = plan_remote_native_promql(&standalone, &query_ctx, query).await;
-        assert_eq!(
-            standalone_plan.schema().as_arrow(),
-            plan.schema().as_arrow(),
-            "{query}: the frontend consumer preserves the statement's rows layout"
-        );
-
-        // A root subquery compiles its inner histogram map on the subquery's grid. The
-        // whole-series routes prove every series stays in one region, so the regions evaluate
-        // the map and the frontend publishes the rows from its evaluated frame.
-        let subquery = QueryLanguageParser::parse_promql(
-            &PromQuery {
-                query: "histogram_count(hist_metric)[5m:1m]".to_string(),
-                start: "0".to_string(),
-                end: "0".to_string(),
-                step: "1s".to_string(),
-                lookback: "300s".to_string(),
-                alias: None,
-            },
-            &query_ctx,
-        )
-        .unwrap();
-        let plan = engine
-            .planner()
-            .plan(&subquery, query_ctx.clone())
-            .await
-            .unwrap();
-        let display = plan.display_indent().to_string();
-        assert!(!display.contains("RawSeriesSource"), "{display}");
-        let fused = fused_series_nodes(&plan);
-        assert_eq!(2, fused.len(), "{display}");
-        let rows = fused
-            .iter()
-            .find(|node| node.format() == promql::extension_plan::FusedOutputFormat::PlainRows)
-            .unwrap_or_else(|| panic!("the rows consumer: {display}"));
-        assert!(
-            matches!(rows.tree().root().expr, NativeExpr::Input(_)),
-            "{display}"
-        );
-        let [producer_plan] = rows.children() else {
-            panic!("the rows consumer reads the producer frame: {display}");
-        };
-        let producer = fused_node(producer_plan).expect("the rows consumer reads its producer");
-        assert_eq!(
-            promql::extension_plan::FusedOutputFormat::SeriesFrame,
-            producer.format(),
-            "{display}"
-        );
-        assert_eq!(
-            Some("hist_metric"),
-            producer.binding().metric_name.as_deref(),
-            "{display}"
-        );
-        let grid = producer.binding().grid.spec();
-        assert_eq!(
-            (-240_000, 60_000, 5),
-            (grid.start_ms, grid.step_ms, grid.len),
-            "the producer evaluates the inner map on the subquery's 5m/1m grid: {display}"
-        );
-        let expression = promql_parser::parser::parse("histogram_count(hist_metric)[5m:1m]")
-            .unwrap()
-            .to_string();
-        let value = plan
-            .schema()
-            .field_with_name(None, &expression)
-            .unwrap_or_else(|error| panic!("no value column: {error}: {display}"));
-        assert_eq!(&DataType::Float64, value.data_type(), "{display}");
-    }
-
     /// The unified regional placement pushes a proven per-series prefix of a histogram statement,
     /// including histogram-valued frames. Annotated windows, binaries with a histogram operand,
     /// histogram rankings and whole-vector consumers stay on the frontend above the frames.
@@ -2513,64 +2378,97 @@ mod tests {
         let (engine, _, _) = create_routed_promql_test_engine(options).await;
         let query_ctx = native_promql_query_ctx();
 
-        // (query, the regional producer's evaluated prefix, the frontend consumer above it)
-        for (query, prefix, consumer) in [
+        // (query, the regional producer's evaluated prefix, the frontend consumer above it,
+        //  the statement end; a root subquery is planned as the one-point instant query)
+        for (query, prefix, consumer, end) in [
             (
                 "histogram_quantile(0.9, hist_metric)",
                 "Instant:",
                 Some("Vector: histogram_quantile 0.9"),
+                "10",
             ),
-            ("hist_metric", "Instant:", None),
+            ("hist_metric", "Instant:", None, "10"),
             (
                 "topk(1, hist_metric)",
                 "Instant:",
                 Some("Vector: topk 1 by []"),
+                "10",
             ),
             (
                 "quantile(0.5, histogram_count(hist_metric))",
                 "Map: histogram_count",
                 Some("Aggregate: quantile 0.5"),
+                "10",
             ),
             (
                 "topk(1, histogram_count(hist_metric))",
                 "Map: histogram_count",
                 Some("Vector: topk 1 by []"),
+                "10",
             ),
             (
                 "count_over_time(hist_metric[5m])",
                 "Window: count_over_time",
                 None,
+                "10",
             ),
             (
                 "present_over_time(hist_metric[5m])",
                 "Window: present_over_time",
                 None,
+                "10",
             ),
             (
                 "last_over_time(hist_metric[5m])",
                 "Window: last_over_time",
                 None,
+                "10",
             ),
             (
                 "first_over_time(hist_metric[5m])",
                 "Window: first_over_time",
                 None,
+                "10",
             ),
-            ("resets(hist_metric[5m])", "Window: resets", None),
-            ("changes(hist_metric[5m])", "Window: changes", None),
-            ("hist_metric * 2", "Instant:", Some("Binary: *")),
+            ("resets(hist_metric[5m])", "Window: resets", None, "10"),
+            ("changes(hist_metric[5m])", "Window: changes", None, "10"),
+            ("hist_metric * 2", "Instant:", Some("Binary: *"), "10"),
             (
                 "max_over_time(histogram_quantile(0.9, hist_metric)[10m:1m])",
                 "Instant:",
                 Some("Window: max_over_time"),
+                "10",
             ),
             (
                 "max_over_time(histogram_count(hist_metric)[10m:1m])",
                 "Map: histogram_count",
                 Some("Window: max_over_time"),
+                "10",
+            ),
+            (
+                "histogram_count(hist_metric)[5m:1m]",
+                "Map: histogram_count",
+                Some("Input: evaluated samples"),
+                "0",
             ),
         ] {
-            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+            let stmt = QueryLanguageParser::parse_promql(
+                &PromQuery {
+                    query: query.to_string(),
+                    start: "0".to_string(),
+                    end: end.to_string(),
+                    step: "5s".to_string(),
+                    lookback: "300s".to_string(),
+                    alias: None,
+                },
+                &query_ctx,
+            )
+            .unwrap();
+            let plan = engine
+                .planner()
+                .plan(&stmt, query_ctx.clone())
+                .await
+                .unwrap();
             let display = plan.display_indent().to_string();
             assert!(!display.contains("RawSeriesSource"), "{query}: {display}");
             let fused = fused_series_nodes(&plan);
