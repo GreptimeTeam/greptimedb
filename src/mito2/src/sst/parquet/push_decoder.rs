@@ -39,6 +39,8 @@ use snafu::{IntoError, OptionExt, ResultExt, ensure};
 
 use crate::cache::CacheStrategy;
 use crate::cache::file_cache::{FileType, IndexKey};
+#[cfg(feature = "enterprise")]
+use crate::cache::remote_cache::{RemoteReadTarget, read_data_ranges};
 use crate::error::{
     Error, LoadParquetPageSnafu, OpenDalSnafu, ReadParquetSnafu, Result, UnexpectedSnafu,
 };
@@ -70,6 +72,9 @@ pub struct SstParquetRangeFetcher {
     memory_tracker: Option<QueryMemoryTracker>,
     /// Bytes of the decoder's first fetch, read ahead of it.
     prefetched: Option<PrefetchedRanges>,
+    /// Object this file occupies in the shared cache, when reads may use it.
+    #[cfg(feature = "enterprise")]
+    remote: Option<RemoteReadTarget>,
 }
 
 impl SstParquetRangeFetcher {
@@ -91,7 +96,16 @@ impl SstParquetRangeFetcher {
             fetch_metrics,
             memory_tracker: None,
             prefetched: None,
+            #[cfg(feature = "enterprise")]
+            remote: None,
         }
+    }
+
+    /// Reads data ranges from the shared cache before the object store.
+    #[cfg(feature = "enterprise")]
+    pub(crate) fn with_remote_read(mut self, remote: Option<RemoteReadTarget>) -> Self {
+        self.remote = remote;
+        self
     }
 
     /// Serves the decoder's first fetch from `prefetched` when it covers the same ranges.
@@ -428,6 +442,45 @@ impl ParquetRangeReader<'_> {
             }
             return Ok(data);
         }
+
+        // Pass only misses to OpenDAL, but keep the usual merge gap to save
+        // requests. A merged read can span a cache hit between two misses;
+        // count those bytes below and keep the cached result for that slot.
+        #[cfg(feature = "enterprise")]
+        if let Some(target) = fetcher.remote.as_ref() {
+            let mut shared = read_data_ranges(&target.cache, &target.object, ranges).await;
+            let missing = ranges
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| shared[*index].is_none())
+                .map(|(_, range)| range.clone())
+                .collect::<Vec<_>>();
+            if !missing.is_empty() {
+                let _timer = READ_STAGE_ELAPSED
+                    .with_label_values(&["cache_miss_read"])
+                    .start_timer();
+                let start = self.remote.as_ref().map(|_| Instant::now());
+                let data =
+                    fetch_byte_ranges(&fetcher.file_path, fetcher.object_store.clone(), &missing)
+                        .await
+                        .context(OpenDalSnafu)?;
+                if let (Some(metrics), Some(start)) = (&self.remote, start) {
+                    // Report the merged fetch size, like an uncached read does.
+                    let merged = compute_total_range_size(&missing).1;
+                    metrics.lock().unwrap().record(missing.len(), merged, start);
+                }
+                let mut fetched = data.into_iter();
+                for slot in shared.iter_mut() {
+                    if slot.is_none() {
+                        *slot = fetched.next();
+                    }
+                }
+            }
+            return Ok(shared.into_iter().map(Option::unwrap_or_default).collect());
+        }
+
+        // No shared cache: keep the direct read, including its byte accounting
+        // for the read ranges.
         let _timer = READ_STAGE_ELAPSED
             .with_label_values(&["cache_miss_read"])
             .start_timer();
@@ -763,6 +816,135 @@ mod tests {
         assert_eq!(
             fetcher.fetch_bytes_with_cache(&[0..3, 3..6]).await.unwrap(),
             vec![Bytes::from_static(b"rem"), Bytes::from_static(b"ote")]
+        );
+    }
+
+    #[cfg(feature = "enterprise")]
+    #[rstest::rstest]
+    #[case::cached_prefix(0..8, 1, 8..12)]
+    #[case::cached_middle(4..8, 2, 0..12)]
+    #[tokio::test]
+    async fn test_shared_cache_misses_account_for_merged_store_reads(
+        #[case] cached: Range<u64>,
+        #[case] misses: usize,
+        #[case] store_read: Range<u64>,
+    ) {
+        use object_store::layers::mock;
+        use object_store::services::Memory;
+        use store_api::storage::{FileId, RegionId};
+
+        use crate::cache::remote_cache::{ObjectKind, RemoteObjectInfo};
+        use crate::cache::test_util::InMemoryRemoteCache;
+
+        /// Offset and size of one storage request.
+        type RequestedRange = (u64, Option<u64>);
+
+        /// Records the byte ranges the reader asks the store for.
+        struct RangeRecorder {
+            inner: mock::oio::Reader,
+            ranges: Arc<Mutex<Vec<RequestedRange>>>,
+        }
+
+        impl mock::oio::Read for RangeRecorder {
+            async fn open(
+                &self,
+                range: mock::BytesRange,
+            ) -> object_store::Result<(mock::RpRead, Box<dyn mock::oio::ReadStreamDyn>)>
+            {
+                self.ranges
+                    .lock()
+                    .unwrap()
+                    .push((range.offset(), range.size()));
+                self.inner.open(range).await
+            }
+
+            async fn read(
+                &self,
+                range: mock::BytesRange,
+            ) -> object_store::Result<(mock::RpRead, object_store::Buffer)> {
+                self.ranges
+                    .lock()
+                    .unwrap()
+                    .push((range.offset(), range.size()));
+                self.inner.read(range).await
+            }
+        }
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let layer = mock::MockLayerBuilder::default()
+            .reader_factory(Arc::new({
+                let recorded = recorded.clone();
+                move |_, _, inner| {
+                    Box::new(RangeRecorder {
+                        inner,
+                        ranges: recorded.clone(),
+                    })
+                }
+            }))
+            .build()
+            .unwrap();
+        let store = ObjectStore::new(Memory::default()).unwrap().layer(layer);
+        let contents = b"abcdefghijkl";
+        store
+            .write("remote.parquet", contents.as_slice())
+            .await
+            .unwrap();
+        let region_id = RegionId::new(1, 1);
+        let id = RegionFileId::new(region_id, FileId::random());
+
+        let cache = Arc::new(InMemoryRemoteCache::default());
+        cache.limit_reads_to(cached);
+        let object = RemoteObjectInfo {
+            storage_name: None,
+            path: "remote.parquet".to_string(),
+            file_size: contents.len() as u64,
+            physical_region_id: region_id,
+            time_window_start: 0,
+            logical_region_id: Some(region_id),
+            object_kind: ObjectKind::Parquet,
+        };
+        // Distinguish the hit from the same bytes reread as part of a merged request.
+        cache.insert(&object, Bytes::from_static(b"abcdEFGHijkl"));
+        let metrics = ParquetFetchMetrics::default();
+        let fetcher = SstParquetRangeFetcher::new(
+            id,
+            "remote.parquet".into(),
+            store.clone(),
+            CacheStrategy::Disabled,
+            Some(metrics.clone()),
+        )
+        .with_remote_read(Some(RemoteReadTarget { cache, object }));
+
+        assert_eq!(
+            fetcher
+                .fetch_bytes_with_cache(&[0..4, 4..8, 8..12])
+                .await
+                .unwrap(),
+            vec![
+                Bytes::from_static(b"abcd"),
+                Bytes::from_static(b"EFGH"),
+                Bytes::from_static(b"ijkl"),
+            ]
+        );
+        let bytes = store_read.end - store_read.start;
+        assert_eq!(
+            recorded.lock().unwrap().as_slice(),
+            &[(store_read.start, Some(bytes))]
+        );
+        {
+            let data = metrics.data.lock().unwrap();
+            assert_eq!(data.pages_to_fetch_store, misses);
+            assert_eq!(data.page_size_to_fetch_store, bytes);
+        }
+
+        // With the object gone, a request the cache can answer still succeeds.
+        store.delete("remote.parquet").await.unwrap();
+        assert_eq!(
+            fetcher
+                .fetch_bytes_with_cache(std::slice::from_ref(&(4..8)))
+                .await
+                .unwrap(),
+            vec![Bytes::from_static(b"EFGH")]
         );
     }
 

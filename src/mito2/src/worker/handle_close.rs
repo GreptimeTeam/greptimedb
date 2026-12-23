@@ -152,10 +152,15 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.series_index_task_state.forget_wake(region_id);
         self.granted_leases.remove(region_id);
         self.deferred_lease_work.remove(&region_id);
-        region.deactivate_region_manifest_size_metric();
+        region.deactivate_region_metrics();
         self.cancel_tail_replay(region_id);
         self.fail_region_stalled_requests_as_not_found(&region_id);
         self.reject_region_requests_as_not_found(region_id);
+        // A later instance of this region reads the same directories, so its flush path must
+        // not inherit windows that the previous instance filled.
+        if let Some(cache) = &self.series_index_cache {
+            cache.invalidate_owner(crate::series_index::cache::region_owner(region_id));
+        }
         // Clean flush status.
         self.flush_scheduler.on_region_closed(region_id);
         // Clean compaction status.

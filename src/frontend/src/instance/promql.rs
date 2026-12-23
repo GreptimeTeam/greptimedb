@@ -39,6 +39,7 @@ use servers_api::prometheus_handler::{
     is_promql_schema_matcher, metric_name_matches,
 };
 use session::context::QueryContextRef;
+use session::hints::{PROMETHEUS_METADATA_LABEL_QUERY, PROMETHEUS_METADATA_LABEL_QUERY_VALUE};
 use snafu::{OptionExt, ResultExt};
 use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
 use store_api::storage::TableId;
@@ -69,6 +70,20 @@ pub(super) fn remove_output_sort(plan: LogicalPlan) -> LogicalPlan {
         }
         plan => plan,
     }
+}
+
+/// Returns the execution context for one native Prometheus metadata scan.
+///
+/// Every native metadata scan carries the private marker, including zero-tag
+/// existence and `__name__`-filtered scans; the caller's context stays
+/// unmarked.
+fn metadata_label_query_context(ctx: &QueryContextRef) -> QueryContextRef {
+    let mut execution_ctx = ctx.fork();
+    execution_ctx.set_extension(
+        PROMETHEUS_METADATA_LABEL_QUERY,
+        PROMETHEUS_METADATA_LABEL_QUERY_VALUE,
+    );
+    Arc::new(execution_ctx)
 }
 
 impl Instance {
@@ -683,12 +698,14 @@ impl Instance {
         end: Option<SystemTime>,
         ctx: &QueryContextRef,
     ) -> Result<Vec<RecordBatch>> {
+        let execution_ctx = metadata_label_query_context(ctx);
         let (scan_plan, conditions) = self.distinct_scan_input(&table, matchers)?;
         let logical_plan = promql::label_values::rewrite_series_labels_query(
             table, scan_plan, conditions, tag_names, start, end,
         )
         .context(PrometheusLabelValuesQueryPlanSnafu)?;
-        self.execute_distinct_query(logical_plan, ctx).await
+        self.execute_distinct_query(logical_plan, &execution_ctx)
+            .await
     }
 
     /// Scans `physical` for the distinct `__table_id` and `columns` tuples that
@@ -709,11 +726,13 @@ impl Instance {
             .context(PrometheusLabelValuesQueryPlanSnafu)?;
         let mut columns = columns.to_vec();
         columns.insert(0, DATA_SCHEMA_TABLE_ID_COLUMN_NAME.to_string());
+        let execution_ctx = metadata_label_query_context(ctx);
         let logical_plan = promql::label_values::rewrite_series_labels_query(
             physical, scan_plan, conditions, columns, start, end,
         )
         .context(PrometheusLabelValuesQueryPlanSnafu)?;
-        self.execute_distinct_query(logical_plan, ctx).await
+        self.execute_distinct_query(logical_plan, &execution_ctx)
+            .await
     }
 
     async fn scan_logical_label_names(
@@ -743,7 +762,8 @@ impl Instance {
             end,
         )
         .context(PrometheusLabelValuesQueryPlanSnafu)?;
-        self.execute_distinct_query(logical_plan, ctx).await
+        self.execute_distinct_query(logical_plan, &metadata_label_query_context(ctx))
+            .await
     }
 
     async fn scan_physical_label_names(
@@ -768,7 +788,8 @@ impl Instance {
             end,
         )
         .context(PrometheusLabelValuesQueryPlanSnafu)?;
-        self.execute_distinct_query(logical_plan, ctx).await
+        self.execute_distinct_query(logical_plan, &metadata_label_query_context(ctx))
+            .await
     }
 
     /// Returns the `__table_id`s of `physical` carrying a row that matches every

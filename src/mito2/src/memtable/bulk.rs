@@ -41,6 +41,7 @@ use mito_codec::row_converter::{PrimaryKeyCodec, SortField, build_primary_key_co
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as};
+use snafu::ensure;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::RegionMetadataRef;
 use store_api::mito_engine_options::FloatFieldEncoding;
@@ -51,7 +52,7 @@ use crate::batch_size::{estimate_batch_size, widest_row_group_statistic};
 use crate::compaction::{
     Json2RewritePlans, collect_json2_rewrite_plans, rewrite_json2_batch, rewrite_json2_schema,
 };
-use crate::error::{Result, UnsupportedOperationSnafu};
+use crate::error::{Result, UnexpectedSnafu, UnsupportedOperationSnafu};
 use crate::flush::WriteBufferManagerRef;
 use crate::memtable::bulk::context::BulkIterContext;
 use crate::memtable::bulk::part::{
@@ -596,6 +597,7 @@ impl Memtable for BulkMemtable {
     ) -> Result<MemtableRanges> {
         let predicate = options.predicate;
         let sequence = options.sequence;
+        let keys_only = options.keys_only;
         let mut ranges = BTreeMap::new();
         let mut range_id = 0;
 
@@ -634,7 +636,46 @@ impl Memtable for BulkMemtable {
                 .flatten();
 
             // Adds range for unordered part if not empty
-            if !bulk_parts.unordered_part.is_empty()
+            if keys_only {
+                let unordered_parts = bulk_parts.unordered_part.parts();
+                ensure!(
+                    unordered_parts.len() == bulk_parts.unordered_charges.len(),
+                    UnexpectedSnafu {
+                        reason: format!(
+                            "unordered part count {} does not match charge count {}",
+                            unordered_parts.len(),
+                            bulk_parts.unordered_charges.len()
+                        ),
+                    }
+                );
+                for (part, charge) in unordered_parts.iter().zip(&bulk_parts.unordered_charges) {
+                    if part.num_rows() == 0 {
+                        continue;
+                    }
+                    let part_stats = part.to_memtable_stats(&self.metadata);
+                    let captured = part_stats.time_range;
+                    let range = MemtableRange::new(
+                        Arc::new(MemtableRangeContext::new(
+                            self.id,
+                            Box::new(BulkRangeIterBuilder {
+                                part: part.clone(),
+                                context: context.clone(),
+                                sequence,
+                                charges: vec![charge.clone()],
+                            }),
+                            predicate.clone(),
+                        )),
+                        part_stats,
+                    )
+                    .with_has_fixed_rows(has_fixed_rows);
+                    let range = match captured {
+                        Some(time_range) => range.with_captured_time_range(time_range),
+                        None => range,
+                    };
+                    ranges.insert(range_id, range);
+                    range_id += 1;
+                }
+            } else if !bulk_parts.unordered_part.is_empty()
                 && let Some(unordered_bulk_part) =
                     bulk_parts.unordered_part.to_bulk_part(&self.metadata)?
             {
@@ -1929,30 +1970,40 @@ impl MemtableBuilder for BulkMemtableBuilder {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
+
     use api::helper::encode_json_value;
     use api::v1::value::ValueData;
-    use api::v1::{Mutation, Row, Rows, SemanticType};
+    use api::v1::{BulkWalEntry, Mutation, Row, Rows, SemanticType};
     use common_error::ext::WhateverResult;
-    use datatypes::arrow::array::AsArray;
-    use datatypes::arrow::datatypes::{DataType as ArrowDataType, UInt64Type};
+    use datatypes::arrow::array::{
+        Array, ArrayRef, AsArray, LargeStringArray, StructArray, UInt32Array, new_null_array,
+    };
+    use datatypes::arrow::compute::{cast, take_record_batch};
+    use datatypes::arrow::datatypes::{DataType as ArrowDataType, Field, Schema, UInt64Type};
     use datatypes::data_type::ConcreteDataType;
     use datatypes::extension::json::{
         JSON2_REMAINDER_FIELD_NAME, Json2ExtensionType, Json2PhysicalLayout, JsonMetadata,
+        json2_string_schema,
     };
     use datatypes::json::value::JsonValue;
     use datatypes::json::{JsonSettings, JsonTypeHint};
     use datatypes::schema::ColumnSchema;
-    use datatypes::types::json_type::{JsonNativeType, JsonObjectType};
+    use datatypes::types::json_type::{JsonNativeType, JsonObjectType, JsonStringEncoding};
+    use datatypes::vectors::json::variant::variant_to_json_values;
     use mito_codec::row_converter::build_primary_key_codec;
+    use parquet::arrow::parquet_to_arrow_schema;
     use parquet::basic::{Compression, Encoding, Type as PhysicalType};
     use serde_json::json;
     use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder, RegionMetadataRef};
     use store_api::storage::consts::{OP_TYPE_COLUMN_NAME, SEQUENCE_COLUMN_NAME};
 
     use super::*;
-    use crate::memtable::bulk::part::BulkPartConverter;
+    use crate::flush::{WriteBufferManager, WriteBufferManagerImpl};
+    use crate::memtable::bulk::part::{BulkPartConverter, convert_bulk_part};
     use crate::read::scan_region::PredicateGroup;
     use crate::sst::parquet::flat_format::sequence_column_index;
+    use crate::sst::parquet::json_align::align_query_batch;
     use crate::sst::{FlatSchemaOptions, to_flat_sst_arrow_schema};
     use crate::test_util::memtable_util::{
         build_key_values_with_ts_seq_values, metadata_for_test, region_metadata_to_row_schema,
@@ -2546,6 +2597,419 @@ mod tests {
     }
 
     #[test]
+    fn test_bulk_memtable_counts_long_json2_strings() -> Result<()> {
+        let metadata = mock_metadata_with_json2(JsonSettings::default());
+        let estimated_bytes = |len: usize| -> Result<usize> {
+            let memtable = BulkMemtable::new(
+                42,
+                BulkMemtableConfig::default(),
+                metadata.clone(),
+                None,
+                None,
+                true,
+                MergeMode::LastRow,
+            );
+            let part = mock_bulk_part_with_json2_values(
+                &metadata,
+                vec![1000],
+                vec![json!({"payload": {"message": "x".repeat(len)}})],
+                100,
+            )?;
+            memtable.write_bulk(part)?;
+            Ok(memtable.stats().estimated_bytes)
+        };
+
+        // Both strings exceed the 12-byte inline limit of Utf8View.
+        let short = 13;
+        let long = 64 * 1024;
+        assert_eq!(
+            estimated_bytes(long)?,
+            estimated_bytes(short)? + (long - short)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_json2_large_utf8_storage() -> Result<(), Box<dyn Error>> {
+        let metadata = mock_metadata_with_json2(JsonSettings::default());
+        let mut part = mock_bulk_part_with_json2_values(
+            &metadata,
+            vec![1000],
+            vec![json!({"message": "selected"})],
+            100,
+        )?;
+        let schema = part.batch.schema();
+        let values = LargeStringArray::from(vec!["ignored", "selected"]).slice(1, 1);
+        let root = StructArray::from(vec![(
+            Arc::new(Field::new("message", ArrowDataType::LargeUtf8, true)),
+            Arc::new(values) as ArrayRef,
+        )]);
+        let field = Field::new("data", root.data_type().clone(), true)
+            .with_extension_type(Json2ExtensionType::default());
+        part.batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![field, schema.field(1).clone()])),
+            vec![Arc::new(root), part.timestamps().clone()],
+        )?;
+        let converted = convert_bulk_part(
+            part,
+            &metadata,
+            build_primary_key_codec(&metadata),
+            schema,
+            true,
+        )?
+        .ok_or("missing converted part")?;
+        assert_eq!(
+            converted.batch.column(0).as_struct()["message"]
+                .as_string::<i64>()
+                .value(0),
+            "selected"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_json2_string_views_on_memtable_output() -> Result<(), Box<dyn Error>> {
+        let metadata = mock_metadata_with_json2(JsonSettings::default());
+        let text = "a string longer than twelve bytes";
+        let part = mock_bulk_part_with_json2_values(
+            &metadata,
+            vec![1000],
+            vec![json!({"payload": {"message": text}})],
+            100,
+        )?;
+        let message = &part.batch.column(0).as_struct()["payload"].as_struct()["message"];
+        assert_eq!(message.as_string::<i32>().value(0), text);
+        assert!(message.get_buffer_memory_size() < 1024);
+
+        let query_type = JsonNativeType::Object(JsonObjectType::from([(
+            "payload".to_string(),
+            JsonNativeType::Object(JsonObjectType::from([(
+                "message".to_string(),
+                JsonNativeType::String,
+            )])),
+        )]))
+        .as_arrow_type();
+        let query_field = part
+            .batch
+            .schema_ref()
+            .field(0)
+            .clone()
+            .with_data_type(query_type);
+        let query_schema = Arc::new(Schema::new(vec![query_field]));
+        let query = align_query_batch(part.batch.clone(), &query_schema)?;
+        assert_eq!(
+            query.column(0).as_struct()["payload"].as_struct()["message"]
+                .as_string_view()
+                .value(0),
+            text
+        );
+
+        // Flush and internal merges keep the contiguous buffers of matching layouts.
+        let plans = collect_json2_rewrite_plans(&metadata, &[(part.batch.schema(), 1)])?;
+        let flushed = rewrite_json2_batch(part.batch.clone(), &plans)?;
+        assert!(Arc::ptr_eq(flushed.column(0), part.batch.column(0)));
+        assert_eq!(
+            flushed.schema(),
+            rewrite_json2_schema(&part.batch.schema(), &plans)
+        );
+
+        let encoded = BulkPartEncoder::new(metadata, DEFAULT_ROW_GROUP_SIZE)?
+            .encode_part(&part)?
+            .ok_or("missing encoded part")?;
+        let file = encoded
+            .parquet_metadata()
+            .ok_or("missing footer")?
+            .file_metadata();
+        let restored = Arc::new(parquet_to_arrow_schema(
+            file.schema_descr(),
+            file.key_value_metadata(),
+        )?);
+        assert_eq!(
+            restored.field(0).data_type(),
+            part.batch.column(0).data_type()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_merge_null_json2_with_string_column() -> Result<(), Box<dyn Error>> {
+        let metadata = mock_metadata_with_json2(JsonSettings::default());
+        let part = mock_bulk_part_with_json2_values(
+            &metadata,
+            vec![1000],
+            vec![json!({"message": "hello"})],
+            100,
+        )?;
+        let field = Field::new("data", ArrowDataType::Null, true)
+            .with_extension_type(Json2ExtensionType::default());
+        let nulls = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![field])),
+            vec![new_null_array(&ArrowDataType::Null, 2)],
+        )?;
+        let plans = collect_json2_rewrite_plans(
+            &metadata,
+            &[(nulls.schema(), 2), (part.batch.schema(), 1)],
+        )?;
+        let nulls = rewrite_json2_batch(nulls, &plans)?;
+        let strings = rewrite_json2_batch(part.batch, &plans)?;
+        assert_eq!(nulls.column(0).data_type(), strings.column(0).data_type());
+        assert_eq!(nulls.column(0).null_count(), 2);
+        let root = strings.column(0).as_struct();
+        assert!(root.column_by_name("message").is_none());
+        assert_eq!(
+            variant_to_json_values(&root[JSON2_REMAINDER_FIELD_NAME])?,
+            [Some(json!({"message": "hello"}))]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_merge_promotes_repeated_remainder_strings_as_views() -> Result<(), Box<dyn Error>> {
+        let source = mock_metadata_with_json2(JsonSettings::try_new(vec![], Some(0))?);
+        let target = mock_metadata_with_json2(JsonSettings::try_new(
+            vec![JsonTypeHint {
+                path: vec!["payload".to_string(), "message".to_string()],
+                data_type: ConcreteDataType::string_datatype(),
+                inverted_index: false,
+                skipping_index: None,
+                fulltext_index: None,
+            }],
+            Some(0),
+        )?);
+        let text = "x".repeat(64 * 1024);
+        let value = json!({"payload": {"message": text}});
+        let part = mock_bulk_part_with_json2_values(&source, vec![1000], vec![value.clone()], 100)?;
+        let repeated = take_record_batch(&part.batch, &UInt32Array::from(vec![0; 4]))?;
+        let explicit = mock_bulk_part_with_json2_values(&target, vec![2000], vec![value], 101)?;
+        let plans = collect_json2_rewrite_plans(&target, &[(explicit.batch.schema(), 1)])?;
+        let unchanged = rewrite_json2_batch(explicit.batch.clone(), &plans)?;
+        assert!(Arc::ptr_eq(unchanged.column(0), explicit.batch.column(0)));
+
+        let plans = collect_json2_rewrite_plans(
+            &target,
+            &[(explicit.batch.schema(), 1), (repeated.schema(), 4)],
+        )?;
+        let rewritten = rewrite_json2_batch(repeated, &plans)?;
+        let messages = &rewritten.column(0).as_struct()["payload"].as_struct()["message"];
+        assert_eq!(messages.data_type(), &ArrowDataType::Utf8View);
+        assert_eq!(
+            messages.as_string_view().iter().collect::<Vec<_>>(),
+            [Some(text.as_str()); 4]
+        );
+        assert_eq!(
+            rewrite_json2_batch(explicit.batch, &plans)?.schema(),
+            rewritten.schema()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_merge_uses_views_for_struct_to_string() -> Result<(), Box<dyn Error>> {
+        let settings = |path, data_type| {
+            JsonSettings::try_new(
+                vec![JsonTypeHint {
+                    path,
+                    data_type,
+                    inverted_index: false,
+                    skipping_index: None,
+                    fulltext_index: None,
+                }],
+                Some(0),
+            )
+        };
+        let source = mock_metadata_with_json2(settings(
+            vec!["payload".to_string(), "id".to_string()],
+            ConcreteDataType::int64_datatype(),
+        )?);
+        let target = mock_metadata_with_json2(settings(
+            vec!["payload".to_string()],
+            ConcreteDataType::string_datatype(),
+        )?);
+        let payload = json!({"id": 7, "body": "x".repeat(64 * 1024)});
+        let part = mock_bulk_part_with_json2_values(
+            &source,
+            vec![1000],
+            vec![json!({"payload": payload})],
+            100,
+        )?;
+        let root = part.batch.column(0).as_struct();
+        assert!(root["payload"].as_struct().column_by_name("id").is_some());
+        assert_eq!(
+            variant_to_json_values(&root[JSON2_REMAINDER_FIELD_NAME])?,
+            [Some(json!({"payload": {"body": payload["body"]}}))]
+        );
+
+        let repeated = take_record_batch(&part.batch, &UInt32Array::from(vec![0; 4]))?;
+        let plans = collect_json2_rewrite_plans(&target, &[(repeated.schema(), 4)])?;
+        let rewritten = rewrite_json2_batch(repeated, &plans)?;
+        let strings = &rewritten.column(0).as_struct()["payload"];
+        assert_eq!(strings.data_type(), &ArrowDataType::Utf8View);
+        for value in strings.as_string_view().iter() {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(value.ok_or("null payload")?)?,
+                payload
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_merge_preserves_json2_values_when_layout_narrows() -> Result<(), Box<dyn Error>> {
+        let settings = JsonSettings::try_new(
+            vec![JsonTypeHint {
+                path: vec!["kind".to_string()],
+                data_type: ConcreteDataType::string_datatype(),
+                inverted_index: false,
+                skipping_index: None,
+                fulltext_index: None,
+            }],
+            None,
+        )?;
+        let metadata = mock_metadata_with_json2(settings);
+        let text = "x".repeat(64 * 1024);
+        let part = mock_bulk_part_with_json2_values(
+            &metadata,
+            vec![1000, 1001, 1002],
+            vec![
+                json!({"kind": "a", "message": text, "extra": 7}),
+                json!({"kind": "a", "message": null, "extra": 7}),
+                json!({"kind": "a", "extra": 7}),
+            ],
+            100,
+        )?;
+        let other = mock_bulk_part_with_json2_values(
+            &metadata,
+            vec![2000],
+            vec![json!({"kind": "a", "message": "short"})],
+            101,
+        )?;
+        let schema = json2_string_schema(part.batch.schema_ref(), JsonStringEncoding::Utf8View)
+            .ok_or("missing string field")?;
+        let mut columns = part.batch.columns().to_vec();
+        columns[0] = cast(&columns[0], schema.field(0).data_type())?;
+        let view = RecordBatch::try_new(schema, columns)?;
+        let view = take_record_batch(&view, &UInt32Array::from(vec![0, 0, 1, 2]))?;
+        let plans = collect_json2_rewrite_plans(
+            &metadata,
+            &[(view.schema(), 4), (other.batch.schema(), 1)],
+        )?;
+        let result = rewrite_json2_batch(view, &plans)?;
+        let root = result.column(0).as_struct();
+        // Rebuilding a hinted field must not leave a conflicting null in the remainder.
+        assert_eq!(root["kind"].as_string_view().value(0), "a");
+        assert_eq!(
+            root["message"].as_string_view().iter().collect::<Vec<_>>(),
+            [Some(text.as_str()), Some(text.as_str()), None, None]
+        );
+        assert_eq!(
+            variant_to_json_values(&root[JSON2_REMAINDER_FIELD_NAME])?,
+            [
+                Some(json!({"extra": 7})),
+                Some(json!({"extra": 7})),
+                Some(json!({"message": null, "extra": 7})),
+                Some(json!({"extra": 7})),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_merge_mixed_json2_strings() -> Result<(), Box<dyn Error>> {
+        let metadata = mock_metadata_with_json2(JsonSettings::default());
+        let first = "first message longer than twelve bytes";
+        let second = "second message longer than twelve bytes";
+        let utf8 = mock_bulk_part_with_json2_values(
+            &metadata,
+            vec![2000],
+            vec![json!({"payload": {"message": second}})],
+            100,
+        )?;
+        let mut view = mock_bulk_part_with_json2_values(
+            &metadata,
+            vec![1000],
+            vec![json!({"payload": {"message": first}})],
+            101,
+        )?;
+        let schema = json2_string_schema(view.batch.schema_ref(), JsonStringEncoding::Utf8View)
+            .ok_or("missing string field")?;
+        let mut columns = view.batch.columns().to_vec();
+        columns[0] = cast(view.batch.column(0), schema.field(0).data_type())?;
+        view.batch = RecordBatch::try_new(schema.clone(), columns)?;
+
+        // Flush and merge must agree regardless of input order.
+        for inputs in [[&utf8, &view], [&view, &utf8]] {
+            let schemas = inputs.map(|part| (part.batch.schema(), 1));
+            let plans = collect_json2_rewrite_plans(&metadata, &schemas)?;
+            assert_eq!(
+                rewrite_json2_schema(utf8.batch.schema_ref(), &plans),
+                schema
+            );
+            let aligned = rewrite_json2_batch(utf8.batch.clone(), &plans)?;
+            let source = utf8.batch.column(0).as_struct()["payload"].as_struct()["message"]
+                .as_string::<i32>();
+            let target =
+                aligned.column(0).as_struct()["payload"].as_struct()["message"].as_string_view();
+            assert_eq!(source.value(0).as_ptr(), target.value(0).as_ptr());
+            let unchanged = rewrite_json2_batch(view.batch.clone(), &plans)?;
+            assert!(Arc::ptr_eq(unchanged.column(0), view.batch.column(0)));
+
+            let mut parts = UnorderedPart::new();
+            for input in inputs {
+                parts.push(input.clone());
+            }
+            let batch = parts
+                .concat_and_sort(&metadata)?
+                .ok_or("missing merged batch")?;
+            let messages =
+                batch.column(0).as_struct()["payload"].as_struct()["message"].as_string_view();
+            assert_eq!(
+                messages.iter().collect::<Vec<_>>(),
+                [Some(first), Some(second)]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_bulk_wal_preserves_json2_string_encoding() -> Result<(), Box<dyn Error>> {
+        let metadata = mock_metadata_with_json2(JsonSettings::default());
+        let text = "x".repeat(64 * 1024);
+        let part = mock_bulk_part_with_json2_values(
+            &metadata,
+            vec![1000],
+            vec![json!({"messages": [text, null]})],
+            100,
+        )?;
+        let schema = part.batch.schema();
+        let view_schema = json2_string_schema(&schema, JsonStringEncoding::Utf8View)
+            .ok_or("missing string list")?;
+        for input in [&schema, &view_schema] {
+            let mut bulk = part.clone();
+            let field = input.field(0).clone();
+            let column = cast(part.batch.column(0), field.data_type())?;
+            bulk.batch = RecordBatch::try_new(
+                Arc::new(Schema::new(vec![field, schema.field(1).clone()])),
+                vec![column, part.timestamps().clone()],
+            )?;
+            let replayed = BulkPart::try_from(BulkWalEntry::try_from(&bulk)?)?;
+            assert_eq!(replayed.batch.schema(), bulk.batch.schema());
+            let converted = convert_bulk_part(
+                replayed,
+                &metadata,
+                build_primary_key_codec(&metadata),
+                schema.clone(),
+                true,
+            )?
+            .ok_or("missing converted part")?;
+            assert_eq!(
+                converted.batch.column(0).as_ref(),
+                bulk.batch.column(0).as_ref()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_bulk_part_converter_uses_json2_v2_layout() -> WhateverResult<()> {
         let settings = JsonSettings::try_new(
             vec![JsonTypeHint {
@@ -2883,8 +3347,6 @@ mod tests {
 
     #[test]
     fn test_ranges_keep_replaced_parts_charged() {
-        use crate::flush::{WriteBufferManager, WriteBufferManagerImpl, WriteBufferManagerRef};
-
         let manager = Arc::new(WriteBufferManagerImpl::new(1 << 30));
         let config = BulkMemtableConfig {
             merge_threshold: 2,
@@ -3473,6 +3935,91 @@ mod tests {
             assert!(batch.num_rows() > 0);
         }
         assert_eq!(3, total_rows);
+    }
+
+    #[test]
+    fn test_keys_only_ranges_keep_unordered_buffers_unsorted() -> WhateverResult<()> {
+        use datatypes::value::Value;
+
+        let metadata = metadata_for_test();
+        let codec = build_primary_key_codec(&metadata);
+        let memtable = BulkMemtable::new(
+            1006,
+            BulkMemtableConfig::default(),
+            metadata,
+            None,
+            None,
+            false,
+            MergeMode::LastRow,
+        );
+        memtable.set_unordered_part_threshold(10);
+        memtable.set_unordered_part_compact_threshold(usize::MAX);
+
+        let encode_key = |k0: &str, k1: u32| -> WhateverResult<bytes::Bytes> {
+            let mut encoded = Vec::new();
+            codec.encode_values(
+                &[(0, Value::from(k0)), (1, Value::UInt32(k1))],
+                &mut encoded,
+            )?;
+            Ok(bytes::Bytes::from(encoded))
+        };
+        let z_key = encode_key("z", 1)?;
+        let a_key = encode_key("a", 2)?;
+
+        memtable.write_bulk(create_bulk_part_with_converter(
+            "z",
+            1,
+            vec![2000],
+            vec![Some(1.0)],
+            10,
+        )?)?;
+        memtable.write_bulk(create_bulk_part_with_converter(
+            "a",
+            2,
+            vec![1000],
+            vec![Some(2.0)],
+            20,
+        )?)?;
+        memtable.write_bulk(create_bulk_part_with_converter(
+            "z",
+            1,
+            vec![3000],
+            vec![Some(3.0)],
+            30,
+        )?)?;
+
+        let ranges = memtable.ranges(None, RangesOptions::default().with_keys_only(true))?;
+        assert_eq!(3, ranges.ranges.len());
+        let mut keys = Vec::new();
+        let mut time_ranges = Vec::new();
+        for range in ranges.ranges.values() {
+            time_ranges.push(range.stats().time_range());
+            let Some(keys_iter) = range.primary_keys() else {
+                return Err("keys-only range must expose primary keys"
+                    .to_string()
+                    .into());
+            };
+            keys.extend(keys_iter);
+        }
+        assert_eq!(vec![z_key.clone(), a_key, z_key], keys);
+        assert_eq!(
+            vec![
+                Some((
+                    Timestamp::new_millisecond(2000),
+                    Timestamp::new_millisecond(2000)
+                )),
+                Some((
+                    Timestamp::new_millisecond(1000),
+                    Timestamp::new_millisecond(1000)
+                )),
+                Some((
+                    Timestamp::new_millisecond(3000),
+                    Timestamp::new_millisecond(3000)
+                )),
+            ],
+            time_ranges
+        );
+        Ok(())
     }
 
     /// Helper to create a BulkPartWrapper from a BulkPart.

@@ -410,7 +410,10 @@ impl FileCacheInner {
             }
 
             let filename = index_key.to_string();
-            TempFileCleaner::clean_atomic_dir_files(&self.local_store, &[&filename]).await;
+            TempFileCleaner::clean_atomic_dir_files(&self.local_store, |name| {
+                name.starts_with(&filename)
+            })
+            .await;
             return Err(e);
         }
 

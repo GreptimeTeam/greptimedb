@@ -576,7 +576,6 @@ mod tests {
     use common_base::readable_size::ReadableSize;
     use common_function::function::FunctionRef;
     use common_function::function_factory::ScalarFunctionFactory;
-    use common_function::scalars::matches::MatchesFunction;
     use common_function::scalars::matches_term::MatchesTermFunction;
     use common_recordbatch::QueryMemoryTracker;
     use common_time::Timestamp;
@@ -4250,7 +4249,7 @@ mod tests {
         let footer = reader.metadata().await.unwrap();
         for key in [
             "greptime-fulltext-index-bloom-v2-1",
-            "greptime-fulltext-index-v1-2",
+            "greptime-fulltext-index-native-v1-2",
         ] {
             assert!(
                 footer
@@ -4280,13 +4279,6 @@ mod tests {
         let cache = create_test_cache();
 
         // Helper functions to create fulltext function expressions
-        let matches_func = || {
-            Arc::new(
-                ScalarFunctionFactory::from(Arc::new(MatchesFunction::default()) as FunctionRef)
-                    .provide(Default::default()),
-            )
-        };
-
         let matches_term_func = || {
             Arc::new(
                 ScalarFunctionFactory::from(
@@ -4344,11 +4336,14 @@ mod tests {
         assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 2);
         assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 100);
 
-        // Test 2: Filter by text_tantivy field using matches (tantivy backend)
-        // Expected: RG 2 and RG 3 (rows 100-200) which have "lazy" in query
+        // Test 2: Native postings prune the tantivy-backend column. This is the
+        // form `matches(text_tantivy, 'lazy')` is planned into.
         let preds = vec![Expr::ScalarFunction(ScalarFunction {
-            args: vec![col("text_tantivy"), "lazy".lit()],
-            func: matches_func(),
+            args: vec![
+                datafusion::functions::string::expr_fn::lower(col("text_tantivy")),
+                "lazy".lit(),
+            ],
+            func: matches_term_func(),
         })];
 
         let fulltext_applier = FulltextIndexApplierBuilder::new(
@@ -4381,14 +4376,11 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        // Verify selection contains RG 2 and RG 3 (text_tantivy="lazy dog")
+        // RG 2 and RG 3 hold "lazy dog".
+        assert!(fulltext_applier.is_some());
         assert_eq!(selection.row_group_count(), 2);
         assert_eq!(50, selection.get(2).unwrap().row_count());
         assert_eq!(50, selection.get(3).unwrap().row_count());
-
-        // Verify filtering metrics
-        assert_eq!(metrics.filter_metrics.rg_total, 4);
-        assert_eq!(metrics.filter_metrics.rg_minmax_filtered, 0);
         assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 2);
         assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 100);
     }

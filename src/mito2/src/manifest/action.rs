@@ -39,6 +39,7 @@ use crate::manifest::manager::RemoveFileOptions;
 use crate::region::ManifestStats;
 use crate::sst::FormatType;
 use crate::sst::file::{self, FileMeta, FileMetaRef};
+use crate::sst::file_map::FileMap;
 use crate::sst::file_metadata::FileMetadataInternerRef;
 use crate::wal::EntryId;
 
@@ -222,13 +223,13 @@ pub struct RegionManifest {
     pub metadata: RegionMetadataRef,
     /// SST files.
     #[serde(with = "codec::file_map")]
-    pub files: HashMap<FileId, FileMetaRef>,
+    pub files: FileMap<FileMetaRef>,
     #[serde(
         default,
-        skip_serializing_if = "HashMap::is_empty",
+        skip_serializing_if = "FileMap::is_empty",
         with = "codec::file_map"
     )]
-    pub series_indexes: HashMap<FileId, FileMetaRef>,
+    pub series_indexes: FileMap<FileMetaRef>,
     /// Removed files, which are not in the current manifest but may still be kept for a while.
     /// This is a list of (set of files, timestamp) pairs, where the timestamp is the time when
     /// the files are removed from manifest. The timestamp is in milliseconds since unix epoch.
@@ -410,12 +411,12 @@ impl RemapStagingBlob {
 #[derive(Serialize)]
 struct SharedManifestFiles<'a> {
     #[serde(serialize_with = "codec::file_map::serialize")]
-    files: &'a HashMap<FileId, FileMetaRef>,
+    files: &'a FileMap<FileMetaRef>,
     #[serde(
-        skip_serializing_if = "HashMap::is_empty",
+        skip_serializing_if = "FileMap::is_empty",
         serialize_with = "codec::file_map::serialize"
     )]
-    series_indexes: &'a HashMap<FileId, FileMetaRef>,
+    series_indexes: &'a FileMap<FileMetaRef>,
 }
 
 impl RegionManifest {
@@ -464,8 +465,8 @@ impl RegionManifest {
 pub struct RegionManifestBuilder {
     file_metadata_interner: FileMetadataInternerRef,
     metadata: Option<RegionMetadataRef>,
-    files: HashMap<FileId, FileMetaRef>,
-    series_indexes: HashMap<FileId, FileMetaRef>,
+    files: FileMap<FileMetaRef>,
+    series_indexes: FileMap<FileMetaRef>,
     pub removed_files: RemovedFilesRecord,
     flushed_entry_id: EntryId,
     flushed_sequence: SequenceNumber,
@@ -600,12 +601,11 @@ impl RegionManifestBuilder {
             self.series_indexes.insert(file.file_id, file);
         }
         for id in edit.series_indexes_to_remove {
-            if let std::collections::hash_map::Entry::Occupied(entry) =
-                self.series_indexes.entry(id.file_id())
-                && entry.get().file_id() == id
+            if let Some(file) = self.series_indexes.get(&id.file_id())
+                && file.file_id() == id
             {
-                let removed = entry.remove();
-                removed_files.extend(self.removed_files(&removed));
+                removed_files.extend(self.removed_files(file));
+                self.series_indexes.remove(&id.file_id());
             }
         }
         removed_files.extend(
@@ -690,7 +690,7 @@ impl RegionManifestBuilder {
         }
     }
 
-    pub fn files(&self) -> &HashMap<FileId, FileMetaRef> {
+    pub fn files(&self) -> &FileMap<FileMetaRef> {
         &self.files
     }
 
@@ -1040,6 +1040,51 @@ mod tests {
     }
 
     #[test]
+    fn test_checkpoint_file_map_compatibility() {
+        // Frozen before FileMap. Both inventories must remain flat UUID-keyed objects.
+        let fixture = br#"{
+            "last_version":1,"compacted_actions":1,
+            "checkpoint":{
+                "metadata":{
+                    "column_metadatas":[{
+                        "column_schema":{"name":"ts","data_type":{"Timestamp":{"Millisecond":null}},
+                            "is_nullable":false,"is_time_index":true,"default_constraint":null,"metadata":{}},
+                        "semantic_type":"Timestamp","column_id":0
+                    }],
+                    "primary_key":[],"region_id":98784247841,"schema_version":0,
+                    "primary_key_encoding":"dense","partition_expr":null
+                },
+                "files":{"00000000-0000-0000-0000-000000000001":{
+                    "region_id":98784247841,"file_id":"00000000-0000-0000-0000-000000000001",
+                    "time_range":[{"value":0,"unit":"Millisecond"},{"value":10,"unit":"Millisecond"}],
+                    "level":0,"file_size":30,"max_row_group_uncompressed_size":0,
+                    "available_indexes":[],"indexes":[],"index_file_size":0,"index_version":0,
+                    "num_rows":2,"num_row_groups":0,"sequence":7,"partition_expr":null,"num_series":1,
+                    "format":{"narthex_samples":{"parts":[{"file_size":30,"tail_size":10}]}}
+                }},
+                "series_indexes":{"00000000-0000-0000-0000-000000000002":{
+                    "region_id":98784247841,"file_id":"00000000-0000-0000-0000-000000000002",
+                    "time_range":[{"value":0,"unit":"Millisecond"},{"value":10,"unit":"Millisecond"}],
+                    "level":0,"file_size":200,"max_row_group_uncompressed_size":0,
+                    "available_indexes":[],"indexes":[],"index_file_size":0,"index_version":0,
+                    "num_rows":0,"num_row_groups":0,"sequence":7,"partition_expr":null,"num_series":1,
+                    "format":{"narthex_series_index":{"catalog_tail_size":150,"parts":[{"file_size":200}]}}
+                }},
+                "removed_files":{"removed_files":[]},"flushed_entry_id":1,"flushed_sequence":7,
+                "committed_sequence":7,"manifest_version":1,"truncated_entry_id":null,
+                "compaction_time_window":null,"sst_format":"narthex","append_mode":null
+            }
+        }"#;
+        let expected: serde_json::Value = serde_json::from_slice(fixture).unwrap();
+        let checkpoint = RegionCheckpoint::decode(fixture).unwrap();
+        let encoded: serde_json::Value =
+            serde_json::from_slice(&checkpoint.encode().unwrap()).unwrap();
+        for field in ["files", "series_indexes"] {
+            assert_eq!(expected["checkpoint"][field], encoded["checkpoint"][field]);
+        }
+    }
+
+    #[test]
     fn test_region_action_compatibility() {
         let region_edit = r#"{
             "flushed_entry_id":null,
@@ -1304,7 +1349,7 @@ mod tests {
             serde_json::from_str(region_metadata).expect("Failed to parse region metadata");
         let manifest = RegionManifest {
             metadata: metadata.clone(),
-            files: HashMap::new(),
+            files: Default::default(),
             flushed_entry_id: 0,
             flushed_sequence: 0,
             committed_sequence: None,
@@ -1498,7 +1543,7 @@ mod tests {
             new_from_old,
             RegionManifest {
                 metadata: metadata.clone(),
-                files: HashMap::new(),
+                files: Default::default(),
                 removed_files: Default::default(),
                 flushed_entry_id: 0,
                 flushed_sequence: 0,
@@ -1516,7 +1561,7 @@ mod tests {
 
         let new_manifest = RegionManifest {
             metadata: metadata.clone(),
-            files: HashMap::new(),
+            files: Default::default(),
             removed_files: Default::default(),
             flushed_entry_id: 0,
             flushed_sequence: 0,
@@ -1953,8 +1998,25 @@ mod tests {
         let id = series.file_id();
         let mut builder = manifest_builder();
         builder.apply_edit(1, edit);
+        let snapshot = builder.series_indexes.clone();
+        let stale =
+            file::RegionFileId::new(RegionId::new(id.region_id().table_id(), 99), id.file_id());
         builder.apply_edit(
             2,
+            RegionEdit {
+                series_indexes_to_remove: vec![stale],
+                ..Default::default()
+            },
+        );
+        // Compare the map slots, since a detached shard still shares the underlying metadata.
+        assert!(std::ptr::eq(
+            &snapshot[&id.file_id()],
+            &builder.series_indexes[&id.file_id()]
+        ));
+        assert!(builder.removed_files.removed_files.is_empty());
+
+        builder.apply_edit(
+            3,
             RegionEdit {
                 series_indexes_to_remove: vec![id],
                 ..Default::default()
