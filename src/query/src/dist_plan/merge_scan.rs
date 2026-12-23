@@ -164,12 +164,6 @@ impl RouteLayout {
         self.table_id
     }
 
-    pub(crate) fn contains_region(&self, region_number: RegionNumber) -> bool {
-        self.regions
-            .binary_search_by_key(&region_number, |region| region.region_number)
-            .is_ok()
-    }
-
     pub(crate) fn matches(&self, physical_table_id: TableId, routes: &[RegionRoute]) -> bool {
         let current = Self::new(self.table_id, physical_table_id, routes);
         self.physical_table_id == current.physical_table_id
