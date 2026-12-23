@@ -55,7 +55,6 @@ datafusion-common.workspace = true
 datafusion-expr.workspace = true
 datafusion-pg-catalog.workspace = true
 datatypes.workspace = true
-derive_builder.workspace = true
 either.workspace = true
 futures.workspace = true
 futures-util.workspace = true
