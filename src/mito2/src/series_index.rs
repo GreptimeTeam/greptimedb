@@ -16,7 +16,7 @@
 //!
 //! Narthex index artifacts are owned and published by the region manifest.
 
-mod artifact_writer;
+pub(crate) mod artifact_writer;
 pub(crate) mod columnar;
 pub(crate) mod format;
 pub(crate) mod identity;

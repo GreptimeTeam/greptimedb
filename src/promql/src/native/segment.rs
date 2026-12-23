@@ -45,7 +45,7 @@ use crate::native::plan::isolated_candidate_ranking;
 use crate::native::plan::native_tree_supported;
 use crate::native::plan::{
     BoundInput, InstantValue, METRIC_NAME, MapOp, NativeExpr, NativeNode, NativeTree, NativeType,
-    map_writes_only_fresh_ordinary_labels, pointwise_input, reads_across_series,
+    map_writes_only_fresh_ordinary_labels, pointwise_input, reads_across_series, samples_side,
 };
 
 /// The planner's output tag columns for a node, given each source's tag columns.
@@ -92,11 +92,36 @@ pub struct SelectorRoute {
     pub keys_survive_metadata_drop: bool,
 }
 
+/// A route-proven per-series prefix over one scan whose cut has not been placed yet: the prefix
+/// may still be cut at this node or on the chain below it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EvaluatedPrefix {
+    /// The scan the prefix reads.
+    source: usize,
+    /// The fewest grid points any legal cut on the prefix has on its output grid so far.
+    points: u64,
+    /// Chain steps below this node's own root where that cut stands; `0` for this node itself.
+    boundary: u64,
+}
+
+impl EvaluatedPrefix {
+    /// The prefix a pointwise node continues: a boundary at the child's own top moves up to this
+    /// node, which keeps the grid, and one below it stays where it is.
+    fn continued(self) -> Self {
+        let boundary = if self.boundary == 0 {
+            0
+        } else {
+            self.boundary + 1
+        };
+        Self { boundary, ..self }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Placement {
     DataFree,
     Raw(usize),
-    Evaluated(usize),
+    Evaluated(EvaluatedPrefix),
     NotRegionLocal,
 }
 
@@ -106,12 +131,27 @@ fn keys_survive(routes: &[SelectorRoute], source: usize) -> bool {
         .is_some_and(|route| route.keys_survive_metadata_drop)
 }
 
+/// The prefix a node on an evaluated grid starts, with the boundary at its own output grid.
+fn placed_prefix(node: &NativeNode, source: usize) -> Placement {
+    node.output
+        .grid()
+        .map_or(Placement::NotRegionLocal, |grid| {
+            Placement::Evaluated(EvaluatedPrefix {
+                source,
+                points: grid.spec().len,
+                boundary: 0,
+            })
+        })
+}
+
 /// Keeps a pointwise operation in a region prefix only while the scan's keys keep the output
 /// identities distinct. A value that reads no source has no stored identity to fold.
 fn identity_preserving_placement(placement: Placement, routes: &[SelectorRoute]) -> Placement {
     match placement {
         Placement::DataFree => Placement::DataFree,
-        Placement::Evaluated(source) if keys_survive(routes, source) => placement,
+        Placement::Evaluated(prefix) if keys_survive(routes, prefix.source) => {
+            Placement::Evaluated(prefix.continued())
+        }
         _ => Placement::NotRegionLocal,
     }
 }
@@ -123,13 +163,52 @@ fn ranks_floats(node: &NativeNode, kind: FieldKind) -> bool {
     node.output_field_kind(Some(kind)) == Some(FieldKind::Float)
 }
 
+/// The prefix a node continues without changing the grid or the keys it carries.
+fn continued_placement(placement: Placement) -> Placement {
+    match placement {
+        Placement::Evaluated(prefix) => Placement::Evaluated(prefix.continued()),
+        other => other,
+    }
+}
+
+/// The child a placed per-series prefix continues through.
+fn chain_child_mut(node: &mut NativeNode) -> &mut NativeNode {
+    match &mut node.expr {
+        NativeExpr::Window { input, .. }
+        | NativeExpr::Map { input, .. }
+        | NativeExpr::Timestamp { input }
+        | NativeExpr::ParameterizedMap { input, .. } => input,
+        NativeExpr::Binary { left, right, .. } => match samples_side(&left.output, &right.output) {
+            Some(0) => left,
+            Some(1) => right,
+            _ => panic!("a placed boundary lies on the per-series chain"),
+        },
+        _ => panic!("a placed boundary lies on the per-series chain"),
+    }
+}
+
+/// Splits `node` at the chosen boundary `depth` chain steps below its root: the subtree there is
+/// cut out as a producer and the nodes above it read its frames.
+fn split_boundary(mut node: NativeNode, depth: u64, source: usize) -> (NativeNode, NativeNode) {
+    let mut cursor = &mut node;
+    for _ in 0..depth {
+        cursor = chain_child_mut(cursor);
+    }
+    let input = frame_input(source, &cursor.output);
+    let cut = std::mem::replace(cursor, input);
+    (node, cut)
+}
+
 /// Places a float or native histogram tree, cutting each safe per-series prefix into a regional
 /// producer. A canonical merge keeps to the frontend over the prefix it reads. `routes` is indexed
 /// by selector occurrence, `kind` is what the statement's value fields carry, and `source_tags`
 /// gives each occurrence's runtime labels, including `__name__` for a named scan. `allow_candidates`
 /// admits a fixed-`k` `topk` or `bottomk` over a placed per-series float prefix as a candidate:
-/// the region ranks its own whole series and the frontend keeps the same ranking over the frame it
-/// publishes. Returns `None` if there is no safe export; construction failures are errors.
+/// the region ranks its own whole series and the frontend keeps the same ranking over the frames
+/// it publishes. Returns `None` if there is no safe export; construction failures are errors.
+///
+/// A subquery window over a per-series prefix joins the prefix when a region may run the window, so
+/// a chain of them cuts at the node whose output grid has the fewest grid points per series.
 pub fn regional_placement(
     tree: &NativeTree,
     routes: &[SelectorRoute],
@@ -172,9 +251,16 @@ pub fn regional_placement(
             .collect::<Vec<_>>();
         if allow_candidates
             && routes.len() == 1
-            && children
-                .first()
-                .is_some_and(|(_, placement)| *placement == Placement::Evaluated(0))
+            && children.first().is_some_and(|(_, placement)| {
+                matches!(
+                    placement,
+                    Placement::Evaluated(EvaluatedPrefix {
+                        source: 0,
+                        boundary: 0,
+                        ..
+                    })
+                )
+            })
             && isolated_candidate_ranking(node)
             && ranks_floats(node, kind)
         {
@@ -227,7 +313,7 @@ pub fn regional_placement(
             NativeExpr::Instant { op, .. } => match children[0].1 {
                 Placement::Raw(source) if op.value != InstantValue::InfoTimestamp => {
                     if op.value != InstantValue::Timestamp || keys_survive(routes, source) {
-                        Placement::Evaluated(source)
+                        placed_prefix(node, source)
                     } else {
                         Placement::NotRegionLocal
                     }
@@ -245,7 +331,28 @@ pub fn regional_placement(
                 Placement::Raw(source)
                     if !op.function.drops_metric_name() || keys_survive(routes, source) =>
                 {
-                    Placement::Evaluated(source)
+                    placed_prefix(node, source)
+                }
+                _ => Placement::NotRegionLocal,
+            },
+            // A subquery window over an open per-series prefix stays with it when the region may run
+            // the window. `points` is the fewest grid points on any legal cut's output grid below:
+            // a window whose output grid has no more grid points moves the cut up to itself, tie
+            // included, and a wider output grid leaves the boundary where it is.
+            NativeExpr::Window { op, .. } => match children[0].1 {
+                Placement::Evaluated(prefix)
+                    if region_local_segment(node)
+                        && (!op.function.drops_metric_name()
+                            || keys_survive(routes, prefix.source)) =>
+                {
+                    if op.output_grid.spec().len <= prefix.points {
+                        placed_prefix(node, prefix.source)
+                    } else {
+                        Placement::Evaluated(EvaluatedPrefix {
+                            boundary: prefix.boundary + 1,
+                            ..prefix
+                        })
+                    }
                 }
                 _ => Placement::NotRegionLocal,
             },
@@ -302,21 +409,21 @@ pub fn regional_placement(
                 child_placement(index) == Placement::DataFree
             })
             .map_or(Placement::NotRegionLocal, |(index, _)| {
-                child_placement(index)
+                continued_placement(child_placement(index))
             }),
             _ => Placement::NotRegionLocal,
         };
         let children = children
             .into_iter()
             .map(|(child, location)| {
-                // A raw source alone never crosses an evaluated boundary. Only the first
-                // incompatible parent commits a pending region, independently for each input.
+                // A raw source alone never crosses an evaluated boundary: only a parent that
+                // cannot take the prefix commits its cut, independently for each input.
                 if placement == Placement::NotRegionLocal
-                    && let Placement::Evaluated(source) = location
+                    && let Placement::Evaluated(prefix) = location
                 {
-                    let input = frame_input(source, &child.output);
-                    cuts.push((source, child));
-                    input
+                    let (frontend, cut) = split_boundary(child, prefix.boundary, prefix.source);
+                    cuts.push((prefix.source, cut));
+                    frontend
                 } else {
                     child
                 }
@@ -340,15 +447,22 @@ pub fn regional_placement(
         &mut cuts,
         allow_candidates,
     );
-    if matches!(placement, Placement::Evaluated(_)) {
-        return Ok(Some(RegionalPlacement {
-            frontend: None,
-            cuts,
-        }));
-    }
-    if cuts.is_empty() {
-        return Ok(None);
-    }
+    let root = match placement {
+        Placement::Evaluated(prefix) if prefix.boundary == 0 => {
+            return Ok(Some(RegionalPlacement {
+                frontend: None,
+                cuts,
+            }));
+        }
+        // A boundary inside the root keeps the nodes above it in the frontend.
+        Placement::Evaluated(prefix) => {
+            let (frontend, cut) = split_boundary(root, prefix.boundary, prefix.source);
+            cuts.push((prefix.source, cut));
+            frontend
+        }
+        _ if cuts.is_empty() => return Ok(None),
+        _ => root,
+    };
     let frontend = NativeTree::try_new(root).map_err(|error| {
         DataFusionError::Context(
             "cannot rebuild the frontend tree after regional placement".to_string(),
@@ -1613,6 +1727,48 @@ mod tests {
         }
     }
 
+    fn point_count_grid(step_ms: i64, len: u64) -> Arc<EvalGrid> {
+        Arc::new(EvalGrid::try_new(GridSpec::try_new(0, step_ms, len).unwrap()).unwrap())
+    }
+
+    /// A subquery window over `inner`, which is evaluated on `input_grid`, answering on
+    /// `output_grid`.
+    fn subquery_window(
+        inner: NativeNode,
+        input_grid: &Arc<EvalGrid>,
+        output_grid: &Arc<EvalGrid>,
+        function: RangeFunction,
+    ) -> NativeNode {
+        NativeNode {
+            expr: NativeExpr::Window {
+                input: Box::new(inner),
+                op: BoundWindow {
+                    function,
+                    window: RangeWindow {
+                        range_ms: 60_000,
+                        offset_ms: 0,
+                        anchor_ms: None,
+                        modifier: None,
+                    },
+                    input_grid: Some(Arc::clone(input_grid)),
+                    output_grid: Arc::clone(output_grid),
+                },
+            },
+            output: evaluated(output_grid),
+        }
+    }
+
+    fn proven_route() -> SelectorRoute {
+        SelectorRoute {
+            whole_series: true,
+            keys_survive_metadata_drop: true,
+        }
+    }
+
+    fn instant_on(input_grid: &Arc<EvalGrid>) -> NativeNode {
+        selection(raw_input_node(0), evaluated(input_grid))
+    }
+
     #[derive(Debug)]
     struct TestTableSource(SchemaRef);
 
@@ -2231,6 +2387,469 @@ mod tests {
         assert!(
             !contains_global_consumer(&map_over(selection(source, output))),
             "a selection is not a whole-vector consumer"
+        );
+    }
+
+    #[test]
+    fn regional_placement_folds_a_subquery_window_when_its_grid_is_no_larger() {
+        let input_grid = grid();
+        let coarse = point_count_grid(2, 2);
+        let equal = point_count_grid(2, 4);
+        let wider = point_count_grid(1, 8);
+        let routes = [proven_route()];
+        let window_tree = |output_grid: &Arc<EvalGrid>| {
+            NativeTree::try_new(subquery_window(
+                instant_on(&input_grid),
+                &input_grid,
+                output_grid,
+                RangeFunction::MaxOverTime,
+            ))
+            .unwrap()
+        };
+
+        for (output_grid, message) in [
+            (
+                &coarse,
+                "a smaller output grid folds where its input is read",
+            ),
+            (
+                &equal,
+                "an equal output grid point count folds on the regions too",
+            ),
+        ] {
+            let placed = regional_placement(&window_tree(output_grid), &routes, &[], true)
+                .unwrap()
+                .expect("a proven subquery window places");
+            assert!(placed.at_root(), "{message}");
+            assert!(placed.cuts.is_empty(), "{message}");
+        }
+
+        let placement = regional_placement(&window_tree(&wider), &routes, &[], true)
+            .unwrap()
+            .expect("the inner evaluated prefix still places");
+        assert!(
+            !placement.at_root(),
+            "a wider output grid keeps the inner cut"
+        );
+        assert!(
+            matches!(placement.cuts.as_slice(), [(0, cut)] if matches!(cut.expr, NativeExpr::Instant { .. })),
+            "the boundary is the evaluated input grid the window folds"
+        );
+        let frontend = placement
+            .frontend
+            .as_ref()
+            .expect("the outer window stays above the cut");
+        assert!(matches!(frontend.root().expr, NativeExpr::Window { .. }));
+    }
+
+    #[test]
+    fn regional_placement_keeps_the_inner_cut_when_a_metadata_drop_is_unsafe() {
+        let input_grid = grid();
+        let coarse = point_count_grid(2, 2);
+        let routes = [SelectorRoute {
+            whole_series: true,
+            keys_survive_metadata_drop: false,
+        }];
+        let window_tree = |function| {
+            NativeTree::try_new(subquery_window(
+                instant_on(&input_grid),
+                &input_grid,
+                &coarse,
+                function,
+            ))
+            .unwrap()
+        };
+
+        let kept = regional_placement(&window_tree(RangeFunction::MaxOverTime), &routes, &[], true)
+            .unwrap()
+            .expect("the inner evaluated prefix places without the name");
+        assert!(
+            !kept.at_root(),
+            "a name-dropping window whose keys collide stays above the cut"
+        );
+        assert!(
+            matches!(kept.cuts.as_slice(), [(0, cut)] if matches!(cut.expr, NativeExpr::Instant { .. })),
+            "the inner evaluated grid stays the boundary"
+        );
+
+        let kept_name = regional_placement(
+            &window_tree(RangeFunction::LastOverTime),
+            &routes,
+            &[],
+            true,
+        )
+        .unwrap()
+        .expect("a name-keeping window folds where its input is read");
+        assert!(
+            kept_name.at_root(),
+            "`last_over_time` keeps the name, so no key is dropped"
+        );
+    }
+
+    #[test]
+    fn regional_placement_folds_a_nested_name_keeping_window_chain_by_its_grids() {
+        let inner_grid = point_count_grid(60_000, 8);
+        let middle_grid = point_count_grid(60_000, 4);
+        let coarse = point_count_grid(60_000, 2);
+        let routes = [proven_route()];
+        let chain = |output_grid: &Arc<EvalGrid>| {
+            NativeTree::try_new(subquery_window(
+                subquery_window(
+                    instant_on(&inner_grid),
+                    &inner_grid,
+                    &middle_grid,
+                    RangeFunction::LastOverTime,
+                ),
+                &middle_grid,
+                output_grid,
+                RangeFunction::MaxOverTime,
+            ))
+            .unwrap()
+        };
+
+        let folded = regional_placement(&chain(&coarse), &routes, &[], true)
+            .unwrap()
+            .expect("a name-keeping window chain places");
+        assert!(
+            folded.at_root(),
+            "each window in the chain shrinks the grid it publishes"
+        );
+        assert!(folded.cuts.is_empty());
+
+        let tied = regional_placement(&chain(&middle_grid), &routes, &[], true)
+            .unwrap()
+            .expect("an equal-grid outer window joins the chain");
+        assert!(
+            tied.at_root(),
+            "an outer grid with the same grid point count joins the regional chain"
+        );
+        assert!(tied.cuts.is_empty());
+
+        let placement = regional_placement(&chain(&inner_grid), &routes, &[], true)
+            .unwrap()
+            .expect("the name-keeping inner window still places");
+        assert!(
+            !placement.at_root(),
+            "an outer grid wider than its input keeps the inner boundary"
+        );
+        assert!(
+            matches!(
+                placement.cuts.as_slice(),
+                [(0, cut)]
+                    if matches!(&cut.expr, NativeExpr::Window { input, .. }
+                        if matches!(input.expr, NativeExpr::Instant { .. }))
+            ),
+            "the inner window, not the finer evaluated grid it folds, is the boundary"
+        );
+    }
+
+    #[test]
+    fn regional_placement_cuts_a_non_monotonic_window_chain_at_its_cheapest_boundary() {
+        let inner_grid = point_count_grid(60_000, 10);
+        let wide = point_count_grid(60_000, 100);
+        let coarse = point_count_grid(60_000, 2);
+        let too_wide = point_count_grid(60_000, 200);
+        let middle = point_count_grid(60_000, 20);
+        let routes = [proven_route()];
+        let chain = |outer_grid: &Arc<EvalGrid>| {
+            NativeTree::try_new(subquery_window(
+                subquery_window(
+                    instant_on(&inner_grid),
+                    &inner_grid,
+                    &wide,
+                    RangeFunction::LastOverTime,
+                ),
+                &wide,
+                outer_grid,
+                RangeFunction::MaxOverTime,
+            ))
+            .unwrap()
+        };
+
+        let folded = regional_placement(&chain(&coarse), &routes, &[], true)
+            .unwrap()
+            .expect("a proven window chain places");
+        assert!(
+            folded.at_root(),
+            "the outer grid is cheaper than the evaluated input grid below the wider window"
+        );
+        assert!(folded.cuts.is_empty());
+
+        let kept = regional_placement(&chain(&middle), &routes, &[], true)
+            .unwrap()
+            .expect("a chain with a 20-point outer grid still places");
+        assert!(
+            !kept.at_root(),
+            "a 20-point outer grid does not beat the 10-point evaluated grid"
+        );
+        assert!(
+            matches!(
+                kept.cuts.as_slice(),
+                [(0, cut)]
+                    if matches!(cut.expr, NativeExpr::Instant { .. })
+                        && cut.output.grid().is_some_and(|grid| grid.spec().len == 10)
+            ),
+            "the cut hands over the evaluated 10-point grid, not the wider window or its 20-point consumer"
+        );
+
+        let growing = regional_placement(&chain(&too_wide), &routes, &[], true)
+            .unwrap()
+            .expect("a chain whose grids only widen still places its cheapest cut");
+        assert!(!growing.at_root());
+        assert!(
+            matches!(growing.cuts.as_slice(), [(0, cut)] if matches!(cut.expr, NativeExpr::Instant { .. })),
+            "no window on the chain beats the evaluated grid, so it stays the boundary"
+        );
+        let frontend = growing
+            .frontend
+            .as_ref()
+            .expect("both windows stay above the cut");
+        assert!(
+            matches!(&frontend.root().expr, NativeExpr::Window { input, .. }
+                if matches!(&input.expr, NativeExpr::Window { input, .. }
+                    if matches!(input.expr, NativeExpr::Input(_)))),
+            "the frames enter the inner window first"
+        );
+    }
+
+    #[test]
+    fn regional_placement_tracks_a_deeper_boundary_through_a_filtering_comparison() {
+        let inner_grid = point_count_grid(60_000, 10);
+        let wide = point_count_grid(60_000, 100);
+        let routes = [proven_route()];
+        let window = subquery_window(
+            instant_on(&inner_grid),
+            &inner_grid,
+            &wide,
+            RangeFunction::LastOverTime,
+        );
+        let comparison = NativeNode {
+            expr: NativeExpr::Binary {
+                left: Box::new(window),
+                right: Box::new(NativeNode {
+                    expr: NativeExpr::Scalar(BoundScalar { value: 0.0 }),
+                    output: NativeType::Scalar(Arc::clone(&wide)),
+                }),
+                matching: BinaryMatching {
+                    op: BinaryOp::Gt,
+                    return_bool: false,
+                    labels: MatchingLabels::Ignoring(Vec::new()),
+                    cardinality: Cardinality::OneToOne,
+                    fill: FillValues::default(),
+                },
+            },
+            output: evaluated(&wide),
+        };
+        let placement = regional_placement(
+            &NativeTree::try_new(comparison).unwrap(),
+            &routes,
+            &[],
+            true,
+        )
+        .unwrap()
+        .expect("the evaluated grid below the comparison places");
+        assert!(
+            !placement.at_root(),
+            "the comparison keeps the boundary the window chose below it"
+        );
+        assert!(
+            matches!(placement.cuts.as_slice(), [(0, cut)] if matches!(cut.expr, NativeExpr::Instant { .. })),
+            "the cut stays at the evaluated grid, not the wider window output"
+        );
+    }
+
+    #[test]
+    fn regional_placement_tracks_a_deeper_boundary_through_a_scalar_on_the_left() {
+        let inner_grid = point_count_grid(60_000, 10);
+        let wide = point_count_grid(60_000, 100);
+        let routes = [proven_route()];
+        let window = subquery_window(
+            instant_on(&inner_grid),
+            &inner_grid,
+            &wide,
+            RangeFunction::LastOverTime,
+        );
+        let product = NativeNode {
+            expr: NativeExpr::Binary {
+                left: Box::new(NativeNode {
+                    expr: NativeExpr::Scalar(BoundScalar { value: 2.0 }),
+                    output: NativeType::Scalar(Arc::clone(&wide)),
+                }),
+                right: Box::new(window),
+                matching: BinaryMatching {
+                    op: BinaryOp::Mul,
+                    return_bool: false,
+                    labels: MatchingLabels::Ignoring(Vec::new()),
+                    cardinality: Cardinality::OneToOne,
+                    fill: FillValues::default(),
+                },
+            },
+            output: evaluated(&wide),
+        };
+        let placement =
+            regional_placement(&NativeTree::try_new(product).unwrap(), &routes, &[], true)
+                .unwrap()
+                .expect("the evaluated grid below a scalar-left multiplication places");
+        assert!(
+            !placement.at_root(),
+            "the multiplication keeps the boundary the window chose below it"
+        );
+        assert!(
+            matches!(placement.cuts.as_slice(), [(0, cut)] if matches!(cut.expr, NativeExpr::Instant { .. })),
+            "the cut follows the sample operand, not the scalar on the left"
+        );
+        let frontend = placement
+            .frontend
+            .as_ref()
+            .expect("the multiplication stays above the cut");
+        assert!(
+            matches!(&frontend.root().expr, NativeExpr::Binary { left, right, .. }
+                if matches!(left.expr, NativeExpr::Scalar(_))
+                    && matches!(&right.expr, NativeExpr::Window { input, .. }
+                        if matches!(input.expr, NativeExpr::Input(_)))),
+            "the frames enter the window to the scalar's right"
+        );
+    }
+
+    #[test]
+    fn regional_placement_keeps_the_inner_cut_when_the_outer_window_reads_across_series() {
+        let input_grid = grid();
+        let coarse = point_count_grid(2, 2);
+        // `max_over_time(rate(x[5m])[1h:15s])`: the raw window below makes the outer window read
+        // across series, so no region may run the outer window and the inner window stays the cut.
+        let inner = NativeNode {
+            expr: NativeExpr::Window {
+                input: Box::new(raw_input_node(0)),
+                op: BoundWindow {
+                    function: RangeFunction::Rate,
+                    window: RangeWindow {
+                        range_ms: 300_000,
+                        offset_ms: 0,
+                        anchor_ms: None,
+                        modifier: None,
+                    },
+                    input_grid: None,
+                    output_grid: Arc::clone(&input_grid),
+                },
+            },
+            output: evaluated(&input_grid),
+        };
+        let tree = NativeTree::try_new(subquery_window(
+            inner,
+            &input_grid,
+            &coarse,
+            RangeFunction::MaxOverTime,
+        ))
+        .unwrap();
+        assert!(
+            !region_local_segment(tree.root()),
+            "the outer window folds an input that may hand over fragments"
+        );
+        let placement = regional_placement(&tree, &[proven_route()], &[], true)
+            .unwrap()
+            .expect("the inner raw window still places");
+        assert!(!placement.at_root());
+        assert!(
+            matches!(placement.cuts.as_slice(), [(0, cut)] if matches!(cut.expr, NativeExpr::Window { .. })),
+            "the raw window stays the regional boundary"
+        );
+    }
+
+    #[test]
+    fn regional_placement_leaves_an_unproven_subquery_window_alone() {
+        let input_grid = grid();
+        let coarse = point_count_grid(2, 2);
+        let tree = NativeTree::try_new(subquery_window(
+            instant_on(&input_grid),
+            &input_grid,
+            &coarse,
+            RangeFunction::MaxOverTime,
+        ))
+        .unwrap();
+        let placement = regional_placement(
+            &tree,
+            &[SelectorRoute {
+                whole_series: false,
+                keys_survive_metadata_drop: true,
+            }],
+            &[],
+            true,
+        )
+        .unwrap();
+        assert!(
+            placement.is_none(),
+            "a route that may split a series has no per-series prefix to place"
+        );
+    }
+
+    #[test]
+    fn regional_placement_propagates_a_subquery_window_proof_through_pointwise_chain() {
+        let input_grid = grid();
+        let coarse = point_count_grid(2, 2);
+        let routes = [proven_route()];
+        let window = |output_grid: &Arc<EvalGrid>| {
+            subquery_window(
+                instant_on(&input_grid),
+                &input_grid,
+                output_grid,
+                RangeFunction::MaxOverTime,
+            )
+        };
+
+        let placed = regional_placement(
+            &NativeTree::try_new(map_over(window(&coarse))).unwrap(),
+            &routes,
+            &[],
+            true,
+        )
+        .unwrap()
+        .expect("a pointwise parent keeps the window's proof");
+        assert!(placed.at_root(), "the map folds with the window it wraps");
+
+        let aggregate = |output_grid: &Arc<EvalGrid>| NativeNode {
+            expr: NativeExpr::Aggregate {
+                input: Box::new(map_over(window(output_grid))),
+                op: BoundAggregate {
+                    kind: AggregateKind::Sum,
+                    group: Grouping::By(Arc::from([])),
+                    stage: AggregateStage::Complete,
+                    field_kind: FieldKind::Float,
+                },
+            },
+            output: evaluated(output_grid),
+        };
+        let gathered = regional_placement(
+            &NativeTree::try_new(aggregate(&coarse)).unwrap(),
+            &routes,
+            &[],
+            true,
+        )
+        .unwrap()
+        .expect("the per-series prefix below the aggregate places");
+        assert!(!gathered.at_root());
+        let frontend = gathered
+            .frontend
+            .as_ref()
+            .expect("the aggregate gathers in the frontend");
+        assert!(matches!(frontend.root().expr, NativeExpr::Aggregate { .. }));
+        assert_eq!(gathered.cuts.len(), 1);
+        assert!(
+            matches!(&gathered.cuts[0].1.expr, NativeExpr::Map { input, .. } if matches!(input.expr, NativeExpr::Window { .. })),
+            "the cut is the map over the outer window, not the inner evaluated grid"
+        );
+
+        let wider = point_count_grid(1, 8);
+        let gathered_inner = regional_placement(
+            &NativeTree::try_new(aggregate(&wider)).unwrap(),
+            &routes,
+            &[],
+            true,
+        )
+        .unwrap()
+        .expect("the inner evaluated prefix still places below the aggregate");
+        assert!(
+            matches!(gathered_inner.cuts.as_slice(), [(0, cut)] if matches!(cut.expr, NativeExpr::Instant { .. })),
+            "a wider output grid keeps the inner cut in a nested placement as well"
         );
     }
 }

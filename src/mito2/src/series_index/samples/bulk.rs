@@ -25,9 +25,9 @@ use crate::access_layer::OperationType;
 use crate::cache::file_cache::{FileType, IndexKey};
 use crate::cache::write_cache::{UploadOptions, WriteCache};
 use crate::error::{OpenDalSnafu, Result};
+use crate::series_index::samples::NarthexFlushOutputs;
 use crate::series_index::samples::metadata::{Block, Column};
 use crate::series_index::samples::{MemoryArtifact, MemorySamplePart, ValueColumn};
-use crate::sst::file::FileMeta;
 use crate::sst::location::narthex_part_path;
 use crate::sst::{DEFAULT_WRITE_BUFFER_SIZE, DEFAULT_WRITE_CONCURRENCY};
 
@@ -59,20 +59,20 @@ impl NarthexBulkPart {
         Self(Arc::new(artifact), retained_bytes)
     }
 
-    pub(crate) fn flush_series_index(&self) -> Option<FileMeta> {
+    pub(crate) fn flush_outputs(&self) -> Option<NarthexFlushOutputs> {
         self.0
-            .flush_series_index
+            .flush_outputs
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
-    pub(crate) fn set_flush_series_index(&self, output: FileMeta) {
+    pub(crate) fn set_flush_outputs(&self, outputs: NarthexFlushOutputs) {
         *self
             .0
-            .flush_series_index
+            .flush_outputs
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(output);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outputs);
     }
 
     pub(crate) async fn upload(

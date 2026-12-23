@@ -44,12 +44,12 @@ use snafu::{OptionExt, ResultExt};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
-use tokio_util::task::AbortOnDropHandle;
 use tonic::Status;
 
 use crate::error::{
-    AuthSnafu, InvalidQuerySnafu, JoinTaskSnafu, Result, UnknownHintSnafu, UnreadPutResponsesSnafu,
+    AuthSnafu, InvalidQuerySnafu, Result, UnknownHintSnafu, UnreadPutResponsesSnafu,
 };
+use crate::grpc::cancellation::{TaskDropPolicy, await_request_task};
 use crate::grpc::flight::PutRecordBatchRequestStream;
 use crate::grpc::{FlightCompression, TonicResult, context_auth};
 use crate::metrics::{self, METRIC_AUTH_FAILURE, METRIC_SERVER_GRPC_DB_REQUEST_TIMER};
@@ -171,12 +171,12 @@ impl GreptimeRequestHandler {
         let handler = self.handler.clone();
         let runtime = self.runtime.clone();
         // SQL can contain writes or DDL; only explicit read-query variants are cancellable.
-        let cancel_on_drop = matches!(
-            &query,
+        let policy = match &query {
             QueryRequest::Query(ApiQueryRequest {
                 query: Some(Query::LogicalPlan(_) | Query::PromRangeQuery(_)),
-            })
-        );
+            }) => TaskDropPolicy::Abort,
+            _ => TaskDropPolicy::Detach,
+        };
         let request_type = request_type(&query).to_string();
         let timer = RequestTimer::new(query_ctx.clone(), request_type);
         let tracing_context = TracingContext::from_current_span();
@@ -202,17 +202,7 @@ impl GreptimeRequestHandler {
             };
 
             let result = match runtime {
-                Some(runtime) => {
-                    let task = runtime.spawn(result_future);
-                    let result = if cancel_on_drop {
-                        AbortOnDropHandle::new(task).await
-                    } else {
-                        // Writes must outlive the RPC to avoid cancellation between state updates.
-                        // https://www.greptime.com/blogs/2023-01-12-hidden-control-flow.html
-                        task.await
-                    };
-                    result.context(JoinTaskSnafu).flatten()
-                }
+                Some(runtime) => await_request_task(runtime.spawn(result_future), policy).await,
                 None => match AssertUnwindSafe(result_future).catch_unwind().await {
                     Ok(result) => result,
                     Err(payload) => {
@@ -433,6 +423,7 @@ mod tests {
     use snafu::ResultExt;
     use tokio::sync::Notify;
     use tokio::time::timeout;
+    use tokio_util::task::AbortOnDropHandle;
     use tonic::Code;
 
     use super::*;
