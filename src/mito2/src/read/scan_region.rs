@@ -2151,7 +2151,8 @@ impl ScanInput {
             .with_append_mode(self.append_mode)
             .with_total_rows(rows.unwrap_or(usize::MAX))
             .with_total_rows_is_exact(exact)
-            .with_metadata_aggr_stats(self.metadata_aggr_stats.clone());
+            .with_metadata_aggr_stats(self.metadata_aggr_stats.clone())
+            .with_num_sst_files(self.num_files());
         if let Some(counters) = self.query_stat_counters.clone() {
             properties.set_query_stat_counters(counters);
         }
@@ -2877,11 +2878,16 @@ impl StreamContext {
 
         impl fmt::Debug for InputWrapper<'_> {
             fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                if !self.input.files.is_empty() {
-                    write!(f, ", \"files\": ")?;
-                    f.debug_list()
-                        .entries(self.input.files.iter().map(|file| FileWrapper { file }))
-                        .finish()?;
+                for (name, files) in [
+                    ("files", &self.input.files),
+                    ("series_files", &self.input.narthex_series_indexes),
+                ] {
+                    if !files.is_empty() {
+                        write!(f, ", \"{name}\": ")?;
+                        f.debug_list()
+                            .entries(files.iter().map(|file| FileWrapper { file }))
+                            .finish()?;
+                    }
                 }
                 write!(f, ", \"flat_format\": {}", self.input.explain_flat_format)?;
                 #[cfg(feature = "enterprise")]

@@ -69,7 +69,8 @@ impl RetryHint {
         )
     }
 
-    /// Returns the retry hint encoded in gRPC error metadata.
+    /// Returns the retry hint encoded in the shared wire format, used by both
+    /// gRPC error metadata and the HTTP `x-greptime-err-retry-hint` header.
     pub fn as_str(self) -> &'static str {
         match self {
             RetryHint::Retryable => RETRY_HINT_RETRYABLE,
