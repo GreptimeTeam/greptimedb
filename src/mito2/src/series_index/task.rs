@@ -1302,13 +1302,22 @@ impl SeriesIndexTask {
                 None
             };
             self.spawn_attempt(
-                region,
+                region.clone(),
                 selected,
                 dispatch_permit,
                 local_permit,
                 wake,
                 parallel,
             );
+            // A retry kept for this instance has now had its turn, so it must not start
+            // another batch after this group's own retries finish.
+            if let Some(active) = self.active_by_region.get_mut(&region_id)
+                && active.deferred.as_ref().is_some_and(|deferred| {
+                    deferred.origin.as_ptr() == Arc::as_ptr(&region) && deferred.wake.replayed
+                })
+            {
+                active.deferred = None;
+            }
             if parallel {
                 let count = active + 1;
                 crate::metrics::SERIES_INDEX_REMOTE_DISPATCHES
