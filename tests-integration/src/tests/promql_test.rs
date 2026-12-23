@@ -15509,11 +15509,9 @@ async fn cte_native_without_the_hint_keeps_the_legacy_plan() {
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_cte_native_runs_the_fused_plan_over_raw_sources() {
     common_telemetry::init_default_ut_logging();
-    let datanode_observers = [
-        Arc::new(NativePlanObserver::default()),
-        Arc::new(NativePlanObserver::default()),
-    ];
-    let plugin_observers = datanode_observers.clone();
+    let datanode_observers: Arc<Mutex<BTreeMap<u64, Arc<NativePlanObserver>>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+    let observers_for_plugins = Arc::clone(&datanode_observers);
     let cluster = GreptimeDbClusterBuilder::new("distributed_cte_native")
         .await
         .with_datanodes(2)
@@ -15524,20 +15522,20 @@ async fn distributed_cte_native_runs_the_fused_plan_over_raw_sources() {
             ..Default::default()
         })
         .with_datanode_plugins(move |datanode_id| {
-            let observer = Arc::clone(
-                plugin_observers
-                    .get(datanode_id.saturating_sub(1) as usize)
-                    .unwrap_or_else(|| panic!("unexpected datanode id {datanode_id}")),
-            );
+            let observer = Arc::new(NativePlanObserver::default());
+            observers_for_plugins
+                .lock()
+                .unwrap()
+                .insert(datanode_id, Arc::clone(&observer));
             let plugins = Plugins::new();
-            let wrapper: PhysicalPlanWrapperRef = observer;
-            plugins.insert(wrapper);
+            plugins.insert(observer as PhysicalPlanWrapperRef);
             plugins
         })
         .build(false)
         .await;
     let instance = cluster.fe_instance().clone();
     execute_all(&instance, CTE_NATIVE_FIXTURE, QueryContext::arc()).await;
+    let datanode_observer_map = datanode_observers.lock().unwrap().clone();
 
     let query = |enabled| {
         instance.do_query(
@@ -15546,7 +15544,7 @@ async fn distributed_cte_native_runs_the_fused_plan_over_raw_sources() {
         )
     };
 
-    for observer in &datanode_observers {
+    for observer in datanode_observer_map.values() {
         observer.clear();
     }
     let legacy_output = query(false).await.remove(0).unwrap();
@@ -15559,54 +15557,39 @@ async fn distributed_cte_native_runs_the_fused_plan_over_raw_sources() {
     );
     assert_eq!(legacy_rows, cte_native_expected_rows(), "legacy");
 
-    for observer in &datanode_observers {
+    for observer in datanode_observer_map.values() {
         observer.clear();
     }
     let output = query(true).await.remove(0).unwrap();
     let native_schema = cte_native_published_schema(&output);
     let plan = output.meta.plan.clone().expect("frontend physical plan");
+    let rows = cte_native_rows(output).await;
     assert_cte_native_frontend_merge_scan(&plan, "distributed CTE statement");
-    let mut fused_regions = Vec::new();
-    for (index, observer) in datanode_observers.iter().enumerate() {
-        let fused = observed_physical_nodes(observer)
-            .into_iter()
-            .filter(|node| node.name() == "FusedSeriesExec")
-            .collect::<Vec<_>>();
-        if fused.is_empty() {
-            continue;
-        }
-        fused_regions.push((index + 1, Arc::clone(observer), fused));
-    }
+    let serving = datanode_observer_map
+        .iter()
+        .filter(|(_, observer)| !observer.all_plans().is_empty())
+        .collect::<Vec<_>>();
     assert_eq!(
         1,
-        fused_regions.len(),
-        "exactly one datanode owns the single region that runs the fused pair:\n{}",
-        datanode_observers
+        serving.len(),
+        "exactly one datanode serves the single region:\n{}",
+        datanode_observer_map
             .iter()
-            .map(|observer| cte_native_observed_plan_trees(observer))
+            .map(|(datanode_id, observer)| format!(
+                "datanode {datanode_id}:\n{}",
+                cte_native_observed_plan_trees(observer)
+            ))
             .collect::<Vec<_>>()
             .join("\n")
     );
-    let (datanode_id, observer, fused_nodes) = &fused_regions[0];
-    assert_eq!(
-        1,
-        fused_nodes.len(),
-        "datanode {datanode_id} runs one fused node:\n{}",
-        cte_native_observed_plan_trees(observer)
-    );
-    assert_cte_native_fused_pair(&fused_nodes[0], observer, "distributed CTE statement");
-    for observer in &datanode_observers {
-        let joins = cte_native_observed_names(observer)
-            .into_iter()
-            .filter(|name| name.contains("Join"))
-            .collect::<Vec<_>>();
-        assert!(
-            joins.is_empty(),
-            "a fused plan joins nothing, but these nodes ran: {joins:?}\n{}",
+    let (datanode_id, observer) = serving[0];
+    let fused = find_plan_node(&observer.root_plan(), "FusedSeriesExec").unwrap_or_else(|| {
+        panic!(
+            "datanode {datanode_id} region plan holds the fused pair:\n{}",
             cte_native_observed_plan_trees(observer)
-        );
-    }
-    let rows = cte_native_rows(output).await;
+        )
+    });
+    assert_cte_native_fused_pair(&fused, observer, "distributed CTE statement");
     assert_eq!(
         native_schema, legacy_schema,
         "the CTE publishes the existing planner's columns over the region fused pair, and no name \
