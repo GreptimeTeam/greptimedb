@@ -24446,7 +24446,10 @@ async fn rollup_cache_serves_a_sliding_request_like_the_original_plan() {
 /// written on both sides of a flush while `api/a/west` ends with a stale marker. Each matching
 /// series is answered once by the count, sums add their values, a regex that matches none answers
 /// nothing, the stale series is dropped, and the region's local projected scan reads no label it
-/// does not need. A grouped aggregate keeps and projects only the label it groups by.
+/// does not need. A grouped aggregate keeps and projects only the label it groups by. A second
+/// label-partitioned table puts the same grouping label in two regions on the two datanodes, each
+/// holding a different matching series and a rejected one, and the frontend folds their partial
+/// counts and sums into one group.
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_native_promql_narthex_count_projects_only_its_labels() {
     common_telemetry::init_default_ut_logging();
@@ -24747,5 +24750,118 @@ async fn distributed_native_promql_narthex_count_projects_only_its_labels() {
             let served = projected_labels(&region_plan());
             assert_eq!(projected, served, "{query}: projected labels");
         }
+    }
+
+    // A second, label-partitioned fixture puts one matching and one rejected series in each of
+    // two regions on the two datanodes. The regions share the `job` group the aggregate keeps
+    // while holding different series, so the frontend folds two partial states for one group,
+    // and each region's scan projects only `job` while `instance` stays in its filter.
+    crate::test_util::create_legacy_narthex_table(
+        &instance,
+        "CREATE TABLE narthex_count_split_phy (job STRING, instance STRING, pod_zone STRING, \
+         ts TIMESTAMP(3) TIME INDEX, val DOUBLE, PRIMARY KEY(job, instance, pod_zone)) \
+         PARTITION ON COLUMNS (pod_zone) (pod_zone < 'm', pod_zone >= 'm') ENGINE=metric \
+         WITH ('physical_metric_table'='true', 'sst_format'='narthex')",
+        QueryContext::arc(),
+    )
+    .await;
+    execute_all(
+        &instance,
+        "CREATE TABLE narthex_count_split (job STRING, instance STRING, pod_zone STRING, \
+         ts TIMESTAMP(3) TIME INDEX, val DOUBLE, PRIMARY KEY(job, instance, pod_zone)) \
+         ENGINE=metric WITH ('on_physical_table'='narthex_count_split_phy'); \
+         INSERT INTO narthex_count_split (job, instance, pod_zone, ts, val) VALUES \
+         ('api', 'a', 'east', 0, 1), ('api', 'a', 'east', 60000, 2), \
+         ('api', 'a', 'east', 120000, 3), ('api', 'a', 'east', 180000, 4), \
+         ('api', 'c', 'east', 0, 100), ('api', 'c', 'east', 60000, 100), \
+         ('api', 'c', 'east', 120000, 100), ('api', 'c', 'east', 180000, 100), \
+         ('api', 'b', 'west', 0, 10), ('api', 'b', 'west', 60000, 20), \
+         ('api', 'b', 'west', 120000, 30), ('api', 'b', 'west', 180000, 40), \
+         ('api', 'c', 'west', 0, 200), ('api', 'c', 'west', 60000, 200), \
+         ('api', 'c', 'west', 120000, 200), ('api', 'c', 'west', 180000, 200); \
+         ADMIN FLUSH_TABLE('narthex_count_split_phy'); \
+         ADMIN BUILD_SERIES_INDEX('narthex_count_split_phy')",
+        QueryContext::arc(),
+    )
+    .await;
+
+    let group = BTreeMap::from([("job".to_string(), "api".to_string())]);
+    for (query, values) in [
+        (
+            "count by (job) (narthex_count_split{instance=~\"a|b\"})",
+            [2.0, 2.0, 2.0, 2.0],
+        ),
+        (
+            "sum by (job) (narthex_count_split{instance=~\"a|b\"})",
+            [11.0, 22.0, 33.0, 44.0],
+        ),
+    ] {
+        clear();
+        let output = promql_output(&instance, query, "0", "180", "60s").await;
+        let plan = output
+            .meta
+            .plan
+            .clone()
+            .expect("the grouped aggregate plans on the frontend");
+        let (_, rows) = native_labelled_rows(output).await;
+        let expected = [0, 60_000, 120_000, 180_000]
+            .into_iter()
+            .zip(values)
+            .map(|(ts, value)| (ts, group.clone(), value))
+            .collect::<Vec<_>>();
+        assert_eq!(expected, rows, "{query}: {rows:#?}");
+        assert_eq!(
+            vec![2],
+            merge_scan_region_counts(&plan),
+            "{query}: both regions serve the aggregate: {plan:?}"
+        );
+
+        let served = observers.lock().unwrap();
+        assert_eq!(2, served.len(), "{query}: both datanodes are instrumented");
+        let mut regions = std::collections::BTreeSet::new();
+        for (datanode_id, observer) in served.iter() {
+            assert!(
+                !observer.all_plans().is_empty(),
+                "datanode {datanode_id} must serve a region of {query}"
+            );
+            let region_plan = observer.root_plan();
+            let projected = projected_labels(&region_plan);
+            assert_eq!(
+                vec!["job".to_string()],
+                projected,
+                "{query}: datanode {datanode_id} projects only the grouped tag: {projected:?}"
+            );
+            let mut scans = native_plan_nodes(&region_plan)
+                .into_iter()
+                .filter_map(|node| Arc::downcast::<SeriesScanExec>(node).ok());
+            let scan = scans.next().unwrap_or_else(|| {
+                panic!("datanode {datanode_id} reads a series scan for {query}")
+            });
+            assert!(
+                scans.next().is_none(),
+                "{query}: datanode {datanode_id} reads one series scan"
+            );
+            let RawLabelSource::PrimaryKey {
+                physical_metadata, ..
+            } = scan.scan_binding()
+            else {
+                panic!("datanode {datanode_id} reads a scan bound to its primary key");
+            };
+            let scanned = scan
+                .metrics()
+                .and_then(|metrics| metrics.output_rows())
+                .expect("the region series scan reports its output rows");
+            assert_eq!(
+                4, scanned,
+                "{query}: datanode {datanode_id} scans the four samples of its matching series \
+                 and filters the rejected one"
+            );
+            regions.insert(physical_metadata.region_id);
+        }
+        assert_eq!(
+            2,
+            regions.len(),
+            "{query}: the two datanodes scan two distinct regions"
+        );
     }
 }
