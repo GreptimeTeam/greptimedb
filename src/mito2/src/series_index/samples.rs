@@ -46,6 +46,7 @@ use crate::series_index::columnar::{invalid, require, unsupported};
 use crate::series_index::{MetricSeriesId, TABLE_ID_COLUMN, TSID_COLUMN};
 use crate::sst::file::FileMeta;
 use crate::sst::file::NarthexSamplePartMeta;
+use crate::sst::index::IndexOutput;
 
 /// Reject unsupported narthex schemas before accepting mutations that cannot flush.
 pub(crate) fn validate_narthex_metadata(
@@ -330,12 +331,23 @@ impl From<&MemorySamplePart> for NarthexSamplePartMeta {
 #[derive(Debug)]
 struct MemoryArtifact {
     file_id: FileId,
-    /// Series file and sidecar published together on a retry of this encoded part.
-    flush_series_index: Mutex<Option<FileMeta>>,
+    /// Artifacts one attempt produced for this encoded part, reused by a retry.
+    flush_outputs: Mutex<Option<NarthexFlushOutputs>>,
     parts: Vec<MemorySamplePart>,
     series: crate::series_index::columnar::writer::EncodedSeries,
     blocks: Vec<(usize, metadata::Block)>,
     fields: Vec<ValueColumn>,
+}
+
+/// Everything one encoded-part attempt publishes beyond the samples bytes.
+///
+/// The two artifacts are cached together because a retry must reuse exactly what the
+/// attempt that uploaded the part produced: the series index it wrote, and the sidecar
+/// of the samples part itself, including an explicitly empty one.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NarthexFlushOutputs {
+    pub(crate) series_index: Option<FileMeta>,
+    pub(crate) samples_index: Option<IndexOutput>,
 }
 
 impl Manifest {

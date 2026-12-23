@@ -14,8 +14,32 @@
 
 use std::future::Future;
 
+use snafu::ResultExt;
 use tokio::select;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
+
+use crate::error::{self, JoinTaskSnafu};
+
+/// Controls what happens to a spawned task when the RPC stops waiting for it.
+pub(super) enum TaskDropPolicy {
+    Abort,
+    // Mutations must outlive the RPC to avoid cancellation between state updates.
+    // https://www.greptime.com/blogs/2023-01-12-hidden-control-flow.html
+    Detach,
+}
+
+pub(super) async fn await_request_task<T>(
+    task: JoinHandle<error::Result<T>>,
+    policy: TaskDropPolicy,
+) -> error::Result<T> {
+    let result = match policy {
+        TaskDropPolicy::Abort => AbortOnDropHandle::new(task).await,
+        TaskDropPolicy::Detach => task.await,
+    };
+    result.context(JoinTaskSnafu)?
+}
 
 type Result<T> = std::result::Result<tonic::Response<T>, tonic::Status>;
 

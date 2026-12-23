@@ -1687,7 +1687,6 @@ fn can_load_cache(state: RegionRoleState) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Arc;
     use store_api::codec::PrimaryKeyEncoding;
 
@@ -1737,7 +1736,7 @@ mod tests {
     fn build_test_manifest(sst_format: FormatType) -> RegionManifest {
         RegionManifest {
             metadata: Arc::new(sst_region_metadata()),
-            files: HashMap::new(),
+            files: Default::default(),
             removed_files: RemovedFilesRecord::default(),
             flushed_entry_id: 0,
             flushed_sequence: 0,
