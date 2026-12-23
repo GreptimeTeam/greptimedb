@@ -455,6 +455,8 @@ impl FlownodeEngine {
                 reason: "Flow consistent check task already exists",
             }
         );
+        self.done_recovering
+            .store(false, std::sync::atomic::Ordering::Release);
         let task = ConsistentCheckTask::start_check_task(self).await?;
         *check_task = Some(task);
         Ok(())
@@ -471,7 +473,11 @@ impl FlownodeEngine {
             }
         );
 
-        check_task.take().unwrap().stop().await?;
+        let result = check_task.as_mut().unwrap().stop().await;
+        check_task.take();
+        self.done_recovering
+            .store(false, std::sync::atomic::Ordering::Release);
+        result?;
         info!("Stopped flow consistent check task");
         Ok(())
     }
@@ -580,16 +586,20 @@ impl ConsistentCheckTask {
         Ok(())
     }
 
-    async fn stop(self) -> Result<(), Error> {
-        self.shutdown_tx.send(()).await.map_err(|_| {
-            IllegalCheckTaskStateSnafu {
-                reason: "Failed to send shutdown signal",
+    async fn stop(&mut self) -> Result<(), Error> {
+        let result = match self.shutdown_tx.try_send(()) {
+            Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                Err(IllegalCheckTaskStateSnafu {
+                    reason: "Failed to send shutdown signal",
+                }
+                .build())
             }
-            .build()
-        })?;
-        // abort so no need to wait
+        };
         self.handle.abort();
-        Ok(())
+        // Wait for the aborted task so an older start cannot signal recovery for a newer one.
+        let _ = (&mut self.handle).await;
+        result
     }
 }
 
@@ -963,14 +973,14 @@ mod tests {
     use common_meta::ddl::create_flow::INTERNAL_EVAL_SCHEDULE_KEY;
     use common_meta::key::TableMetadataManager;
     use common_meta::key::flow::FlowMetadataManager;
-    use common_meta::key::flow::flow_info::FlowInfoValue;
+    use common_meta::key::flow::flow_info::{FlowInfoValue, FlowScheduleConfig};
     use common_meta::key::table_route::TableRouteValue;
     use common_meta::key::test_utils::new_test_table_info_with_name;
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use query::options::QueryOptions;
     use session::context::QueryContext;
     use table::table_name::TableName;
-    use tokio::sync::oneshot;
+    use tokio::sync::Notify;
 
     use super::{
         FlownodeEngine, decode_admin_args, decode_internal_eval_schedule, serve_flow_admin,
@@ -1078,8 +1088,104 @@ mod tests {
         assert!(!flow_options.contains_key(INTERNAL_EVAL_SCHEDULE_KEY));
     }
 
+    const OLD_SQL: &str = "SELECT number, ts FROM numbers_with_ts";
+    const NEW_SQL: &str = "SELECT number, ts FROM numbers_with_ts WHERE number > 1";
+    const OLD_AFFECTED_ROWS: usize = 3;
+    const NEW_AFFECTED_ROWS: usize = 7;
+
+    struct FakeExecution {
+        query: String,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::BatchingExecution for FakeExecution {
+        async fn execute_once(
+            self: Arc<Self>,
+            _guard: crate::BatchingExecutionGuard,
+            _task: &crate::BatchingTask,
+            _engine: &query::QueryEngineRef,
+            _frontend: &Arc<FrontendClient>,
+            _max_window_cnt: Option<usize>,
+        ) -> crate::ExecuteOnceOutcome {
+            let affected_rows = match self.query.as_str() {
+                OLD_SQL => OLD_AFFECTED_ROWS,
+                NEW_SQL => NEW_AFFECTED_ROWS,
+                sql => panic!("unexpected flow execution for SQL: {sql}"),
+            };
+            crate::ExecuteOnceOutcome {
+                new_query: None,
+                result: Ok(Some((affected_rows, Duration::ZERO))),
+            }
+        }
+    }
+
+    struct GatedExecutionFactory {
+        entered: Notify,
+        release: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::BatchingExecutionFactory for GatedExecutionFactory {
+        async fn create(
+            &self,
+            task: &crate::BatchingTask,
+            _sink: table::TableRef,
+            _engine: &query::QueryEngineRef,
+            _frontend: &Arc<FrontendClient>,
+        ) -> crate::Result<Option<Arc<dyn crate::BatchingExecution>>> {
+            let query = task.config.query.clone();
+            if query == OLD_SQL {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(Some(Arc::new(FakeExecution { query })))
+        }
+    }
+
+    async fn wait_until_recovered(engine: &FlownodeEngine) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !engine.is_recover_done() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("flow recovery should finish");
+    }
+
+    fn restart_create_request(
+        flow_id: u64,
+        sql: &str,
+        schedule: &FlowScheduleConfig,
+    ) -> FlowRequest {
+        FlowRequest {
+            header: Some(FlowRequestHeader {
+                query_context: Some(QueryContext::arc().as_ref().clone().into()),
+                ..Default::default()
+            }),
+            body: Some(flow_request::Body::Create(CreateRequest {
+                flow_id: Some(ProtoFlowId { id: flow_id as u32 }),
+                source_table_ids: vec![ProtoTableId { id: 1 }],
+                sink_table_name: Some(ProtoTableName {
+                    catalog_name: "greptime".into(),
+                    schema_name: "public".into(),
+                    table_name: "numbers_with_ts".into(),
+                }),
+                create_if_not_exists: true,
+                expire_after: None,
+                eval_interval: Some(api::v1::EvalInterval { seconds: 10 }),
+                comment: String::new(),
+                sql: sql.into(),
+                flow_options: HashMap::from([(
+                    INTERNAL_EVAL_SCHEDULE_KEY.to_string(),
+                    serde_json::to_string(schedule).unwrap(),
+                )]),
+                or_replace: true,
+            })),
+        }
+    }
+
     #[tokio::test]
-    async fn test_external_create_waits_for_startup_recovery() {
+    async fn test_restart_recovery_blocks_replacement_until_old_definition_is_recovered() {
         const TEST_TIMEOUT: Duration = Duration::from_secs(10);
         const FLOW_ID: u64 = 9426;
 
@@ -1103,79 +1209,116 @@ mod tests {
         let catalog_manager = query_engine.engine_state().catalog_manager().clone();
         let (frontend_client, _handler) =
             FrontendClient::from_empty_grpc_handler(QueryOptions::default());
-        let batching = Arc::new(BatchingEngine::new(
+        let factory = Arc::new(GatedExecutionFactory {
+            entered: Notify::new(),
+            release: Notify::new(),
+        });
+        let batching = Arc::new(BatchingEngine::new_with_execution(
             Arc::new(frontend_client),
             query_engine,
             flow_meta.clone(),
             table_meta,
             catalog_manager.clone(),
             BatchingModeOptions::default(),
+            Some(factory.clone()),
         ));
         let engine = Arc::new(FlownodeEngine::new(
             None,
             batching,
-            flow_meta,
+            flow_meta.clone(),
             catalog_manager,
             Plugins::new(),
         ));
 
-        let (entered_tx, entered_rx) = oneshot::channel();
-        let (release_tx, release_rx) = oneshot::channel();
-        let recovery_engine = engine.clone();
-        let recovery = common_runtime::spawn_global(async move {
-            let _ = entered_tx.send(());
-            let _ = release_rx.await;
-            recovery_engine.set_done_recovering();
-        });
-        tokio::time::timeout(TEST_TIMEOUT, entered_rx)
+        engine.start_flow_consistent_check_task().await.unwrap();
+        wait_until_recovered(engine.as_ref()).await;
+        assert!(engine.is_recover_done());
+        let err = engine.start_flow_consistent_check_task().await.unwrap_err();
+        assert!(matches!(err, Error::IllegalCheckTaskState { .. }), "{err}");
+        assert!(engine.is_recover_done());
+        engine.stop_flow_consistent_check_task().await.unwrap();
+        assert!(!engine.is_recover_done());
+
+        let schedule = FlowScheduleConfig::default_with_start(4_000_000_000, 10);
+        flow_meta
+            .create_flow_metadata(
+                FLOW_ID as u32,
+                FlowInfoValue {
+                    source_table_ids: vec![1],
+                    all_source_table_names: vec![TableName::new(
+                        "greptime",
+                        "public",
+                        "numbers_with_ts",
+                    )],
+                    unresolved_source_table_names: vec![],
+                    sink_table_name: TableName::new("greptime", "public", "numbers_with_ts"),
+                    flownode_ids: Default::default(),
+                    catalog_name: "greptime".to_string(),
+                    query_context: None,
+                    flow_name: "restart_flow".to_string(),
+                    raw_sql: OLD_SQL.to_string(),
+                    expire_after: None,
+                    eval_interval_secs: Some(10),
+                    comment: String::new(),
+                    options: Default::default(),
+                    status: Default::default(),
+                    created_time: Default::default(),
+                    updated_time: Default::default(),
+                    eval_schedule: Some(schedule.clone()),
+                    allow_sink_create: true,
+                },
+                vec![],
+            )
             .await
-            .expect("recovery task should start")
             .unwrap();
 
-        let request = FlowRequest {
-            header: Some(FlowRequestHeader {
-                query_context: Some(QueryContext::arc().as_ref().clone().into()),
-                ..Default::default()
-            }),
-            body: Some(flow_request::Body::Create(CreateRequest {
-                flow_id: Some(ProtoFlowId { id: FLOW_ID as u32 }),
-                source_table_ids: vec![ProtoTableId { id: 1 }],
-                sink_table_name: Some(ProtoTableName {
-                    catalog_name: "greptime".into(),
-                    schema_name: "public".into(),
-                    table_name: "numbers_with_ts".into(),
-                }),
-                create_if_not_exists: true,
-                expire_after: None,
-                eval_interval: Some(api::v1::EvalInterval { seconds: 10 }),
-                comment: String::new(),
-                sql: "SELECT number, ts FROM numbers_with_ts".into(),
-                flow_options: HashMap::new(),
-                or_replace: true,
-            })),
-        };
+        engine.start_flow_consistent_check_task().await.unwrap();
+        tokio::time::timeout(TEST_TIMEOUT, factory.entered.notified())
+            .await
+            .expect("restarted recovery should enter old flow creation");
 
-        tokio::time::timeout(
+        let request = restart_create_request(FLOW_ID, NEW_SQL, &schedule);
+        let pending = tokio::time::timeout(
             TEST_TIMEOUT,
             common_meta::node_manager::Flownode::handle(engine.as_ref(), request.clone()),
         )
         .await
-        .expect("CREATE must refuse while recovery is held")
-        .unwrap_err();
-        assert!(!engine.is_recover_done());
-        assert!(!engine.flow_exist(FLOW_ID).await.unwrap());
+        .expect("replacement request should be answered while recovery is held");
+        let done_while_pending = engine.is_recover_done();
+        let existed_while_pending = engine.flow_exist(FLOW_ID).await.unwrap();
 
-        release_tx.send(()).unwrap();
-        tokio::time::timeout(TEST_TIMEOUT, recovery)
+        factory.release.notify_one();
+        wait_until_recovered(engine.as_ref()).await;
+        let old_rows = engine
+            .batching_engine()
+            .flush_flow_inner(FLOW_ID)
             .await
-            .unwrap()
             .unwrap();
-        assert!(engine.is_recover_done());
 
         common_meta::node_manager::Flownode::handle(engine.as_ref(), request)
             .await
             .unwrap();
-        assert!(engine.flow_exist(FLOW_ID).await.unwrap());
+        let new_rows = engine
+            .batching_engine()
+            .flush_flow_inner(FLOW_ID)
+            .await
+            .unwrap();
+        engine.stop_flow_consistent_check_task().await.unwrap();
+
+        assert!(!done_while_pending, "restarted checker must recover first");
+        let err = pending.expect_err("replacement must be refused while recovery is pending");
+        assert!(
+            matches!(
+                &err,
+                common_meta::error::Error::External { source, .. }
+                    if source.to_string().contains("still recovering")
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert!(!existed_while_pending);
+        assert_eq!(OLD_AFFECTED_ROWS, old_rows);
+        assert_eq!(NEW_AFFECTED_ROWS, new_rows);
+        assert!(!engine.is_recover_done());
     }
 
     struct RecordingHandler {

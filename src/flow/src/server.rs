@@ -213,8 +213,9 @@ impl FlownodeInstance {
 
     async fn stop_background_tasks(&mut self) -> Result<(), Error> {
         let check_result = if self.consistent_check_task_started {
+            let result = self.flow_engine().stop_flow_consistent_check_task().await;
             self.consistent_check_task_started = false;
-            self.flow_engine().stop_flow_consistent_check_task().await
+            result
         } else {
             Ok(())
         };
