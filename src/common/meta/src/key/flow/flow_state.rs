@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -200,6 +201,10 @@ pub struct FlowStateValue {
     /// TODO(#7987-followup): not yet propagated via the heartbeat wire format in distributed mode.
     #[serde(default)]
     pub start_time_map: BTreeMap<FlowId, i64>,
+    /// For each flow, the last execution error and its timestamp in unix milliseconds.
+    /// TODO: It isn’t propagated through the distributed heartbeat protocol yet, right now it only works in standalone mode.
+    #[serde(default)]
+    pub last_exec_error_map: BTreeMap<FlowId, LastExecutionError>,
 }
 
 impl FlowStateValue {
@@ -207,11 +212,13 @@ impl FlowStateValue {
         state_size: BTreeMap<FlowId, usize>,
         last_exec_time_map: BTreeMap<FlowId, i64>,
         start_time_map: BTreeMap<FlowId, i64>,
+        last_exec_error_map: BTreeMap<FlowId, LastExecutionError>,
     ) -> Self {
         Self {
             state_size,
             last_exec_time_map,
             start_time_map,
+            last_exec_error_map,
         }
     }
 }
@@ -286,6 +293,8 @@ impl FlowStateManager {
     /// user-invisible until the owning flownode reports again (or stops
     /// heartbeating forever, in which case the stale flow id lingers in the
     /// aggregate but is never joined against any flow metadata).
+    ///
+    /// The current merge strategy for `last_exec_error_map` is to merge by the latest `occurred_at_millis` and discard old errors that are earlier than the global `last_exec_time_map`.
     pub async fn merge(&self, node_id: u64, incoming: FlowStateValue) -> Result<()> {
         let _guard = self.merge_lock.lock().await;
 
@@ -301,6 +310,7 @@ impl FlowStateManager {
         let mut state_size = BTreeMap::new();
         let mut last_exec_time_map = BTreeMap::new();
         let mut start_time_map = BTreeMap::new();
+        let mut last_exec_error_map = BTreeMap::new();
         for kv in resp.kvs {
             let state = FlowStateValue::try_from_raw_value(&kv.value)?;
             for (flow_id, size) in state.state_size {
@@ -321,10 +331,39 @@ impl FlowStateManager {
                     .and_modify(|v: &mut i64| *v = (*v).max(ts))
                     .or_insert(ts);
             }
+            for (flow_id, err) in state.last_exec_error_map {
+                match last_exec_error_map.entry(flow_id) {
+                    Entry::Vacant(e) => {
+                        e.insert(err);
+                    }
+                    Entry::Occupied(mut e) => {
+                        if e.get().occurred_at_millis < err.occurred_at_millis {
+                            *e.get_mut() = err;
+                        }
+                    }
+                }
+            }
         }
 
         // 3. Write the aggregated value to the global key.
-        let aggregated = FlowStateValue::new(state_size, last_exec_time_map, start_time_map);
+        let mut aggregated = FlowStateValue::new(
+            state_size,
+            last_exec_time_map,
+            start_time_map,
+            last_exec_error_map,
+        );
+        // Delete the zombie error. If a flow reported error in old flownode, then migrate to a new flownode and execute successfully, may leave zombie error.The cleanup logic assumes wall-clock time only moves forward. If clocks differ across nodes, or NTP turns a machine’s clock backward, it may mistakenly delete errors that are still active. We’ll revisit this when we add distributed heartbeats later.
+        aggregated.last_exec_error_map.retain(
+            |flow_id,
+             LastExecutionError {
+                 occurred_at_millis, ..
+             }| {
+                aggregated
+                    .last_exec_time_map
+                    .get(flow_id)
+                    .is_none_or(|last_exec_time| *occurred_at_millis >= *last_exec_time)
+            },
+        );
         let key = FlowStateKey::new().to_bytes();
         let value = aggregated.try_as_raw_value()?;
         let req = PutRequest::new().with_key(key).with_value(value);
@@ -343,6 +382,17 @@ pub struct FlowStat {
     /// For each flow, the time the flow first executed, in unix timestamp milliseconds.
     /// TODO(#7987-followup): not yet propagated via the heartbeat wire format in distributed mode.
     pub start_time_map: BTreeMap<FlowId, i64>,
+    /// For each flow, the last execution error used to report error to users and its timestamp recorded in unix milliseconds.
+    pub last_exec_error_map: BTreeMap<FlowId, LastExecutionError>,
+}
+
+/// The last execution error recorded for a flow.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct LastExecutionError {
+    /// User-facing, size-bounded error message.
+    pub message: String,
+    /// When the error occurred, in Unix timestamp milliseconds.
+    pub occurred_at_millis: i64,
 }
 
 impl From<FlowStateValue> for FlowStat {
@@ -351,6 +401,7 @@ impl From<FlowStateValue> for FlowStat {
             state_size: value.state_size,
             last_exec_time_map: value.last_exec_time_map,
             start_time_map: value.start_time_map,
+            last_exec_error_map: value.last_exec_error_map,
         }
     }
 }
@@ -361,6 +412,7 @@ impl From<FlowStat> for FlowStateValue {
             state_size: value.state_size,
             last_exec_time_map: value.last_exec_time_map,
             start_time_map: value.start_time_map,
+            last_exec_error_map: value.last_exec_error_map,
         }
     }
 }
@@ -390,8 +442,15 @@ mod tests {
         assert_eq!(value.last_exec_time_map, expected_last_exec_time_map);
 
         // serde(default) kicks in: old persisted data must not break,
-        // and the new field defaults to empty.
+        // and the new fields default to empty.
         assert!(value.start_time_map.is_empty());
+        assert!(value.last_exec_error_map.is_empty());
+
+        // Format with start_time_map but without last_exec_error_map must also decode cleanly.
+        let without_error_json = r#"{"state_size":{"1":1024},"last_exec_time_map":{"1":1700000000000},"start_time_map":{"1":1699999000000}}"#;
+        let value: FlowStateValue = serde_json::from_str(without_error_json).unwrap();
+        assert_eq!(value.start_time_map.get(&1), Some(&1699999000000));
+        assert!(value.last_exec_error_map.is_empty());
     }
 
     #[test]
@@ -402,18 +461,31 @@ mod tests {
         last_exec_time_map.insert(FlowId::from(1u32), 1700000000000i64);
         let mut start_time_map = BTreeMap::new();
         start_time_map.insert(FlowId::from(1u32), 1700000000000i64);
+        let last_err = LastExecutionError {
+            message: "query failed: sink not found".to_string(),
+            occurred_at_millis: 1_700_000_001_000,
+        };
+        let last_exec_error_map = BTreeMap::from([(FlowId::from(1u32), last_err.clone())]);
 
         let value = FlowStateValue {
             state_size,
             last_exec_time_map,
             start_time_map,
+            last_exec_error_map,
         };
 
         let json = serde_json::to_string(&value).unwrap();
         assert!(json.contains("start_time_map"));
+        assert!(json.contains("last_exec_error_map"));
+        assert!(json.contains("message"));
+        assert!(json.contains("occurred_at_millis"));
 
         let decoded: FlowStateValue = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, value);
+
+        let stat = FlowStat::from(value.clone());
+        assert_eq!(stat.last_exec_error_map.get(&1), Some(&last_err));
+        assert_eq!(FlowStateValue::from(stat), value);
     }
 
     use std::sync::Arc;
@@ -422,7 +494,23 @@ mod tests {
     use crate::kv_backend::memory::MemoryKvBackend;
 
     fn state(last_exec_time_map: BTreeMap<FlowId, i64>) -> FlowStateValue {
-        FlowStateValue::new(BTreeMap::new(), last_exec_time_map, BTreeMap::new())
+        FlowStateValue::new(
+            BTreeMap::new(),
+            last_exec_time_map,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
+    }
+
+    fn state_with_errors(
+        last_exec_error_map: BTreeMap<FlowId, LastExecutionError>,
+    ) -> FlowStateValue {
+        FlowStateValue::new(
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            last_exec_error_map,
+        )
     }
 
     #[tokio::test]
@@ -508,6 +596,7 @@ mod tests {
                     BTreeMap::from([(1, 1024)]),
                     BTreeMap::from([(1, 100)]),
                     BTreeMap::new(),
+                    BTreeMap::new(),
                 ),
             )
             .await
@@ -518,6 +607,7 @@ mod tests {
                 FlowStateValue::new(
                     BTreeMap::from([(1, 2048)]),
                     BTreeMap::from([(1, 50)]),
+                    BTreeMap::new(),
                     BTreeMap::new(),
                 ),
             )
@@ -620,5 +710,158 @@ mod tests {
         assert!(dump.contains_key(&global_key));
         let value = FlowStateValue::try_from_raw_value(dump.get(&global_key).unwrap()).unwrap();
         assert_eq!(value.last_exec_time_map.get(&1), Some(&100));
+    }
+
+    #[tokio::test]
+    async fn test_merge_aggregates_last_exec_error_map_by_latest_error_time() {
+        let manager = FlowStateManager::new(Arc::new(MemoryKvBackend::default()));
+
+        let older_err = LastExecutionError {
+            message: "older error".to_string(),
+            occurred_at_millis: 100,
+        };
+        let node1_flow2_err = LastExecutionError {
+            message: "node1 flow2 error".to_string(),
+            occurred_at_millis: 200,
+        };
+        let newer_err = LastExecutionError {
+            message: "newer error".to_string(),
+            occurred_at_millis: 300,
+        };
+        let node2_flow3_err = LastExecutionError {
+            message: "node2 flow3 error".to_string(),
+            occurred_at_millis: 150,
+        };
+        let mid_err = LastExecutionError {
+            message: "mid error".to_string(),
+            occurred_at_millis: 250,
+        };
+
+        manager
+            .merge(
+                1,
+                state_with_errors(BTreeMap::from([
+                    (1, older_err.clone()),
+                    (2, node1_flow2_err.clone()),
+                ])),
+            )
+            .await
+            .unwrap();
+        manager
+            .merge(
+                2,
+                state_with_errors(BTreeMap::from([
+                    (1, newer_err.clone()),
+                    (3, node2_flow3_err.clone()),
+                ])),
+            )
+            .await
+            .unwrap();
+
+        let value = manager.get().await.unwrap().unwrap();
+        assert_eq!(value.last_exec_error_map.get(&1), Some(&newer_err));
+        assert_eq!(value.last_exec_error_map.get(&2), Some(&node1_flow2_err));
+        assert_eq!(value.last_exec_error_map.get(&3), Some(&node2_flow3_err));
+
+        // A third node reporting an older error for flow 1 must not replace the newer error.
+        manager
+            .merge(3, state_with_errors(BTreeMap::from([(1, mid_err.clone())])))
+            .await
+            .unwrap();
+        let value = manager.get().await.unwrap().unwrap();
+        assert_eq!(value.last_exec_error_map.get(&1), Some(&newer_err));
+
+        // Same node replacing its own flow with an earlier occurred_at_millis wins in arrival order.
+        let rolled_back_err = LastExecutionError {
+            message: "restarted node error".to_string(),
+            occurred_at_millis: 50,
+        };
+        manager
+            .merge(
+                1,
+                state_with_errors(BTreeMap::from([
+                    (1, older_err),
+                    (2, rolled_back_err.clone()),
+                ])),
+            )
+            .await
+            .unwrap();
+        let value = manager.get().await.unwrap().unwrap();
+        assert_eq!(value.last_exec_error_map.get(&2), Some(&rolled_back_err));
+
+        // When node 2 reports empty state, its entries are removed and flow 1 falls back to
+        // the latest error among the remaining nodes (node 3's mid_err).
+        manager
+            .merge(2, state_with_errors(BTreeMap::new()))
+            .await
+            .unwrap();
+        let value = manager.get().await.unwrap().unwrap();
+        assert_eq!(value.last_exec_error_map.get(&1), Some(&mid_err));
+        assert_eq!(value.last_exec_error_map.get(&2), Some(&rolled_back_err));
+        assert!(!value.last_exec_error_map.contains_key(&3));
+    }
+
+    #[tokio::test]
+    async fn test_merge_drops_stale_error_older_than_last_exec_time() {
+        let manager = FlowStateManager::new(Arc::new(MemoryKvBackend::default()));
+
+        let stale_err = LastExecutionError {
+            message: "old node error".to_string(),
+            occurred_at_millis: 100,
+        };
+        let same_ts_err = LastExecutionError {
+            message: "same timestamp error".to_string(),
+            occurred_at_millis: 200,
+        };
+        let newer_err = LastExecutionError {
+            message: "newer error".to_string(),
+            occurred_at_millis: 300,
+        };
+
+        // Node 1 reported an error for flow 1 at t=100 before flow 1 migrated to node 2.
+        manager
+            .merge(1, state_with_errors(BTreeMap::from([(1, stale_err)])))
+            .await
+            .unwrap();
+        // Node 2 executes flow 1 successfully at t=200: the older zombie error must be cleared.
+        manager
+            .merge(2, state(BTreeMap::from([(1, 200)])))
+            .await
+            .unwrap();
+        let value = manager.get().await.unwrap().unwrap();
+        assert_eq!(value.last_exec_time_map.get(&1), Some(&200));
+        assert!(!value.last_exec_error_map.contains_key(&1));
+
+        // An error with occurred_at_millis == last_exec_time is retained.
+        manager
+            .merge(
+                2,
+                FlowStateValue::new(
+                    BTreeMap::new(),
+                    BTreeMap::from([(1, 200)]),
+                    BTreeMap::new(),
+                    BTreeMap::from([(1, same_ts_err.clone())]),
+                ),
+            )
+            .await
+            .unwrap();
+        let value = manager.get().await.unwrap().unwrap();
+        assert_eq!(value.last_exec_error_map.get(&1), Some(&same_ts_err));
+
+        // An error strictly newer than last_exec_time is retained.
+        manager
+            .merge(
+                2,
+                FlowStateValue::new(
+                    BTreeMap::new(),
+                    BTreeMap::from([(1, 200)]),
+                    BTreeMap::new(),
+                    BTreeMap::from([(1, newer_err.clone())]),
+                ),
+            )
+            .await
+            .unwrap();
+        let value = manager.get().await.unwrap().unwrap();
+        assert_eq!(value.last_exec_error_map.get(&1), Some(&newer_err));
     }
 }

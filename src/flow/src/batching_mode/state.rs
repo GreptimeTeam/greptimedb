@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
+use common_meta::key::flow::flow_state::LastExecutionError;
 use common_telemetry::debug;
 use common_time::Timestamp;
 use datatypes::value::Value;
@@ -46,6 +47,8 @@ pub struct TaskState {
     last_query_duration: Duration,
     /// Last successful execution time in unix timestamp milliseconds.
     last_exec_time_millis: Option<i64>,
+    /// Last execution error, if any.
+    last_exec_error: Option<LastExecutionError>,
     /// First execution time in unix timestamp milliseconds, set once.
     start_time_millis: Option<i64>,
     /// Dirty Time windows need to be updated
@@ -81,6 +84,7 @@ impl TaskState {
             last_update_time: Instant::now(),
             last_query_duration: Duration::from_secs(0),
             last_exec_time_millis: None,
+            last_exec_error: None,
             start_time_millis: None,
             dirty_time_windows,
             checkpoint_mode: CheckpointMode::FullSnapshot,
@@ -116,6 +120,21 @@ impl TaskState {
 
     pub fn last_execution_time_millis(&self) -> Option<i64> {
         self.last_exec_time_millis
+    }
+
+    pub fn last_execution_error(&self) -> Option<LastExecutionError> {
+        self.last_exec_error.clone()
+    }
+
+    pub fn set_last_execution_error(&mut self, error: Option<String>) {
+        if let Some(message) = error {
+            self.last_exec_error = Some(LastExecutionError {
+                message,
+                occurred_at_millis: common_time::util::current_time_millis(),
+            });
+        } else {
+            self.last_exec_error = None;
+        }
     }
 
     /// First execution time in unix timestamp milliseconds, set once.
@@ -1017,6 +1036,54 @@ mod test {
 
         state.after_query_exec(std::time::Duration::from_millis(1), true);
         assert!(state.last_execution_time_millis().is_some());
+    }
+
+    #[test]
+    fn test_task_state_records_and_clears_last_execution_error() {
+        let query_ctx = QueryContext::arc();
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        let mut state = TaskState::new(query_ctx, rx);
+
+        assert_eq!(None, state.last_execution_error());
+
+        state.set_last_execution_error(None);
+        assert_eq!(None, state.last_execution_error());
+
+        let before = common_time::util::current_time_millis();
+        state.set_last_execution_error(Some("first error".to_string()));
+        let after = common_time::util::current_time_millis();
+
+        let first = state
+            .last_execution_error()
+            .expect("error should be recorded");
+        assert_eq!(first.message, "first error");
+        assert!(
+            first.occurred_at_millis >= before && first.occurred_at_millis <= after,
+            "unexpected timestamp {} outside [{}, {}]",
+            first.occurred_at_millis,
+            before,
+            after
+        );
+
+        // Passing a new error overwrites the previous one.
+        state.set_last_execution_error(Some("second error".to_string()));
+        let second = state
+            .last_execution_error()
+            .expect("updated error should be recorded");
+        assert_eq!(second.message, "second error");
+        assert!(second.occurred_at_millis >= first.occurred_at_millis);
+
+        // Passing None clears the recorded error (e.g. after a subsequent success).
+        state.set_last_execution_error(None);
+        assert_eq!(None, state.last_execution_error());
+
+        // A later failure can record an error again after clearing.
+        state.set_last_execution_error(Some("third error".to_string()));
+        let third = state
+            .last_execution_error()
+            .expect("error should be recorded again after clearing");
+        assert_eq!(third.message, "third error");
+        assert!(third.occurred_at_millis >= second.occurred_at_millis);
     }
 
     #[test]
