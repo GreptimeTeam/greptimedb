@@ -310,7 +310,12 @@ impl<S> RegionWorkerLoop<S> {
             compaction_time_window: None,
             flushed_entry_id: None,
             flushed_sequence: None,
-            committed_sequence: None,
+            // Copied Narthex rows keep the source's sequences, so later writes must start above them.
+            committed_sequence: narthex_format.then(|| {
+                source_region_manifest
+                    .flushed_sequence
+                    .max(source_region_manifest.committed_sequence.unwrap_or(0))
+            }),
             ..Default::default()
         };
         info!(
