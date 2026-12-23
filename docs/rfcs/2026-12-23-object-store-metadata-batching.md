@@ -1,5 +1,5 @@
 ---
-Feature Name: Object Store Metadata Backend — Request Batching and Immutable Batches
+Feature Name: Object Store Metadata Backend — Request Batching and WAL Commit Protocol
 Tracking Issue: TBD
 Date: 2026-12-23
 Author: Alorun
@@ -8,9 +8,9 @@ Status: Draft for discussion
 
 # Summary
 
-This RFC proposes a commit protocol for the object store metadata backend in GreptimeDB Metasrv. The Leader groups concurrent metadata writes into an ordered, immutable batch. It stores the batch as a new object, then publishes the batch by conditionally replacing the Authority Head with a compare-and-swap (CAS).
+The Metasrv Leader executes a batch of metadata requests tentatively in queue order, writes the original requests to an immutable write-ahead log (WAL) object, and publishes the batch by conditionally replacing the Authority Head. **The successful Head compare-and-swap (CAS) is the linearization point for the entire batch.** On the normal path, the Leader atomically installs the prepared in-memory view before replying to callers.
 
-**The successful Head CAS is the commit point for the entire batch.** Each transaction evaluates its own conditions and sees the effects of earlier requests in the batch. External readers see either the state before publication or the state after the whole batch takes effect. Once the Leader confirms publication, it can return results without waiting for the B-link Tree to apply the changes.
+A successful reply guarantees that the batch is durable and subsequent reads see its effects or a later state. If the Leader crashes between CAS and installation, its successor finds the batch through the Head and replays it.
 
 # Motivation
 
@@ -20,130 +20,106 @@ The [Authority and Leader Election RFC](2026-11-10-object-store-metadata-leader-
 
 # Goals and scope
 
-- Preserve transaction boundaries, comparisons, and return values for `KvBackend` and `TxnService`.
+- Preserve transaction boundaries, comparisons, and return values for `KvBackend` and `TxnService`. Keep the public KV interfaces, RPCs, and election protocol unchanged.
 - Batch requests under load without making a lone request wait for more arrivals.
-- Preserve the committed history across takeovers and let callers retrieve the original result using a stable operation ID.
-
-This RFC defines request evaluation, the batch format, publication through the Head, and the read and recovery guarantees needed by the commit protocol. It retains the existing election protocol and public KV interfaces. Tree layout, checkpointing, history reclamation, and consistent reads on Followers are left to future RFCs.
+- Validate atomic commits, Leader lease reads, and recovery against an ordered in-memory view. Define where replay starts once a physical tree exists. Tree layout, background materialization, checkpoint format, GC scheduling, and consistent reads on Followers are left to future RFCs.
 
 # Design overview
 
-Each active Leader term has one Commit Worker. It evaluates requests in queue order, encodes the batch, and uploads it. The existing Authority Writer serializes all Head mutations and gives priority to lease renewal. Keeping batch preparation outside the Writer allows renewal to proceed during a large upload.
+Each active term has one Commit Worker preparing and publishing one batch at a time. The Worker evaluates requests and uploads the WAL outside the Authority Writer, which serializes all Head mutations and gives priority to lease renewal.
 
 ```text
- KV writes / Txn --> FIFO --> Commit Worker ---- create ----> Batch B
-                                |      ^                         ^
-                commit(token, B)|      | confirmed               |
-                                v      |                         |
-     renew / takeover ----> Authority Writer ---- CAS ----> Head.last_batch
+KV writes / Txn --> FIFO --> Commit Worker ---- create ----> immutable WAL
+                                |     ^
+         commit(token, T, ref)  |     | confirmed
+                                v     |
+renew / takeover ----------> Authority Writer ---- CAS ----> Head.last_batch
+
+Leader reads ---- pin ----> published view <---- install ---- Commit Worker
 ```
 
-The pair `(committed_sequence, last_batch)` in the Head is the **commit tail**. Each batch links to its predecessor, forming a single committed chain reachable from the Head. The pair `(sequence, index)` orders all committed requests, where `index` is the zero-based position of a record within its batch.
+The Head's **commit tail** T is the pair `(committed_sequence, last_batch)`. Each WAL object holds one batch and links to its committed predecessor. Batch sequence numbers advance consecutively across terms. The pair `(sequence, index)` orders all requests, with a zero-based index within each batch.
 
 # Request batching
 
 ## NoWait
 
-When the queue is empty, the Worker waits for the first request. It then immediately drains available requests in FIFO order until the queue is empty or the batch reaches a limit. The Worker prepares and publishes one batch at a time.
-
-```text
-time -------------------------------------------------------->
-arrivals     A       B C   D             E         F
-worker       | prepare A | CAS A |
-                                 | prepare B,C,D | CAS B,C,D |
-                                                             | E,F ...
-```
-
-A commits on its own. B, C, and D arrive while the Worker waits for the object store to complete A's writes, so they share the next publication. NoWait avoids the fixed delay of a batching timer when traffic is sparse. Sustained overload still requires a bounded queue.
+When the queue is empty, the Worker waits for the first request. It then drains available requests in FIFO order until the queue is empty or the batch reaches a limit. For example, A commits alone. B, C, and D arrive during A's remote I/O and can share the next commit. No batching timer is needed.
 
 ## Batch boundaries
 
-The queue rejects new requests that would exceed the limit on outstanding requests or the memory budget. Each batch also has limits on request count and final encoded size. **A batch boundary can only fall between requests.** A single `batch_put` or transaction must take effect atomically.
+The queue bounds outstanding requests and their memory. It rejects overload before admission. The Worker can check the request count and encoded WAL size, including the header, before execution. Tentative changes and replies have a separate memory budget. **A batch boundary can only fall between requests.** A single `batch_put` or transaction stays intact.
 
-For example, deleting a prefix may produce many deletes and previous values. If adding the request would exceed the batch limit, the Worker discards that request's tentative changes, commits the preceding requests, and evaluates the deletion again at the start of the next batch. If the request is too large even on its own, the Worker rejects it without deleting any keys.
+A `delete_range` matching 100,000 keys still occupies one request in the WAL. With `prev_kv = true`, it may need to return many previous values. If tentative execution exceeds the batch budget, discard that request's tentative changes, commit the preceding requests, and evaluate the deletion again against the confirmed view. If it still exceeds the limit on its own, reject it without logging the request or deleting any keys.
 
-# Transaction semantics
+# Transaction execution
 
-## The view within a batch
+## Tentative execution
 
-The Worker starts from a snapshot at the expected commit tail T. It processes requests in queue order. Reads consult changes in the batch first, with tombstones masking old values in the snapshot. Range deletes enumerate keys in this combined view. Once a request completes, its changes become visible to the next request.
+The Worker starts from a snapshot at exactly T. Each request reads earlier changes in the batch first, with tombstones masking old values in the snapshot. Range operations merge the two sources in key order. Only a complete request that fits the budget contributes changes to the next request's view. External readers continue to use the published view.
 
-For `TxnService::txn`, the Worker evaluates all comparisons against the view at the start of that transaction using `Compare::compare_value`. It then executes the selected branch in order. A result of `succeeded = false` means the transaction took the failure branch, which may itself contain writes. Using `Txn::merge` to batch independent transactions would incorrectly combine their conditions into one decision.
+Each transaction evaluates all comparisons against its starting view. Operations in the selected branch execute in order and see earlier writes in that branch. A result of `succeeded = false` means the transaction took the failure branch, which may itself contain writes. Combining independent requests with `Txn::merge` would give them a single decision.
 
-| Request | Result to record |
+| Request in FIFO order | Result for this call |
 | --- | --- |
-| `put`, `batch_put` | Previous values when requested, in input order for batch operations |
-| `delete_range`, `batch_delete` | Previous values when requested, plus the deletion count for `delete_range` |
-| `txn` | `succeeded` and the ordered Put, Get, and Delete responses from the selected branch |
-| `compare_and_put` | The existing transaction response from which the adapter derives the success flag and previous value |
+| A creates a table | A writes the name mapping, table information, and route R1. |
+| B attempts the same creation | B sees A's writes and reads the table information and R1 in the failure branch. |
+| C updates the route | C replaces R1 with R2. |
 
-Standalone `get`, `range`, and `batch_get` calls use the read path. A Get inside a transaction contributes to its result. Every transaction admitted to the commit queue needs a result record, even if its selected branch makes no changes.
+The Worker holds replies in memory, so B still receives R1 when the batch completes. Puts and deletes return previous values as requested, in input order for `batch_put` and `batch_delete`. Range deletes return the deletion count. Transactions preserve the branch result and response order. Standalone `get`, `range`, and `batch_get` use the read path. A Get inside a transaction stays in that transaction.
 
-## Why retain the original response?
+## Deterministic replay
 
-When a create condition fails, `TableMetadataManager::create_table_metadata` uses the table information and route returned by the failure branch to check whether an earlier creation matches the caller's intent. Consider three requests in one batch.
+Tentative execution and recovery share a deterministic executor. The WAL `format_version` specifies both the encoding and the request semantics. Upgrades must preserve the original semantics for each supported version. An unsupported version stops recovery.
 
-| Index | Request | Result |
-| --- | --- | --- |
-| 0 | A creates a table | The table is absent. A writes the name mapping, table information, and route R1. |
-| 1 | B tries to create the same table | B sees A's writes and takes the failure branch, which returns the table information and R1. |
-| 2 | C updates the route | C replaces R1 with R2. |
+Version 1 follows `Compare::compare_value` for byte comparisons, including the distinction between a missing value and empty bytes. Ranges follow `DeleteRangeRequest::range()`. The start is inclusive and the end exclusive. An empty end selects one key, a single zero byte as the end means no upper bound, and a single zero byte at both bounds selects all keys.
 
-If the response to B is lost after publication, reading the route again returns R2. Neither the final key-value state nor a response digest can reconstruct R1. The batch therefore stores both the resolved changes and the original response for each request. Recovery replays the changes without re-evaluating comparisons.
+Replay evaluates comparisons again in order from the same starting state. It may omit response construction and must never reject committed requests under current admission limits. If resources are insufficient to finish replay, keep service closed. Never skip a request.
 
-# Immutable batch
+# Immutable WAL
 
 ## Object layout
 
-Batch objects share the storage root and namespace defined by the election protocol.
-
 ```text
 <root>/<store_key_prefix>/authority/head.json
-<root>/<store_key_prefix>/batches/<batch_id>.json
+<root>/<store_key_prefix>/wal/{sequence}-{epoch}.json
 ```
 
-The Worker assigns a fresh `batch_id` (UUID v4) whenever it prepares new content. Suppose Leader A uploads batch 42 and loses its term before publication. Leader B takes over at batch 41 and also prepares batch 42. The two objects have different paths, so B can proceed without overwriting A's object. Only the batch published through the Head enters the committed history.
+Both numbers are unsigned 64-bit integers padded to 20 decimal digits for sequence scans. Suppose the Leader in epoch 7 uploads batch 42 but loses its term before publication. Its successor in epoch 8 takes over at 41 and can prepare batch 42 under a different key. Only WAL objects reachable from the Head belong to the committed history.
 
-A `BatchRef` contains the `batch_id`, the encoded byte length (`length`), and the SHA-256 digest of the complete object bytes (`sha256`). The first batch has `previous = null`. Every subsequent batch references the batch with the immediately preceding sequence number. Each batch also records the `epoch` in which it was prepared, its `sequence`, and an ordered array of `records`.
+A `BatchRef` contains `sequence`, `epoch`, the encoded byte length (`length`), and the SHA-256 digest of the complete object bytes (`sha256`). The first batch has `previous = null`. For each subsequent batch `n`, `previous` references batch `n - 1`.
 
-| Record field | Purpose |
-| --- | --- |
-| `operation_id` | Identify the same logical request across batches and Leader terms. |
-| `request_digest` | Detect reuse of an ID for a different request. |
-| `changes` | Record the Put and Delete operations that took effect, in execution order. The list may be empty. |
-| `reply` | Reproduce the original response, including the selected branch, Get results, deletion counts, and requested previous values. |
+## Request format
 
-## Encoding example
+`requests` preserves the original requests in execution order, including response options, input order for bulk operations, and all comparisons and both branches for transactions. The KV adapter uses the existing transaction conversion for `compare_and_put`. Tentative changes and replies stay in memory.
 
-Batch v1 uses compact UTF-8 JSON. Binary keys and values use standard Base64 with padding, UUIDs use lowercase hyphenated strings, and digests use lowercase hexadecimal. The following request writes the value `1` to key `k` in an empty store and asks for the previous value.
-
-```json
-{"kind":"put","key":"aw==","value":"MQ==","prev_kv":true}
-```
-
-This request forms the first batch. The example is indented for readability. The object length and digest below use the compact encoding in the field order shown, without a trailing newline.
+WAL v1 uses compact UTF-8 JSON with padded standard Base64 for binary fields. This example sets key `k` to `1`, then compares it with `1` and writes `2` on success. The length and digest use the field order shown, without formatting whitespace or a trailing newline.
 
 ```json
 {
   "format_version": 1,
-  "batch_id": "1be93745-0a6d-4f77-81ab-05e31fab1ee3",
   "epoch": 7,
   "sequence": 1,
   "previous": null,
-  "records": [{
-    "operation_id": "409ab598-38f9-4c91-8565-64ed58ab515e",
-    "request_digest": "0573aeaa40204e6b2326660c73690c846e1271caf9df84b1c0953433f614f20b",
-    "changes": [{"kind": "put", "key": "aw==", "value": "MQ=="}],
-    "reply": {"kind": "put", "prev_kv": null}
-  }]
+  "requests": [
+    {"kind": "put", "key": "aw==", "value": "MQ==", "prev_kv": true},
+    {
+      "kind": "txn",
+      "compare": [{"key": "aw==", "op": "equal", "target": "MQ=="}],
+      "success": [{"kind": "put", "key": "aw==", "value": "Mg=="}],
+      "failure": [{"kind": "get", "key": "aw=="}]
+    }
+  ]
 }
 ```
 
-The Worker creates the batch with `if_not_exists(true)`. If the response is lost or the object already exists, the Worker reads the object back and proceeds only if its bytes exactly match the prepared batch. If it cannot verify the contents, it abandons the attempt without overwriting the object. A late create can leave only an unpublished object.
+## Conditional creation
+
+Freeze the bytes for each `(sequence, epoch)` before the first create attempt. The Worker uses `if_not_exists(true)`. If the response is lost or the object already exists, proceed only after verifying an exact byte match. If the object is absent, the Worker may retry a conditional create with the same bytes. On a mismatch or failure to resolve the attempt within budget, retire the term. Never overwrite an object or prepare different contents at the same key.
 
 # Authority Head v2
 
-A v1 writer may discard unknown fields when renewing the lease. Adding a commit tail therefore requires a new Head format version. Head v2 retains the election fields and requires `committed_sequence` and `last_batch`. An empty history has tail `(0, null)`. The following Head publishes the batch above.
+A v1 writer may discard unknown fields during renewal. Head v2 preserves the election fields and requires `committed_sequence` and `last_batch`. An empty history has tail `(0, null)`. Otherwise the reference's sequence must equal the committed sequence. The following Head publishes the example above.
 
 ```json
 {
@@ -157,124 +133,104 @@ A v1 writer may discard unknown fields when renewing the lease. Adding a commit 
   "write_seq": 19,
   "committed_sequence": 1,
   "last_batch": {
-    "batch_id": "1be93745-0a6d-4f77-81ab-05e31fab1ee3",
-    "length": 354,
-    "sha256": "d1fee2bb99132499212d5c51c14303c2d6c71fb7bc64a0fc80bd2d51613b3b79"
+    "sequence": 1,
+    "epoch": 7,
+    "length": 296,
+    "sha256": "104c65f82a371ebde236dca0ebfc66bee250648f54539315bb55ae8d388be34f"
   }
 }
 ```
-
-The three counters track distinct events.
 
 | Operation | `epoch` | `write_seq` | `committed_sequence` and `last_batch` |
 | --- | --- | --- | --- |
 | Takeover | Increment | Increment | Preserve both |
 | Renewal or resignation | Preserve | Increment | Preserve both |
-| Commit | Preserve | Increment | Increment the sequence and reference the new batch atomically |
+| Commit | Preserve | Increment | Increment the sequence and reference the new WAL object atomically |
 
 All increments check for overflow. After takeover, the latest batch may belong to an earlier epoch than the Head. Commit preserves the owner and diagnostic `lease_deadline_ms` and leaves the local lease deadline unchanged. A successful replacement still refreshes the store's `last_modified` timestamp, which affects when another node can take over.
 
 # Commit protocol
 
-## Publishing a batch
+## Publishing a WAL batch
 
-`ObjectStoreElection` owns the `Authority` used for election. This RFC proposes a restricted `commit` method on `ObjectStoreElection` that submits a commit to the same Head writer. The caller supplies the current `FencingToken` and a prepared batch carrying the expected tail and object reference.
+A restricted internal `commit` entry point on `ObjectStoreElection` passes the original term's `FencingToken`, the expected tail T, and the verified WAL reference to the same Authority Writer that handles election.
 
-```rust,ignore
-struct CommitTail {
-    sequence: u64,
-    last_batch: Option<BatchRef>,
-}
-
-struct PreparedBatch {
-    epoch: u64,
-    expected: CommitTail,
-    sequence: u64,
-    object: BatchRef,
-}
-```
-
-1. **Prepare.** The Worker obtains the term's token from `current_token()`, checks for duplicate requests at tail T, and evaluates the remaining requests against that same tail. It creates the batch with sequence `T.sequence + 1` and predecessor `T.last_batch`.
-2. **Validate.** The Writer performs any due renewal first, then reads the Head and OpenDAL `Metadata` from the same object version. It checks that the local term is active and unexpired, the owner matches this process, the token and batch epochs match the Head epoch, and the commit tail still equals T.
-3. **Publish.** The Writer advances `write_seq` and the commit tail on the Head it just read, then replaces it using `if_not_changed(&metadata)`. The store's version check ensures that no other write has changed the state the Writer validated.
-4. **Confirm.** Once publication is confirmed, the Worker records each request's position and result and replies to each caller. A background task applies changes in batch order. The whole batch remains committed even if the process crashes after sending only some replies.
+1. **Prepare.** The Worker obtains the term token from `current_token()`, validates the requests, executes them tentatively at T, and uploads a WAL object with sequence `T.committed_sequence + 1` and predecessor `T.last_batch`. The Writer remains free to renew throughout preparation.
+2. **Validate.** The Writer performs any due renewal, then reads the Head and OpenDAL `Metadata` from the same version. It checks that the local lease is live, the Head owner identifies this process, the token and WAL epochs match the active Head epoch, and the tail still equals T. If renewal becomes due, renew first and repeat validation.
+3. **Commit.** Before sending the CAS, the Writer enters `Publishing` to prevent new reads from pinning a snapshot. The Writer advances `write_seq` and the tail on the Head it just read and replaces it using `if_not_changed(&metadata)`. A successful replacement commits the whole batch.
+4. **Install.** After confirmation, the Worker rechecks the original term. If still active, it installs the prepared view and its confirmed sequence together, returns to `Ready`, and replies to each caller. This requires neither a second execution nor a physical tree write. If the term has retired, skip installation and follow the [reply rules below](#uncertain-commit-outcomes). If installation fails, stop serving and recover before admitting reads.
 
 ## Renewals, commits, and takeovers
 
-Suppose the Worker prepares batch B in epoch 7 at tail `(41, A)`. The next action depends on what the Writer observes before publication.
+Renewal changes `write_seq` and the object version. If the term and tail still match, reuse the uploaded WAL with the latest Head and Metadata. If the tail changes before the CAS, discard the tentative view, verify the new history, and re-evaluate only requests known to be uncommitted. Conflicting references for the same committed sequence halt service. Never substitute a new token for the original one.
 
-| Observation | Action |
-| --- | --- |
-| Renewal changed `write_seq` and the object version, but the tail is still `(41, A)` | Reuse B and publish against the latest Head and Metadata. |
-| The tail is `(42, B)` | Verify the reference and confirm that B has already committed. |
-| Another batch C advanced the tail to `(42, C)` | Catch up with the committed history, check for duplicates again, and re-evaluate outstanding requests. |
-| The owner or epoch changed, or the local lease expired | Stop publishing for the old term. Never substitute a new token for the original one. |
-
-Checking only `write_seq` would invalidate a prepared batch on every renewal. Checking only the epoch would miss commits in the same term. Two different references for the same committed sequence indicate inconsistent history and must halt publication.
-
-When a commit and a takeover compete for the same Head version, at most one conditional replacement succeeds. If takeover wins, the store rejects the former Leader's write. If the commit wins, the candidate must re-read the Head, reassess takeover eligibility using the new `last_modified`, and preserve the committed tail. If the store rejects a commit CAS because its version condition failed, the Writer follows the Authority's existing procedure to retire the term and read back the Head. It never automatically resends that CAS.
-
-# Operation IDs and idempotent retries
-
-## Interface and guarantees
-
-The object store commit layer exposes two operations. Callers generate an `operation_id` (UUID v4) before the first submission and reuse it for retries in the same metadata namespace.
-
-```rust,ignore
-impl CommitService {
-    async fn submit(&self, id: Uuid, request: WriteRequest) -> Result<Receipt> { /* ... */ }
-    async fn lookup(&self, id: Uuid) -> Result<Lookup> { /* ... */ }
-}
-```
-
-A `Receipt` contains the commit sequence, index within the batch, request digest, and original response. The read-only `lookup` operation returns `Committed(Receipt)` for a confirmed result, `Pending` for a request known to be in progress, or `Unknown` when it cannot establish the outcome.
-
-The public `KvBackend`, `TxnService`, and RPC interfaces remain unchanged. An ordinary call receives an ID on entry to the commit layer and reuses it if the Worker rebuilds the batch. Two independent calls with identical contents may represent two legitimate writes. Callers that need deduplication across calls must retain their ID and use the explicit interface above.
-
-## Deduplication
-
-`request_digest` is the SHA-256 digest of the canonical request bytes. The canonical form uses compact JSON with a fixed field order. It covers the operation type, keys, values, response options, comparisons, and both transaction branches. It preserves array order and the distinction between null and empty values. It excludes the operation ID, epoch, and position in the batch.
-
-| State for the same ID | Action |
-| --- | --- |
-| Matching digest, request in progress | Attach the caller to the existing request and produce one record. |
-| Matching digest, request committed | Return the original receipt without re-evaluating the request. |
-| Different digest | Return `IdConflict`. |
-| An earlier attempt may still commit | Resolve that attempt before starting another execution. |
-
-The Worker checks for duplicates at the same tail it uses for evaluation. If another attempt publishes first, the stale tail fails validation and the Worker must check again at the new tail. After takeover, the Leader rebuilds the index of committed IDs before accepting requests.
+If takeover wins the race for a Head version, the old CAS fails. If commit wins, the candidate must reread the Head, reassess takeover eligibility using the new `last_modified`, and preserve the committed tail. On a condition conflict after sending the CAS, the Writer follows Authority's existing retirement and read-back procedure.
 
 ## Uncertain commit outcomes
 
-**Problem.** A Head CAS can succeed even if its response is lost. A later commit or takeover can replace the Head again, so comparing the current Head with the expected value may no longer establish the outcome.
+If the Head CAS times out or may have persisted despite an error, retire the term immediately. Reject new requests and queued work for that term, and fail blocked reads. The Worker keeps the in-flight batch's per-request replies in memory while Authority reads back the Head within the original lease deadline. Never automatically resend the CAS.
 
-**Resolution.** Stop writes for the affected term and follow the published chain from the Head to find the original operation ID. Return the recorded result if the request digest matches. If the evidence is insufficient, return `Unknown` and avoid blind retries. A batch object alone cannot prove publication, and late confirmation cannot reactivate a retired term.
+- **Confirmed after retirement.** If the conditional version changed and the Head uniquely identifies this CAS, including the expected WAL reference, the Worker returns the prepared reply for each original call still pending, once per call. For example, B receives `succeeded = false` and R1 in the table creation example. The old term stays `Retired`. It neither installs the view nor resumes service. Its successor recovers the batch before serving reads.
+- **Unresolved.** If read-back ends without proof, return `Unknown` to each remaining caller. An unchanged version can still advance later, and a subsequent update can erase evidence of the CAS.
 
-# Visibility and recovery
+A cancelled or completed call receives no further reply. Recovery restores the effects of committed requests, but cannot retrieve a lost reply for a new call. A new call may execute again under the existing KV retry contract. Callers should reconcile application state before retrying non-idempotent operations.
 
-The initial read policy is **Wait for Apply**. For each read, the Leader obtains a coherent Head snapshot, waits until the local `applied_sequence` reaches at least the observed `committed_sequence`, and pins a complete snapshot. A range scan or batch read uses that snapshot for the entire request. If the wait times out or the Leader loses its term before pinning the snapshot, the Leader returns an error.
+# Leader lease reads
 
-The next batch also needs a snapshot that exactly matches its expected tail. Although the Leader can acknowledge a write before applying it, a slow apply task can delay both reads and the next commit.
+Ordinary reads avoid a remote Head GET under the [election clock assumptions](2026-11-10-object-store-metadata-leader-election.md#expiration-test), provided the local monotonic clock accounts for elapsed lease time. Read admission requires both an active Authority term and a ready local view.
 
-After takeover, the new Leader walks backward from `last_batch`, checking object lengths, digests, epochs, and sequence continuity. It then replays each record's Put and Delete operations in forward order and rebuilds the result index. The Leader serves requests only once both the view and the index have caught up to the current tail and the term is still active. Recovery ignores unreachable objects. A missing or corrupt link stops recovery. Object listings cannot establish which batch committed.
+| View state | New reads |
+| --- | --- |
+| `Recovering` | Reject until recovery is complete and the term is still active. |
+| `Ready` | Allow snapshots during tentative execution, WAL upload, and preparation of the CAS. |
+| `Publishing` | Wait for installation and recheck eligibility. Fail on timeout or retirement. |
+| `Retired` | Reject. Late results cannot reopen service. |
 
-The initial implementation retains the complete chain to recover original responses. Historical storage and index size therefore grow with the number of commits. Future checkpointing must preserve results for IDs within the retry window. A tree snapshot alone cannot establish whether a past request executed.
+**A successful read linearizes when it pins a complete snapshot.** Capture the active term, pin the snapshot in `Ready`, then immediately recheck the same term and lease. Discard the snapshot if the check fails. Pinning a snapshot and entering `Publishing` must be mutually exclusive. Range scans and batch reads use one snapshot for the entire request.
+
+For example, a read that pinned snapshot 41 can finish after batch 42 commits. Once the Writer closes admission before sending the CAS, new reads must wait through installation of view 42. They cannot return 41. Lease expiry and resignation close admission immediately, independently of event delivery.
+
+# Recovery
+
+## WAL discovery and replay
+
+After takeover, enter `Recovering` and capture the commit tail from the Head. Walk back from `last_batch` through `previous`. Check each reference against the object path, contents, length, and digest. In forward order, sequences must be consecutive and epochs must never decrease or exceed the captured Head epoch. Missing or corrupt required objects stop recovery.
+
+The first implementation can fetch by reference serially. Following Mito's `DeltaStorage::fetch_manifests`, recovery can also list candidates in the recovery range and fetch them with bounded concurrency. If two epochs uploaded sequence 42, only the one reachable from the Head counts. Fetch any required reference missing from LIST directly by key. Listings cannot establish commitment.
+
+Replay verified batches in ascending sequence order and each batch in FIFO order. Install the complete view and admit reads and writes only after catching up to the confirmed tail with the same term and lease still active. A late recovery task from an old term cannot replace the new view.
+
+## Materialization and reclamation boundary
+
+```text
+committed_sequence >= applied_sequence >= materialized_sequence
+```
+
+These sequences track the contiguous prefixes committed through the Head, applied to the complete local view, and covered by the durable tree root. The first implementation keeps `materialized_sequence = 0`, retains the entire chain, and recovers from an empty view. In `Ready`, `applied_sequence` equals the locally confirmed commit sequence.
+
+A future read can pin the tree root and its in-memory delta together, with tombstones masking older tree entries. Background materialization advances a contiguous prefix while preserving that logical view. With 120 committed, 110 applied, and 100 materialized, restart opens the tree at 100 and replays 101–120.
+
+The tree root, materialized sequence, and corresponding WAL reference must be durably published together under fencing. Recovery can then stop walking back after matching the predecessor of 101 against that reference. WAL objects through 100 become reclaimable once recovery, backups, and other readers no longer depend on them.
 
 # Trade-offs and compatibility
 
-**Write cost.** The normal path creates one batch, reads the Head once, and conditionally replaces the Head once. With an average of `b` new requests per batch, each request accounts for `2/b` PUTs and `1/b` Head GETs, excluding data reads, renewals, and recovery. Batching reduces the number of storage calls, but each caller still waits for publication of the entire batch.
+**Cost.** Each normal batch creates one WAL object, reads the Head once, and conditionally replaces it once. With `b` requests per batch, each request accounts for `2/b` PUTs and `1/b` Head GETs, excluding renewal and recovery. Lease reads avoid per-read remote calls but wait during publication. Storage and replay work grow with the retained history.
 
-**Why not create one object per sequence?** A sequential slot at a fixed path needs only one conditional create. A Leader can pause after checking its epoch, resume after another node takes over, and still create the next vacant slot. The extra PUT to publish through the Head binds the epoch check and the commit to the same object version.
+**Object names.** The epoch lets successive Leaders prepare the same sequence independently. A paused former Leader can still create an object, so Head CAS must decide commitment. A fixed key can force early retirement if creation remains unresolved.
 
-**Format upgrade.** Upgraded nodes continue to run elections in v1 mode and reject commits. After all election participants have upgraded, old writers have been fenced, and `owner` is null, an explicit conditional replacement upgrades the Head to v2. It preserves the epoch, increments `write_seq`, and initializes an empty tail. Normal startup must never upgrade the Head automatically. A namespace with published batches cannot downgrade to v1. Backups must capture the Head and all batches reachable from it at a single recovery point.
+**Format upgrade.** Upgraded nodes continue to run elections in v1 mode and reject commits. After all election participants have upgraded, old writers have been fenced, and `owner` is null, an explicit conditional replacement upgrades the Head to v2. It preserves the epoch, increments `write_seq`, and initializes an empty tail. Normal startup must never upgrade the Head automatically. A namespace with published batches cannot downgrade to v1. Backups must capture the Head and all WAL objects reachable from it at a single recovery point.
 
 # Validation and implementation
 
 | Goal | Scenarios and acceptance criteria |
 | --- | --- |
-| Transaction equivalence | Vary batch boundaries and compare every response and the final state with serial execution. Cover concurrent table creation, failure branches, range deletes, and duplicate IDs. |
-| Atomic publication and fencing | Inject pauses during upload, renewal, commit, and takeover. Verify that unpublished data remains invisible and old tokens cannot publish after takeover. |
-| Confirmation and recovery | Terminate the process before and after CAS, during response delivery, and during apply. After restart, each acknowledged ID must appear exactly once, original responses must be recoverable, and corrupt chains must fail recovery. |
-| Storage and performance | Verify conditional creation of large objects and version-checked replacement on real backends. Compare storage call counts, end-to-end latency, renewal margins, and recovery time across workloads. |
+| Transaction equivalence | Vary batch boundaries and compare replies and replayed state with serial execution. Cover concurrent creation, failure-branch writes, empty and missing values, and range boundaries. |
+| Limits and compatibility | An oversized range delete leaves no partial changes or WAL entry for the rejected request. Use frozen examples to verify old semantics, replay across upgrades, and Head v1 to v2 compatibility. |
+| Publication and fencing | Lose create responses, inject conflicting contents, and race renewal and takeover. Verify frozen bytes, visibility of only reachable objects, and rejection of stale tokens. |
+| Lease reads | Pause a reader across takeover. A reader that has yet to validate its snapshot must fail on term loss. A new read between CAS persistence and installation must wait or fail, never return the previous view. |
+| Uncertain outcomes | Delay a CAS beyond timeout and let each side win the race with takeover. Verify bounded read-back and no CAS resend. Unresolved calls end with `Unknown`. |
+| Confirmation after retirement | Lose the CAS response and confirm the exact Head on read-back. Each waiting caller receives its own prepared reply once. A cancelled call receives none. The old term never installs the view or resumes service. |
+| Crash recovery | Crash before and after CAS, during view installation, and after some replies. Recover complete committed batches, reject broken chains, and fence old recovery tasks. |
+| Storage and performance | Verify large conditional creates and versioned replacements on real backends. Measure request counts, read stalls during publication, renewal margins, and recovery time. |
 
-Implement the persisted formats and the shared Writer's commit path first. Use an ordered in-memory view to validate transaction evaluation, batching, and recovery. Then run the shared KV backend tests and qualify the protocol on real object stores. A later B-link Tree implementation can replace the view and the apply task while preserving the commit point and replay semantics.
+Validate the persisted formats and shared Writer's commit path first. Use an ordered in-memory view to verify tentative execution, lease reads, and recovery. Then run the shared KV tests and qualify the protocol on real object stores.
