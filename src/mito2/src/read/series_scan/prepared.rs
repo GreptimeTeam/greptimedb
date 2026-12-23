@@ -335,6 +335,9 @@ pub(crate) struct PreparedSamplesSource {
     file_id: Option<crate::sst::file::RegionFileId>,
 }
 
+/// Series indexes whose first batch is read before discovery reaches them.
+const INDEX_READ_AHEAD: usize = 8;
+
 /// Index readers carry time bounds and precede memtable readers.
 pub(crate) type SeriesDiscovery = VecDeque<(Box<dyn FormatReader>, Option<FileTimeRange>)>;
 
@@ -507,7 +510,7 @@ impl PreparedData {
             let elapsed = started.elapsed();
             Ok((tags, filters, reader.read(request)?, elapsed))
         };
-        let mut prefetched = None;
+        let mut read_ahead = VecDeque::new();
         let discovered_id_reservation = reservation.new_empty();
         let mut discovered_ids: Option<Arc<[MetricSeriesId]>> = None;
         let mut first_memtable_reader = true;
@@ -536,7 +539,7 @@ impl PreparedData {
                     discovered_ids = Some(candidates.keys());
                 }
             }
-            let (tags, filters, mut batches, elapsed, mut head) = match prefetched.take() {
+            let (tags, filters, mut batches, elapsed, mut head) = match read_ahead.pop_front() {
                 Some(prefetched) => prefetched,
                 None => {
                     let (tags, filters, stream, elapsed) = prepare_reader(
@@ -551,18 +554,22 @@ impl PreparedData {
                 }
             };
             preparation_metrics.columnar_prepare_compile += elapsed;
-            if index_range.is_some()
-                && let Some((next, next_range @ Some(_))) = series.front()
+            // Index readers precede the memtable readers, which wait for the discovered IDs.
+            for (next, next_range) in series
+                .iter()
+                .take(INDEX_READ_AHEAD)
+                .skip(read_ahead.len())
+                .take_while(|(_, index_range)| index_range.is_some())
             {
                 let (next_tags, next_filters, mut next_batches, elapsed) =
                     prepare_reader(next.as_ref(), *next_range, None)?;
-                // Read one batch ahead while consuming the current index.
+                // Read the first batch ahead while consuming the current index.
                 let task = common_runtime::spawn_query(async move {
                     let batch = next_batches.try_next().await;
                     (batch, next_batches)
                 });
                 let abort = crate::read::stream::AbortOnDrop(task.abort_handle());
-                prefetched = Some((next_tags, next_filters, None, elapsed, Some((task, abort))));
+                read_ahead.push_back((next_tags, next_filters, None, elapsed, Some((task, abort))));
             }
             loop {
                 let timer =

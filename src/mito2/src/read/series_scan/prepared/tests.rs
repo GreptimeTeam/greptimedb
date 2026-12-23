@@ -75,8 +75,11 @@ async fn indexed_fixture(merge_mode: &str) -> (TestEnv, MitoEngine, MitoRegionRe
     (env, engine, region)
 }
 
+#[rstest::rstest]
+#[case::samples(false)]
+#[case::series_indexes(true)]
 #[tokio::test]
-async fn cold_sample_opens_overlap_and_preserve_file_order() {
+async fn cold_opens_overlap_and_preserve_file_order(#[case] indexes: bool) {
     use object_store::layers::mock;
     use tokio::sync::Semaphore;
 
@@ -122,9 +125,17 @@ async fn cold_sample_opens_overlap_and_preserve_file_order() {
         (0..region.metadata().column_metadatas.len()).collect(),
     );
     input.files.sort_by_key(|file| file.time_range().0);
-    assert_eq!(input.files.len(), 2);
-    let first = input.files[0].meta_ref().file_id.to_string();
-    let second = input.files[1].meta_ref().file_id.to_string();
+    input
+        .narthex_series_indexes
+        .sort_by_key(|file| file.time_range().0);
+    let files = if indexes {
+        &input.narthex_series_indexes
+    } else {
+        &input.files
+    };
+    assert_eq!(files.len(), 2);
+    let first = files[0].meta_ref().file_id.to_string();
+    let second = files[1].meta_ref().file_id.to_string();
     let second_done = Arc::new(Semaphore::new(0));
     let layer = mock::MockLayerBuilder::default()
         .reader_factory(Arc::new(move |path, _, inner| {
@@ -152,7 +163,7 @@ async fn cold_sample_opens_overlap_and_preserve_file_order() {
     let pool: Arc<dyn MemoryPool> =
         Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
     // Serial opens deadlock on the first tail. Unordered opens return the second TSID first.
-    let (sources, _) = tokio::time::timeout(
+    let (sources, series) = tokio::time::timeout(
         Duration::from_secs(10),
         narthex::open_sources(&context, &context.partition_ranges(), None, &pool),
     )
@@ -175,6 +186,9 @@ async fn cold_sample_opens_overlap_and_preserve_file_order() {
         ids.push(id.tsid);
     }
     assert_eq!(ids, [1, 2]);
+    let ranges = series.iter().map(|(_, range)| *range).collect::<Vec<_>>();
+    assert_eq!(ranges.len(), 2);
+    assert!(ranges.is_sorted());
 }
 
 async fn parquet_fixture() -> (TestEnv, MitoEngine, MitoRegionRef) {
