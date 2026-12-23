@@ -446,6 +446,7 @@ impl SeriesScan {
         ctx: &QueryScanContext,
         metrics_set: &ExecutionPlanMetricsSet,
         label_source: &RawLabelSource,
+        partition: usize,
         projected_tags: Option<Arc<[BoundTag]>>,
         preparation: Result<Option<RawScanPreparation>, BoxedError>,
     ) -> futures::future::BoxFuture<
@@ -467,7 +468,7 @@ impl SeriesScan {
             &self.stream_ctx,
             ctx.explain_verbose,
             metrics_set,
-            0,
+            partition,
             &self.metrics_list,
         );
         Box::pin(async move {
@@ -921,8 +922,14 @@ impl RegionScanner for SeriesScan {
                 .check_scan_limit()
                 .map_err(BoxedError::new)
                 .map(|_| Some(preparation));
-            let future =
-                self.prepare_series_with_raw(ctx, metrics_set, label_source, None, preparation);
+            let future = self.prepare_series_with_raw(
+                ctx,
+                metrics_set,
+                label_source,
+                partition,
+                None,
+                preparation,
+            );
             let labels = label_source.clone();
             let stream = prepared::partition_chunks(future, partition, partitions, false);
             return Ok(Some(raw::from_stream(
@@ -948,7 +955,7 @@ impl RegionScanner for SeriesScan {
             preparation.schema,
             label_source.clone(),
             preparation.fields,
-            metrics,
+            move |cost| metrics.inc_convert_batch_cost(cost),
             preparation.predicates,
             SeriesOrdering::KeyThenTime,
             self.stream_ctx.input.append_mode,
@@ -989,6 +996,7 @@ impl RegionScanner for SeriesScan {
             ctx,
             metrics_set,
             label_source,
+            partition,
             Some(Arc::clone(&projected)),
             preparation,
         );
@@ -1018,7 +1026,7 @@ impl RegionScanner for SeriesScan {
             .map_err(BoxedError::new)
             .and_then(|_| self.prepare_raw_scan(label_source));
         let future =
-            self.prepare_series_with_raw(ctx, metrics_set, label_source, None, preparation);
+            self.prepare_series_with_raw(ctx, metrics_set, label_source, 0, None, preparation);
         Box::pin(async move {
             Ok(future
                 .await?

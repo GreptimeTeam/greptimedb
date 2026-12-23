@@ -87,6 +87,19 @@ lazy_static! {
         )
         .unwrap();
 
+    /// Queue timings are per request. Publication and apply timings are per edit.
+    pub static ref EDIT_STAGE_ELAPSED: HistogramVec = register_histogram_vec!(
+        "greptime_mito_region_edit_stage_elapsed_seconds",
+        "Direct Region edit elapsed seconds by stage",
+        &[STAGE_LABEL],
+        exponential_buckets(0.00001, 2.0, 25).unwrap(),
+    ).unwrap();
+    pub static ref NARTHEX_INGEST_PAIRS: Histogram = register_histogram!(
+        "greptime_mito_narthex_ingest_pairs",
+        "New samples and series pairs per successful manifest publication",
+        exponential_buckets(1.0, 2.0, 8).unwrap(),
+    ).unwrap();
+
     /// Close-time WAL releases that the log store failed to admit.
     pub static ref WAL_RELEASE_ADMISSION_FAILURE_TOTAL: IntCounter = register_int_counter!(
         "greptime_mito_wal_release_admission_failure_total",
@@ -930,21 +943,11 @@ impl StagerNotifier for StagerMetrics {
     }
 }
 
-/// Stream-local counters avoid contended metric updates for every tiny sample block.
-/// Stage durations sum elapsed work within a stream, not CPU time or query wall latency.
-/// Stages ending in `_wall` include awaits; concurrent streams can overlap.
-/// Preparation components partition the work inside `columnar_prepare_wall`; reader
-/// stages (`columnar_series_*`) are nested within preparation's discovery stage.
-/// `columnar_prepare_acquire_wall` is per caller and includes waiting for shared
-/// preparation, so overlapping caller times must not be summed as execution time.
-/// Series decode includes decompression and integrity validation; materialization
-/// includes dictionary expansion into projected Arrow arrays. Counters are aggregated
-/// per stream/preparation, never labeled by query, file, column name, or series ID.
-#[derive(Default)]
-pub(crate) struct ColumnarReadMetrics {
-    pub(crate) counts: std::collections::BTreeMap<&'static str, u64>,
-    pub(crate) bytes: std::collections::BTreeMap<&'static str, u64>,
-    elapsed: std::collections::BTreeMap<&'static str, Duration>,
+pub(crate) fn columnar_timer(elapsed: &mut Duration) -> ColumnarStageTimer<'_> {
+    ColumnarStageTimer {
+        elapsed,
+        started: Instant::now(),
+    }
 }
 
 /// Records a stage's elapsed time even when an awaited operation fails or is cancelled.
@@ -960,36 +963,30 @@ impl Drop for ColumnarStageTimer<'_> {
     }
 }
 
-impl ColumnarReadMetrics {
-    pub(crate) fn timer(&mut self, stage: &'static str) -> ColumnarStageTimer<'_> {
-        ColumnarStageTimer {
-            elapsed: self.elapsed.entry(stage).or_default(),
-            started: Instant::now(),
-        }
-    }
-
-    pub(crate) fn add_elapsed(&mut self, stage: &'static str, elapsed: Duration) {
-        *self.elapsed.entry(stage).or_default() += elapsed;
+/// Adds a nonzero columnar event count to its Prometheus counter.
+pub(crate) fn observe_count(label: &str, value: u64) {
+    if value != 0 {
+        COLUMNAR_READ_COUNT
+            .with_label_values(&[label])
+            .inc_by(value);
     }
 }
 
-impl Drop for ColumnarReadMetrics {
-    fn drop(&mut self) {
-        for (stage, elapsed) in &self.elapsed {
-            READ_STAGE_ELAPSED
-                .with_label_values(&[stage])
-                .observe(elapsed.as_secs_f64());
-        }
-        for (kind, count) in &self.counts {
-            COLUMNAR_READ_COUNT
-                .with_label_values(&[kind])
-                .inc_by(*count);
-        }
-        for (kind, bytes) in &self.bytes {
-            COLUMNAR_READ_BYTES
-                .with_label_values(&[kind])
-                .inc_by(*bytes);
-        }
+/// Adds a nonzero columnar byte count to its Prometheus counter.
+pub(crate) fn observe_bytes(label: &str, value: u64) {
+    if value != 0 {
+        COLUMNAR_READ_BYTES
+            .with_label_values(&[label])
+            .inc_by(value);
+    }
+}
+
+/// Observes a nonzero stage duration in seconds in the Prometheus histogram.
+pub(crate) fn observe_elapsed(label: &str, value: Duration) {
+    if !value.is_zero() {
+        READ_STAGE_ELAPSED
+            .with_label_values(&[label])
+            .observe(value.as_secs_f64());
     }
 }
 
@@ -1075,9 +1072,9 @@ mod tests {
 
     #[tokio::test]
     async fn stage_timer_retains_failed_and_cancelled_waits() {
-        let mut metrics = ColumnarReadMetrics::default();
+        let mut elapsed = Duration::ZERO;
         let result = async {
-            let mut timer = metrics.timer("columnar_series_fetch_wall");
+            let mut timer = columnar_timer(&mut elapsed);
             // Backdate the clock to keep the lifetime test deterministic without sleeping.
             timer.started -= Duration::from_secs(1);
             std::future::ready(Err::<(), ()>(())).await?;
@@ -1085,18 +1082,18 @@ mod tests {
         }
         .await;
         assert!(result.is_err());
-        let failed = metrics.elapsed["columnar_series_fetch_wall"];
+        let failed = elapsed;
         assert!(failed >= Duration::from_secs(1));
 
         let mut wait = Box::pin(async {
-            let mut timer = metrics.timer("columnar_series_fetch_wall");
+            let mut timer = columnar_timer(&mut elapsed);
             timer.started -= Duration::from_secs(1);
             std::future::pending::<()>().await;
         });
         assert!(futures::poll!(&mut wait).is_pending());
         drop(wait);
         // Dropping the suspended future must add to, rather than replace, earlier work.
-        assert!(metrics.elapsed["columnar_series_fetch_wall"] >= failed + Duration::from_secs(1));
+        assert!(elapsed >= failed + Duration::from_secs(1));
     }
 
     #[test]

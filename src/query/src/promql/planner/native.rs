@@ -285,7 +285,8 @@ pub(crate) fn take_reported_decline() -> Option<&'static str> {
 
 impl PromPlanner {
     /// Builds the scan of the one logical table the current context is bound to. The caller has
-    /// already preprocessed this selector's matchers and set the context to its table.
+    /// already preprocessed this selector's matchers and set the context to its table. Only a named
+    /// selector takes the no-row shortcut; a discovered table always yields a scan its caller wraps.
     async fn prepare_one_scan(
         &mut self,
         matchers: Matchers,
@@ -293,6 +294,7 @@ impl PromPlanner {
         logical_scan_id: &mut Option<u32>,
         logical_ids_differ: &mut bool,
         statement_kind: &mut Option<FieldKind>,
+        named_selector: bool,
     ) -> Result<Option<PreparedInput>> {
         let (Some(metric), Some(time)) = (
             self.ctx.table_name.clone(),
@@ -318,6 +320,8 @@ impl PromPlanner {
         // Built by the existing path's method so both paths read the same columns.
         let table_ref = self.table_ref()?;
         let mut input = self.create_table_scan_plan(table_ref).await?;
+        let selector_reads_no_row = named_selector
+            && selector_matches_no_row(&matchers, alternative_groups, input.schema());
         // This route declares no text value and one value column per field kind, so a text column
         // is read only where the table keys by it, as a label; otherwise it has no place here.
         let mut fields = Vec::with_capacity(selected_fields.len());
@@ -355,7 +359,9 @@ impl PromPlanner {
         let has_verified_metric_rewrite = logical_scan.is_some();
         // Two logical tables over one physical table scan the same table; only their ids tell the
         // metrics apart.
-        if let Some((_, _, table_id)) = &logical_scan {
+        if let Some((_, _, table_id)) = &logical_scan
+            && !selector_reads_no_row
+        {
             match *logical_scan_id {
                 None => *logical_scan_id = Some(*table_id),
                 Some(first) if first != *table_id => *logical_ids_differ = true,
@@ -483,6 +489,19 @@ impl PromPlanner {
         // The time filter is added after compiling, once the occurrence's window is known.
         if !reads_rows && !matches!(input, LogicalPlan::TableScan(_)) {
             return Ok(declined("selector_plan_is_not_a_table_scan"));
+        }
+        if selector_reads_no_row {
+            let empty = empty_discovered_frame(&series_schema)?;
+            return Ok(Some((
+                empty,
+                series_schema,
+                Some(Arc::from(metric)),
+                time,
+                tags,
+                false,
+                false,
+                false,
+            )));
         }
         if reads_rows {
             input = row_source_input(input, &tags, &time, &fields, matchers, alternative_groups)?;
@@ -1331,6 +1350,7 @@ impl PromPlanner {
                                 &mut logical_scan_id,
                                 &mut logical_ids_differ,
                                 &mut statement_kind,
+                                false,
                             )
                             .await?
                         else {
@@ -1445,6 +1465,7 @@ impl PromPlanner {
                         &mut logical_scan_id,
                         &mut logical_ids_differ,
                         &mut statement_kind,
+                        true,
                     )
                     .await?
                 else {
@@ -1500,17 +1521,18 @@ impl PromPlanner {
                 .map(|(scan, ..)| scan)
                 .filter(|scan| !is_empty_discovered_input(scan)),
         ) || logical_ids_differ;
-        // An empty selector takes its field layout from the first real selector of the other
-        // operand of its enclosing set operation, since set operators pair fields by position.
-        // Otherwise it takes the statement's first real layout, or keeps the default when every
-        // selector is empty.
+        // An unknown empty selector takes its field layout from the first selector with a known
+        // layout in the other operand of its enclosing set operation, since set operators pair
+        // fields by position. Otherwise it takes the statement's first known layout, or keeps the
+        // default when every selector is unknown. A typed empty whose own table selects its fields
+        // keeps that layout.
         let local_layouts = local_empty_layouts(&set_operations, &prepared);
         let statement_layout = prepared
             .iter()
-            .find(|(scan, ..)| !is_empty_discovered_input(scan))
+            .find(|input| has_known_layout(input))
             .map(|(_, schema, ..)| Arc::clone(schema));
         for index in 0..prepared.len() {
-            if !is_empty_discovered_input(&prepared[index].0) {
+            if has_known_layout(&prepared[index]) {
                 continue;
             }
             let Some(schema) = local_layouts[index]
@@ -1522,12 +1544,17 @@ impl PromPlanner {
             prepared[index].0 = empty_discovered_frame(&schema)?;
             prepared[index].1 = Arc::clone(&schema);
         }
-        let named_by_a_real_input = prepared
-            .iter()
-            .any(|(scan, ..)| !is_empty_discovered_input(scan));
-        let Some((_, _, metric, time, tags, ..)) = prepared
+        let has_known_layout_input = prepared.iter().any(has_known_layout);
+        let Some((_, _, metric, _, tags, ..)) = prepared
             .iter()
             .find(|(scan, ..)| !is_empty_discovered_input(scan))
+            .or_else(|| prepared.first())
+        else {
+            return Ok(declined("statement_prepared_no_readable_input"));
+        };
+        let Some((_, _, _, time, ..)) = prepared
+            .iter()
+            .find(|input| has_known_layout(input))
             .or_else(|| prepared.first())
         else {
             return Ok(declined("statement_prepared_no_readable_input"));
@@ -2083,10 +2110,11 @@ impl PromPlanner {
         let Some(root_fields) = native_root_fields(tree.root()) else {
             return Ok(declined("root_has_no_value_columns"));
         };
-        // With only empty inputs, the time index is the synthetic `time` column
+        // With only unknown empty inputs, the time index is the synthetic `time` column
         // (`setup_context_for_empty_metric`); a value of the same name moves it to the first free
-        // `native_time_N`. A value colliding with a tag cannot be declared by this layout.
-        let time = if named_by_a_real_input {
+        // `native_time_N`. A value colliding with a tag cannot be declared by this layout. A known
+        // layout keeps its own time index name, which the rows layout refuses on collision.
+        let time = if has_known_layout_input {
             time
         } else {
             let value_names = expression_field_names(&expression, &root_fields);
@@ -3166,6 +3194,23 @@ fn row_matchers_need_a_dropped_column(
         .any(|column| !read.contains(&column.as_str()))
 }
 
+/// Whether no row `schema` reads can satisfy the selector's matchers: a label the table lacks reads
+/// as the empty string, so a matcher that rejects the empty string rules every row out. A selector
+/// with `or` alternatives stays alive while any one group can match.
+fn selector_matches_no_row(
+    matchers: &Matchers,
+    groups: &[AlternativeGroup],
+    schema: &DFSchemaRef,
+) -> bool {
+    let keeps = |matchers: &Matchers| {
+        matchers.matchers.iter().all(|matcher| {
+            matcher.is_match("")
+                || PromPlanner::find_case_sensitive_column(schema, &matcher.name).is_some()
+        })
+    };
+    !keeps(matchers) || (!groups.is_empty() && !groups.iter().any(|group| keeps(&group.rows)))
+}
+
 /// Whether a selector names no single table and has to enumerate the schema's metric tables.
 ///
 /// The matchers inside a selector's `or` alternatives are row filters, so it still needs discovery.
@@ -3336,9 +3381,20 @@ fn collect_selectors_with_set_operations<'a>(
     true
 }
 
-/// The index of the real input each zero-match input is laid out by, in `prepared` order.
+/// Whether `input`'s fields are its own rather than borrowed from a sibling.
 ///
-/// An operand without a real input takes the layout of the first real selector in the other
+/// A real input reads its table. A named selector's typed empty was laid out by its table before
+/// the shortcut returned it and carries the selector's metric; the placeholders for a missing table
+/// or an empty discovery carry none.
+fn has_known_layout(input: &PreparedInput) -> bool {
+    let (scan, _, metric, ..) = input;
+    !is_empty_discovered_input(scan) || metric.is_some()
+}
+
+/// The index of the input with a known layout each unknown empty input is laid out by, in
+/// `prepared` order.
+///
+/// An operand without a known layout takes the layout of the first input with one in the other
 /// operand, since set operators pair fields by position. `None` for an empty input with no such
 /// operand.
 fn local_empty_layouts(
@@ -3346,24 +3402,20 @@ fn local_empty_layouts(
     prepared: &[PreparedInput],
 ) -> Vec<Option<usize>> {
     let mut layouts = vec![None; prepared.len()];
-    let real = |index: usize| {
-        prepared
-            .get(index)
-            .is_some_and(|(scan, ..)| !is_empty_discovered_input(scan))
-    };
+    let known = |index: usize| prepared.get(index).is_some_and(has_known_layout);
     // Operations are recorded inside out, so the innermost one decides first.
     for operation in set_operations {
-        for (empty, sibling) in [
+        for (operand, sibling) in [
             (operation.lhs, operation.rhs),
             (operation.rhs, operation.lhs),
         ] {
-            if (empty.start..empty.end).any(&real) {
+            if (operand.start..operand.end).any(&known) {
                 continue;
             }
-            let Some(source) = (sibling.start..sibling.end).find(|index| real(*index)) else {
+            let Some(source) = (sibling.start..sibling.end).find(|index| known(*index)) else {
                 continue;
             };
-            for index in empty.start..empty.end {
+            for index in operand.start..operand.end {
                 let Some(layout) = layouts.get_mut(index) else {
                     continue;
                 };
