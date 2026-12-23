@@ -81,7 +81,8 @@ use crate::sst::file::{RegionFileId, RegionIndexId};
 use crate::sst::parquet::PARQUET_METADATA_KEY;
 use crate::sst::parquet::read_columns::ParquetReadColumns;
 use crate::sst::parquet::reader::MetadataCacheMetrics;
-pub use file_cache::{FileType, IndexKey};
+use file_cache::IndexKey;
+pub use file_cache::{FileType, IndexKey as FileCacheKey};
 pub use local::{
     LocalFileCache, LocalFileCacheObserver, LocalFileCacheOptions, LocalFileError, LocalFileReader,
     LocalFileUsage, LocalFileWriter,

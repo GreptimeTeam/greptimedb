@@ -47,7 +47,8 @@ use tokio::time::sleep;
 use uuid::Uuid;
 
 use crate::access_layer::build_fs_cache_store;
-use crate::cache::file_cache::{FileCache, IndexKey, IndexValue};
+use crate::cache::FileCacheKey;
+use crate::cache::file_cache::{FileCache, IndexValue};
 use crate::error::Error as EngineError;
 
 /// File that guards exclusive use of a cache directory.
@@ -109,10 +110,10 @@ impl Debug for LocalFileCacheOptions {
 /// observer to one instance and resets it when it reopens the directory.
 pub trait LocalFileCacheObserver: Send + Sync + 'static {
     /// `size` bytes of `key` now occupy the disk.
-    fn occupied(&self, key: IndexKey, size: u64);
+    fn occupied(&self, key: FileCacheKey, size: u64);
 
     /// The bytes of `key` left the disk.
-    fn released(&self, key: IndexKey, size: u64);
+    fn released(&self, key: FileCacheKey, size: u64);
 }
 
 /// Point-in-time usage of one [`LocalFileCache`].
@@ -130,7 +131,7 @@ pub struct LocalFileUsage {
 
 /// A cache of whole immutable Parquet data files over one local directory.
 ///
-/// Files are keyed by [`IndexKey`] alone: the physical region, the file id and the file type,
+/// Files are keyed by [`FileCacheKey`] alone: the physical region, the file id and the file type,
 /// which together identify one immutable object. Other file types are rejected, and the bytes on
 /// disk are exactly the object bytes, so a file written here reads as the object it came from.
 ///
@@ -205,7 +206,7 @@ impl LocalFileCache {
     ///
     /// The returned reader keeps its generation on disk after an eviction and stays readable
     /// until it is dropped. A lookup refreshes the idle timer of the entry.
-    pub async fn open(&self, key: IndexKey) -> Result<Option<LocalFileReader>, LocalFileError> {
+    pub async fn open(&self, key: FileCacheKey) -> Result<Option<LocalFileReader>, LocalFileError> {
         // A read restarts the idle timer, so consult the index before the accounting below.
         if self.inner.cache.get(key).await.is_none() {
             return Ok(None);
@@ -265,7 +266,7 @@ impl LocalFileCache {
     /// fails with [`LocalFileError::TooLarge`].
     pub async fn writer(
         &self,
-        key: IndexKey,
+        key: FileCacheKey,
         size_hint: Option<u64>,
     ) -> Result<LocalFileWriter, LocalFileError> {
         if !self.inner.cache.is_file_type_enabled(key.file_type) {
@@ -311,7 +312,7 @@ impl LocalFileCache {
     ///
     /// The ledger reserves the name for the whole operation: no writer can publish a replacement
     /// and no second invalidation can start before the file and its entry are gone.
-    async fn invalidate_generation(&self, key: IndexKey, pin: &LeasePin) {
+    async fn invalidate_generation(&self, key: FileCacheKey, pin: &LeasePin) {
         let Some(_claim) = self.inner.ledger.begin_unlink(key, pin.generation()) else {
             return;
         };
@@ -319,14 +320,14 @@ impl LocalFileCache {
     }
 
     /// Path of the published file of `key`.
-    fn path(&self, key: IndexKey) -> PathBuf {
+    fn path(&self, key: FileCacheKey) -> PathBuf {
         self.inner
             .directory
             .root
             .join(self.inner.cache.cache_file_path(key))
     }
 
-    fn check_fits(&self, key: IndexKey, size: u64) -> Result<(), LocalFileError> {
+    fn check_fits(&self, key: FileCacheKey, size: u64) -> Result<(), LocalFileError> {
         if !self.inner.cache.can_retain(key, size) {
             return TooLargeSnafu {
                 key: key.to_string(),
@@ -499,7 +500,7 @@ async fn retry_unlinks(inner: &LocalCacheInner) {
 /// A writer that is dropped without committing discards its staged bytes.
 pub struct LocalFileWriter {
     cache: LocalFileCache,
-    key: IndexKey,
+    key: FileCacheKey,
     size_hint: Option<u64>,
     written: u64,
     /// Taken by `commit` and `discard`; a writer that is dropped discards the stage.
@@ -514,7 +515,7 @@ pub struct LocalFileWriter {
 
 impl LocalFileWriter {
     /// Identity of the file this writer publishes.
-    pub fn key(&self) -> IndexKey {
+    pub fn key(&self) -> FileCacheKey {
         self.key
     }
 
@@ -916,27 +917,27 @@ struct LedgerState {
     files: u64,
     /// One lease per name that still occupies the disk. A lease leaves the map when its file is
     /// unlinked, which frees the name; readers then keep the bytes charged on their own.
-    leases: HashMap<IndexKey, Arc<Lease>>,
+    leases: HashMap<FileCacheKey, Arc<Lease>>,
     /// Names a guard reserved: an invalidation until its file is gone, an open until its
     /// descriptor is bound to a generation. Writers cannot take a reserved name.
-    reserved: HashMap<IndexKey, usize>,
+    reserved: HashMap<FileCacheKey, usize>,
     /// Writers that own a name and have not published or discarded yet.
-    writers: HashSet<IndexKey>,
+    writers: HashSet<FileCacheKey>,
     /// Names whose file could not be removed yet.
-    pending_unlinks: HashSet<IndexKey>,
+    pending_unlinks: HashSet<FileCacheKey>,
     /// Transitions held back until recovery completes.
     buffered: Option<Vec<LedgerEvent>>,
 }
 
 /// One accounting transition, held back while the cache recovers.
 enum LedgerEvent {
-    Occupied(IndexKey, u64),
-    Released(IndexKey, u64),
+    Occupied(FileCacheKey, u64),
+    Released(FileCacheKey, u64),
 }
 
 /// One generation of a cached file.
 pub(crate) struct Lease {
-    key: IndexKey,
+    key: FileCacheKey,
     size: u64,
     generation: u64,
     pins: Mutex<LeasePins>,
@@ -969,19 +970,19 @@ impl Clone for LeasePin {
 /// Reserves one name for a writer and frees it however the writer ends.
 pub(crate) struct WriteGuard {
     ledger: Arc<LocalLedger>,
-    key: IndexKey,
+    key: FileCacheKey,
 }
 
 /// Reserves one name for an invalidation, so no writer takes it before the file is gone.
 pub(crate) struct UnlinkGuard {
     ledger: Arc<LocalLedger>,
-    key: IndexKey,
+    key: FileCacheKey,
 }
 
 /// Reserves one name while its descriptor is opened and bound to a generation.
 pub(crate) struct OpenGuard {
     ledger: Arc<LocalLedger>,
-    key: IndexKey,
+    key: FileCacheKey,
 }
 
 impl LocalLedger {
@@ -1002,7 +1003,7 @@ impl LocalLedger {
 
     /// Claims `key` for one writer, or returns `None` if a file, an invalidation or another
     /// writer holds it.
-    pub(crate) fn begin_write(self: &Arc<Self>, key: IndexKey) -> Option<WriteGuard> {
+    pub(crate) fn begin_write(self: &Arc<Self>, key: FileCacheKey) -> Option<WriteGuard> {
         let mut state = lock(&self.state);
         if state.leases.contains_key(&key) || state.reserved.contains_key(&key) {
             return None;
@@ -1017,7 +1018,7 @@ impl LocalLedger {
         })
     }
 
-    fn end_write(&self, key: IndexKey) {
+    fn end_write(&self, key: FileCacheKey) {
         lock(&self.state).writers.remove(&key);
     }
 
@@ -1027,7 +1028,7 @@ impl LocalLedger {
     /// deletion cannot hit a replacement. The claim is the only owner of that reservation.
     pub(crate) fn begin_unlink(
         self: &Arc<Self>,
-        key: IndexKey,
+        key: FileCacheKey,
         generation: u64,
     ) -> Option<UnlinkGuard> {
         let mut state = lock(&self.state);
@@ -1047,7 +1048,7 @@ impl LocalLedger {
     }
 
     /// Reserves `key` until the descriptor of its generation is open.
-    pub(crate) fn begin_open(self: &Arc<Self>, key: IndexKey) -> OpenGuard {
+    pub(crate) fn begin_open(self: &Arc<Self>, key: FileCacheKey) -> OpenGuard {
         *lock(&self.state).reserved.entry(key).or_default() += 1;
         OpenGuard {
             ledger: self.clone(),
@@ -1055,7 +1056,7 @@ impl LocalLedger {
         }
     }
 
-    fn release_reservation(&self, key: IndexKey) {
+    fn release_reservation(&self, key: FileCacheKey) {
         let mut state = lock(&self.state);
         if let Some(count) = state.reserved.get_mut(&key) {
             *count -= 1;
@@ -1074,7 +1075,7 @@ impl LocalLedger {
         self: &Arc<Self>,
         store: ObjectStore,
         path: String,
-        key: IndexKey,
+        key: FileCacheKey,
         generation: Option<u64>,
     ) {
         let directory = self.directory.clone();
@@ -1100,7 +1101,7 @@ impl LocalLedger {
     ///
     /// Returns the generation that owns the name. A second charge for the same name changes
     /// nothing and returns `None`.
-    pub(crate) fn occupied(&self, key: IndexKey, size: u64) -> Option<u64> {
+    pub(crate) fn occupied(&self, key: FileCacheKey, size: u64) -> Option<u64> {
         let generation = {
             let mut state = lock(&self.state);
             if state.leases.contains_key(&key) {
@@ -1128,7 +1129,7 @@ impl LocalLedger {
     }
 
     /// Whether `generation` still owns `key`. A cache without a ledger owns every name.
-    pub(crate) fn owns(&self, key: IndexKey, generation: Option<u64>) -> bool {
+    pub(crate) fn owns(&self, key: FileCacheKey, generation: Option<u64>) -> bool {
         let state = lock(&self.state);
         state.leases.get(&key).is_some_and(|lease| {
             generation.is_some_and(|generation| lease.generation == generation)
@@ -1138,7 +1139,7 @@ impl LocalLedger {
     /// The file left the disk. The name is free; the bytes leave the budget with the last reader.
     ///
     /// `generation` limits the release to one generation; `None` releases the current owner.
-    pub(crate) fn unlinked(&self, key: IndexKey, generation: Option<u64>) {
+    pub(crate) fn unlinked(&self, key: FileCacheKey, generation: Option<u64>) {
         let lease = {
             let mut state = lock(&self.state);
             // A reservation belongs to its guard; the removal must not release it.
@@ -1161,17 +1162,17 @@ impl LocalLedger {
     }
 
     /// Keeps the name until a later maintenance run removes its file successfully.
-    pub(crate) fn defer_unlink(&self, key: IndexKey) {
+    pub(crate) fn defer_unlink(&self, key: FileCacheKey) {
         lock(&self.state).pending_unlinks.insert(key);
     }
 
     /// Names whose file still waits for a removal.
-    pub(crate) fn pending_unlinks(&self) -> Vec<IndexKey> {
+    pub(crate) fn pending_unlinks(&self) -> Vec<FileCacheKey> {
         lock(&self.state).pending_unlinks.iter().copied().collect()
     }
 
     /// Pins the generation that currently owns `key`.
-    pub(crate) fn pin(self: &Arc<Self>, key: IndexKey) -> Option<LeasePin> {
+    pub(crate) fn pin(self: &Arc<Self>, key: FileCacheKey) -> Option<LeasePin> {
         // Hold the ledger lock while counting the reader so an unlink cannot miss it.
         let state = lock(&self.state);
         let lease = state.leases.get(&key)?.clone();
@@ -1184,7 +1185,7 @@ impl LocalLedger {
     }
 
     /// Whether `lease` still owns the name. A failed read may only drop that generation.
-    pub(crate) fn is_current(&self, key: &IndexKey, lease: &Arc<Lease>) -> bool {
+    pub(crate) fn is_current(&self, key: &FileCacheKey, lease: &Arc<Lease>) -> bool {
         lock(&self.state)
             .leases
             .get(key)
@@ -1485,8 +1486,8 @@ mod tests {
     use crate::cache::file_cache::FILE_DIR;
     use crate::cache::file_cache::FileType;
 
-    fn key(region: u32, byte: u8) -> IndexKey {
-        IndexKey::new(
+    fn key(region: u32, byte: u8) -> FileCacheKey {
+        FileCacheKey::new(
             RegionId::new(region, 0),
             FileId::from_bytes([byte; 16]),
             FileType::Parquet,
@@ -1501,13 +1502,13 @@ mod tests {
         LocalFileCache::new(dir, options(capacity)).await.unwrap()
     }
 
-    fn path(dir: &Path, key: IndexKey) -> PathBuf {
+    fn path(dir: &Path, key: FileCacheKey) -> PathBuf {
         dir.join(FILE_DIR).join(key.to_string())
     }
 
     async fn write_file(
         cache: &LocalFileCache,
-        key: IndexKey,
+        key: FileCacheKey,
         bytes: &[u8],
     ) -> Result<(), LocalFileError> {
         let mut writer = cache.writer(key, Some(bytes.len() as u64)).await?;
@@ -1998,7 +1999,8 @@ mod tests {
             FileType::Samples(0),
             FileType::Series(0),
         ] {
-            let object = IndexKey::new(RegionId::new(1, 0), FileId::from_bytes([8; 16]), file_type);
+            let object =
+                FileCacheKey::new(RegionId::new(1, 0), FileId::from_bytes([8; 16]), file_type);
             assert!(matches!(
                 cache.writer(object, None).await,
                 Err(LocalFileError::UnsupportedType { .. })
@@ -2233,11 +2235,11 @@ mod tests {
     }
 
     impl LocalFileCacheObserver for Recorder {
-        fn occupied(&self, key: IndexKey, size: u64) {
+        fn occupied(&self, key: FileCacheKey, size: u64) {
             self.record(format!("occupied {} {size}", key.file_id));
         }
 
-        fn released(&self, key: IndexKey, size: u64) {
+        fn released(&self, key: FileCacheKey, size: u64) {
             self.record(format!("released {} {size}", key.file_id));
         }
     }
