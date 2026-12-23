@@ -3686,7 +3686,9 @@ async fn native_histogram_fields_round_trip_and_split_by_chunk_limit(#[case] ipc
             })
             .collect::<Vec<_>>(),
     );
-    assert!(histogram::encode(&large).unwrap().len() > metadata::CHUNK_LIMIT);
+    let mut large_bytes = Vec::new();
+    histogram::encode(&large, &mut large_bytes).unwrap();
+    assert!(large_bytes.len() > metadata::CHUNK_LIMIT);
     let values = concat(&[&small as &dyn Array, &large]).unwrap();
     let keys = (0..values.len())
         .map(|i| new_sparse_primary_key(&["a", "b"], &m, 1, if i < small.len() { 1 } else { 2 }))
