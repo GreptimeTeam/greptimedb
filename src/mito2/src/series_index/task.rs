@@ -4047,6 +4047,105 @@ mod tests {
         }
     }
 
+    /// A remote attempt that expires while it runs is an execution failure: the manual
+    /// request sees the expiry, the failed rank is recorded and the region is suppressed
+    /// instead of rescheduling the same inputs.
+    #[tokio::test]
+    async fn test_expired_remote_attempt_fails_and_suppresses_the_region() {
+        let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (result_tx, result_rx) = oneshot::channel();
+        let plugins = remote_plugins(Arc::new(HoldingMerger {
+            jobs: job_tx,
+            result: std::sync::Mutex::new(Some(result_rx)),
+        }));
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine_with_plugins(
+                MitoConfig {
+                    experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                    schedule_compaction_after_edit: false,
+                    ..Default::default()
+                },
+                plugins.clone(),
+            )
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        create_series_region(&engine, region_id, Some(true)).await;
+        let region = engine.get_region(region_id).unwrap();
+        seed_series_indexes(&region, region_id, (0..MERGE_FAN_IN).map(|_| (0, 0, 1024))).await;
+
+        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
+        let regions = Arc::new(RegionMap::default());
+        regions.insert_region(region.clone());
+        let resources = Arc::new(SeriesTaskResources {
+            worker_id: 0,
+            write_cache: None,
+            regions,
+            schema_metadata_manager: env.get_schema_metadata_manager(),
+            state: Arc::new(state),
+            plugins,
+            local_semaphore: Arc::new(Semaphore::new(1)),
+            // One second of remote budget, so the held merger outlives the deadline.
+            unknown_file_lingering_time: REMOTE_MERGE_BUDGET_MARGIN + Duration::from_secs(1),
+            periodic_maintenance_runs: AtomicUsize::new(0),
+        });
+        let mut task =
+            test_series_index_task(resources.clone(), receiver, Duration::from_secs(3600));
+
+        let (manual_tx, manual_rx) = oneshot::channel();
+        task.handle_manual(region.clone(), manual_tx);
+        let job = tokio::time::timeout(Duration::from_secs(10), job_rx.recv())
+            .await
+            .expect("the attempt is submitted")
+            .expect("the remote merge job");
+        assert_eq!(job.merge_input.inputs.len(), MERGE_FAN_IN);
+        let attempt_rank = task.attempts.values().next().unwrap().rank;
+        assert!(attempt_rank.is_some());
+
+        // A flush that arrives during the attempt must not reschedule the same inputs.
+        resources.state.wake(region_id);
+        task.collect_pending();
+        assert_eq!(
+            task.attempts.values().next().unwrap().woken_during,
+            Some(MaintenanceTrigger::Flush)
+        );
+
+        let completion = tokio::time::timeout(Duration::from_secs(60), task.drivers.next())
+            .await
+            .expect("the expired attempt finishes on its own deadline")
+            .unwrap()
+            .unwrap();
+        task.handle_completion(completion);
+
+        assert!(
+            matches!(
+                manual_rx.await.unwrap(),
+                Err(Error::SeriesIndexMergeExpired { .. })
+            ),
+            "the manual request sees the expiry"
+        );
+        assert_eq!(
+            task.failed_merge.get(&region_id).map(|failed| failed.rank),
+            attempt_rank,
+            "the expired merge records the rank it rotated past"
+        );
+        assert!(
+            task.suppressed.contains_key(&region_id),
+            "an execution failure suppresses the region"
+        );
+        assert!(
+            task.ready.is_empty(),
+            "the wake recorded during the attempt must not re-dispatch it immediately"
+        );
+        assert_eq!(
+            region.version().ssts.series_indexes().len(),
+            MERGE_FAN_IN,
+            "the expired attempt published nothing"
+        );
+        drop(result_tx);
+        engine.stop().await.unwrap();
+    }
+
     #[tokio::test]
     async fn test_short_gc_window_rejects_before_remote_submission() {
         let calls = Arc::new(AtomicUsize::new(0));
