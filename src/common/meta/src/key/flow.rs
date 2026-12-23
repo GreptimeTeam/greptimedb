@@ -316,7 +316,8 @@ impl FlowMetadataManager {
                     ),
                 })?;
             let op_name = "creating flow";
-            ensure_values!(*remote_flow, flow_info, op_name);
+            let expected = with_timestamps_of(flow_info, &remote_flow);
+            ensure_values!(*remote_flow, expected, op_name);
         }
 
         Ok(())
@@ -417,7 +418,8 @@ impl FlowMetadataManager {
                     ),
                 })?;
             let op_name = "updating flow";
-            ensure_values!(*remote_flow, new_flow_info.clone(), op_name);
+            let expected = with_timestamps_of(new_flow_info.clone(), &remote_flow);
+            ensure_values!(*remote_flow, expected, op_name);
         }
 
         Ok(())
@@ -470,6 +472,14 @@ impl std::fmt::Debug for FlowMetadataManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FlowMetadataManager").finish()
     }
+}
+
+/// The procedure stamps a flow info when it builds it, so replaying a committed
+/// metadata step produces new timestamps; they do not tell two writes apart.
+fn with_timestamps_of(mut expected: FlowInfoValue, remote: &FlowInfoValue) -> FlowInfoValue {
+    expected.created_time = remote.created_time;
+    expected.updated_time = remote.updated_time;
+    expected
 }
 
 #[cfg(test)]
@@ -936,6 +946,69 @@ mod tests {
             .unwrap();
         // Ensures all keys are deleted
         assert!(mem_kv.is_empty())
+    }
+
+    #[tokio::test]
+    async fn test_flow_metadata_replay_with_new_timestamps() {
+        let mem_kv = Arc::new(MemoryKvBackend::default());
+        let flow_metadata_manager = FlowMetadataManager::new(mem_kv);
+        let flow_id = 10;
+        let flow_value = test_flow_info_value("flow", [(0, 1u64)].into(), vec![1024]);
+        let flow_routes = vec![(
+            0u32,
+            FlowRouteValue {
+                peer: Peer::empty(1),
+            },
+        )];
+        let replayed = |value: &FlowInfoValue| {
+            let mut value = value.clone();
+            value.created_time += chrono::Duration::seconds(1);
+            value.updated_time += chrono::Duration::seconds(1);
+            value
+        };
+
+        flow_metadata_manager
+            .create_flow_metadata(flow_id, flow_value.clone(), flow_routes.clone())
+            .await
+            .unwrap();
+        flow_metadata_manager
+            .create_flow_metadata(flow_id, replayed(&flow_value), flow_routes.clone())
+            .await
+            .unwrap();
+
+        let current = DeserializedValueWithBytes::from_inner(flow_value.clone());
+        let mut new_flow_value = flow_value.clone();
+        new_flow_value.raw_sql = "new".to_string();
+        flow_metadata_manager
+            .update_flow_metadata(flow_id, &current, &new_flow_value, flow_routes.clone())
+            .await
+            .unwrap();
+        flow_metadata_manager
+            .update_flow_metadata(
+                flow_id,
+                &current,
+                &replayed(&new_flow_value),
+                flow_routes.clone(),
+            )
+            .await
+            .unwrap();
+
+        // A replay must not accept a value that differs in anything else.
+        let mut other = replayed(&new_flow_value);
+        other.raw_sql = "other".to_string();
+        let err = flow_metadata_manager
+            .update_flow_metadata(flow_id, &current, &other, flow_routes)
+            .await
+            .unwrap_err();
+        assert_matches!(err, error::Error::Unexpected { .. });
+
+        let got = flow_metadata_manager
+            .flow_info_manager()
+            .get(flow_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, new_flow_value);
     }
 
     #[tokio::test]
