@@ -798,7 +798,7 @@ enum WitnessOutcome {
         all_put: HashMap<MetricSeriesId, bool>,
         supported: bool,
     },
-    Fallback(RawInputStream),
+    Retry,
 }
 
 fn raw_input_memory(input: &RawInput) -> usize {
@@ -901,32 +901,34 @@ async fn consume_witness_stream(
     mut stream: RawInputStream,
     reservation: Arc<MemoryReservation>,
     used_bytes: &mut usize,
+    observe: bool,
 ) -> Result<WitnessOutcome> {
     let mut items = Vec::new();
     let mut all_put = HashMap::new();
     let mut supported = true;
     loop {
-        let Some(input) = stream.try_next().await? else {
-            return Ok(WitnessOutcome::Complete {
-                items,
-                all_put,
-                supported,
-            });
+        let next = stream.try_next().await;
+        let input = match next {
+            Ok(Some(input)) => input,
+            Ok(None) => {
+                return Ok(WitnessOutcome::Complete {
+                    items,
+                    all_put,
+                    supported,
+                });
+            }
+            Err(Error::ScanMemoryExhausted { .. }) => return Ok(WitnessOutcome::Retry),
+            Err(error) => return Err(error),
         };
         let bytes =
             raw_input_memory(&input).saturating_add(std::mem::size_of::<(RawInput, usize)>());
         if (*used_bytes).saturating_add(bytes) > CROSS_SOURCE_SKIP_BUFFER_LIMIT
             || reservation.try_grow(bytes).is_err()
         {
-            let replay: RawInputStream = Box::pin(
-                replay_buffered(items, reservation)
-                    .chain(futures::stream::iter([Ok::<RawInput, Error>(input)]))
-                    .chain(stream),
-            );
-            return Ok(WitnessOutcome::Fallback(replay));
+            return Ok(WitnessOutcome::Retry);
         }
         *used_bytes += bytes;
-        if supported {
+        if observe && supported {
             supported = observe_witness_batch(&input, &mut all_put);
         }
         items.push((input, bytes));
@@ -1085,7 +1087,8 @@ impl PreparedData {
             let selection_bytes = sample_candidates.len()
                 * std::mem::size_of::<MetricSeriesId>();
             reservation.try_grow(selection_bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
-            let mut remaining = SampleSelection::from_sorted_ids(sample_candidates.iter().map(|candidate| candidate.key));
+            let selection = SampleSelection::from_sorted_ids(sample_candidates.iter().map(|candidate| candidate.key));
+            let mut filtered_selection: Option<MemoryReservation> = None;
             let make_source = {
                 let context = context.clone();
                 let candidates = candidates.clone();
@@ -1277,108 +1280,141 @@ impl PreparedData {
                     }
                     order.push((index, *range));
                 }
-                if eligible && order.len() == samples.len() {
+                if eligible {
                     order.sort_unstable_by(|left, right| right.1.0.cmp(&left.1.0));
                     cross_order = Some(order.into_iter().map(|(index, _)| index).collect::<Vec<_>>());
                 }
             }
-            let sources: Vec<RawInputStream> = if let Some(order) = cross_order {
-                let mut source_slots: Vec<Option<RawInputStream>> =
-                    (0..samples.len()).map(|_| None).collect();
-                let buffer_reservation = Arc::new(
-                    MemoryConsumer::new("ColumnarCrossSourceTail").register(&scan_pool),
-                );
-                let mut buffered_bytes = 0usize;
-                let mut next_position = 0;
-                while next_position < order.len() {
-                    if remaining.ids().is_some_and(|ids| ids.is_empty()) {
-                        break;
-                    }
-                    let position = next_position;
-                    let index = order[position];
-                    if position + 1 == order.len() {
-                        break;
-                    }
-                    let source_stream = make_source(
-                        &samples[index],
-                        remaining.clone(),
-                        metrics.clone(),
+            let speculative_sources: Option<Vec<RawInputStream>> =
+                if let Some(order) = cross_order {
+                    let mut source_slots: Vec<Option<RawInputStream>> =
+                        (0..samples.len()).map(|_| None).collect();
+                    let mut remaining = selection.clone();
+                    let buffer_reservation = Arc::new(
+                        MemoryConsumer::new("ColumnarCrossSourceTail").register(&scan_pool),
                     );
-                    match consume_witness_stream(
-                        source_stream,
-                        buffer_reservation.clone(),
-                        &mut buffered_bytes,
-                    ).await? {
-                        WitnessOutcome::Fallback(replay) => {
-                            source_slots[index] = Some(replay);
-                            next_position = position + 1;
+                    let mut buffered_bytes = 0usize;
+                    let mut filtered_bytes = 0usize;
+                    let mut next_position = 0;
+                    let mut retry = false;
+                    while next_position < order.len() {
+                        if remaining.ids().is_some_and(|ids| ids.is_empty()) {
                             break;
                         }
-                        WitnessOutcome::Complete { items, all_put, supported } => {
-                            if !items.is_empty() {
-                                source_slots[index] = Some(replay_buffered(
-                                    items,
-                                    buffer_reservation.clone(),
-                                ));
-                            }
-                            next_position = position + 1;
-                            if !supported {
-                                continue;
-                            }
-                            let old_len = remaining.ids().map_or(0, |ids| ids.len());
-                            let kept_len = remaining
-                                .ids()
-                                .map(|ids| {
-                                    ids.iter()
-                                        .filter(|id| {
-                                            !all_put.get(*id).copied().unwrap_or(false)
-                                        })
-                                        .count()
-                                })
-                                .unwrap_or_default();
-                            if kept_len == old_len {
-                                continue;
-                            }
-                            let new_bytes =
-                                kept_len * std::mem::size_of::<MetricSeriesId>();
-                            if reservation.try_grow(new_bytes).is_err() {
-                                break;
-                            }
-                            let collected: Arc<[MetricSeriesId]> = remaining
-                                .ids()
-                                .into_iter()
-                                .flatten()
-                                .copied()
-                                .filter(|id| !all_put.get(id).copied().unwrap_or(false))
-                                .collect();
-                            let old = std::mem::replace(
-                                &mut remaining,
-                                SampleSelection::SelectedIds(collected),
-                            );
-                            drop(old);
-                            let _ = reservation.try_shrink(
-                                old_len * std::mem::size_of::<MetricSeriesId>(),
-                            );
+                        let position = next_position;
+                        let index = order[position];
+                        let last = position + 1 == order.len();
+                        if last && !source_slots.iter().any(|slot| slot.is_some()) {
+                            break;
                         }
-                    }
-                }
-                if !remaining.ids().is_some_and(|ids| ids.is_empty()) {
-                    for &index in &order[next_position..] {
-                        source_slots[index] = Some(make_source(
+                        let source_stream = make_source(
                             &samples[index],
                             remaining.clone(),
                             metrics.clone(),
-                        ));
+                        );
+                        match consume_witness_stream(
+                            source_stream,
+                            buffer_reservation.clone(),
+                            &mut buffered_bytes,
+                            !last,
+                        ).await? {
+                            WitnessOutcome::Retry => {
+                                retry = true;
+                                break;
+                            }
+                            WitnessOutcome::Complete { items, all_put, supported } => {
+                                if !items.is_empty() {
+                                    source_slots[index] = Some(replay_buffered(
+                                        items,
+                                        buffer_reservation.clone(),
+                                    ));
+                                }
+                                next_position = position + 1;
+                                if last || !supported {
+                                    continue;
+                                }
+                                let old_len = remaining.ids().map_or(0, |ids| ids.len());
+                                let kept_len = remaining
+                                    .ids()
+                                    .map(|ids| {
+                                        ids.iter()
+                                            .filter(|id| {
+                                                !all_put.get(*id).copied().unwrap_or(false)
+                                            })
+                                            .count()
+                                    })
+                                    .unwrap_or_default();
+                                if kept_len == old_len {
+                                    continue;
+                                }
+                                let new_bytes =
+                                    kept_len * std::mem::size_of::<MetricSeriesId>();
+                                let charge_failed = {
+                                    let filtered_reservation =
+                                        filtered_selection.get_or_insert_with(|| {
+                                            MemoryConsumer::new("ColumnarSamplesFilteredSelection")
+                                                .register(&scan_pool)
+                                        });
+                                    filtered_reservation.try_grow(new_bytes).is_err()
+                                };
+                                if charge_failed {
+                                    retry = true;
+                                    break;
+                                }
+                                let collected: Arc<[MetricSeriesId]> = remaining
+                                    .ids()
+                                    .into_iter()
+                                    .flatten()
+                                    .copied()
+                                    .filter(|id| !all_put.get(id).copied().unwrap_or(false))
+                                    .collect();
+                                let old = std::mem::replace(
+                                    &mut remaining,
+                                    SampleSelection::SelectedIds(collected),
+                                );
+                                drop(old);
+                                if filtered_bytes != 0 {
+                                    if let Some(filtered_reservation) = filtered_selection.as_ref() {
+                                        let _ = filtered_reservation.try_shrink(filtered_bytes);
+                                    }
+                                }
+                                filtered_bytes = new_bytes;
+                            }
+                        }
                     }
-                }
-                drop(buffer_reservation);
-                source_slots.into_iter().flatten().collect()
+                    let result = if retry {
+                        drop(source_slots);
+                        None
+                    } else {
+                        if !remaining.ids().is_some_and(|ids| ids.is_empty()) {
+                            for &index in &order[next_position..] {
+                                source_slots[index] = Some(make_source(
+                                    &samples[index],
+                                    remaining.clone(),
+                                    metrics.clone(),
+                                ));
+                            }
+                        }
+                        Some(source_slots.into_iter().flatten().collect())
+                    };
+                    drop(remaining);
+                    drop(filtered_selection.take());
+                    if retry {
+                        buffer_reservation.free();
+                    }
+                    drop(buffer_reservation);
+                    result
+                } else {
+                    None
+                };
+            let sources: Vec<RawInputStream> = if let Some(sources) = speculative_sources {
+                sources
             } else {
                 let mut sources = Vec::with_capacity(samples.len());
                 for source in samples.iter() {
                     sources.push(make_source(
                         source,
-                        remaining.clone(),
+                        selection.clone(),
                         metrics.clone(),
                     ));
                 }
