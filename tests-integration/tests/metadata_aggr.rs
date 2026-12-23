@@ -947,6 +947,10 @@ async fn test_fulltext_term_selection_disabled() {
     assert!(!plan.contains("UnionExec"), "{plan}");
 }
 
+fn is_scan(line: &str) -> bool {
+    line.contains("SeqScan:") || line.contains("UnorderedScan:")
+}
+
 /// Queries that read other columns of the rows matching `matches_term`
 /// filters must return the rows of the same table without an index, with
 /// rows coming from files the postings prove, an unindexed file and
@@ -1129,9 +1133,9 @@ async fn check_fulltext_term_selection(frontend: &Instance) {
         let plan = explain_count(frontend, &sql).await;
         assert_eq!(plan.contains("UnionExec"), selected, "{sql}: {plan}");
         // The proven scan reads neither the text column nor the term filters.
-        let text_free_scan = plan.lines().any(|line| {
-            (line.contains("SeqScan:") || line.contains("UnorderedScan:")) && !line.contains("msg")
-        });
+        let text_free_scan = plan
+            .lines()
+            .any(|line| is_scan(line) && !line.contains("msg"));
         assert_eq!(text_free_scan, selected, "{sql}: {plan}");
     }
 
@@ -1149,9 +1153,7 @@ async fn check_fulltext_term_selection(frontend: &Instance) {
     .await;
     let proven_scans: Vec<_> = plan
         .lines()
-        .filter(|line| {
-            (line.contains("SeqScan:") || line.contains("UnorderedScan:")) && !line.contains("msg")
-        })
+        .filter(|line| is_scan(line) && !line.contains("msg"))
         .collect();
     // The proven terms aren't looked up again for pruning.
     assert!(
