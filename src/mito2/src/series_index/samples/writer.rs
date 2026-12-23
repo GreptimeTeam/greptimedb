@@ -305,14 +305,7 @@ impl PendingField {
                 values.extend_from_slice(&array.values()[rows]);
             }
             (Self::Histogram { runs, .. }, FieldInput::Histogram(array, _)) => {
-                match runs.last_mut() {
-                    Some((run, start, len))
-                        if Arc::ptr_eq(run, array) && *start + *len == rows.start =>
-                    {
-                        *len += rows.len()
-                    }
-                    _ => runs.push(((*array).clone(), rows.start, rows.len())),
-                }
+                runs.push(((*array).clone(), rows.start, rows.len()));
             }
             _ => return Err(invalid("sample field kind changed between rows")),
         }
