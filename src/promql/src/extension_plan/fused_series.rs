@@ -1827,6 +1827,7 @@ fn validate_binding(
     binding: &FusedSeriesBinding,
     children: &[LogicalPlan],
 ) -> DataFusionResult<()> {
+    tree.root().validate()?;
     let schemas = collect_source_schemas(tree)?;
     if schemas.len() != children.len() {
         return Err(DataFusionError::Plan(
