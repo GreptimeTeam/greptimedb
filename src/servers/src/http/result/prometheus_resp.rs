@@ -231,8 +231,6 @@ impl PrometheusJsonResponse {
             self.status_code = other.status_code;
             self.data = PrometheusResponse::None;
             self.resp_metrics.clear();
-        } else {
-            self.data = PrometheusResponse::None;
         }
         merge_annotations(&mut self.warnings, other.warnings.take());
         merge_annotations(&mut self.infos, other.infos.take());
