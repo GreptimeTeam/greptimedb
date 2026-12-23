@@ -860,7 +860,7 @@ fn frozen_shuffled_float_byte_planes() {
         .collect::<Vec<_>>();
     let bits = [0x0123_4567_89ab_cdef, 0x7ff8_0000_0000_0042, 1 << 63];
     let mut encoded = vec![42];
-    codec::append_shuffled_float(&bits.map(Some), &mut encoded);
+    codec::append_shuffled_float(&bits.map(f64::from_bits), &mut encoded);
     assert_eq!(encoded[0], 42);
     assert_eq!(encoded[1..], bytes);
     let decoded = codec::decode_shuffled_float(&bytes, bits.len(), 0..bits.len()).unwrap();
@@ -883,11 +883,15 @@ fn shuffled_float_transpose_preserves_clipped_values_and_tail() {
     let bits: Vec<_> = (1..=267u64)
         .map(|i| 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(i))
         .collect();
-    let mut encoded = Vec::new();
+    let mut encoded = vec![42];
     codec::append_shuffled_float(
-        &bits.iter().copied().map(Some).collect::<Vec<_>>(),
+        &bits.iter().copied().map(f64::from_bits).collect::<Vec<_>>(),
         &mut encoded,
     );
+    assert_eq!(encoded.remove(0), 42);
+    // The decoder shares the encoder's transpose, so check the planes without it.
+    let planes = (0..8).flat_map(|byte| bits.iter().map(move |v| v.to_le_bytes()[byte]));
+    assert!(planes.eq(encoded.iter().copied()));
     for selected in [0..267, 1..129, 4..131, 5..150, 5..37, 9..40, 267..267] {
         let decoded = codec::decode_shuffled_float(&encoded, bits.len(), selected.clone()).unwrap();
         assert!(

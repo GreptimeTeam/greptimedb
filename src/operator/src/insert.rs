@@ -4199,7 +4199,7 @@ fn release_notification_pending_timestamps(
     timestamps: u64,
 ) {
     let prev = notification_pending_timestamps
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
             Some(pending.saturating_sub(timestamps))
         })
         .unwrap_or_else(|prev| prev);

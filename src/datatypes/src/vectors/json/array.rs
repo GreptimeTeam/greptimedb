@@ -30,11 +30,14 @@ use crate::data_type::{ConcreteDataType, DataType as _};
 use crate::error::{
     AlignJsonArraySnafu, ArrowComputeSnafu, InvalidJsonSnafu, InvalidJsonbSnafu, Result,
 };
-use crate::extension::json::{JSON2_REMAINDER_FIELD_NAME, json2_remainder_field};
+use crate::extension::json::{
+    JSON2_REMAINDER_FIELD_NAME, json2_remainder_field, json2_string_type,
+};
 use crate::json::value::decode_json_variant;
 use crate::json::{JsonSettings, TypeHintMismatchPolicy, coerce_json_value_to_type};
+use crate::types::json_type::JsonStringEncoding;
 use crate::vectors::MutableVector;
-use crate::vectors::json::builder::{JsonVectorBuilder, json2_physical_data_type};
+use crate::vectors::json::builder::{JsonVectorBuilder, json2_physical_data_type_with_strings};
 use crate::vectors::json::variant::variant_to_json_values;
 
 pub struct JsonArray<'a> {
@@ -139,32 +142,73 @@ impl JsonArray<'_> {
         target_layout: &JsonSettings,
         policy: TypeHintMismatchPolicy,
     ) -> Result<ArrayRef> {
+        self.rewrite_with_string_encoding(
+            field,
+            logical_settings,
+            target_layout,
+            policy,
+            JsonStringEncoding::Utf8View,
+        )
+    }
+
+    /// Rewrites the layout using the requested Arrow encoding for explicit strings.
+    pub fn rewrite_with_string_encoding(
+        &self,
+        field: &Field,
+        logical_settings: &JsonSettings,
+        target_layout: &JsonSettings,
+        policy: TypeHintMismatchPolicy,
+        strings: JsonStringEncoding,
+    ) -> Result<ArrayRef> {
         let is_v2 = json2_remainder_field(field)?.is_some();
-        if is_v2 && self.inner.data_type() == &json2_physical_data_type(target_layout) {
-            return Ok(self.inner.clone());
+        let target = json2_physical_data_type_with_strings(target_layout, strings);
+        let source = self.inner.data_type();
+        if source == &DataType::Null {
+            return Ok(new_null_array(&target, self.inner.len()));
+        }
+        if is_v2 {
+            if source == &target {
+                return Ok(self.inner.clone());
+            }
+            if strings == JsonStringEncoding::Utf8View
+                && json2_string_type(source, &DataType::Utf8View).as_ref() == Some(&target)
+            {
+                return cast(self.inner.as_ref(), &target).context(ArrowComputeSnafu);
+            }
         }
 
-        let values = if is_v2 {
-            self.json2_values()?
-        } else {
-            (0..self.inner.len())
-                .map(|i| self.try_get_value(i))
-                .collect::<Result<Vec<_>>>()?
-        };
-        let mut builder = JsonVectorBuilder::with_settings(target_layout, values.len());
-        for value in values {
+        let mut builder =
+            JsonVectorBuilder::with_settings(target_layout, self.inner.len(), strings);
+        let mut append = |value: Value| {
             if value.is_null() {
                 builder.push_null();
+                Ok(())
             } else {
                 let value =
                     logical_settings.encode_with_type_hint_mismatch_policy(value, policy)?;
-                builder.try_push_value_ref(&value.as_value_ref())?;
+                builder.try_push_value_ref(&value.as_value_ref())
+            }
+        };
+        if is_v2 {
+            self.visit_json2_rows(append)?;
+        } else {
+            for i in 0..self.inner.len() {
+                append(self.try_get_value(i)?)?;
             }
         }
-        Ok(builder.to_vector().to_arrow_array())
+        Ok(builder.try_build()?.to_arrow_array())
     }
 
     fn json2_values(&self) -> Result<Vec<Value>> {
+        let mut values = Vec::with_capacity(self.inner.len());
+        self.visit_json2_rows(|value| {
+            values.push(value);
+            Ok(())
+        })?;
+        Ok(values)
+    }
+
+    fn visit_json2_rows(&self, mut visit: impl FnMut(Value) -> Result<()>) -> Result<()> {
         let structs = self.inner.as_struct_opt().context(AlignJsonArraySnafu {
             reason: "JSON2 layout v2 root array must be a struct",
         })?;
@@ -174,12 +218,11 @@ impl JsonArray<'_> {
         } else {
             vec![None; structs.len()]
         };
-        let mut values = Vec::with_capacity(structs.len());
         let mut path = Vec::new();
 
         for (i, remainder) in remainders.iter_mut().enumerate() {
             if structs.is_null(i) {
-                values.push(Value::Null);
+                visit(Value::Null)?;
                 continue;
             }
 
@@ -208,10 +251,10 @@ impl JsonArray<'_> {
                 }
                 merge_explicit_value(&mut object, child.name().clone(), value, &mut path)?;
             }
-            values.push(Value::Object(object));
+            visit(Value::Object(object))?;
         }
 
-        Ok(values)
+        Ok(())
     }
 
     /// Projects this JSON array to `target` for query evaluation.
@@ -649,7 +692,8 @@ mod test {
             Some(0),
         )?;
         let value = settings.encode(json!({"kind": "access", "cold": 1}))?;
-        let mut builder = JsonVectorBuilder::with_settings(&settings, 1);
+        let mut builder =
+            JsonVectorBuilder::with_settings(&settings, 1, JsonStringEncoding::Utf8View);
         builder.try_push_value_ref(&value.as_value_ref())?;
         let array = builder.to_vector().to_arrow_array();
         let structs = array.as_struct();
@@ -665,6 +709,17 @@ mod test {
         let rewritten = JsonArray::from(&array).rewrite_to_v2(&field, &settings, &settings)?;
 
         assert!(Arc::ptr_eq(&array, &rewritten));
+        let dynamic = JsonArray::from(&array).rewrite_with_string_encoding(
+            &field,
+            &settings,
+            &JsonSettings::default(),
+            TypeHintMismatchPolicy::Reject,
+            JsonStringEncoding::Utf8,
+        )?;
+        assert_eq!(
+            dynamic.as_struct()["kind"].as_string::<i32>().value(0),
+            "access"
+        );
         Ok(())
     }
 

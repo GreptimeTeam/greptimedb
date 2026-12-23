@@ -23,9 +23,9 @@ use datatypes::json::{
     JSON2_DEFAULT_MAX_AUTO_EXPANDED_PATHS, JsonSettings, JsonTypeHint, TypeHintMismatchPolicy,
 };
 use datatypes::prelude::ConcreteDataType;
-use datatypes::types::json_type::JsonNativeType;
+use datatypes::types::json_type::{JsonNativeType, JsonStringEncoding};
 use datatypes::vectors::json::array::JsonArray;
-use datatypes::vectors::json::json2_physical_data_type;
+use datatypes::vectors::json::json2_physical_data_type_with_strings;
 use parquet::arrow::parquet_to_arrow_schema;
 use parquet::file::metadata::ParquetMetaData;
 use snafu::{OptionExt, ResultExt, ensure};
@@ -42,6 +42,7 @@ use crate::error::{
 /// decoded and rewritten. It therefore prevents source-only paths from expanding the output
 /// schema without a bound.
 pub(crate) struct Json2RewritePlan {
+    strings: JsonStringEncoding,
     /// User-defined settings used to encode logical values.
     logical_settings: JsonSettings,
     /// Fixed settings used to build the target physical layout.
@@ -94,7 +95,7 @@ pub(super) fn collect_json2_rewrite_plans_from_parquet(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    collect_json2_rewrite_plans(metadata, &schemas)
+    collect_plans(metadata, &schemas, JsonStringEncoding::Utf8View)
 }
 
 /// Builds JSON2 rewrite plans from existing physical schemas.
@@ -104,6 +105,54 @@ pub(super) fn collect_json2_rewrite_plans_from_parquet(
 pub(crate) fn collect_json2_rewrite_plans(
     metadata: &RegionMetadataRef,
     schemas: &[(SchemaRef, u64)],
+) -> Result<Json2RewritePlans> {
+    collect_plans(metadata, schemas, JsonStringEncoding::Utf8)
+}
+
+fn needs_string_views(ty: &ArrowDataType) -> bool {
+    match ty {
+        ArrowDataType::Utf8View | ArrowDataType::LargeUtf8 => true,
+        ArrowDataType::Struct(fields) => fields.iter().any(|f| needs_string_views(f.data_type())),
+        ArrowDataType::List(item) => needs_string_views(item.data_type()),
+        _ => false,
+    }
+}
+
+fn can_keep_utf8(ty: &ArrowDataType, settings: &JsonSettings) -> bool {
+    if matches!(ty, ArrowDataType::Null) {
+        return true;
+    }
+    if needs_string_views(ty) {
+        return false;
+    }
+
+    // Both missing paths and objects coerced to strings can expand shared remainder bytes.
+    for hint in settings
+        .type_hints()
+        .iter()
+        .filter(|h| h.data_type.is_string())
+    {
+        let mut current = ty;
+        for name in &hint.path {
+            let ArrowDataType::Struct(fields) = current else {
+                return false;
+            };
+            let Some((_, child)) = fields.find(name) else {
+                return false;
+            };
+            current = child.data_type();
+        }
+        if !matches!(current, ArrowDataType::Utf8) {
+            return false;
+        }
+    }
+    true
+}
+
+fn collect_plans(
+    metadata: &RegionMetadataRef,
+    schemas: &[(SchemaRef, u64)],
+    default_strings: JsonStringEncoding,
 ) -> Result<Json2RewritePlans> {
     let json2_columns = metadata
         .column_metadatas
@@ -141,10 +190,14 @@ pub(crate) fn collect_json2_rewrite_plans(
             .map(|hint| hint.path.iter().map(String::as_str).collect::<Vec<_>>())
             .collect::<HashSet<_>>();
         let mut stats = HashMap::new();
+        let mut strings = default_strings;
         for (schema, rows) in schemas {
             let Some((_, field)) = schema.fields().find(&column.name) else {
                 continue;
             };
+            if strings == JsonStringEncoding::Utf8 && !can_keep_utf8(field.data_type(), settings) {
+                strings = JsonStringEncoding::Utf8View;
+            }
             collect_json2_path_stats(field, *rows, &hint_paths, &mut stats)?;
         }
 
@@ -162,6 +215,7 @@ pub(crate) fn collect_json2_rewrite_plans(
         plans.insert(
             column.name.clone(),
             Json2RewritePlan {
+                strings,
                 logical_settings: settings.clone(),
                 target_layout,
             },
@@ -176,6 +230,9 @@ fn collect_json2_path_stats<'a>(
     hint_paths: &HashSet<Vec<&str>>,
     stats: &mut HashMap<Vec<&'a str>, Json2LeafPathStats>,
 ) -> Result<()> {
+    if field.data_type() == &ArrowDataType::Null {
+        return Ok(());
+    }
     let ArrowDataType::Struct(fields) = field.data_type() else {
         return InvalidRecordBatchSnafu {
             reason: format!("JSON2 column '{}' is not a struct", field.name()),
@@ -306,7 +363,10 @@ pub(crate) fn rewrite_json2_schema(schema: &SchemaRef, plans: &Json2RewritePlans
                 return field.clone();
             };
             let mut field = Field::clone(field);
-            field.set_data_type(json2_physical_data_type(&plan.target_layout));
+            field.set_data_type(json2_physical_data_type_with_strings(
+                &plan.target_layout,
+                plan.strings,
+            ));
             field = field.with_extension_type(Json2ExtensionType::new(Arc::new(
                 JsonMetadata::new(plan.logical_settings.clone()),
             )));
@@ -335,15 +395,16 @@ pub(crate) fn rewrite_json2_batch(
         };
 
         let array = JsonArray::from(array)
-            .rewrite_to_v2_with_type_hint_mismatch_policy(
+            .rewrite_with_string_encoding(
                 field,
                 &plan.logical_settings,
                 &plan.target_layout,
                 TypeHintMismatchPolicy::CoerceOrNull,
+                plan.strings,
             )
             .context(ConvertValueSnafu)?;
         debug_assert_eq!(
-            &json2_physical_data_type(&plan.target_layout),
+            &json2_physical_data_type_with_strings(&plan.target_layout, plan.strings),
             array.data_type()
         );
 
@@ -372,6 +433,7 @@ mod tests {
     use datatypes::prelude::{ConcreteDataType, DataType};
     use datatypes::schema::ColumnSchema;
     use datatypes::types::json_type::{JsonNativeType, JsonObjectType};
+    use datatypes::vectors::json::json2_physical_data_type;
     use serde_json::json;
 
     use super::*;
@@ -447,14 +509,6 @@ mod tests {
             }],
             Some(0),
         )?;
-        let target = json2_physical_data_type(&settings);
-        let plans = HashMap::from([(
-            "j".to_string(),
-            Json2RewritePlan {
-                logical_settings: settings.clone(),
-                target_layout: settings,
-            },
-        )]);
         let values = [
             json!({"kind": "a", "extra": {"x": 1}}),
             json!({"kind": "b", "extra": {"x": 2}}),
@@ -478,15 +532,28 @@ mod tests {
             Field::new("j", source.data_type().clone(), true).with_extension_type(source_extension);
         let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![source])?;
 
-        let batch = rewrite_json2_batch(batch, &plans)?;
-        let field = batch.schema_ref().field(0);
-        assert!(Json2PhysicalLayout::try_from_root(field)?.is_version_2());
-        assert_eq!(&target, field.data_type());
-        let projected =
-            JsonArray::from(batch.column(0)).project_to_v2(field, &ArrowDataType::Binary)?;
-        let projected = JsonArray::from(&projected);
-        for (i, expected) in values.into_iter().enumerate() {
-            assert_eq!(expected, projected.try_get_value(i)?);
+        for strings in [JsonStringEncoding::Utf8, JsonStringEncoding::Utf8View] {
+            let plans = HashMap::from([(
+                "j".to_string(),
+                Json2RewritePlan {
+                    strings,
+                    logical_settings: settings.clone(),
+                    target_layout: settings.clone(),
+                },
+            )]);
+            let target = json2_physical_data_type_with_strings(&settings, strings);
+            let expected_schema = rewrite_json2_schema(batch.schema_ref(), &plans);
+            let batch = rewrite_json2_batch(batch.clone(), &plans)?;
+            assert_eq!(batch.schema(), expected_schema);
+            let field = batch.schema_ref().field(0);
+            assert!(Json2PhysicalLayout::try_from_root(field)?.is_version_2());
+            assert_eq!(&target, field.data_type());
+            let projected =
+                JsonArray::from(batch.column(0)).project_to_v2(field, &ArrowDataType::Binary)?;
+            let projected = JsonArray::from(&projected);
+            for (i, expected) in values.iter().enumerate() {
+                assert_eq!(expected, &projected.try_get_value(i)?);
+            }
         }
         Ok(())
     }
@@ -509,6 +576,7 @@ mod tests {
         let plans = HashMap::from([(
             "j".to_string(),
             Json2RewritePlan {
+                strings: JsonStringEncoding::Utf8View,
                 logical_settings: target_settings.clone(),
                 target_layout: target_settings,
             },
@@ -623,6 +691,7 @@ mod tests {
         let plans = HashMap::from([(
             "j".to_string(),
             Json2RewritePlan {
+                strings: JsonStringEncoding::Utf8View,
                 logical_settings: logical_settings.clone(),
                 target_layout,
             },

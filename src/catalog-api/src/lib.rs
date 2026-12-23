@@ -25,9 +25,9 @@ use common_catalog::consts::system_schema_name;
 use common_meta::cache::ViewInfoCacheRef;
 use futures_util::stream::BoxStream;
 use partition::manager::PartitionRuleManagerRef;
-use session::context::QueryContext;
+use session::context::{QueryContext, QueryContextRef};
 use table::TableRef;
-use table::metadata::{TableId, TableInfoRef};
+use table::metadata::{TableId, TableInfo, TableInfoRef};
 use table::table_name::TableName;
 
 use crate::error::Result;
@@ -36,10 +36,10 @@ use crate::information_schema::InformationExtensionRef;
 /// Resolves catalog, schema and table metadata for queries.
 ///
 /// Wrappers that delegate to another catalog manager must also forward
-/// [`Self::partition_rule_manager`], [`Self::information_extension`] and
-/// [`Self::view_info_cache`] to preserve distributed join statistics,
-/// inspection pushdown and view resolution. Forwarding [`Self::as_any`] alone
-/// does not expose these capabilities.
+/// [`Self::partition_rule_manager`], [`Self::information_extension`],
+/// [`Self::view_info_cache`] and [`Self::authorize_system_table`] to preserve
+/// distributed join statistics, inspection pushdown and view resolution.
+/// Forwarding [`Self::as_any`] alone does not expose these capabilities.
 #[async_trait::async_trait]
 pub trait CatalogManager: Send + Sync {
     fn as_any(&self) -> &dyn Any;
@@ -59,6 +59,17 @@ pub trait CatalogManager: Send + Sync {
         error::CastManagerSnafu.fail()
     }
 
+    /// Authorizes reading an unfiltered system-schema table when a visibility policy is installed.
+    fn authorize_system_table(
+        &self,
+        _catalog: &str,
+        _schema: &str,
+        _info: &TableInfo,
+        _query_ctx: Option<&QueryContextRef>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     async fn catalog_names(&self) -> Result<Vec<String>>;
 
     async fn schema_names(
@@ -67,6 +78,8 @@ pub trait CatalogManager: Send + Sync {
         query_ctx: Option<&QueryContext>,
     ) -> Result<Vec<String>>;
 
+    /// Lists table names within the given catalog and schema. Computed system
+    /// overlays shadow same-named physical tables, as in [Self::table].
     async fn table_names(
         &self,
         catalog: &str,
@@ -154,7 +167,8 @@ pub trait CatalogManager: Send + Sync {
         table_ids: &[TableId],
     ) -> Result<Vec<TableRef>>;
 
-    /// Returns all tables with a stream by catalog and schema.
+    /// Streams tables within the given catalog and schema. Computed system
+    /// overlays shadow same-named physical tables, as in [Self::table].
     fn tables<'a>(
         &'a self,
         catalog: &'a str,

@@ -197,13 +197,13 @@ impl InformationSchemaSchemataBuilder {
             .downcast_ref::<KvBackendCatalogManager>()
         {
             manager
-                .schema_options(&catalog_name)
+                .schema_options(&catalog_name, self.query_ctx.as_deref())
                 .await?
                 .into_iter()
                 .collect::<Vec<_>>()
         } else {
             catalog_manager
-                .schema_names(&catalog_name, None)
+                .schema_names(&catalog_name, self.query_ctx.as_deref())
                 .await?
                 .into_iter()
                 .map(|name| (name, String::new()))

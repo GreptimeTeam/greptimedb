@@ -27,22 +27,22 @@ use crate::scalars::vector::{VectorCalculator, define_args_of_two_vector_literal
 const NAME: &str = "vec_div";
 
 define_args_of_two_vector_literals_udf!(
-/// Divides corresponding elements of two vectors.
-///
-/// # Example
-///
-/// ```sql
-/// SELECT vec_to_string(vec_div("[2, 4, 6]", "[2, 2, 2]")) as result;
-///
-/// +---------+
-/// | result  |
-/// +---------+
-/// | [1,2,3] |
-/// +---------+
-///
-/// ```
-
-VectorDivFunction);
+    /// Divides corresponding elements of two vectors.
+    ///
+    /// # Example
+    ///
+    /// ```sql
+    /// SELECT vec_to_string(vec_div("[2, 4, 6]", "[2, 2, 2]")) as result;
+    ///
+    /// +---------+
+    /// | result  |
+    /// +---------+
+    /// | [1,2,3] |
+    /// +---------+
+    ///
+    /// ```
+    VectorDivFunction
+);
 
 impl Function for VectorDivFunction {
     fn name(&self) -> &str {

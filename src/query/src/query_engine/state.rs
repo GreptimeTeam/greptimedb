@@ -59,7 +59,7 @@ use crate::QueryEngineContext;
 use crate::dist_plan::{
     DistExtensionPlanner, DistPlannerAnalyzer, DistPlannerOptions, DynFilterRegistryManager,
     MergeSortExtensionPlanner, RemoteDynFilterReceiverExtensionPlanner,
-    RemoteDynFilterRegistryLease,
+    RemoteDynFilterRegistryLease, build_join_scan_bounds_query_scope,
 };
 use crate::error::InvalidQueryContextExtensionSnafu;
 use crate::metrics::{QUERY_MEMORY_POOL_REJECTED_TOTAL, QUERY_MEMORY_POOL_USAGE_BYTES};
@@ -759,14 +759,29 @@ impl QueryPlanner for DfQueryPlanner {
         logical_plan: &DfLogicalPlan,
         session: &dyn Session,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let scoped_state =
+            session
+                .as_any()
+                .downcast_ref::<SessionState>()
+                .and_then(|session_state| {
+                    build_join_scan_bounds_query_scope(logical_plan, session_state).map(|scope| {
+                        let mut scoped_state = session_state.clone();
+                        scoped_state.config_mut().set_extension(scope);
+                        scoped_state
+                    })
+                });
+        let effective_session: &dyn Session = match &scoped_state {
+            Some(scoped_state) => scoped_state,
+            None => session,
+        };
         let physical_plan = self
             .physical_planner
-            .create_physical_plan(logical_plan, session)
+            .create_physical_plan(logical_plan, effective_session)
             .await?;
         time_range_chunk::maybe_wrap_physical_plan(
             logical_plan,
             physical_plan,
-            session,
+            effective_session,
             &self.physical_planner,
         )
         .await
@@ -1491,6 +1506,11 @@ mod tests {
             metadata_aggr_aggregate(metadata_aggr_scan(), AggregateMode::Partial, count_udaf());
         let mut config = session.config().options().as_ref().clone();
         config.execution.target_partitions = 2;
+        config
+            .extensions
+            .insert(crate::optimizer::parallelize_scan::ParallelizeScanOptions {
+                min_rows_per_scan_partition: 1,
+            });
         let rule = PartialStatAggrRule::new(
             common_function::aggrs::aggr_wrapper::classify_builtin_stat_aggr,
         );
