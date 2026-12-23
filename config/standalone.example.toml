@@ -853,8 +853,8 @@ compress_manifest = false
 #+ experimental_series_index_maintenance_interval = "30m"
 
 ## Memory budget of the exact cache that omits a series index row a published index
-## already covers. Zero disables the cache.
-#+ experimental_series_index_cache_size = "128MiB"
+## already covers. Zero disables the cache, which is the default.
+#+ experimental_series_index_cache_size = "0B"
 
 ## Time window one cached series index row stands for. Must be a multiple of 60 seconds
 ## that divides the 5-day series-index merge window.

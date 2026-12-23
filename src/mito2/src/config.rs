@@ -34,8 +34,9 @@ use crate::sst::DEFAULT_WRITE_BUFFER_SIZE;
 
 const MULTIPART_UPLOAD_MINIMUM_SIZE: ReadableSize = ReadableSize::mb(5);
 const DEFAULT_SERIES_INDEX_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30 * 60);
-/// Default budget of the series index cache.
-const DEFAULT_SERIES_INDEX_CACHE_SIZE: ReadableSize = ReadableSize::mb(128);
+/// Default budget of the series index cache. Off until an operator turns it on: it changes which
+/// index rows a flush writes, so the switch belongs to whoever owns the workload.
+const DEFAULT_SERIES_INDEX_CACHE_SIZE: ReadableSize = ReadableSize(0);
 /// Default window a cached series index row stands for.
 const DEFAULT_SERIES_INDEX_COVERAGE_BUCKET: Duration = Duration::from_secs(6 * 60 * 60);
 /// Default maximum number of SST files to scan concurrently.
@@ -98,7 +99,7 @@ pub struct MitoConfig {
     #[serde(with = "humantime_serde")]
     pub experimental_series_index_maintenance_interval: Duration,
     /// Memory budget of the exact cache that omits series index rows already covered by a
-    /// published index. Zero disables the cache (default: 128MiB).
+    /// published index. Zero disables the cache (default: 0B, disabled).
     pub experimental_series_index_cache_size: ReadableSize,
     /// Time window a cached series stands for (default: 6 hours). Must be a multiple of 60
     /// seconds that divides the 5-day series-index merge window.
@@ -600,9 +601,10 @@ mod tests {
     #[test]
     fn test_series_index_cache_config() {
         let defaults = MitoConfig::default();
+        // The cache changes what a flush writes, so it stays off until an operator asks for it.
         assert_eq!(
             defaults.experimental_series_index_cache_size,
-            ReadableSize::mb(128)
+            ReadableSize(0)
         );
         assert_eq!(
             defaults.experimental_series_index_coverage_bucket,

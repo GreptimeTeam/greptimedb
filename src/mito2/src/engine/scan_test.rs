@@ -557,7 +557,13 @@ async fn check_sparse_upsert_after_adding_nullable_tag(format: &str) -> Whatever
 #[tokio::test]
 async fn test_narthex_series_cache_skips_covered_rows() -> WhateverResult<()> {
     let mut env = TestEnv::new().await;
-    let engine = env.create_engine(MitoConfig::default()).await;
+    // The cache is off by default, so a case that exercises it turns it on.
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_series_index_cache_size: ReadableSize::mb(128),
+            ..Default::default()
+        })
+        .await;
     let id = RegionId::new(1024, 0);
     let mut create = sparse_metric_create_request("narthex");
     // A window is cached only while TTL reclamation cannot reach it.
@@ -611,7 +617,13 @@ async fn test_narthex_series_cache_skips_covered_rows() -> WhateverResult<()> {
 #[tokio::test]
 async fn test_narthex_series_cache_covers_the_end_of_a_bucket() -> WhateverResult<()> {
     let mut env = TestEnv::new().await;
-    let engine = env.create_engine(MitoConfig::default()).await;
+    // The cache is off by default, so a case that exercises it turns it on.
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_series_index_cache_size: ReadableSize::mb(128),
+            ..Default::default()
+        })
+        .await;
     let id = RegionId::new(1024, 0);
     let mut create = sparse_metric_create_request("narthex");
     create.options.insert("ttl".into(), "1d".into());
@@ -660,7 +672,13 @@ async fn test_narthex_series_cache_covers_the_end_of_a_bucket() -> WhateverResul
 #[tokio::test]
 async fn test_narthex_covering_row_serves_a_narrow_query_after_reopen() -> WhateverResult<()> {
     let mut env = TestEnv::new().await;
-    let engine = env.create_engine(MitoConfig::default()).await;
+    // The cache is off by default, so a case that exercises it turns it on.
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_series_index_cache_size: ReadableSize::mb(128),
+            ..Default::default()
+        })
+        .await;
     let id = RegionId::new(1024, 0);
     let mut request = sparse_metric_create_request("narthex");
     let table_dir = request.table_dir.clone();
