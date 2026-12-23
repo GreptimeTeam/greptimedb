@@ -918,7 +918,7 @@ pub(crate) async fn new_fs_cache_store(root: &str) -> Result<ObjectStore> {
 }
 
 /// Removes the staging areas a previous process may have left below a local cache root.
-pub(crate) async fn clean_fs_cache_dirs(root: &str) -> Result<()> {
+async fn clean_fs_cache_dirs(root: &str) -> Result<()> {
     // Preserve native filesystem prefixes such as Windows UNC shares.
     let atomic_write_dir = Path::new(root).join(ATOMIC_WRITE_DIR);
     clean_dir(&atomic_write_dir.to_string_lossy()).await?;
