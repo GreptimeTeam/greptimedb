@@ -47,7 +47,7 @@ use crate::series_index::ROW_COUNT_COLUMN;
 use crate::series_index::columnar::reader::ColumnarReader;
 use crate::series_index::format::{
     FormatReader, MergeSamples, PutSequence, SamplesBatch, SamplesFormatReader, SamplesReadRequest,
-    SeriesReadRequest,
+    SeriesReadRequest, TableIdSelection,
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::reader::SamplesReader;
@@ -527,7 +527,7 @@ impl MetadataTagPlan {
                     input.access_layer.object_store().clone(),
                     file.clone(),
                     &input.access_layer.build_region_dir(file.region_id()),
-                    input.cache_strategy.columnar_metadata(),
+                    input.cache_strategy.narthex_cache(),
                 )
                 .await?;
                 reader.adapt_tags(input.region_metadata())?;
@@ -597,10 +597,7 @@ impl MetadataTagPlan {
                     for bytes in keys_iter.by_ref().take(1024) {
                         consumed += 1;
                         let key = ExactSeriesKey::from_sparse_key(&bytes, &mut offsets)?;
-                        if request
-                            .table_id
-                            .is_some_and(|table_id| key.id().table_id != table_id)
-                        {
+                        if !request.table_ids.contains(key.id().table_id) {
                             continue;
                         }
                         keys.push(key);
@@ -783,7 +780,7 @@ async fn open_series_index(
         input.access_layer.object_store().clone(),
         file.clone(),
         &input.access_layer.build_region_dir(file.region_id()),
-        input.cache_strategy.columnar_metadata(),
+        input.cache_strategy.narthex_cache(),
     )
     .await?;
     reader.adapt_tags(input.region_metadata())?;
@@ -802,7 +799,7 @@ pub(super) async fn open_samples(
             .input
             .access_layer
             .build_region_dir(file.region_id()),
-        context.input.cache_strategy.columnar_metadata(),
+        context.input.cache_strategy.narthex_cache(),
         metrics.cloned(),
     )
     .await?;
@@ -951,7 +948,7 @@ impl FormatReader for MemtableSeriesReader {
         let mut key_filter = (!key_filters.is_empty())
             .then(|| codec.primary_key_filter(&self.metadata, Arc::new(key_filters)));
         let mut stream = self.samples.read_series_keys(
-            request.table_id,
+            request.table_ids.clone(),
             Some(self.pool.clone()),
             request.metrics.clone(),
         )?;
@@ -1127,21 +1124,24 @@ impl NarthexMemtableReader {
     /// Reads candidate series keys without applying sample row visibility.
     fn read_series_keys(
         &self,
-        table_id: Option<u32>,
+        table_ids: TableIdSelection,
         memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
         metrics: Option<crate::read::scan_util::PartitionMetrics>,
     ) -> Result<BoxStream<'static, Result<ExactSeriesKey>>> {
         let stream = self.read(SamplesReadRequest {
             selection: crate::series_index::format::SampleSelection::LegacyKeys,
-            table_id,
+            table_id: table_ids.as_singleton(),
             memory_pool,
             metrics,
             ..Default::default()
         })?;
-        Ok(Box::pin(stream.and_then(|batch| async move {
+        let keys = stream.and_then(|batch| async move {
             batch
                 .into_key()
                 .ok_or_else(|| invalid("expected a series discovery key"))
+        });
+        Ok(Box::pin(keys.try_filter(move |key| {
+            std::future::ready(table_ids.contains(key.id().table_id))
         })))
     }
 }

@@ -24,6 +24,7 @@ use common_telemetry::{debug, error, info, warn};
 use futures::StreamExt;
 use itertools::Itertools;
 use ordered_float::OrderedFloat;
+use snafu::OptionExt;
 use store_api::region_engine::RegionRole;
 use store_api::storage::{GcReport, RegionId};
 use table::metadata::TableId;
@@ -35,6 +36,13 @@ use crate::gc::dropped::DroppedRegionCollector;
 use crate::gc::scheduler::{GcJobReport, GcScheduler};
 use crate::gc::tracker::RegionGcInfo;
 use crate::metrics::METRIC_META_GC_CANDIDATE_REGIONS;
+
+/// The regions the table routes can dispatch to, with each region's leader peer.
+struct DispatchableRegions {
+    table_to_region_stats: HashMap<TableId, Vec<RegionStat>>,
+    /// Leader peer of every retained region, keyed by region id.
+    region_peers: HashMap<RegionId, Peer>,
+}
 
 impl GcScheduler {
     pub(crate) async fn trigger_gc(
@@ -56,6 +64,18 @@ impl GcScheduler {
             "Fetched region stats for {} tables",
             table_to_region_stats.len()
         );
+
+        // Only regions the table routes can dispatch to may enter the candidate pool,
+        // so a region that cannot be dispatched cannot hold a candidate slot either.
+        let DispatchableRegions {
+            table_to_region_stats,
+            region_peers,
+        } = self
+            .restrict_to_dispatchable_regions(table_to_region_stats)
+            .instrument(common_telemetry::tracing::info_span!(
+                "meta_gc_filter_dispatchable_regions"
+            ))
+            .await;
 
         let per_table_candidates = self
             .select_gc_candidates(&table_to_region_stats)
@@ -92,12 +112,10 @@ impl GcScheduler {
             return Ok(Default::default());
         }
 
-        let mut datanode_to_candidates = self
-            .aggregate_candidates_by_datanode(per_table_candidates)
-            .instrument(common_telemetry::tracing::info_span!(
-                "meta_gc_aggregate_by_datanode"
-            ))
-            .await;
+        let mut datanode_to_candidates = common_telemetry::tracing::info_span!(
+            "meta_gc_aggregate_by_datanode"
+        )
+        .in_scope(|| self.aggregate_candidates_by_datanode(per_table_candidates, &region_peers))?;
 
         self.merge_dropped_regions(&mut datanode_to_candidates, &dropped_assignment);
 
@@ -145,6 +163,66 @@ impl GcScheduler {
         Ok(report)
     }
 
+    /// Keeps only the regions the current table routes can dispatch to, i.e. those whose
+    /// route entry carries a leader peer, together with those leader peers.
+    ///
+    /// A candidate must be dispatchable: age resets only when a region is dispatched, so a
+    /// region the route cannot reach keeps the age it grew and holds a seat on every tick.
+    /// A table whose route cannot be read is skipped for this tick.
+    async fn restrict_to_dispatchable_regions(
+        &self,
+        table_to_region_stats: HashMap<TableId, Vec<RegionStat>>,
+    ) -> DispatchableRegions {
+        let mut dispatchable = HashMap::with_capacity(table_to_region_stats.len());
+        let mut region_peers = HashMap::new();
+
+        for (table_id, region_stats) in table_to_region_stats {
+            // The table may have been dropped after its regions last reported stats.
+            let (physical_table_id, table_route) = match self.ctx.get_table_route(table_id).await {
+                Ok(route) => route,
+                Err(e) => {
+                    warn!(e; "Skipping GC for table {table_id}: failed to get table route");
+                    continue;
+                }
+            };
+
+            // Skip logical tables.
+            if physical_table_id != table_id {
+                continue;
+            }
+
+            region_peers.extend(
+                table_route
+                    .region_routes
+                    .into_iter()
+                    .filter_map(|region_route| {
+                        let region_id = region_route.region.id;
+                        region_route.leader_peer.map(|peer| (region_id, peer))
+                    }),
+            );
+
+            let mut kept = Vec::with_capacity(region_stats.len());
+            for region_stat in region_stats {
+                if region_peers.contains_key(&region_stat.id) {
+                    kept.push(region_stat);
+                } else {
+                    debug!(
+                        "Skipping region {} of table {}: no leader peer in the table route",
+                        region_stat.id, table_id
+                    );
+                }
+            }
+            if !kept.is_empty() {
+                dispatchable.insert(table_id, kept);
+            }
+        }
+
+        DispatchableRegions {
+            table_to_region_stats: dispatchable,
+            region_peers,
+        }
+    }
+
     fn merge_dropped_regions(
         &self,
         datanode_to_candidates: &mut HashMap<Peer, Vec<(TableId, GcCandidate)>>,
@@ -158,53 +236,27 @@ impl GcScheduler {
         }
     }
 
-    pub(crate) async fn aggregate_candidates_by_datanode(
+    pub(crate) fn aggregate_candidates_by_datanode(
         &self,
         per_table_candidates: HashMap<TableId, Vec<GcCandidate>>,
-    ) -> HashMap<Peer, Vec<(TableId, GcCandidate)>> {
+        region_peers: &HashMap<RegionId, Peer>,
+    ) -> Result<HashMap<Peer, Vec<(TableId, GcCandidate)>>> {
         let mut datanode_to_candidates: HashMap<Peer, Vec<(TableId, GcCandidate)>> = HashMap::new();
 
         for (table_id, candidates) in per_table_candidates {
-            if candidates.is_empty() {
-                continue;
-            }
-
-            // The table may have been dropped after its regions last reported stats.
-            let (phy_table_id, table_peer) = match self.ctx.get_table_route(table_id).await {
-                Ok(route) => route,
-                Err(e) => {
-                    warn!(e; "Skipping GC candidates of table {table_id}: failed to get table route");
-                    continue;
-                }
-            };
-
-            if phy_table_id != table_id {
-                // Skip logical tables
-                continue;
-            }
-
-            let region_to_peer = table_peer
-                .region_routes
-                .iter()
-                .filter_map(|r| {
-                    r.leader_peer
-                        .as_ref()
-                        .map(|peer| (r.region.id, peer.clone()))
-                })
-                .collect::<HashMap<RegionId, Peer>>();
-
             for candidate in candidates {
-                if let Some(peer) = region_to_peer.get(&candidate.region_id) {
-                    datanode_to_candidates
-                        .entry(peer.clone())
-                        .or_default()
-                        .push((table_id, candidate));
-                } else {
-                    warn!(
-                        "Skipping region {} for table {}: no leader peer found",
-                        candidate.region_id, table_id
-                    );
-                }
+                let peer = region_peers.get(&candidate.region_id).with_context(|| {
+                    crate::error::UnexpectedSnafu {
+                        violated: format!(
+                            "GC candidate region {} of table {table_id} has no leader peer",
+                            candidate.region_id
+                        ),
+                    }
+                })?;
+                datanode_to_candidates
+                    .entry(peer.clone())
+                    .or_default()
+                    .push((table_id, candidate));
             }
         }
 
@@ -212,7 +264,7 @@ impl GcScheduler {
             "Aggregated GC candidates for {} datanodes",
             datanode_to_candidates.len()
         );
-        datanode_to_candidates
+        Ok(datanode_to_candidates)
     }
 
     /// Process multiple datanodes concurrently with limited parallelism.
@@ -512,6 +564,7 @@ fn dropped_region_stat(region_id: RegionId) -> RegionStat {
         min_timestamp: None,
         max_timestamp: None,
         has_pending_tails: false,
+        compaction_progress: None,
     }
 }
 

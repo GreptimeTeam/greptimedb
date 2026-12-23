@@ -429,8 +429,7 @@ impl AccessLayer {
     }
 
     /// Writes samples and their series index from one nonempty, sorted flat source.
-    /// Set `use_file_sequence` when the destination's admission sequence should
-    /// apply to every row, regardless of the input `__sequence` values.
+    /// `use_file_sequence` must be true, see [`write_narthex_pair`].
     /// On success the caller owns both artifacts and must publish them together.
     pub async fn write_narthex_pair(
         self: &Arc<Self>,
@@ -781,7 +780,7 @@ pub struct SstWriteRequest {
     pub cache_manager: CacheManagerRef,
     /// Optional uniform row sequence for writes that do not preserve sequences.
     /// The caller must supply a safe upper bound for the merged input source.
-    /// Compaction and LastNonNull flushes pass `None` to retain input sequences.
+    /// `None` retains input sequences: LastNonNull flushes and most compactions need them.
     pub max_sequence: Option<SequenceNumber>,
     pub sst_write_format: FormatType,
 

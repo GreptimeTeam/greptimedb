@@ -24,16 +24,19 @@
 //!   planning metadata replay needs.
 //! - `completion` publishes a record's terminal settlement once and lets
 //!   observers wait for it.
+//! - `admission` accepts a record, reserves its budget charges and returns the
+//!   admitted record with its completion observer.
 //!
 //! The dependency direction is one-way: `record` depends on `ledger` and on
 //! the shared `write_request` row attribution and region lookup, while
 //! record-specific single-region insert validation stays in `record`;
-//! `completion` depends on `ledger` and `settlement`. `write_queue` does not
-//! depend on `write_dispatcher`; request facts shared by the queue and the
-//! dispatcher live in `write_request`. The lower layers never depend on the
-//! layers above them. This foundation provides no queue store, replay runtime,
-//! worker, transport submission or frontend integration, and the queue is not
-//! operational yet.
+//! `completion` depends on `ledger` and `settlement`; `admission` depends on
+//! `record`, `completion`, `ledger`, `state` and `settlement`. `write_queue`
+//! does not depend on `write_dispatcher`; request facts shared by the queue
+//! and the dispatcher live in `write_request`. The lower layers never depend
+//! on the layers above them. This foundation provides no queue store, replay
+//! runtime, worker, transport submission or frontend integration, and the
+//! queue is not operational yet.
 //!
 //! # Completion
 //!
@@ -56,18 +59,24 @@
 //! publication's linearization point. A waiter creates its notification future
 //! before observing the state. Publication notifies waiters only after
 //! releasing the state lock, so a woken waiter can observe the state without
-//! waiting for the publisher.
+//! waiting for the publisher. A panic in the wake-up phase therefore cannot
+//! unpublish the terminal state.
 //!
 //! A wait wakes to re-check the entry's settlement state; the notification is
 //! not the settlement result. Timing out or cancelling a wait only ends that
 //! wait operation and leaves the entry's settlement state unchanged for other
 //! or later waiters.
 //!
-//! The completion entry owns the completion charge and the record-slot charge
-//! passed when it is created, and releases them when its last owner is
-//! dropped. A retained [`CompletionHandle`](completion::CompletionHandle) keeps
-//! both accounted after the record itself is settled. Waiting does not change
-//! this ownership or resource lifetime.
+//! Waiting does not change resource ownership or lifetime. Charge ownership
+//! for admitted records, completion entries and retained
+//! [`CompletionHandle`](completion::CompletionHandle) references is
+//! documented on [`AdmittedRecord`](admission::AdmittedRecord).
+//!
+//! # Admission
+//!
+//! [`admission::Admission`] defines the admission gate and lifecycle
+//! transitions. Accepted-record ownership and settlement are documented on
+//! [`admission::AdmittedRecord`].
 //!
 //! # Memory accounting
 //!
@@ -160,11 +169,15 @@
 //! not applied, and the record's first-round outcome never determines the
 //! settlement.
 //!
-//! The settlement owner's drop fallback and its limitations belong to the
-//! admission layer, which is not part of this foundation.
+//! The settlement owner's drop fallback and its caller obligations are
+//! documented on [`AdmittedRecord`](admission::AdmittedRecord).
 
+mod admission;
 mod completion;
 mod ledger;
 mod record;
 mod settlement;
 mod state;
+
+#[cfg(test)]
+pub(crate) mod tests;
