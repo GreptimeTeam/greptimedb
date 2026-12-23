@@ -1065,12 +1065,21 @@ async fn test_narthex_compaction_drops_row_sequences_only_without_overlaps() {
 /// Merging it with an older SST must neither lift the old rows above pending ones nor hide them
 /// from a snapshot taken before the import.
 #[rstest::rstest]
-#[case::pending_rows(true)]
-#[case::flushed(false)]
+#[case::pending_rows(true, false)]
+#[case::flushed(false, false)]
+#[case::flushed_before_remote_open(true, true)]
 #[tokio::test]
-async fn test_narthex_compaction_after_import_keeps_row_visibility(#[case] pending: bool) {
+async fn test_narthex_compaction_after_import_keeps_row_visibility(
+    #[case] pending: bool,
+    #[case] remote: bool,
+) {
     use datatypes::arrow::datatypes::Float64Type;
 
+    use crate::compaction::CompactionOutput;
+    use crate::compaction::compactor::{
+        CompactionRegionOpener, Compactor, DefaultCompactor, OpenCompactionRegionRequest,
+    };
+    use crate::compaction::picker::{PickerOutput, SerializedPickerOutput};
     use crate::manifest::action::RegionEdit;
     use crate::test_util::sst_util::new_sparse_primary_key;
     use crate::test_util::{sparse_metric_create_request, sparse_metric_put};
@@ -1162,6 +1171,65 @@ async fn test_narthex_compaction_after_import_keeps_row_visibility(#[case] pendi
         values
     };
     assert_eq!(vec![1.0], values(snapshot()).await);
+    if remote {
+        // The job was picked before the pending row was flushed, and opens the region after.
+        let region = engine.get_region(target).unwrap();
+        let picked = SerializedPickerOutput::from(&PickerOutput {
+            outputs: vec![CompactionOutput {
+                output_level: 1,
+                inputs: region
+                    .version()
+                    .ssts
+                    .levels()
+                    .iter()
+                    .flat_map(|level| level.files.values().cloned())
+                    .collect(),
+                filter_deleted: true,
+                output_time_range: None,
+            }],
+            time_window_size: 3600,
+            ..Default::default()
+        });
+        flush(&engine, target).await;
+        let mut config = MitoConfig::default();
+        config.index.aux_path = env.data_home().join("remote").display().to_string();
+        let job = CompactionRegionOpener::new(config, env.get_object_store_manager().unwrap())
+            .await
+            .unwrap()
+            .open(
+                &OpenCompactionRegionRequest {
+                    region_id: target,
+                    table_dir: region.table_dir().to_string(),
+                    path_type: region.path_type(),
+                    region_options: region.version().options.clone(),
+                    max_parallelism: 1,
+                    plugins: Default::default(),
+                },
+                either::Either::Left(Default::default()),
+            )
+            .await
+            .unwrap();
+        let picked =
+            PickerOutput::from_serialized(picked, crate::test_util::new_noop_file_purger());
+        let compactor = DefaultCompactor::new_with_cancel_token(Default::default());
+        let merged = compactor.merge_ssts(&job, picked).await.unwrap();
+        compactor.update_manifest(&job, merged).await.unwrap();
+        crate::test_util::reopen_region(
+            &engine,
+            target,
+            create.table_dir.clone(),
+            true,
+            create.options.clone(),
+        )
+        .await;
+        job.stop_purger_scheduler().await.unwrap();
+        assert_eq!(
+            vec![1.0, 1.0, 1.0, 10.0],
+            values(ScanRequest::default()).await
+        );
+        engine.stop().await.unwrap();
+        return;
+    }
     compact(&engine, target).await;
 
     let version = engine.get_region(target).unwrap().version();

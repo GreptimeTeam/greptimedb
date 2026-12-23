@@ -94,7 +94,7 @@ pub struct CompactionVersion {
     /// None means no barrier; Some(0) conservatively represents an unknown bound.
     /// Keep only the value so background compaction cannot pin flushed memtables.
     pub(crate) memtable_min_sequence: Option<SequenceNumber>,
-    /// Flushed sequence of the same Version as `ssts`.
+    /// Flushed sequence of the Version that outputs are picked from. Zero if unknown.
     pub(crate) flushed_sequence: SequenceNumber,
     /// Inferred compaction time window.
     pub(crate) compaction_time_window: Option<Duration>,
@@ -478,7 +478,9 @@ impl CompactionRegionOpener {
                 // Remote execution uses an already picked output. A manifest-only
                 // opener cannot prove that a new LastNonNull pick is memtable-safe.
                 memtable_min_sequence: Some(0),
-                flushed_sequence: manifest.flushed_sequence,
+                // Nor is this manifest the one it was picked from. A flush in between can add a
+                // file that overlaps the inputs, so its flushed sequence proves nothing about them.
+                flushed_sequence: 0,
                 compaction_time_window,
             }
         };
@@ -862,6 +864,9 @@ fn output_sequence_metadata(
 /// above the flushed sequence, so the new one must not exceed it. An imported SST can, until the
 /// next flush. SSTs imported later are read at their admission sequence, which is above every
 /// input's.
+///
+/// Both checks hold only for the Version the inputs were picked from: a later flush raises the
+/// flushed sequence and can add an overlapping SST.
 ///
 /// Limited to Narthex, where nearly random row sequences can outweigh the values.
 fn uniform_output_sequence(
