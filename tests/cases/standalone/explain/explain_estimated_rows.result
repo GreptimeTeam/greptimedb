@@ -134,7 +134,8 @@ EXPLAIN ANALYZE SELECT ts, v FROM est_fact LIMIT 2;
 |_|_|_MergeScanExec: peers=[REDACTED] metrics=[output_rows: 2, greptime_exec_read_cost: REDACTED, estimated_rows: Inexact(2)]_|
 |_|_|_|
 | 1_| 0_|_ProjectionExec: expr=[ts@1 as ts, v@0 as v] metrics=[output_rows: 2, elapsed_compute: REDACTED, estimated_rows: Inexact(2), REDACTED]_|
-|_|_|_CoalescePartitionsExec: fetch=2 metrics=[output_rows: 2, elapsed_compute: REDACTED, estimated_rows: Inexact(2), REDACTED]_|
+|_|_|_GlobalLimitExec: skip=0, fetch=2 metrics=[output_rows: 2, elapsed_compute: REDACTED, estimated_rows: Inexact(2), REDACTED]_|
+|_|_|_CooperativeExec metrics=[]_|
 |_|_|_UnorderedScan: region=REDACTED, "partition_count":REDACTED metrics=[output_rows: 4, elapsed_compute: REDACTED, REDACTED] |
 |_|_|_|
 |_|_| Total rows: 2_|
