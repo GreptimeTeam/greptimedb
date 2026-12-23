@@ -233,7 +233,10 @@ mod tests {
                     filter_deleted: false,
                     flushed_sequence: 7,
                     output_time_range: None,
-                    unselected_ranges: None,
+                    unselected_ranges: Some(vec![(
+                        Timestamp::new_millisecond(1),
+                        Timestamp::new_millisecond(2),
+                    )]),
                 },
                 CompactionOutput {
                     output_level: 0,
@@ -280,6 +283,7 @@ mod tests {
                 assert_eq!(expected.filter_deleted, actual.filter_deleted);
                 assert_eq!(expected.flushed_sequence, actual.flushed_sequence);
                 assert_eq!(expected.output_time_range, actual.output_time_range);
+                assert_eq!(expected.unselected_ranges, actual.unselected_ranges);
             });
 
         // A job from an older datanode has no flushed sequence and must still decode.

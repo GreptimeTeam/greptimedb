@@ -918,15 +918,16 @@ fn output_sequence_metadata(
     }
 }
 
-/// The sequence that can stand for every output row no other SST can hold a version of.
+/// The sequence that can stand for output rows whose own ones no longer matter: all rows if
+/// `filter_deleted` is set, otherwise only the rows outside `unselected_ranges`.
 ///
 /// Readers resolve file overrides before merge and dedup, so raising a row's sequence could
-/// promote it above a newer version outside this merge. For SSTs, `filter_deleted` rules that out
-/// for all rows: none of the others overlap the inputs. Otherwise `unselected_ranges` rules it out
-/// for the rows outside those ranges, and the others must keep their sequences. Memtable rows and readable snapshots are at or
-/// above the flushed sequence, so the new one must not exceed it. An imported SST can, until the
-/// next flush. SSTs imported later are read at their admission sequence, which is above every
-/// input's. Copied SSTs are numbered by their source region, so a copy needs an empty target.
+/// promote it above a newer version outside this merge. No other SST holds a version of those
+/// rows: none overlaps the inputs, or none covers the row's timestamp. Memtable rows and readable
+/// snapshots are at or above the flushed sequence, so the new one must not exceed it. An imported
+/// SST can, until the next flush. SSTs imported later are read at their admission sequence, which
+/// is above every input's. Copied SSTs are numbered by their source region, so a copy needs an
+/// empty target.
 ///
 /// All checks hold only for the Version the inputs were picked from, so the output carries them:
 /// a later flush raises the flushed sequence and can add an overlapping SST.
@@ -1122,14 +1123,13 @@ impl DefaultSstMerger {
             ..write_opts
         };
         let mut uniform_sequence = uniform_output_sequence(&context, &output);
-        let source = match &output.unselected_ranges {
-            Some(ranges) if !output.filter_deleted => match uniform_sequence.take() {
-                Some(sequence) if !sequence_metadata.exact_sequence_trusted => {
-                    replace_sequences_outside(source, sequence, ranges)
-                }
-                _ => source,
-            },
-            _ => source,
+        let source = if !output.filter_deleted
+            && let Some(ranges) = &output.unselected_ranges
+            && let Some(sequence) = uniform_sequence.take()
+        {
+            replace_sequences_outside(source, sequence, ranges)
+        } else {
+            source
         };
         let source = spawn_merge(source).with_dedup_mode((!append_mode).then_some(merge_mode));
 

@@ -2075,6 +2075,44 @@ mod tests {
         assert!(output.outputs.is_empty());
     }
 
+    #[tokio::test]
+    async fn test_plan_carries_unselected_ranges_of_other_windows() {
+        let files = [
+            new_file_handle_with_size_and_sequence(FileId::random(), 0, 9, 0, 1, 10),
+            new_file_handle_with_size_and_sequence(FileId::random(), 10, 20, 0, 2, 10),
+            new_file_handle_with_size_and_sequence(FileId::random(), 20, 150_000, 0, 3, 10),
+        ];
+        for append_mode in [false, true] {
+            let picker = TwcsPicker {
+                trigger_file_num: 2,
+                active_window_l1_merge_trigger: 8,
+                inactive_window_trigger_file_num: 2,
+                inactive_window_l1_merge_trigger: 8,
+                time_window_seconds: Some(100),
+                max_output_file_size: None,
+                append_mode,
+                merge_mode: MergeMode::LastRow,
+                max_background_tasks: None,
+                time_range: None,
+                all_windows_inactive: false,
+                metrics: Default::default(),
+            };
+            let output = picker
+                .build_output_with_time_range(
+                    RegionId::from_u64(1),
+                    assign_to_windows(files.iter(), 100),
+                    Some(100),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(1, output.len());
+            assert_eq!(2, output[0].inputs.len());
+            let expected = (!append_mode).then(|| vec![files[2].time_range()]);
+            assert_eq!(expected, output[0].unselected_ranges);
+        }
+    }
+
     #[test]
     fn test_overlapping_unselected_ranges() {
         let file = |start, end| new_file_handle(FileId::random(), start, end, 0);
