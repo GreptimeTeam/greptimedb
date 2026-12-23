@@ -66,7 +66,7 @@ use crate::read::scan_region::{ScanInput, StreamContext};
 use crate::read::scan_util::{
     FileScanMetrics, PartitionMetrics, PreparationMetrics, SamplesReadMetrics,
 };
-use crate::read::seq_scan::SeqScan;
+use crate::read::seq_scan::{FlatDedupMode, SeqScan};
 use crate::read::series_scan::{RawScanPreparation, raw};
 use crate::read::stream::ScanBatch;
 use crate::read::{BoxedRecordBatchStream, ScannerMetrics};
@@ -792,7 +792,7 @@ impl PreparedData {
         let input = &self.context.input;
         let selector_eligible = match input.series_row_selector {
             None => true,
-            Some(TimeSeriesRowSelector::LastRow { after_merge: true }) => !input.append_mode,
+            Some(TimeSeriesRowSelector::LastRow { after_merge: true }) => true,
             Some(_) => false,
         };
         !matches!(self.labels, RawLabelSource::Explicit)
@@ -1090,19 +1090,14 @@ impl PreparedData {
                 .map(|stream| Box::pin(stream.and_then(|page| async move { page.into_flat() })) as BoxedRecordBatchStream)
                 .collect();
             // The merge eagerly polls multiple sources. Each source already times its reader.
+            let dedup = if dedup_append_raw {
+                FlatDedupMode::AppendLastRow
+            } else {
+                FlatDedupMode::Default
+            };
             let mut merged = SeqScan::merge_flat_sources(
-                &context, sources, Some(&metrics), false, sample_schema, field_column_start,
+                &context, sources, Some(&metrics), dedup, sample_schema, field_column_start,
             ).await?;
-            // Append mode skips dedup in the merge reader, but raw series reads
-            // require unique timestamps. Non-append reads use the configured merge
-            // mode above; batch reads retain append semantics.
-            if dedup_append_raw {
-                merged = Box::pin(crate::read::flat_dedup::FlatDedupReader::new(
-                    merged,
-                    crate::read::flat_dedup::FlatLastRow::new(context.input.filter_deleted),
-                    Some(metrics.dedup_metrics_reporter()),
-                ).into_stream());
-            }
             while let Some(mut batch) = merged.try_next().await? {
                 for filter in &filters {
                     batch = common_recordbatch::filter::batch_filter(&batch, filter)
@@ -1357,7 +1352,15 @@ pub(crate) async fn compact_samples(
         }));
     }
     // Sparse compaction omits tag columns, so fields start at column zero.
-    SeqScan::merge_flat_sources(context, sources, Some(metrics), false, schema, 0).await
+    SeqScan::merge_flat_sources(
+        context,
+        sources,
+        Some(metrics),
+        FlatDedupMode::Default,
+        schema,
+        0,
+    )
+    .await
 }
 
 fn sample_page_to_flat(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {

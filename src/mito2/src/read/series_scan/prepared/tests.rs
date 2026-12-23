@@ -1180,6 +1180,46 @@ async fn raw_series_scan_applies_safe_last_row_after_merge() {
     engine.stop().await.unwrap();
 }
 
+#[rstest::rstest]
+#[case::direct(false)]
+#[case::flat(true)]
+#[tokio::test]
+async fn append_last_row_skips_historical_delete(#[case] force_flat: bool) {
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    write(&engine, &region, 0, 1000, Some(7.0)).await;
+    write(&engine, &region, 0, 2000, Some(9.0)).await;
+    flush_region(&engine, region.region_id, None).await;
+    write(&engine, &region, 0, 2000, None).await;
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+
+    if force_flat {
+        // A sample partition disables direct output but admits both timestamps.
+        let mut metadata = region.metadata().as_ref().clone();
+        metadata.partition_expr = Some(before_first_minute().as_json_str().unwrap());
+        region.version_control.alter_metadata(Arc::new(metadata));
+    }
+    let metadata = region.version().metadata.clone();
+    let mut input = scan_input(&region, (0..metadata.column_metadatas.len()).collect());
+    // Enabling append mode does not remove deletes from existing files.
+    input.append_mode = true;
+    input.predicate = PredicateGroup::new(&metadata, &[col("tag_0").eq(lit("a"))]).unwrap();
+    input.series_row_selector = Some(TimeSeriesRowSelector::LastRow { after_merge: true });
+    let scan = SeriesScan::new(input);
+    let rows = all_raw_samples(
+        &scan,
+        &QueryScanContext::default(),
+        &ExecutionPlanMetricsSet::new(),
+        &labels(scan.metadata()),
+        SeriesOrdering::KeyThenTime,
+    )
+    .await;
+    assert_eq!(rows, vec![(1000, 7.0)]);
+    let data = scan.prepared.source.get().unwrap().as_ref().unwrap();
+    assert_eq!(data.direct_raw_output(), !force_flat);
+    engine.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn raw_series_scan_uses_direct_path_for_safe_last_row_after_merge() {
     let (_env, engine, region) = authoritative_fixture("last_row").await;
