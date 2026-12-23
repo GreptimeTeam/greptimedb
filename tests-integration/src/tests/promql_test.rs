@@ -22102,6 +22102,179 @@ async fn distributed_native_promql_narthex_count_regex_over_a_tsid_split() {
     }
 }
 
+/// A physical metric table hash-partitioned on `iceberg_hash(__table_id)` alone: each logical
+/// metric lives in one hash bucket, so a point query for a metric whose id hashes to the non-zero
+/// bucket must read that region alone.
+///
+/// `metric_table_partitions = '2'` stores the `iceberg_hash(__table_id) < 0` and
+/// `iceberg_hash(__table_id) >= 0` rules as region 0 and region 1. Logical metrics are created
+/// until one routes to region 0 and one to a non-zero region, so the fixture does not depend on
+/// which bucket consecutive table ids hash to. A point query is evaluated for each metric: the
+/// native TQL rewrite scans the physical table with `__table_id = <logical id>`, and the frontend
+/// `MergeScanExec` must select only the queried metric's region.
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_native_promql_hash_partitioned_metric_table_reads_only_the_hit_region() {
+    use std::collections::BTreeSet;
+
+    use datatypes::value::Value;
+    use store_api::metric_engine_consts::{
+        DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
+    };
+
+    common_telemetry::init_default_ut_logging();
+    let cluster = GreptimeDbClusterBuilder::new("distributed_native_promql_hash_metric_partition")
+        .await
+        .with_datanodes(2)
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .build(false)
+        .await;
+    let instance = cluster.fe_instance().clone();
+    const PHYSICAL: &str = "hash_partition_phy";
+    execute_all(
+        &instance,
+        &format!(
+            "CREATE TABLE {PHYSICAL} (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, \
+             PRIMARY KEY(host)) ENGINE=metric \
+             WITH ('physical_metric_table' = 'true', 'metric_table_partitions' = '2')"
+        ),
+        QueryContext::arc(),
+    )
+    .await;
+    instance.cache_invalidator().invalidate_all().unwrap();
+
+    let physical = instance
+        .catalog_manager()
+        .table(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, PHYSICAL, None)
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("physical table {PHYSICAL} not found"));
+    let physical_info = physical.table_info();
+    assert_eq!(
+        physical_info
+            .meta
+            .partition_column_names()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        [
+            DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+            DATA_SCHEMA_TSID_COLUMN_NAME
+        ],
+        "the routing keys are the metric engine identity columns"
+    );
+    let (rule, _) = instance
+        .partition_manager()
+        .find_table_partition_rule(physical_info.as_ref())
+        .await
+        .unwrap();
+
+    let mut hit = None;
+    let mut zero = None;
+    for index in 0..32 {
+        let name = format!("hash_partition_{index}");
+        execute_all(
+            &instance,
+            &format!(
+                "CREATE TABLE {name} (host STRING, ts TIMESTAMP(3) TIME INDEX, val DOUBLE, \
+                 PRIMARY KEY(host)) ENGINE=metric WITH ('on_physical_table' = '{PHYSICAL}')"
+            ),
+            QueryContext::arc(),
+        )
+        .await;
+        instance.cache_invalidator().invalidate_all().unwrap();
+        let table = instance
+            .catalog_manager()
+            .table(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, &name, None)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("logical table {name} not found"));
+        let table_id = table.table_info().table_id();
+        let region = rule
+            .find_region(&[Value::UInt32(table_id), Value::UInt64(0)])
+            .unwrap();
+        if region == 0 && zero.is_none() {
+            zero = Some((name, table_id));
+        } else if region != 0 && hit.is_none() {
+            hit = Some((name, table_id, region));
+        }
+        if hit.is_some() && zero.is_some() {
+            break;
+        }
+    }
+    let (hit_name, hit_id, hit_region) =
+        hit.expect("a logical metric id that hashes to a non-zero region");
+    let (zero_name, zero_id) = zero.expect("a logical metric id that hashes to region 0");
+    assert_ne!(hit_region, 0);
+
+    // Both metrics hold a sample at the same label set and timestamp with different values, so a
+    // read that crossed into the other metric's region would answer the wrong series or fail.
+    execute_all(
+        &instance,
+        &format!(
+            "INSERT INTO {hit_name} (host, ts, val) VALUES ('shared', 600000, 42); \
+             INSERT INTO {zero_name} (host, ts, val) VALUES ('shared', 600000, 7); \
+             ADMIN FLUSH_TABLE('{PHYSICAL}')"
+        ),
+        QueryContext::arc(),
+    )
+    .await;
+
+    for (name, table_id, expected_region, value) in [
+        (&hit_name, hit_id, hit_region, 42.0),
+        (&zero_name, zero_id, 0, 7.0),
+    ] {
+        let sql = format!("TQL EVAL (600, 600, '1s') {name}");
+        let output = instance
+            .do_query(&sql, native_query_context(true, 2))
+            .await
+            .remove(0)
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        let plan = output
+            .meta
+            .plan
+            .clone()
+            .unwrap_or_else(|| panic!("{sql}: no frontend physical plan"));
+        let plan_text = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(true)
+            .to_string();
+        let (_, rows) = native_labelled_rows(output).await;
+        let expected_labels = BTreeMap::from([
+            ("__name__".to_string(), name.to_string()),
+            ("host".to_string(), "shared".to_string()),
+        ]);
+        assert_eq!(
+            rows,
+            vec![(600_000, expected_labels, value)],
+            "{sql}: {plan_text}"
+        );
+
+        let scans = native_plan_nodes(&plan)
+            .into_iter()
+            .filter(|node| node.is::<MergeScanExec>())
+            .collect::<Vec<_>>();
+        assert!(!scans.is_empty(), "{sql}: no merge scan:\n{plan_text}");
+        let mut regions = BTreeSet::new();
+        for scan in &scans {
+            let merge = scan.downcast_ref::<MergeScanExec>().unwrap();
+            regions.extend(merge.regions().iter().map(|region| region.region_number()));
+            let remote = format!("{merge:?}");
+            assert!(
+                remote.contains(PHYSICAL) && remote.contains(DATA_SCHEMA_TABLE_ID_COLUMN_NAME),
+                "{sql}: the native scan reads the physical table through the __table_id \
+                 equality:\n{remote}"
+            );
+        }
+        assert_eq!(
+            regions,
+            BTreeSet::from([expected_region]),
+            "{sql}: table {table_id} routes to region {expected_region}, so its merge scan must \
+             read only that region:\n{plan_text}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_native_promql_rate_pushdown_over_a_two_node_narthex_table() {
     common_telemetry::init_default_ut_logging();
