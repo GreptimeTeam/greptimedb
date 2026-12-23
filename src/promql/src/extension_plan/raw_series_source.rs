@@ -176,6 +176,10 @@ impl RawSeriesSource {
         &self.fields
     }
 
+    pub fn input(&self) -> &LogicalPlan {
+        &self.input
+    }
+
     /// Encodes only the binding; Substrait carries the input plan separately.
     pub fn serialize(&self) -> Vec<u8> {
         RawSeriesSourceProto {
@@ -761,7 +765,7 @@ pub(crate) mod tests {
         assert_eq!(source.fields(), ["value_b", "value_a"]);
         assert_eq!(source.serialize(), bytes);
         assert!(matches!(
-            source.inputs()[0],
+            source.input(),
             LogicalPlan::EmptyRelation(EmptyRelation {
                 produce_one_row: false,
                 ..
@@ -787,7 +791,7 @@ pub(crate) mod tests {
         let rebound = source
             .with_exprs_and_inputs(vec![], vec![child.clone()])
             .unwrap();
-        assert_eq!(rebound.inputs(), vec![&child]);
+        assert_eq!(rebound.input(), &child);
         assert_eq!(rebound.schema(), source.schema());
         assert_eq!(rebound.serialize(), bytes);
         assert!(source.with_exprs_and_inputs(vec![], vec![]).is_err());
