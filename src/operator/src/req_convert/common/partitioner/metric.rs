@@ -96,6 +96,13 @@ impl MetricEncoder {
 /// A destination, its rows and any deferred sparse keys in row order.
 pub(crate) type RowGroup = (RegionNumber, Rows, Vec<Vec<u8>>);
 
+/// Instant inserts need the same routing inputs as stored inserts, but no storage key.
+pub(crate) enum RowOperation {
+    Insert,
+    Instant,
+    Delete,
+}
+
 /// Replaces tag columns in the schema and rows with encoded `__primary_key` values.
 pub(crate) fn apply_keys(rows: &mut Rows, keys: Vec<Vec<u8>>) {
     if keys.is_empty() {
@@ -229,8 +236,9 @@ impl TablePartitioner {
         &self,
         mut rows: Rows,
         retry: bool,
-        insert: bool,
+        operation: RowOperation,
     ) -> Result<Vec<RowGroup>> {
+        let insert = !matches!(operation, RowOperation::Delete);
         let splitter = RowSplitter::new(self.rule.clone());
         let logical = matches!(
             self.rule.eval_context(),
@@ -294,10 +302,18 @@ impl TablePartitioner {
                 );
             }
             let codec = SparsePrimaryKeyCodec::schemaless();
-            let mut tsids = Vec::with_capacity(rows.rows.len());
-            keys.reserve(rows.rows.len());
+            let mut encode_keys = !matches!(operation, RowOperation::Instant);
+            let needs_tsid = encode_keys
+                || self
+                    .rule
+                    .partition_columns()
+                    .iter()
+                    .any(|name| name == DATA_SCHEMA_TSID_COLUMN_NAME);
+            let mut tsids = needs_tsid.then(|| Vec::with_capacity(rows.rows.len()));
+            if encode_keys {
+                keys.reserve(rows.rows.len());
+            }
             let mut labels = Vec::with_capacity(tags.len());
-            let mut complete = true;
             for row in &rows.rows {
                 ensure!(
                     row.values.len() == rows.schema.len(),
@@ -318,17 +334,20 @@ impl TablePartitioner {
                         }
                     }
                 }
+                let Some(tsids) = &mut tsids else {
+                    continue;
+                };
                 let tsid = metric
                     .hash
                     .tsid_from_sorted_tags(labels.iter().map(|(tag, s)| (tag.name.as_str(), *s)));
                 tsids.push(tsid);
                 // Keep the entire request logical if any key would lose a tag.
-                if !complete {
+                if !encode_keys {
                     continue;
                 }
                 let (size, retained) = sparse_key_size(labels.iter().map(|(_, s)| s.len()));
                 if retained != labels.len() {
-                    complete = false;
+                    encode_keys = false;
                     keys.clear();
                     continue;
                 }
@@ -344,7 +363,7 @@ impl TablePartitioner {
                     .context(error::ExternalSnafu)?;
                 keys.push(key);
             }
-            self.metric_masks(&routing, Some(UInt64Array::from(tsids)))?
+            self.metric_masks(&routing, tsids.map(UInt64Array::from))?
         } else {
             let groups = if insert {
                 splitter.split(rows).context(error::SplitInsertSnafu)?

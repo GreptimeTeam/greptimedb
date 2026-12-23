@@ -123,18 +123,7 @@ impl<'a> Partitioner<'a> {
         let partitioner = TablePartitioner::try_new(self.partition_manager, table_info)
             .await
             .context(SplitInsertSnafu)?;
-        let output = if instant {
-            &mut target.instant_requests
-        } else {
-            &mut target.normal_requests
-        };
-        partitioner.append_rows(
-            rows,
-            skip_wal,
-            output,
-            (!instant).then_some(&mut target.pending_keys),
-            false,
-        )
+        partitioner.append_metered_rows(rows, skip_wal, target, instant)
     }
 
     /// Routes delete rows using the current table partitions.
@@ -583,19 +572,44 @@ impl TablePartitioner {
     #[cfg(test)]
     fn partition_insert_requests(&self, rows: Rows, skip_wal: bool) -> Result<Vec<InsertRequest>> {
         let mut out = InsertRequests::default();
-        self.append_rows(rows, skip_wal, &mut out, None, false)?;
+        let groups = self.split_metric_rows(rows, false, metric::RowOperation::Insert)?;
+        self.append_groups(groups, skip_wal, &mut out, None);
         Ok(out.requests)
     }
 
-    fn append_rows(
+    fn append_metered_rows(
         &self,
         rows: Rows,
         skip_wal: bool,
+        target: &mut crate::insert::InstantAndNormalInsertRequests,
+        instant: bool,
+    ) -> Result<()> {
+        let (output, pending, operation) = if instant {
+            (
+                &mut target.instant_requests,
+                None,
+                metric::RowOperation::Instant,
+            )
+        } else {
+            (
+                &mut target.normal_requests,
+                Some(&mut target.pending_keys),
+                metric::RowOperation::Insert,
+            )
+        };
+        let groups = self.split_metric_rows(rows, false, operation)?;
+        self.append_groups(groups, skip_wal, output, pending);
+        Ok(())
+    }
+
+    fn append_groups(
+        &self,
+        groups: Vec<metric::RowGroup>,
+        skip_wal: bool,
         output: &mut InsertRequests,
         mut pending: Option<&mut PendingKeys>,
-        retry: bool,
-    ) -> Result<()> {
-        for (region, mut rows, keys) in self.split_metric_rows(rows, retry, true)? {
+    ) {
+        for (region, mut rows, keys) in groups {
             if !keys.is_empty() {
                 if let Some(pending) = &mut pending {
                     pending.0.push((output.requests.len(), keys));
@@ -610,7 +624,6 @@ impl TablePartitioner {
                 skip_wal,
             });
         }
-        Ok(())
     }
 
     /// Moves delete rows into requests for this snapshot's destination regions.
@@ -620,7 +633,7 @@ impl TablePartitioner {
 
     fn route_deletes(&self, rows: Rows, retry: bool) -> Result<Vec<DeleteRequest>> {
         Ok(self
-            .split_metric_rows(rows, retry, false)?
+            .split_metric_rows(rows, retry, metric::RowOperation::Delete)?
             .into_iter()
             .map(|(region, mut rows, keys)| {
                 metric::apply_keys(&mut rows, keys);
@@ -728,7 +741,8 @@ impl TablePartitioner {
                 violated: "Cannot rebuild an insert without rows",
             })?;
             let mut output = InsertRequests::default();
-            self.append_rows(rows, insert.skip_wal, &mut output, None, true)?;
+            let groups = self.split_metric_rows(rows, true, metric::RowOperation::Insert)?;
+            self.append_groups(groups, insert.skip_wal, &mut output, None);
             for request in output.requests {
                 bodies.push(Body::Inserts(InsertRequests {
                     requests: vec![request],
@@ -2135,13 +2149,23 @@ mod tests {
                 })
                 .to_vec(),
         };
-        let mut pending = PendingKeys::default();
-        let mut requests = InsertRequests::default();
-        router
-            .append_rows(rows.clone(), true, &mut requests, Some(&mut pending), false)
-            .unwrap();
+        let mut metered = crate::insert::InstantAndNormalInsertRequests::default();
+        for instant in [true, false] {
+            router
+                .append_metered_rows(rows.clone(), true, &mut metered, instant)
+                .unwrap();
+        }
+        let mut requests = metered.normal_requests;
         assert_eq!(requests.requests.len(), 2);
+        assert_eq!(metered.instant_requests.requests.len(), 2);
         for request in &requests.requests {
+            let instant = metered
+                .instant_requests
+                .requests
+                .iter()
+                .find(|instant| instant.region_id == request.region_id)
+                .unwrap();
+            assert_eq!(instant.rows, request.rows);
             let group = request.rows.as_ref().unwrap();
             assert_eq!(group.schema, rows.schema);
             assert_eq!(
@@ -2152,7 +2176,7 @@ mod tests {
                 ]
             );
         }
-        pending.apply(&mut requests);
+        metered.pending_keys.apply(&mut requests);
         let mut encoded = requests.requests[0].rows.clone().unwrap();
         encoded
             .rows
@@ -2309,6 +2333,18 @@ mod tests {
                 values: vec![ValueData::StringValue("api".into()).into()],
             }],
         };
+        let mut metered = crate::insert::InstantAndNormalInsertRequests::default();
+        router
+            .append_metered_rows(rows.clone(), true, &mut metered, true)
+            .unwrap();
+        let instant = &metered.instant_requests.requests[0];
+        assert_eq!(instant.region_id, RegionId::new(1, 1).as_u64());
+        let logical = instant.rows.as_ref().unwrap();
+        assert_eq!(logical.schema[0], rows.schema[0]);
+        assert_eq!(
+            logical.rows[0].values[1].value_data,
+            Some(ValueData::StringValue("west".into()))
+        );
         let mut requests = router.partition_insert_requests(rows, true).unwrap();
         let request = requests.pop().unwrap();
         assert_eq!(request.region_id, RegionId::new(1, 1).as_u64());
