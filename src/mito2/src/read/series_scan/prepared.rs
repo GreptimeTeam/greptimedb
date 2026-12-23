@@ -51,8 +51,8 @@ use store_api::metric_engine_consts::{
 use store_api::region_engine::{
     PartitionRange, PreparedSeriesSource, RawLabelSource, SendableRawSeriesStream, SeriesInfo,
 };
-use store_api::storage::SequenceRange;
 use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME};
+use store_api::storage::{SequenceRange, TimeSeriesRowSelector};
 use table::predicate::Predicate;
 use tokio::sync::OnceCell;
 
@@ -790,10 +790,15 @@ impl ColumnarPreparedSource {
 impl PreparedData {
     fn direct_raw_output(&self) -> bool {
         let input = &self.context.input;
+        let selector_eligible = match input.series_row_selector {
+            None => true,
+            Some(TimeSeriesRowSelector::LastRow { after_merge: true }) => !input.append_mode,
+            Some(_) => false,
+        };
         !matches!(self.labels, RawLabelSource::Explicit)
             && self.sample_partition.is_none()
             && input.filter_deleted
-            && input.series_row_selector.is_none()
+            && selector_eligible
             && ((!input.append_mode && input.merge_mode == MergeMode::LastRow)
                 || self.dedup_append_raw)
             && self.sample_schema.as_ref().is_some_and(|schema| {
@@ -1065,8 +1070,16 @@ impl PreparedData {
             }
             if direct_raw {
                 let start = Instant::now();
-                let mut merged =
-                    merge_raw_float(sources, context.input.batch_size(), Some(metrics.clone()));
+                let last_row_only = matches!(
+                    context.input.series_row_selector,
+                    Some(TimeSeriesRowSelector::LastRow { after_merge: true })
+                );
+                let mut merged = merge_raw_float(
+                    sources,
+                    context.input.batch_size(),
+                    Some(metrics.clone()),
+                    last_row_only,
+                );
                 metrics.inc_build_reader_cost(start.elapsed());
                 while let Some(chunk) = merged.try_next().await? {
                     yield PreparedOutput::Raw(chunk);

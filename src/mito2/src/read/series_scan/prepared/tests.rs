@@ -1181,6 +1181,49 @@ async fn raw_series_scan_applies_safe_last_row_after_merge() {
 }
 
 #[tokio::test]
+async fn raw_series_scan_uses_direct_path_for_safe_last_row_after_merge() {
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    for timestamp in (1000..=8000).step_by(1000) {
+        for tsid in [0, 1] {
+            write(&engine, &region, tsid, timestamp, Some(1.0)).await;
+        }
+    }
+    write(&engine, &region, 0, 9000, Some(2.0)).await;
+    write(&engine, &region, 1, 8500, Some(3.0)).await;
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+
+    let metadata = region.version().metadata.clone();
+    let mut input = scan_input(&region, (0..metadata.column_metadatas.len()).collect());
+    input.predicate = PredicateGroup::new(&metadata, &[col("tag_0").eq(lit("a"))]).unwrap();
+    input.series_row_selector = Some(TimeSeriesRowSelector::LastRow { after_merge: true });
+    let scan = SeriesScan::new(input);
+    let binding = labels(scan.metadata());
+    let ctx = QueryScanContext {
+        explain_verbose: true,
+        ..Default::default()
+    };
+    let metrics = ExecutionPlanMetricsSet::new();
+    assert!(scan.raw_series_schema(&binding).unwrap().is_some());
+    let stream = scan
+        .scan_series_partition(&ctx, &metrics, 0, &binding)
+        .unwrap()
+        .unwrap();
+    let chunks = stream.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(samples(&chunks), vec![(9000, 2.0), (8500, 3.0)]);
+    assert_eq!(2, chunks.len());
+    assert!(chunks.iter().all(|chunk| chunk.is_last));
+
+    let reported = verbose_metrics(&scan);
+    let metrics = &reported[0]["metrics"];
+    let counts = &metrics["narthex_metrics"]["counts"];
+    assert!(counts["float_put_blocks"].as_u64().unwrap() > 0);
+    assert!(metrics["num_sst_batches"].as_u64().unwrap() > 0);
+    assert_eq!(0, metrics["num_sst_record_batches"].as_u64().unwrap());
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn raw_series_scan_rejects_unsafe_last_row_selectors() {
     use datafusion_common::ScalarValue;
 
