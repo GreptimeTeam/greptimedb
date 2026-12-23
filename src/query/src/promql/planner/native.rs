@@ -2001,14 +2001,33 @@ impl PromPlanner {
         // series split across regions, so the routes must prove none is. Histogram inputs stay
         // above too: the infos a `Partial` records on skipped histogram samples go to the
         // collector of the process that runs it.
+        //
+        // The split exports the state a scan partition folded, so a tree whose inputs are all
+        // evaluated frames has none to split: `split_aggregate` refuses that tree rather than
+        // declining it.
+        let single_input = prepared.len() == 1;
+        let reads_raw_series = tree.root().inputs().into_iter().any(|input| {
+            input
+                .output
+                .samples()
+                .is_some_and(|schema| schema.eval_grid.is_none())
+        });
+        let split = if required_placement && single_input && reads_raw_series {
+            FusedSeries::split_aggregate(&tree, &time)
+        } else {
+            Ok(None)
+        };
         let partial_candidate = single_bare_scan
             && statement_kind != Some(FieldKind::Histogram)
             && required_placement
-            && matches!(FusedSeries::split_aggregate(&tree, &time), Ok(Some(_)));
-        let partial_on_regions = partial_candidate
-            && self
-                .routes_keep_series_in_one_region(&prepared[0].0, query_engine_state)
-                .await?;
+            && matches!(&split, Ok(Some(_)));
+        let partial_on_regions = if partial_candidate {
+            let (scan, ..) = &prepared[0];
+            self.routes_keep_series_in_one_region(scan, query_engine_state)
+                .await?
+        } else {
+            false
+        };
         // The compiler assigns a distinct source index to each selector occurrence. Fetch
         // the routing fact once per table, before folding the tree from those occurrences.
         let placement =
@@ -2016,12 +2035,12 @@ impl PromPlanner {
                 let mut routes = vec![SelectorRoute::default(); prepared.len()];
                 let mut tables = HashMap::new();
                 for (input, (scan, _, metric, _, tags, _, split)) in
-                    compiled.inputs.iter().zip(&prepared)
+                    compiled.inputs.iter().zip(prepared.iter())
                 {
                     let LogicalPlan::TableScan(table) = scan else {
                         continue;
                     };
-                    if *split || metric.is_none() {
+                    if metric.is_none() {
                         continue;
                     }
                     let proved = if let Some(proved) = tables.get(&table.table_name) {
@@ -2033,12 +2052,14 @@ impl PromPlanner {
                         tables.insert(table.table_name.clone(), proved);
                         proved
                     };
-                    routes[input.source_index] = SelectorRoute {
-                        whole_series: proved,
-                        keys_survive_metadata_drop: keys_survive_metadata_drop(
-                            tags.iter().map(String::as_str),
-                        ),
-                    };
+                    if !*split || proved {
+                        routes[input.source_index] = SelectorRoute {
+                            whole_series: proved,
+                            keys_survive_metadata_drop: keys_survive_metadata_drop(
+                                tags.iter().map(String::as_str),
+                            ),
+                        };
+                    }
                 }
                 let candidates = single_bare_scan && subquery_root.is_none();
                 if routes.iter().any(|route| route.whole_series) {
@@ -2053,14 +2074,16 @@ impl PromPlanner {
         let window_on_regions = single_bare_scan
             && !required_placement
             && placement.as_ref().is_some_and(RegionalPlacement::at_root);
+        let regional_scan = partial_on_regions || window_on_regions;
         let per_source_inputs = cross_table
-            || (spans_regions && !partial_on_regions && !window_on_regions)
+            || (spans_regions && !regional_scan)
             || (any_partitioned && canonical_merge)
             || (multi_input
                 && (any_partitioned
                     || required_placement
                     || prepared.iter().any(|(scan, ..)| is_typed_empty_input(scan))));
-        let any_split_series = prepared.iter().any(|input| input.6);
+        let any_split_series =
+            !regional_scan && prepared.iter().any(|(.., split_series)| *split_series);
         let bare_scans = prepared
             .iter()
             .map(|(scan, ..)| scan.clone())
@@ -2071,7 +2094,6 @@ impl PromPlanner {
                 (metric.clone(), time_index.clone(), tags.clone())
             })
             .collect::<Vec<_>>();
-        let single_input = prepared.len() == 1;
         let children = prepared
             .into_iter()
             .map(|(scan, schema, metric, _, tags, _, split_series)| {
@@ -2080,7 +2102,9 @@ impl PromPlanner {
                 }
                 // A split series always needs a raw source to reconcile its fragments, even when
                 // the plan is not split over regions.
-                if (!per_source_inputs && !split_series) || is_sourced_plan(&scan) {
+                if (!per_source_inputs && (regional_scan || !split_series))
+                    || is_sourced_plan(&scan)
+                {
                     return Ok(scan);
                 }
                 let Some(metric) = metric else {
@@ -2140,22 +2164,7 @@ impl PromPlanner {
         if required_placement {
             // Prefer the aggregate split, which exports state rather than samples; segmentation
             // below is the fallback.
-            //
-            // The split exports the state a scan partition folded, so a tree whose inputs are all
-            // evaluated frames has none to split: `split_aggregate` refuses that tree rather than
-            // declining it.
-            let reads_raw_series = tree.root().inputs().into_iter().any(|input| {
-                input
-                    .output
-                    .samples()
-                    .is_some_and(|schema| schema.eval_grid.is_none())
-            });
-            let split = if single_input && reads_raw_series {
-                FusedSeries::split_aggregate(&tree, &time).context(DataFusionPlanningSnafu)?
-            } else {
-                None
-            };
-            if let Some((partial, final_tree)) = split {
+            if let Some((partial, final_tree)) = split.context(DataFusionPlanningSnafu)? {
                 // Built from the complete tree, since the partial stage may add labels. The split
                 // is validated against the row layout in either format.
                 let Some(value_schema) =
