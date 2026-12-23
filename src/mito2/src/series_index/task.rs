@@ -147,8 +147,15 @@ impl SeriesIndexTaskState {
     }
 
     /// Forgets a wake when the worker unregisters the region.
+    ///
+    /// The task may hold node-wide admission for a region parked on the local slot, so it
+    /// revalidates its queue instead of waiting for an unrelated event.
     pub(crate) fn forget_wake(&self, region_id: RegionId) {
-        self.pending.lock().unwrap().remove(&region_id);
+        let mut pending = self.pending.lock().unwrap();
+        pending.remove(&region_id);
+        if self.is_running() && self.sender.capacity() == self.sender.max_capacity() {
+            let _ = self.sender.try_send(SeriesIndexCommand::Wake);
+        }
     }
 
     fn take_pending(&self) -> HashSet<RegionId> {
