@@ -12,13 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A cache for whole immutable files on one local directory.
+//! A cache for whole immutable Parquet data files on one local directory.
 //!
-//! The cache keeps the write cache's layout: staged bytes live under `<root>/tmp/` and published
-//! files under `<root>/cache/object/write/<region>.<file>.<type>`. A published file name is
-//! reversible, so [`LocalFileCache::new`] rebuilds the index from names and file lengths without
-//! reading any file content. The cache owns its directory: it refuses a second instance on the
-//! same root, removes abandoned staging files on startup, and never writes outside the root.
+//! Only `FileType::Parquet` is served; a write of any other file type fails with
+//! [`LocalFileError::UnsupportedType`] before a byte is staged. The cache keeps the write cache's
+//! layout: staged bytes live under `<root>/tmp/` and published files under
+//! `<root>/cache/object/write/<region>.<file>.parquet`. A published file name is reversible, so
+//! [`LocalFileCache::new`] rebuilds the index from names and file lengths without reading any file
+//! content. The cache owns its directory: it refuses a second instance on the same root, removes
+//! abandoned staging files on startup, and never writes outside the root.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Debug};
@@ -119,7 +121,11 @@ pub struct LocalFileUsage {
     pub writers: usize,
 }
 
-/// A cache of whole immutable files over one local directory.
+/// A cache of whole immutable Parquet data files over one local directory.
+///
+/// Files are keyed by [`IndexKey`] alone: the physical region, the file id and the file type,
+/// which together identify one immutable object. Other file types are rejected, and the bytes on
+/// disk are exactly the object bytes, so a file written here reads as the object it came from.
 ///
 /// Clones share the index, the disk budget and the directory lock.
 #[derive(Clone, Debug)]
@@ -245,6 +251,11 @@ impl LocalFileCache {
     ///
     /// The returned writer owns the name until it publishes, discards or is dropped. An evicted
     /// file that a reader still holds releases its name immediately and keeps charging its bytes.
+    ///
+    /// A key of any type other than `FileType::Parquet` fails with
+    /// [`LocalFileError::UnsupportedType`]. A key whose file exists, is being written, or is being
+    /// invalidated fails with [`LocalFileError::Exists`], and a size hint the cache cannot hold
+    /// fails with [`LocalFileError::TooLarge`].
     pub async fn writer(
         &self,
         key: IndexKey,

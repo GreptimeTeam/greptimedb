@@ -1178,8 +1178,12 @@ where
 /// Key of file cache index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IndexKey {
+    /// Physical region that owns the file. It stays the same across splits and repartitions,
+    /// which is what lets sibling regions share one cached copy.
     pub region_id: RegionId,
+    /// Identifier of the immutable file inside its region.
     pub file_id: FileId,
+    /// Format of the file and, for a Narthex or Puffin file, the part or version it names.
     pub file_type: FileType,
 }
 
@@ -1263,12 +1267,13 @@ impl fmt::Display for IndexKey {
 /// Type of the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FileType {
-    /// Parquet file.
+    /// Parquet data file.
     Parquet,
-    /// Puffin file.
+    /// Puffin index file, identified by its version.
     Puffin(u64),
-    /// Immutable numbered Narthex part.
+    /// Numbered part of a Narthex series index file.
     Series(u32),
+    /// Numbered part of a Narthex samples file. Each part is cached under its own key.
     Samples(u32),
 }
 
