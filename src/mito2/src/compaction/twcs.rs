@@ -1591,7 +1591,7 @@ fn assign_to_windows<'a>(
 
 /// Uses the same half-open windows as memtables, including timestamps in the first
 /// second after a boundary. An unrepresentable window start is clamped to `i64::MIN`.
-fn time_window_start(timestamp: Timestamp, time_window_size: i64) -> i64 {
+pub(super) fn time_window_start(timestamp: Timestamp, time_window_size: i64) -> i64 {
     // Grouping keeps an unrepresentable window in one bucket; the cache route
     // reports the same case as an unknown window.
     align_window_start(timestamp, time_window_size).unwrap_or(i64::MIN)

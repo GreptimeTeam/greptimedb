@@ -19,6 +19,7 @@ mod last_non_null;
 pub mod memory_manager;
 mod overlap;
 pub mod picker;
+pub(crate) mod progress;
 mod reader;
 #[cfg(test)]
 pub(crate) use reader::CompactionSstReaderBuilder;
