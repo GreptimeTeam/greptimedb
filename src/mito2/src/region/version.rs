@@ -23,11 +23,12 @@
 //! Reason: data may be flushed/compacted and some data with old sequence may be removed
 //! and became invisible between step 1 and 2, so need to acquire version at first.
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use common_telemetry::info;
 use snafu::ensure;
+use store_api::compaction_progress::l1_byte_ratio;
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::{RegionId, SequenceNumber};
 
@@ -36,10 +37,13 @@ use crate::manifest::action::{PendingTail, RegionEdit, TruncateKind};
 use crate::memtable::time_partition::TimePartitions;
 use crate::memtable::version::{MemtableVersion, MemtableVersionRef};
 use crate::memtable::{MemtableBuilderRef, MemtableId};
+use crate::metrics::compaction_progress::{
+    remove_region_sst_layout_metrics, set_region_compaction_progress, set_region_sst_layout,
+};
 use crate::region::options::RegionOptions;
 use crate::sst::file::{FileMeta, FileMetaRef, RegionFileId};
 use crate::sst::file_purger::FilePurgerRef;
-use crate::sst::version::{SstVersion, SstVersionRef};
+use crate::sst::version::{LevelMeta, SstVersion, SstVersionRef};
 use crate::wal::EntryId;
 
 /// Controls metadata and sequence numbers for a region.
@@ -49,6 +53,17 @@ use crate::wal::EntryId;
 #[derive(Debug)]
 pub(crate) struct VersionControl {
     data: RwLock<VersionControlData>,
+    /// Publication state of this instance's sample SST layout gauges.
+    sst_layout: Mutex<SstLayoutPublication>,
+}
+
+/// Publication state of one instance's sample SST layout gauges.
+#[derive(Debug, Default)]
+struct SstLayoutPublication {
+    /// Whether this instance is the one in the live map.
+    active: bool,
+    /// Whether this instance wrote the time series and must remove it.
+    published: bool,
 }
 
 impl VersionControl {
@@ -65,7 +80,68 @@ impl VersionControl {
                 last_entry_id: flushed_entry_id,
                 is_dropped: false,
             }),
+            sst_layout: Mutex::new(SstLayoutPublication::default()),
         }
+    }
+
+    /// Grants gauge publication to this instance and publishes the installed
+    /// sample SST layout.
+    ///
+    /// Only the instance in the live map publishes, so a region that is reopened
+    /// or replaced keeps a single set of time series.
+    pub(crate) fn activate_sst_layout_metrics(&self) {
+        let mut publication = self.lock_sst_layout();
+        publication.active = true;
+        self.write_sst_layout(&mut publication);
+    }
+
+    /// Revokes publication and removes the time series this instance wrote.
+    pub(crate) fn deactivate_sst_layout_metrics(&self) {
+        let mut publication = self.lock_sst_layout();
+        publication.active = false;
+        if publication.published {
+            publication.published = false;
+            remove_region_sst_layout_metrics(self.region_id());
+        }
+    }
+
+    fn lock_sst_layout(&self) -> std::sync::MutexGuard<'_, SstLayoutPublication> {
+        // Metrics must keep working after an unrelated panic poisons the lock.
+        self.sst_layout
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Publishes the installed layout when this instance may publish.
+    ///
+    /// Callers must have dropped the data lock. The installed version is read
+    /// while the publication lock is held, so a value computed from an older
+    /// version can never overwrite a newer one.
+    fn publish_sst_layout(&self) {
+        let mut publication = self.lock_sst_layout();
+        if publication.active {
+            self.write_sst_layout(&mut publication);
+        }
+    }
+
+    fn write_sst_layout(&self, publication: &mut SstLayoutPublication) {
+        let version = self.data.read().unwrap().version.clone();
+        let region_id = version.metadata.region_id;
+        let levels = version.ssts.levels();
+        // The ratio is defined on the two levels; the gauges follow the level
+        // array so a third level would report without touching this function.
+        let l0_bytes = levels.first().map_or(0, LevelMeta::total_bytes);
+        let l1_bytes = levels.get(1).map_or(0, LevelMeta::total_bytes);
+        set_region_compaction_progress(region_id, l1_byte_ratio(l0_bytes, l1_bytes));
+        for level in levels {
+            set_region_sst_layout(
+                region_id,
+                level.level,
+                level.file_count(),
+                level.total_bytes(),
+            );
+        }
+        publication.published = true;
     }
 
     /// Returns the id of the region controlled by this instance.
@@ -145,6 +221,7 @@ impl VersionControl {
         );
         let mut version_data = self.data.write().unwrap();
         version_data.version = new_version;
+        drop(version_data);
     }
 
     /// Apply edit to current version.
@@ -159,6 +236,10 @@ impl VersionControl {
         let version = self.current().version;
         let builder = VersionBuilder::from_version(version);
         let committed_sequence = edit.as_ref().and_then(|e| e.committed_sequence);
+        // Only sample files carry the level that the progress counts.
+        let sample_files_changed = edit
+            .as_ref()
+            .is_some_and(|edit| !edit.files_to_add.is_empty() || !edit.files_to_remove.is_empty());
         let builder = if let Some(edit) = edit {
             builder.apply_edit(edit, purger)
         } else {
@@ -176,6 +257,10 @@ impl VersionControl {
             .last_sequence
             .max(version_data.committed_sequence);
         version_data.version = new_version;
+        drop(version_data);
+        if sample_files_changed {
+            self.publish_sst_layout();
+        }
     }
 
     /// Mark all opened files as deleted and set the delete marker in [VersionControlData]
@@ -192,6 +277,7 @@ impl VersionControl {
         let new_version =
             Arc::new(VersionBuilder::new(version.metadata.clone(), new_mutable).build());
         data.version = new_version;
+        drop(data);
     }
 
     /// Alter schema of the region.
@@ -214,6 +300,7 @@ impl VersionControl {
 
         let mut version_data = self.data.write().unwrap();
         version_data.version = new_version;
+        drop(version_data);
     }
 
     /// Alter metadata of the region without rebuilding memtables.
@@ -227,6 +314,7 @@ impl VersionControl {
 
         let mut version_data = self.data.write().unwrap();
         version_data.version = new_version;
+        drop(version_data);
     }
 
     /// Alter schema and format of the region.
@@ -255,6 +343,7 @@ impl VersionControl {
 
         let mut version_data = self.data.write().unwrap();
         version_data.version = new_version;
+        drop(version_data);
     }
 
     /// Truncate current version.
@@ -293,6 +382,7 @@ impl VersionControl {
                 self.data.write().unwrap().version = Arc::new(builder.build());
             }
         };
+        self.publish_sst_layout();
     }
 
     /// Discards all memtables while preserving persisted SST files.
@@ -322,6 +412,8 @@ impl VersionControl {
         let mut version_data = self.data.write().unwrap();
         version_data.last_sequence = version_data.last_sequence.max(version.flushed_sequence);
         version_data.version = version;
+        drop(version_data);
+        self.publish_sst_layout();
     }
 
     fn new_mutable_from_version(

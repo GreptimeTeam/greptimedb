@@ -3571,12 +3571,13 @@ async fn native_promql_tql_flow_keeps_writing_a_sink_with_the_name_column_impl()
         .unwrap();
 }
 
-/// A `__field__` selection that matches no metric table answers the empty vector.
+/// A `__field__` selection that leaves no metric table answers the empty vector.
 ///
-/// The matcher decides which of a scan's field columns a selection keeps, and no table matched this
-/// one, so the field names the empty input declares are exactly the ones the matcher states. The
-/// statement answers the empty vector rather than the existing planner's missing-table error, under
-/// the layout every one-field selection publishes.
+/// The matcher decides which of a scan's field columns a selection keeps, and no table was left for
+/// this one - no name matcher matched a table, or no table's one value field passed the field
+/// matcher. The empty input declares the field the `=` matcher names, or the default field, and the
+/// statement answers the empty vector rather than the existing planner's missing-table error,
+/// under the layout every one-field selection publishes.
 #[tokio::test(flavor = "multi_thread")]
 async fn native_promql_field_selector_over_no_table_answers_empty() {
     common_telemetry::init_default_ut_logging();
@@ -3620,7 +3621,27 @@ async fn native_promql_field_selector_over_no_table_answers_empty() {
             r#"TQL EVAL (0, 0, '1s') {__name__=~"no_such_metric_.+"}"#,
             false,
         ),
+        // Both metric tables carry their one value in `v`, which the negative matcher drops, so
+        // the selection reads no table and answers the empty vector.
+        (
+            r#"TQL EVAL (0, 0, '1s') {__name__=~"native_fs_.+", __field__!~"v"}"#,
+            false,
+        ),
+        // The name matcher reads both metric tables, but neither carries `pressure`, so a `=` or
+        // `=~` selection of it reads no table either.
+        (
+            r#"TQL EVAL (0, 0, '1s') {__name__=~"native_fs_.+", __field__="pressure"}"#,
+            false,
+        ),
+        (
+            r#"TQL EVAL (0, 0, '1s') {__name__=~"native_fs_.+", __field__=~"pressure"}"#,
+            false,
+        ),
         // A selection that does read a table, for the layout both empty answers have to match.
+        (
+            r#"TQL EVAL (0, 0, '1s') {__name__=~"native_fs_.+", __field__="v"}"#,
+            true,
+        ),
         (r#"TQL EVAL (0, 0, '1s') {host=~"a|b"}"#, true),
     ] {
         observer.clear();
@@ -3632,7 +3653,7 @@ async fn native_promql_field_selector_over_no_table_answers_empty() {
         } else {
             assert_eq!(
                 0, rows,
-                "{query}: a selection that matches no metric answers the empty vector"
+                "{query}: a selection that reads no table answers the empty vector"
             );
             assert_native_rows_plan(&observer);
         }
@@ -7950,6 +7971,97 @@ async fn distributed_native_promql_metric_discovery_reconciles_mixed_ordering() 
         });
         assert_eq!(expected, rows, "{expression}");
     }
+}
+
+/// A discovered selector over two metrics whose value fields are named differently re-declares
+/// one metric's field above its merge scan, and the distributed plan executes that node.
+///
+/// `dist_rename_a` stores its field as `temperature` while `dist_rename_b` stores `humidity`;
+/// without the rename the union has no one layout to plan. The plan keeps the re-declaration on
+/// the frontend over the metric's merge scan.
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_native_promql_discovery_redeclares_fields_above_merge_scans() {
+    common_telemetry::init_default_ut_logging();
+    let cluster = GreptimeDbClusterBuilder::new("distributed_native_promql_rename")
+        .await
+        .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .build(false)
+        .await;
+    let instance = cluster.fe_instance().clone();
+    execute_all(
+        &instance,
+        r#"
+        CREATE TABLE dist_rename_a_phy (job STRING, ts TIMESTAMP TIME INDEX, temperature DOUBLE, PRIMARY KEY (job))
+            ENGINE=metric WITH ("physical_metric_table" = "true");
+        CREATE TABLE dist_rename_a (job STRING, ts TIMESTAMP TIME INDEX, temperature DOUBLE, PRIMARY KEY (job))
+            ENGINE=metric WITH ("on_physical_table" = "dist_rename_a_phy");
+        CREATE TABLE dist_rename_b_phy (job STRING, ts TIMESTAMP TIME INDEX, humidity DOUBLE, PRIMARY KEY (job))
+            ENGINE=metric WITH ("physical_metric_table" = "true");
+        CREATE TABLE dist_rename_b (job STRING, ts TIMESTAMP TIME INDEX, humidity DOUBLE, PRIMARY KEY (job))
+            ENGINE=metric WITH ("on_physical_table" = "dist_rename_b_phy");
+        INSERT INTO dist_rename_a (job, ts, temperature) VALUES ('api', 0, 2);
+        INSERT INTO dist_rename_b (job, ts, humidity) VALUES ('api', 0, 3);
+        "#,
+        QueryContext::arc(),
+    )
+    .await;
+
+    for (expression, expected) in [
+        (r#"sum({job="api"})"#, vec![(0, BTreeMap::new(), 5.0)]),
+        (
+            r#"sum by (__name__) ({job="api"})"#,
+            vec![
+                (
+                    0,
+                    BTreeMap::from([("__name__".to_string(), "dist_rename_a".to_string())]),
+                    2.0,
+                ),
+                (
+                    0,
+                    BTreeMap::from([("__name__".to_string(), "dist_rename_b".to_string())]),
+                    3.0,
+                ),
+            ],
+        ),
+    ] {
+        let output = instance
+            .do_promql_query(
+                &PromQuery {
+                    query: expression.to_string(),
+                    start: "0".to_string(),
+                    end: "0".to_string(),
+                    step: "1s".to_string(),
+                    ..PromQuery::default()
+                },
+                native_query_context(true, 2),
+            )
+            .await
+            .remove(0)
+            .unwrap();
+        let plan = output.meta.plan.as_ref().expect("frontend physical plan");
+        let redeclare = find_plan_node(plan, "FrameRedeclareExec")
+            .unwrap_or_else(|| panic!("{expression}: no frame re-declaration: {plan:?}"));
+        let children = redeclare.children();
+        assert_eq!(
+            1,
+            children.len(),
+            "{expression}: the re-declaration has one input: {plan:?}"
+        );
+        let child = *children.first().expect("one child");
+        assert!(
+            find_plan_node(child, "MergeScanExec").is_some(),
+            "{expression}: the re-declaration does not run above its merge scan: {plan:?}"
+        );
+        let (_, rows) = native_labelled_rows(output).await;
+        assert_eq!(expected, rows, "{expression}");
+    }
+    assert_eq!(cluster.network_do_get_active(), 0, "every body is drained");
 }
 
 /// A union composed under a grouping by the metric name reports one group per metric, over the
@@ -21218,6 +21330,188 @@ async fn native_promql_matrix_root_matches_legacy() {
     );
     let legacy = run(&instance, &observer, sql, false).await;
     assert_eq!(native, legacy);
+}
+
+/// A subquery whose grid names no evaluation point selects no sample: folds over it answer nothing
+/// and `or` takes the operand that has a sample.
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_empty_subquery_grid_answers_like_the_existing_route() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_empty_subquery_grid",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE empty_grid (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)); \
+         INSERT INTO empty_grid (host, ts, val) VALUES ('a', 0, 3), ('a', 300000, 3), ('a', 600000, 3)",
+        QueryContext::arc(),
+    )
+    .await;
+
+    // `(660s, 720s]` holds no multiple of the 5m step, so the subquery names no evaluation point.
+    for (expr, expected) in [
+        ("min_over_time(empty_grid[1m:5m])", Vec::new()),
+        ("min_over_time((topk(1, empty_grid))[1m:5m])", Vec::new()),
+        ("sum_over_time(empty_grid[1m:5m])", Vec::new()),
+        (
+            "sum_over_time(empty_grid[1m:5m]) or vector(1)",
+            vec![(720_000, String::new(), 1.0)],
+        ),
+    ] {
+        let sql = format!("TQL EVAL (720, 720, '1m') {expr}");
+        observer.clear();
+        let native = native_rows(native_tql_output(&instance, &sql, true).await, None).await;
+        assert_eq!(native, expected, "{sql}");
+        let legacy = native_rows(native_tql_output(&instance, &sql, false).await, None).await;
+        assert_eq!(native, legacy, "{sql}");
+    }
+
+    // A binary body over two occurrences of the metric reads nothing on the empty grid: the fold
+    // answers no row and `or` answers `vector(1)`. Only the native route is read here.
+    for (expr, expected) in [
+        (
+            "last_over_time((empty_grid + empty_grid)[1m:5m])",
+            Vec::new(),
+        ),
+        (
+            "last_over_time((empty_grid + empty_grid)[1m:5m]) or vector(1)",
+            vec![(720_000, String::new(), 1.0)],
+        ),
+    ] {
+        let sql = format!("TQL EVAL (720, 720, '1m') {expr}");
+        observer.clear();
+        let native = native_rows(native_tql_output(&instance, &sql, true).await, None).await;
+        assert_eq!(native, expected, "{sql}");
+        assert!(
+            observer.fused().is_some(),
+            "{sql} did not run on the native physical route"
+        );
+    }
+
+    // `(540s, 600s]` does hold the 1m step boundary at 600s, so the fold answers its sample.
+    let sql = "TQL EVAL (600, 600, '1m') min_over_time(empty_grid[1m:1m])";
+    assert_eq!(
+        native_result_rows(native_tql_output(&instance, sql, true).await).await,
+        vec![(600_000, "a".to_string(), 3.0)],
+        "{sql}"
+    );
+
+    // A zero-point subquery body never runs its kernel, even when the parameter would be
+    // refused; the same body on a grid naming a point still refuses it.
+    let body = "topk(1e30, empty_grid)";
+    let sql = format!("TQL EVAL (35, 35, '1s') sum_over_time({body}[5s:10s]) or vector(7)");
+    observer.clear();
+    let native = native_rows(native_tql_output(&instance, &sql, true).await, None).await;
+    assert_eq!(native, vec![(35_000, String::new(), 7.0)], "{sql}");
+    assert!(
+        observer.fused().is_some(),
+        "{sql} did not run on the native physical route"
+    );
+
+    let sql = format!("TQL EVAL (40, 40, '1s') sum_over_time({body}[5s:10s])");
+    observer.clear();
+    let result = instance
+        .do_query(&sql, native_query_context(true, 4))
+        .await
+        .remove(0);
+    let error = match result {
+        Ok(output) => collect_error(output).await,
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("overflows int64"),
+        "{sql} refused with another error: {error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_empty_subquery_grid_nested_offset_comparisons() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_empty_subquery_grid_nested_offsets",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    let m_expr = "sum_over_time((sum by(host)(sum_over_time(m[59s] offset 2m)))[1m:901s])<2";
+    let n_expr = "sum_over_time((sum by(host)(sum_over_time(n[59s] offset 2m)))[15m:901s])>3";
+    let both = format!("{m_expr} and {n_expr}");
+
+    async fn assert_empty(instance: &Arc<Instance>, sql: &str) {
+        let output = native_tql_output(instance, sql, true).await;
+        let batches = rows_batches(output).await;
+        assert_eq!(
+            0,
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            "{sql}: answers the empty vector"
+        );
+    }
+
+    assert_empty(&instance, &format!("TQL EVAL (979, 979, '1m') {both}")).await;
+
+    execute_all(
+        &instance,
+        "CREATE TABLE m (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)); \
+         CREATE TABLE n (host STRING, ts TIMESTAMP TIME INDEX, val DOUBLE, PRIMARY KEY(host)); \
+         INSERT INTO m (host, ts, val) VALUES ('a', 781000, 1); \
+         INSERT INTO n (host, ts, val) VALUES ('a', 781000, 4)",
+        QueryContext::arc(),
+    )
+    .await;
+
+    assert_empty(&instance, &format!("TQL EVAL (979, 979, '1m') {both}")).await;
+
+    for (expr, at, expected) in [
+        (both.as_str(), 960, vec![(960_000, "a".to_string(), 1.0)]),
+        (n_expr, 979, vec![(979_000, "a".to_string(), 4.0)]),
+    ] {
+        observer.clear();
+        let sql = format!("TQL EVAL ({at}, {at}, '1m') {expr}");
+        let output = native_tql_output(&instance, &sql, true).await;
+        let rows = native_result_rows(output).await;
+        assert_native_rows_plan(&observer);
+        assert_eq!(rows, expected, "{sql}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_promql_empty_subquery_grid_keeps_statement_time_column() {
+    common_telemetry::init_default_ut_logging();
+    let (standalone, observer) = native_test_instance(GreptimeDbStandaloneBuilder::new(
+        "native_promql_empty_subquery_grid_time_column",
+    ))
+    .await;
+    let instance = standalone.fe_instance().clone();
+    execute_all(
+        &instance,
+        "CREATE TABLE a (ts TIMESTAMP TIME INDEX, `region` STRING, val DOUBLE, PRIMARY KEY(`region`)); \
+         CREATE TABLE b (`region` TIMESTAMP TIME INDEX, val DOUBLE); \
+         INSERT INTO b (`region`, val) VALUES (35000, 7), (40000, 11)",
+        QueryContext::arc(),
+    )
+    .await;
+
+    for (at, expected) in [(35_u64, 7.0), (40, 11.0)] {
+        let sql =
+            format!("TQL EVAL ({at}, {at}, '1s') sum by (region) (sum_over_time(a[5s:10s]) or b)");
+        observer.clear();
+        let output = native_tql_output(&instance, &sql, true).await;
+        let batches = rows_batches(output).await;
+        let declared = batches.schema();
+        let schema = declared.arrow_schema();
+        assert!(
+            schema.fields().iter().any(|field| field.name() == "region"),
+            "{sql}: the grouping keeps the region tag: {schema:?}"
+        );
+        let rows = native_rows(Output::new_with_record_batches(batches), None).await;
+        assert_eq!(
+            rows,
+            vec![(at as i64 * 1000, String::new(), expected)],
+            "{sql}: the live b sample keeps its time and value"
+        );
+        assert_native_rows_plan(&observer);
+    }
 }
 
 /// Creates `split_a` and `split_b` in `db` on one physical metric table. With `narthex`, the
