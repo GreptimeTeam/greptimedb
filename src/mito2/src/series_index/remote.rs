@@ -27,6 +27,7 @@ use store_api::region_request::PathType;
 use store_api::storage::{FileId, RegionId};
 
 use crate::access_layer::AccessLayer;
+use crate::cache::columnar::NarthexCache;
 use crate::cache::write_cache::WriteCacheRef;
 use crate::compaction::compactor::CompactionRegionBase;
 use crate::error::{InvalidRequestSnafu, Result, SeriesIndexMergeExpiredSnafu};
@@ -176,7 +177,7 @@ pub(crate) async fn write_merged_series_index(
     // A merged series file holds labels only, so the merge neither reads nor writes a sidecar.
     let Some(mut new_index) = narthex::merge_series(
         layer,
-        cache,
+        NarthexCache::maintenance(cache).as_ref(),
         metadata,
         inputs,
         output_file_id,

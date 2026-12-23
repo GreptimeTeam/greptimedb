@@ -50,7 +50,7 @@ use crate::metrics::{
     WRITE_CACHE_DOWNLOAD_ELAPSED,
 };
 use crate::region::opener::RegionLoadCacheTask;
-use crate::sst::parquet::helper::fetch_byte_ranges;
+use crate::sst::byte_range;
 use crate::sst::parquet::metadata::MetadataLoader;
 use crate::sst::parquet::reader::MetadataCacheMetrics;
 
@@ -584,6 +584,21 @@ impl FileCache {
         key: IndexKey,
         ranges: &[Range<u64>],
     ) -> Option<Vec<Bytes>> {
+        // The samples reader coalesces and reserves its own I/O windows.
+        let gap = match key.file_type {
+            FileType::Samples(_) => 0,
+            _ => byte_range::MERGE_GAP,
+        };
+        self.read_ranges_with_gap(key, ranges, gap).await
+    }
+
+    /// Reads cached ranges, coalescing gaps of at most `gap` bytes.
+    pub(crate) async fn read_ranges_with_gap(
+        &self,
+        key: IndexKey,
+        ranges: &[Range<u64>],
+        gap: usize,
+    ) -> Option<Vec<Bytes>> {
         let index = self.inner.memory_index(key.file_type);
         if index.get(&key).await.is_none() {
             CACHE_MISS
@@ -595,18 +610,8 @@ impl FileCache {
         let file_path = self.inner.cache_file_path(key);
         // In most cases, it will use blocking read,
         // because FileCache is normally based on local file system, which supports blocking read.
-        // The samples reader coalesces and reserves its own I/O windows.
-        let bytes_result = if matches!(key.file_type, FileType::Samples(_)) {
-            crate::sst::parquet::helper::fetch_byte_ranges_with_gap(
-                &file_path,
-                self.inner.local_store.clone(),
-                ranges,
-                0,
-            )
-            .await
-        } else {
-            fetch_byte_ranges(&file_path, self.inner.local_store.clone(), ranges).await
-        };
+        let bytes_result =
+            byte_range::fetch(&self.inner.local_store, &file_path, ranges, gap).await;
         match bytes_result {
             Ok(bytes)
                 if bytes.len() == ranges.len()
