@@ -189,6 +189,124 @@ async fn closed_pool_reads_only_missing_pages_without_caching() {
 }
 
 #[tokio::test]
+async fn lookup_only_keeps_cold_window_contiguous() {
+    let (cache, observation) = cache();
+    let reader = Reader::default();
+    let window = 2..9;
+    let ranges = std::slice::from_ref(&window);
+    let (bytes, stats) = cache
+        .fetch_lookup_only(1, 10, ranges, &reader)
+        .await
+        .unwrap();
+    assert_eq!(bytes, [Bytes::from_static(&[2, 3, 4, 5, 6, 7, 8])]);
+    assert_eq!(reader.reads.lock().unwrap().as_slice(), ranges);
+    assert_eq!(
+        (stats.cache_hit, stats.cache_miss, stats.loaded_bytes()),
+        (0, 3, 7)
+    );
+    assert_eq!(observation.loaded.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn lookup_only_uses_completed_pages_without_waiting_for_a_fill() {
+    let (cache, observation) = cache();
+    let owner = Reader::gated();
+    let reader = Reader::default();
+    let range = 2..9;
+    let ranges = std::slice::from_ref(&range);
+    let mut fill = Box::pin(cache.fetch(1, 10, ranges, &owner));
+    start_read(fill.as_mut(), &owner, 3).await;
+
+    let (cold, stats) = tokio::time::timeout(
+        Duration::from_secs(5),
+        cache.fetch_lookup_only(1, 10, ranges, &reader),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!((stats.cache_hit, stats.cache_miss), (0, 3));
+    assert_eq!(observation.loaded.load(Ordering::Relaxed), 0);
+    owner.release();
+    assert_eq!(fill.await.unwrap().0, cold);
+
+    let (hot, stats) = cache
+        .fetch_lookup_only(1, 10, ranges, &reader)
+        .await
+        .unwrap();
+    assert_eq!(hot, cold);
+    assert_eq!(
+        (stats.cache_hit, stats.cache_miss, stats.loaded_bytes()),
+        (3, 0, 0)
+    );
+    assert_eq!((stats.cached_bytes, stats.cached_fragments), (7, 3));
+    assert_eq!(
+        (stats.requested_bytes, stats.unique_requested_bytes),
+        (7, 7)
+    );
+    assert_eq!(reader.count(), 1);
+    assert_eq!(observation.loaded.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
+async fn lookup_only_reads_missing_pages_without_admitting_them() {
+    let (cache, observation) = cache();
+    let reader = Reader::default();
+    let ranges = [6..10, 1..5, 4..6, 10..10];
+    cache.fetch(1, 10, &ranges[2..], &reader).await.unwrap();
+    reader.batches.lock().unwrap().clear();
+
+    let failing = Reader {
+        error: Some(io::ErrorKind::Interrupted),
+        ..Default::default()
+    };
+    let error = cache
+        .fetch_lookup_only(1, 10, &ranges, &failing)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+
+    for _ in 0..2 {
+        let (values, stats) = cache
+            .fetch_lookup_only(1, 10, &ranges, &reader)
+            .await
+            .unwrap();
+        assert_eq!(
+            values,
+            [
+                Bytes::from_static(&[6, 7, 8, 9]),
+                Bytes::from_static(&[1, 2, 3, 4]),
+                Bytes::from_static(&[4, 5]),
+                Bytes::new(),
+            ]
+        );
+        assert_eq!(
+            (stats.cache_hit, stats.cache_miss, stats.loaded_bytes()),
+            (1, 2, 6)
+        );
+        assert_eq!((stats.cached_bytes, stats.cached_fragments), (5, 3));
+        assert_eq!(
+            std::mem::take(&mut *reader.batches.lock().unwrap()),
+            [vec![0..4, 8..10]]
+        );
+    }
+    assert_eq!(observation.loaded.load(Ordering::Relaxed), 1);
+    assert!(cache.contains(&1, 1).await);
+    assert!(!cache.contains(&1, 0).await);
+    assert!(!cache.contains(&1, 2).await);
+    cache.fetch(1, 10, &ranges, &reader).await.unwrap();
+    let (_, stats) = cache
+        .fetch_lookup_only(1, 10, &ranges, &reader)
+        .await
+        .unwrap();
+    assert_eq!(
+        (stats.cache_hit, stats.cache_miss, stats.loaded_bytes()),
+        (3, 0, 0)
+    );
+    assert_eq!((stats.cached_bytes, stats.cached_fragments), (10, 5));
+    assert_eq!(reader.batches.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn test_partial_hits_overlaps_and_eof_preserve_order() {
     let (cache, observation) = cache();
     let reader = Reader::default();
@@ -427,6 +545,11 @@ async fn test_direct_page_rejects_wrong_lengths_without_caching() {
         let (cache, observation) = cache();
         let range = 0..4;
         let ranges = std::slice::from_ref(&range);
+        let error = cache
+            .fetch_lookup_only(1, 8, ranges, &FixedReader(response_size))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
         let error = cache
             .fetch(1, 8, ranges, &FixedReader(response_size))
             .await
