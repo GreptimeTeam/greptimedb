@@ -76,10 +76,14 @@ async fn indexed_fixture(merge_mode: &str) -> (TestEnv, MitoEngine, MitoRegionRe
 }
 
 #[rstest::rstest]
-#[case::samples(false)]
-#[case::series_indexes(true)]
+#[case::samples(false, false)]
+#[case::series_indexes(true, true)]
+#[case::index_waits_for_samples(true, false)]
 #[tokio::test]
-async fn cold_opens_overlap_and_preserve_file_order(#[case] indexes: bool) {
+async fn cold_opens_overlap_and_preserve_file_order(
+    #[case] first_is_index: bool,
+    #[case] second_is_index: bool,
+) {
     use object_store::layers::mock;
     use tokio::sync::Semaphore;
 
@@ -128,14 +132,17 @@ async fn cold_opens_overlap_and_preserve_file_order(#[case] indexes: bool) {
     input
         .narthex_series_indexes
         .sort_by_key(|file| file.time_range().0);
-    let files = if indexes {
-        &input.narthex_series_indexes
-    } else {
-        &input.files
+    let file_id = |is_index: bool, i: usize| {
+        let files = if is_index {
+            &input.narthex_series_indexes
+        } else {
+            &input.files
+        };
+        assert_eq!(files.len(), 2);
+        files[i].meta_ref().file_id.to_string()
     };
-    assert_eq!(files.len(), 2);
-    let first = files[0].meta_ref().file_id.to_string();
-    let second = files[1].meta_ref().file_id.to_string();
+    let first = file_id(first_is_index, 0);
+    let second = file_id(second_is_index, 1);
     let second_done = Arc::new(Semaphore::new(0));
     let layer = mock::MockLayerBuilder::default()
         .reader_factory(Arc::new(move |path, _, inner| {
