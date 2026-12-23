@@ -30,8 +30,8 @@ use common_recordbatch::filter::SimpleFilterEvaluator;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion_expr::{Expr, utils::split_conjunction};
 use datatypes::arrow::array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, StringArray, UInt32Array,
-    UInt64Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, StringArray,
+    StringDictionaryBuilder, UInt32Array, UInt64Array,
 };
 
 use datatypes::arrow::compute::{cast, filter_record_batch, max, min, take_record_batch};
@@ -884,14 +884,7 @@ impl PreparedData {
             .sample_schema
             .clone()
             .unwrap_or_else(|| context.input.mapper.input_arrow_schema(false));
-        let labeled_pages = matches!(self.labels, RawLabelSource::Explicit)
-            && sample_schema.fields().iter().any(|field| {
-                context
-                    .input
-                    .region_metadata()
-                    .column_by_name(field.name())
-                    .is_some_and(|column| column.semantic_type == SemanticType::Tag)
-            });
+        let explicit_labels = matches!(self.labels, RawLabelSource::Explicit);
         let candidates = self.candidates.clone();
         let samples = self.samples.clone();
         let reservation = self.reservation.clone();
@@ -940,9 +933,7 @@ impl PreparedData {
                     let time_range_applied = file_id.is_some() && exact_bounds;
                     let page_batches = reader.supports_page_batches()
                         && sample_partition.is_none()
-                        && (!labeled_pages
-                            || schema.field_with_name(PRIMARY_KEY_COLUMN_NAME).is_ok())
-                        && (labeled_pages
+                        && (explicit_labels
                             || sample_schema.fields().iter().all(|field| {
                                 metadata.column_by_name(field.name()).is_none_or(|column| column.semantic_type != SemanticType::Tag)
                             }));
@@ -1035,7 +1026,7 @@ impl PreparedData {
                         let started = std::time::Instant::now();
                         let flat = match samples {
                             SamplesBatch::Page(batch) => {
-                                if labeled_pages {
+                                if explicit_labels {
                                     labeled_page_to_flat(
                                         batch,
                                         &sample_schema,
@@ -1371,40 +1362,66 @@ pub(crate) async fn compact_samples(
 }
 
 fn sample_page_to_flat(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
-    let columns = schema
-        .fields()
-        .iter()
-        .map(|field| {
-            let Some(array) = batch.column_by_name(field.name()) else {
-                if field.is_nullable() {
-                    return Ok(datatypes::arrow::array::new_null_array(
-                        field.data_type(),
-                        batch.num_rows(),
-                    ));
-                }
-                return Err(invalid(format!("missing sample column {}", field.name())));
-            };
-            if array.data_type() == field.data_type() {
-                Ok(array.clone())
-            } else {
-                cast(array, field.data_type()).context(ComputeArrowSnafu)
-            }
-        })
-        .collect::<Result<Vec<_>>>()?;
-    RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)
+    page_to_flat(batch, schema, None)
 }
 
-/// Materializes an IPC page into the explicit-label flat schema.
-///
-/// The page's `__primary_key` dictionary holds one canonical sparse prefix per series, so each
-/// label is resolved once per dictionary entry by its [`MetricSeriesId`] and the row keys select
-/// values for every row without per-row allocation.
 fn labeled_page_to_flat(
     batch: RecordBatch,
     schema: &SchemaRef,
     candidates: &[Candidate],
     metadata: &store_api::metadata::RegionMetadata,
 ) -> Result<RecordBatch> {
+    page_to_flat(batch, schema, Some((candidates, metadata)))
+}
+
+fn page_to_flat(
+    batch: RecordBatch,
+    schema: &SchemaRef,
+    labels: Option<(&[Candidate], &store_api::metadata::RegionMetadata)>,
+) -> Result<RecordBatch> {
+    let mut resolved: Option<(UInt32Array, Vec<usize>)> = None;
+    let mut columns = Vec::with_capacity(schema.fields().len());
+    for field in schema.fields() {
+        let array = if let Some((candidates, metadata)) = labels
+            && let Some(column) = metadata.column_by_name(field.name())
+            && column.semantic_type == SemanticType::Tag
+        {
+            if resolved.is_none() {
+                resolved = Some(resolve_page_labels(&batch, candidates)?);
+            }
+            let (row_keys, entries) = resolved.as_ref().unwrap();
+            page_tag_column(
+                row_keys,
+                entries,
+                candidates,
+                column.column_id,
+                field.data_type(),
+            )?
+        } else if let Some(array) = batch.column_by_name(field.name()) {
+            if array.data_type() == field.data_type() {
+                array.clone()
+            } else {
+                cast(array, field.data_type()).context(ComputeArrowSnafu)?
+            }
+        } else if field.is_nullable() {
+            datatypes::arrow::array::new_null_array(field.data_type(), batch.num_rows())
+        } else {
+            return Err(invalid(format!("missing sample column {}", field.name())));
+        };
+        columns.push(if array.data_type() == field.data_type() {
+            array
+        } else {
+            cast(&array, field.data_type()).context(ComputeArrowSnafu)?
+        });
+    }
+    RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)
+}
+
+/// Resolves the page's canonical sparse ID prefixes to candidate ordinals.
+fn resolve_page_labels(
+    batch: &RecordBatch,
+    candidates: &[Candidate],
+) -> Result<(UInt32Array, Vec<usize>)> {
     let primary_key = batch
         .column_by_name(PRIMARY_KEY_COLUMN_NAME)
         .ok_or_else(|| invalid(format!("missing sample column {PRIMARY_KEY_COLUMN_NAME}")))?;
@@ -1443,62 +1460,45 @@ fn labeled_page_to_flat(
     {
         return Err(invalid("invalid sample series identity"));
     }
-    let mut arrays = Vec::with_capacity(schema.fields().len());
-    for field in schema.fields() {
-        let array: ArrayRef = match metadata.column_by_name(field.name()) {
-            Some(column) if column.semantic_type == SemanticType::Tag => {
-                if column.column_id == ReservedColumnId::table_id() {
-                    Arc::new(UInt32Array::from_iter_values(
-                        row_keys
-                            .values()
-                            .iter()
-                            .map(|&key| candidates[entries[key as usize]].key.table_id),
-                    ))
-                } else if column.column_id == ReservedColumnId::tsid() {
-                    Arc::new(UInt64Array::from_iter_values(
-                        row_keys
-                            .values()
-                            .iter()
-                            .map(|&key| candidates[entries[key as usize]].key.tsid),
-                    ))
-                } else {
-                    let entry_tags = entries
-                        .iter()
-                        .map(|&ordinal| {
-                            candidates[ordinal]
-                                .tags
-                                .get(&column.column_id)
-                                .map(|value| value.as_deref())
-                                .ok_or_else(|| invalid("missing series tag"))
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    tag_page_array(&entry_tags, row_keys, field.data_type())?
-                }
-            }
-            _ => match batch.column_by_name(field.name()) {
-                Some(array) if array.data_type() == field.data_type() => array.clone(),
-                Some(array) => cast(array, field.data_type()).context(ComputeArrowSnafu)?,
-                None if field.is_nullable() => {
-                    datatypes::arrow::array::new_null_array(field.data_type(), batch.num_rows())
-                }
-                None => {
-                    return Err(invalid(format!(
-                        "missing sample column {}",
-                        field.name()
-                    )));
-                }
-            },
-        };
-        arrays.push(if array.data_type() == field.data_type() {
-            array
-        } else {
-            cast(&array, field.data_type()).context(ComputeArrowSnafu)?
-        });
-    }
-    RecordBatch::try_new(schema.clone(), arrays).context(NewRecordBatchSnafu)
+    Ok((row_keys.clone(), entries))
 }
 
-/// Builds one page's tag column from the tag values of its dictionary entries.
+fn page_tag_column(
+    row_keys: &UInt32Array,
+    entries: &[usize],
+    candidates: &[Candidate],
+    column_id: u32,
+    data_type: &DataType,
+) -> Result<ArrayRef> {
+    if column_id == ReservedColumnId::table_id() {
+        return Ok(Arc::new(UInt32Array::from_iter_values(
+            row_keys
+                .values()
+                .iter()
+                .map(|&key| candidates[entries[key as usize]].key.table_id),
+        )));
+    }
+    if column_id == ReservedColumnId::tsid() {
+        return Ok(Arc::new(UInt64Array::from_iter_values(
+            row_keys
+                .values()
+                .iter()
+                .map(|&key| candidates[entries[key as usize]].key.tsid),
+        )));
+    }
+    let entry_tags = entries
+        .iter()
+        .map(|&ordinal| {
+            candidates[ordinal]
+                .tags
+                .get(&column_id)
+                .map(|value| value.as_deref())
+                .ok_or_else(|| invalid("missing series tag"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    tag_page_array(&entry_tags, row_keys, data_type)
+}
+
 fn tag_page_array(
     entry_tags: &[Option<&str>],
     row_keys: &UInt32Array,
@@ -1508,32 +1508,14 @@ fn tag_page_array(
         && matches!(key.as_ref(), DataType::UInt32)
         && matches!(dictionary_value.as_ref(), DataType::Utf8)
     {
-        let mut values = Vec::<&str>::new();
-        let mut indices = HashMap::<&str, u32>::new();
-        let entry_keys = entry_tags
-            .iter()
-            .map(|tag| {
-                (*tag).map(|value| {
-                    if let Some(&index) = indices.get(value) {
-                        index
-                    } else {
-                        let index = values.len() as u32;
-                        indices.insert(value, index);
-                        values.push(value);
-                        index
-                    }
-                })
-            })
-            .collect::<Vec<_>>();
-        let keys: UInt32Array = row_keys
-            .values()
-            .iter()
-            .map(|&key| entry_keys[key as usize])
-            .collect();
-        let values: ArrayRef = Arc::new(StringArray::from(values));
-        return Ok(Arc::new(
-            DictionaryArray::<UInt32Type>::try_new(keys, values).context(ComputeArrowSnafu)?,
-        ));
+        let mut builder = StringDictionaryBuilder::<UInt32Type>::new();
+        for &key in row_keys.values() {
+            match entry_tags[key as usize] {
+                Some(value) => builder.append_value(value),
+                None => builder.append_null(),
+            }
+        }
+        return Ok(Arc::new(builder.finish()));
     }
     Ok(Arc::new(StringArray::from_iter(
         row_keys
