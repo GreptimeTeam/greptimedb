@@ -62,7 +62,7 @@ use crate::manifest::action::{
     RegionChange, RegionEdit, RegionManifest, RegionMetaAction, RegionMetaActionList,
     RegionPartitionExprChange,
 };
-use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
+use crate::region::{LeaderState, MitoRegionRef, RegionState};
 use crate::request::{BackgroundNotify, RegionEditRequest, WorkerRequest};
 use crate::sst::FormatType;
 use crate::sst::file::FileMeta;
@@ -224,14 +224,14 @@ async fn test_staging_blocks_truncate_operations_with_format(flat_format: bool) 
 #[tokio::test]
 async fn test_staging_state_validation_patterns() {
     // Test the state validation patterns used throughout the codebase
-    let staging_state = RegionRoleState::Leader(RegionLeaderState::Staging);
-    let writable_state = RegionRoleState::Leader(RegionLeaderState::Writable);
+    let staging_state = RegionState::Leader(LeaderState::STAGING);
+    let writable_state = RegionState::Leader(LeaderState::NORMAL);
 
     // Test staging detection
-    let is_staging = staging_state == RegionRoleState::Leader(RegionLeaderState::Staging);
+    let is_staging = staging_state == RegionState::Leader(LeaderState::STAGING);
     assert!(is_staging, "Should correctly identify staging state");
 
-    let is_not_staging = writable_state == RegionRoleState::Leader(RegionLeaderState::Staging);
+    let is_not_staging = writable_state == RegionState::Leader(LeaderState::STAGING);
     assert!(
         !is_not_staging,
         "Should correctly identify non-staging state"
@@ -240,15 +240,13 @@ async fn test_staging_state_validation_patterns() {
     // Test writable state check
     let staging_is_writable = matches!(
         staging_state,
-        RegionRoleState::Leader(RegionLeaderState::Writable)
-            | RegionRoleState::Leader(RegionLeaderState::Staging)
+        RegionState::Leader(LeaderState::NORMAL) | RegionState::Leader(LeaderState::STAGING)
     );
     assert!(staging_is_writable, "Staging regions should be writable");
 
     let writable_is_writable = matches!(
         writable_state,
-        RegionRoleState::Leader(RegionLeaderState::Writable)
-            | RegionRoleState::Leader(RegionLeaderState::Staging)
+        RegionState::Leader(LeaderState::NORMAL) | RegionState::Leader(LeaderState::STAGING)
     );
     assert!(writable_is_writable, "Writable regions should be writable");
 
@@ -1278,12 +1276,12 @@ async fn test_demotion_before_enter_staging_result_clears_partition_info() {
     assert_matches!(
         err.into_inner().as_any().downcast_ref::<Error>().unwrap(),
         Error::RegionState {
-            expect: RegionRoleState::Leader(RegionLeaderState::EnteringStaging),
+            expect: RegionState::Leader(LeaderState::ENTERING_STAGING),
             ..
         }
     );
     let region = engine.get_region(region_id).unwrap();
-    assert_eq!(RegionRoleState::Follower, region.state());
+    assert_eq!(RegionState::Follower, region.state());
     assert!(region.manifest_ctx.staging_partition_info().is_none());
 }
 
@@ -1346,7 +1344,7 @@ async fn test_enter_staging_handles_pending_checkpoint(
             .await
             .expect("EnterStaging did not start waiting for the checkpoint");
         assert_eq!(
-            RegionRoleState::Leader(RegionLeaderState::EnteringStaging),
+            RegionState::Leader(LeaderState::ENTERING_STAGING),
             region.state()
         );
         assert!(!enter.is_finished());
@@ -1357,10 +1355,7 @@ async fn test_enter_staging_handles_pending_checkpoint(
             .await
             .expect("EnterStaging waited for a checkpoint it could still cancel");
     }
-    assert_eq!(
-        RegionRoleState::Leader(RegionLeaderState::Staging),
-        region.state()
-    );
+    assert_eq!(RegionState::Leader(LeaderState::STAGING), region.state());
     let store = {
         let manager = region.manifest_ctx.manifest_manager.read().await;
         assert_eq!(!published, manager.checkpointer().is_doing_checkpoint());
@@ -1498,10 +1493,7 @@ async fn test_failed_drop_keeps_staging_session() {
 
     engine.handle_request(region_id, drop()).await.unwrap_err();
     let region = engine.get_region(region_id).unwrap();
-    assert_eq!(
-        RegionRoleState::Leader(RegionLeaderState::Staging),
-        region.state()
-    );
+    assert_eq!(RegionState::Leader(LeaderState::STAGING), region.state());
     assert!(region.manifest_ctx.staging_partition_info().is_some());
 
     fail.store(false, Ordering::Relaxed);
@@ -1564,7 +1556,7 @@ async fn test_enter_staging_error(env: &mut TestEnv, flat_format: bool) {
             .is_none()
     );
     let state = region.state();
-    assert_eq!(state, RegionRoleState::Leader(RegionLeaderState::Writable));
+    assert_eq!(state, RegionState::Leader(LeaderState::NORMAL));
 }
 
 async fn test_enter_staging_clean_staging_manifest_error_with_format(flat_format: bool) {
@@ -1749,7 +1741,7 @@ async fn start_staged_edit(
 ) -> tokio::task::JoinHandle<crate::error::Result<()>> {
     let edit = spawn_edit(engine, region.region_id, file);
     tokio::time::timeout(Duration::from_secs(5), async {
-        while region.state() != RegionRoleState::Leader(RegionLeaderState::Editing) {
+        while region.state() != RegionState::Leader(LeaderState::EDITING_IN_STAGING) {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
@@ -2373,10 +2365,7 @@ async fn test_stale_staging_edit_rejected_after_close_time_flush_fails() {
 
     // The close failed, so the region is open, writable and no longer in staging.
     let region = engine.get_region(region_id).unwrap();
-    assert_eq!(
-        RegionRoleState::Leader(RegionLeaderState::Writable),
-        region.state()
-    );
+    assert_eq!(RegionState::Leader(LeaderState::NORMAL), region.state());
     let file = FileMeta {
         file_id: FileId::random(),
         ..first_file(&region).await

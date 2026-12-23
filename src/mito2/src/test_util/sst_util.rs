@@ -35,6 +35,7 @@ use datatypes::types::json_type::JsonNativeType;
 use datatypes::value::ValueRef;
 use datatypes::vectors::json::array::JsonArray;
 use mito_codec::row_converter::{DensePrimaryKeyCodec, PrimaryKeyCodecExt, SortField};
+use object_store::ObjectStore;
 use object_store::layers::mock::{self, MockLayer, MockLayerBuilder, oio};
 use store_api::metadata::{
     ColumnMetadata, RegionMetadata, RegionMetadataBuilder, RegionMetadataRef,
@@ -113,6 +114,79 @@ pub(crate) fn new_json2_record_batch_with_settings(
 
 /// Test region id.
 const REGION_ID: RegionId = RegionId::new(0, 0);
+
+/// Records object-store reads, including the path and the requested byte range.
+#[derive(Clone, Default)]
+pub(crate) struct ReadRangeRecorder {
+    ranges: Arc<Mutex<Vec<(String, mock::BytesRange)>>>,
+}
+
+impl ReadRangeRecorder {
+    /// Discards reads recorded so far.
+    pub(crate) fn clear(&self) {
+        self.ranges.lock().unwrap().clear();
+    }
+
+    /// Returns all recorded reads and resets the recorder.
+    pub(crate) fn take(&self) -> Vec<(String, mock::BytesRange)> {
+        std::mem::take(&mut *self.ranges.lock().unwrap())
+    }
+}
+
+/// Records reads while forwarding each request to the underlying store.
+pub(crate) fn record_reads(store: ObjectStore) -> (ObjectStore, ReadRangeRecorder) {
+    record_reads_with(store, |_| {})
+}
+
+/// Also observes reader creation, which can be shared across multiple range reads.
+pub(crate) fn record_reads_with(
+    store: ObjectStore,
+    on_create: impl Fn(&str) + Send + Sync + 'static,
+) -> (ObjectStore, ReadRangeRecorder) {
+    let reads = ReadRangeRecorder::default();
+    let observed = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            on_create(path);
+            Box::new(RangeRecordingReader {
+                inner,
+                path: path.into(),
+                reads: observed.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
+    (store.layer(layer), reads)
+}
+
+struct RangeRecordingReader {
+    inner: oio::Reader,
+    path: String,
+    reads: ReadRangeRecorder,
+}
+
+impl mock::Read for RangeRecordingReader {
+    async fn open(
+        &self,
+        range: mock::BytesRange,
+    ) -> mock::Result<(mock::RpRead, Box<dyn oio::ReadStreamDyn>)> {
+        self.reads
+            .ranges
+            .lock()
+            .unwrap()
+            .push((self.path.clone(), range));
+        self.inner.open(range).await
+    }
+
+    async fn read(&self, range: mock::BytesRange) -> mock::Result<(mock::RpRead, mock::Buffer)> {
+        self.reads
+            .ranges
+            .lock()
+            .unwrap()
+            .push((self.path.clone(), range));
+        self.inner.read(range).await
+    }
+}
 
 /// Records write chunks at the object-store boundary without replacing filesystem I/O.
 #[derive(Default)]

@@ -45,17 +45,13 @@ impl PredicateExtractor {
 
         for filter_expr in filter_exprs {
             Self::append_filter_constraints(
-                split_conjunction(filter_expr),
+                std::iter::once(filter_expr),
                 &partition_set,
                 &mut partition_exprs,
             );
         }
         if !pushed_filters.is_empty() {
-            Self::append_filter_constraints(
-                pushed_filters.iter().flat_map(split_conjunction),
-                &partition_set,
-                &mut partition_exprs,
-            );
+            Self::append_filter_constraints(pushed_filters, &partition_set, &mut partition_exprs);
         }
 
         debug!(
@@ -67,30 +63,19 @@ impl PredicateExtractor {
         Ok(partition_exprs)
     }
 
+    /// Extracts partition constraints from filters that apply to the same rows.
     fn append_filter_constraints<'a>(
-        conjuncts: impl IntoIterator<Item = &'a Expr>,
+        filters: impl IntoIterator<Item = &'a Expr>,
         partition_columns: &HashSet<String>,
         partition_exprs: &mut Vec<PartitionExpr>,
     ) {
-        let mut constraints = Vec::new();
-        for conjunct in conjuncts {
-            if !Self::references_partition_column(conjunct, partition_columns) {
-                debug!("Skipping filter conjunct that references no partition column");
-                continue;
-            }
-            match DataFusionExprConverter::convert(conjunct) {
-                Ok(expr) => constraints.push(expr),
-                Err(err) => {
-                    debug!(
-                        "Failed to convert filter conjunct to PartitionExpr: {}, skipping",
-                        err
-                    );
-                }
-            }
-        }
+        let constraints: Vec<PartitionExpr> = filters
+            .into_iter()
+            .filter_map(|filter| Self::extract_conjunction(filter, partition_columns))
+            .collect();
 
         // Keep conjuncts in one AND expression, not as alternatives.
-        let Some(partition_expr) = constraints.into_iter().reduce(PartitionExpr::and) else {
+        let Some(partition_expr) = Self::combine_conjunction(constraints) else {
             return;
         };
 
@@ -103,6 +88,71 @@ impl PredicateExtractor {
                     partition_expr
                 );
             }
+        }
+    }
+
+    /// Extracts conjunctive partition constraints from `expr`, keeping the grouping of the
+    /// original AND tree and skipping conjuncts that reference no partition column.
+    fn extract_conjunction(
+        expr: &Expr,
+        partition_columns: &HashSet<String>,
+    ) -> Option<PartitionExpr> {
+        match expr {
+            Expr::Alias(alias) => Self::extract_conjunction(&alias.expr, partition_columns),
+            Expr::BinaryExpr(binary) if binary.op == Operator::And => {
+                let lhs = Self::extract_conjunction(&binary.left, partition_columns);
+                let rhs = Self::extract_conjunction(&binary.right, partition_columns);
+                match (lhs, rhs) {
+                    (Some(lhs), Some(rhs)) => Some(Self::and_conjunction(lhs, rhs)),
+                    (lhs, rhs) => lhs.or(rhs),
+                }
+            }
+            conjunct => {
+                if !Self::references_partition_column(conjunct, partition_columns) {
+                    debug!("Skipping filter conjunct that references no partition column");
+                    return None;
+                }
+                match DataFusionExprConverter::convert(conjunct) {
+                    Ok(expr) => Some(expr),
+                    Err(err) => {
+                        debug!(
+                            "Failed to convert filter conjunct to PartitionExpr: {}, skipping",
+                            err
+                        );
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Joins constraints from separate filters into one conjunction, pairing adjacent operands
+    /// level by level so a wide scan filter list does not produce a deep tree.
+    fn combine_conjunction(mut constraints: Vec<PartitionExpr>) -> Option<PartitionExpr> {
+        while constraints.len() > 1 {
+            let mut next = Vec::with_capacity(constraints.len().div_ceil(2));
+            let mut pending = None;
+            for constraint in constraints {
+                match pending.take() {
+                    Some(lhs) => next.push(Self::and_conjunction(lhs, constraint)),
+                    None => pending = Some(constraint),
+                }
+            }
+            if let Some(remainder) = pending {
+                next.push(remainder);
+            }
+            constraints = next;
+        }
+        constraints.pop()
+    }
+
+    /// Conjoins two converted expressions without re-canonicalizing either operand: each
+    /// conjunct is already canonical and AND never swaps its operands.
+    fn and_conjunction(lhs: PartitionExpr, rhs: PartitionExpr) -> PartitionExpr {
+        PartitionExpr {
+            lhs: Box::new(Operand::Expr(lhs)),
+            op: RestrictedOp::And,
+            rhs: Box::new(Operand::Expr(rhs)),
         }
     }
 
@@ -326,7 +376,7 @@ impl DataFusionExprConverter {
                 };
 
                 // Convert each value in the list to an equality/inequality expression
-                let mut expressions = Vec::with_capacity(inlist_expr.list.len());
+                let mut expressions = Vec::new();
                 for value_expr in &inlist_expr.list {
                     let value_operand = Self::convert_to_operand(value_expr)?;
                     expressions.push(PartitionExpr::new(
@@ -336,19 +386,18 @@ impl DataFusionExprConverter {
                     ));
                 }
 
-                // Chain expressions with OR/AND. The leaves are already canonical, so build the
-                // chain directly and canonicalize once instead of re-walking it on every append.
+                // Chain expressions with OR/AND
                 let mut expr_iter = expressions.into_iter();
                 let mut result = expr_iter.next().unwrap();
                 for expr in expr_iter {
-                    result = PartitionExpr {
-                        lhs: Box::new(Operand::Expr(result)),
-                        op: connector_op.clone(),
-                        rhs: Box::new(Operand::Expr(expr)),
-                    };
+                    result = PartitionExpr::new(
+                        Operand::Expr(result),
+                        connector_op.clone(),
+                        Operand::Expr(expr),
+                    );
                 }
 
-                Ok(result.canonicalize())
+                Ok(result)
             }
             Expr::Between(between_expr) => {
                 // Convert col BETWEEN low AND high to col >= low AND col <= high
@@ -914,6 +963,96 @@ mod tests {
                 RestrictedOp::Eq,
                 Operand::Value(Value::Int64(7)),
             )]
+        );
+    }
+
+    fn balanced_conjunction(mut conjuncts: Vec<Expr>) -> Expr {
+        while conjuncts.len() > 1 {
+            let mut next = Vec::with_capacity(conjuncts.len().div_ceil(2));
+            let mut pending: Option<Expr> = None;
+            for conjunct in conjuncts {
+                match pending.take() {
+                    Some(lhs) => next.push(lhs.and(conjunct)),
+                    None => pending = Some(conjunct),
+                }
+            }
+            if let Some(remainder) = pending {
+                next.push(remainder);
+            }
+            conjuncts = next;
+        }
+        conjuncts.pop().expect("at least one conjunct")
+    }
+
+    /// Counts non-AND leaves and AND nesting depth without recursing, so checking a wide tree
+    /// cannot exhaust the test stack.
+    fn conjunction_shape(expr: &PartitionExpr) -> (usize, usize) {
+        let mut leaves = 0;
+        let mut max_depth = 0;
+        let mut stack = vec![(expr, 0usize)];
+        while let Some((current, depth)) = stack.pop() {
+            max_depth = max_depth.max(depth);
+            if let RestrictedOp::And = current.op() {
+                for operand in [current.lhs(), current.rhs()] {
+                    if let Operand::Expr(child) = operand {
+                        stack.push((child, depth + 1));
+                    }
+                }
+            } else {
+                leaves += 1;
+            }
+        }
+        (leaves, max_depth)
+    }
+
+    #[test]
+    fn test_wide_conjunction_stays_balanced_and_keeps_every_conjunct() {
+        const PARTITION_CONJUNCTS: usize = 1024;
+        let expected_depth = PARTITION_CONJUNCTS.trailing_zeros() as usize;
+
+        let mut conjuncts = Vec::with_capacity(PARTITION_CONJUNCTS * 2);
+        for i in 0..PARTITION_CONJUNCTS {
+            conjuncts.push(col("user_id").eq(lit(i as i64)));
+            conjuncts.push(col("value").eq(lit(i as i64)));
+        }
+        let plan = LogicalPlanBuilder::from(create_test_table_scan())
+            .filter(balanced_conjunction(conjuncts))
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let partition_exprs =
+            PredicateExtractor::extract_partition_expressions(&plan, &["user_id".to_string()])
+                .unwrap();
+        assert_eq!(partition_exprs.len(), 1);
+        let (leaves, depth) = conjunction_shape(&partition_exprs[0]);
+        assert_eq!(
+            leaves, PARTITION_CONJUNCTS,
+            "non-partition conjuncts must be skipped, partition conjuncts kept"
+        );
+        assert!(
+            depth <= expected_depth,
+            "filter predicate depth {depth} exceeds balanced bound {expected_depth}"
+        );
+
+        let LogicalPlan::TableScan(scan) = create_test_table_scan() else {
+            panic!("expected test table scan");
+        };
+        let filters = (0..PARTITION_CONJUNCTS)
+            .map(|i| col("user_id").eq(lit(i as i64)))
+            .collect();
+        let scan_plan =
+            LogicalPlan::TableScan(datafusion_expr::logical_plan::TableScan { filters, ..scan });
+
+        let partition_exprs =
+            PredicateExtractor::extract_partition_expressions(&scan_plan, &["user_id".to_string()])
+                .unwrap();
+        assert_eq!(partition_exprs.len(), 1);
+        let (leaves, depth) = conjunction_shape(&partition_exprs[0]);
+        assert_eq!(leaves, PARTITION_CONJUNCTS, "scan filters must not be lost");
+        assert!(
+            depth <= expected_depth,
+            "scan filter depth {depth} exceeds balanced bound {expected_depth}"
         );
     }
 

@@ -40,6 +40,7 @@ use store_api::storage::{FileId, SequenceNumber};
 use crate::access_layer::{
     AccessLayer, EncodedSstIndexBuildParams, OperationType, SstInfoArray, SstWriteRequest,
 };
+use crate::cache::columnar::NarthexCache;
 use crate::cache::write_cache::{NarthexUpload, WriteCacheRef};
 use crate::error::{ComputeArrowSnafu, InvalidRecordBatchSnafu, NewRecordBatchSnafu, Result};
 use crate::metrics::SERIES_INDEX_BUILD_ELAPSED;
@@ -1006,7 +1007,7 @@ fn batch_time_range(batch: &RecordBatch, column: &str) -> Option<FileTimeRange> 
 /// Open an index and adapt its tags to the region's current schema.
 pub(crate) async fn open_series(
     layer: &AccessLayer,
-    cache: Option<&WriteCacheRef>,
+    cache: Option<&NarthexCache>,
     source: &FileHandle,
     metadata: &RegionMetadata,
 ) -> Result<ColumnarReader> {
@@ -1014,7 +1015,7 @@ pub(crate) async fn open_series(
         layer.object_store().clone(),
         source.clone(),
         &layer.build_region_dir(source.region_id()),
-        crate::cache::columnar::MetadataCache::maintenance(cache),
+        cache.cloned(),
     )
     .await?;
     reader.adapt_tags(metadata)?;
@@ -1267,7 +1268,7 @@ async fn rebuild_bulk_series(
 #[cfg(test)]
 pub(crate) async fn write_series(
     layer: &AccessLayer,
-    cache: Option<&WriteCacheRef>,
+    cache: Option<&NarthexCache>,
     metadata: store_api::metadata::RegionMetadataRef,
     sources: &[FileHandle],
 ) -> Result<FileMeta> {
@@ -1287,7 +1288,7 @@ pub(crate) async fn write_series(
 
 pub(crate) async fn merge_series(
     layer: &AccessLayer,
-    cache: Option<&WriteCacheRef>,
+    cache: Option<&NarthexCache>,
     metadata: store_api::metadata::RegionMetadataRef,
     sources: &[FileHandle],
     id: FileId,
@@ -1309,7 +1310,7 @@ pub(crate) async fn merge_series(
         NarthexTarget {
             store: layer.object_store(),
             region_dir: &layer.build_region_dir(metadata.region_id),
-            cache,
+            cache: cache.and_then(NarthexCache::write_cache),
         },
         id,
         metadata.clone(),

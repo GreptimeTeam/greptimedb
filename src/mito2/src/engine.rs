@@ -190,7 +190,7 @@ use crate::read::stream::ScanBatchStream;
 use crate::region::catchup::{TakeoverPrepared, takeover_source};
 use crate::region::opener::{PartitionExprFetcherRef, sanitize_open_request_options};
 use crate::region::options::{RegionOptions, parse_wal_options};
-use crate::region::{MitoRegion, MitoRegionRef, RegionMetadataLoader, RegionRoleState};
+use crate::region::{MitoRegion, MitoRegionRef, RegionMetadataLoader, RegionState};
 use crate::request::{RegionEditKind, RegionEditRequest, WorkerRequest};
 use crate::sst::FormatType;
 use crate::sst::file::{FileFormat, FileMeta, RegionFileId, RegionIndexId};
@@ -1985,9 +1985,9 @@ impl EngineInner {
     fn notify_if_can_no_longer_replay(
         &self,
         region: &MitoRegionRef,
-        previous: Option<RegionRoleState>,
+        previous: Option<RegionState>,
     ) {
-        if previous.is_some_and(RegionRoleState::can_replay_tails) {
+        if previous.is_some_and(RegionState::can_replay_tails) {
             self.workers.notify_cannot_replay(region);
         }
     }
@@ -2015,7 +2015,7 @@ impl EngineInner {
     /// an edit of the region. Only a change that replaced a state that cannot replay tails (a
     /// staging, downgrading or follower region) sends it, so the Leader lease a writable leader
     /// receives with every heartbeat, which changes no state, sends none.
-    fn notify_if_became_writable(&self, region: &MitoRegionRef, replaced: Option<RegionRoleState>) {
+    fn notify_if_became_writable(&self, region: &MitoRegionRef, replaced: Option<RegionState>) {
         if replaced.is_some_and(|state| !state.can_replay_tails()) && region.can_replay_tails() {
             self.workers.notify_writable(region);
         }
