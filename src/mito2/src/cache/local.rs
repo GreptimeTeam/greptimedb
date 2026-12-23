@@ -140,7 +140,7 @@ struct LocalCacheInner {
 /// Every task that still opens, reads or removes a file of the directory holds this guard, so
 /// the lock is released only after the last of them is gone.
 #[derive(Debug)]
-struct Directory {
+pub(crate) struct Directory {
     root: PathBuf,
     _lock: File,
 }
@@ -267,9 +267,9 @@ impl LocalFileCache {
             .with_context(|| ExistsSnafu {
                 key: key.to_string(),
             })?;
-        let root = self.inner.directory.root.clone();
+        let directory = self.inner.directory.clone();
         let stage = match common_runtime::global_runtime()
-            .spawn_blocking(move || Stage::new(&root))
+            .spawn_blocking(move || Stage::new(directory))
             .await
         {
             Ok(Ok(stage)) => stage,
@@ -594,11 +594,15 @@ impl LocalFileWriter {
         {
             self.stage = Some(stage);
         }
-        let Some(path) = self.stage.take().and_then(Stage::into_path) else {
+        let Some((path, directory)) = self.stage.take().and_then(Stage::into_removal) else {
             return Ok(());
         };
         common_runtime::global_runtime()
-            .spawn_blocking(move || remove_staged(&path))
+            .spawn_blocking(move || {
+                // The removal owns the directory until the file is gone.
+                let _directory = directory;
+                remove_staged(&path)
+            })
             .await
             .context(JoinSnafu)?
             .context(IoSnafu)
@@ -692,14 +696,18 @@ impl LocalFileReader {
 }
 
 /// Staging file of one writer. Dropping it removes the file if it was not published.
+///
+/// The stage holds the directory, so creating, appending to, publishing or removing a staged
+/// file keeps the directory locked even when the caller dropped the cache meanwhile.
 struct Stage {
     path: Option<PathBuf>,
     file: Option<File>,
+    directory: Arc<Directory>,
 }
 
 impl Stage {
-    fn new(root: &Path) -> Result<Self, LocalFileError> {
-        let dir = root.join(ATOMIC_WRITE_DIR);
+    fn new(directory: Arc<Directory>) -> Result<Self, LocalFileError> {
+        let dir = directory.root.join(ATOMIC_WRITE_DIR);
         fs::create_dir_all(&dir).context(IoSnafu)?;
         let path = dir.join(format!("{}.tmp", Uuid::new_v4()));
         let file = File::options()
@@ -710,6 +718,7 @@ impl Stage {
         Ok(Self {
             path: Some(path),
             file: Some(file),
+            directory,
         })
     }
 
@@ -765,10 +774,10 @@ impl Stage {
         }
     }
 
-    /// Consumes the stage without publishing it.
-    fn into_path(mut self) -> Option<PathBuf> {
+    /// Consumes the stage without publishing it, together with its directory.
+    fn into_removal(mut self) -> Option<(PathBuf, Arc<Directory>)> {
         drop(self.file.take());
-        self.path.take()
+        Some((self.path.take()?, self.directory.clone()))
     }
 }
 
@@ -779,8 +788,11 @@ impl Drop for Stage {
         let Some(path) = self.path.take() else {
             return;
         };
-        // The caller may have stopped waiting, and the removal must still happen.
+        // The caller may have stopped waiting, and the removal must still happen. The guard
+        // keeps the directory locked until the removal ends.
+        let directory = self.directory.clone();
         common_runtime::global_runtime().spawn_blocking(move || {
+            let _directory = directory;
             if let Err(error) = remove_staged(&path) {
                 warn!(error; "Failed to remove the staged cache file {}", path.display());
             }
@@ -1860,6 +1872,40 @@ mod tests {
         assert_eq!(std::fs::read(path(dir.path(), object)).unwrap(), b"abc");
         let mut reader = cache.open(object).await.unwrap().unwrap();
         assert_eq!(reader.read_range(0..3).await.unwrap().as_ref(), b"abc");
+    }
+
+    #[tokio::test]
+    async fn a_staging_file_keeps_the_directory_until_it_is_removed() {
+        let dir = create_temp_dir("local-file-cache-stage-guard");
+        let object = key(1, 23);
+        let cache = open_cache(dir.path(), 1024 * 1024).await;
+        let mut writer = cache.writer(object, None).await.unwrap();
+        writer.write(Bytes::from_static(b"abc")).await.unwrap();
+
+        // Keep only the staging file, as a cancelled writer would after handing it to a task.
+        let stage = writer.stage.take().unwrap();
+        drop(writer);
+        drop(cache);
+        assert!(matches!(
+            LocalFileCache::new(dir.path(), options(1024 * 1024)).await,
+            Err(LocalFileError::Locked { .. })
+        ));
+
+        // The removal that runs on drop owns the directory until it finishes.
+        drop(stage);
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if LocalFileCache::new(dir.path(), options(1024 * 1024))
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the staging removal did not release the directory");
     }
 
     #[tokio::test]
