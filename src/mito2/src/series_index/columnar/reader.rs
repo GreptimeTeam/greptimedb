@@ -14,8 +14,8 @@
 
 //! Lazy range reads with per-stream traversal and dictionary predicate evaluation.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use common_recordbatch::filter::SimpleFilterEvaluator;
@@ -32,13 +32,15 @@ use futures::stream::BoxStream;
 use mito_codec::row_converter::{SparseOffsetsCache, SparsePrimaryKeyCodec};
 use object_store::ObjectStore;
 use snafu::ResultExt;
+use tokio::sync::Semaphore;
 
 use crate::cache::columnar::{
     self as metadata_cache, MetadataCache, MetadataIdentity, MetadataPart, ObjectReader, PartArea,
 };
-use crate::error::{NewRecordBatchSnafu, OpenDalSnafu, RecordBatchSnafu, Result};
+use crate::error::{JoinSnafu, NewRecordBatchSnafu, OpenDalSnafu, RecordBatchSnafu, Result};
 use crate::metrics::columnar_timer;
 use crate::read::scan_util::SeriesReadMetrics;
+use crate::read::stream::AbortOnDrop;
 use crate::series_index::columnar::codec::{self, Dictionary};
 use crate::series_index::columnar::metadata::{self, Block, Column, Page, PageReference, Trailer};
 use crate::series_index::columnar::{
@@ -218,17 +220,16 @@ impl ColumnarReader {
             size,
         )
         .await?;
-        let version = metadata::validate_header(
-            &object
-                .read(0..metadata::HEADER_SIZE)
-                .await
-                .context(OpenDalSnafu)?,
-        )?;
-        let tail = if index.catalog_tail_size <= catalog::IO_CHUNK {
-            Some((start, object.read(start..size).await.context(OpenDalSnafu)?))
-        } else {
-            None
-        };
+        let (header, tail) = futures::try_join!(object.read(0..metadata::HEADER_SIZE), async {
+            if index.catalog_tail_size <= catalog::IO_CHUNK {
+                object.read(start..size).await.map(Some)
+            } else {
+                Ok(None)
+            }
+        })
+        .context(OpenDalSnafu)?;
+        let version = metadata::validate_header(&header)?;
+        let tail = tail.map(|tail| (start, tail));
         let reader = catalog::CatalogReader {
             reader: &object,
             tail,
@@ -367,15 +368,46 @@ impl FormatReader for ColumnarReader {
             let mut reporter = SeriesReadMetrics::for_scan(request.metrics.as_ref());
             let metrics = &mut reporter.data;
             while let Some((area, page)) = pages.try_next().await? {
-                for block in page.blocks()? {
+                let mut selected = Vec::new();
+                for (i, block) in page.blocks()?.iter().enumerate() {
                     if !matches_range(block.first_id(), block.last_id(), &request)
                         || !matches_statistics(block, &request.filters)
                     {
                         continue;
                     }
-                    metrics.series_blocks_read += 1;
-                    metrics.series_rows_examined += u64::from(block.rows);
-                    if let Some(mut output) = read_block(&area, block, &request, time_range, projected.clone(), metrics).await? {
+                    selected.push(i);
+                }
+                let mut selected = selected.into_iter();
+                let mut blocks = VecDeque::new();
+                loop {
+                    while blocks.len() < BLOCK_READ_AHEAD {
+                        // The next block is always read. Those after it need a permit.
+                        let permit = if blocks.is_empty() {
+                            None
+                        } else {
+                            match READ_AHEAD_PERMITS.try_acquire() {
+                                Ok(permit) => Some(permit),
+                                Err(_) => break,
+                            }
+                        };
+                        let Some(i) = selected.next() else { break; };
+                        let (area, page) = (area.clone(), page.clone());
+                        let (request, projected) = (request.clone(), projected.clone());
+                        // A block load can hold a cache initializer that other queries wait on.
+                        // It runs in a task so that a paused stream cannot stall them.
+                        let task = common_runtime::spawn_query(async move {
+                            let mut reporter = SeriesReadMetrics::for_scan(request.metrics.as_ref());
+                            let metrics = &mut reporter.data;
+                            let block = &page.blocks()?[i];
+                            metrics.series_blocks_read += 1;
+                            metrics.series_rows_examined += u64::from(block.rows);
+                            read_block(&area, block, &request, time_range, projected, metrics).await
+                        });
+                        let abort = AbortOnDrop(task.abort_handle());
+                        blocks.push_back((task, abort, permit));
+                    }
+                    let Some((task, _abort, _permit)) = blocks.pop_front() else { break; };
+                    if let Some(mut output) = task.await.context(JoinSnafu)?? {
                         loop {
                             let started = Instant::now();
                             let batch = output.next_batch()?;
@@ -443,6 +475,23 @@ impl MergeBlock {
             &RecordBatchOptions::new().with_row_count(Some(rows)),
         )
         .context(NewRecordBatchSnafu)
+    }
+
+    /// Re-encodes the sparse key of one row, exactly as the sample file stores it.
+    pub(crate) fn sparse_key(&self, row: usize) -> Result<Vec<u8>> {
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        let mut key = Vec::new();
+        codec
+            .encode_internal(self.table_id, self.tsids[row], &mut key)
+            .map_err(|error| invalid(error.to_string()))?;
+        codec
+            .encode_to_vec(
+                self.labels(row)
+                    .map(|(id, value)| (id, ValueRef::String(value))),
+                &mut key,
+            )
+            .map_err(|error| invalid(error.to_string()))?;
+        Ok(key)
     }
 
     /// Byte lengths of `labels(row)`.
@@ -1221,8 +1270,8 @@ async fn decode_column_chunk(
     {
         (
             bytes.pop().unwrap(),
-            u64::from(stats.loaded_bytes > 0),
-            stats.loaded_bytes,
+            u64::from(stats.loaded_bytes() > 0),
+            stats.loaded_bytes(),
         )
     } else {
         let bytes = area.reader.read(range).await.context(OpenDalSnafu)?;
@@ -1350,6 +1399,12 @@ async fn get_query_column(
     get_column(area, block, name, metrics).await.map(Arc::new)
 }
 
+/// Blocks of one leaf page whose columns are read before the query consumes them.
+const BLOCK_READ_AHEAD: usize = 4;
+/// Bounds the tasks and decoded blocks that all queries of the process hold ahead of consumption.
+/// A read that gets no permit waits until it is needed.
+pub(crate) static READ_AHEAD_PERMITS: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(common_stat::get_total_cpu_cores().clamp(1, 64) * 4));
 const SERIES_PROJECTION_CHUNKS: usize = 64;
 const SERIES_PROJECTION_BYTES: u64 = 512 * 1024;
 
@@ -1387,8 +1442,8 @@ async fn prefetch_projection(
     let (payloads, read_count, fetched) = match area.cached_ranges(&ranges, None).await? {
         Some((payloads, stats)) => (
             payloads,
-            u64::from(stats.loaded_bytes > 0),
-            stats.loaded_bytes,
+            u64::from(stats.loaded_bytes() > 0),
+            stats.loaded_bytes(),
         ),
         None => {
             let payloads = area.reader.fetch(ranges).await.context(OpenDalSnafu)?;
@@ -1655,7 +1710,163 @@ impl ProjectedBlock {
     }
 }
 
+/// One bulk series row without its labels: enough to decide whether to write it.
+pub(crate) struct BulkSeriesRow {
+    /// Logical table of the block.
+    pub(crate) table_id: u32,
+    /// Series identity inside the block's table.
+    pub(crate) tsid: u64,
+    /// Stored lower bound of the series.
+    pub(crate) min: Timestamp,
+    /// Stored upper bound of the series.
+    pub(crate) max: Timestamp,
+}
+
 impl super::writer::EncodedSeries {
+    /// Decodes one block's identities, counts and bounds, leaving labels compressed.
+    pub(crate) fn block_rows(&self, index: usize) -> Result<Vec<BulkSeriesRow>> {
+        let (block, chunks) = self
+            .blocks
+            .get(index)
+            .ok_or_else(|| invalid("missing bulk series block"))?;
+        let rows = block.rows as usize;
+        let mut tsids = None;
+        let mut mins = None;
+        let mut maxs = None;
+        for (column, bytes) in block.columns.iter().zip(chunks) {
+            if column.ordinal.is_some() {
+                continue;
+            }
+            let slot = match column.name.as_ref() {
+                TSID_COLUMN => &mut tsids,
+                MIN_TS_COLUMN => &mut mins,
+                MAX_TS_COLUMN => &mut maxs,
+                _ => continue,
+            };
+            let Decoded::Integers(values) =
+                decode_column_bytes(column, rows, block.first, block.last, bytes)?
+            else {
+                return Err(invalid("invalid bulk series column"));
+            };
+            *slot = Some(values);
+        }
+        let (Some(tsids), Some(mins), Some(maxs)) = (tsids, mins, maxs) else {
+            return Err(invalid("incomplete bulk series block"));
+        };
+        let unit = self.bounds.unit;
+        let mut out = Vec::with_capacity(rows);
+        for row in 0..rows {
+            out.push(BulkSeriesRow {
+                table_id: block.table_id,
+                tsid: tsids[row],
+                min: Timestamp::new(self.bounds.value(mins[row] as i64), unit),
+                max: Timestamp::new(self.bounds.value(maxs[row] as i64), unit),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Decodes one block with its counts, per-series bounds and label dictionaries.
+    ///
+    /// A row-level rewrite needs all four together: the labels to rebuild the sparse key, the
+    /// counts and bounds to write the row it replaces, and the identities to order it.
+    pub(crate) fn block(&self, index: usize) -> Result<MergeBlock> {
+        let (block, chunks) = self
+            .blocks
+            .get(index)
+            .ok_or_else(|| invalid("missing bulk series block"))?;
+        require(
+            block.columns.len() == chunks.len(),
+            "bulk series column and payload counts differ",
+        )?;
+        let rows = block.rows as usize;
+        let mut tsids = None;
+        let mut counts = None;
+        let mut mins = None;
+        let mut maxs = None;
+        let mut tags = Vec::new();
+        for (column, bytes) in block.columns.iter().zip(chunks) {
+            let name = column.name.as_ref();
+            let integer = matches!(
+                name,
+                TSID_COLUMN | ROW_COUNT_COLUMN | MIN_TS_COLUMN | MAX_TS_COLUMN
+            );
+            if !integer && column.ordinal.is_none() {
+                continue;
+            }
+            match decode_column_bytes(column, rows, block.first, block.last, bytes)? {
+                Decoded::Integers(values) => {
+                    require(
+                        values.len() == rows,
+                        "bulk series integer column length mismatch",
+                    )?;
+                    let slot = match name {
+                        TSID_COLUMN => &mut tsids,
+                        ROW_COUNT_COLUMN => &mut counts,
+                        MIN_TS_COLUMN => &mut mins,
+                        MAX_TS_COLUMN => &mut maxs,
+                        _ => return Err(invalid("unexpected bulk series integer column")),
+                    };
+                    *slot = Some(values);
+                }
+                Decoded::Strings(dict) => {
+                    require(
+                        dict.codes.len() == rows,
+                        "bulk series tag column length mismatch",
+                    )?;
+                    let ordinal = column
+                        .ordinal
+                        .ok_or_else(|| invalid("missing bulk tag ordinal"))?;
+                    let (column_id, name) = &self.tags[ordinal as usize];
+                    tags.push((
+                        Tag {
+                            column_id: *column_id,
+                            name: name.clone(),
+                        },
+                        dict,
+                    ));
+                }
+                _ => return Err(invalid("invalid bulk series column")),
+            }
+        }
+        let (Some(tsids), Some(counts), Some(mins), Some(maxs)) = (tsids, counts, mins, maxs)
+        else {
+            return Err(invalid("incomplete bulk series block"));
+        };
+        let unit = self.bounds.unit;
+        // The columns hold the bit patterns of `i64` timestamps, so they are compared as signed
+        // values: an unsigned minimum over negative timestamps would invert the range.
+        let file_range = (
+            Timestamp::new(
+                self.bounds.value(
+                    mins.iter()
+                        .map(|value| *value as i64)
+                        .min()
+                        .ok_or_else(|| invalid("empty bulk series block"))?,
+                ),
+                unit,
+            ),
+            Timestamp::new(
+                self.bounds.value(
+                    maxs.iter()
+                        .map(|value| *value as i64)
+                        .max()
+                        .unwrap_or_default(),
+                ),
+                unit,
+            ),
+        );
+        tags.sort_unstable_by(|a, b| a.0.name.cmp(&b.0.name));
+        Ok(MergeBlock {
+            table_id: block.table_id,
+            tsids,
+            counts,
+            tags,
+            bounds: Some((self.bounds, mins, maxs)),
+            file_range,
+        })
+    }
+
     /// Decode the same compressed columns as an SST, without object-store I/O.
     pub(crate) fn read_memory(
         &self,
@@ -1787,17 +1998,6 @@ impl super::writer::EncodedSeries {
             .tsids
             .binary_search(&id.tsid)
             .map_err(|_| invalid("missing bulk TSID"))?;
-        let codec = SparsePrimaryKeyCodec::schemaless();
-        let mut key = Vec::new();
-        codec
-            .encode_internal(id.table_id, id.tsid, &mut key)
-            .map_err(|e| invalid(e.to_string()))?;
-        codec
-            .encode_to_vec(
-                decoded.labels(row).map(|(id, v)| (id, ValueRef::String(v))),
-                &mut key,
-            )
-            .map_err(|e| invalid(e.to_string()))?;
-        Ok(key)
+        decoded.sparse_key(row)
     }
 }

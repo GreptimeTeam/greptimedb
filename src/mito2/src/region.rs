@@ -3538,24 +3538,32 @@ mod tests {
         assert!(region.is_staging());
     }
 
+    #[rstest::rstest]
+    #[case::normal_then_staged(LeaderState::NORMAL, LeaderState::EDITING_IN_STAGING)]
+    #[case::staged_then_normal(LeaderState::STAGING, LeaderState::EDITING)]
     #[tokio::test]
-    async fn test_edit_cannot_publish_or_restore_another_mode() {
+    async fn test_edit_cannot_publish_or_restore_another_mode(
+        #[case] source: LeaderState,
+        #[case] current: LeaderState,
+    ) {
         let env = SchedulerEnv::new().await;
         let region = build_test_region(&env).await;
         let ctx = &region.manifest_ctx;
-        let ordinary = region.leadership().begin_edit().unwrap();
-        let staged = RegionState::Leader(LeaderState::EDITING_IN_STAGING);
-        ctx.leadership.store_state_for_test(staged);
+        ctx.leadership
+            .store_state_for_test(RegionState::Leader(source));
+        let stale = region.leadership().begin_edit().unwrap();
+        let current = RegionState::Leader(current);
+        ctx.leadership.store_state_for_test(current);
         let actions =
             RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit::default()));
         let version = ctx.manifest_version().await;
         let err = ctx
-            .update_manifest_for_edit(ordinary, actions)
+            .update_manifest_for_edit(stale, actions)
             .await
             .unwrap_err();
         assert!(matches!(err, Error::UpdateManifest { .. }));
-        region.leadership().finish_operation(ordinary);
-        assert_eq!(staged, region.state());
+        region.leadership().finish_operation(stale);
+        assert_eq!(current, region.state());
         assert_eq!(version, ctx.manifest_version().await);
         assert!(ctx.staging_manifest().await.is_none());
     }

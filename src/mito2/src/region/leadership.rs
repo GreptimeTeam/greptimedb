@@ -268,7 +268,9 @@ impl RegionLeadership {
 
     /// Restores the source mode only if this operation still owns the state.
     pub(crate) fn finish_operation(&self, expected: LeaderState) {
-        if let Some(next) = expected.resume() {
+        let next = expected.resume();
+        debug_assert!(next.is_some(), "cannot finish {expected:?}");
+        if let Some(next) = next {
             let _ = self
                 .state
                 .compare_exchange(RegionState::Leader(expected), RegionState::Leader(next));
