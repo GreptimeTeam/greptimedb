@@ -589,19 +589,19 @@ GROUP BY b.b_key;
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_FilterExec: p_key@0 IS NOT NULL AND p_key@0 = 10 REDACTED
-|_|_|_CooperativeExec REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_SeqScan
 |_|_|_|
 | 1_| 1_|_FilterExec: p_key@0 IS NOT NULL AND p_key@0 = 10 REDACTED
-|_|_|_CooperativeExec REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_SeqScan
 |_|_|_|
 | 1_| 0_|_FilterExec: b_key@0 IS NOT NULL AND b_key@0 = 10 REDACTED
-|_|_|_CooperativeExec REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_SeqScan
 |_|_|_|
 | 1_| 1_|_FilterExec: b_key@0 IS NOT NULL AND b_key@0 = 10 REDACTED
-|_|_|_CooperativeExec REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_SeqScan
 |_|_|_|
 |_|_| Total rows: 1_|
@@ -696,6 +696,7 @@ GROUP BY b.b_key;
 |_|_|_REDACTED
 |_|_|_DataSourceExec: partitions=1, partition_sizes=[1] REDACTED
 |_|_|_FilterExec: p_key@0 IS NOT NULL AND p_key@0 = 10 REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_SeqScan
 |_|_|_|
 | 1_| 1_|_AggregateExec: mode=FinalPartitioned, gby=[b_key@0 as b_key], aggr=[__avg_state(dist_join_probe.p_val + b_val) as __avg_state(p.p_val + b.b_val)], ordering_mode=Sorted REDACTED
@@ -704,14 +705,15 @@ GROUP BY b.b_key;
 |_|_|_REDACTED
 |_|_|_DataSourceExec: partitions=1, partition_sizes=[1] REDACTED
 |_|_|_FilterExec: p_key@0 IS NOT NULL AND p_key@0 = 10 REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_SeqScan
 |_|_|_|
 | 1_| 0_|_FilterExec: b_key@0 IS NOT NULL AND b_key@0 = 10 REDACTED
-|_|_|_CooperativeExec REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_SeqScan
 |_|_|_|
 | 1_| 1_|_FilterExec: b_key@0 IS NOT NULL AND b_key@0 = 10 REDACTED
-|_|_|_CooperativeExec REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_SeqScan
 |_|_|_|
 |_|_| Total rows: 1_|
@@ -781,21 +783,21 @@ GROUP BY b.b_key;
 | 1_| 0_|_HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(b_key@0, p_key@0)], filter=p_val@1 + b_val@0 > 105, projection=[p_key@2, p_val@3, ts@4, b_key@0, b_val@1] REDACTED
 |_|_|_DataSourceExec: partitions=1, partition_sizes=[1] REDACTED
 |_|_|_FilterExec: p_key@0 IS NOT NULL AND p_key@0 = 10 REDACTED
-|_|_|_CooperativeExec REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_SeqScan
 |_|_|_|
 | 1_| 1_|_HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(b_key@0, p_key@0)], filter=p_val@1 + b_val@0 > 105, projection=[p_key@2, p_val@3, ts@4, b_key@0, b_val@1] REDACTED
 |_|_|_DataSourceExec: partitions=1, partition_sizes=[1] REDACTED
 |_|_|_FilterExec: p_key@0 IS NOT NULL AND p_key@0 = 10 REDACTED
-|_|_|_CooperativeExec REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_SeqScan
 |_|_|_|
 | 1_| 0_|_FilterExec: b_key@0 IS NOT NULL AND b_key@0 = 10 REDACTED
-|_|_|_CooperativeExec REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_SeqScan
 |_|_|_|
 | 1_| 1_|_FilterExec: b_key@0 IS NOT NULL AND b_key@0 = 10 REDACTED
-|_|_|_CooperativeExec REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_SeqScan
 |_|_|_|
 |_|_| Total rows: 1_|
