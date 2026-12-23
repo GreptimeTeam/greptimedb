@@ -33,31 +33,6 @@ pub trait DedupMetricsReport: Send + Sync {
     fn report(&self, metrics: &mut DedupMetrics);
 }
 
-/// Strategy to remove duplicate rows from sorted batches.
-pub trait DedupStrategy: Send {
-    /// Pushes a batch to the dedup strategy.
-    /// Returns the deduplicated batch.
-    fn push_batch(&mut self, batch: Batch, metrics: &mut DedupMetrics) -> Result<Option<Batch>>;
-
-    /// Finishes the deduplication and resets the strategy.
-    ///
-    /// Users must ensure that `push_batch` is called for all batches before
-    /// calling this method.
-    fn finish(&mut self, metrics: &mut DedupMetrics) -> Result<Option<Batch>>;
-}
-
-/// Removes deleted rows from the batch and updates metrics.
-fn filter_deleted_from_batch(batch: &mut Batch, metrics: &mut DedupMetrics) -> Result<()> {
-    let num_rows = batch.num_rows();
-    batch.filter_deleted()?;
-    let num_rows_after_filter = batch.num_rows();
-    let num_deleted = num_rows - num_rows_after_filter;
-    metrics.num_deleted_rows += num_deleted;
-    metrics.num_unselected_rows += num_deleted;
-
-    Ok(())
-}
-
 /// Metrics for deduplication.
 #[derive(Default)]
 pub struct DedupMetrics {
@@ -135,8 +110,6 @@ impl DedupMetrics {
 /// Finally we should call `merge_last_non_null()` to merge the last non-null fields and
 /// return the merged batch.
 struct LastFieldsBuilder {
-    /// Filter deleted rows.
-    filter_deleted: bool,
     /// Fields builders, lazy initialized.
     builders: Vec<Box<dyn MutableVector>>,
     /// Last fields to merge, lazy initialized.
@@ -152,10 +125,8 @@ struct LastFieldsBuilder {
 }
 
 impl LastFieldsBuilder {
-    /// Returns a new builder with the given `filter_deleted` flag.
-    fn new(filter_deleted: bool) -> Self {
+    fn new() -> Self {
         Self {
-            filter_deleted,
             builders: Vec::new(),
             last_fields: Vec::new(),
             contains_null: false,
@@ -221,16 +192,6 @@ impl LastFieldsBuilder {
             return;
         }
 
-        // Both `maybe_init()` and `push_first_row()` can update the builder. If the delete
-        // op is not in the latest row, then we can't set the deletion flag in the `maybe_init()`.
-        // We must check the batch and update the deletion flag here to prevent
-        // the builder from merging non-null fields in rows that insert before the deleted row.
-        self.contains_deletion = batch.op_types().get_data(0).unwrap() == OpType::Delete as u8;
-        if self.contains_deletion {
-            // Deletes this row.
-            return;
-        }
-
         let fields = batch.fields();
         for (idx, value) in self.last_fields.iter_mut().enumerate() {
             if value.is_null() && !fields[idx].data.is_null(0) {
@@ -245,14 +206,10 @@ impl LastFieldsBuilder {
     /// Merges last non-null fields, builds a new batch and resets the builder.
     /// It may overwrites the last row of the `buffer`. The `buffer` is the batch
     /// that initialized the builder.
-    fn merge_last_non_null(
-        &mut self,
-        buffer: Batch,
-        metrics: &mut DedupMetrics,
-    ) -> Result<Option<Batch>> {
+    fn merge_last_non_null(&mut self, buffer: Batch) -> Result<Option<Batch>> {
         debug_assert!(self.initialized);
 
-        let mut output = if self.last_fields.is_empty() {
+        let output = if self.last_fields.is_empty() {
             // No need to overwrite the last row.
             buffer
         } else {
@@ -286,10 +243,6 @@ impl LastFieldsBuilder {
         // Resets itself. `self.builders` is already reset in `to_vector()`.
         self.clear();
 
-        if self.filter_deleted {
-            filter_deleted_from_batch(&mut output, metrics)?;
-        }
-
         if output.is_empty() {
             Ok(None)
         } else {
@@ -320,16 +273,14 @@ pub(crate) struct LastNonNull {
 }
 
 impl LastNonNull {
-    /// Creates a new strategy with the given `filter_deleted` flag.
-    pub(crate) fn new(filter_deleted: bool) -> Self {
+    fn new() -> Self {
         Self {
             buffer: None,
-            last_fields: LastFieldsBuilder::new(filter_deleted),
+            last_fields: LastFieldsBuilder::new(),
         }
     }
-}
 
-impl DedupStrategy for LastNonNull {
+    /// Pushes a batch and returns the deduplicated batch that is ready.
     fn push_batch(&mut self, batch: Batch, metrics: &mut DedupMetrics) -> Result<Option<Batch>> {
         let start = Instant::now();
 
@@ -349,7 +300,7 @@ impl DedupStrategy for LastNonNull {
         if buffer.primary_key() != batch.primary_key() {
             // Next key is different.
             let buffer = std::mem::replace(buffer, batch);
-            let merged = self.last_fields.merge_last_non_null(buffer, metrics)?;
+            let merged = self.last_fields.merge_last_non_null(buffer)?;
             metrics.dedup_cost += start.elapsed();
             return Ok(merged);
         }
@@ -357,21 +308,20 @@ impl DedupStrategy for LastNonNull {
         if buffer.last_timestamp() != batch.first_timestamp() {
             // The next batch has a different timestamp.
             let buffer = std::mem::replace(buffer, batch);
-            let merged = self.last_fields.merge_last_non_null(buffer, metrics)?;
+            let merged = self.last_fields.merge_last_non_null(buffer)?;
             metrics.dedup_cost += start.elapsed();
             return Ok(merged);
         }
 
         // The next batch has the same key and timestamp.
 
-        if !self.last_fields.filter_deleted
-            && !self.last_fields.contains_deletion
+        if !self.last_fields.contains_deletion
             && batch.op_types().get_data(0).unwrap() == OpType::Delete as u8
         {
             // Keeps the delete as a barrier, so readers don't fill null fields of the
             // merged row from rows it deleted.
             let buffer = std::mem::replace(buffer, batch);
-            let merged = self.last_fields.merge_last_non_null(buffer, metrics)?;
+            let merged = self.last_fields.merge_last_non_null(buffer)?;
             metrics.dedup_cost += start.elapsed();
             return Ok(merged);
         }
@@ -391,13 +341,14 @@ impl DedupStrategy for LastNonNull {
         // Moves the remaining rows to the buffer.
         let batch = batch.slice(1, batch.num_rows() - 1);
         let buffer = std::mem::replace(buffer, batch);
-        let merged = self.last_fields.merge_last_non_null(buffer, metrics)?;
+        let merged = self.last_fields.merge_last_non_null(buffer)?;
 
         metrics.dedup_cost += start.elapsed();
 
         Ok(merged)
     }
 
+    /// Flushes the buffered batch. Callers must push all batches before.
     fn finish(&mut self, metrics: &mut DedupMetrics) -> Result<Option<Batch>> {
         let start = Instant::now();
 
@@ -408,7 +359,7 @@ impl DedupStrategy for LastNonNull {
         // Initializes last fields with the first buffer.
         self.last_fields.maybe_init(&buffer);
 
-        let merged = self.last_fields.merge_last_non_null(buffer, metrics)?;
+        let merged = self.last_fields.merge_last_non_null(buffer)?;
 
         metrics.dedup_cost += start.elapsed();
 
@@ -439,8 +390,7 @@ impl<I> LastNonNullIter<I> {
     pub(crate) fn new(iter: I) -> Self {
         Self {
             iter: Some(iter),
-            // We only use the iter in memtables. Memtables never filter deleted.
-            strategy: LastNonNull::new(false),
+            strategy: LastNonNull::new(),
             metrics: DedupMetrics::default(),
             current_batch: None,
             current_index: 0,
@@ -550,147 +500,6 @@ mod tests {
             )
             .unwrap();
         builder.build().unwrap()
-    }
-
-    fn check_dedup_strategy(input: &[Batch], strategy: &mut dyn DedupStrategy, expect: &[Batch]) {
-        let mut actual = Vec::new();
-        let mut metrics = DedupMetrics::default();
-        for batch in input {
-            if let Some(out) = strategy.push_batch(batch.clone(), &mut metrics).unwrap() {
-                actual.push(out);
-            }
-        }
-        if let Some(out) = strategy.finish(&mut metrics).unwrap() {
-            actual.push(out);
-        }
-
-        assert_eq!(expect, actual);
-    }
-
-    #[test]
-    fn test_last_non_null_strategy_delete_last() {
-        let input = [
-            new_batch_multi_fields(b"k1", &[1], &[6], &[OpType::Put], &[(Some(11), None)]),
-            new_batch_multi_fields(
-                b"k1",
-                &[1, 2],
-                &[1, 7],
-                &[OpType::Put, OpType::Put],
-                &[(Some(1), None), (Some(22), Some(222))],
-            ),
-            new_batch_multi_fields(b"k1", &[2], &[4], &[OpType::Put], &[(Some(12), None)]),
-            new_batch_multi_fields(
-                b"k2",
-                &[2, 3],
-                &[2, 5],
-                &[OpType::Put, OpType::Delete],
-                &[(None, None), (Some(13), None)],
-            ),
-            new_batch_multi_fields(b"k2", &[3], &[3], &[OpType::Put], &[(None, Some(3))]),
-        ];
-
-        let mut strategy = LastNonNull::new(true);
-        check_dedup_strategy(
-            &input,
-            &mut strategy,
-            &[
-                new_batch_multi_fields(b"k1", &[1], &[6], &[OpType::Put], &[(Some(11), None)]),
-                new_batch_multi_fields(b"k1", &[2], &[7], &[OpType::Put], &[(Some(22), Some(222))]),
-                new_batch_multi_fields(b"k2", &[2], &[2], &[OpType::Put], &[(None, None)]),
-            ],
-        );
-    }
-
-    #[test]
-    fn test_last_non_null_strategy_delete_one() {
-        let input = [
-            new_batch_multi_fields(b"k1", &[1], &[1], &[OpType::Delete], &[(None, None)]),
-            new_batch_multi_fields(b"k2", &[1], &[6], &[OpType::Put], &[(Some(11), None)]),
-        ];
-
-        let mut strategy = LastNonNull::new(true);
-        check_dedup_strategy(
-            &input,
-            &mut strategy,
-            &[new_batch_multi_fields(
-                b"k2",
-                &[1],
-                &[6],
-                &[OpType::Put],
-                &[(Some(11), None)],
-            )],
-        );
-    }
-
-    #[test]
-    fn test_last_non_null_strategy_delete_all() {
-        let input = [
-            new_batch_multi_fields(b"k1", &[1], &[1], &[OpType::Delete], &[(None, None)]),
-            new_batch_multi_fields(b"k2", &[1], &[6], &[OpType::Delete], &[(Some(11), None)]),
-        ];
-
-        let mut strategy = LastNonNull::new(true);
-        check_dedup_strategy(&input, &mut strategy, &[]);
-    }
-
-    #[test]
-    fn test_last_non_null_strategy_same_batch() {
-        let input = [
-            new_batch_multi_fields(b"k1", &[1], &[6], &[OpType::Put], &[(Some(11), None)]),
-            new_batch_multi_fields(
-                b"k1",
-                &[1, 2],
-                &[1, 7],
-                &[OpType::Put, OpType::Put],
-                &[(Some(1), None), (Some(22), Some(222))],
-            ),
-            new_batch_multi_fields(b"k1", &[2], &[4], &[OpType::Put], &[(Some(12), None)]),
-            new_batch_multi_fields(
-                b"k1",
-                &[2, 3],
-                &[2, 5],
-                &[OpType::Put, OpType::Put],
-                &[(None, None), (Some(13), None)],
-            ),
-            new_batch_multi_fields(b"k1", &[3], &[3], &[OpType::Put], &[(None, Some(3))]),
-        ];
-
-        let mut strategy = LastNonNull::new(true);
-        check_dedup_strategy(
-            &input,
-            &mut strategy,
-            &[
-                new_batch_multi_fields(b"k1", &[1], &[6], &[OpType::Put], &[(Some(11), None)]),
-                new_batch_multi_fields(b"k1", &[2], &[7], &[OpType::Put], &[(Some(22), Some(222))]),
-                new_batch_multi_fields(b"k1", &[3], &[5], &[OpType::Put], &[(Some(13), Some(3))]),
-            ],
-        );
-    }
-
-    #[test]
-    fn test_last_non_null_strategy_delete_middle() {
-        let input = [
-            new_batch_multi_fields(b"k1", &[1], &[7], &[OpType::Put], &[(Some(11), None)]),
-            new_batch_multi_fields(b"k1", &[1], &[4], &[OpType::Delete], &[(None, None)]),
-            new_batch_multi_fields(b"k1", &[1], &[1], &[OpType::Put], &[(Some(12), Some(1))]),
-            new_batch_multi_fields(b"k1", &[2], &[8], &[OpType::Put], &[(Some(21), None)]),
-            new_batch_multi_fields(b"k1", &[2], &[5], &[OpType::Delete], &[(None, None)]),
-            new_batch_multi_fields(b"k1", &[2], &[2], &[OpType::Put], &[(Some(22), Some(2))]),
-            new_batch_multi_fields(b"k1", &[3], &[9], &[OpType::Put], &[(Some(31), None)]),
-            new_batch_multi_fields(b"k1", &[3], &[6], &[OpType::Delete], &[(None, None)]),
-            new_batch_multi_fields(b"k1", &[3], &[3], &[OpType::Put], &[(Some(32), Some(3))]),
-        ];
-
-        let mut strategy = LastNonNull::new(true);
-        check_dedup_strategy(
-            &input,
-            &mut strategy,
-            &[
-                new_batch_multi_fields(b"k1", &[1], &[7], &[OpType::Put], &[(Some(11), None)]),
-                new_batch_multi_fields(b"k1", &[2], &[8], &[OpType::Put], &[(Some(21), None)]),
-                new_batch_multi_fields(b"k1", &[3], &[9], &[OpType::Put], &[(Some(31), None)]),
-            ],
-        );
     }
 
     #[test]
