@@ -74,6 +74,7 @@ use datafusion::execution::context::TaskContext;
 use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation, UnboundedMemoryPool};
 use datafusion::logical_expr::{Expr, LogicalPlan, UserDefinedLogicalNodeCore};
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{
@@ -2428,8 +2429,11 @@ fn broadcast_preserves_partition_identity(
         && preserves_partition_identity(vector, labels)
 }
 
-/// The key-bound tags a raw scan child exposes through any routing or cooperative wrapper.
-fn scan_binding_tags(plan: &dyn ExecutionPlan) -> Option<&[BoundTag]> {
+/// Routing and coalescing preserve label bindings, not necessarily partition identity or order.
+pub(super) fn scan_binding_tags(plan: &dyn ExecutionPlan) -> Option<&[BoundTag]> {
+    if let Some(coalesced) = plan.downcast_ref::<CoalescePartitionsExec>() {
+        return scan_binding_tags(coalesced.input().as_ref());
+    }
     if let Some(router) = plan.downcast_ref::<SeriesRepartitionExec>() {
         return router
             .children()

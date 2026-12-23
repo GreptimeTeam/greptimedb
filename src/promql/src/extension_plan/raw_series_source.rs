@@ -63,6 +63,7 @@ use prost::Message;
 use store_api::region_engine::{RawLabelSource, RawSeriesStream};
 use table::table::scan::SeriesScanExec;
 
+use crate::extension_plan::fused_series::scan_binding_tags;
 use crate::extension_plan::series_execution::{
     HandedSeriesChunk, SendableSeriesStream, SeriesChunk, SeriesExecutionPlan,
 };
@@ -215,15 +216,13 @@ impl RawSeriesSource {
 
     /// The physical node over `series_scan`, the region's raw-series leaf for this binding.
     ///
-    /// A key-bound `series_scan` must bind these tags in order, excluding the virtual `__name__`;
-    /// a `CooperativeExec` around the scan does not hide its binding.
+    /// A key-bound `series_scan` must bind these tags in order, excluding the virtual `__name__`,
+    /// even when wrapped for routing, coalescing or cooperative execution.
     pub fn to_per_series_execution_plan(
         &self,
         series_scan: Arc<dyn ExecutionPlan>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        if let Some(scan) = self::series_scan(series_scan.as_ref()) {
-            check_scan_binding(scan, &self.tags)?;
-        }
+        check_scan_binding(series_scan.as_ref(), &self.tags)?;
         Ok(Arc::new(RawSeriesSourceExec::try_new_with_provenance(
             series_scan,
             Arc::clone(&self.metric_name),
@@ -410,8 +409,8 @@ pub(super) fn series_scan(plan: &dyn ExecutionPlan) -> Option<&SeriesScanExec> {
 ///
 /// `__name__` is the metric name rather than a column of the region, so it is not one of the
 /// logical tags a scan binds. A binding other than `PrimaryKey` declares no tag list to compare.
-fn check_scan_binding(scan: &SeriesScanExec, tags: &[String]) -> DataFusionResult<()> {
-    let RawLabelSource::PrimaryKey { logical_tags, .. } = scan.scan_binding() else {
+fn check_scan_binding(plan: &dyn ExecutionPlan, tags: &[String]) -> DataFusionResult<()> {
+    let Some(logical_tags) = scan_binding_tags(plan) else {
         return Ok(());
     };
     check_tag_names(
@@ -431,18 +430,10 @@ fn check_replaced_scan_binding(
     existing: &dyn ExecutionPlan,
     replacement: &dyn ExecutionPlan,
 ) -> DataFusionResult<()> {
-    let Some(scan) = series_scan(replacement) else {
+    let Some(logical_tags) = scan_binding_tags(replacement) else {
         return Ok(());
     };
-    let RawLabelSource::PrimaryKey { logical_tags, .. } = scan.scan_binding() else {
-        return Ok(());
-    };
-    let Some(existing_tags) =
-        series_scan(existing).and_then(|existing| match existing.scan_binding() {
-            RawLabelSource::PrimaryKey { logical_tags, .. } => Some(logical_tags.as_ref()),
-            RawLabelSource::Explicit => None,
-        })
-    else {
+    let Some(existing_tags) = scan_binding_tags(existing) else {
         return Err(DataFusionError::Plan(format!(
             "RawSeriesSourceExec cannot check replacement scan binding tags [{}] against a child that is not a key-bound scan",
             logical_tags
