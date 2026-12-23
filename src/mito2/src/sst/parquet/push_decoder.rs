@@ -462,10 +462,14 @@ impl ParquetRangeReader<'_> {
                     .with_label_values(&["cache_miss_read"])
                     .start_timer();
                 let start = self.remote.as_ref().map(|_| Instant::now());
-                let data =
-                    fetch_byte_ranges(&fetcher.file_path, fetcher.object_store.clone(), &missing)
-                        .await
-                        .context(OpenDalSnafu)?;
+                let data = byte_range::fetch(
+                    &fetcher.object_store,
+                    &fetcher.file_path,
+                    &missing,
+                    byte_range::MERGE_GAP,
+                )
+                .await
+                .context(OpenDalSnafu)?;
                 if let (Some(metrics), Some(start)) = (&self.remote, start) {
                     // Report the merged fetch size, like an uncached read does.
                     let merged = compute_total_range_size(&missing).1;
