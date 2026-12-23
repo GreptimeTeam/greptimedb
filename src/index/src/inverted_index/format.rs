@@ -33,6 +33,11 @@
 //! - `bitmapᵢ`: Bitset indicating the presence of tag values within a row group.
 //! - `fst`: Finite State Transducer providing an ordered map of bytes, representing the tag values.
 //!
+//! In a V2 blob, a large dictionary starts with a directory FST followed
+//! by contiguous FST blocks. The footer points to the directory.
+//! Each block retains the original column-relative posting offsets.
+//! Smaller dictionaries retain the single FST layout.
+//!
 //! ## Footer Details
 //!
 //! The footer encapsulates the metadata for inversion mappings:
@@ -49,6 +54,10 @@
 //!
 //! [`InvertedIndexMetas`]: https://github.com/GreptimeTeam/greptime-proto/blob/2aaee38de81047537dfa42af9df63bcfb866e06c/proto/greptime/v1/index/inverted_index.proto#L32-L64
 //! [RFC]: https://github.com/GreptimeTeam/greptimedb/blob/main/docs/rfcs/2023-11-03-inverted-index.md
+
+// Values are exclusive u64 end offsets from the first block. Keys are
+// inclusive upper bounds. Ordinary maps have type zero.
+pub(crate) const FST_DIRECTORY: u64 = u64::from_le_bytes(*b"GTBLOCK2");
 
 pub mod reader;
 pub mod writer;

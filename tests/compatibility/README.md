@@ -293,8 +293,9 @@ to `.github/scripts/run-compat.py`; the workflow YAML should stay as a thin
 wrapper around artifact download/extraction and this script.
 
 `downgrade_to_versions` optionally lists releases that CI restarts after the
-PR-built cluster. Those runs select only the `downgrade_compatibility` case in
-both distributed and standalone topologies. The oldest supported target is
+PR-built cluster. Both topologies run `downgrade_compatibility` with default
+settings. Distributed runs also enable partitioned FSTs in a separate datanode
+profile for `partitioned_fst_downgrade`. The oldest supported target is
 v1.2.0: SSTs written since #10528 can have inverted index segments that cross
 row group boundaries, and older readers return fewer rows for indexed queries
 on them without an error.

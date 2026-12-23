@@ -46,7 +46,7 @@ use crate::sst::index::fulltext_index::{
     INDEX_BLOB_TYPE_NATIVE as FULLTEXT_NATIVE_BLOB_TYPE,
     INDEX_BLOB_TYPE_TANTIVY as FULLTEXT_TANTIVY_BLOB_TYPE,
 };
-use crate::sst::index::inverted_index::INDEX_BLOB_TYPE as INVERTED_BLOB_TYPE;
+use crate::sst::index::inverted_index::{INDEX_BLOB_TYPE as INVERTED_BLOB_TYPE, inverted_blob};
 use crate::sst::index::puffin_manager::{SstPuffinManager, SstPuffinReader};
 
 const TARGET_TYPE_UNKNOWN: &str = "unknown";
@@ -175,6 +175,7 @@ pub(crate) async fn collect_index_entries_from_puffin(
                 );
                 entries.push(entry);
             }
+            // V2 files also carry a V1 entry. Enumerate the logical index only once.
             Some(BlobIndexTypeTargetKey::Inverted) => {
                 let mut inverted_entries = collect_inverted_entries(
                     &reader,
@@ -199,7 +200,7 @@ async fn collect_inverted_entries(
     context: &IndexEntryContext<'_>,
 ) -> Vec<PuffinIndexMetaEntry> {
     // Read the inverted index blob and surface its per-column metadata entries.
-    let guard = match reader.blob(INVERTED_BLOB_TYPE).await {
+    let guard = match inverted_blob(reader).await {
         Ok(guard) => guard,
         Err(err) => {
             warn!(

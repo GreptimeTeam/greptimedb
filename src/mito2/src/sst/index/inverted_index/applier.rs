@@ -47,7 +47,7 @@ use crate::error::{
 };
 use crate::metrics::{INDEX_APPLY_ELAPSED, INDEX_APPLY_MEMORY_USAGE};
 use crate::sst::file::RegionIndexId;
-use crate::sst::index::inverted_index::INDEX_BLOB_TYPE;
+use crate::sst::index::inverted_index::inverted_blob;
 use crate::sst::index::puffin_manager::{BlobReader, PuffinManagerFactory, SstPuffinManager};
 use crate::sst::index::{TYPE_INVERTED_INDEX, trigger_index_background_download};
 
@@ -340,8 +340,8 @@ impl InvertedIndexApplier {
             .reader(&file_id)
             .await
             .context(PuffinBuildReaderSnafu)?
-            .with_file_size_hint(file_size_hint)
-            .blob(INDEX_BLOB_TYPE)
+            .with_file_size_hint(file_size_hint);
+        let reader = inverted_blob(&reader)
             .await
             .context(PuffinReadBlobSnafu)?
             .reader()
@@ -376,8 +376,8 @@ impl InvertedIndexApplier {
             .reader(&file_id)
             .await
             .context(PuffinBuildReaderSnafu)?
-            .with_file_size_hint(file_size_hint)
-            .blob(INDEX_BLOB_TYPE)
+            .with_file_size_hint(file_size_hint);
+        let reader = inverted_blob(&reader)
             .await
             .context(PuffinReadBlobSnafu)?
             .reader()

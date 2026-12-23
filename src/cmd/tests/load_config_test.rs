@@ -159,6 +159,7 @@ fn test_standalone_startup_loads_write_cache_and_legacy_keys() {
         write_cache_ttl = "8h"
 
         [region_engine.mito.inverted_index]
+        experimental_partitioned_fst = true
         intermediate_path = "legacy-index"
         write_buffer_size = "8MiB"
         "#,
@@ -179,6 +180,7 @@ fn test_standalone_startup_loads_write_cache_and_legacy_keys() {
     assert!(mito.enable_write_cache);
     assert_eq!(mito.write_cache_size, ReadableSize::gb(20));
     assert_eq!(mito.write_cache_ttl, Some(Duration::from_secs(8 * 3600)));
+    assert!(mito.inverted_index.experimental_partitioned_fst);
     let DatanodeWalConfig::Kafka(kafka) = &opts.component.wal else {
         panic!("expected the Kafka WAL provider");
     };
@@ -202,6 +204,7 @@ fn test_datanode_startup_loads_quoted_source_paths() {
         .unwrap();
     assert_eq!(opts.component.logging.level.as_deref(), Some("warn"));
     let mito = find_mito(&opts.component.region_engine);
+    assert!(!mito.inverted_index.experimental_partitioned_fst);
     assert_eq!(mito.write_cache_size, ReadableSize::gb(20));
     assert_eq!(mito.write_cache_ttl, Some(Duration::from_secs(8 * 3600)));
 }
