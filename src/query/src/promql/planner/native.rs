@@ -943,13 +943,8 @@ impl PromPlanner {
         let DiscoveredScanGroup {
             physical, fields, ..
         } = group;
-        let source_schema = physical.schema.clone();
         let source_table_schema = physical.table.schema_ref();
-        let mut projected_names = std::collections::HashSet::new();
-        for member in members {
-            projected_names.extend(member.projected_names.iter().map(String::as_str));
-        }
-        let mut projection = Vec::with_capacity(projected_names.len() + fields.len());
+        let mut projection = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for field in fields {
             let Some(index) = source_table_schema.column_index_by_name(field.as_str()) else {
@@ -962,13 +957,17 @@ impl PromPlanner {
                 projection.push(index);
             }
         }
-        for index in 0..source_schema.fields().len() {
-            if projected_names.contains(source_schema.field(index).name().as_str())
-                && seen.insert(index)
-            {
-                projection.push(index);
+        let field_count = projection.len();
+        for member in members {
+            for name in &member.projected_names {
+                if let Some(index) = source_table_schema.column_index_by_name(name)
+                    && seen.insert(index)
+                {
+                    projection.push(index);
+                }
             }
         }
+        projection[field_count..].sort_unstable();
         let Some(first_member) = members.first() else {
             return Err(DataFusionError::Internal(
                 "discovered scan group has no member".into(),
