@@ -57,6 +57,7 @@ use promql::native::plan::{
     AggregateKind, AggregateStage, BoundVectorOp, Grouping, NativeExpr, NativeNode, NativeType,
     ParameterizedOp, unifies_its_own_contributions,
 };
+use promql::raw_time::RawTimeUnit;
 use promql::vector_match::{Cardinality, FillValues, MatchingLabels};
 use promql_parser::label::{Labels, METRIC_NAME};
 use promql_parser::parser;
@@ -68,6 +69,7 @@ use table::test_util::{EmptyTable, MemTable as GreptimeMemTable};
 
 use super::*;
 use crate::QueryEngineContext;
+use crate::dist_plan::MergeScanLogicalPlan;
 use crate::options::QueryOptions;
 use crate::parser::QueryLanguageParser;
 use crate::query_engine::DefaultSerializer;
@@ -2583,8 +2585,26 @@ async fn native_metric_discovery_prepares_one_source_per_metric() {
 async fn distinctly_named_value_fields_provider(
     tables: &[(&str, &[&str])],
 ) -> DfTableSourceProvider {
+    let tables = tables
+        .iter()
+        .map(|(name, fields)| {
+            (
+                *name,
+                *fields,
+                ConcreteDataType::timestamp_millisecond_datatype(),
+            )
+        })
+        .collect::<Vec<_>>();
+    value_fields_provider_with_units(&tables).await
+}
+
+/// [`distinctly_named_value_fields_provider`] with the unit each pair of tables stores its time
+/// index in.
+async fn value_fields_provider_with_units(
+    tables: &[(&str, &[&str], ConcreteDataType)],
+) -> DfTableSourceProvider {
     let catalog_list = MemoryCatalogManager::with_default_setup();
-    for (index, (name, fields)) in tables.iter().enumerate() {
+    for (index, (name, fields, time_index)) in tables.iter().enumerate() {
         let physical = format!("{name}_phy");
         let physical_table_id = 512 + index as u32;
         let table_id = 1024 + index as u32;
@@ -2601,12 +2621,7 @@ async fn distinctly_named_value_fields_provider(
                     false,
                 ),
                 ColumnSchema::new("host", ConcreteDataType::string_datatype(), false),
-                ColumnSchema::new(
-                    "timestamp",
-                    ConcreteDataType::timestamp_millisecond_datatype(),
-                    false,
-                )
-                .with_time_index(true),
+                ColumnSchema::new("timestamp", time_index.clone(), false).with_time_index(true),
             ];
             for field in fields.iter() {
                 columns.push(ColumnSchema::new(
@@ -2650,12 +2665,7 @@ async fn distinctly_named_value_fields_provider(
         {
             let mut columns = vec![
                 ColumnSchema::new("host", ConcreteDataType::string_datatype(), false),
-                ColumnSchema::new(
-                    "timestamp",
-                    ConcreteDataType::timestamp_millisecond_datatype(),
-                    false,
-                )
-                .with_time_index(true),
+                ColumnSchema::new("timestamp", time_index.clone(), false).with_time_index(true),
             ];
             for field in fields.iter() {
                 columns.push(ColumnSchema::new(
@@ -2803,7 +2813,7 @@ async fn native_metric_discovery_redeclares_the_value_field_two_tables_name_diff
         .as_any()
         .downcast_ref::<FrameRedeclare>()
         .unwrap_or_else(|| panic!("the second metric has no re-declaration: {display}"));
-    assert_eq!(redeclare.field(), "temperature", "{display}");
+    assert_eq!("temperature", redeclare.field(), "{display}");
     let [LogicalPlan::Extension(source)] = redeclare.inputs().as_slice() else {
         panic!("the re-declaration does not sit on one source: {display}");
     };
@@ -3275,6 +3285,287 @@ async fn native_metric_discovery_reads_no_table_for_a_field_selection_no_field_p
             "`{query}` answered rows over a selection that reads no table: {batches:?}"
         );
     }
+}
+
+/// `plan` counted by merge scan and by frame re-declaration. A re-declaration must be answered by
+/// a merge scan: one shipped inside a merge scan would be a re-declaration a region runs.
+fn merge_scans_and_redeclarations(plan: &LogicalPlan) -> (usize, usize) {
+    fn walk(plan: &LogicalPlan, merges: &mut usize, redeclarations: &mut usize) {
+        if let LogicalPlan::Extension(extension) = plan {
+            if extension.node.as_any().is::<MergeScanLogicalPlan>() {
+                *merges += 1;
+                return;
+            }
+            if extension.node.as_any().is::<FrameRedeclare>() {
+                *redeclarations += 1;
+                // A re-declaration is answered by a merge scan, never carried into one.
+                let inputs = plan.inputs();
+                let [input] = inputs.as_slice() else {
+                    panic!("a re-declaration has one input: {plan:?}");
+                };
+                assert!(
+                    matches!(input, LogicalPlan::Extension(extension)
+                        if extension.node.as_any().is::<MergeScanLogicalPlan>()),
+                    "the re-declaration was shipped to a region: {plan:?}"
+                );
+            }
+        }
+        for input in plan.inputs() {
+            walk(input, merges, redeclarations);
+        }
+    }
+    let (mut merges, mut redeclarations) = (0, 0);
+    walk(plan, &mut merges, &mut redeclarations);
+    (merges, redeclarations)
+}
+
+/// The metrics the merge scans of `plan` read in their own region, through the source itself.
+fn remote_source_metrics(plan: &LogicalPlan) -> Vec<String> {
+    fn collect(plan: &LogicalPlan, out: &mut Vec<String>) {
+        if let LogicalPlan::Extension(extension) = plan
+            && let Some(merge) = extension
+                .node
+                .as_any()
+                .downcast_ref::<MergeScanLogicalPlan>()
+        {
+            let LogicalPlan::Extension(remote) = merge.input() else {
+                panic!("a merge scan reads one plan: {plan:?}");
+            };
+            let source = remote
+                .node
+                .as_any()
+                .downcast_ref::<RawSeriesSource>()
+                .unwrap_or_else(|| panic!("the region reads a source: {plan:?}"));
+            out.push(source.metric_name().to_string());
+            return;
+        }
+        for input in plan.inputs() {
+            collect(input, out);
+        }
+    }
+    let mut sources = Vec::new();
+    collect(plan, &mut sources);
+    sources.sort();
+    sources
+}
+
+/// The two discovered metrics whose tables store their time index in different units: `sensor_a`
+/// in milliseconds and `sensor_b` in microseconds, under the same value field name, so only the
+/// unit differs.
+async fn mixed_time_unit_discovery_plan() -> LogicalPlan {
+    build_native_fused_plan_with_provider(
+        r#"{__name__=~"sensor_a|sensor_b", host="h"}"#,
+        true,
+        value_fields_provider_with_units(&[
+            (
+                "sensor_a",
+                &["value"],
+                ConcreteDataType::timestamp_millisecond_datatype(),
+            ),
+            (
+                "sensor_b",
+                &["value"],
+                ConcreteDataType::timestamp_microsecond_datatype(),
+            ),
+        ])
+        .await,
+    )
+    .await
+}
+
+/// A discovered union hands the node above it one unit, so the planner states the finest one the
+/// discovered tables use and widens the coarser source into it above its own scan.
+#[tokio::test]
+async fn native_metric_discovery_widens_the_coarser_source_to_the_finest_time_unit() {
+    let plan = mixed_time_unit_discovery_plan().await;
+    let display = plan.display_indent().to_string();
+    assert_eq!(None, take_reported_decline(), "{display}");
+    let fused = find_fused_series(&plan).unwrap_or_else(|| panic!("no fused node: {display}"));
+    // The node above the union reads the finest unit, which is what its sources publish.
+    for input in fused.tree().root().inputs() {
+        assert_eq!(RawTimeUnit::Microsecond, input.time_unit, "{display}");
+    }
+
+    let union = discovered_union(&plan).unwrap_or_else(|| panic!("no union in {display}"));
+    assert_eq!(2, union.inputs.len(), "{display}");
+    // The value field keeps its name; only the unit is widened.
+    assert_eq!(
+        vec!["value".to_string()],
+        frame_value_fields(&union.inputs[0]),
+        "{display}"
+    );
+    let LogicalPlan::Extension(extension) = union.inputs[0].as_ref() else {
+        panic!("the millisecond source is not re-declared: {display}");
+    };
+    let redeclare = extension
+        .node
+        .as_any()
+        .downcast_ref::<FrameRedeclare>()
+        .unwrap_or_else(|| panic!("the millisecond source carries no re-declaration: {display}"));
+    assert_eq!(
+        "value",
+        redeclare.field(),
+        "the widening keeps the shared field name: {display}"
+    );
+    assert_eq!(
+        Some((RawTimeUnit::Millisecond, RawTimeUnit::Microsecond)),
+        redeclare.time_unit(),
+        "{display}"
+    );
+    let [LogicalPlan::Extension(source)] = redeclare.inputs().as_slice() else {
+        panic!("the widening does not sit on one source: {display}");
+    };
+    assert!(
+        source.node.as_any().is::<RawSeriesSource>(),
+        "the widening does not sit on the source: {display}"
+    );
+    // The finest source keeps its own ticks: nothing is inserted above it.
+    assert!(
+        matches!(union.inputs[1].as_ref(), LogicalPlan::Extension(extension)
+            if extension.node.as_any().is::<RawSeriesSource>()),
+        "the microsecond source needs no conversion: {display}"
+    );
+    assert!(
+        display.contains("time_unit=millisecond->microsecond"),
+        "{display}"
+    );
+}
+
+/// A source that both names its one field differently and stores a coarser time unit re-declares
+/// and widens in one node above its scan.
+#[tokio::test]
+async fn native_metric_discovery_renames_and_widens_one_field_together() {
+    let plan = build_native_fused_plan_with_provider(
+        r#"{__name__=~"sensor_a|sensor_b", host="h"}"#,
+        true,
+        value_fields_provider_with_units(&[
+            (
+                "sensor_a",
+                &["value"],
+                ConcreteDataType::timestamp_microsecond_datatype(),
+            ),
+            (
+                "sensor_b",
+                &["temperature"],
+                ConcreteDataType::timestamp_millisecond_datatype(),
+            ),
+        ])
+        .await,
+    )
+    .await;
+    let display = plan.display_indent().to_string();
+    assert_eq!(None, take_reported_decline(), "{display}");
+    let fused = find_fused_series(&plan).unwrap_or_else(|| panic!("no fused node: {display}"));
+    for input in fused.tree().root().inputs() {
+        assert_eq!(RawTimeUnit::Microsecond, input.time_unit, "{display}");
+    }
+
+    let union = discovered_union(&plan).unwrap_or_else(|| panic!("no union in {display}"));
+    assert_eq!(2, union.inputs.len(), "{display}");
+    assert_eq!(
+        vec!["value".to_string()],
+        frame_value_fields(&union.inputs[0]),
+        "{display}"
+    );
+    assert_eq!(
+        vec!["value".to_string()],
+        frame_value_fields(&union.inputs[1]),
+        "{display}"
+    );
+    let LogicalPlan::Extension(extension) = union.inputs[1].as_ref() else {
+        panic!("the millisecond source is not re-declared: {display}");
+    };
+    let redeclare = extension
+        .node
+        .as_any()
+        .downcast_ref::<FrameRedeclare>()
+        .unwrap_or_else(|| panic!("the millisecond source carries no re-declaration: {display}"));
+    assert_eq!("value", redeclare.field(), "{display}");
+    assert_eq!(
+        Some((RawTimeUnit::Millisecond, RawTimeUnit::Microsecond)),
+        redeclare.time_unit(),
+        "{display}"
+    );
+    let [LogicalPlan::Extension(source)] = redeclare.inputs().as_slice() else {
+        panic!("the rename and widening do not sit on one source: {display}");
+    };
+    assert!(
+        source.node.as_any().is::<RawSeriesSource>(),
+        "the rename and widening do not sit on the source: {display}"
+    );
+    assert!(display.contains("fields=[value]"), "{display}");
+    assert!(
+        display.contains("time_unit=millisecond->microsecond"),
+        "{display}"
+    );
+}
+
+/// Each source's scan is bounded in the unit its own table stores, before the union reads one.
+#[tokio::test]
+async fn native_metric_discovery_bounds_each_source_in_its_own_unit() {
+    let plan = mixed_time_unit_discovery_plan().await;
+    let display = plan.display_indent().to_string();
+    assert_eq!(None, take_reported_decline(), "{display}");
+    let bounds = table_scans(&plan)
+        .into_iter()
+        .map(|scan| {
+            (
+                scan.table_name.table().to_string(),
+                scan.filters
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" AND "),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    assert_eq!(2, bounds.len(), "{display}");
+    assert!(
+        bounds["sensor_a_phy"].contains(
+            "timestamp > TimestampMillisecond(-1000, None) \
+             AND timestamp <= TimestampMillisecond(100000000, None)",
+        ),
+        "{bounds:?}\n{display}"
+    );
+    assert!(
+        bounds["sensor_b_phy"].contains(
+            "timestamp > TimestampMicrosecond(-1000000, None) \
+             AND timestamp <= TimestampMicrosecond(100000000000, None)",
+        ),
+        "{bounds:?}\n{display}"
+    );
+}
+
+/// The widening stays on the frontend, beside the value-field re-declaration: the distributed
+/// planner ships the source alone to its region, so a region converts no ticks and needs no other
+/// source's unit.
+#[tokio::test]
+async fn native_metric_discovery_keeps_the_time_unit_widening_on_the_frontend() {
+    let plan = mixed_time_unit_discovery_plan().await;
+    let state = build_dist_query_engine_state();
+    let config = state.session_state().config_options().clone();
+    let analyzed = state
+        .session_state()
+        .analyzer()
+        .rules
+        .iter()
+        .find(|rule| rule.name() == "DistPlannerAnalyzer")
+        .expect("the distributed planner is an analyzer rule of this state")
+        .analyze(plan, &config)
+        .unwrap();
+    let display = analyzed.display_indent().to_string();
+
+    let (merges, redeclarations) = merge_scans_and_redeclarations(&analyzed);
+    assert_eq!(2, merges, "one merge scan per discovered metric: {display}");
+    assert_eq!(
+        1, redeclarations,
+        "only the coarser metric is widened: {display}"
+    );
+    assert_eq!(
+        vec!["sensor_a".to_string(), "sensor_b".to_string()],
+        remote_source_metrics(&analyzed),
+        "{display}"
+    );
 }
 
 /// The typed empty input a discovered selector that matched no metric is planned as, executed.
