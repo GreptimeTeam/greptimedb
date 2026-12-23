@@ -31,7 +31,7 @@ use snafu::ensure;
 use store_api::metadata::RegionMetadataRef;
 use store_api::region_engine::{
     MetadataAggrStats, PrepareRequest, QueryScanContext, RegionScanner, RegionScannerRef,
-    ScannerProperties, StatisticsSplit,
+    ScannerProperties, StatisticsSplit, TermSelection,
 };
 
 use crate::error::{PartitionOutOfRangeSnafu, Result};
@@ -39,7 +39,9 @@ use crate::read::pruner::{PartitionPruner, Pruner};
 use crate::read::read_ahead::read_ahead_enabled;
 #[cfg(test)]
 use crate::read::scan_region::ScanInput;
-use crate::read::scan_region::{StatisticsSplitPlan, StreamContext, residual_properties};
+use crate::read::scan_region::{
+    StatisticsSplitPlan, StreamContext, TermSelectionPlan, residual_properties,
+};
 use crate::read::scan_util::{
     PartitionMetrics, PartitionMetricsList, prepare_flat_mem_stream, scan_flat_file_ranges,
     scan_flat_mem_ranges,
@@ -65,6 +67,8 @@ use crate::read::{ScannerMetrics, scan_util};
 pub struct UnorderedScan {
     /// Exact and residual sources prepared for a term COUNT, if any.
     statistics_split: Option<StatisticsSplitPlan>,
+    /// Proven and residual inputs prepared for a term row selection, if any.
+    term_selection: Option<Box<TermSelectionPlan>>,
     /// Whether `prepare` replaced the ranges with ones that are not a regrouping of the
     /// ranges the scanner was built with. Once set it stays set.
     ranges_narrowed: bool,
@@ -82,6 +86,7 @@ impl UnorderedScan {
     /// Creates a new [UnorderedScan].
     pub(crate) fn new(mut stream_ctx: StreamContext) -> Self {
         let statistics_split = stream_ctx.input.statistics_split.take();
+        let term_selection = stream_ctx.input.term_selection.take();
         let input = &stream_ctx.input;
         let mut properties = input.scanner_properties();
         let stream_ctx = Arc::new(stream_ctx);
@@ -93,6 +98,7 @@ impl UnorderedScan {
 
         Self {
             statistics_split,
+            term_selection,
             ranges_narrowed: false,
             properties,
             stream_ctx,
@@ -375,9 +381,28 @@ impl RegionScanner for UnorderedScan {
         })
     }
 
+    fn take_term_selection(&mut self) -> Option<TermSelection> {
+        if self.properties.distinguish_partition_range {
+            return None;
+        }
+        let plan = self.term_selection.take()?;
+        // Both parts read a subset of the sources of this scan, so they reuse
+        // its ranges instead of building their own.
+        let part = |input| -> RegionScannerRef {
+            let mut part = Self::new(self.stream_ctx.with_part(input));
+            part.properties = residual_properties(part.properties, &self.properties);
+            Box::new(part)
+        };
+        Some(TermSelection {
+            proven: part(plan.proven),
+            residual: part(plan.residual),
+        })
+    }
+
     fn prepare(&mut self, request: PrepareRequest) -> Result<(), BoxedError> {
         if !self.properties.prepare(request) {
             self.statistics_split = None;
+            self.term_selection = None;
             self.ranges_narrowed = true;
         }
 
@@ -423,6 +448,7 @@ impl RegionScanner for UnorderedScan {
             self.properties.mask_for_dyn_filters();
             // Prepared counts did not see the dynamic predicate.
             self.statistics_split = None;
+            self.term_selection = None;
         }
         matched
     }

@@ -20,7 +20,7 @@ pub(crate) use aggr::StatisticsSplitPlan;
 #[cfg(any(test, feature = "test", feature = "testing"))]
 pub use aggr::overlap as metadata_aggr_overlap;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::{Arc, LazyLock, OnceLock};
@@ -485,6 +485,11 @@ impl ScanRegion {
                 .read_cols
                 .column_ids_iter()
                 .any(|id| id == input.region_metadata().time_index_column().column_id);
+        // Each part reads a subset of the columns of `input`.
+        if let Some(plan) = &mut input.term_selection {
+            plan.proven.skip_fixed_columns = input.skip_fixed_columns;
+            plan.residual.skip_fixed_columns = input.skip_fixed_columns;
+        }
         let query_start = input.query_start.unwrap_or_else(Instant::now);
         let ranges = RangeMeta::unordered_scan_ranges(&input).await;
         READ_SST_COUNT.observe(input.num_files() as f64);
@@ -504,16 +509,11 @@ impl ScanRegion {
         // We use unordered scan when:
         // 1. The region is in append mode.
         // 2. There is no series row selector.
-        // 3. The request does not select rows that term postings can prove:
-        //    only seq scan holds such a split.
-        // 4. The required distribution is None or TimeSeriesDistribution::TimeWindowed.
+        // 3. The required distribution is None or TimeSeriesDistribution::TimeWindowed.
         //
         // We still use seq scan in compaction.
         self.version.options.append_mode
             && self.request.series_row_selector.is_none()
-            && !(self.experimental_metadata_aggr
-                && aggr::term_column(&self.version.metadata, &self.request).is_some()
-                && !aggr::counts_term_rows(&self.version.metadata, &self.request))
             && (self.request.distribution.is_none()
                 || self.request.distribution == Some(TimeSeriesDistribution::TimeWindowed))
     }
@@ -620,7 +620,7 @@ impl ScanRegion {
             mapper
         };
         let proven_reader = match aggr::term_column(metadata, &self.request) {
-            Some(column_id) if self.experimental_metadata_aggr && !self.use_unordered_scan() => {
+            Some(column_id) if self.experimental_metadata_aggr && !self.ignore_fulltext_index => {
                 self.proven_reader(column_id)?
             }
             _ => None,
@@ -2833,25 +2833,43 @@ impl StreamContext {
     /// Returns a context that reads the memtables and only the files at
     /// `remaining_file_indices`, keeping the current grouping of their ranges.
     pub(crate) fn residual(&self, remaining_file_indices: &[usize]) -> Option<Self> {
-        let input = &self.input;
-        let num_memtables = input.num_memtables();
-        let mut mapping: Vec<_> = (0..num_memtables).map(Some).collect();
-        mapping.resize(num_memtables + input.num_files(), None);
         let files = remaining_file_indices
             .iter()
-            .enumerate()
-            .map(|(new, &old)| {
-                mapping[num_memtables + old] = Some(num_memtables + new);
-                input.files[old].clone()
-            })
+            .map(|&index| self.input.files[index].clone())
             .collect();
-        let residual = input.with_sources(files, input.memtables.clone())?;
+        let residual = self
+            .input
+            .with_sources(files, self.input.memtables.clone())?;
+        Some(self.with_part(residual))
+    }
+
+    /// Returns a context that reads `part`, keeping the current grouping of
+    /// its ranges. The sources of `part` must be some files of this context
+    /// and either all or none of its memtables.
+    pub(crate) fn with_part(&self, part: ScanInput) -> Self {
+        let input = &self.input;
+        debug_assert!(part.num_memtables() == 0 || part.num_memtables() == input.num_memtables());
+        let part_files: HashMap<_, _> = part
+            .files
+            .iter()
+            .enumerate()
+            .map(|(index, file)| (file.file_id(), part.num_memtables() + index))
+            .collect();
+        let mapping: Vec<_> = (0..input.num_memtables())
+            .map(|index| (index < part.num_memtables()).then_some(index))
+            .chain(
+                input
+                    .files
+                    .iter()
+                    .map(|file| part_files.get(&file.file_id()).copied()),
+            )
+            .collect();
         let ranges = self
             .ranges
             .iter()
-            .filter_map(|range| range.remap_sources(&mapping, &residual))
+            .filter_map(|range| range.remap_sources(&mapping, &part))
             .collect();
-        Some(Self::with_ranges(residual, ranges, self.query_start))
+        Self::with_ranges(part, ranges, self.query_start)
     }
 
     /// Formats a region scanner for an EXPLAIN plan.

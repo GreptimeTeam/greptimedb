@@ -43,7 +43,8 @@ use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
 use store_api::region_engine::{ExactColumnStats, ExactValueStat, MetadataAggrStats};
 use store_api::storage::{ColumnId, ColumnStatFlags, FileId, MetadataAggrHint, ScanRequest};
 
-use crate::cache::CachedSstMeta;
+use crate::access_layer::AccessLayerRef;
+use crate::cache::{CacheStrategy, CachedSstMeta};
 use crate::read::scan_region::aggr::overlap::{Extent, find_overlaps};
 use crate::read::scan_region::{ScanInput, request_preserves_rows};
 use crate::sst::file::{FileHandle, IndexType};
@@ -257,7 +258,9 @@ pub(crate) struct TermDecision {
     column_id: ColumnId,
     positives: Vec<String>,
     negatives: Vec<String>,
-    /// Files with a fulltext index; the others are never proven.
+    access_layer: AccessLayerRef,
+    cache_strategy: CacheStrategy,
+    /// Files with a native index on the column; the others are never proven.
     files: Vec<FileHandle>,
     /// Kept for the whole scan and not charged to its memory; a roaring
     /// bitmap takes at most about one bit per row of its file.
@@ -271,10 +274,11 @@ impl TermDecision {
         }
         let metadata = input.region_metadata();
         let terms = AggrFilters::new(metadata, &request.filters)?.terms?;
+        let column_id = metadata.column_by_name(&terms.column)?.column_id;
         let files: Vec<_> = input
             .files
             .iter()
-            .filter(|file| file.meta_ref().fulltext_index_available())
+            .filter(|file| has_column_fulltext_index(file, column_id))
             .cloned()
             .collect();
         if files.is_empty() {
@@ -287,9 +291,11 @@ impl TermDecision {
                 .flatten()
                 .next()?
                 .clone(),
-            column_id: metadata.column_by_name(&terms.column)?.column_id,
+            column_id,
             positives: terms.positives,
             negatives: terms.negatives,
+            access_layer: input.access_layer.clone(),
+            cache_strategy: input.cache_strategy.clone(),
             rows: files
                 .iter()
                 .map(|file| (file.file_id().file_id(), tokio::sync::OnceCell::new()))
@@ -312,6 +318,19 @@ impl TermDecision {
     pub(crate) async fn rows(&self, file: &FileHandle) -> Option<Arc<RoaringBitmap>> {
         let cell = self.rows.get(&file.file_id().file_id())?;
         cell.get_or_init(|| async {
+            let sst = self
+                .access_layer
+                .read_sst(file.clone())
+                .cache(self.cache_strategy.clone())
+                .read_statistics()
+                .await
+                .inspect_err(|err| {
+                    warn!(err; "Failed to read footer of {}", file.file_id());
+                })
+                .ok()?;
+            if !sst_has_string_column(&sst, self.column_id) {
+                return None;
+            }
             let positives: Vec<_> = self.positives.iter().map(String::as_str).collect();
             let negatives: Vec<_> = self.negatives.iter().map(String::as_str).collect();
             self.applier

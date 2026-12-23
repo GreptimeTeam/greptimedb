@@ -789,6 +789,21 @@ async fn check_fulltext_term_counts(frontend: &Instance) {
         2,
     )
     .await;
+    // The selection still splits the scan; only the old SST stays residual.
+    let sql =
+        "SELECT host, count(*) FROM ft_added WHERE matches_term(lower(msg), 'error') GROUP BY host";
+    let plan = explain_count(frontend, sql).await;
+    assert!(plan.contains("UnionExec"), "{plan}");
+    let output = execute_sql(frontend, sql).await.data.pretty_print().await;
+    assert_eq!(
+        output,
+        "\
++------+----------+
+| host | count(*) |
++------+----------+
+| a    | 2        |
++------+----------+",
+    );
 }
 
 /// Returns the result of a COUNT without GROUP BY, which must be one non-NULL row.
@@ -994,9 +1009,9 @@ async fn check_fulltext_term_selection(frontend: &Instance) {
         let plan = explain_count(frontend, &sql).await;
         assert_eq!(plan.contains("UnionExec"), selected, "{sql}: {plan}");
         // The proven scan reads neither the text column nor the term filters.
-        let text_free_scan = plan
-            .lines()
-            .any(|line| line.contains("SeqScan:") && !line.contains("msg"));
+        let text_free_scan = plan.lines().any(|line| {
+            (line.contains("SeqScan:") || line.contains("UnorderedScan:")) && !line.contains("msg")
+        });
         assert_eq!(text_free_scan, selected, "{sql}: {plan}");
     }
 
