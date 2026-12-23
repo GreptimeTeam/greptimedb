@@ -953,6 +953,7 @@ impl<S: LogStore> WorkerStarter<S> {
             staging_regions: self.staging_regions,
             tail_replays: HashMap::new(),
             deferred_lease_work: HashMap::new(),
+            series_cache_occupancy_task: None,
         };
         let handle = common_runtime::spawn_global(async move {
             worker_thread.run().await;
@@ -1437,6 +1438,11 @@ struct RegionWorkerLoop<S> {
     /// `sweep_deferred_lease_work` runs then. Close and drop remove it; a catchup that reopens or
     /// replaces the region keeps it.
     deferred_lease_work: HashMap<RegionId, DeferredLeaseWork>,
+    /// Scan of the series index cache table that publishes its gauges, while one is running.
+    ///
+    /// The scan visits every slot, so it runs on the blocking pool instead of the worker's
+    /// request loop, and a periodical check only starts one when the previous scan is done.
+    series_cache_occupancy_task: Option<common_runtime::JoinHandle<()>>,
 }
 
 /// Work a region runs once it is a writable leader with its Leader lease.
@@ -1934,11 +1940,20 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.last_periodical_check_millis = self.time_provider.current_time_millis();
 
         // One worker publishes the cache gauges: every worker shares the same cache, and the scan
-        // reads the whole table.
+        // reads the whole table. It runs on the blocking pool so the request loop keeps going,
+        // and the next check only schedules again once this scan finished.
         if self.id == 0
             && let Some(cache) = &self.series_index_cache
+            && self
+                .series_cache_occupancy_task
+                .as_ref()
+                .is_none_or(|task| task.is_finished())
         {
-            cache.refresh_occupancy();
+            let cache = cache.clone();
+            self.series_cache_occupancy_task =
+                Some(common_runtime::spawn_blocking_global(move || {
+                    cache.refresh_occupancy();
+                }));
         }
 
         self.wal
