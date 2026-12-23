@@ -50,6 +50,7 @@ pub(crate) trait FormatWriter: Send {
 /// A read has independent traversal state and pins its immutable artifact.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SeriesReadRequest {
+    pub(crate) metrics: Option<crate::read::scan_util::PartitionMetrics>,
     pub(crate) projection: Vec<String>,
     pub(crate) table_id: Option<u32>,
     pub(crate) ids: Option<BTreeSet<MetricSeriesId>>,
@@ -72,6 +73,7 @@ pub(crate) trait FormatReader: Send + Sync {
 /// Selection in the stored timestamp unit. No visibility filtering is implicit.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SamplesReadRequest {
+    pub(crate) metrics: Option<crate::read::scan_util::PartitionMetrics>,
     /// Native scans account transient read buffers against their query pool.
     pub(crate) memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     pub(crate) projection: Vec<String>,
