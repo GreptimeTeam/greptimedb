@@ -1,0 +1,64 @@
+name: LogBench Lite
+
+on:
+  workflow_dispatch:
+    inputs:
+      greptimedb_image:
+        description: GreptimeDB image (leave empty for the pinned smoke image)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: o11ybench
+        shell: bash
+    env:
+      ROOT: /tmp/o11ybench-logbench-lite-${{ github.run_id }}-${{ github.run_attempt }}
+      GREPTIMEDB_IMAGE: ${{ inputs.greptimedb_image }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: GreptimeTeam/o11ybench
+          ref: db89ab6bb50fbf126741d3b9c15884195ec2ac85
+          path: o11ybench
+          persist-credentials: false
+      - name: Check query contracts and report import
+        run: |
+          python3 scripts/check_validate_logbench_lite.py
+          python3 scripts/check_run_logbench_lite_compare.py
+          python3 scripts/check_export_report_catalog.py
+      - name: Generate a shared 100,000-row corpus
+        run: |
+          mkdir -p "$ROOT"
+          python3 scripts/generate_log_data.py --quick-check \
+            --output "$ROOT/data.jsonl" --summary-output "$ROOT/summary.json"
+      - name: Plan and run all five targets
+        run: |
+          args=(--data "$ROOT/data.jsonl" --profile-summary "$ROOT/summary.json"
+                --output-root "$ROOT/run" --base-port 19430)
+          if [[ -n "$GREPTIMEDB_IMAGE" ]]; then
+            args+=(--greptimedb-image "$GREPTIMEDB_IMAGE")
+          fi
+          python3 scripts/run_logbench_lite_compare.py "${args[@]}" > "$ROOT/plan.json"
+          python3 scripts/run_logbench_lite_compare.py "${args[@]}" --execute
+      - name: Normalize validated results
+        run: |
+          python3 scripts/build_query_performance_report.py --logbench-lite "$ROOT/run" \
+            --output "$ROOT/index.html" --json-output "$ROOT/report.json"
+      - name: Retain local_smoke_only evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logbench-lite-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.ROOT }}
+            !${{ env.ROOT }}/data.jsonl
+          if-no-files-found: warn
+          retention-days: 14
