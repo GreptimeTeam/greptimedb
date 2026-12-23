@@ -135,10 +135,10 @@ impl UserDefinedLogicalNodeCore for FrameRedeclare {
     }
 
     fn fmt_for_explain(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let fields = self.field.clone().map_or_else(
-            || declared_fields(self.schema.as_arrow()).join(", "),
-            |field| field,
-        );
+        let fields = self
+            .field
+            .clone()
+            .unwrap_or_else(|| declared_fields(self.schema.as_arrow()).join(", "));
         write!(f, "FrameRedeclare: fields=[{fields}]")?;
         if let Some((from, to)) = self.time_unit {
             write!(f, " time_unit={}->{}", from.as_str(), to.as_str())?;
@@ -188,12 +188,7 @@ fn value_members(schema: &Schema) -> datafusion::error::Result<Fields> {
 /// The value fields a frame schema declares, as their names in frame order.
 fn declared_fields(schema: &Schema) -> Vec<String> {
     value_members(schema)
-        .map(|members| {
-            members
-                .iter()
-                .map(|member| member.name().to_string())
-                .collect()
-        })
+        .map(|members| members.iter().map(|member| member.name().clone()).collect())
         .unwrap_or_default()
 }
 
@@ -399,10 +394,10 @@ fn redeclare_batch(
 
 impl DisplayAs for FrameRedeclareExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let fields = self.field.clone().map_or_else(
-            || declared_fields(self.schema.as_ref()).join(", "),
-            |field| field,
-        );
+        let fields = self
+            .field
+            .clone()
+            .unwrap_or_else(|| declared_fields(self.schema.as_ref()).join(", "));
         write!(f, "FrameRedeclareExec: fields=[{fields}]")
     }
 }
