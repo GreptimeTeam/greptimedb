@@ -45,6 +45,7 @@ pub(crate) fn align_window_start(end: Timestamp, time_window_size: i64) -> Optio
 /// represent routes to `0`: an unknown window is a stable bucket that every
 /// reader of that object agrees on, while a missing window width must not
 /// disable caching by making the route node-dependent.
+#[cfg(feature = "enterprise")]
 pub fn route_window_start(end: Timestamp, time_window_size: i64) -> i64 {
     align_window_start(end, time_window_size).unwrap_or(0)
 }
@@ -56,6 +57,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "enterprise")]
     #[test]
     fn test_route_window_start_uses_inclusive_upper_bound() {
         // 119.999s and 120s split at the bucket boundary; -1s belongs to [-60, 0).
@@ -74,6 +76,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "enterprise")]
     #[test]
     fn test_route_window_start_ignores_invalid_windows() {
         let end = Timestamp::new_second(120);
@@ -83,6 +86,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "enterprise")]
     #[test]
     fn test_route_window_start_handles_extreme_timestamps() {
         // The boundary values align without panicking, including i64::MIN's
