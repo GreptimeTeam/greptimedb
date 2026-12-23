@@ -254,9 +254,13 @@ fn validate_column_count_match(requests: &RowDeleteRequests) -> Result<()> {
 mod tests {
     use std::sync::Arc;
 
+    use api::v1::column_data_type_extension::TypeExt;
     use api::v1::helper::{field_column_schema, tag_column_schema, time_index_column_schema};
     use api::v1::value::ValueData;
-    use api::v1::{ColumnDataType, Row, RowDeleteRequest, RowDeleteRequests, Rows, Value};
+    use api::v1::{
+        ColumnDataType, ColumnDataTypeExtension, Row, RowDeleteRequest, RowDeleteRequests, Rows,
+        Value, VectorTypeExtension,
+    };
     use catalog::RegisterTableRequest;
     use catalog::memory::MemoryCatalogManager;
     use common_catalog::consts::{DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME};
@@ -435,6 +439,47 @@ mod tests {
                     value_data: Some(ValueData::I32Value(20)),
                 },
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_handle_row_deletes_rejects_short_row() {
+        let backend = prepare_mocked_backend().await;
+        let deleter = Deleter::new(
+            MemoryCatalogManager::with_default_setup(),
+            create_partition_rule_manager(backend).await,
+            Arc::new(MockDatanodeManager::new(NaiveDatanodeHandler)),
+        );
+        let mut vector = field_column_schema("v", ColumnDataType::Vector);
+        vector.datatype_extension = Some(ColumnDataTypeExtension {
+            type_ext: Some(TypeExt::VectorType(VectorTypeExtension { dim: 1 })),
+        });
+        let requests = RowDeleteRequests {
+            deletes: vec![RowDeleteRequest {
+                table_name: "t".to_string(),
+                rows: Some(Rows {
+                    schema: vec![
+                        tag_column_schema("host", ColumnDataType::String),
+                        vector,
+                        field_column_schema("j", ColumnDataType::Json),
+                    ],
+                    rows: vec![Row {
+                        values: vec![Value {
+                            value_data: Some(ValueData::StringValue("h".to_string())),
+                        }],
+                    }],
+                }),
+            }],
+        };
+
+        let err = deleter
+            .handle_row_deletes(requests, QueryContext::arc())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("column count mismatch, columns: 3, values: 1"),
+            "{err}"
         );
     }
 }

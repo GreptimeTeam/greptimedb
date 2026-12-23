@@ -784,7 +784,7 @@ mod tests {
         use common_memory_manager::OnExhaustedPolicy;
         use prost::Message;
 
-        use crate::batcher::logical_table::test_util::{WorkerCommand, submission_batcher};
+        use crate::batcher::logical_table::submission::{WorkerCommand, submission_batcher};
         use crate::http::extractor::PipelineInfo;
         use crate::http::prom_store::{PromStoreState, RemoteWriteQuery, remote_write_v2};
         use crate::prom_remote_write::REMOTE_WRITE_V2_VERSION;
@@ -855,6 +855,7 @@ mod tests {
                     prom_store_handler: handler.clone(),
                     pipeline_handler: None,
                     prom_store_with_metric_engine: true,
+                    store_exemplars: true,
                     prom_validation_mode: PromValidationMode::Strict,
                     pending_rows_batcher: Some(batcher),
                     memory_limiter: limiter.clone(),
@@ -901,10 +902,7 @@ mod tests {
                 response_tx,
                 _completion,
                 ..
-            } = command
-            else {
-                panic!("expected sample submission")
-            };
+            } = command;
             let affected_rows = if successful_writes { 2 } else { 1 };
             ctx.write_progress().unwrap().add_written(affected_rows);
             let progress = WriteProgress {

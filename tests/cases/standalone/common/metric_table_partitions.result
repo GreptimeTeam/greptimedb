@@ -1,0 +1,77 @@
+CREATE TABLE metric_hash_phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
+ENGINE=metric WITH (physical_metric_table='true');
+
+Affected Rows: 0
+
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name = 'metric_hash_phy';
+
++----------+
+| count(*) |
++----------+
+| 1        |
++----------+
+
+DROP TABLE metric_hash_phy;
+
+Affected Rows: 0
+
+CREATE TABLE metric_hash_phy (ts TIMESTAMP TIME INDEX, val DOUBLE)
+ENGINE=metric WITH (physical_metric_table='true', metric_table_partitions='4');
+
+Affected Rows: 0
+
+SHOW CREATE TABLE metric_hash_phy;
+
++-----------------+------------------------------------------------+
+| Table           | Create Table                                   |
++-----------------+------------------------------------------------+
+| metric_hash_phy | CREATE TABLE IF NOT EXISTS "metric_hash_phy" ( |
+|                 |   "ts" TIMESTAMP(3) NOT NULL,                  |
+|                 |   "val" DOUBLE NULL,                           |
+|                 |   TIME INDEX ("ts")                            |
+|                 | )                                              |
+|                 | ENGINE=metric                                  |
+|                 | WITH(                                          |
+|                 |   metric_table_partitions = '4',               |
+|                 |   physical_metric_table = 'true'               |
+|                 | )                                              |
++-----------------+------------------------------------------------+
+
+SELECT partition_expression, partition_description FROM information_schema.partitions
+WHERE table_name = 'metric_hash_phy' ORDER BY partition_ordinal_position;
+
++----------------------+--------------------------------------------------------------------------+
+| partition_expression | partition_description                                                    |
++----------------------+--------------------------------------------------------------------------+
+| __table_id, __tsid   | iceberg_hash(__table_id) < -1073741824                                   |
+| __table_id, __tsid   | iceberg_hash(__table_id) >= -1073741824 AND iceberg_hash(__table_id) < 0 |
+| __table_id, __tsid   | iceberg_hash(__table_id) >= 0 AND iceberg_hash(__table_id) < 1073741824  |
+| __table_id, __tsid   | iceberg_hash(__table_id) >= 1073741824                                   |
++----------------------+--------------------------------------------------------------------------+
+
+CREATE TABLE metric_hash_cpu (host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, val DOUBLE)
+ENGINE=metric WITH (on_physical_table='metric_hash_phy');
+
+Affected Rows: 0
+
+INSERT INTO metric_hash_cpu VALUES ('host1', 1000, 1), ('host2', 2000, 2);
+
+Affected Rows: 2
+
+SELECT host, val FROM metric_hash_cpu ORDER BY ts;
+
++-------+-----+
+| host  | val |
++-------+-----+
+| host1 | 1.0 |
+| host2 | 2.0 |
++-------+-----+
+
+DROP TABLE metric_hash_cpu;
+
+Affected Rows: 0
+
+DROP TABLE metric_hash_phy;
+
+Affected Rows: 0
+

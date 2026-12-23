@@ -792,6 +792,14 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("Invalid partition columns for table '{}', reason: {}", table, reason))]
+    InvalidPartitionColumns {
+        table: String,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("Failed to serialize partition expression"))]
     SerializePartitionExpr {
         #[snafu(implicit)]
@@ -1159,6 +1167,7 @@ impl ErrorExt for Error {
             }
             Error::ColumnDefaultValue { source, .. } => source.status_code(),
             Error::EmptyDdlExpr { .. }
+            | Error::InvalidPartitionColumns { .. }
             | Error::InvalidPartitionRule { .. }
             | Error::ParseSqlValue { .. }
             | Error::InvalidTimestampRange { .. }

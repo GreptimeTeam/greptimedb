@@ -48,6 +48,7 @@ use crate::tail_replay::{notify_worker, release_wal_to_replay_start};
 #[cfg(feature = "hdfs-object-store")]
 use crate::temp_file_sweeper;
 use crate::wal::entry_distributor::WalEntryReceiver;
+use crate::worker::handle_write::DrainReason;
 use crate::worker::{
     DeferredLeaseWork, RegionWorkerLoop, WorkerListener, drain_ended_staging, handle_reload,
     handle_tail_replay,
@@ -77,6 +78,11 @@ impl<S: LogStore> RegionWorkerLoop<S> {
     /// takeover waits for a lease of its candidate, while it replays or hands the region over up
     /// to that bound, before it commits (see [hand_over]). For any other catchup `takeover` is
     /// None, and a takeover without it fails.
+    ///
+    /// A catchup that nobody waits for any more when it would commit fails instead: the
+    /// migration may have rolled back since. Without conditional manifest publication the check
+    /// runs once in [`crate::region::ManifestContext::commit_catchup`], before the steps that
+    /// make the region writable.
     pub(crate) async fn handle_catchup_request(
         &mut self,
         region_id: RegionId,
@@ -203,8 +209,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             sender.send(Err(error::RegionBusySnafu { region_id }.build()));
             return;
         }
-        // The worker writes a region inline, so every write acknowledged so far has an entry id
-        // at or below this one.
+        // The worker drained its writes in flight before this request, so every write
+        // acknowledged so far has an entry id at or below this one.
         let last_entry_id = region.version_control.current().last_entry_id;
         // A takeover reopens the region if its manifest is behind the version the engine read or
         // its memtable has rows (see reopen_region_for_takeover), and another handover with rows
@@ -265,6 +271,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         upto,
                         candidate,
                         replay.as_ref(),
+                        || finish.sender.is_closed(),
                     )
                     .await
                     {
@@ -292,7 +299,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                         .with_replay_checkpoint_entry_id(request.checkpoint.map(|c| c.entry_id))
                         .with_acknowledged_entry_id(last_entry_id);
                     match task.run().await {
-                        Ok(_) if request.set_writable => region.manifest_ctx.commit_catchup().await,
+                        Ok(_) if request.set_writable => {
+                            region
+                                .manifest_ctx
+                                .commit_catchup(|| finish.sender.is_closed())
+                                .await
+                        }
                         result => result.map(|()| None),
                     }
                 }
@@ -353,8 +365,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         let region_id = region.region_id;
         warn!("Region {region_id} awaits its Leader lease, catching it up again");
         self.cancel_tail_replay(region_id);
-        // The worker writes a region inline, so every write acknowledged so far has an entry id
-        // at or below this one, and a later write changes the last sequence.
+        // The worker drained its writes in flight before this request, so every write
+        // acknowledged so far has an entry id at or below this one, and a later write changes
+        // the last sequence.
         let current = region.version_control.current();
         let (acknowledged_entry_id, last_sequence) = (current.last_entry_id, current.last_sequence);
         let opener = match self.region_reopener(&region) {
@@ -471,13 +484,20 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                             let ctx = &replacement.manifest_ctx;
                             let mut manager = ctx.manifest_manager.write().await;
                             candidate.check(region_id, &manager)?;
-                            ctx.commit_catchup_locked(&mut manager, RegionEdit::default())
-                                .await
-                                .map(Some)
+                            ctx.commit_catchup_locked(&mut manager, RegionEdit::default(), || {
+                                sender.is_closed()
+                            })
+                            .await
+                            .map(Some)
                         }
                         .await
                     }
-                    None => replacement.manifest_ctx.commit_catchup().await,
+                    None => {
+                        replacement
+                            .manifest_ctx
+                            .commit_catchup(|| sender.is_closed())
+                            .await
+                    }
                 };
                 committed.map(|hook| {
                     catchup_hook = hook;
@@ -521,9 +541,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         // A hook may read the manifest of the region, so it fires once no manifest lock is held.
         if let Some(hook) = catchup_hook {
             hook.fire().await;
-        }
-        if let Some(state) = &self.series_index_task_state {
-            state.wake(region_id);
         }
         info!("Region {region_id} is caught up again into a new instance");
         let promoted = set_writable && {
@@ -572,8 +589,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
         handle_tail_replay::raise_last_entry_id(&region, &edit);
-        // Unlike a tail replay's edit, the SSTs a handover replayed are left to the index pass and
-        // the compaction that follow its Leader lease.
+        // Narthex handover replay already committed the samples and their series indexes together.
         region
             .version_control
             .apply_edit(Some(edit), &[], region.file_purger.clone());
@@ -696,9 +712,6 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .update_last_sequence(region.version_control.current().last_sequence);
         self.register_region(reopened_region.clone());
         drop(manager);
-        if let Some(state) = &self.series_index_task_state {
-            state.wake(region_id);
-        }
 
         Ok(reopened_region)
     }
@@ -829,6 +842,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             .filter_map(|region_id| self.regions.get_region(*region_id))
             .filter(|region| region.may_finish_deferred_lease_work())
             .collect();
+        if regions.is_empty() {
+            return;
+        }
+        self.drain_writes(DrainReason::DeferredLeaseWork).await;
         for region in regions {
             self.finish_deferred_lease_work(region).await;
         }
@@ -954,10 +971,10 @@ impl CatchupFinish {
             // Finalize leadership: persist backfilled metadata.
             let drain = drain_ended_staging(&self.worker_sender, region_id);
             match region
-                .set_role_state_gracefully(SettableRegionRoleState::Leader, drain)
+                .set_role_state_gracefully(SettableRegionRoleState::Leader, drain, || false)
                 .await
             {
-                Ok(()) => {
+                Ok(_) => {
                     #[cfg(feature = "hdfs-object-store")]
                     temp_file_sweeper::spawn_region_sweep(
                         region.access_layer(),

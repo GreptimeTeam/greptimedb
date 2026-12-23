@@ -50,14 +50,14 @@ use sql::statements::statement::Statement;
 use tokio::io::AsyncWrite;
 
 use crate::SqlPlan;
-use crate::error::{
-    self, DataFrameSnafu, InferParameterTypesSnafu, InvalidPrepareStatementSnafu, Result,
-};
 use crate::metrics::METRIC_AUTH_FAILURE;
 use crate::mysql::helper::{self, format_placeholder, transform_placeholders_with_count};
 use crate::mysql::writer;
 use crate::mysql::writer::{create_mysql_column, handle_err};
 use crate::query_handler::sql::ServerSqlQueryHandlerRef;
+use servers_api::error::{
+    self, DataFrameSnafu, InferParameterTypesSnafu, InvalidPrepareStatementSnafu, Result,
+};
 
 /// Parameters for the prepared statement
 enum Params<'a> {
@@ -457,9 +457,6 @@ impl MysqlInstanceShim {
                 debug!("Mysql execute replaced query: {}", query);
                 self.do_query(&query, query_ctx.clone()).await
             }
-            _ => {
-                return error::PrepareStatementNotFoundSnafu { name: stmt_key }.fail();
-            }
         };
 
         Ok(outputs)
@@ -640,7 +637,14 @@ impl<W: AsyncWrite + Send + Sync + Unpin> AsyncMysqlShim<W> for MysqlInstanceShi
             }
         };
 
-        writer::write_output(w, query_ctx, self.session.clone(), outputs).await?;
+        writer::write_output_with_protocol(
+            w,
+            query_ctx,
+            self.session.clone(),
+            outputs,
+            writer::ResultSetProtocol::Binary,
+        )
+        .await?;
 
         Ok(())
     }

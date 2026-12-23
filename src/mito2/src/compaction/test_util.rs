@@ -23,7 +23,7 @@ use store_api::metadata::RegionMetadataRef;
 use store_api::storage::FileId;
 
 use crate::cache::CacheManager;
-use crate::compaction::compactor::{CompactionRegion, CompactionVersion};
+use crate::compaction::compactor::{CompactionRegion, CompactionRegionBase, CompactionVersion};
 use crate::config::MitoConfig;
 use crate::region::options::RegionOptions;
 use crate::sst::file::{FileHandle, FileMeta, Level};
@@ -176,13 +176,16 @@ pub(crate) async fn compaction_region_with_ssts(
     );
 
     CompactionRegion {
-        region_id: metadata.region_id,
-        region_options: RegionOptions::default(),
-        engine_config: Arc::new(MitoConfig::default()),
-        region_metadata: metadata.clone(),
+        base: CompactionRegionBase {
+            region_id: metadata.region_id,
+            region_options: RegionOptions::default(),
+            engine_config: Arc::new(MitoConfig::default()),
+            region_metadata: metadata.clone(),
+            access_layer: env.access_layer,
+            manifest_ctx,
+            plugins: Plugins::new(),
+        },
         cache_manager: Arc::new(CacheManager::default()),
-        access_layer: env.access_layer,
-        manifest_ctx,
         current_version: CompactionVersion {
             metadata,
             options: RegionOptions::default(),
@@ -192,7 +195,7 @@ pub(crate) async fn compaction_region_with_ssts(
         },
         file_purger: None,
         ttl: Some(ttl.into()),
+        remote_publication: None,
         max_parallelism: 1,
-        plugins: Plugins::new(),
     }
 }

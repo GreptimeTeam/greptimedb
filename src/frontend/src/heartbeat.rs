@@ -305,6 +305,7 @@ struct HeartbeatRunner {
     peer_addr: String,
     connector: Arc<dyn HeartbeatConnector>,
     resp_handler_executor: HeartbeatResponseHandlerExecutorRef,
+    cache_invalidator: Option<CacheInvalidatorRef>,
     start_time_ms: u64,
     resource_stat: ResourceStatRef,
     env_vars: EnvVars,
@@ -363,6 +364,12 @@ impl HeartbeatRunner {
 
                 match self.connect().await {
                     Ok(Some(next)) => {
+                        // The previous connection may have missed invalidation broadcasts.
+                        if let Some(invalidator) = &self.cache_invalidator
+                            && let Err(error) = invalidator.invalidate_all()
+                        {
+                            error!(error; "Failed to invalidate caches after heartbeat reconnect");
+                        }
                         let generation = self.next_generation();
                         if !self.notify_connected(generation).await {
                             return;
@@ -651,6 +658,7 @@ impl HeartbeatTask {
                 peer_addr,
                 connector,
                 resp_handler_executor,
+                cache_invalidator: None,
                 start_time_ms: common_time::util::current_time_millis() as u64,
                 resource_stat,
                 env_vars: EnvVars::from_config(&opts.heartbeat_env_vars),
@@ -662,6 +670,12 @@ impl HeartbeatTask {
             shutdown_lock: Arc::new(Mutex::new(())),
             supervisor: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Clears local metadata caches after each successful heartbeat reconnect.
+    pub fn with_cache_invalidator(mut self, cache_invalidator: CacheInvalidatorRef) -> Self {
+        self.runner.cache_invalidator = Some(cache_invalidator);
+        self
     }
 
     /// Installs the extensions registered before heartbeat startup.
@@ -743,8 +757,9 @@ impl HeartbeatTask {
         self.supervisor.lock().await.is_some()
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_shutdown(&self) -> bool {
+    /// Returns whether shutdown has been requested for the heartbeat task.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn is_shutdown(&self) -> bool {
         self.runner.cancellation.is_cancelled()
     }
 }

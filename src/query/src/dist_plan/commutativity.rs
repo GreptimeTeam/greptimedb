@@ -24,16 +24,19 @@ use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion_expr::expr::NullTreatment;
 use datafusion_expr::{Expr, LogicalPlan, UserDefinedLogicalNode};
 use promql::extension_plan::{
-    EmptyMetric, FusedSeries, InstantManipulate, RangeManipulate, RawSeriesSource, SeriesDivide,
-    SeriesNormalize,
+    EmptyMetric, FusedOutputFormat, FusedSeries, InstantManipulate, RangeManipulate,
+    RawSeriesSource, SeriesDivide, SeriesNormalize,
 };
-use promql::native::plan::{AggregateStage, NativeExpr, reads_across_series};
+use promql::native::plan::{
+    AggregateStage, NativeExpr, paired_candidate_ranking, reads_across_series,
+};
+use promql::native::segment::region_local_segment;
 use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 
 use crate::dist_plan::MergeScanLogicalPlan;
 use crate::dist_plan::analyzer::AliasMapping;
 use crate::dist_plan::merge_sort::{MergeSortLogicalPlan, merge_sort_transformer};
-use crate::promql::planner::native::{independent_scan_pair, pointwise_operand, same_table_scans};
+use crate::promql::planner::native::{independent_scan_pair, same_table_scans};
 
 /// generate the upper aggregation plan that will execute on the frontend.
 /// Basically a logical plan resembling the following:
@@ -279,10 +282,11 @@ impl Categorizer {
                     NativeExpr::Aggregate { input, op }
                         if op.stage == AggregateStage::Partial && !reads_across_series(input)
                 );
-                let per_series = pointwise_operand(root) || independent_scan_pair(root);
                 // A gather of one raw scan does not establish region-global ownership. Cross-series
-                // consumers need their existing split or frontend placement.
-                if reads_across_series(root) && !per_series && !partial {
+                // consumers need their existing split or frontend placement. An isolated candidate
+                // ranking is not provable from its tree alone: the analyzer checks its pairing with
+                // a global ranking before admitting it.
+                if !region_local_segment(root) && !partial {
                     return Commutativity::NonCommutative;
                 }
 
@@ -405,8 +409,78 @@ impl Categorizer {
     }
 }
 
+/// Whether `candidate` is the isolated candidate of the global ranking `parent`.
+///
+/// The candidate's expression shape alone is not a placement proof: it must publish an evaluated
+/// series frame to a parent fused ranking consuming it as its only input and ranking the same
+/// fixed `topk` or `bottomk` over that frame, with the same direction, grouping and `k`. A ranking
+/// without this direct paired parent stays non-commutative.
+pub(crate) fn paired_isolated_candidate(candidate: &LogicalPlan, parent: &LogicalPlan) -> bool {
+    let (LogicalPlan::Extension(candidate_ext), LogicalPlan::Extension(parent_ext)) =
+        (candidate, parent)
+    else {
+        return false;
+    };
+    let Some(candidate_fused) = candidate_ext.node.as_any().downcast_ref::<FusedSeries>() else {
+        return false;
+    };
+    let Some(parent_fused) = parent_ext.node.as_any().downcast_ref::<FusedSeries>() else {
+        return false;
+    };
+    if candidate_fused.is_canonical_producer()
+        || parent_fused.is_canonical_producer()
+        || candidate_fused.format() != FusedOutputFormat::SeriesFrame
+        || candidate_fused.binding().metric_name.is_none()
+    {
+        return false;
+    }
+    let [table_scan] = candidate_fused.children() else {
+        return false;
+    };
+    if !matches!(table_scan, LogicalPlan::TableScan(_)) {
+        return false;
+    }
+    let [child] = parent_fused.children() else {
+        return false;
+    };
+    let LogicalPlan::Extension(child_ext) = child else {
+        return false;
+    };
+    let Some(child_fused) = child_ext.node.as_any().downcast_ref::<FusedSeries>() else {
+        return false;
+    };
+    child_fused == candidate_fused
+        && paired_candidate_ranking(candidate_fused.tree().root(), parent_fused.tree().root())
+}
+
+/// Whether `plan` holds a bare multi-scan `FusedSeries` over one table that the analyzer places
+/// in a region.
+///
+/// Such a node matches its scans independently, so it is correct only when one region owns every
+/// row.
+pub(crate) fn requires_single_region_route(plan: &LogicalPlan) -> DfResult<bool> {
+    plan.exists(|node| {
+        Ok(matches!(
+            node,
+            LogicalPlan::Extension(extension)
+                if extension
+                    .node
+                    .as_any()
+                    .downcast_ref::<FusedSeries>()
+                    .is_some_and(|fused| fused.children().len() > 1)
+                    && matches!(
+                        Categorizer::check_extension_plan(
+                            extension.node.as_ref(),
+                            &AliasMapping::default(),
+                        ),
+                        Commutativity::Commutative
+                    )
+        ))
+    })
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::time::{Duration, UNIX_EPOCH};
 
@@ -495,7 +569,7 @@ mod tests {
     ///
     /// The tree is the simplest shape the compiler accepts, because what these tests change is
     /// where the node may be placed, not what it computes.
-    fn fused_series_plan(input: LogicalPlan) -> LogicalPlan {
+    pub(crate) fn fused_series_plan(input: LogicalPlan) -> LogicalPlan {
         fused_series_plan_named(input, Some("some_metric"))
     }
 
@@ -648,7 +722,7 @@ mod tests {
     }
 
     /// The region's own view of the metric's table: a scan whose provider is the region provider.
-    fn table_scan_plan() -> LogicalPlan {
+    pub(crate) fn table_scan_plan() -> LogicalPlan {
         let provider = mock_table_provider(RegionId::new(1, 1));
         LogicalPlanBuilder::scan(
             "some_metric",
@@ -667,6 +741,23 @@ mod tests {
         scan.filters
             .push(datafusion_expr::col("k0").eq(datafusion_expr::lit(value)));
         LogicalPlan::TableScan(scan)
+    }
+
+    /// A `RawSeriesSource` adapter over `input`, with the label-set merge chosen by the caller.
+    pub(crate) fn raw_source_plan(input: LogicalPlan, merges_label_sets: bool) -> LogicalPlan {
+        let mut source = RawSeriesSource::try_new(
+            Arc::from("some_metric"),
+            vec!["host".to_string()],
+            vec!["v0".to_string()],
+            input,
+        )
+        .unwrap();
+        if merges_label_sets {
+            source = source.with_label_set_merge();
+        }
+        LogicalPlan::Extension(Extension {
+            node: Arc::new(source),
+        })
     }
 
     fn holds_fused_series(plan: &LogicalPlan) -> bool {
@@ -807,6 +898,116 @@ mod tests {
         assert!(matches!(
             Categorizer::check_plan(&plan, None).unwrap(),
             Commutativity::Commutative
+        ));
+    }
+
+    /// A complete `topk` over one bare scan has no paired global ranking above it, so it must not
+    /// commute to the regions: two regions ranking their own series separately could emit both a
+    /// 10 and a 9 instead of only the global 10.
+    #[test]
+    fn plain_topk_without_a_paired_global_rank_is_not_commutative() {
+        let mut stmt = native_statement();
+        stmt.expr = parser::parse("topk(1, some_metric)").unwrap();
+        let series_schema = Arc::new(SeriesSchema {
+            fields: Arc::from([FieldSpec { name: "v0".into() }]),
+            eval_grid: None,
+        });
+        let tree = compile_selectors(
+            &stmt,
+            &|_| Ok(Arc::clone(&series_schema)),
+            SeriesOrdering::Contiguous,
+            Some(FieldKind::Float),
+        )
+        .unwrap()
+        .tree;
+        let output_schema: DFSchemaRef = Arc::new(
+            DFSchema::new_with_metadata(
+                vec![
+                    (
+                        None,
+                        Arc::new(Field::new("v0", ArrowDataType::Float64, true)),
+                    ),
+                    (
+                        None,
+                        Arc::new(Field::new(
+                            "ts",
+                            ArrowDataType::Timestamp(ArrowTimeUnit::Millisecond, None),
+                            false,
+                        )),
+                    ),
+                ],
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let plan = LogicalPlan::Extension(Extension {
+            node: Arc::new(
+                FusedSeries::try_new(
+                    Arc::from("topk(1, some_metric)"),
+                    tree,
+                    FusedSeriesBinding {
+                        grid: statement_grid(&stmt).unwrap(),
+                        time_index: "ts".to_string(),
+                        tags: Vec::new(),
+                        metric_name: Some(Arc::from("some_metric")),
+                    },
+                    vec![table_scan_plan()],
+                    output_schema,
+                )
+                .unwrap(),
+            ),
+        });
+        assert!(matches!(
+            Categorizer::check_plan(&plan, None).unwrap(),
+            Commutativity::NonCommutative
+        ));
+        let analyzed = analyze(DistPlannerAnalyzer::default(), plan);
+        assert!(
+            !any_remote_input_holds(&analyzed, |plan| {
+                matches!(plan, LogicalPlan::Extension(extension) if extension.node.as_any().is::<FusedSeries>())
+            }),
+            "the unpaired ranking must stay above the regions: {analyzed}"
+        );
+    }
+
+    /// A fused node over a raw source stays above the regions: only a bare scan is a
+    /// region-local input, whatever the source's label-set merge.
+    #[test]
+    fn fused_series_over_raw_source_is_not_commutative() {
+        for merges_label_sets in [false, true] {
+            let plan = fused_series_plan(raw_source_plan(table_scan_plan(), merges_label_sets));
+            assert!(matches!(
+                Categorizer::check_plan(&plan, None).unwrap(),
+                Commutativity::NonCommutative
+            ));
+            let analyzed_plan = analyze(DistPlannerAnalyzer::default(), plan);
+            assert!(
+                !any_remote_input_holds(&analyzed_plan, holds_fused_series),
+                "merges_label_sets={merges_label_sets}: {analyzed_plan}"
+            );
+        }
+    }
+
+    /// A canonical producer over a raw source stays above the regions, and a fused pair reads
+    /// only bare scans.
+    #[test]
+    fn canonical_producer_and_fused_pair_over_raw_sources_stay_on_the_frontend() {
+        let canonical = canonical_producer_plan(raw_source_plan(table_scan_plan(), false));
+        assert!(matches!(
+            Categorizer::check_plan(&canonical, None).unwrap(),
+            Commutativity::NonCommutative
+        ));
+
+        let pair = fused_pair_plan(
+            raw_source_plan(table_scan_plan(), false),
+            raw_source_plan(table_scan_plan(), false),
+        );
+        let LogicalPlan::Extension(extension) = pair else {
+            unreachable!();
+        };
+        assert!(matches!(
+            Categorizer::check_extension_plan(extension.node.as_ref(), &AliasMapping::default()),
+            Commutativity::NonCommutative
         ));
     }
 
