@@ -33,14 +33,17 @@ mod handle_remap;
 mod handle_tail_replay;
 mod handle_truncate;
 mod handle_write;
+mod pending;
 
 #[cfg(test)]
 pub(crate) use handle_catchup::persist_backfilled_metadata_and_notify_if_fenced;
 pub(crate) use handle_drop::remove_region_dir_once;
 #[cfg(test)]
 pub(crate) use handle_write::{test_hooks as write_test_hooks, tests::MockLogStore};
+#[cfg(test)]
+pub(crate) use pending::MAX_PENDING_DDLS_PER_REGION;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -107,9 +110,9 @@ use crate::temp_file_sweeper;
 use crate::time_provider::{StdTimeProvider, TimeProviderRef};
 use crate::wal::Wal;
 use crate::worker::handle_flush::StagingRegionsRef;
-use crate::worker::handle_manifest::RegionEditQueues;
 use crate::worker::handle_reload::warn_reload_refused;
 use crate::worker::handle_write::{DrainReason, InFlightWrites};
+use crate::worker::pending::PendingRequests;
 
 /// Identifier for a worker.
 pub(crate) type WorkerId = u32;
@@ -945,8 +948,7 @@ impl<S: LogStore> WorkerStarter<S> {
             stalling_count: self.stalling_count,
             region_count: REGION_COUNT.with_label_values(&[&id_string]),
             request_wait_time: REQUEST_WAIT_TIME.with_label_values(&[&id_string]),
-            region_edit_queues: RegionEditQueues::default(),
-            pending_ddls: PendingDdls::default(),
+            pending_requests: PendingRequests::default(),
             schema_metadata_manager: self.schema_metadata_manager,
             series_index_cache: self.series_index_cache,
             file_ref_manager: self.file_ref_manager.clone(),
@@ -1261,89 +1263,6 @@ async fn drain_ended_staging(sender: &Sender<WorkerRequestWithTime>, region_id: 
     let _ = wait.await;
 }
 
-/// Maximum number of pending DDL requests per region.
-pub(crate) const MAX_PENDING_DDLS_PER_REGION: usize = 128;
-
-/// Lifecycle requests waiting for a region manifest operation to finish.
-#[derive(Default)]
-struct PendingDdls(HashMap<RegionId, VecDeque<SenderDdlRequest>>);
-
-impl PendingDdls {
-    fn enqueue(&mut self, ddl: SenderDdlRequest) -> std::result::Result<(), SenderDdlRequest> {
-        let queue = self.0.entry(ddl.region_id).or_default();
-        if queue.len() >= MAX_PENDING_DDLS_PER_REGION {
-            return Err(ddl);
-        }
-        debug!(
-            region_id = %ddl.region_id,
-            request = ?ddl.request,
-            queue_len = queue.len() + 1,
-            "Deferring DDL behind region manifest work"
-        );
-        queue.push_back(ddl);
-        Ok(())
-    }
-
-    fn pop_front(&mut self, region_id: RegionId) -> Option<SenderDdlRequest> {
-        let queue = self.0.get_mut(&region_id)?;
-        let ddl = queue.pop_front();
-        if queue.is_empty() {
-            self.0.remove(&region_id);
-        }
-        ddl
-    }
-
-    fn remove(&mut self, region_id: RegionId) -> Option<VecDeque<SenderDdlRequest>> {
-        self.0.remove(&region_id)
-    }
-
-    fn contains_region(&self, region_id: RegionId) -> bool {
-        self.0.contains_key(&region_id)
-    }
-
-    fn has_close(&self, region_id: RegionId) -> bool {
-        self.0.get(&region_id).is_some_and(|queue| {
-            queue
-                .iter()
-                .any(|ddl| matches!(ddl.request, DdlRequest::Close(_)))
-        })
-    }
-
-    fn has_enter_staging(&self, region_id: RegionId) -> bool {
-        self.0.get(&region_id).is_some_and(|queue| {
-            queue
-                .iter()
-                .any(|ddl| matches!(ddl.request, DdlRequest::EnterStaging(_)))
-        })
-    }
-
-    fn front_is_enter_staging(&self, region_id: RegionId) -> bool {
-        self.0
-            .get(&region_id)
-            .and_then(VecDeque::front)
-            .is_some_and(|ddl| matches!(ddl.request, DdlRequest::EnterStaging(_)))
-    }
-
-    fn take_closes(&mut self, region_id: RegionId) -> Vec<SenderDdlRequest> {
-        let Some(mut queue) = self.0.remove(&region_id) else {
-            return Vec::new();
-        };
-        let mut matching = Vec::new();
-        let mut remaining = VecDeque::new();
-        while let Some(ddl) = queue.pop_front() {
-            if matches!(ddl.request, DdlRequest::Close(_)) {
-                matching.push(ddl);
-            } else {
-                remaining.push_back(ddl);
-            }
-        }
-        if !remaining.is_empty() {
-            self.0.insert(region_id, remaining);
-        }
-        matching
-    }
-}
-
 /// Background worker loop to handle requests.
 struct RegionWorkerLoop<S> {
     /// Id of the worker.
@@ -1413,10 +1332,8 @@ struct RegionWorkerLoop<S> {
     region_count: IntGauge,
     /// Histogram of request wait time for this worker.
     request_wait_time: Histogram,
-    /// Queues for region edit requests.
-    region_edit_queues: RegionEditQueues,
-    /// DDL requests waiting for the current manifest operation to finish.
-    pending_ddls: PendingDdls,
+    /// Admitted DDLs and edits waiting for their region.
+    pending_requests: PendingRequests,
     /// Database level metadata manager.
     schema_metadata_manager: SchemaMetadataManagerRef,
     /// Cache of the Narthex series index rows the flush path may omit.
@@ -1466,6 +1383,12 @@ pub(crate) struct DeferredLeaseWork {
 }
 
 impl<S: LogStore> RegionWorkerLoop<S> {
+    /// Fails writes, DDLs and edits waiting on a removed or replaced region instance.
+    fn reject_region_requests_as_not_found(&mut self, region_id: RegionId) {
+        self.fail_region_stalled_requests_as_not_found(&region_id);
+        self.pending_requests.reject_all_as_not_found(region_id);
+    }
+
     /// Publishes a loaded region together with its resident compaction state.
     fn register_region(&mut self, region: MitoRegionRef) {
         if let Some(old) = self.regions.get_region(region.region_id) {
@@ -1730,16 +1653,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                     if matches!(
                         &notify,
                         BackgroundNotify::RegionEdit(edit_result)
-                            if edit_result.update_region_state
+                            if edit_result.editing.is_some()
                     ) {
-                        // Region state must be Editing when reach here.
-                        // This call only moves write/bulk write request into stall queue. When region edit result
-                        // is processed inside handle_background_notify and region state is switched back to Writable,
-                        // stalled request will be processed before the next region edit is dequeued from
-                        // RegionEditQueue immediately in handle_region_edit_result. It not only ensured pending writes
-                        // are processed in time, but also prevents them from starvation.
-                        // TODO(hl): maybe we need to merge those queues for pending requests like pending_ddl,
-                        // region edits and stalled request, so we can simplify the coordination between these queues.
+                        // The worker classifies this batch's writes before finishing the edit.
+                        // Completion drains stalled writes before dispatching the next edit.
                         self.handle_buffered_region_write_requests(
                             &region_id,
                             write_requests,
@@ -1829,7 +1746,9 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         for ddl in ddl_requests.drain(..) {
             let region_id = ddl.region_id;
             if self.should_defer_region_ddl(&ddl) {
-                self.enqueue_region_ddl(ddl);
+                if let Err(ddl) = self.pending_requests.enqueue_ddl(ddl) {
+                    ddl.sender.send(error::RegionBusySnafu { region_id }.fail());
+                }
             } else {
                 self.execute_ddl_request(ddl).await;
             }

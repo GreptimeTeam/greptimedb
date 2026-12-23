@@ -3845,16 +3845,15 @@ async fn install_series_partition(
     use crate::manifest::action::{
         RegionMetaAction, RegionMetaActionList, RegionPartitionExprChange,
     };
-    use crate::region::RegionLeaderState;
+    use crate::region::LeaderState;
     let change = RegionMetaAction::PartitionExprChange(RegionPartitionExprChange {
         partition_expr: Some(rule.as_json_str().unwrap()),
     });
     region
         .manifest_ctx
-        .update_manifest(
-            RegionLeaderState::Writable,
+        .update_committed(
+            LeaderState::NORMAL,
             RegionMetaActionList::with_action(change),
-            false,
         )
         .await
         .unwrap();

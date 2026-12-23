@@ -252,7 +252,13 @@ pub struct RemoveFileOptions {
 // trait MetaAction -> struct RegionMetaActionList
 // trait MetaActionIterator -> struct MetaActionIteratorImpl
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
+/// Destination of a manifest update. Staged actions stay in memory until end staging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ManifestTarget {
+    Committed,
+    Staged,
+}
+
 /// Manage region's manifest. Provide APIs to access (create/modify/recover) region's persisted
 /// metadata.
 ///
@@ -313,6 +319,7 @@ pub struct RemoveFileOptions {
 /// }
 /// RegionCheckpoint o-- RegionManifest
 /// ```
+#[cfg_attr(doc, aquamarine::aquamarine)]
 #[derive(Debug)]
 pub struct RegionManifestManager {
     file_metadata_interner: FileMetadataInternerRef,
@@ -861,7 +868,12 @@ impl RegionManifestManager {
         action_list: RegionMetaActionList,
         is_staging: bool,
     ) -> Result<ManifestVersion> {
-        self.update_with_verification(action_list, is_staging, !is_staging, || true)
+        let target = if is_staging {
+            ManifestTarget::Staged
+        } else {
+            ManifestTarget::Committed
+        };
+        self.update_with_verification(action_list, target, !is_staging, || true)
             .await
     }
 
@@ -874,7 +886,7 @@ impl RegionManifestManager {
     pub(crate) async fn update_with_verification(
         &mut self,
         action_list: RegionMetaActionList,
-        is_staging: bool,
+        target: ManifestTarget,
         allow_checkpoint: bool,
         must_verify: impl FnOnce() -> bool,
     ) -> Result<ManifestVersion> {
@@ -907,7 +919,7 @@ impl RegionManifestManager {
                 }
             }
         }
-        if is_staging {
+        if target == ManifestTarget::Staged {
             self.stage(action_list)?;
             return Ok(self.last_version());
         }
