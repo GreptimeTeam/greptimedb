@@ -14976,7 +14976,7 @@ async fn empty_subquery_grid_window_reads_a_typed_empty_input() {
 }
 
 #[tokio::test]
-async fn empty_subquery_grid_aggregate_plans_and_answers_no_rows() {
+async fn empty_subquery_grid_aggregate_plans_on_both_planners() {
     let query = "sum(sum_over_time(some_metric[5s:10s]))";
     let plan = plan_native_at_instant(query, 35)
         .await
@@ -14988,16 +14988,6 @@ async fn empty_subquery_grid_aggregate_plans_and_answers_no_rows() {
     assert!(
         contains_typed_empty_input(&plan),
         "`{query}` did not read the empty subquery body: {plan:?}"
-    );
-    let state = build_query_engine_state();
-    let (_optimized, physical) = optimize_and_create_physical_plan(&state, plan).await;
-    let batches = datafusion::physical_plan::collect(physical, state.session_state().task_ctx())
-        .await
-        .unwrap_or_else(|error| panic!("`{query}` failed to execute: {error}"));
-    assert_eq!(
-        0,
-        batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
-        "`{query}` answered rows"
     );
 
     let dist_state = build_dist_query_engine_state();

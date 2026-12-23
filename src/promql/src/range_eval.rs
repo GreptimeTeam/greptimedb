@@ -1896,8 +1896,8 @@ pub(crate) fn fold_offset(grid: GridSpec, window: RangeWindow) -> Result<i64> {
 /// of `window`; with `@`, the only window end is `start - F`.
 ///
 /// The grid names no point -- [`GridSpec::len`] is zero -- when no multiple falls in the windows,
-/// or when `outer` itself names no point. A boundary past `i64` is not an error then: `outer`'s
-/// start says where the windows would resume.
+/// or when `outer` itself names no point. A boundary past `i64` is not an error then:
+/// the empty grid's [`GridSpec::start_ms`] is only a placeholder.
 pub fn subquery_grid(outer: GridSpec, window: RangeWindow, step_ms: i64) -> Result<GridSpec> {
     if step_ms <= 0 {
         return Err(DataFusionError::Plan(format!(
