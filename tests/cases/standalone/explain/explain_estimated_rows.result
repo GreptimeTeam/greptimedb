@@ -116,7 +116,7 @@ SHOW VARIABLES datafusion.explain.show_statistics;
 | false                              |
 +------------------------------------+
 
--- EXPLAIN ANALYZE shows Exact and Inexact estimated_rows alongside output_rows
+-- EXPLAIN ANALYZE shows Inexact estimated_rows alongside output_rows
 -- SQLNESS REPLACE (-+) -
 -- SQLNESS REPLACE (\s\s+) _
 -- SQLNESS REPLACE (peers=\[[^\]]*\]) peers=[REDACTED]

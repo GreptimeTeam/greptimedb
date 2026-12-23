@@ -487,8 +487,11 @@ impl DfLogicalPlanner {
         explain: &ExplainStatement,
         query_ctx: QueryContextRef,
     ) -> Result<LogicalPlan> {
+        if matches!(explain.statement.as_ref(), Statement::Explain(_)) {
+            return plan_err!("Nested EXPLAINs are not supported").context(PlanSqlSnafu);
+        }
         let plan = self.plan_sql(&explain.statement, query_ctx.clone()).await?;
-        if matches!(plan, LogicalPlan::Explain(_)) {
+        if matches!(plan, LogicalPlan::Explain(_) | LogicalPlan::Analyze(_)) {
             return plan_err!("Nested EXPLAINs are not supported").context(PlanSqlSnafu);
         }
 

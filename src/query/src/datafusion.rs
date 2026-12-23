@@ -6536,6 +6536,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_nested_explain_analyze_rejected_without_clobbering_explain_format() {
+        let engine = create_numbers_test_engine().await;
+        for sql in [
+            "EXPLAIN ANALYZE VERBOSE EXPLAIN ANALYZE FORMAT TEXT SELECT number FROM numbers",
+            "EXPLAIN EXPLAIN ANALYZE FORMAT TEXT SELECT number FROM numbers",
+            "EXPLAIN ANALYZE EXPLAIN SELECT number FROM numbers",
+        ] {
+            let query_ctx = QueryContext::arc();
+            query_ctx.set_explain_format("JSON".to_string());
+            let stmt = QueryLanguageParser::parse_sql(sql, &query_ctx).unwrap();
+            let err = engine
+                .planner()
+                .plan(&stmt, query_ctx.clone())
+                .await
+                .unwrap_err();
+            assert!(
+                common_error::ext::ErrorExt::output_msg(&err)
+                    .contains("Nested EXPLAINs are not supported"),
+                "sql={sql}, unexpected error: {err:?}"
+            );
+            assert_eq!(
+                query_ctx.explain_format().as_deref(),
+                Some("JSON"),
+                "sql={sql} must not overwrite outer explain_format"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_estimated_rows_snapshot_runs_only_for_explain_analyze() {
         use common_recordbatch::DfRecordBatch;
         use common_recordbatch::adapter::EstimatedRows;

@@ -55,7 +55,7 @@ SET datafusion.explain.show_statistics = false;
 -- SQLNESS PROTOCOL MYSQL
 SHOW VARIABLES datafusion.explain.show_statistics;
 
--- EXPLAIN ANALYZE shows Exact and Inexact estimated_rows alongside output_rows
+-- EXPLAIN ANALYZE shows Inexact estimated_rows alongside output_rows
 -- SQLNESS REPLACE (-+) -
 -- SQLNESS REPLACE (\s\s+) _
 -- SQLNESS REPLACE (peers=\[[^\]]*\]) peers=[REDACTED]
