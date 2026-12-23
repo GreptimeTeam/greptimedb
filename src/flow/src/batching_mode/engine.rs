@@ -2236,4 +2236,128 @@ GROUP BY l.number, time_window
         assert!(!engine.flow_exist_inner(42).await);
         assert!(!engine.runtime.read().await.shutdown_txs.contains_key(&42));
     }
+
+    fn tql_flow_test_table_info(
+        table_id: TableId,
+        name: &str,
+        columns: Vec<ColumnSchema>,
+        primary_key_indices: Vec<usize>,
+        value_indices: Vec<usize>,
+    ) -> table::metadata::TableInfo {
+        use table::metadata::{TableInfoBuilder, TableMetaBuilder};
+
+        let meta = TableMetaBuilder::empty()
+            .schema(Arc::new(Schema::new(columns)))
+            .primary_key_indices(primary_key_indices)
+            .value_indices(value_indices)
+            .engine("mito".to_string())
+            .next_column_id(8)
+            .build()
+            .unwrap();
+        TableInfoBuilder::default()
+            .table_id(table_id)
+            .table_version(0)
+            .name(name)
+            .meta(meta)
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_legacy_tql_flow_without_route_extension_recovers_against_native_sink() {
+        const QUERY: &str = r#"label_replace(some_metric, "__name__", "same", "__name__", "(.*)")"#;
+
+        let engine = new_test_engine_with_execution(Some(Arc::new(TestExecutionFactory {
+            entered: None,
+            release: None,
+            result: std::sync::Mutex::new(Some(Ok(Some(Arc::new(TestExecution {
+                manual_calls: Default::default(),
+                stops: Default::default(),
+            }))))),
+        })))
+        .await;
+        assert!(
+            !engine
+                .query_engine()
+                .engine_state()
+                .experimental_native_promql()
+        );
+
+        let source_info = tql_flow_test_table_info(
+            2048,
+            "some_metric",
+            vec![
+                ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                )
+                .with_time_index(true),
+                ColumnSchema::new("host", ConcreteDataType::string_datatype(), true),
+                ColumnSchema::new("val", ConcreteDataType::float64_datatype(), true),
+            ],
+            vec![1],
+            vec![2],
+        );
+        engine
+            .table_meta
+            .create_table_metadata(
+                source_info.clone(),
+                TableRouteValue::physical(vec![]),
+                HashMap::new(),
+            )
+            .await
+            .unwrap();
+
+        let sink_info = tql_flow_test_table_info(
+            2049,
+            "some_metric_sink",
+            vec![
+                ColumnSchema::new(
+                    "ts",
+                    ConcreteDataType::timestamp_millisecond_datatype(),
+                    false,
+                )
+                .with_time_index(true),
+                ColumnSchema::new(QUERY, ConcreteDataType::float64_datatype(), true),
+                ColumnSchema::new("host", ConcreteDataType::string_datatype(), true),
+                ColumnSchema::new("__name__", ConcreteDataType::string_datatype(), true),
+            ],
+            vec![2, 3],
+            vec![1],
+        );
+
+        let catalog = engine
+            .catalog_manager
+            .as_any()
+            .downcast_ref::<MemoryCatalogManager>()
+            .unwrap();
+        for (table_id, info) in [(2048, source_info), (2049, sink_info)] {
+            catalog
+                .register_table_sync(RegisterTableRequest {
+                    catalog: "greptime".to_string(),
+                    schema: "public".to_string(),
+                    table_name: info.name.clone(),
+                    table_id,
+                    table: table::test_util::EmptyTable::from_table_info(&info),
+                })
+                .unwrap();
+        }
+
+        let query_ctx = QueryContext::arc();
+        assert!(
+            query_ctx
+                .extension(query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY)
+                .is_none()
+        );
+        let mut args = flow_create_args(12, "some_metric_sink");
+        args.sql = format!("TQL EVAL (0, 15, '5s') {QUERY}");
+        args.source_table_ids = vec![2048];
+        args.eval_interval = Some(300);
+        args.query_ctx = Some(query_ctx.as_ref().clone());
+
+        assert_eq!(Some(12), engine.create_flow_inner(args).await.unwrap());
+        assert!(engine.flow_exist_inner(12).await);
+        engine.remove_flow_inner(12).await.unwrap();
+    }
 }
