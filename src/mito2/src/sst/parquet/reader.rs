@@ -1126,10 +1126,14 @@ impl ParquetReaderBuilder {
         if output.is_empty() {
             return output;
         }
-        // The proven rows already answer the term filters; other filters are
-        // applied to the rows read.
+        // The proven rows already answer the term filters. Indexes on other
+        // columns still narrow them, and other filters are applied to the
+        // rows read.
         if let Some(rows) = &self.exact_rows {
-            return exact_row_selection(rows, parquet_meta, Some(&output));
+            output = exact_row_selection(rows, parquet_meta, Some(&output));
+            if output.is_empty() {
+                return output;
+            }
         }
 
         self.prune_row_groups_by_inverted_index(

@@ -375,6 +375,7 @@ impl RegionScanner for UnorderedScan {
         let mut residual = Self::new(self.stream_ctx.residual(&plan.remaining_file_indices)?);
         residual.properties = residual_properties(residual.properties, &self.properties);
         let plan = self.statistics_split.take()?;
+        residual.term_selection = plan.term_selection;
         Some(StatisticsSplit {
             stats: plan.stats,
             residual: Box::new(residual) as RegionScannerRef,

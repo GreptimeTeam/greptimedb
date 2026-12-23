@@ -4028,6 +4028,59 @@ async fn test_metadata_aggr_counts_term_postings() {
         proven_rows += decision.rows(file).await.unwrap().len();
     }
     assert_eq!(proven_rows, 6);
+
+    // A count over a time range that covers the third file and cuts the
+    // second counts the third from metadata and selects the rows of the
+    // second; neither part reads the third.
+    let request = ScanRequest {
+        filters: vec![term("error"), col("ts").gt_eq(ts(5000))],
+        projection: Some(vec![metadata.column_index_by_name("field_0").unwrap()]),
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        select_term_rows: true,
+        ..Default::default()
+    };
+    let scan_region = || {
+        crate::read::scan_region::ScanRegion::new(
+            region.version(),
+            region.access_layer.clone(),
+            request.clone(),
+            crate::cache::CacheStrategy::EnableAll(cache.clone()),
+        )
+        .with_experimental_metadata_aggr(true)
+    };
+    let input = scan_region().scan_input().await.unwrap();
+    assert!(input.term_selection.is_none());
+    let split = input.statistics_split.unwrap();
+    assert_eq!(split.stats.exact_rows, Some(1));
+    let [remaining] = split.remaining_file_indices[..] else {
+        unreachable!("{:?}", split.remaining_file_indices)
+    };
+    let selection = split.term_selection.unwrap();
+    let file_id = |file: &crate::sst::file::FileHandle| file.file_id();
+    assert_eq!(
+        selection
+            .proven
+            .files
+            .iter()
+            .map(file_id)
+            .collect::<Vec<_>>(),
+        vec![input.files[remaining].file_id()]
+    );
+    assert_eq!(
+        selection
+            .residual
+            .files
+            .iter()
+            .map(file_id)
+            .collect::<Vec<_>>(),
+        vec![input.files[remaining].file_id()]
+    );
+
+    // The unordered scan hands the selection to its residual scan.
+    let mut scanner = scan_region().region_scanner().await.unwrap();
+    assert_eq!(scanner.name(), "UnorderedScan");
+    let mut residual = scanner.take_statistics_split().unwrap().residual;
+    assert!(residual.take_term_selection().is_some());
 }
 
 /// A file whose postings fail to read once is left to the residual part for
@@ -4213,7 +4266,7 @@ async fn test_term_selection_keeps_failed_file_residual() {
         select_term_rows: true,
         ..Default::default()
     };
-    let scan_region = || {
+    let scan_region = |request: &ScanRequest| {
         // A cold cache so every decision reads the index files.
         let cache = Arc::new(
             crate::cache::CacheManager::builder()
@@ -4232,7 +4285,7 @@ async fn test_term_selection_keeps_failed_file_residual() {
         .with_experimental_metadata_aggr(true)
     };
 
-    let input = scan_region().scan_input().await.unwrap();
+    let input = scan_region(&request).scan_input().await.unwrap();
     let selection = input.term_selection.unwrap();
     let Some(crate::read::scan_region::aggr::TermRole::Proven(decision)) =
         &selection.proven.term_role
@@ -4248,7 +4301,7 @@ async fn test_term_selection_keeps_failed_file_residual() {
 
     *fail_next.lock().unwrap() = Some(failed);
     reads.lock().unwrap().clear();
-    let scanner = scan_region().region_scanner().await.unwrap();
+    let scanner = scan_region(&request).region_scanner().await.unwrap();
     let plan = Arc::new(RegionScanExec::new(scanner, request.clone(), None).unwrap());
     let ctx = count_context();
     ctx.register_table("t", Arc::new(CountTable { plan }))
@@ -4338,6 +4391,38 @@ async fn test_term_selection_keeps_failed_file_residual() {
     };
     assert!(text_reads(&files[0]).await > 0);
     assert_eq!(text_reads(&files[1]).await, 0);
+
+    // A file whose postings failed to count is left to the residual scan
+    // without trying its postings again.
+    *fail_next.lock().unwrap() = Some(files[1].file_id().file_id().to_string());
+    let count_request = ScanRequest {
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        ..request.clone()
+    };
+    let input = scan_region(&count_request).scan_input().await.unwrap();
+    assert!(fail_next.lock().unwrap().is_none());
+    let split = input.statistics_split.unwrap();
+    assert_eq!(split.stats.exact_rows, Some(2));
+    let [uncounted] = split.uncounted_file_indices[..] else {
+        unreachable!("{:?}", split.uncounted_file_indices)
+    };
+    assert_eq!(input.files[uncounted].file_id(), files[1].file_id());
+    assert_eq!(split.remaining_file_indices, [uncounted]);
+    assert!(split.term_selection.is_none());
+
+    // The same holds when no file is counted and the scan has no split.
+    *fail_next.lock().unwrap() = Some(files[1].file_id().file_id().to_string());
+    let count_request = ScanRequest {
+        filters: vec![
+            count_request.filters[0].clone(),
+            col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(3000), None))),
+        ],
+        ..count_request
+    };
+    let input = scan_region(&count_request).scan_input().await.unwrap();
+    assert!(fail_next.lock().unwrap().is_none());
+    assert!(input.statistics_split.is_none());
+    assert!(input.term_selection.is_none());
 }
 
 /// A covered SST without native postings is scanned with the full filter next to
