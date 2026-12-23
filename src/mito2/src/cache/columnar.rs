@@ -443,7 +443,13 @@ impl PartArea {
                 reader,
             )
             .await
-            .map(Some)
+            .map(|(buffers, mut stats)| {
+                for range in &mut stats.loaded_ranges {
+                    range.start += self.bounds.start;
+                    range.end += self.bounds.start;
+                }
+                Some((buffers, stats))
+            })
             .map_err(|error| {
                 if let Some(source) = super::find_shared_page_source::<crate::error::Error>(&error)
                 {
@@ -537,33 +543,37 @@ where
     F: Future<Output = Result<T>> + Send + 'static,
 {
     let Some(manager) = cache.and_then(|c| c.memory.as_ref()) else {
-        return loader().await.map(Arc::new);
+        return Box::pin(loader()).await.map(Arc::new);
     };
     let (Some(decoded), Some(metrics)) = (
         &manager.sst_decoded_meta_cache,
         &manager.columnar_load_metrics,
     ) else {
-        return loader().await.map(Arc::new);
+        return Box::pin(loader()).await.map(Arc::new);
     };
     let key = SstDecodedMetaKey::Narthex(identity);
     if let Some(hit) = lookup(decoded, &key).await {
         return Ok(hit);
     }
-    let job = {
-        let decoded = decoded.clone();
-        let metrics = metrics.clone();
-        let worker_load = loader.clone();
-        async move {
-            load_cached(&decoded, &metrics, key, weight, async move {
-                worker_load().await
-            })
-            .await
+    // Read-ahead queues move each load to the heap. Boxing the miss keeps a hit cheap to queue.
+    Box::pin(async move {
+        let job = {
+            let decoded = decoded.clone();
+            let metrics = metrics.clone();
+            let worker_load = loader.clone();
+            async move {
+                load_cached(&decoded, &metrics, key, weight, async move {
+                    worker_load().await
+                })
+                .await
+            }
+        };
+        match manager.narthex_load_pool().run(job).await {
+            Some(result) => result,
+            None => metrics.loads.observe(loader()).await.map(Arc::new),
         }
-    };
-    match manager.narthex_load_pool().run(job).await {
-        Some(result) => result,
-        None => metrics.loads.observe(loader()).await.map(Arc::new),
-    }
+    })
+    .await
 }
 
 async fn lookup<T: MetadataValue>(

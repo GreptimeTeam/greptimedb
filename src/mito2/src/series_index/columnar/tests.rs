@@ -1698,6 +1698,146 @@ async fn opendal_reads_sparse_part_beyond_four_gib() {
     );
 }
 
+/// Holds reads of `gated` offsets until the gate opens.
+struct GatedRead {
+    inner: object_store::layers::mock::oio::Reader,
+    gated: std::ops::Range<u64>,
+    waiting: Arc<tokio::sync::Notify>,
+    gate: Arc<tokio::sync::Semaphore>,
+}
+impl GatedRead {
+    async fn wait(&self, range: object_store::layers::mock::BytesRange) {
+        if self.gated.contains(&range.offset()) {
+            self.waiting.notify_one();
+            drop(self.gate.acquire().await.unwrap());
+        }
+    }
+}
+impl object_store::layers::mock::Read for GatedRead {
+    async fn open(
+        &self,
+        range: object_store::layers::mock::BytesRange,
+    ) -> object_store::Result<(
+        object_store::layers::mock::RpRead,
+        Box<dyn object_store::layers::mock::oio::ReadStreamDyn>,
+    )> {
+        self.wait(range).await;
+        self.inner.open(range).await
+    }
+    async fn read(
+        &self,
+        range: object_store::layers::mock::BytesRange,
+    ) -> object_store::Result<(object_store::layers::mock::RpRead, object_store::Buffer)> {
+        self.wait(range).await;
+        self.inner.read(range).await
+    }
+}
+
+/// Blocks loaded ahead hold cache initializers, so they must finish without their stream.
+#[tokio::test]
+async fn paused_stream_does_not_stall_other_readers() {
+    use crate::cache::{CacheManager, CacheStrategy};
+    use object_store::layers::mock::MockLayerBuilder;
+
+    let store = store();
+    let meta = metadata();
+    let keys = (0..4)
+        .map(|tsid| new_sparse_primary_key(&["a", "x"], &meta, 1, tsid))
+        .collect::<Vec<_>>();
+    let format = ColumnarSeriesFormat {
+        block_rows: 1,
+        ..Default::default()
+    };
+    let handle = build(&format, &store, &[batch(&keys, false, 0)]).await;
+    let catalog = manifest(&store, &handle).await;
+    let bytes = store.read(&part_path(&handle, 0)).await.unwrap().to_bytes();
+    let trailer = Trailer::decode(
+        &bytes[bytes.len() - metadata::TRAILER_SIZE as usize..],
+        bytes.len() as u64,
+    )
+    .unwrap();
+    let root = &trailer.root.payload;
+    let page = metadata::Page::decode(
+        &root
+            .unpack(&bytes[root.offset as usize..root.end().unwrap() as usize])
+            .unwrap(),
+        &trailer.root,
+        1,
+        trailer.payload_end,
+        &catalog.tags,
+        true,
+    )
+    .unwrap();
+    let second_block = page.blocks().unwrap()[1]
+        .columns
+        .iter()
+        .map(|column| column.payload.offset)
+        .min()
+        .unwrap();
+
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let layer = MockLayerBuilder::default()
+        .reader_factory({
+            let (waiting, gate) = (waiting.clone(), gate.clone());
+            let gated = second_block..trailer.payload_end;
+            Arc::new(move |_, _, inner| {
+                Box::new(GatedRead {
+                    inner,
+                    gated: gated.clone(),
+                    waiting: waiting.clone(),
+                    gate: gate.clone(),
+                })
+            })
+        })
+        .build()
+        .unwrap();
+    let strategy = CacheStrategy::EnableAll(Arc::new(
+        CacheManager::builder()
+            .index_result_cache_size(1024 * 1024)
+            .build(),
+    ));
+    let reader = super::reader::ColumnarReader::open_cached(
+        store.layer(layer),
+        handle,
+        &region_dir(),
+        strategy.columnar_metadata(),
+    )
+    .await
+    .unwrap();
+    // Without a permit, only the block in use is read.
+    let budget = &super::reader::READ_AHEAD_PERMITS;
+    let permits = budget
+        .acquire_many(budget.available_permits() as u32)
+        .await
+        .unwrap();
+    let mut limited = reader.read(request(&[TSID_COLUMN])).unwrap();
+    assert_eq!(1, limited.try_next().await.unwrap().unwrap().num_rows());
+    tokio::time::timeout(Duration::from_millis(100), waiting.notified())
+        .await
+        .expect_err("a block must not be read ahead without a permit");
+    drop((limited, permits));
+
+    let mut paused = reader.read(request(&[TSID_COLUMN])).unwrap();
+    assert_eq!(1, paused.try_next().await.unwrap().unwrap().num_rows());
+    tokio::time::timeout(Duration::from_secs(5), waiting.notified())
+        .await
+        .expect("the next block must be read ahead");
+    gate.add_permits(1);
+
+    let batches = tokio::time::timeout(
+        Duration::from_secs(5),
+        reader
+            .read(request(&[TSID_COLUMN]))
+            .unwrap()
+            .try_collect::<Vec<_>>(),
+    )
+    .await
+    .expect("a paused stream must not block another reader")
+    .unwrap();
+    assert_eq!(4, batches.iter().map(RecordBatch::num_rows).sum::<usize>());
+}
+
 type RecordedReads = Arc<std::sync::Mutex<Vec<(String, object_store::layers::mock::BytesRange)>>>;
 
 fn record_reads(store: ObjectStore) -> (ObjectStore, RecordedReads) {
