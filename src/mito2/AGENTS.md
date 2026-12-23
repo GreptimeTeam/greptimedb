@@ -29,7 +29,7 @@ snapshot isolation). It implements the `RegionEngine` trait from `store-api`.
 | `series_index` | `src/mito2/src/series_index/` | Native series and samples codecs, exact-key discovery and manifest-backed series index maintenance |
 | `read` | `src/mito2/src/read/` | `ScanRegion`, merge, dedup, projection, streaming |
 | `manifest` | `src/mito2/src/manifest/` | `RegionManifestManager`, manifest actions/edits |
-| `cache` | `src/mito2/src/cache.rs` | Write/file/page caches |
+| `cache` | `src/mito2/src/cache.rs` | Write/file/page caches, and the optional [`RemoteCache`](src/cache/remote_cache.rs) hook |
 | `gc` | `src/mito2/src/gc.rs`, `src/mito2/src/gc/` | Dropped-file cleanup worker |
 | `schedule` | `src/mito2/src/schedule/` | Local/remote background job scheduling |
 | `remap_manifest` | `src/mito2/src/remap_manifest.rs` | Manifest path remapping for region copy/migration |
@@ -95,6 +95,27 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
 
 ## When you change X, also touch Y
 
+- **Remote cache** (`cache/remote_cache.rs`, compiled with the `enterprise`
+  feature only): a plugin may install a `RemoteCacheRef`. Scans then read Parquet data ranges from it after the local
+  write cache misses, each range-read batch querying the cache once for one
+  physical object, and fall back to the object store for the ranges it cannot
+  answer. A merge output is shared only when the picker authorized a window:
+  `PickerOutput.cache_window_start` reaches `CompactionUnit` and
+  `CompactionJob`, and only the remote whole-plan entry (`merge_ssts`) turns it
+  into a `RemoteWriteContext` that bypasses each `ParquetWriter` file to the
+  cache. Local unit execution, including a fallback after a rejected remote
+  submission, authorizes nothing. Read routing may report an unknown window as
+  `0`, but a write authorization only matches a successfully aligned window.
+  The writer checks the bypass budget before splitting the upload into chunks.
+  If one encoded row group exceeds the budget, the writer skips caching for
+  the entire SST and continues the upload.
+  A bypass cancels its forwarding task on every unsuccessful end, including a
+  queue that cannot take the Finish frame; only a queued Finish hands the
+  stream to the consumer. Without the feature the engine has no cache module,
+  no bypass, and no read or write hook; `PickerOutput.cache_window_start`
+  remains as inert plan metadata.
+  `cache/window.rs` holds the alignment TWCS grouping and cache routing share.
+  Without an installed plugin nothing changes.
 - **Manifest format** (`manifest/action.rs`): affects crash recovery and
   follower replay. `FileMeta::indexes` identifies whole columns and JSON paths.
   A missing `json_path` denotes a whole-column index. Keep it backward compatible.
@@ -153,6 +174,16 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   by inspecting individual files. Parquet flat/primary-key layouts may coexist.
 
 - Narthex L0 flush publishes samples and their series indexes in one edit. Sample compaction and series merging rewrite separate files. Keep the samples and series format specs focused on persisted layout, field semantics, and compatibility. Narthex index selection and scheduling policy lives in `series_index/task.rs`.
+
+- A Narthex flush may omit an index row when a published index already covers it
+  (`series_index/cache.rs`). Readers discover persisted series only through the
+  index, so this is safe only while three rules hold: entries are installed after
+  the edit that publishes the row is applied (`commit_written`), every path that
+  deletes or replaces an index invalidates the owning window (`invalidate_owner`,
+  `invalidate_buckets`, and `register_region` / `handle_region_sync` for a replaced
+  region instance), and a part's retry record (`UncommittedSsts::track_series_index_record`)
+  never outlives the file it names. Cache entries are scoped by the routing version,
+  so a partition change retires them without an explicit invalidation.
 
 - Flat batches end with the time index, `__primary_key`, `__sequence`, and
   `__op_type`, and readers find them by position (`sst/parquet/flat_format.rs`).

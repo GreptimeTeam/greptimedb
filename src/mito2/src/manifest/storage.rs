@@ -507,6 +507,22 @@ impl ManifestObjectStore {
         self.checkpoint_storage.publish_checkpoint(checkpoint).await
     }
 
+    /// Load a checkpoint whose pointer was already read by the compaction opener.
+    pub(crate) async fn load_pointed_checkpoint(
+        &mut self,
+        metadata: checkpoint::CheckpointMetadata,
+    ) -> Result<Option<(ManifestVersion, Vec<u8>)>> {
+        self.checkpoint_storage.load_checkpoint(metadata).await
+    }
+
+    pub(crate) fn account_open_checkpoint(&self, version: ManifestVersion, bytes: u64) {
+        use self::size_tracker::Tracker;
+        self.size_tracker
+            .checkpoint_tracker()
+            .record(version, bytes);
+        self.retain_manifest_size_after(version);
+    }
+
     /// Load the latest checkpoint.
     /// Return manifest version and the raw [RegionCheckpoint](crate::manifest::action::RegionCheckpoint) content if any
     /// Also applies the checkpoint retention rule to the tracked size.

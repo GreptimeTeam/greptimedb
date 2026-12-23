@@ -37,10 +37,11 @@ use store_api::metadata::ColumnMetadata;
 use store_api::region_request::PathType;
 use store_api::storage::{ColumnId, FileId, IndexVersion, RegionId, SequenceNumber};
 
-use crate::access_layer::AccessLayerRef;
+use crate::access_layer::{AccessLayerRef, TempFileCleaner};
 use crate::cache::CacheManagerRef;
 use crate::cache::file_cache::{FileType, IndexKey};
 use crate::region::options::IndexOptions;
+use crate::series_index::samples::NarthexFlushOutputsHandle;
 use crate::sst::file_metadata::MetadataRef;
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::file_ref::{FileReferenceManager, FileReferenceManagerRef};
@@ -567,6 +568,9 @@ pub struct ColumnIndexMetadata {
 }
 
 /// A configured JSON path index that could not be built for this SST.
+///
+/// An empty `path` marks a whole-column native full-text index skipped because the
+/// SST's data exceeded the native index limits in effect when it was indexed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JsonPathIndexSkip {
     pub column_id: ColumnId,
@@ -777,6 +781,8 @@ impl FileMeta {
     ///   for the same column, path, and index type.
     /// - When the configuration requires Bloom full-text indexing, a built index must meet the
     ///   minimum Bloom format version, even if the SST also records a skip for that target.
+    /// - A native full-text index is not satisfied by a Bloom index that records its version.
+    /// - A whole-column skip satisfies only a native full-text index.
     /// - A built JSON path index whose configuration was removed makes the SST inconsistent.
     ///   A skip left over from a removed configuration is harmless.
     pub fn is_index_consistent_with_region(
@@ -811,6 +817,8 @@ impl FileMeta {
                                    inverted: bool,
                                    fulltext: Option<&FulltextOptions>,
                                    skipping: bool| {
+                let native = fulltext
+                    .is_some_and(|opts| opts.enable && opts.backend != FulltextBackend::Bloom);
                 let fulltext_version = fulltext.filter(|opts| opts.enable).map(|opts| {
                     if opts.backend == FulltextBackend::Bloom {
                         FULLTEXT_BLOOM_VERSION
@@ -834,8 +842,21 @@ impl FileMeta {
                             .map(|index| index.fulltext_bloom_version),
                     };
                     match version {
-                        Some(version) if version >= required => continue,
+                        // Only Bloom indexes record a version; the native reader cannot use them.
+                        Some(version)
+                            if version >= required
+                                && !(native && kind == IndexType::FulltextIndex && version > 0) =>
+                        {
+                            continue;
+                        }
                         None if path.is_some_and(|path| skipped.contains(&(id, path, kind))) => {
+                            continue;
+                        }
+                        None if path.is_none()
+                            && native
+                            && kind == IndexType::FulltextIndex
+                            && skipped.contains(&(id, &[], kind)) =>
+                        {
                             continue;
                         }
                         _ => {}
@@ -1377,6 +1398,11 @@ pub(crate) enum NarthexFileKind {
 pub(crate) struct UncommittedSsts {
     region_id: RegionId,
     files: Arc<Mutex<HashMap<FileId, UncommittedFile>>>,
+    /// Reuse records of the encoded parts this job wrote, keyed by every file they name.
+    ///
+    /// A record is dropped when one of its files is deleted and when the edit that references
+    /// them is published, so it never outlives what it names.
+    series_index_records: Arc<Mutex<HashMap<FileId, NarthexFlushOutputsHandle>>>,
     access_layer: AccessLayerRef,
     cache_manager: Option<CacheManagerRef>,
 }
@@ -1415,6 +1441,7 @@ impl UncommittedSsts {
         Self {
             region_id,
             files: Arc::new(Mutex::new(HashMap::new())),
+            series_index_records: Arc::new(Mutex::new(HashMap::new())),
             access_layer,
             cache_manager,
         }
@@ -1457,6 +1484,18 @@ impl UncommittedSsts {
         }
     }
 
+    /// Ties the retry record of `file` to the file itself.
+    pub(crate) fn track_series_index_record(
+        &self,
+        file_id: FileId,
+        record: NarthexFlushOutputsHandle,
+    ) {
+        self.series_index_records
+            .lock()
+            .unwrap()
+            .insert(file_id, record);
+    }
+
     /// Tracks an SST before it is uploaded, so a cancelled upload is still removed.
     pub(crate) fn track_before_upload(&self, file_id: FileId, with_index: bool) {
         self.files.lock().unwrap().insert(
@@ -1474,6 +1513,17 @@ impl UncommittedSsts {
     /// may become visible, its SSTs must be retained to avoid deleting referenced files.
     pub(crate) fn disarm_cleanup(&self) {
         self.files.lock().unwrap().clear();
+    }
+
+    /// Drops the retry records of the series indexes a published edit references.
+    ///
+    /// A published index is committed and applied, so no retry reuses it. Dropping the record
+    /// also releases the rows it kept and the reservation they still held.
+    pub(crate) fn release_series_index_records(&self) {
+        let records = std::mem::take(&mut *self.series_index_records.lock().unwrap());
+        for record in records.into_values() {
+            record.clear();
+        }
     }
 
     #[cfg(test)]
@@ -1534,6 +1584,13 @@ impl UncommittedSsts {
                             location::narthex_samples_dir(&region_dir, id)
                         }
                         NarthexFileKind::SeriesIndex => {
+                            // A record that outlived the file it names would let a retry publish
+                            // a missing object.
+                            if let Some(record) =
+                                self.series_index_records.lock().unwrap().remove(&id)
+                            {
+                                record.clear();
+                            }
                             // Cancellation can leave the initial Puffin before its metadata is returned.
                             let index_id =
                                 RegionIndexId::new(RegionFileId::new(self.region_id, id), 0);
@@ -1552,6 +1609,18 @@ impl UncommittedSsts {
                 );
                 failure = Some(error);
             }
+        }
+        if !file_ids.is_empty() {
+            // An aborted write leaves its temporary file behind.
+            let store = self
+                .cache_manager
+                .as_ref()
+                .and_then(|c| c.write_cache())
+                .map(|c| c.file_cache().local_store())
+                .unwrap_or_else(|| self.access_layer.object_store().clone());
+            TempFileCleaner::new(self.region_id, store)
+                .clean_uncommitted(file_ids.iter().map(|(id, _)| *id))
+                .await;
         }
         delete_files(
             self.region_id,
@@ -2428,5 +2497,21 @@ mod tests {
         // Tantivy indexes carry no bloom version.
         let tantivy = fulltext_column(FulltextBackend::Tantivy);
         assert!(file_meta(0).is_index_consistent_with_region(&tantivy, &IndexOptions::default()));
+        // A column switched from Bloom to native needs a rebuild.
+        assert!(
+            !file_meta(FULLTEXT_BLOOM_VERSION)
+                .is_index_consistent_with_region(&tantivy, &IndexOptions::default())
+        );
+
+        let skipped = FileMeta {
+            json_path_index_skips: vec![JsonPathIndexSkip {
+                column_id: 1,
+                path: Vec::new(),
+                index_type: IndexType::FulltextIndex,
+            }],
+            ..Default::default()
+        };
+        assert!(skipped.is_index_consistent_with_region(&tantivy, &IndexOptions::default()));
+        assert!(!skipped.is_index_consistent_with_region(&bloom, &IndexOptions::default()));
     }
 }

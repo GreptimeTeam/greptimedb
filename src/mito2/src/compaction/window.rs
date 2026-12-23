@@ -160,6 +160,7 @@ impl Picker for WindowedCompactionPicker {
             .context(JoinSnafu)?;
 
         Ok(Some(PickerOutput {
+            cache_window_start: None,
             outputs,
             expired_ssts,
             time_window_size: time_window,

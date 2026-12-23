@@ -109,12 +109,7 @@ impl RuntimeSwitchManager {
             return Ok(true);
         }
 
-        let exists = self.exists(LEGACY_MAINTENANCE_KEY).await?;
-        if exists {
-            return Ok(true);
-        }
-
-        Ok(false)
+        self.exists(LEGACY_MAINTENANCE_KEY).await
     }
 
     // Pauses handling of incoming procedure requests.

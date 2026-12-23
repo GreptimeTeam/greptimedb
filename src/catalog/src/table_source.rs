@@ -178,11 +178,10 @@ mod tests {
             .unwrap()
     }
 
-    #[tokio::test]
-    async fn test_resolve_view() {
-        let mut query_ctx = QueryContext::with_channel("greptime", "public", Channel::Postgres);
-        query_ctx.set_extension("test_user", "alice");
-        let query_ctx = Arc::new(query_ctx);
+    fn view_catalog() -> (
+        Arc<crate::kvbackend::KvBackendCatalogManager>,
+        TableMetadataManager,
+    ) {
         let backend = Arc::new(MemoryKvBackend::default());
         let layered_cache_builder = LayeredCacheRegistryBuilder::default()
             .add_cache_registry(CacheRegistryBuilder::default().build());
@@ -203,7 +202,15 @@ mod tests {
         .with_process_manager(Arc::new(ProcessManager::new(String::new(), None)))
         .build();
 
-        let table_metadata_manager = TableMetadataManager::new(backend);
+        (catalog_manager, TableMetadataManager::new(backend))
+    }
+
+    #[tokio::test]
+    async fn test_resolve_view() {
+        let mut query_ctx = QueryContext::with_channel("greptime", "public", Channel::Postgres);
+        query_ctx.set_extension("test_user", "alice");
+        let query_ctx = Arc::new(query_ctx);
+        let (catalog_manager, table_metadata_manager) = view_catalog();
         let mut view_info = common_meta::key::test_utils::new_test_table_info(1024);
         view_info.table_type = TableType::View;
         let logical_plan = vec![1, 2, 3];
@@ -287,6 +294,102 @@ Projection: person.id AS a, person.name AS b
                 panic!("{schema}.{table} should be denied through the view");
             };
             assert_eq!(error.status_code(), StatusCode::AccessDenied, "{error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_resolve_view_avoids_pg_catalog_fallback_and_reuses_execution_context() {
+        use datafusion::datasource::provider_as_source;
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use session::context::QueryContextBuilder;
+
+        struct GraphDecoder;
+
+        #[async_trait::async_trait]
+        impl SubstraitPlanDecoder for GraphDecoder {
+            async fn decode(
+                &self,
+                _: bytes::Bytes,
+                catalog_list: Arc<dyn CatalogProviderList>,
+                _: bool,
+            ) -> QueryResult<LogicalPlan> {
+                let catalog = catalog_list.catalog("greptime").unwrap();
+                assert!(
+                    catalog
+                        .schema("public")
+                        .unwrap()
+                        .table("pg_namespace")
+                        .await
+                        .is_err()
+                );
+                let provider = catalog
+                    .schema("greptime_private")
+                    .unwrap()
+                    .table("semantic_entities")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                Ok(LogicalPlanBuilder::scan(
+                    "semantic_entities",
+                    provider_as_source(provider),
+                    None,
+                )
+                .unwrap()
+                .project(vec![col("entity_id")])
+                .unwrap()
+                .build()
+                .unwrap())
+            }
+        }
+
+        let (manager, metadata) = view_catalog();
+        manager.set_entity_graph_provider(Arc::new(
+            crate::system_schema::semantic_graph::tests::CallerGraph,
+        ));
+        let mut view = common_meta::key::test_utils::new_test_table_info(1024);
+        view.table_type = TableType::View;
+        metadata
+            .create_view_metadata(
+                view.clone(),
+                vec![1, 2, 3],
+                HashSet::new(),
+                vec!["entity_id".into()],
+                vec!["entity_id".into()],
+                "definition".into(),
+            )
+            .await
+            .unwrap();
+
+        let ctx = QueryContextBuilder::default()
+            .current_catalog("greptime".into())
+            .current_schema("public".into())
+            .channel(Channel::Postgres)
+            .build();
+        let mut table_provider =
+            DfTableSourceProvider::new(manager, true, Arc::new(ctx), Arc::new(GraphDecoder), true);
+        let source = table_provider
+            .resolve_table(TableReference::bare(view.name.clone()))
+            .await
+            .unwrap();
+        let plan = LogicalPlanBuilder::scan(view.name, source, None)
+            .unwrap()
+            .build()
+            .unwrap();
+        for reader in ["reader_a", "reader_b"] {
+            let mut config = SessionConfig::new();
+            config.set_extension(Arc::new(QueryContext::with("greptime", reader)));
+            let batches = SessionContext::new_with_config(config)
+                .execute_logical_plan(plan.clone())
+                .await
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            assert_eq!(
+                datatypes::arrow_array::string_array_value_at_index(batches[0].column(0), 0)
+                    .unwrap(),
+                reader
+            );
         }
     }
 }
