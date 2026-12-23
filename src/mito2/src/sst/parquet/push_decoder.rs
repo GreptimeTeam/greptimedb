@@ -45,8 +45,8 @@ use crate::error::{
     Error, LoadParquetPageSnafu, OpenDalSnafu, ReadParquetSnafu, Result, UnexpectedSnafu,
 };
 use crate::metrics::{READ_AHEAD_BYTES, READ_STAGE_ELAPSED, READ_STAGE_FETCH_PAGES};
+use crate::sst::byte_range;
 use crate::sst::file::RegionFileId;
-use crate::sst::parquet::helper::fetch_byte_ranges;
 use crate::sst::parquet::row_group::{ParquetFetchMetrics, compute_total_range_size};
 
 /// Fetches parquet byte ranges through Greptime's cache hierarchy.
@@ -132,8 +132,10 @@ impl SstParquetRangeFetcher {
                 if self.file_size_hint != 0 {
                     return Ok(self.file_size_hint);
                 }
-                if let Some(cache) = self.cache_strategy.parquet_page_cache()
-                    && let Some(size) = cache.known_file_size(self.region_file_id, ranges).await
+                if let Some(cache) = self.cache_strategy.sst_page_cache()
+                    && let Some(size) = cache
+                        .known_parquet_file_size(self.region_file_id, ranges)
+                        .await
                 {
                     return Ok(size);
                 }
@@ -176,10 +178,10 @@ impl SstParquetRangeFetcher {
             local: self.fetch_metrics.as_ref().map(|_| Mutex::default()),
             remote: self.fetch_metrics.as_ref().map(|_| Mutex::default()),
         };
-        let output = if let Some(cache) = self.cache_strategy.parquet_page_cache() {
+        let output = if let Some(cache) = self.cache_strategy.sst_page_cache() {
             let size = self.resolve_file_size(ranges).await?;
             let (output, stats) = cache
-                .fetch(self.region_file_id, size, ranges, &reader)
+                .fetch_parquet(self.region_file_id, size, ranges, &reader)
                 .await
                 .map_err(|error| {
                     if let Some(source) = crate::cache::find_shared_page_source::<Error>(&error) {
@@ -460,10 +462,14 @@ impl ParquetRangeReader<'_> {
                     .with_label_values(&["cache_miss_read"])
                     .start_timer();
                 let start = self.remote.as_ref().map(|_| Instant::now());
-                let data =
-                    fetch_byte_ranges(&fetcher.file_path, fetcher.object_store.clone(), &missing)
-                        .await
-                        .context(OpenDalSnafu)?;
+                let data = byte_range::fetch(
+                    &fetcher.object_store,
+                    &fetcher.file_path,
+                    &missing,
+                    byte_range::MERGE_GAP,
+                )
+                .await
+                .context(OpenDalSnafu)?;
                 if let (Some(metrics), Some(start)) = (&self.remote, start) {
                     // Report the merged fetch size, like an uncached read does.
                     let merged = compute_total_range_size(&missing).1;
@@ -485,9 +491,14 @@ impl ParquetRangeReader<'_> {
             .with_label_values(&["cache_miss_read"])
             .start_timer();
         let start = self.remote.as_ref().map(|_| Instant::now());
-        let data = fetch_byte_ranges(&fetcher.file_path, fetcher.object_store.clone(), ranges)
-            .await
-            .context(OpenDalSnafu)?;
+        let data = byte_range::fetch(
+            &fetcher.object_store,
+            &fetcher.file_path,
+            ranges,
+            byte_range::MERGE_GAP,
+        )
+        .await
+        .context(OpenDalSnafu)?;
         if let (Some(metrics), Some(start)) = (&self.remote, start) {
             metrics.lock().unwrap().record(ranges.len(), bytes, start);
         }
@@ -977,7 +988,7 @@ mod tests {
         let bulk = enable_all
             .clone()
             .with_read_policy(ScanReadPolicy::BulkOnce);
-        let pages = enable_all.parquet_page_cache().unwrap();
+        let pages = enable_all.sst_page_cache().unwrap();
         let fetch = |id, path: &str, strategy: &CacheStrategy| {
             SstParquetRangeFetcher::new(id, path.into(), remote.clone(), strategy.clone(), None)
         };
@@ -993,7 +1004,7 @@ mod tests {
                 .unwrap(),
             remote_bytes
         );
-        assert!(pages.known_file_size(hot, &ranges).await.is_some());
+        assert!(pages.known_parquet_file_size(hot, &ranges).await.is_some());
 
         // Replace the remote object with different same-length bytes so a
         // bulk-once read cannot accidentally succeed by reading the warmed hot pages.
@@ -1015,8 +1026,8 @@ mod tests {
                 updated_bytes
             );
         }
-        assert!(pages.known_file_size(cold, &ranges).await.is_none());
-        assert!(pages.known_file_size(hot, &ranges).await.is_some());
+        assert!(pages.known_parquet_file_size(cold, &ranges).await.is_none());
+        assert!(pages.known_parquet_file_size(hot, &ranges).await.is_some());
         assert_eq!(
             fetch(hot, "remote.parquet", &enable_all)
                 .fetch_bytes_with_cache(&ranges)
@@ -1039,7 +1050,7 @@ mod tests {
                 .unwrap(),
             vec![Bytes::from_static(b"loc"), Bytes::from_static(b"al!")]
         );
-        assert!(pages.known_file_size(warm, &ranges).await.is_none());
+        assert!(pages.known_parquet_file_size(warm, &ranges).await.is_none());
 
         // It queues no download. The worker downloads in queue order, so once a
         // later download lands, an earlier one would have landed too.
@@ -1060,7 +1071,7 @@ mod tests {
     #[tokio::test]
     async fn test_page_fetch_partial_hits_preserve_request_metrics() {
         use crate::cache::CacheManager;
-        use crate::cache::parquet_page::PAGE_SIZE;
+        use crate::cache::sst_page::PAGE_SIZE;
         use object_store::services::Memory;
         use std::sync::Arc;
         use store_api::storage::{FileId, RegionId};
@@ -1141,7 +1152,7 @@ mod tests {
         use store_api::storage::{FileId, RegionId};
 
         use crate::cache::CacheManager;
-        use crate::cache::parquet_page::PAGE_SIZE;
+        use crate::cache::sst_page::PAGE_SIZE;
 
         struct CountingReader {
             inner: mock::oio::Reader,
@@ -1354,7 +1365,7 @@ mod tests {
     #[tokio::test]
     async fn test_cached_and_disabled_fetch_return_identical_ranges() {
         use crate::cache::CacheManager;
-        use crate::cache::parquet_page::PAGE_SIZE;
+        use crate::cache::sst_page::PAGE_SIZE;
         use object_store::services::Memory;
         use std::sync::Arc;
         use store_api::storage::{FileId, RegionId};

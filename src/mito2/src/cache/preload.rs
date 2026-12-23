@@ -52,7 +52,7 @@ use crate::metrics::{
     WRITE_CACHE_INFLIGHT_DOWNLOAD,
 };
 use crate::region::version::Version;
-use crate::region::{MitoRegion, MitoRegionRef, RegionLeaderState, RegionRoleState};
+use crate::region::{LeaderState, MitoRegion, MitoRegionRef};
 use crate::sst::file::{FileFormat, FileHandle, FileMeta, RegionFileId};
 use crate::sst::location;
 use crate::worker::WorkerListener;
@@ -668,17 +668,10 @@ fn visible_handle(
 
 fn region_accepts_preload(region: &MitoRegion) -> bool {
     !region.manifest_ctx.is_stopped()
-        && matches!(
-            region.state(),
-            RegionRoleState::Leader(
-                RegionLeaderState::Writable
-                    | RegionLeaderState::Editing
-                    | RegionLeaderState::Altering
-                    | RegionLeaderState::Staging
-                    | RegionLeaderState::EnteringStaging
-                    | RegionLeaderState::EndingStaging
-            )
-        )
+        && region
+            .state()
+            .into_leader_state()
+            .is_some_and(LeaderState::can_preload)
 }
 
 async fn execute_preload_job(

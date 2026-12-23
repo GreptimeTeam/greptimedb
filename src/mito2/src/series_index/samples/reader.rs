@@ -38,7 +38,7 @@ use store_api::storage::{RegionId, SequenceNumber, consts};
 use tokio::sync::OnceCell;
 
 use crate::cache::columnar::{
-    self as metadata_cache, MetadataCache, MetadataIdentity, MetadataPart, ObjectReader, PartArea,
+    self as metadata_cache, MetadataIdentity, NarthexCache, NarthexPartKey, ObjectReader, PartArea,
 };
 use crate::error::{ComputeArrowSnafu, NewRecordBatchSnafu, OpenDalSnafu, Result};
 use crate::read::scan_util::SamplesReadMetrics;
@@ -56,9 +56,9 @@ use crate::series_index::samples::{
     FLOAT64_ENCODING, Manifest, MetricSeriesId, PartDescriptor, SHUFFLED_FLOAT64_ENCODING,
     SamplesSchema, TimestampUnit, ValueColumn, codec, histogram, invalid, require, unsupported,
 };
+use crate::sst::byte_range;
 use crate::sst::file::{FileFormat, FileHandle, NarthexSamplePartMeta, NarthexSamplesMeta};
 use crate::sst::location;
-use crate::sst::parquet::helper::MERGE_GAP;
 
 pub(crate) struct SamplesDescriptor {
     use_file_sequence: bool,
@@ -285,7 +285,7 @@ pub(crate) struct SamplesReader {
     store: ObjectStore,
     manifest: Arc<Manifest>,
     schema: SchemaRef,
-    cache: Option<MetadataCache>,
+    cache: Option<NarthexCache>,
     handle: FileHandle,
     parts: PartReaders,
     prefix: Arc<str>,
@@ -293,20 +293,22 @@ pub(crate) struct SamplesReader {
 impl SamplesReader {
     /// A foreign file belongs to a different sequence domain. A local file's sequence is
     /// normally only an upper bound; substitute it only when the producer opted in.
+    /// A copied file has no sequence of its own and keeps the one it was read at.
     pub(crate) fn sequence_override(&self, target: RegionId) -> Option<SequenceNumber> {
         let file = self.handle.meta_ref();
-        if file.region_id != target || (!file.preserve_row_sequence && self.use_file_sequence) {
-            file.sequence.map(|seq| seq.get())
-        } else {
-            None
-        }
+        let admitted =
+            file.region_id != target || (!file.preserve_row_sequence && self.use_file_sequence);
+        file.sequence
+            .filter(|_| admitted)
+            .or(file.copied_row_sequence)
+            .map(|seq| seq.get())
     }
 
     pub(crate) async fn open_cached(
         store: ObjectStore,
         handle: FileHandle,
         region_dir: &str,
-        cache: Option<MetadataCache>,
+        cache: Option<NarthexCache>,
     ) -> Result<Self> {
         Self::open_for_scan(store, handle, region_dir, cache, None).await
     }
@@ -315,7 +317,7 @@ impl SamplesReader {
         store: ObjectStore,
         handle: FileHandle,
         region_dir: &str,
-        cache: Option<MetadataCache>,
+        cache: Option<NarthexCache>,
         reporter: Option<crate::read::scan_util::PartitionMetrics>,
     ) -> Result<Self> {
         let file = handle.meta_ref();
@@ -409,7 +411,7 @@ impl SamplesReader {
         store: ObjectStore,
         handle: FileHandle,
         prefix: &str,
-        cache: Option<&MetadataCache>,
+        cache: Option<&NarthexCache>,
         reporter: Option<&crate::read::scan_util::PartitionMetrics>,
     ) -> Result<(SamplesDescriptor, PartReaders)> {
         let file = handle.meta_ref();
@@ -603,7 +605,7 @@ impl SamplesFormatReader for SamplesReader {
                         result
                     }).await?;
                     let reader = reader.clone().with_refill();
-                    let object = MetadataPart { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.file_id, part_id: part.part_id };
+                    let object = NarthexPartKey { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.file_id, part_id: part.part_id };
                     let descriptor = part.clone();
                     let point = ids.filter(|ids| ids.len() == 1).and_then(|ids| ids.first()).copied();
                     let groups = if let Some(id) = point {
@@ -718,7 +720,7 @@ impl SamplesFormatReader for SamplesReader {
                 let reader = parts[part.part_id as usize].get_or_try_init(|| async {
                     ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(part.part_id), &store, &path, samples.parts[part.part_id as usize].file_size).await
                 }).await?;
-                let object = MetadataPart { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.file_id, part_id: part.part_id };
+                let object = NarthexPartKey { samples_location: Some((handle.region_id(), prefix.clone())), generation: manifest.file_id, part_id: part.part_id };
                 let metadata_started = Instant::now();
                 let directories = tail_groups.clone();
                 let descriptor = part.clone();
@@ -1179,9 +1181,9 @@ fn matches(bounds: Bounds, request: &SamplesReadRequest, ids: Option<&[MetricSer
 
 /// Reuses validated immutable metadata; traversal remains local to each stream.
 async fn load_metadata_page(
-    cache: Option<&MetadataCache>,
+    cache: Option<&NarthexCache>,
     reader: &ObjectReader,
-    part: MetadataPart,
+    part: NarthexPartKey,
     reference: &PageReference,
     depth: u32,
     areas: Areas,
@@ -1895,7 +1897,7 @@ const MAX_READ_BYTES: u64 = 256 * 1024;
 const LEAF_READ_AHEAD: usize = 8;
 
 /// A full scan can skip a value column between every pair of timestamp blocks.
-/// Full-scan read-ahead shares Parquet's `MERGE_GAP` with the series reader
+/// Full-scan read-ahead shares [`byte_range::MERGE_GAP`] with the series reader
 /// to amortize remote reads across skipped chunks. The window still caps bytes
 /// fetched. Filtered scans and single-block retries keep the smaller gap.
 fn prefetch_gap(request: &SamplesReadRequest, manifest: &Manifest) -> u64 {
@@ -1912,7 +1914,7 @@ fn prefetch_gap(request: &SamplesReadRequest, manifest: &Manifest) -> u64 {
     {
         return MAX_READ_GAP;
     }
-    MERGE_GAP as u64
+    byte_range::MERGE_GAP as u64
 }
 
 /// Allows bounded over-read to amortize filesystem and scheduling costs.
@@ -2278,7 +2280,7 @@ mod tests {
             vec![0..MAX_READ_BYTES, MAX_READ_BYTES..MAX_READ_BYTES + 1],
             merge_read_ranges(
                 &[0..MAX_READ_BYTES, MAX_READ_BYTES..MAX_READ_BYTES + 1],
-                MERGE_GAP as u64
+                byte_range::MERGE_GAP as u64
             )
         );
     }

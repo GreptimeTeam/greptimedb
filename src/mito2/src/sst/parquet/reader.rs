@@ -1987,7 +1987,7 @@ impl RowGroupReaderBuilder {
         let charge = PrefetchedRanges::charge_of(
             &ranges,
             self.cache_strategy
-                .parquet_page_cache()
+                .sst_page_cache()
                 .map(|cache| cache.page_size()),
         );
         if charge > max_len {

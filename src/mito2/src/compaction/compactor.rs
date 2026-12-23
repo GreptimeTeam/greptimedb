@@ -65,7 +65,7 @@ use crate::manifest::manager::{
 };
 use crate::region::options::{MergeMode, RegionOptions};
 use crate::region::version::VersionRef;
-use crate::region::{ManifestContext, RegionLeaderState, RegionRoleState};
+use crate::region::{LeaderState, ManifestContext, RegionState};
 use crate::schedule::scheduler::LocalScheduler;
 use crate::series_index::SeriesIndexMergeRegion;
 use crate::sst::FormatType;
@@ -103,6 +103,8 @@ pub struct CompactionVersion {
     /// None means no barrier; Some(0) conservatively represents an unknown bound.
     /// Keep only the value so background compaction cannot pin flushed memtables.
     pub(crate) memtable_min_sequence: Option<SequenceNumber>,
+    /// Flushed sequence of the same Version as `ssts`.
+    pub(crate) flushed_sequence: SequenceNumber,
     /// Inferred compaction time window.
     pub(crate) compaction_time_window: Option<Duration>,
 }
@@ -118,6 +120,7 @@ impl From<VersionRef> for CompactionVersion {
             } else {
                 None
             },
+            flushed_sequence: value.flushed_sequence,
             compaction_time_window: value.compaction_time_window,
         }
     }
@@ -304,6 +307,7 @@ pub(crate) async fn test_compaction_region_in(
             options: RegionOptions::default(),
             ssts: Arc::new(SstVersion::new(metadata)),
             memtable_min_sequence: None,
+            flushed_sequence: 0,
             compaction_time_window: None,
         },
         file_purger: None,
@@ -443,7 +447,7 @@ impl CompactionRegionOpener {
         let hook: Option<RegionHookRef> = req.plugins.get();
         let manifest_ctx = Arc::new(ManifestContext::new(
             manifest_manager,
-            RegionRoleState::Leader(RegionLeaderState::Writable),
+            RegionState::Leader(LeaderState::NORMAL),
             hook,
             Default::default(),
         ));
@@ -472,7 +476,7 @@ impl CompactionRegionOpener {
         let hook: Option<RegionHookRef> = req.plugins.get();
         let manifest_ctx = Arc::new(ManifestContext::new(
             manifest_manager,
-            RegionRoleState::Leader(RegionLeaderState::Writable),
+            RegionState::Leader(LeaderState::NORMAL),
             hook,
             Default::default(),
         ));
@@ -496,6 +500,7 @@ impl CompactionRegionOpener {
                 // Remote execution uses an already picked output. A manifest-only
                 // opener cannot prove that a new LastNonNull pick is memtable-safe.
                 memtable_min_sequence: Some(0),
+                flushed_sequence: manifest.flushed_sequence,
                 compaction_time_window,
             }
         };
@@ -923,6 +928,31 @@ fn output_sequence_metadata(
     }
 }
 
+/// The sequence that can stand for every output row, if their own ones no longer matter.
+///
+/// Readers resolve file overrides before merge and dedup, so raising a row's sequence could
+/// promote it above a newer version outside this merge. `filter_deleted` rules that out for
+/// SSTs: none of the others overlap the inputs. Memtable rows and readable snapshots are at or
+/// above the flushed sequence, so the new one must not exceed it. An imported SST can, until the
+/// next flush. SSTs imported later are read at their admission sequence, which is above every
+/// input's. Copied SSTs are numbered by their source region, so a copy needs an empty target.
+///
+/// Both checks hold only for the Version the inputs were picked from, so the output carries them:
+/// a later flush raises the flushed sequence and can add an overlapping SST.
+///
+/// Limited to Narthex, where nearly random row sequences can outweigh the values.
+fn uniform_output_sequence(
+    context: &CompactionContext,
+    output: &CompactionOutput,
+) -> Option<SequenceNumber> {
+    if !context.narthex || !output.filter_deleted {
+        return None;
+    }
+    known_max_input_sequence(&output.inputs)
+        .map(NonZeroU64::get)
+        .filter(|sequence| *sequence <= output.flushed_sequence)
+}
+
 /// Physical row-sequence proof for one output file of merging `inputs`.
 ///
 /// Affirmative only when every contributing input states that its own encoded
@@ -1118,10 +1148,7 @@ impl DefaultSstMerger {
             metadata: region_metadata.clone(),
             source,
             cache_manager: context.cache_manager.clone(),
-            // Readers resolve file overrides before merge/dedup. Replacing
-            // their effective sequences here could promote old rows above
-            // versions in SSTs that were not part of this merge.
-            max_sequence: None,
+            max_sequence: uniform_output_sequence(&context, &output),
             sst_write_format: if context.region_options.sst_format == Some(FormatType::Narthex) {
                 FormatType::Narthex
             } else if flat_format {
@@ -1183,6 +1210,7 @@ impl DefaultSstMerger {
                     primary_key_min,
                     primary_key_max,
                     preserve_row_sequence: sequence_metadata.exact_sequence_trusted,
+                    copied_row_sequence: None,
                     dedup_marker_trusted: sst_info
                         .file_metadata
                         .as_deref()
@@ -1624,6 +1652,7 @@ mod tests {
                 output_level: 1,
                 inputs: vec![input],
                 filter_deleted: false,
+                flushed_sequence: 0,
                 output_time_range: None,
             }],
             ..Default::default()
@@ -1755,6 +1784,7 @@ mod tests {
                 output_level: 1,
                 inputs: vec![new_file_handle(dummy_file_meta())],
                 filter_deleted: false,
+                flushed_sequence: 0,
                 output_time_range: None,
             }],
             ..Default::default()
@@ -1819,12 +1849,14 @@ mod tests {
                 output_level: 1,
                 inputs: vec![whole.clone()],
                 filter_deleted: true,
+                flushed_sequence: 0,
                 output_time_range: None,
             },
             CompactionOutput {
                 output_level: 1,
                 inputs: vec![sliced],
                 filter_deleted: false,
+                flushed_sequence: 0,
                 output_time_range: TimestampRange::new(
                     Timestamp::new_second(0),
                     Timestamp::new_second(1),
@@ -1863,6 +1895,7 @@ mod tests {
                     })
                     .collect(),
                 filter_deleted: true,
+                flushed_sequence: 0,
                 output_time_range: None,
             };
             assert_eq!(output_matches_partition(&output, Some(&scope)), expected);
@@ -2220,6 +2253,7 @@ mod tests {
                     output_level: 1,
                     inputs,
                     filter_deleted: false,
+                    flushed_sequence: 0,
                     output_time_range: None,
                 })
                 .collect(),
@@ -2351,6 +2385,7 @@ mod tests {
             output_level: 1,
             inputs,
             filter_deleted: true,
+            flushed_sequence: 0,
             output_time_range: None,
         };
         // Delete after selecting the inputs; a fresh cache avoids hiding the missing
@@ -2456,6 +2491,7 @@ mod tests {
                     output_level: 1,
                     inputs: vec![input.clone()],
                     filter_deleted: false,
+                    flushed_sequence: 0,
                     output_time_range: None,
                 })
                 .collect(),
@@ -2531,6 +2567,7 @@ mod tests {
                 output_level: 1,
                 inputs: vec![new_file_handle(dummy_file_meta())],
                 filter_deleted: false,
+                flushed_sequence: 0,
                 output_time_range: None,
             }],
             time_window_size: 3600,
@@ -2629,6 +2666,7 @@ mod tests {
                     output_level: 1,
                     inputs: vec![new_file_handle(input)],
                     filter_deleted: false,
+                    flushed_sequence: 0,
                     output_time_range: None,
                 }],
                 ..Default::default()
@@ -2687,18 +2725,21 @@ mod tests {
                     output_level: 1,
                     inputs: vec![new_file_handle(input_meta_0.clone())],
                     filter_deleted: false,
+                    flushed_sequence: 0,
                     output_time_range: None,
                 },
                 CompactionOutput {
                     output_level: 1,
                     inputs: vec![new_file_handle(input_meta_1.clone())],
                     filter_deleted: false,
+                    flushed_sequence: 0,
                     output_time_range: None,
                 },
                 CompactionOutput {
                     output_level: 1,
                     inputs: vec![new_file_handle(input_meta_2.clone())],
                     filter_deleted: false,
+                    flushed_sequence: 0,
                     output_time_range: None,
                 },
             ],
@@ -2731,6 +2772,7 @@ mod tests {
                 output_level: 1,
                 inputs: vec![new_file_handle(input_meta.clone())],
                 filter_deleted: false,
+                flushed_sequence: 0,
                 output_time_range: None,
             }],
             expired_ssts: vec![],
@@ -2773,6 +2815,7 @@ mod tests {
                 output_level: 1,
                 inputs: vec![new_file_handle(input_meta.clone())],
                 filter_deleted: false,
+                flushed_sequence: 0,
                 output_time_range: None,
             }],
             expired_ssts: vec![new_file_handle(expired_meta.clone())],
@@ -2858,6 +2901,7 @@ mod tests {
                     output_level: 1,
                     inputs: vec![new_file_handle(input.clone())],
                     filter_deleted: false,
+                    flushed_sequence: 0,
                     output_time_range: None,
                 })
                 .collect(),
@@ -2960,6 +3004,7 @@ mod tests {
                 output_level: 1,
                 inputs: vec![new_file_handle(dummy_file_meta())],
                 filter_deleted: false,
+                flushed_sequence: 0,
                 output_time_range: None,
             }],
             ..Default::default()
@@ -3052,6 +3097,7 @@ mod tests {
                     output_level: 1,
                     inputs,
                     filter_deleted: false,
+                    flushed_sequence: 0,
                     output_time_range: None,
                 },
                 WriteOptions::default(),
@@ -3155,6 +3201,7 @@ mod tests {
                 output_level: 1,
                 inputs: vec![new_file_handle(dummy_file_meta())],
                 filter_deleted: false,
+                flushed_sequence: 0,
                 output_time_range: None,
             }],
             ..Default::default()
