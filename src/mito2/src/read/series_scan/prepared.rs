@@ -1281,7 +1281,7 @@ impl PreparedData {
                     order.push((index, *range));
                 }
                 if eligible {
-                    order.sort_unstable_by(|left, right| right.1.0.cmp(&left.1.0));
+                    order.sort_unstable_by_key(|(_, range)| std::cmp::Reverse(range.0));
                     cross_order = Some(order.into_iter().map(|(index, _)| index).collect::<Vec<_>>());
                 }
             }
@@ -1373,10 +1373,10 @@ impl PreparedData {
                                     SampleSelection::SelectedIds(collected),
                                 );
                                 drop(old);
-                                if filtered_bytes != 0 {
-                                    if let Some(filtered_reservation) = filtered_selection.as_ref() {
-                                        let _ = filtered_reservation.try_shrink(filtered_bytes);
-                                    }
+                                if filtered_bytes != 0
+                                    && let Some(filtered_reservation) = filtered_selection.as_ref()
+                                {
+                                    let _ = filtered_reservation.try_shrink(filtered_bytes);
                                 }
                                 filtered_bytes = new_bytes;
                             }

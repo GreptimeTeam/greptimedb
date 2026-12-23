@@ -1256,8 +1256,8 @@ fn leaf_tail_runs(
         if end - start >= 2 {
             let mut selected = 0usize;
             let mut probe = None;
-            for index in start..end {
-                if leaf_block_selected(index, &blocks[index], table_span, request, ids) {
+            for (index, block) in blocks.iter().enumerate().take(end).skip(start) {
+                if leaf_block_selected(index, block, table_span, request, ids) {
                     selected += 1;
                     probe = Some(index);
                 }

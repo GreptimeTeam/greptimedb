@@ -3521,7 +3521,6 @@ async fn last_row_disjoint_witness_source_read_denial_restarts_cleanly() {
     let ordinary_ctx = QueryScanContext {
         explain_verbose: true,
         memory_pool: pool.clone(),
-        ..Default::default()
     };
     let (ordinary, _) =
         scan_rows_with_context(&engine, region.region_id, request(false), &ordinary_ctx).await;
@@ -3537,7 +3536,6 @@ async fn last_row_disjoint_witness_source_read_denial_restarts_cleanly() {
     let witness_ctx = QueryScanContext {
         explain_verbose: true,
         memory_pool: pool.clone(),
-        ..Default::default()
     };
     let (witness, _) =
         scan_rows_with_context(&engine, region.region_id, request(true), &witness_ctx).await;
