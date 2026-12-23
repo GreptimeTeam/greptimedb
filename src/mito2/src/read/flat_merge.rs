@@ -1803,13 +1803,6 @@ mod tests {
         assert!(!cursor.is_last_row());
     }
 
-    /// Helper function to check if two record batches are equivalent.
-    fn assert_record_batches_eq(expected: &[RecordBatch], actual: &[RecordBatch]) {
-        for (exp, act) in expected.iter().zip(actual.iter()) {
-            assert_eq!(exp, act,);
-        }
-    }
-
     /// Helper function to collect all batches from a FlatMergeIterator.
     fn collect_merge_iterator_batches(iter: FlatMergeIterator) -> Vec<RecordBatch> {
         iter.map(|result| result.unwrap()).collect()
@@ -1854,7 +1847,7 @@ mod tests {
         let result = collect_merge_iterator_batches(merge_iter);
 
         assert_eq!(result.len(), 1);
-        assert_record_batches_eq(&[batch], &result);
+        assert_eq!(vec![batch], result);
     }
 
     #[test]
@@ -1890,7 +1883,7 @@ mod tests {
 
         // Results should be sorted by primary key, timestamp, sequence desc
         let expected = vec![batch1, batch2, batch3];
-        assert_record_batches_eq(&expected, &result);
+        assert_eq!(expected, result);
     }
 
     #[test]
@@ -1929,7 +1922,7 @@ mod tests {
             create_test_record_batch(&[b"k1"], &[2000], &[22], &[OpType::Put], &[12]),
             create_test_record_batch(&[b"k1"], &[2500], &[32], &[OpType::Put], &[25]),
         ];
-        assert_record_batches_eq(&expected, &result);
+        assert_eq!(expected, result);
     }
 
     #[test]
@@ -1968,7 +1961,7 @@ mod tests {
             ),
             create_test_record_batch(&[b"k1"], &[1000], &[10], &[OpType::Put], &[2]),
         ];
-        assert_record_batches_eq(&expected, &result);
+        assert_eq!(expected, result);
     }
 
     #[test]
