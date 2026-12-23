@@ -327,7 +327,7 @@ impl LocalFileCache {
     /// removes the file.
     ///
     /// The ledger reserves the name for the whole operation: no writer can publish a replacement
-    /// and no second invalidation can start before the file and its entry are gone.
+    /// until this invalidation drops its guard.
     async fn invalidate_generation(&self, key: FileCacheKey, pin: &LeasePin) {
         let Some(_claim) = self.inner.ledger.begin_unlink(key, pin.generation()) else {
             return;
@@ -1104,8 +1104,9 @@ impl LocalLedger {
 
     /// Reserves `key` for invalidating `generation`.
     ///
-    /// While a claim is held no writer may take the name, so the entry removal and the file
-    /// deletion cannot hit a replacement. The claim is the only owner of that reservation.
+    /// The reservation is a count, not a lock: two invalidations of the same generation can each
+    /// hold a guard. What it guarantees is that no writer takes the name until the last guard is
+    /// dropped, so the entry removal and the file deletion cannot hit a replacement.
     fn begin_unlink(self: &Arc<Self>, key: FileCacheKey, generation: u64) -> Option<UnlinkGuard> {
         let mut state = lock(&self.state);
         if !state
