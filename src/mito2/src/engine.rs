@@ -756,6 +756,56 @@ impl MitoEngine {
             .await
     }
 
+    /// Publishes region-local Narthex samples and, unless a published index already covers
+    /// them, the series index that describes them.
+    ///
+    /// A missing index is accepted only while the current version holds a series index whose
+    /// time range overlaps the samples; the worker rejects the edit otherwise. Pass the
+    /// partition expression version the rows were routed with.
+    pub async fn ingest_narthex_samples(
+        &self,
+        region_id: RegionId,
+        samples: FileMeta,
+        series_index: Option<FileMeta>,
+        partition_expr_version: u64,
+    ) -> Result<()> {
+        let Some(index) = series_index else {
+            let invalid = |reason: String| InvalidRequestSnafu { region_id, reason };
+            ensure!(
+                samples.region_id == region_id,
+                invalid(format!(
+                    "File {} belongs to region {}",
+                    samples.file_id, samples.region_id
+                ))
+            );
+            ensure!(
+                matches!(samples.format, FileFormat::NarthexSamples(_)),
+                invalid(format!(
+                    "File {} is not a Narthex samples file",
+                    samples.file_id
+                ))
+            );
+            ensure!(
+                samples.time_range.0 <= samples.time_range.1,
+                invalid(format!(
+                    "File {} has reversed time range {:?}",
+                    samples.file_id, samples.time_range
+                ))
+            );
+            let edit = RegionEdit {
+                files_to_add: vec![samples.into()],
+                ..Default::default()
+            };
+            return self
+                .ingest_edit(region_id, edit, partition_expr_version)
+                .await;
+        };
+        // A pair carries the same pairing rules as a group: the index must be an index, its range
+        // must contain the samples, and no file id may repeat.
+        self.ingest_narthex_group(region_id, vec![samples], index, partition_expr_version)
+            .await
+    }
+
     /// Atomically ingests sample files under a single series index.
     /// The index time range must contain every sample range and may be wider.
     /// The caller supplies exact index coverage and retries with the same file IDs.
