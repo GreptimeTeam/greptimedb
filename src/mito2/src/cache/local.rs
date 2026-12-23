@@ -287,7 +287,7 @@ impl LocalFileCache {
             })?;
         let directory = self.inner.directory.clone();
         let stage = match common_runtime::global_runtime()
-            .spawn_blocking(move || Stage::new(directory))
+            .spawn_blocking(move || StagedFile::new(directory))
             .await
         {
             Ok(Ok(stage)) => stage,
@@ -503,9 +503,9 @@ pub struct LocalFileWriter {
     size_hint: Option<u64>,
     written: u64,
     /// Taken by `commit` and `discard`; a writer that is dropped discards the stage.
-    stage: Option<Stage>,
+    stage: Option<StagedFile>,
     /// An append whose caller stopped waiting. The task always hands the stage back.
-    pending: Option<oneshot::Receiver<(Stage, Option<LocalFileError>)>>,
+    pending: Option<oneshot::Receiver<(StagedFile, Option<LocalFileError>)>>,
     /// Frees the name when the writer is done with it.
     slot: Option<WriteSlot>,
     /// A failed or abandoned append left the staged file in an unknown state.
@@ -648,7 +648,7 @@ impl LocalFileWriter {
         {
             self.stage = Some(stage);
         }
-        let Some((path, directory)) = self.stage.take().and_then(Stage::into_removal) else {
+        let Some((path, directory)) = self.stage.take().and_then(StagedFile::into_removal) else {
             return Ok(());
         };
         common_runtime::global_runtime()
@@ -787,13 +787,13 @@ impl LocalFileReader {
 ///
 /// The stage holds the directory, so creating, appending to, publishing or removing a staged
 /// file keeps the directory locked even when the caller dropped the cache meanwhile.
-struct Stage {
+struct StagedFile {
     path: Option<PathBuf>,
     file: Option<File>,
     directory: Arc<Directory>,
 }
 
-impl Stage {
+impl StagedFile {
     fn new(directory: Arc<Directory>) -> Result<Self, LocalFileError> {
         let dir = directory.root.join(ATOMIC_WRITE_DIR);
         fs::create_dir_all(&dir).context(IoSnafu)?;
@@ -869,7 +869,7 @@ impl Stage {
     }
 }
 
-impl Drop for Stage {
+impl Drop for StagedFile {
     fn drop(&mut self) {
         // Close the handle before unlinking so a non-POSIX filesystem can remove the stage.
         drop(self.file.take());
