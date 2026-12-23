@@ -1111,7 +1111,7 @@ impl object_store::layers::mock::Write for FailingUnitSstWriter {
     ) -> object_store::layers::mock::Result<object_store::layers::mock::Metadata> {
         let previous = self
             .remaining
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
         if previous == Ok(1) {
             return Err(object_store::layers::mock::Error::new(
                 object_store::layers::mock::ErrorKind::Unexpected,
@@ -4823,12 +4823,12 @@ async fn test_remote_twcs_publishes_second_group_before_first_fails() {
     let plan = std::mem::take(&mut second.job.picker_output);
     let target = &second.job.compaction_region;
     let merged = compactor.merge_ssts(target, plan).await.unwrap();
-    region.set_altering().unwrap();
+    region.begin_alter().unwrap();
     let (edit, _) = timeout(WAIT, compactor.update_manifest(target, merged))
         .await
         .unwrap()
         .unwrap();
-    region.switch_state_to_writable(crate::region::RegionLeaderState::Altering);
+    region.finish_operation(crate::region::LeaderState::ALTERING);
     assert!(!edit.files_to_add.is_empty());
     let mut expected = &original - &removed;
     expected.extend(edit.files_to_add.iter().map(|f| f.file_id));

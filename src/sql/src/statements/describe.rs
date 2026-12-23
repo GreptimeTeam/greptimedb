@@ -33,6 +33,11 @@ impl DescribeTable {
     pub fn name(&self) -> &ObjectName {
         &self.name
     }
+
+    /// Returns the table name for in-place resolution before authorization.
+    pub fn name_mut(&mut self) -> &mut ObjectName {
+        &mut self.name
+    }
 }
 
 impl Display for DescribeTable {

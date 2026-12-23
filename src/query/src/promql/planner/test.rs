@@ -48,7 +48,7 @@ use datafusion::logical_expr::{Distinct, Extension, UserDefinedLogicalNodeCore, 
 use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, Schema, is_metric_name_field};
 use datatypes::series::SeriesOrdering;
-use datatypes::series::frame::SeriesFrameDeclaration;
+use datatypes::series::frame::{FrameContent, SeriesFrameDeclaration};
 use promql::extension_plan::FieldKind;
 use promql::extension_plan::{
     FrameRedeclare, FusedSeries, HistogramFold, InputLocality, RawSeriesSource, input_locality,
@@ -3811,7 +3811,7 @@ async fn native_zero_match_discovery_with_real_selector_binds_both_inputs() {
         assert!(!columns.contains(&"value"), "{query}: {columns:?}");
 
         fn contains_empty(plan: &LogicalPlan) -> bool {
-            super::native::is_empty_discovered_input(plan)
+            super::native::is_typed_empty_input(plan)
                 || plan.inputs().iter().any(|child| contains_empty(child))
         }
         fn contains_alpha(plan: &LogicalPlan) -> bool {
@@ -3854,7 +3854,7 @@ async fn named_missing_table_provider() -> DfTableSourceProvider {
 
 /// Whether `plan` holds the typed empty input a selector that read no table is planned as.
 fn contains_typed_empty_input(plan: &LogicalPlan) -> bool {
-    super::native::is_empty_discovered_input(plan)
+    super::native::is_typed_empty_input(plan)
         || plan
             .inputs()
             .iter()
@@ -3933,6 +3933,132 @@ async fn native_named_selector_over_a_missing_table_plans_as_an_empty_input() {
         find_fused_series(&plan).is_some(),
         "`{query}` narrows the scan to the field it names: {plan:?}"
     );
+}
+
+/// A named selector whose label is absent from its table and whose matcher rejects the empty
+/// string reads no rows, so it is planned as the typed empty input instead of scanning.
+#[tokio::test]
+async fn native_named_selector_with_an_absent_label_that_rejects_empty_skips_the_scan() {
+    // `(query, reads a table)`.
+    for (query, reads_a_table) in [
+        (r#"some_metric{absent=~".+"}"#, false),
+        (r#"some_metric{absent!=""}"#, false),
+        (r#"some_metric{absent!~".*"}"#, false),
+        // Case-sensitive label lookup keeps `Tag_0` absent.
+        (r#"some_metric{Tag_0=~".+"}"#, false),
+        // Every `or` alternative rules the table out.
+        (r#"some_metric{absent=~".+" or other=~".+"}"#, false),
+        // A special label is resolved before the check, so its table is still read.
+        (r#"some_metric{__field__="field_0"}"#, true),
+        // A matcher that matches the empty string, or a label the table carries, keeps the scan.
+        (r#"some_metric{absent=""}"#, true),
+        (r#"some_metric{absent!="x"}"#, true),
+        (r#"some_metric{absent=~".*"}"#, true),
+        (r#"some_metric{absent!~".+"}"#, true),
+        (r#"some_metric{tag_0=~".+"}"#, true),
+        // One satisfiable `or` alternative keeps the branch.
+        (r#"some_metric{absent=~".+" or tag_0=~".+"}"#, true),
+    ] {
+        let plan =
+            build_native_fused_plan_with_provider(query, true, native_two_tag_provider().await)
+                .await;
+        assert!(
+            find_fused_series(&plan).is_some(),
+            "`{query}` did not take the native route: {plan:?}"
+        );
+        let display = plan.display_indent().to_string();
+        if reads_a_table {
+            assert!(
+                display.contains("TableScan"),
+                "`{query}` must scan: {display}"
+            );
+        } else {
+            assert!(
+                contains_typed_empty_input(&plan),
+                "`{query}` has no typed empty input: {plan:?}"
+            );
+            assert!(
+                !display.contains("TableScan"),
+                "`{query}` scans a table it cannot match: {display}"
+            );
+        }
+    }
+
+    // `absent` still reports its row per grid point and `count` still reports none.
+    let state = build_query_engine_state();
+    let absent = r#"absent(some_metric{absent=~".+"})"#;
+    let plan =
+        build_native_fused_plan_with_provider(absent, true, native_two_tag_provider().await).await;
+    let (_, batches) = execute(plan, &state).await;
+    let points = 100_000 / 5 + 1;
+    assert_eq!(points, batch_rows(&batches), "{batches:?}");
+    assert_eq!(
+        vec![1.0; points],
+        numeric_values(&batches, &parser::parse(absent).unwrap().to_string()),
+        "{batches:?}"
+    );
+    let plan = build_native_fused_plan_with_provider(
+        r#"count(some_metric{absent=~".+"})"#,
+        true,
+        native_two_tag_provider().await,
+    )
+    .await;
+    let (_, batches) = execute(plan, &state).await;
+    assert_eq!(0, batch_rows(&batches), "{batches:?}");
+
+    // The skipped selector stays its own input, so a set operator keeps its sibling's scan.
+    let plan = build_native_fused_plan_with_provider(
+        r#"some_metric{absent=~".+"} or other_metric"#,
+        true,
+        native_two_table_provider(vec![]).await,
+    )
+    .await;
+    assert!(contains_typed_empty_input(&plan), "{plan:?}");
+    let scans = table_scans(&plan);
+    let scanned_tables = scans
+        .iter()
+        .map(|scan| scan.table_name.table())
+        .collect::<Vec<_>>();
+    assert_eq!(vec!["other_metric"], scanned_tables, "{plan:?}");
+
+    // A label another logical metric shares the physical table with is still absent from its own
+    // table, while the metric that carries it keeps its scan.
+    for (query, reads_a_table) in [
+        (r#"alpha_total{no_such_label=~".+"}"#, true),
+        (r#"beta_total{no_such_label=~".+"}"#, false),
+    ] {
+        let provider = build_test_table_provider_with_tsid_tag_names(
+            &[
+                (
+                    (DEFAULT_SCHEMA_NAME.to_string(), "alpha_total".to_string()),
+                    2,
+                    1,
+                ),
+                (
+                    (DEFAULT_SCHEMA_NAME.to_string(), "beta_total".to_string()),
+                    1,
+                    1,
+                ),
+            ],
+            &[
+                vec!["tag_0".to_string(), "no_such_label".to_string()],
+                vec!["tag_0".to_string()],
+            ],
+            None,
+        )
+        .await;
+        let plan = build_native_fused_plan_with_provider(query, true, provider).await;
+        assert!(
+            find_fused_series(&plan).is_some(),
+            "`{query}` did not take the native route: {plan:?}"
+        );
+        let display = plan.display_indent().to_string();
+        assert_eq!(
+            reads_a_table,
+            display.contains("TableScan"),
+            "`{query}`: {display}"
+        );
+    }
 }
 
 /// The same statements plan natively when the engine plans distributed statements.
@@ -4275,7 +4401,7 @@ async fn native_zero_match_takes_the_layout_of_its_set_operand() {
     // A settled plan may wrap each input in its own segment, so the empty branch is found by what
     // it is rather than by where it sits.
     fn find_empty(plan: &LogicalPlan) -> Option<&LogicalPlan> {
-        if super::native::is_empty_discovered_input(plan) {
+        if super::native::is_typed_empty_input(plan) {
             return Some(plan);
         }
         plan.inputs().into_iter().find_map(find_empty)
@@ -4318,6 +4444,110 @@ async fn native_zero_match_takes_the_layout_of_its_set_operand() {
         .collect::<Vec<_>>();
     let expression = parser::parse(query).unwrap().to_string();
     assert_eq!(vec![expression.as_str()], values, "{output:?}");
+}
+
+/// A skipped selector keeps the field layout of its own table rather than borrowing a sibling's.
+///
+/// `narrow_total` carries one field and `wide_total` two. Laying the typed empty out from
+/// `wide_total` would give `absent` two value columns instead of the one its table selects.
+#[tokio::test]
+async fn native_skipped_selector_keeps_its_table_layout() {
+    let table_provider = build_test_table_provider_with_tsid_tag_names(
+        &[
+            (
+                (DEFAULT_SCHEMA_NAME.to_string(), "wide_total".to_string()),
+                1,
+                2,
+            ),
+            (
+                (DEFAULT_SCHEMA_NAME.to_string(), "narrow_total".to_string()),
+                1,
+                1,
+            ),
+        ],
+        &[vec!["tag_0".to_string()], vec!["tag_0".to_string()]],
+        None,
+    )
+    .await;
+    let query = r#"absent(narrow_total{missing!=""}) + on() wide_total"#;
+    let plan = build_native_fused_plan_with_provider(query, true, table_provider).await;
+    assert!(find_fused_series(&plan).is_some(), "{plan:?}");
+    let values = plan
+        .schema()
+        .fields()
+        .iter()
+        .filter(|field| field.data_type() == &ArrowDataType::Float64)
+        .map(|field| field.name().as_str())
+        .collect::<Vec<_>>();
+    let expression = parser::parse(query).unwrap().to_string();
+    assert_eq!(vec![expression.as_str()], values, "{plan:?}");
+}
+
+/// A skipped selector lays out the time column under its table's name before a live sibling's.
+///
+/// `lhs` carries the time index `ts`, `rhs` `event_ts`, and both carry the same fields. The typed
+/// empty `lhs{missing!=""}` is the first input with a known layout, so the answer publishes `ts`
+/// while only `rhs` scans. Without the skipping matcher both inputs scan and the answer still
+/// publishes `ts`.
+#[tokio::test]
+async fn native_skipped_selector_keeps_its_time_name_before_a_live_scan() {
+    async fn table_provider() -> DfTableSourceProvider {
+        build_test_table_provider_with_tsid_tag_fields_and_field_order_and_times(
+            &[
+                ((DEFAULT_SCHEMA_NAME.to_string(), "lhs".to_string()), 1, 1),
+                ((DEFAULT_SCHEMA_NAME.to_string(), "rhs".to_string()), 1, 1),
+            ],
+            &[vec!["tag_0".to_string()], vec!["tag_0".to_string()]],
+            None,
+            &["ts".to_string(), "event_ts".to_string()],
+        )
+        .await
+    }
+    let time_column = |plan: &LogicalPlan| {
+        plan.schema()
+            .fields()
+            .iter()
+            .filter(|field| matches!(field.data_type(), ArrowDataType::Timestamp(_, _)))
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>()
+    };
+    let query = r#"lhs{missing!=""} or rhs"#;
+    let plan = build_native_fused_plan_with_provider(query, true, table_provider().await).await;
+    assert!(find_fused_series(&plan).is_some(), "{plan:?}");
+    assert_eq!(vec!["ts"], time_column(&plan), "{plan:?}");
+    let scans = table_scans(&plan);
+    assert_eq!(1, scans.len(), "{plan:?}");
+    let filters = scans[0]
+        .filters
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    assert!(
+        filters.iter().any(|filter| filter.contains("event_ts")),
+        "the live scan binds its own time index: {plan:?}"
+    );
+
+    let query = "lhs or rhs";
+    let plan = build_native_fused_plan_with_provider(query, true, table_provider().await).await;
+    assert!(find_fused_series(&plan).is_some(), "{plan:?}");
+    assert_eq!(vec!["ts"], time_column(&plan), "{plan:?}");
+    let scans = table_scans(&plan);
+    assert_eq!(2, scans.len(), "{plan:?}");
+    let filters = scans
+        .iter()
+        .flat_map(|scan| scan.filters.iter())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    assert!(
+        filters.iter().any(|filter| filter.contains("event_ts")),
+        "{plan:?}"
+    );
+    assert!(
+        filters
+            .iter()
+            .any(|filter| !filter.contains("event_ts") && filter.contains("ts")),
+        "{plan:?}"
+    );
 }
 
 /// Plans `query` with the native fused-series route on or off.
@@ -7496,55 +7726,13 @@ async fn native_fused_binary_keeps_independent_scan_occurrences() {
             })
             .collect::<Vec<_>>();
         assert_eq!(scans[0].table_name, scans[1].table_name, "{query}");
-        fn sources(node: &promql::native::plan::NativeNode, out: &mut Vec<usize>) {
-            match &node.expr {
-                NativeExpr::Input(input) => out.push(input.source_index),
-                NativeExpr::Instant { input, .. }
-                | NativeExpr::Window { input, .. }
-                | NativeExpr::Merge { input }
-                | NativeExpr::Map { input, .. }
-                | NativeExpr::Timestamp { input } => sources(input, out),
-                NativeExpr::Binary { left, right, .. }
-                | NativeExpr::Set { left, right, .. }
-                | NativeExpr::Info {
-                    base: left,
-                    info: right,
-                    ..
-                } => {
-                    sources(left, out);
-                    sources(right, out);
-                }
-                NativeExpr::ParameterizedTopK {
-                    input, parameter, ..
-                }
-                | NativeExpr::ParameterizedAggregate {
-                    input, parameter, ..
-                }
-                | NativeExpr::ParameterizedWindow {
-                    input, parameter, ..
-                } => {
-                    sources(input, out);
-                    sources(parameter, out);
-                }
-                NativeExpr::ParameterizedHistogram {
-                    input, parameters, ..
-                } => {
-                    sources(input, out);
-                    for parameter in parameters {
-                        sources(parameter, out);
-                    }
-                }
-                NativeExpr::ScalarOf { input } => sources(input, out),
-                NativeExpr::Scalar(_)
-                | NativeExpr::EvalTime { .. }
-                | NativeExpr::VectorOf { .. }
-                | NativeExpr::ParameterizedMap { .. }
-                | NativeExpr::Aggregate { .. }
-                | NativeExpr::Vector { .. } => {}
-            }
-        }
-        let mut source_indices = Vec::new();
-        sources(fused.tree().root(), &mut source_indices);
+        let source_indices = fused
+            .tree()
+            .root()
+            .inputs()
+            .iter()
+            .map(|input| input.source_index)
+            .collect::<Vec<_>>();
         assert_eq!(vec![0, 1], source_indices, "{query}");
         assert!(matches!(
             fused.tree().root().expr,
@@ -15665,6 +15853,209 @@ async fn subquery_inner_points_are_anchored_on_absolute_step_multiples() {
         anchored,
         run_subquery_offset_probe("predict_linear(on_grid[20s] @ 60, 0)", 30, 60, 30).await,
     );
+}
+
+/// Plans `query` at one instant on the native route, over the metric-engine table.
+async fn plan_native_at_instant(query: &str, at: u64) -> Result<LogicalPlan> {
+    plan_native_at_instant_with_provider(query, at, build_native_fused_table_provider().await).await
+}
+
+/// Plans `query` at one instant on the native route, over `table_provider`.
+async fn plan_native_at_instant_with_provider(
+    query: &str,
+    at: u64,
+    table_provider: DfTableSourceProvider,
+) -> Result<LogicalPlan> {
+    let eval_stmt = EvalStmt {
+        expr: parser::parse(query).unwrap(),
+        start: UNIX_EPOCH + Duration::from_secs(at),
+        end: UNIX_EPOCH + Duration::from_secs(at),
+        interval: Duration::from_secs(60),
+        lookback_delta: Duration::from_secs(300),
+    };
+    PromPlanner::stmt_to_plan_with_annotations(
+        table_provider,
+        &eval_stmt,
+        &build_query_engine_state(),
+        None,
+        true,
+    )
+    .await
+}
+
+/// A subquery that names no evaluation point selects no sample, so a matrix root of one answers no
+/// row on the native route.
+#[tokio::test]
+async fn empty_subquery_grid_root_answers_the_layout_without_rows() {
+    // `(300s, 360s]` holds no multiple of the 5m step, so no evaluation point exists.
+    for query in [
+        "some_metric[1m:5m]",
+        "vector(1)[1m:5m]",
+        "sum(some_metric)[1m:5m]",
+    ] {
+        let plan = plan_native_at_instant(query, 360)
+            .await
+            .unwrap_or_else(|error| panic!("`{query}` was refused by the native route: {error}"));
+        let LogicalPlan::EmptyRelation(empty) = &plan else {
+            panic!("`{query}` is not answered by an empty relation: {plan:?}");
+        };
+        assert!(!empty.produce_one_row, "`{query}` produces a row");
+        assert!(
+            plan.schema().field_with_unqualified_name(query).is_ok(),
+            "`{query}` does not publish its value under the statement: {}",
+            plan.schema()
+        );
+        let state = build_query_engine_state();
+        let (_optimized, physical) = optimize_and_create_physical_plan(&state, plan).await;
+        let batches =
+            datafusion::physical_plan::collect(physical, state.session_state().task_ctx())
+                .await
+                .unwrap_or_else(|error| panic!("`{query}` failed to execute: {error}"));
+        let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+        assert_eq!(0, rows, "`{query}` answered rows");
+    }
+}
+
+/// A range function over a subquery that names no evaluation point does not plan or run its body:
+/// its window reads one typed empty evaluated input, an `EmptyRelation` child.
+#[tokio::test]
+async fn empty_subquery_grid_window_reads_a_typed_empty_input() {
+    let query = "sum_over_time(some_metric[1m:5m])";
+    let plan = plan_native_at_instant(query, 360)
+        .await
+        .unwrap_or_else(|error| panic!("`{query}` was refused by the native route: {error}"));
+    let fused =
+        find_fused_series(&plan).unwrap_or_else(|| panic!("`{query}` did not plan natively"));
+    let NativeExpr::Window { input, op } = &fused.tree().root().expr else {
+        panic!("`{query}` is not a window: {:?}", fused.tree().root().expr);
+    };
+    let input_spec = op
+        .input_grid
+        .as_ref()
+        .expect("the subquery's window declares its body's grid")
+        .spec();
+    assert_eq!(
+        (input_spec.start_ms, input_spec.step_ms, input_spec.len),
+        (600_000, 300_000, 0),
+        "`{query}` evaluates its body where a window reads it"
+    );
+    let NativeExpr::Input(bound) = &input.expr else {
+        panic!("`{query}` still plans a body: {:?}", input.expr);
+    };
+    assert_eq!(
+        bound
+            .output
+            .samples()
+            .and_then(|schema| schema.eval_grid.as_ref())
+            .map(|grid| grid.spec()),
+        Some(input_spec),
+        "`{query}` did not type its empty input on the child grid"
+    );
+    let output = op.output_grid.spec();
+    assert_eq!(
+        (output.start_ms, output.step_ms, output.len),
+        (360_000, 60_000, 1),
+        "`{query}` left the statement's grid"
+    );
+    let [child] = fused.children() else {
+        panic!("`{query}` planned children: {:?}", fused.children());
+    };
+    let LogicalPlan::EmptyRelation(empty) = child else {
+        panic!("`{query}` did not read an empty relation: {child:?}");
+    };
+    assert!(!empty.produce_one_row, "`{query}` produces a row");
+    let declaration = SeriesFrameDeclaration::parse(empty.schema.as_arrow())
+        .expect("the typed empty input declares a frame");
+    assert_eq!(
+        declaration.content(),
+        FrameContent::Evaluated,
+        "`{query}` did not declare an evaluated empty input"
+    );
+    assert_eq!(
+        declaration
+            .series()
+            .eval_grid
+            .as_ref()
+            .map(|grid| grid.spec()),
+        Some(input_spec),
+        "`{query}` moved the empty input off the child grid"
+    );
+}
+
+/// An empty subquery body publishes the layout its compiled body answers with: the output kind and
+/// columns match a named point, including `count` and `label_replace` bodies.
+#[tokio::test]
+async fn empty_subquery_grid_keeps_the_compiled_body_kind() {
+    // `(30s, 35s]` holds no multiple of the 10s step; `(35s, 40s]` holds 40s.
+    for (query, kind) in [
+        (
+            "sum_over_time(histogram_count(some_metric)[5s:10s])",
+            FieldKind::Float,
+        ),
+        ("sum_over_time(some_metric[5s:10s])", FieldKind::Histogram),
+    ] {
+        for at in [35, 40] {
+            let table_provider = build_test_native_histogram_table_provider("some_metric").await;
+            let plan = plan_native_at_instant_with_provider(query, at, table_provider)
+                .await
+                .unwrap_or_else(|error| panic!("`{query}` at {at}s was refused: {error}"));
+            let fused = find_fused_series(&plan)
+                .unwrap_or_else(|| panic!("`{query}` at {at}s left the native route: {plan:?}"));
+            let expected = match kind {
+                FieldKind::Float => ArrowDataType::Float64,
+                FieldKind::Histogram => native_histogram_value_type().as_arrow_type(),
+            };
+            assert_eq!(
+                &expected,
+                native_value_field(fused, query).data_type(),
+                "`{query}` at {at}s declared the wrong kind: {plan:?}"
+            );
+        }
+    }
+
+    for (query, label) in [
+        ("sum_over_time(count(some_metric)[5s:10s])", None),
+        (
+            r#"sum_over_time(label_replace(some_metric, "dst", "$1", "tag_0", "(.*)")[5s:10s])"#,
+            Some("dst"),
+        ),
+        (
+            r#"sum_over_time(label_replace(vector(1), "dst", "x", "src", ".*")[5s:10s])"#,
+            Some("dst"),
+        ),
+    ] {
+        let empty = plan_native_at_instant_with_provider(
+            query,
+            35,
+            build_native_fused_table_provider().await,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("`{query}` at 35s was refused: {error}"));
+        let named = plan_native_at_instant_with_provider(
+            query,
+            40,
+            build_native_fused_table_provider().await,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("`{query}` at 40s was refused: {error}"));
+        assert_eq!(
+            empty.schema().as_arrow(),
+            named.schema().as_arrow(),
+            "`{query}` publishes a different layout at an empty child grid"
+        );
+        if let Some(label) = label {
+            for (at, plan) in [(35, &empty), (40, &named)] {
+                assert!(
+                    plan.schema()
+                        .as_arrow()
+                        .fields()
+                        .iter()
+                        .any(|field| field.name().as_str() == label),
+                    "`{query}` at {at}s does not publish `{label}`: {plan:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
