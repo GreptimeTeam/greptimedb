@@ -1566,6 +1566,146 @@ async fn last_row_tail_compacts_two_row_outputs() {
 }
 
 #[tokio::test]
+async fn last_row_tail_single_selected_block_per_series_keeps_prefetch_coalescing() {
+    let store = store();
+    let meta = metadata();
+    const BLOCK_ROWS: usize = 32;
+    const BLOCKS_PER_SERIES: usize = 2;
+    const IDS: [u64; 2] = [7, 8];
+    let format = ColumnarSamplesFormat {
+        block_rows: BLOCK_ROWS,
+        ..Default::default()
+    };
+    let rows: Vec<Sample> = IDS
+        .into_iter()
+        .flat_map(|tsid| {
+            (0..BLOCK_ROWS * BLOCKS_PER_SERIES).map(move |index| {
+                (
+                    1,
+                    tsid,
+                    index as i64,
+                    1,
+                    api::v1::OpType::Put as u8,
+                    Some(0x3ff0_0000_0000_0000u64 | index as u64),
+                )
+            })
+        })
+        .collect();
+    let handle = build(&format, &store, meta.clone(), &[batch(&meta, &rows, true)]).await;
+    let (_, _, page, _) = root_page(&store, &handle).await;
+    let Page::Leaf(blocks) = page else {
+        panic!("expected a leaf");
+    };
+    assert_eq!(IDS.len() * BLOCKS_PER_SERIES, blocks.len());
+    for (id_pos, tsid) in IDS.into_iter().enumerate() {
+        for ordinal in 0..BLOCKS_PER_SERIES {
+            let block = &blocks[id_pos * BLOCKS_PER_SERIES + ordinal];
+            assert_eq!(block.id.tsid, tsid);
+            assert_eq!(block.ordinal, ordinal as u64);
+            assert_eq!(block.rows, BLOCK_ROWS as u32);
+        }
+    }
+    let selected: Vec<_> = blocks
+        .iter()
+        .filter(|block| block.max >= BLOCK_ROWS as i64)
+        .collect();
+    assert_eq!(IDS.len(), selected.len());
+    let selected_start = selected
+        .iter()
+        .flat_map(|block| block.columns.iter().map(|column| column.payload.offset))
+        .min()
+        .unwrap();
+    let selected_end = selected
+        .iter()
+        .flat_map(|block| {
+            block
+                .columns
+                .iter()
+                .map(|column| column.payload.end().unwrap())
+        })
+        .max()
+        .unwrap();
+    let path = sample_part_path(&handle, 0);
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let recorded = store.layer(
+        MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |path, _, inner| {
+                Box::new(RecordingRead {
+                    inner,
+                    path: path.into(),
+                    reads: observed.clone(),
+                })
+            }))
+            .build()
+            .unwrap(),
+    );
+    let reader = format.reader(recorded, handle).await.unwrap();
+    let mut hinted = full_request();
+    hinted.selection = select_ids(1, IDS);
+    hinted.start = Some(BLOCK_ROWS as i64);
+    hinted.last_row_block_tail = true;
+    reads.lock().unwrap().clear();
+    let hinted_batches = reader
+        .read(hinted.clone())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let hinted_reads = reads.lock().unwrap().clone();
+    assert_eq!(IDS.len(), hinted_batches.len());
+    assert_eq!(
+        4,
+        hinted_batches
+            .iter()
+            .map(|batch| batch.num_rows())
+            .sum::<usize>()
+    );
+
+    let mut control = hinted;
+    control.last_row_block_tail = false;
+    reads.lock().unwrap().clear();
+    let control_batches = reader
+        .read(control)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let control_reads = reads.lock().unwrap().clone();
+    assert_eq!(
+        IDS.len() * BLOCK_ROWS,
+        control_batches
+            .iter()
+            .map(|batch| batch.num_rows())
+            .sum::<usize>()
+    );
+    let payload_requests = |reads: &[(String, mock::BytesRange)]| {
+        reads
+            .iter()
+            .filter_map(|(file, range)| {
+                let size = range.size()?;
+                let start = range.offset();
+                let end = start + size;
+                (file == &path && start < selected_end && end > selected_start)
+                    .then_some((start, end))
+            })
+            .collect::<Vec<_>>()
+    };
+    let hinted_requests = payload_requests(&hinted_reads);
+    let control_requests = payload_requests(&control_reads);
+    assert_eq!(
+        control_requests, hinted_requests,
+        "one selected block per series must keep ordinary read-ahead: {hinted_requests:?}"
+    );
+    assert!(
+        hinted_requests
+            .iter()
+            .any(|&(start, end)| start <= selected_start && end >= selected_end),
+        "the single selected block per series must coalesce into one read-ahead window: {hinted_requests:?}"
+    );
+}
+
+#[tokio::test]
 async fn last_row_tail_unsupported_descriptor_keeps_normal_prefetch() {
     let store = store();
     let meta = metadata();
