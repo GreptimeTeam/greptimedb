@@ -289,6 +289,7 @@ pub(crate) fn spawn_series_index_tasks(
             pending_manual: HashMap::new(),
             drivers: FuturesUnordered::new(),
             dispatch_semaphore,
+            waits_for_local_slot: false,
             next_attempt_id: 1,
             receiver,
             interval,
@@ -337,6 +338,11 @@ struct SeriesIndexTask {
     pending_manual: HashMap<RegionId, VecDeque<oneshot::Sender<Result<()>>>>,
     drivers: FuturesUnordered<JoinHandle<DriverCompletion>>,
     dispatch_semaphore: Arc<Semaphore>,
+    /// Whether the ready queue waits for this worker's only local execution slot.
+    ///
+    /// A driver frees that slot and reports its completion, so the event loop gains
+    /// nothing from awaiting a dispatch permit while this is set.
+    waits_for_local_slot: bool,
     next_attempt_id: u64,
     receiver: Receiver<SeriesIndexCommand>,
     interval: Duration,
@@ -514,6 +520,8 @@ struct MergeAttempt {
     options: RegionOptions,
     scope: Option<PartitionExprRef>,
     remote_eligible: bool,
+    /// Local execution slot reserved at scheduling time for a definitely-local attempt.
+    local_permit: Option<OwnedSemaphorePermit>,
     state: CancellableTaskState,
 }
 
@@ -575,6 +583,26 @@ enum PublicationSource {
 
 fn series_index_file_current(scope: &Option<PartitionExprRef>, file: &FileMeta) -> bool {
     file.partition_expr == *scope
+}
+
+/// Whether this attempt must run in this worker's single local merge slot.
+fn is_local_execution(resources: &SeriesTaskResources, selected: &SelectedMerge) -> bool {
+    if !selected.remote_eligible {
+        return true;
+    }
+    // Without a series merger every attempt runs locally, so it reserves this worker's
+    // only execution slot before it is dispatched. An attempt that may run remotely
+    // keeps its node-wide dispatch permit and waits for that slot only on the fallback
+    // path.
+    let remote_capable = resources
+        .plugins
+        .get::<RemoteJobSchedulerRef>()
+        .is_some_and(|scheduler| scheduler.series_index_merger().is_some());
+    // A region whose own options decide the compaction strategy never asks the table,
+    // so a remote merge disabled there is final for this attempt.
+    let options_decide_local =
+        selected.options.compaction_override && !selected.options.compaction.remote_compaction();
+    !remote_capable || options_decide_local
 }
 
 fn select_merge(
@@ -668,7 +696,7 @@ impl SeriesIndexTask {
                 break;
             }
             let drivers_branch = !self.drivers.is_empty();
-            let permit_branch = !self.ready.is_empty();
+            let permit_branch = self.awaits_dispatch_permit();
             enum Event {
                 Command(Option<SeriesIndexCommand>),
                 Driver(Option<std::result::Result<DriverCompletion, JoinError>>),
@@ -788,8 +816,26 @@ impl SeriesIndexTask {
         }
     }
 
+    /// Whether the event loop can await a node-wide dispatch permit for the ready queue.
+    ///
+    /// A region parked on this worker's local execution slot is released by a driver
+    /// completion. Awaiting the dispatch permit for it would only re-acquire and drop
+    /// that permit in a loop without making progress.
+    fn awaits_dispatch_permit(&self) -> bool {
+        !self.ready.is_empty() && !self.waits_for_local_slot
+    }
+
     fn try_schedule_ready(&mut self, mut permit: Option<OwnedSemaphorePermit>) {
-        while self.resources.state.is_running() {
+        self.waits_for_local_slot = false;
+        // Regions whose attempt must run locally while this worker's only slot is busy.
+        // They are set aside so remote work queued behind them still starts, and go back
+        // in front of the queue when the pass ends.
+        let mut parked = Vec::new();
+        // One pass looks at the regions queued when it started. Anything it requeues waits
+        // for the next pass, so a busy slot cannot spin here.
+        let mut budget = self.ready.len();
+        while self.resources.state.is_running() && budget > 0 {
+            budget -= 1;
             let Some(region_id) = self.ready.pop_front() else {
                 break;
             };
@@ -887,8 +933,34 @@ impl SeriesIndexTask {
             if !reserved.is_empty() && !parallel {
                 continue;
             }
+            let local_execution = !parallel && is_local_execution(&self.resources, &selected);
+            let local_permit = if local_execution {
+                match self.resources.local_semaphore.clone().try_acquire_owned() {
+                    Ok(local_permit) => Some(local_permit),
+                    Err(_) => {
+                        // This worker's only slot is busy. Keep the region queued instead of
+                        // parking a driver that holds neither permit, so the node-wide
+                        // dispatch permit still bounds the attempts in flight. The driver
+                        // holding the slot reports its completion, which resumes the queue.
+                        drop(dispatch_permit);
+                        // The selection consumed a planned group; re-plan on the next pass.
+                        self.planned.remove(&region_id);
+                        parked.push((region_id, trigger));
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             let manual = self.next_pending_manual(region_id);
-            self.spawn_attempt(region, selected, dispatch_permit, manual, parallel);
+            self.spawn_attempt(
+                region,
+                selected,
+                dispatch_permit,
+                local_permit,
+                manual,
+                parallel,
+            );
             if parallel {
                 let count = active + 1;
                 crate::metrics::SERIES_INDEX_REMOTE_DISPATCHES
@@ -900,6 +972,14 @@ impl SeriesIndexTask {
                 }
             }
         }
+        let parked_local_work = !parked.is_empty();
+        for (region_id, trigger) in parked.into_iter().rev() {
+            self.ready.push_front(region_id);
+            self.ready_triggers.insert(region_id, trigger);
+        }
+        // Only the local driver can resume these regions. Awaiting a dispatch permit for
+        // them would re-acquire and drop it without making progress.
+        self.waits_for_local_slot = parked_local_work;
     }
 
     fn spawn_attempt(
@@ -907,6 +987,7 @@ impl SeriesIndexTask {
         region: MitoRegionRef,
         selected: SelectedMerge,
         dispatch_permit: OwnedSemaphorePermit,
+        local_permit: Option<OwnedSemaphorePermit>,
         manual: Option<oneshot::Sender<Result<()>>>,
         parallel: bool,
     ) {
@@ -935,6 +1016,7 @@ impl SeriesIndexTask {
             options,
             scope,
             remote_eligible,
+            local_permit,
             state: task_state.clone(),
         };
         self.attempts.insert(
@@ -1431,7 +1513,7 @@ async fn fence_after_commit_panic(
 async fn run_attempt(
     resources: Arc<SeriesTaskResources>,
     attempt: MergeAttempt,
-    _dispatch_permit: OwnedSemaphorePermit,
+    dispatch_permit: OwnedSemaphorePermit,
 ) -> AttemptOutcome {
     attempt.state.mark_started();
     if let Err(error) = ensure_live_attempt(&resources, &attempt) {
@@ -1470,13 +1552,13 @@ async fn run_attempt(
             return classify_live_error(error);
         }
         if !compaction.remote_compaction() {
-            return run_local(resources, attempt).await;
+            return run_local(resources, attempt, dispatch_permit).await;
         }
         let mut options = attempt.options.clone();
         options.compaction = compaction;
         (options.compaction.fallback_to_local(), options)
     } else {
-        return run_local(resources, attempt).await;
+        return run_local(resources, attempt, dispatch_permit).await;
     };
 
     let window = resources.unknown_file_lingering_time;
@@ -1487,7 +1569,7 @@ async fn run_attempt(
         }
         .build();
         if fallback_to_local {
-            return run_local(resources, attempt).await;
+            return run_local(resources, attempt, dispatch_permit).await;
         }
         return AttemptOutcome::Failed(error);
     }
@@ -1496,7 +1578,7 @@ async fn run_attempt(
     let deadline = Instant::from_std(deadline_std);
     if Instant::now() >= deadline {
         if fallback_to_local {
-            return run_local(resources, attempt).await;
+            return run_local(resources, attempt, dispatch_permit).await;
         }
         return AttemptOutcome::Skipped(SeriesIndexMergeExpiredSnafu { region_id }.build());
     }
@@ -1528,7 +1610,7 @@ async fn run_attempt(
         .as_ref()
         .and_then(|scheduler| scheduler.series_index_merger())
     else {
-        return run_local(resources, attempt).await;
+        return run_local(resources, attempt, dispatch_permit).await;
     };
     let result = tokio::select! {
         biased;
@@ -1567,7 +1649,7 @@ async fn run_attempt(
                 warn!(
                     "Remote series-index submission rejected for region {region_id}: {reason}; retrying locally"
                 );
-                run_local(resources, attempt).await
+                run_local(resources, attempt, dispatch_permit).await
             } else {
                 AttemptOutcome::Failed(
                     crate::error::RemoteCompactionSnafu {
@@ -1601,24 +1683,41 @@ async fn run_attempt(
     }
 }
 
-async fn run_local(resources: Arc<SeriesTaskResources>, attempt: MergeAttempt) -> AttemptOutcome {
+async fn run_local(
+    resources: Arc<SeriesTaskResources>,
+    mut attempt: MergeAttempt,
+    dispatch_permit: OwnedSemaphorePermit,
+) -> AttemptOutcome {
     let cancellation = attempt.state.cancel_token();
-    let local_permit = tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => return AttemptOutcome::Skipped(CompactionCancelledSnafu.build()),
-        permit = resources.local_semaphore.clone().acquire_owned() => match permit {
-            Ok(permit) => permit,
-            Err(_) => return AttemptOutcome::Skipped(WorkerStoppedSnafu { id: resources.worker_id }.build()),
-        }
+    // A definitely-local attempt arrives with this worker's only execution slot already
+    // reserved. An attempt that fell back from remote waits for it here while it still
+    // holds its node-wide dispatch permit, which bounds how many attempts a busy slot can
+    // park.
+    let local_permit = match attempt.local_permit.take() {
+        Some(local_permit) => local_permit,
+        None => tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => {
+                return AttemptOutcome::Skipped(CompactionCancelledSnafu.build());
+            }
+            permit = resources.local_semaphore.clone().acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => {
+                    return AttemptOutcome::Skipped(WorkerStoppedSnafu { id: resources.worker_id }.build());
+                }
+            }
+        },
     };
     if let Err(error) = ensure_live_attempt(&resources, &attempt) {
         drop(local_permit);
+        drop(dispatch_permit);
         return classify_live_error(error);
     }
     let result = tokio::select! {
         biased;
         _ = cancellation.cancelled() => {
             drop(local_permit);
+            drop(dispatch_permit);
             return AttemptOutcome::Skipped(CompactionCancelledSnafu.build());
         }
         result = merge_local_series(&resources, &attempt) => result,
@@ -1626,9 +1725,14 @@ async fn run_local(resources: Arc<SeriesTaskResources>, attempt: MergeAttempt) -
     drop(local_permit);
     let additions = match result {
         Ok(additions) => additions,
-        Err(error) => return AttemptOutcome::Failed(error),
+        Err(error) => {
+            drop(dispatch_permit);
+            return AttemptOutcome::Failed(error);
+        }
     };
-    publish_attempt(resources, attempt, additions, PublicationSource::Local).await
+    let outcome = publish_attempt(resources, attempt, additions, PublicationSource::Local).await;
+    drop(dispatch_permit);
+    outcome
 }
 
 async fn merge_local_series(
@@ -1960,6 +2064,7 @@ mod tests {
             pending_manual: HashMap::new(),
             drivers: FuturesUnordered::new(),
             dispatch_semaphore: Arc::new(Semaphore::new(1)),
+            waits_for_local_slot: false,
             next_attempt_id: 1,
             receiver,
             interval,
