@@ -121,7 +121,6 @@ impl PlannedIndex for FulltextPlan {
             .cloned()
             .collect();
         FulltextIndexer::new_with_targets(
-            &context.metadata.region_id,
             &context.output.file_id(),
             context.intermediate_manager,
             context.metadata,
@@ -175,6 +174,10 @@ impl IndexCreator for FulltextIndexer {
 
     async fn abort(&mut self) -> Result<(), BoxedError> {
         Self::abort(self).await.map_err(BoxedError::new)
+    }
+
+    fn skipped_targets(&self) -> Vec<IndexTarget> {
+        Self::skipped_targets(self).cloned().collect()
     }
 
     fn memory_usage(&self) -> usize {

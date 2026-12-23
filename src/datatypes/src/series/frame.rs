@@ -2787,7 +2787,15 @@ impl SeriesFrameDecoder {
         let cols = batch.columns();
         let (names, labels) = explicit_label_columns(cols)?;
         (0..batch.num_rows())
-            .map(|row| row_labels(names, labels, row, "null required aggregate state label"))
+            .map(|row| {
+                row_labels(
+                    names,
+                    labels,
+                    row,
+                    "null required aggregate state label",
+                    None,
+                )
+            })
             .collect()
     }
 
@@ -2840,7 +2848,13 @@ impl SeriesFrameDecoder {
                 spans.push(GridSpan::new(start, len));
             }
             let axis = TimeAxis::from_grid_spans(grid.clone(), spans)?;
-            let metric = row_labels(names, labels, row, "null required aggregate state parent")?;
+            let metric = row_labels(
+                names,
+                labels,
+                row,
+                "null required aggregate state parent",
+                None,
+            )?;
             let row_fields = fields.slice(row, 1);
             let validated = StateFieldsBatch::try_from_arrow(row_fields.clone(), state)?;
             if validated.len() != self.schema.fields.len() {
@@ -2929,7 +2943,10 @@ impl SeriesFrameDecoder {
             let (time_start, positions) = list_range(times.value_offsets(), row)?;
             reject_nulls(time_values.nulls(), time_start, positions, "null timestamp")?;
             let metric = explicit
-                .map(|(names, labels)| row_labels(names, labels, row, "null labels list"))
+                .map(|(names, labels)| {
+                    let previous = rows.last().and_then(|prev: &RawRow| prev.metric.as_ref());
+                    row_labels(names, labels, row, "null labels list", previous)
+                })
                 .transpose()?;
             let samples = payloads
                 .iter()
@@ -3023,7 +3040,7 @@ impl SeriesFrameDecoder {
                     .checked_add(span.len())
                     .ok_or_else(|| err("grid span length overflow"))
             })?;
-            let metric = row_labels(names, labels, row, "null labels list")?;
+            let metric = row_labels(names, labels, row, "null labels list", None)?;
             let samples = payloads
                 .iter()
                 .map(|payload| payload.samples(row, positions))
@@ -3241,6 +3258,13 @@ fn explicit_label_columns(cols: &[ArrayRef]) -> Result<(&StringArray, &ListArray
     ))
 }
 
+fn reuse_str(value: &str, previous: Option<&Arc<str>>) -> Arc<str> {
+    match previous {
+        Some(previous) if previous.as_ref() == value => Arc::clone(previous),
+        _ => Arc::from(value),
+    }
+}
+
 /// Decodes the labels of one explicit row, refusing a null label list with `null_list`.
 ///
 /// A null name is an identity with no name, which is how an aggregation that drops the metric name
@@ -3250,6 +3274,7 @@ fn row_labels(
     labels: &ListArray,
     row: usize,
     null_list: &str,
+    previous: Option<&SeriesLabels>,
 ) -> Result<SeriesLabels> {
     if labels.is_null(row) {
         return invalid_series(null_list);
@@ -3264,13 +3289,27 @@ fn row_labels(
     if label_names.null_count() != 0 || label_values.null_count() != 0 {
         return invalid_series("null label element");
     }
+    let previous_tags = match previous {
+        Some(previous) => previous.tags(),
+        None => &[],
+    };
     let tags = (0..label_names.len())
-        .map(|i| Label {
-            name: Arc::from(label_names.value(i)),
-            value: Arc::from(label_values.value(i)),
+        .map(|i| {
+            let (previous_name, previous_value) = match previous_tags.get(i) {
+                Some(tag) => (Some(&tag.name), Some(&tag.value)),
+                None => (None, None),
+            };
+            Label {
+                name: reuse_str(label_names.value(i), previous_name),
+                value: reuse_str(label_values.value(i), previous_value),
+            }
         })
         .collect();
-    let name = (!names.is_null(row)).then(|| Arc::from(names.value(row)));
+    let previous_name = match previous {
+        Some(previous) => previous.name.as_ref(),
+        None => None,
+    };
+    let name = (!names.is_null(row)).then(|| reuse_str(names.value(row), previous_name));
     SeriesLabels::try_new(name, tags)
 }
 

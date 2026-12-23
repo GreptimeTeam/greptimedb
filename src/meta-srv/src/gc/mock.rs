@@ -457,5 +457,6 @@ fn mock_region_stat(
         query_cpu_time: 0,
         query_scanned_bytes: 0,
         has_pending_tails: false,
+        compaction_progress: None,
     }
 }

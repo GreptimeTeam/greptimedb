@@ -39,7 +39,7 @@ impl FieldBuilder {
         if let ConcreteDataType::String(_) = &column_schema.data_type {
             Self::String(StringBuilder::with_capacity(init_cap / 16, init_cap))
         } else {
-            Self::Other(column_schema.create_mutable_vector(init_cap))
+            Self::Other(column_schema.create_mutable_vector_for_write(init_cap))
         }
     }
 
