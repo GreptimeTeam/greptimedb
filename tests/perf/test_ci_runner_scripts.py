@@ -619,8 +619,8 @@ class BenchmarkImagePullTest(unittest.TestCase):
     def workflow_step(self, workflow, name, **env):
         text = (SCRIPTS.parent / "workflows" / (workflow + ".yml")).read_text()
         step = text.split("- name: " + name + "\n", 1)[1]
-        command = re.split(r"^\s*-(?: name| uses):|^  \w+:$", step, 1, flags=re.M)[0]
-        command = textwrap.dedent(re.split(r"run: \|-?\n", command, 1)[1])
+        command = re.split(r"^\s*-(?: name| uses):|^  \w+:$", step, maxsplit=1, flags=re.M)[0]
+        command = textwrap.dedent(re.split(r"run: \|-?\n", command, maxsplit=1)[1])
         return subprocess.run(["bash", "-eo", "pipefail", "-c", command], cwd=self.root,
                               env=self.env | env, capture_output=True, text=True, timeout=5)
 
