@@ -2411,11 +2411,8 @@ mod tests {
             1,
             "the queued region is dispatched once the local slot is free"
         );
-        assert_eq!(
-            task.dispatch_semaphore.available_permits(),
-            0,
-            "the dispatched attempt holds its dispatch permit"
-        );
+        // The spawned attempt may already have failed and returned its permit, so the
+        // permit it holds while running is asserted by the mixed-queue test instead.
         let _ = tokio::time::timeout(Duration::from_secs(10), task.drivers.next()).await;
         engine.stop().await.unwrap();
     }
