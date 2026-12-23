@@ -50,7 +50,8 @@ pub struct DistributedTimeConstants {
     pub heartbeat_interval: Duration,
     pub frontend_heartbeat_interval: Duration,
     pub region_lease: Duration,
-    /// Validity of a node registration since its last heartbeat.
+    /// Validity of a Datanode or Flownode registration since its last heartbeat.
+    /// Frontend liveness uses `frontend_heartbeat_interval`.
     pub node_lease: Duration,
 }
 
