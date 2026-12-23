@@ -1042,18 +1042,13 @@ impl SeriesIndexTask {
         !self.ready.is_empty() && (self.reserved_dispatch.is_none() || !self.waits_for_local_slot)
     }
 
-    /// Secures node-wide admission for a region parked on this worker's local slot.
+    /// Secures node-wide admission for a region that selected a group but found the local
+    /// slot busy.
     ///
-    /// A manual caller is waiting, and when the slot belongs to a driver of this worker
-    /// that driver reports its completion, which resumes both resources. Otherwise parked
-    /// work must not take the last permit from work that can already run: an externally
-    /// held slot never reports, so the queued work would wait for nothing.
-    fn reserve_dispatch(&mut self, permit: &mut Option<OwnedSemaphorePermit>, manual: bool) {
+    /// It is called only after selection, so the reservation always has a usable job behind
+    /// it, and dispatch admission is secured before the slot is awaited.
+    fn reserve_dispatch(&mut self, permit: &mut Option<OwnedSemaphorePermit>) {
         if self.reserved_dispatch.is_some() {
-            return;
-        }
-        let free = self.dispatch_semaphore.available_permits() + usize::from(permit.is_some());
-        if !manual && !self.ready.is_empty() && free <= 1 && self.drivers.is_empty() {
             return;
         }
         self.reserved_dispatch = permit
@@ -1206,7 +1201,8 @@ impl SeriesIndexTask {
                 && self.resources.local_semaphore.available_permits() == 0
                 && self.runs_only_locally(&region)
             {
-                self.reserve_dispatch(&mut permit, wake.manual);
+                // Nothing is reserved here: the region has not selected a group yet, so
+                // admission for it could sit behind work that can already run.
                 parked.push((region_id, wake));
                 continue;
             }
@@ -1288,7 +1284,7 @@ impl SeriesIndexTask {
                             // dispatch permit still bounds the attempts in flight. The driver
                             // holding the slot reports its completion, which resumes the queue.
                             permit = Some(dispatch_permit);
-                            self.reserve_dispatch(&mut permit, wake.manual);
+                            self.reserve_dispatch(&mut permit);
                             // The selection consumed a planned group; re-plan on the next pass.
                             self.planned.remove(&region_id);
                             parked.push((region_id, wake));
@@ -4361,12 +4357,15 @@ mod tests {
         );
         assert_eq!(
             dispatch.available_permits(),
-            NODE_PERMITS - 1,
-            "at most one node-wide permit is reserved for the parked regions"
+            NODE_PERMITS,
+            "a parked region holds no node-wide permit before it selects a group"
         );
         assert!(task.waits_for_local_slot);
-        assert!(task.awaits_local_slot());
-        assert!(!task.awaits_dispatch_permit());
+        assert!(
+            !task.awaits_local_slot(),
+            "background work parks without admission, so it cannot wait on the slot yet"
+        );
+        assert!(task.awaits_dispatch_permit());
         assert_eq!(
             resources.selection_calls.load(AtomicOrdering::Relaxed),
             0,
@@ -4576,7 +4575,7 @@ mod tests {
         .await;
 
         let regions = Arc::new(RegionMap::default());
-        regions.insert_region(local_region);
+        regions.insert_region(local_region.clone());
         regions.insert_region(remote_region);
         let resources = series_task_resources(&env, regions, plugins);
         let (state, receiver) = SeriesIndexTaskState::new(0, 8);
@@ -4595,7 +4594,9 @@ mod tests {
             .acquire_owned()
             .await
             .unwrap();
-        task.enqueue_ready(local_id, MaintenanceTrigger::Periodic);
+        // A manual caller waits, so its selection reserves admission and pins the slot wait.
+        let (manual_sender, _manual_reply) = oneshot::channel();
+        task.queue_manual(&local_region, manual_sender);
         task.enqueue_ready(remote_id, MaintenanceTrigger::Periodic);
         task.try_schedule_ready(None);
         let _first = tokio::time::timeout(Duration::from_secs(10), job_rx.recv())
@@ -4604,7 +4605,7 @@ mod tests {
             .expect("the remote merge job");
         assert!(
             task.reserved_dispatch.is_some(),
-            "the parked local region reserves admission"
+            "the parked manual request reserves admission"
         );
         assert!(task.awaits_local_slot());
         assert!(
@@ -5901,7 +5902,7 @@ mod tests {
             periodic_maintenance_runs: AtomicUsize::new(0),
             selection_calls: AtomicUsize::new(0),
         });
-        let dispatch = Arc::new(Semaphore::new(3));
+        let dispatch = Arc::new(Semaphore::new(2));
         let mut task = test_series_index_task_with_dispatch(
             resources.clone(),
             receiver,
@@ -5923,8 +5924,14 @@ mod tests {
         task.enqueue_ready(remote_ids[0], MaintenanceTrigger::Periodic);
         task.enqueue_ready(remote_ids[1], MaintenanceTrigger::Periodic);
         task.try_schedule_ready(None);
-        assert!(task.awaits_local_slot(), "the local region is parked");
-        assert!(task.reserved_dispatch.is_some());
+        assert!(
+            task.parked_on_local_slot,
+            "the local region is parked on the busy slot"
+        );
+        assert!(
+            !task.awaits_local_slot(),
+            "background parking arms no slot wait before it selects a group"
+        );
         let handle = tokio::spawn(task.run());
 
         let _first = tokio::time::timeout(Duration::from_secs(10), job_rx.recv())
