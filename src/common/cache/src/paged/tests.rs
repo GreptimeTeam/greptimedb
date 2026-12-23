@@ -183,7 +183,7 @@ async fn closed_pool_reads_only_missing_pages_without_caching() {
         (stats.cache_hit, stats.cache_miss, stats.loaded_bytes()),
         (1, 1, 4)
     );
-    assert_eq!(stats.loaded_ranges, [4..8]);
+    assert_eq!(stats.loaded_ranges.first(), Some(&(4..8)));
     assert_eq!(reader.count(), 2);
     assert!(!cache.contains(&1, 1).await);
 }

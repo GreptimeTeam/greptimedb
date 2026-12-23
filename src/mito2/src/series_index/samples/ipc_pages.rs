@@ -1002,15 +1002,15 @@ mod tests {
         // The directory starts in the first page and ends in the second.
         let directory = 90..110;
         for (loaded, reads, fetched) in [
-            (vec![0..100], 1, 90),
-            (vec![100..200], 1, 90),
-            (vec![0..100, 100..200], 1, 180),
-            (vec![90..110], 0, 0),
-            (vec![], 0, 0),
+            (&[(0, 100)][..], 1, 90),
+            (&[(100, 200)], 1, 90),
+            (&[(0, 100), (100, 200)], 1, 180),
+            (&[(90, 110)], 0, 0),
+            (&[], 0, 0),
         ] {
             let mut metrics = SamplesReadMetrics::default();
             let stats = PageFetchStats {
-                loaded_ranges: loaded,
+                loaded_ranges: loaded.iter().map(|&(start, end)| start..end).collect(),
                 ..Default::default()
             };
             record_range_io(&mut metrics, &[stats], &directory, Instant::now());
