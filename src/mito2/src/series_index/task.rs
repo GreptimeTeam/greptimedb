@@ -3404,6 +3404,62 @@ mod tests {
         engine.stop().await.unwrap();
     }
 
+    /// A pending manual request for a region that no longer exists fails with
+    /// `RegionNotFound` and leaves no dispatch behind.
+    #[tokio::test]
+    async fn test_pending_manual_reports_missing_region() {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        let region = create_mergeable_series_region(&engine, region_id).await;
+
+        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
+        let map = RegionMap::default();
+        map.insert_region(region.clone());
+        assert!(map.remove_region(region_id).is_some());
+        let resources = Arc::new(SeriesTaskResources {
+            worker_id: 0,
+            write_cache: None,
+            regions: Arc::new(map),
+            schema_metadata_manager: env.get_schema_metadata_manager(),
+            state: Arc::new(state),
+            plugins: Plugins::new(),
+            unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
+            local_semaphore: Arc::new(Semaphore::new(1)),
+            periodic_maintenance_runs: AtomicUsize::new(0),
+        });
+        let mut task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
+
+        let (sender, waiter) = oneshot::channel();
+        task.pending_manual
+            .entry(region_id)
+            .or_default()
+            .push_back(PendingManual {
+                origin: Arc::downgrade(&region),
+                sender,
+            });
+        task.enqueue_ready(region_id, MaintenanceTrigger::Manual);
+        task.try_schedule_ready(None);
+
+        assert!(matches!(
+            waiter.await.unwrap(),
+            Err(Error::RegionNotFound { .. })
+        ));
+        assert!(
+            !task.pending_manual.contains_key(&region_id),
+            "the request for the missing region is removed"
+        );
+        assert!(task.drivers.is_empty());
+        assert!(task.ready.is_empty());
+        assert!(task.ready_wakes.is_empty());
+        engine.stop().await.unwrap();
+    }
+
     #[tokio::test]
     async fn test_local_only_attempt_skips_dynamic_option_fetch() {
         use common_meta::cache::{new_schema_cache, new_table_schema_cache};
