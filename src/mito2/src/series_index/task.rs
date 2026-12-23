@@ -151,8 +151,14 @@ impl SeriesIndexTaskState {
     /// The task may hold node-wide admission for a region parked on the local slot, so it
     /// revalidates its queue instead of waiting for an unrelated event.
     pub(crate) fn forget_wake(&self, region_id: RegionId) {
-        let mut pending = self.pending.lock().unwrap();
-        pending.remove(&region_id);
+        self.pending.lock().unwrap().remove(&region_id);
+        self.request_pass();
+    }
+
+    /// Asks the event loop to run another scheduling pass.
+    ///
+    /// A full channel already wakes the task, which drains every command before it schedules.
+    pub(crate) fn request_pass(&self) {
         if self.is_running() && self.sender.capacity() == self.sender.max_capacity() {
             let _ = self.sender.try_send(SeriesIndexCommand::Wake);
         }
@@ -2113,6 +2119,9 @@ async fn run_local(
         result = merge_local_series(&resources, &attempt) => result,
     };
     drop(local_permit);
+    // The slot is free from here on, but this driver still has to publish. Parked work must
+    // not wait for that unrelated publication.
+    resources.state.request_pass();
     let additions = match result {
         Ok(additions) => additions,
         Err(error) => {
