@@ -1820,7 +1820,7 @@ impl ExprVisitor for MetricDiscoveryVisitor {
     ) -> std::result::Result<bool, Self::Error> {
         match expr {
             promql_parser::parser::Expr::Aggregate(aggregate) => {
-                // promql-parser 0.10's walker omits aggregation parameters.
+                // promql-parser's walker omits aggregation parameters.
                 if let Some(param) = &aggregate.param {
                     let _ = walk_expr(self, param);
                 }

@@ -570,7 +570,7 @@ fn extract_tables_from_prom_expr(expr: &PromExpr, names: &mut HashSet<ObjectName
         fn pre_visit(&mut self, expr: &PromExpr) -> std::result::Result<bool, Self::Error> {
             let complete = match expr {
                 PromExpr::Aggregate(aggregate) => {
-                    // promql-parser 0.10's walker omits aggregation parameters.
+                    // promql-parser's walker omits aggregation parameters.
                     if let Some(param) = &aggregate.param {
                         let _ = walk_expr(self, param);
                     }
