@@ -99,7 +99,10 @@ pub async fn dump_flamegraph() -> Result<Vec<u8>> {
 }
 
 /// Enables jemalloc background threads unless `MALLOC_CONF` turns them off, and returns
-/// whether they are running.
+/// whether they are enabled.
+///
+/// Only a failure to create the first thread is returned as an error. That thread creates
+/// the others later, and jemalloc reports their failures on stderr.
 ///
 /// Without them an arena only purges its dirty pages while threads allocate from it, so
 /// memory freed into arenas that then go idle stays resident indefinitely.
