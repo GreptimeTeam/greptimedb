@@ -192,8 +192,8 @@ pub fn convert_value(
             }
             .fail(),
         },
-        ValueInner::Date(_) => {
-            let date: common_time::Date = NaiveDate::from(param.value).into();
+        ValueInner::Date(b) => {
+            let date: common_time::Date = date_param(b)?.into();
             Ok(ScalarValue::Date32(Some(date.val())))
         }
         ValueInner::Datetime(_) => match t {
@@ -217,11 +217,22 @@ pub fn convert_value(
 }
 
 fn time_to_scalar_value(bytes: &[u8], t: &ConcreteDataType) -> Result<ScalarValue> {
+    if !matches!(t, ConcreteDataType::Time(_)) {
+        return error::PreparedStmtTypeMismatchSnafu {
+            expected: t,
+            actual: ColumnType::MYSQL_TYPE_TIME,
+        }
+        .fail();
+    }
     let micros = time_param_micros(bytes)?;
-    // A typed TIME value is a time of day; the binary result writer rejects 24 hours or more.
-    let nanos = (0..86_400_000_000)
-        .contains(&micros)
-        .then(|| micros * 1_000)
+    // A typed TIME value is a time of day, the range the binary result writer accepts.
+    let nanos = micros
+        .checked_mul(1_000)
+        .filter(|&nanos| {
+            common_time::time::Time::new_nanosecond(nanos)
+                .to_chrono_time()
+                .is_some()
+        })
         .ok_or_else(|| {
             error::InvalidParameterSnafu {
                 reason: format!(
@@ -232,6 +243,27 @@ fn time_to_scalar_value(bytes: &[u8], t: &ConcreteDataType) -> Result<ScalarValu
             .build()
         })?;
     Ok(ScalarValue::Time64Nanosecond(Some(nanos)))
+}
+
+/// Decodes a binary-protocol DATE parameter.
+///
+/// opensrv's `NaiveDate::from(Value)` is not used: it panics on the zero date, which has no
+/// payload, on any other length but 4, and on an invalid date.
+pub(crate) fn date_param(bytes: &[u8]) -> Result<NaiveDate> {
+    let date = match *bytes {
+        [y0, y1, month, day] => NaiveDate::from_ymd_opt(
+            i32::from(u16::from_le_bytes([y0, y1])),
+            u32::from(month),
+            u32::from(day),
+        ),
+        _ => None,
+    };
+    date.ok_or_else(|| {
+        error::MysqlValueConversionSnafu {
+            err_msg: format!("invalid DATE parameter {bytes:?}"),
+        }
+        .build()
+    })
 }
 
 /// Decodes a binary-protocol TIME parameter into signed microseconds.
@@ -510,6 +542,24 @@ mod tests {
         assert!(time_to_scalar_value(&one_day, &t).is_err());
         assert!(time_to_scalar_value(&negative, &t).is_err());
         assert!(time_to_scalar_value(&[0; 5], &t).is_err());
+        let timestamp = ConcreteDataType::timestamp_millisecond_datatype();
+        assert!(time_to_scalar_value(&in_range, &timestamp).is_err());
+    }
+
+    #[test]
+    fn test_date_param() {
+        assert_eq!(
+            NaiveDate::from_ymd_opt(2026, 12, 24),
+            date_param(&[0xea, 0x07, 12, 24]).ok()
+        );
+        // The zero date, a datetime-length payload, and February 30.
+        for bytes in [
+            &[][..],
+            &[0xea, 0x07, 12, 24, 1, 2, 3],
+            &[0xea, 0x07, 2, 30],
+        ] {
+            assert!(date_param(bytes).is_err(), "{bytes:?}");
+        }
     }
 
     #[test]

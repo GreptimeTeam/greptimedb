@@ -19,7 +19,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use ::auth::{BEARER_TOKEN_USER, Identity, MysqlAuthMethod, Password, UserProviderRef};
 use async_trait::async_trait;
-use chrono::{NaiveDate, NaiveDateTime};
 use common_catalog::parse_optional_catalog_and_schema_from_db_string;
 use common_error::ext::ErrorExt;
 use common_frontend::metrics;
@@ -34,7 +33,7 @@ use itertools::Itertools;
 use mysql_common::Value as MysqlValue;
 use opensrv_mysql::{
     AsyncMysqlShim, Column, ErrorKind, InitWriter, ParamParser, ParamValue, QueryResultWriter,
-    StatementMetaWriter, ValueInner,
+    StatementMetaWriter, ValueInner, to_naive_datetime,
 };
 use parking_lot::RwLock;
 use query::planner::DfLogicalPlanner;
@@ -835,8 +834,16 @@ fn convert_param_value_to_string(param: &ParamValue) -> Result<String> {
         // if NO_BACKSLASH_ESCAPES is supported in this path later, wire the
         // session SQL mode here.
         ValueInner::Bytes(b) => MysqlValue::Bytes(b.to_vec()).as_sql(false),
-        ValueInner::Date(_) => format!("'{}'", NaiveDate::from(param.value)),
-        ValueInner::Datetime(_) => format!("'{}'", NaiveDateTime::from(param.value)),
+        ValueInner::Date(b) => format!("'{}'", helper::date_param(b)?),
+        ValueInner::Datetime(_) => {
+            let datetime = to_naive_datetime(param.value).map_err(|e| {
+                error::MysqlValueConversionSnafu {
+                    err_msg: e.to_string(),
+                }
+                .build()
+            })?;
+            format!("'{datetime}'")
+        }
         ValueInner::Time(b) => format_time_param(b)?,
     })
 }
