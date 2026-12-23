@@ -1744,6 +1744,40 @@ impl object_store::layers::mock::Read for RecordingRead {
 }
 
 #[tokio::test]
+async fn repeated_tag_projection_counts_each_copy_toward_batch_size() {
+    let store = store();
+    let meta = metadata();
+    let format = ColumnarSeriesFormat {
+        block_rows: 5000,
+        ..Default::default()
+    };
+    let label = "x".repeat(1024);
+    let keys: Vec<_> = (0..5000)
+        .map(|tsid| new_sparse_primary_key(&[&label, ""], &meta, 1, tsid))
+        .collect();
+    let handle = build(&format, &store, &[batch(&keys, false, 0)]).await;
+    let reader = format.reader(store, handle).await.unwrap();
+    // Each projected string costs its bytes plus an offset and a validity byte.
+    let split = 8 * 1024 * 1024 / (2 * (label.len() + 5));
+    for (projection, sizes) in [
+        (vec!["tag_0"], vec![5000]),
+        (vec!["tag_0", "tag_0"], vec![split, 5000 - split]),
+    ] {
+        let mut batches = reader.read(request(&projection)).unwrap();
+        for size in sizes {
+            let batch = batches.try_next().await.unwrap().unwrap();
+            assert_eq!(batch.num_rows(), size);
+            assert_eq!(batch.num_columns(), projection.len());
+            for column in batch.columns() {
+                let tags = column.as_any().downcast_ref::<StringArray>().unwrap();
+                assert!(tags.iter().all(|tag| tag == Some(label.as_str())));
+            }
+        }
+        assert!(batches.try_next().await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
 async fn dictionary_expansion_is_batched_and_empty_string_filter_is_exact() {
     let store = store();
     let meta = metadata();
