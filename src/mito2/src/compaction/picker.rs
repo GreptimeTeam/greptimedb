@@ -48,6 +48,12 @@ pub struct PickerOutput {
     pub time_window_size: i64,
     /// Max single output file size in bytes.
     pub max_file_size: Option<usize>,
+    /// Window a shared cache may accept this plan's outputs in, in seconds.
+    ///
+    /// `None` authorizes no write-through. `Some(0)` is the epoch window, which
+    /// is a valid window. Only the TWCS picker sets it. A serialized plan keeps
+    /// the authorization on the job that carries it.
+    pub cache_window_start: Option<i64>,
 }
 
 /// SerializedPickerOutput is a serialized version of PickerOutput by replacing [CompactionOutput] and [FileHandle] with [SerializedCompactionOutput] and [FileMeta].
@@ -120,6 +126,8 @@ impl PickerOutput {
             expired_ssts,
             time_window_size: input.time_window_size,
             max_file_size: input.max_file_size,
+            // The job that carries the plan restores its write authorization.
+            cache_window_start: None,
         }
     }
 }
@@ -215,6 +223,7 @@ mod tests {
         ];
 
         let picker_output = PickerOutput {
+            cache_window_start: None,
             outputs: vec![
                 CompactionOutput {
                     output_level: 0,
