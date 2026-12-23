@@ -1217,6 +1217,16 @@ impl NativeNode {
     }
 }
 
+/// The side of a scalar broadcast that carries samples: `0` for left, `1` for right, or `None`
+/// when the operands are not one scalar and one vector.
+pub(crate) fn samples_side(left: &NativeType, right: &NativeType) -> Option<usize> {
+    match (left, right) {
+        (NativeType::Samples(_), NativeType::Scalar(_)) => Some(0),
+        (NativeType::Scalar(_), NativeType::Samples(_)) => Some(1),
+        _ => None,
+    }
+}
+
 /// The operand whose partitioning passes through this operation. A scalar read from a
 /// different series is a dependency, not a broadcast available on every partition.
 pub fn pointwise_input(
@@ -1238,15 +1248,14 @@ pub fn pointwise_input(
             left,
             right,
             matching,
-        } if matching.cardinality == Cardinality::OneToOne => match (&left.output, &right.output) {
-            (NativeType::Scalar(_), NativeType::Samples(_)) if data_free(0, left) => {
-                Some((1, right))
-            }
-            (NativeType::Samples(_), NativeType::Scalar(_)) if data_free(1, right) => {
-                Some((0, left))
-            }
-            _ => None,
-        },
+        } if matching.cardinality == Cardinality::OneToOne => {
+            let samples = samples_side(&left.output, &right.output)?;
+            let (vector, scalar) = match samples {
+                0 => (left, right),
+                _ => (right, left),
+            };
+            data_free(1 - samples, scalar).then_some((samples, vector))
+        }
         _ => None,
     }
 }
