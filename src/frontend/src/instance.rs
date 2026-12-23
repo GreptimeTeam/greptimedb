@@ -1766,14 +1766,19 @@ impl MetricDiscoveryVisitor {
     /// The planner reads the info table this selector stands for and never discovers with it, so
     /// it must not authorize a schema here. A shape the table extractor leaves unresolved keeps
     /// the whole expression unresolved.
-    fn inspect_info_labels(&mut self, labels: &promql_parser::parser::VectorSelector) {
+    fn inspect_info_labels(&mut self, args: &[Box<promql_parser::parser::Expr>]) {
+        let Some(promql_parser::parser::Expr::VectorSelector(labels)) =
+            args.get(1).map(|labels| labels.as_ref())
+        else {
+            return;
+        };
         self.info_label_selectors
             .push(std::ptr::from_ref(labels) as usize);
         let names = labels.matchers.find_matchers(METRIC_NAME);
         let exact_name =
             labels.name.is_some() || (names.len() == 1 && names[0].op == MatchOp::Equal);
         self.all_unresolved_are_discoverable &=
-            exact_name || sql::util::reads_default_info_metric(labels);
+            exact_name || sql::util::reads_default_info_metric(args);
     }
 
     /// Whether this selector is answered by enumerating the schema's metric tables.
@@ -1826,11 +1831,7 @@ impl ExprVisitor for MetricDiscoveryVisitor {
                 }
             }
             promql_parser::parser::Expr::Call(call) if call.func.name == "info" => {
-                if let Some(promql_parser::parser::Expr::VectorSelector(labels)) =
-                    call.args.args.get(1).map(|labels| labels.as_ref())
-                {
-                    self.inspect_info_labels(labels);
-                }
+                self.inspect_info_labels(&call.args.args);
             }
             promql_parser::parser::Expr::VectorSelector(selector)
                 if !self
