@@ -74,6 +74,7 @@ impl From<&PickerOutput> for SerializedPickerOutput {
                 output_level: output.output_level,
                 inputs: output.inputs.iter().map(|s| s.meta_ref().clone()).collect(),
                 filter_deleted: output.filter_deleted,
+                flushed_sequence: output.flushed_sequence,
                 output_time_range: output.output_time_range,
             })
             .collect();
@@ -109,6 +110,7 @@ impl PickerOutput {
                     .map(|file_meta| FileHandle::new(file_meta, file_purger.clone()))
                     .collect(),
                 filter_deleted: output.filter_deleted,
+                flushed_sequence: output.flushed_sequence,
                 output_time_range: output.output_time_range,
             })
             .collect();
@@ -227,12 +229,14 @@ mod tests {
                     output_level: 0,
                     inputs: inputs_file_handle.clone(),
                     filter_deleted: false,
+                    flushed_sequence: 7,
                     output_time_range: None,
                 },
                 CompactionOutput {
                     output_level: 0,
                     inputs: inputs_file_handle.clone(),
                     filter_deleted: false,
+                    flushed_sequence: 7,
                     output_time_range: None,
                 },
             ],
@@ -270,7 +274,20 @@ mod tests {
                         assert_eq!(expected.meta_ref(), actual.meta_ref());
                     });
                 assert_eq!(expected.filter_deleted, actual.filter_deleted);
+                assert_eq!(expected.flushed_sequence, actual.flushed_sequence);
                 assert_eq!(expected.output_time_range, actual.output_time_range);
             });
+
+        // A job from an older datanode has no flushed sequence and must still decode.
+        let old_job = picker_output_str.replace("\"flushed_sequence\":7,", "");
+        assert_ne!(picker_output_str, old_job);
+        let old_job: SerializedPickerOutput = serde_json::from_str(&old_job).unwrap();
+        let old_job = PickerOutput::from_serialized(old_job, new_noop_file_purger());
+        assert!(
+            old_job
+                .outputs
+                .iter()
+                .all(|output| output.flushed_sequence == 0)
+        );
     }
 }

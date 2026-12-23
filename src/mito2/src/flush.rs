@@ -1443,6 +1443,7 @@ impl MemtableSstWriter {
             preserve_row_sequence,
             dedup_marker_trusted,
             row_sequence_provenance,
+            copied_row_sequence: None,
             format: sst_info.format.clone(),
         })
     }

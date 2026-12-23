@@ -2583,7 +2583,7 @@ async fn authoritative_copy_preserves_source_order(#[case] delete: bool) {
             .unwrap()
             .version_control
             .committed_sequence(),
-        0
+        2
     );
     for reopen in [false, true] {
         if reopen {

@@ -27,7 +27,7 @@ use common_time::range::TimestampRange;
 use common_time::timestamp::TimeUnit;
 use prometheus::{HistogramVec, IntCounterVec};
 use snafu::ResultExt;
-use store_api::storage::RegionId;
+use store_api::storage::{RegionId, SequenceNumber};
 
 use crate::cache::window::align_window_start;
 use crate::compaction::CompactionOutput;
@@ -107,6 +107,8 @@ pub(crate) struct TwcsCandidates {
     region_id: RegionId,
     append_mode: bool,
     max_output_file_size: Option<u64>,
+    /// Flushed sequence of the same Version as `windows`.
+    flushed_sequence: SequenceNumber,
     /// Manual compaction treats every window as inactive.
     all_windows_inactive: bool,
 }
@@ -159,6 +161,7 @@ impl TwcsCandidates {
                         output_level: LEVEL_COMPACTED,
                         inputs: pick.inputs,
                         filter_deleted,
+                        flushed_sequence: self.flushed_sequence,
                         output_time_range: None,
                     }
                 })
@@ -198,6 +201,7 @@ struct WindowOutputContext {
     time_window_size: Option<i64>,
     max_outputs: Option<usize>,
     primary_key_mapper: Arc<PrimaryKeyRangeMapper>,
+    flushed_sequence: SequenceNumber,
 }
 
 /// A mixed L0/L1 compaction may rewrite at most this many L1 rows per L0 row.
@@ -303,6 +307,7 @@ impl TwcsPicker {
             time_window_size,
             max_outputs,
             primary_key_mapper,
+            flushed_sequence,
         } = context;
         let region_sequence = time_windows
             .values()
@@ -422,6 +427,7 @@ impl TwcsPicker {
             region_id,
             append_mode: self.append_mode,
             max_output_file_size: self.max_output_file_size,
+            flushed_sequence,
             all_windows_inactive: self.all_windows_inactive,
         })
     }
@@ -1362,6 +1368,7 @@ impl TwcsPicker {
                 time_window_size: Some(time_window_size),
                 max_outputs,
                 primary_key_mapper,
+                flushed_sequence: compaction_region.current_version.flushed_sequence,
             },
         )
         .await
@@ -1456,6 +1463,7 @@ impl TwcsPicker {
                         output_level: LEVEL_COMPACTED,
                         inputs: pick.inputs,
                         filter_deleted: false,
+                        flushed_sequence: 0,
                         output_time_range: None,
                     });
                 }
@@ -1752,6 +1760,7 @@ mod tests {
                     time_window_size,
                     max_outputs: self.max_background_tasks,
                     primary_key_mapper: Arc::new(primary_key_mapper_for_test()),
+                    flushed_sequence: 0,
                 },
             )
             .await?
@@ -1778,6 +1787,7 @@ mod tests {
                         time_window_size: None,
                         max_outputs: None,
                         primary_key_mapper: Arc::new(primary_key_mapper_for_test()),
+                        flushed_sequence: 0,
                     },
                 )
                 .await?;
@@ -2037,6 +2047,7 @@ mod tests {
             region_id: RegionId::from_u64(1),
             append_mode: true,
             max_output_file_size: None,
+            flushed_sequence: 0,
             all_windows_inactive,
         };
 
@@ -2171,6 +2182,7 @@ mod tests {
                 options: RegionOptions::default(),
                 ssts: Arc::new(ssts),
                 memtable_min_sequence: None,
+                flushed_sequence: 0,
                 compaction_time_window: None,
             },
             file_purger: None,
