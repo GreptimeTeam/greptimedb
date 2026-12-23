@@ -1979,8 +1979,11 @@ pub fn build_flat_file_range_scan_stream(
             let Some(mut reader) = range
                 .flat_reader_with_prefetched(
                     match stream_ctx.input.series_row_selector {
+                        // A newer source of a non-append region may delete the file's last
+                        // row, so only append regions can pick it before the merge.
                         Some(TimeSeriesRowSelector::LastRow { after_merge: false })
-                            if stream_ctx.input.sequence_range.is_none() =>
+                            if stream_ctx.input.append_mode
+                                && stream_ctx.input.sequence_range.is_none() =>
                         {
                             stream_ctx.input.series_row_selector
                         }
