@@ -2715,49 +2715,12 @@ mod tests {
             )
             .await;
         let region_id = RegionId::new(1024, 0);
-        // `compaction.type` makes the region options authoritative, so this region never
-        // asks the table for its compaction options and stays local for good.
-        let mut create = sparse_metric_create_request("narthex");
-        create
-            .options
-            .insert("compaction.type".to_string(), "twcs".to_string());
-        engine
-            .handle_request(region_id, RegionRequest::Create(create))
-            .await
-            .unwrap();
-        let region = engine.get_region(region_id).unwrap();
+        let region = create_local_only_series_region(&engine, region_id).await;
         let version = region.version();
         assert!(version.options.compaction_override);
         assert!(!version.options.compaction.remote_compaction());
         drop(version);
-        let edit = RegionEdit {
-            series_indexes_to_add: (0..MERGE_FAN_IN)
-                .map(|_| {
-                    FileMeta {
-                        region_id,
-                        file_id: FileId::random(),
-                        file_size: 1024,
-                        time_range: (
-                            common_time::Timestamp::new_second(0),
-                            common_time::Timestamp::new_second(0),
-                        ),
-                        ..Default::default()
-                    }
-                    .into()
-                })
-                .collect(),
-            ..Default::default()
-        };
-        region
-            .manifest_ctx
-            .update_manifest(
-                RegionLeaderState::Writable,
-                RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
-                false,
-            )
-            .await
-            .unwrap();
-        region.apply_published_edit(edit, &[]).await;
+        seed_series_indexes(&region, region_id, (0..MERGE_FAN_IN).map(|_| (0, 0, 1024))).await;
 
         let (state, receiver) = SeriesIndexTaskState::new(0, 8);
         let regions = Arc::new(RegionMap::default());
