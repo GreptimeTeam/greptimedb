@@ -667,10 +667,6 @@ pub fn regional_placement(
 }
 
 pub fn independent_scan_pair(root: &NativeNode) -> bool {
-    independent_scan_pair_over(root)
-}
-
-fn independent_scan_pair_over(root: &NativeNode) -> bool {
     match &root.expr {
         NativeExpr::Binary { left, right, .. }
             if left.output.samples().is_some() && right.output.samples().is_some() =>
@@ -679,12 +675,12 @@ fn independent_scan_pair_over(root: &NativeNode) -> bool {
         }
         NativeExpr::Set { left, right, .. } => scan_operand(left) && scan_operand(right),
         NativeExpr::Info { base, info, .. } => pointwise_operand(base) && pointwise_operand(info),
-        expr => wrapper_input(expr).is_some_and(independent_scan_pair_over),
+        expr => wrapper_input(expr).is_some_and(independent_scan_pair),
     }
 }
 
 fn scan_operand(node: &NativeNode) -> bool {
-    pointwise_operand(node) || independent_scan_pair_over(node)
+    pointwise_operand(node) || independent_scan_pair(node)
 }
 
 /// Whether `node` answers an evaluated vector, the only thing a segment boundary carries.

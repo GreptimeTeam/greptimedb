@@ -1131,30 +1131,6 @@ pub(crate) mod tests {
         ));
     }
 
-    #[test]
-    fn multiple_regional_pairs_are_rejected() {
-        let pair = fused_pair_plan(
-            table_scan_plan_with_filter("left"),
-            table_scan_plan_with_filter("right"),
-        );
-        let plan = LogicalPlan::Union(
-            datafusion_expr::logical_plan::Union::try_new(vec![
-                Arc::new(pair.clone()),
-                Arc::new(pair),
-            ])
-            .unwrap(),
-        );
-        let error = crate::promql::planner::native::regional_route_on_plan(&plan)
-            .err()
-            .unwrap();
-        assert!(
-            error
-                .to_string()
-                .contains("more than one regional PromQL pair"),
-            "{error}"
-        );
-    }
-
     /// Two tables are two regions: the pair stays above them and each table's raw source rides
     /// in a merge scan of its own.
     #[test]

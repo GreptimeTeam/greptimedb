@@ -357,7 +357,7 @@ pub(crate) fn requires_whole_series_route(fused: &FusedSeries) -> bool {
 
 /// The regional and whole-series route requirements anywhere in `plan`.
 ///
-/// Errors when `plan` holds more than one admitted pair.
+/// The first admitted pair ends the walk.
 pub(crate) fn regional_route_on_plan(
     plan: &LogicalPlan,
 ) -> datafusion::common::Result<RegionalRoute> {
@@ -366,17 +366,15 @@ pub(crate) fn regional_route_on_plan(
         if let LogicalPlan::Extension(extension) = plan
             && let Some(fused) = extension.node.as_any().downcast_ref::<FusedSeries>()
         {
-            if let Some(pair) = regional_binary_pair(fused) {
-                if route.pair.is_some() {
-                    return Err(DataFusionError::Plan(
-                        "a plan cannot hold more than one regional PromQL pair".to_string(),
-                    ));
-                }
-                route.pair = Some(pair);
-            } else if requires_single_region_route(fused) {
+            let pair = regional_binary_pair(fused);
+            if pair.is_none() && requires_single_region_route(fused) {
                 route.single_region = true;
             }
             route.whole_series |= requires_whole_series_route(fused);
+            if let Some(pair) = pair {
+                route.pair = Some(pair);
+                return Ok(TreeNodeRecursion::Stop);
+            }
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
@@ -2085,7 +2083,7 @@ impl PromPlanner {
                             keys_survive_metadata_drop: keys_survive_metadata_drop(
                                 tags.iter().map(String::as_str),
                             ),
-                            colocation: if format == FusedOutputFormat::PlainRows {
+                            colocation: if !cross_table && format == FusedOutputFormat::PlainRows {
                                 colocation
                             } else {
                                 None

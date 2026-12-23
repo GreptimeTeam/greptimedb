@@ -13372,6 +13372,97 @@ async fn distributed_native_promql_same_table_ignoring_addition_placement() {
     }
 }
 
+/// A grouped match between two logical metric tables on one shared physical table keeps the
+/// right side's label, which the left operand lacks.
+#[tokio::test(flavor = "multi_thread")]
+async fn distributed_native_promql_group_right_keeps_rhs_label_on_shared_physical_table() {
+    common_telemetry::init_default_ut_logging();
+    let cluster = GreptimeDbClusterBuilder::new("distributed_native_promql_group_right_rhs_label")
+        .await
+        .with_datanodes(2)
+        .with_real_datanode_grpc_addr(true)
+        .with_frontend_real_datanode_grpc(true)
+        .with_query_options(QueryOptions {
+            experimental_native_promql: true,
+            ..Default::default()
+        })
+        .build(false)
+        .await;
+    let instance = cluster.fe_instance().clone();
+    execute_all(
+        &instance,
+        r#"
+        CREATE TABLE group_right_phy (
+            ts TIMESTAMP TIME INDEX,
+            val DOUBLE
+        ) ENGINE=metric WITH ('physical_metric_table'='true');
+        CREATE TABLE group_right_left (
+            host STRING NULL,
+            job STRING NULL,
+            ts TIMESTAMP NOT NULL,
+            val DOUBLE NULL,
+            TIME INDEX (ts),
+            PRIMARY KEY(host, job)
+        ) ENGINE=metric WITH (on_physical_table = 'group_right_phy');
+        CREATE TABLE group_right_by_job (
+            job STRING NULL,
+            ts TIMESTAMP NOT NULL,
+            val DOUBLE NULL,
+            TIME INDEX (ts),
+            PRIMARY KEY(job)
+        ) ENGINE=metric WITH (on_physical_table = 'group_right_phy');
+        INSERT INTO group_right_left (host, job, ts, val) VALUES
+            ('host1', 'job1', 0, 12),
+            ('host2', 'job2', 0, 18),
+            ('host1', 'job1', 5000, 15),
+            ('host2', 'job2', 5000, 21);
+        INSERT INTO group_right_by_job (job, ts, val) VALUES
+            ('job1', 0, 3),
+            ('job2', 0, 6),
+            ('job1', 5000, 5),
+            ('job2', 5000, 7);
+        "#,
+        QueryContext::arc(),
+    )
+    .await;
+
+    let expression = "group_right_by_job * on(job) group_right group_right_left";
+    let sql = format!("TQL EVAL (0, 5, '5s') {expression}");
+    let output = native_tql_output(&instance, &sql, true).await;
+    let plan = output.meta.plan.clone().expect("frontend physical plan");
+    assert!(
+        find_plan_node(&plan, "FusedSeriesExec").is_some(),
+        "the grouped match must run on the native frontend pair: {sql}: {}",
+        display_plan_tree(&plan)
+    );
+    let (columns, rows) = native_labelled_rows(output).await;
+    let mut expected_columns = vec![
+        "__name__".to_string(),
+        "host".to_string(),
+        "job".to_string(),
+        "ts".to_string(),
+        expression_name(expression),
+    ];
+    expected_columns.sort();
+    assert_eq!(columns, expected_columns, "{sql}");
+    let labels = |host: &str, job: &str| {
+        BTreeMap::from([
+            ("host".to_string(), host.to_string()),
+            ("job".to_string(), job.to_string()),
+        ])
+    };
+    assert_eq!(
+        rows,
+        vec![
+            (0, labels("host1", "job1"), 36.0),
+            (5_000, labels("host1", "job1"), 75.0),
+            (0, labels("host2", "job2"), 108.0),
+            (5_000, labels("host2", "job2"), 147.0),
+        ],
+        "{sql}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn native_duplicate_evidence_keeps_late_grid_point_on_grid() {
     common_telemetry::init_default_ut_logging();
