@@ -519,13 +519,9 @@ impl SeriesScan {
         }
         let schema = self.stream_ctx.input.mapper.output_schema();
         let arrow = schema.arrow_schema();
-        if projected_tags
+        Ok(projected_tags
             .iter()
-            .any(|tag| arrow.field_with_name(tag.name.as_ref()).is_err())
-        {
-            return Ok(false);
-        }
-        Ok(true)
+            .all(|tag| arrow.field_with_name(tag.name.as_ref()).is_ok()))
     }
 
     #[tracing::instrument(
