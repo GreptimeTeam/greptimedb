@@ -15,9 +15,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use common_base::readable_size::ReadableSize;
 use common_datasource::compression::CompressionType;
 use common_telemetry::{debug, info, warn};
 use object_store::ObjectStore;
@@ -63,17 +64,49 @@ pub(crate) struct DecodedCheckpointCache {
     entries: moka::future::Cache<CheckpointKey, Option<Arc<CachedCheckpoint>>>,
 }
 
+fn checkpoint_cache_capacity() -> u64 {
+    const ENV: &str = "GREPTIME_COMPACTION_CHECKPOINT_CACHE_CAPACITY";
+    const LIMIT: ReadableSize = ReadableSize::gb(2);
+
+    if let Ok(value) = std::env::var(ENV) {
+        match value.parse::<ReadableSize>() {
+            Ok(size) if !value.trim_start().starts_with('-') => return size.as_bytes(),
+            _ => warn!("Invalid {ENV}={value:?}, using default checkpoint cache capacity"),
+        }
+    }
+
+    // Budget 5% of available memory per executor, up to 2 GiB.
+    common_stat::get_total_memory_readable()
+        .map(|memory| (memory / 20).min(LIMIT))
+        .unwrap_or(LIMIT)
+        .as_bytes()
+}
+
+fn checkpoint_cache_idle_timeout() -> Duration {
+    const ENV: &str = "GREPTIME_COMPACTION_CHECKPOINT_CACHE_TTL";
+    // Moka panics when given an expiration longer than 1000 years.
+    const MAX_IDLE: Duration = Duration::from_secs(1000 * 365 * 24 * 3600);
+
+    if let Ok(value) = std::env::var(ENV) {
+        match humantime::parse_duration(&value) {
+            Ok(duration) if duration <= MAX_IDLE => return duration,
+            _ => warn!("Invalid {ENV}={value:?}, using default checkpoint cache idle timeout"),
+        }
+    }
+    Duration::from_secs(60)
+}
+
 impl DecodedCheckpointCache {
     pub(crate) fn new() -> Self {
         Self {
             entries: moka::future::Cache::builder()
                 // Weight in uncompressed JSON bytes, not an RSS guarantee.
-                .max_capacity(2 * 1024 * 1024 * 1024)
+                .max_capacity(checkpoint_cache_capacity())
                 .weigher(|key: &CheckpointKey, _: &Option<Arc<CachedCheckpoint>>| {
                     u32::try_from(key.decoded_bytes).unwrap_or(u32::MAX).max(1)
                 })
                 .eviction_policy(moka::policy::EvictionPolicy::lru())
-                .time_to_idle(std::time::Duration::from_secs(60))
+                .time_to_idle(checkpoint_cache_idle_timeout())
                 .build(),
         }
     }
@@ -96,14 +129,13 @@ impl DecodedCheckpointCache {
         };
         // Old pointers without a checksum cannot identify replaced content.
         let Some(checksum) = metadata.checksum else {
-            return RegionManifestManager::last_checkpoint(store)
-                .await
-                .map(|mut cp| {
-                    if let Some(c) = cp.as_mut() {
-                        Self::intern(c, interner);
-                    }
-                    cp
-                });
+            let Some((version, data)) = store.load_pointed_checkpoint(metadata).await? else {
+                return Ok(None);
+            };
+            store.retain_manifest_size_after(version);
+            let mut snapshot = RegionCheckpoint::decode(&data)?;
+            Self::intern(&mut snapshot, interner);
+            return Ok(Some(snapshot));
         };
         let key = CheckpointKey {
             storage: storage.clone(),
@@ -1179,8 +1211,6 @@ impl RegionManifestManager {
 
 #[cfg(test)]
 mod test {
-    use std::time::Duration;
-
     use api::v1::SemanticType;
     use common_datasource::compression::CompressionType;
     use common_test_util::temp_dir::create_temp_dir;
@@ -1196,13 +1226,26 @@ mod test {
     #[tokio::test]
     async fn compaction_checkpoint_reuses_snapshot_and_replays_deltas() {
         use crate::sst::file::FileMeta;
+        use object_store::layers::mock::MockLayerBuilder;
         use object_store::services::Memory;
         use store_api::storage::FileId;
+
+        let pointer_reads = Arc::new(AtomicU64::new(0));
+        let observed = pointer_reads.clone();
+        let layer = MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |path, _, inner| {
+                if path.ends_with("_last_checkpoint") {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                }
+                inner
+            }))
+            .build()
+            .unwrap();
 
         let opts = RegionManifestOptions {
             file_metadata_interner: Default::default(),
             manifest_dir: "/".into(),
-            object_store: ObjectStore::new(Memory::default()).unwrap(),
+            object_store: ObjectStore::new(Memory::default()).unwrap().layer(layer),
             compress_type: CompressionType::Uncompressed,
             checkpoint_distance: 0,
             remove_file_options: Default::default(),
@@ -1289,6 +1332,35 @@ mod test {
             &newer.manifest().metadata
         ));
         assert_eq!(newer.manifest(), writer.manifest());
+
+        // A legacy pointer must bypass the cached snapshot without a second pointer GET.
+        let storage = writer.store.checkpoint_storage();
+        let mut pointer = storage
+            .read_last_checkpoint_metadata()
+            .await
+            .unwrap()
+            .unwrap();
+        pointer.checksum = None;
+        opts.object_store
+            .write(
+                &storage.last_checkpoint_path(),
+                serde_json::to_vec(&pointer).unwrap(),
+            )
+            .await
+            .unwrap();
+        let before = pointer_reads.load(Ordering::Relaxed);
+        let legacy = open().await;
+        assert_eq!(pointer_reads.load(Ordering::Relaxed) - before, 1);
+        assert_eq!(legacy.manifest(), newer.manifest());
+        assert!(!Arc::ptr_eq(
+            &legacy.manifest().metadata,
+            &newer.manifest().metadata
+        ));
+        assert_eq!(
+            legacy.store.total_manifest_size(),
+            newer.store.total_manifest_size()
+        );
+
         // A replacement with a different checksum must not hit the old key.
         writer
             .store
