@@ -17,8 +17,8 @@
 //! A remote cache ranks cache servers by the physical owner of an object and the
 //! window the object's right-most timestamp falls into. TWCS groups SSTs by the
 //! same alignment, so both callers share `align_window_start` and only differ in
-//! how they treat an unrepresentable window. [route_window_start] is exported
-//! through [super::remote_cache] for the plugin-facing route calculation.
+//! how they treat an unrepresentable window. `route_window_start` is exported
+//! through `super::remote_cache` for the plugin-facing route calculation.
 
 use common_time::Timestamp;
 use common_time::timestamp::TimeUnit;

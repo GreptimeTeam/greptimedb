@@ -54,6 +54,7 @@ use store_api::storage::{ColumnId, FileId};
 use table::predicate::Predicate;
 
 use crate::cache::index::result_cache::PredicateKey;
+#[cfg(feature = "enterprise")]
 use crate::cache::remote_cache::{RemoteObjectInfo, RemoteReadContext, RemoteReadTarget};
 use crate::cache::{
     CacheStrategy, CachedSstMeta, SstMetaObservation, SstMetaPreparation, SstMetaResolution,
@@ -234,6 +235,7 @@ pub struct ParquetReaderBuilder {
     /// internal columns. See [Self::skip_fixed_columns].
     fixed_columns_mapper: Option<Arc<FlatProjectionMapper>>,
     /// Remote-cache settings of the scan that opened this reader.
+    #[cfg(feature = "enterprise")]
     remote_read: Option<Arc<RemoteReadContext>>,
 }
 
@@ -273,6 +275,7 @@ impl ParquetReaderBuilder {
             defer_optional_page_index: false,
             batch_size: DEFAULT_READ_BATCH_SIZE,
             fixed_columns_mapper: None,
+            #[cfg(feature = "enterprise")]
             remote_read: None,
         }
     }
@@ -281,6 +284,7 @@ impl ParquetReaderBuilder {
     ///
     /// Absent or `None` keeps every read on the object store and the local
     /// caches.
+    #[cfg(feature = "enterprise")]
     #[must_use]
     pub(crate) fn remote_read(mut self, context: Option<Arc<RemoteReadContext>>) -> Self {
         self.remote_read = context;
@@ -673,15 +677,15 @@ impl ParquetReaderBuilder {
             })
             .collect::<Result<HashMap<_, _>>>()?;
 
-        // A compaction reads its L0 inputs once; sharing them would evict the
-        // outputs later merges and queries reuse.
-        let remote_read = if self.compaction && self.file_handle.meta_ref().level == 0 {
-            None
-        } else {
-            self.remote_read.clone()
-        };
         let reader_builder = RowGroupReaderBuilder {
-            remote_read,
+            // A compaction reads its L0 inputs once; sharing them would evict the
+            // outputs later merges and queries reuse.
+            #[cfg(feature = "enterprise")]
+            remote_read: if self.compaction && self.file_handle.meta_ref().level == 0 {
+                None
+            } else {
+                self.remote_read.clone()
+            },
             memory_tracker: self.memory_tracker.clone(),
             file_handle: self.file_handle.clone(),
             file_path,
@@ -1771,6 +1775,7 @@ pub(crate) struct RowGroupReaderBuilder {
     /// Optional shared quota for projected row-group decoding.
     memory_tracker: Option<QueryMemoryTracker>,
     /// Remote-cache settings of the scan that opened this file.
+    #[cfg(feature = "enterprise")]
     remote_read: Option<Arc<RemoteReadContext>>,
 }
 
@@ -1814,6 +1819,7 @@ impl RowGroupReaderBuilder {
     ///
     /// The manifest entry supplies the physical owner, the path and the time
     /// bounds; the scan supplies the storage alias and window width.
+    #[cfg(feature = "enterprise")]
     fn remote_read_target(&self) -> Option<RemoteReadTarget> {
         let cache = self.cache_strategy.remote_cache()?.clone();
         let context = self.remote_read.as_deref()?;
@@ -1990,8 +1996,9 @@ impl RowGroupReaderBuilder {
             self.cache_strategy.clone(),
             None,
         )
-        .with_file_size(self.file_handle.meta_ref().file_size)
-        .with_remote_read(self.remote_read_target());
+        .with_file_size(self.file_handle.meta_ref().file_size);
+        #[cfg(feature = "enterprise")]
+        let fetcher = fetcher.with_remote_read(self.remote_read_target());
         Some(PrefetchedRanges::new(fetcher, ranges, charge, reservation))
     }
 
@@ -2011,10 +2018,12 @@ impl RowGroupReaderBuilder {
             self.cache_strategy.clone(),
             fetch_metrics.cloned(),
         )
-        .with_file_size(self.file_handle.meta_ref().file_size)
-        .with_remote_read(self.remote_read_target())
-        .with_memory_tracker(self.memory_tracker.clone())
-        .with_prefetched(prefetched);
+        .with_file_size(self.file_handle.meta_ref().file_size);
+        #[cfg(feature = "enterprise")]
+        let range_fetcher = range_fetcher.with_remote_read(self.remote_read_target());
+        let range_fetcher = range_fetcher
+            .with_memory_tracker(self.memory_tracker.clone())
+            .with_prefetched(prefetched);
 
         build_sst_parquet_record_batch_stream(
             self.arrow_metadata.clone(),
@@ -3358,6 +3367,7 @@ mod tests {
                 cache_strategy,
                 prefilter_builder: filter_plan.prefilter_builder,
                 batch_size: DEFAULT_READ_BATCH_SIZE,
+                #[cfg(feature = "enterprise")]
                 remote_read: None,
             },
             metadata,
@@ -4928,6 +4938,7 @@ mod tests {
         assert!(should_read_pk_as_binary_with_limit(&meta, 1024));
     }
 
+    #[cfg(feature = "enterprise")]
     #[tokio::test]
     async fn test_remote_read_target_is_shared_across_observing_regions() {
         use bytes::Bytes;

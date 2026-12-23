@@ -14,14 +14,19 @@
 
 //! Utilities for testing cache.
 
+#[cfg(feature = "enterprise")]
 use std::collections::HashMap;
+#[cfg(feature = "enterprise")]
 use std::ops::Range;
+use std::sync::Arc;
+#[cfg(feature = "enterprise")]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use datatypes::arrow::array::{ArrayRef, Int64Array};
 use datatypes::arrow::record_batch::RecordBatch;
+#[cfg(feature = "enterprise")]
 use futures::StreamExt;
 use object_store::ObjectStore;
 use object_store::layers::mock;
@@ -33,6 +38,7 @@ use parquet::file::properties::WriterProperties;
 use parquet::file::statistics::Statistics;
 use store_api::metadata::RegionMetadataRef;
 
+#[cfg(feature = "enterprise")]
 use crate::cache::remote_cache::{
     BoxBytesStream, BoxWriteFrameStream, CacheObject, CacheSlice, ObjectKind, RemoteCache,
     RemoteObjectInfo, WriteFrame,
@@ -211,6 +217,7 @@ pub(crate) fn range_cache_key(
 }
 
 /// A remote cache that keeps objects in memory and records write streams.
+#[cfg(feature = "enterprise")]
 pub(crate) struct InMemoryRemoteCache {
     objects: Mutex<HashMap<(Option<String>, String), Bytes>>,
     /// Frames of every write stream, in arrival order.
@@ -227,6 +234,7 @@ pub(crate) struct InMemoryRemoteCache {
     inflight: Arc<AtomicUsize>,
 }
 
+#[cfg(feature = "enterprise")]
 impl Default for InMemoryRemoteCache {
     fn default() -> Self {
         Self {
@@ -241,6 +249,7 @@ impl Default for InMemoryRemoteCache {
     }
 }
 
+#[cfg(feature = "enterprise")]
 impl InMemoryRemoteCache {
     /// Simulates a cache that holds only part of an object.
     pub(crate) fn limit_reads_to(&self, range: Range<u64>) {
@@ -384,14 +393,17 @@ impl InMemoryRemoteCache {
 }
 
 /// Counts a write stream as running until the receiver future ends.
+#[cfg(feature = "enterprise")]
 struct Inflight(Arc<AtomicUsize>);
 
+#[cfg(feature = "enterprise")]
 impl Drop for Inflight {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
+#[cfg(feature = "enterprise")]
 #[async_trait::async_trait]
 impl RemoteCache for InMemoryRemoteCache {
     async fn get(&self, obj: &CacheObject<'_>, slice: &CacheSlice) -> Option<Bytes> {
@@ -479,6 +491,7 @@ impl RemoteCache for InMemoryRemoteCache {
 }
 
 /// Returns the size a stream finished with, if it queued a `Finish` frame.
+#[cfg(feature = "enterprise")]
 pub(crate) fn finished_size(stream: &[WriteFrame]) -> Option<u64> {
     stream.iter().find_map(|frame| match frame {
         WriteFrame::Finish {
@@ -496,6 +509,7 @@ pub(crate) fn finished_size(stream: &[WriteFrame]) -> Option<u64> {
 }
 
 /// Returns an object identity for tests.
+#[cfg(feature = "enterprise")]
 pub(crate) fn test_remote_object(path: &str, file_size: u64) -> RemoteObjectInfo {
     RemoteObjectInfo {
         storage_name: None,

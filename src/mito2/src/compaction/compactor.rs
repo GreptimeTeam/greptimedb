@@ -41,6 +41,7 @@ use tokio_util::sync::CancellationToken;
 use crate::access_layer::{
     AccessLayer, AccessLayerRef, Metrics, OperationType, SstWriteRequest, WriteType,
 };
+#[cfg(feature = "enterprise")]
 use crate::cache::remote_cache::{
     DEFAULT_BYPASS_PENDING_BYTES, DEFAULT_BYPASS_QUEUE_CAPACITY, RemoteCacheRef, RemoteReadContext,
     RemoteWriteContext,
@@ -48,7 +49,9 @@ use crate::cache::remote_cache::{
 use crate::cache::{CacheManager, CacheManagerRef};
 use crate::compaction::picker::PickerOutput;
 use crate::compaction::reader::{CompactionSstReaderBuilder, spawn_merge};
-use crate::compaction::unit::{CompactionUnit, may_write_into_window};
+use crate::compaction::unit::CompactionUnit;
+#[cfg(feature = "enterprise")]
+use crate::compaction::unit::may_write_into_window;
 use crate::compaction::{CompactionOutput, find_dynamic_options};
 use crate::config::MitoConfig;
 use crate::engine::region_hook::{RegionHookRef, SstFileInfo};
@@ -213,8 +216,10 @@ pub struct CompactionContext {
     narthex: bool,
     /// Window a shared cache may accept this merge's outputs in, in seconds.
     /// `None` keeps the merge on the object store.
+    #[cfg(feature = "enterprise")]
     cache_window_start: Option<i64>,
     /// Window width of the merge plan, in seconds.
+    #[cfg(feature = "enterprise")]
     time_window_size: i64,
 }
 
@@ -257,7 +262,9 @@ impl TryFrom<&CompactionRegion> for CompactionContext {
             index_registry: Arc::new(registry),
             existing_index_inputs: None,
             narthex,
+            #[cfg(feature = "enterprise")]
             cache_window_start: None,
+            #[cfg(feature = "enterprise")]
             time_window_size: 0,
         })
     }
@@ -521,16 +528,17 @@ impl CompactionRegionOpener {
         Ok(CompactionRegion {
             base,
             // Lets the scan reuse the input footers read while planning the merge.
-            cache_manager: Arc::new(
-                CacheManager::builder()
+            cache_manager: Arc::new({
+                let builder = CacheManager::builder()
                     .sst_meta_cache_size(mito_config.sst_meta_cache_size.as_bytes())
                     // This per-job cache has no readers for the newly written outputs.
-                    .disable_sst_meta_cache_on_write()
-                    // A shared cache installed by the executor serves both reads
-                    // and, with a plan window, write-through.
-                    .remote_cache(req.plugins.get::<RemoteCacheRef>())
-                    .build(),
-            ),
+                    .disable_sst_meta_cache_on_write();
+                // A shared cache installed by the executor serves both reads and,
+                // with a plan window, write-through.
+                #[cfg(feature = "enterprise")]
+                let builder = builder.remote_cache(req.plugins.get::<RemoteCacheRef>());
+                builder.build()
+            }),
             current_version,
             file_purger: Some(file_purger),
             ttl: Some(ttl),
@@ -637,6 +645,7 @@ impl CompactionContext {
     /// `None` only when no shared cache is configured. A plan without a usable
     /// window width still reads the cache; its objects then route to the unknown
     /// window instead of a node-specific one.
+    #[cfg(feature = "enterprise")]
     fn remote_read_context(&self) -> Option<Arc<RemoteReadContext>> {
         self.cache_manager.remote_cache()?;
         Some(Arc::new(RemoteReadContext {
@@ -648,6 +657,7 @@ impl CompactionContext {
 
     /// Authorization of one output bypass, or `None` when this merge may not
     /// write through.
+    #[cfg(feature = "enterprise")]
     fn remote_write_context(&self) -> Option<Arc<RemoteWriteContext>> {
         let cache = self.cache_manager.remote_cache()?.clone();
         let cache_window_start = self.cache_window_start?;
@@ -1013,8 +1023,10 @@ impl DefaultSstMerger {
             .map(|f| f.file_id().to_string())
             .join(",");
         let sequence_metadata = output_sequence_metadata(&context, &output.inputs);
+        #[cfg(feature = "enterprise")]
         let remote_read = context.remote_read_context();
         let builder = CompactionSstReaderBuilder {
+            #[cfg(feature = "enterprise")]
             remote_read: remote_read.clone(),
             narthex_format: context.region_options.sst_format == Some(FormatType::Narthex),
             metadata: context.region_metadata.clone(),
@@ -1113,6 +1125,7 @@ impl DefaultSstMerger {
                 SstWriteContext {
                     guard: Some(Arc::new(uncommitted.clone())),
                     cancellation: Some(cancellation),
+                    #[cfg(feature = "enterprise")]
                     remote_write: context.remote_write_context(),
                 },
             )
@@ -1237,8 +1250,11 @@ impl<M: SstMerger> DefaultCompactor<M> {
         // submit it. Local execution, including a fallback after a rejected
         // remote submission, authorizes no write-through: only a remote executor
         // restores the window from its job.
-        context.cache_window_start = None;
-        context.time_window_size = unit.time_window_size;
+        #[cfg(feature = "enterprise")]
+        {
+            context.cache_window_start = None;
+            context.time_window_size = unit.time_window_size;
+        }
         context
             .prepare_index_inputs(
                 reusable_index_inputs(&unit.outputs, unit.max_file_size.is_some()),
@@ -1305,8 +1321,11 @@ where
         let compaction_time_window = picker_output.time_window_size;
         let region_id = compaction_region.region_id;
         let mut context = CompactionContext::try_from(compaction_region)?;
-        context.cache_window_start = picker_output.cache_window_start;
-        context.time_window_size = picker_output.time_window_size;
+        #[cfg(feature = "enterprise")]
+        {
+            context.cache_window_start = picker_output.cache_window_start;
+            context.time_window_size = picker_output.time_window_size;
+        }
         context.warn_missing_index_handlers(
             picker_output
                 .outputs
@@ -1346,9 +1365,12 @@ where
             let mut context = context.clone();
             // An output whose inputs cannot reach the authorized window opens no
             // bypass; one that crosses it keeps the authorization.
-            context.cache_window_start = picker_output.cache_window_start.filter(|window| {
-                may_write_into_window(&output.inputs, *window, picker_output.time_window_size)
-            });
+            #[cfg(feature = "enterprise")]
+            {
+                context.cache_window_start = picker_output.cache_window_start.filter(|window| {
+                    may_write_into_window(&output.inputs, *window, picker_output.time_window_size)
+                });
+            }
             let uncommitted = self.uncommitted.clone();
             let cancellation = self.cancel_token.clone();
             let fut = async move {
@@ -2225,6 +2247,7 @@ mod tests {
                 deletes.clone()
             });
             let mut reader = CompactionSstReaderBuilder {
+                #[cfg(feature = "enterprise")]
                 remote_read: None,
                 narthex_format: false,
                 metadata: compaction_region.region_metadata.clone(),
@@ -2326,7 +2349,9 @@ mod tests {
             )),
             existing_index_inputs: None,
             narthex: false,
+            #[cfg(feature = "enterprise")]
             cache_window_start: None,
+            #[cfg(feature = "enterprise")]
             time_window_size: 0,
         };
         region
@@ -2443,11 +2468,13 @@ mod tests {
     }
 
     /// Records the write authorization of every output it is asked to merge.
+    #[cfg(feature = "enterprise")]
     #[derive(Clone, Default)]
     struct RecordingAuthorizationMerger {
         seen: Arc<Mutex<Vec<Option<i64>>>>,
     }
 
+    #[cfg(feature = "enterprise")]
     #[async_trait::async_trait]
     impl SstMerger for RecordingAuthorizationMerger {
         async fn merge_single_output(
@@ -2462,6 +2489,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "enterprise")]
     #[tokio::test]
     async fn test_local_unit_execution_authorizes_no_write_through() {
         // A picker sets the window for the remote scheduler. Executing the same

@@ -49,7 +49,9 @@ use store_api::storage::{FileId, SequenceNumber};
 use tokio_util::sync::CancellationToken;
 
 use crate::access_layer::{FilePathProvider, Metrics, SstInfoArray, TempFileCleaner};
+#[cfg(feature = "enterprise")]
 use crate::cache::remote_cache::RemoteWriteContext;
+#[cfg(feature = "enterprise")]
 use crate::cache::remote_write::RemoteSstBypass;
 use crate::config::{IndexBuildMode, IndexConfig};
 use crate::error::{
@@ -244,8 +246,10 @@ pub struct ParquetWriter<'a, F: WriterFactory, I: IndexerBuilder, P: FilePathPro
     /// Decoded value bytes per row group of the current file.
     row_group_value_bytes: Option<RowGroupValueBytes>,
     /// Authorization of a bypass to the shared cache, when the caller has one.
+    #[cfg(feature = "enterprise")]
     remote_write: Option<Arc<RemoteWriteContext>>,
     /// Bypass of the file being written.
+    #[cfg(feature = "enterprise")]
     bypass: Option<Arc<RemoteSstBypass>>,
 }
 
@@ -273,6 +277,7 @@ pub(crate) struct SstWriteContext {
     /// Signals cancellation; the writer still drains encoders and aborts unfinished output.
     pub(crate) cancellation: Option<CancellationToken>,
     /// Authorization of a remote-cache bypass for outputs of this write.
+    #[cfg(feature = "enterprise")]
     pub(crate) remote_write: Option<Arc<RemoteWriteContext>>,
 }
 
@@ -455,7 +460,9 @@ where
             cancellation: None,
             large_value_columns: Vec::new(),
             row_group_value_bytes: None,
+            #[cfg(feature = "enterprise")]
             remote_write: None,
+            #[cfg(feature = "enterprise")]
             bypass: None,
         }
     }
@@ -485,6 +492,7 @@ where
     ///
     /// The authorization covers one merge plan; the writer still decides per
     /// file whether its actual window matches.
+    #[cfg(feature = "enterprise")]
     pub(crate) fn with_remote_write(
         mut self,
         remote_write: Option<Arc<RemoteWriteContext>>,
@@ -550,6 +558,7 @@ where
             // the caller, so it must not become visible in the shared cache.
             // Without a bypass the writer keeps its original post-upload
             // behavior for a file that is already durable.
+            #[cfg(feature = "enterprise")]
             if self.bypass.is_some()
                 && let Err(error) = self.check_cancelled()
             {
@@ -565,6 +574,7 @@ where
             // Only a file the object store accepted, with the window the plan
             // authorized, is shared. Every other case closes the stream without
             // finishing it.
+            #[cfg(feature = "enterprise")]
             if let Some(bypass) = self.bypass.take() {
                 bypass.finish(file_size, time_range.1);
             }
@@ -801,6 +811,7 @@ where
 
     /// Joins encoders before dropping the writer and deleting its failed output.
     async fn abort_current_file(&mut self) {
+        #[cfg(feature = "enterprise")]
         if let Some(bypass) = self.bypass.take() {
             bypass.abandon();
         }
@@ -865,9 +876,12 @@ where
                     ))
                     .await?;
             }
-            self.bypass = self.remote_write.as_ref().map(|context| {
-                RemoteSstBypass::open(context, sst_file_path.clone(), self.metadata.region_id)
-            });
+            #[cfg(feature = "enterprise")]
+            {
+                self.bypass = self.remote_write.as_ref().map(|context| {
+                    RemoteSstBypass::open(context, sst_file_path.clone(), self.metadata.region_id)
+                });
+            }
             let writer = SizeAwareWriter::new(
                 self.writer_factory
                     .create(
@@ -877,6 +891,7 @@ where
                     )
                     .await?,
                 self.bytes_written.clone(),
+                #[cfg(feature = "enterprise")]
                 self.bypass.clone(),
             );
             let schema = maybe_wrap_schema(schema)?;
@@ -1041,14 +1056,20 @@ struct SizeAwareWriter<W> {
     inner: W,
     size: Arc<AtomicUsize>,
     /// Shared cache bypass of this file, when the write is authorized.
+    #[cfg(feature = "enterprise")]
     bypass: Option<Arc<RemoteSstBypass>>,
 }
 
 impl<W> SizeAwareWriter<W> {
-    fn new(inner: W, size: Arc<AtomicUsize>, bypass: Option<Arc<RemoteSstBypass>>) -> Self {
+    fn new(
+        inner: W,
+        size: Arc<AtomicUsize>,
+        #[cfg(feature = "enterprise")] bypass: Option<Arc<RemoteSstBypass>>,
+    ) -> Self {
         Self {
             inner,
             size: size.clone(),
+            #[cfg(feature = "enterprise")]
             bypass,
         }
     }
@@ -1058,6 +1079,7 @@ impl<W: AsyncFileWriter> AsyncFileWriter for SizeAwareWriter<W> {
     fn write(&mut self, bytes: Bytes) -> BoxFuture<'_, parquet::errors::Result<()>> {
         Box::pin(async move {
             let len = bytes.len();
+            #[cfg(feature = "enterprise")]
             if let Some(bypass) = &self.bypass {
                 // Queuing never blocks the upload; a full or closed queue drops
                 // the bypass instead.
@@ -1094,17 +1116,22 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
-    use crate::access_layer::{FilePathProvider, RegionFilePathFactory, WriteType};
+    #[cfg(feature = "enterprise")]
+    use crate::access_layer::FilePathProvider;
+    use crate::access_layer::{RegionFilePathFactory, WriteType};
+    #[cfg(feature = "enterprise")]
     use crate::cache::remote_cache::{DEFAULT_BYPASS_PENDING_BYTES, DEFAULT_BYPASS_QUEUE_CAPACITY};
+    #[cfg(feature = "enterprise")]
     use crate::cache::test_util::{InMemoryRemoteCache, finished_size};
     use crate::compaction::memory_manager::new_compaction_memory_manager;
     use crate::sst::FormatType;
     use crate::sst::parquet::tests::NoopIndexBuilder;
     use crate::test_util::TestEnv;
+    #[cfg(feature = "enterprise")]
     use crate::test_util::sst_util::{
-        build_test_binary_test_region_metadata, new_record_batch_by_range,
-        new_record_batch_with_binary_values, sst_region_metadata,
+        build_test_binary_test_region_metadata, new_record_batch_with_binary_values,
     };
+    use crate::test_util::sst_util::{new_record_batch_by_range, sst_region_metadata};
 
     struct GatedObjectStoreWriter {
         inner: oio::Writer,
@@ -1138,6 +1165,7 @@ mod tests {
     }
 
     /// One authorized write, with the outputs and the bytes it uploaded.
+    #[cfg(feature = "enterprise")]
     struct BypassWrite {
         cache: Arc<InMemoryRemoteCache>,
         ssts: SstInfoArray,
@@ -1145,6 +1173,7 @@ mod tests {
         stored: Vec<Bytes>,
     }
 
+    #[cfg(feature = "enterprise")]
     impl BypassWrite {
         fn stored_of(&self, index: usize) -> Bytes {
             self.stored[index].clone()
@@ -1152,6 +1181,7 @@ mod tests {
     }
 
     /// Writes `batches` as one compaction output set with a write authorization.
+    #[cfg(feature = "enterprise")]
     async fn write_with_bypass(
         metadata: RegionMetadataRef,
         authorized_window: i64,
@@ -1207,6 +1237,7 @@ mod tests {
 
     #[rstest::rstest]
     #[tokio::test]
+    #[cfg(feature = "enterprise")]
     async fn test_sst_bypass_publishes_the_uploaded_file(
         #[values(1, 2)] encode_parallelism: usize,
     ) {
@@ -1240,6 +1271,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "enterprise")]
     #[tokio::test]
     async fn test_oversized_encoded_row_group_skips_cache_but_uploads_sst() {
         use rand::rngs::StdRng;
@@ -1279,6 +1311,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "enterprise")]
     async fn test_sst_bypass_skips_a_file_outside_the_authorized_window() {
         // The batch covers window 0, so a plan that authorized window 60 must
         // not publish it.
@@ -1301,6 +1334,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "enterprise")]
     async fn test_sst_bypass_resets_between_scrolled_outputs() {
         // One call rolls over at the series boundary: the first file holds the
         // backfilled window, the second the authorized one. A writer that keeps
@@ -1357,12 +1391,14 @@ mod tests {
     }
 
     /// Gates an upload's `close()` so a test can cancel inside it.
+    #[cfg(feature = "enterprise")]
     struct CloseGatedWriter {
         inner: oio::Writer,
         started: Option<oneshot::Sender<()>>,
         release: Option<oneshot::Receiver<()>>,
     }
 
+    #[cfg(feature = "enterprise")]
     impl CloseGatedWriter {
         fn new(
             inner: oio::Writer,
@@ -1377,6 +1413,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "enterprise")]
     impl oio::Write for CloseGatedWriter {
         async fn write(&mut self, bytes: Buffer) -> ObjectStoreResult<()> {
             self.inner.write(bytes).await
@@ -1396,10 +1433,12 @@ mod tests {
     }
 
     /// Fails the first upload write.
+    #[cfg(feature = "enterprise")]
     struct FailingWriter {
         inner: oio::Writer,
     }
 
+    #[cfg(feature = "enterprise")]
     impl oio::Write for FailingWriter {
         async fn write(&mut self, _bytes: Buffer) -> ObjectStoreResult<()> {
             Err(ObjectStoreError::new(
@@ -1418,6 +1457,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "enterprise")]
     async fn test_sst_bypass_is_dropped_when_the_upload_is_cancelled() {
         // The object store closes the upload after the writer's last
         // cancellation check; an output cancelled there is cleaned up by the
@@ -1488,6 +1528,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "enterprise")]
     async fn test_cancelled_upload_without_a_bypass_returns_the_file() {
         // No shared cache: a cancellation that lands while the object store
         // closes the upload keeps the writer's original result, because the file
@@ -1542,6 +1583,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "enterprise")]
     async fn test_sst_bypass_does_not_publish_a_failed_upload() {
         let layer = MockLayerBuilder::default()
             .writer_factory(Arc::new(|_, _, inner| Box::new(FailingWriter { inner })))
