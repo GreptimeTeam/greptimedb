@@ -518,12 +518,16 @@ impl CompactionScheduler {
         if !status.is_compacting() {
             return Err((sender, request));
         }
-        status.request_cancel();
-
+        let request = into_ddl_request(request);
+        if matches!(request, DdlRequest::EnterStaging(_)) {
+            status.cancel_for_staging();
+        } else {
+            status.request_cancel();
+        }
         let request = SenderDdlRequest {
             region_id,
             sender,
-            request: into_ddl_request(request),
+            request,
         };
         debug!(
             "Added pending DDL request for region: {}, ddl: {:?}",

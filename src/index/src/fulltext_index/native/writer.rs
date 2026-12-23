@@ -259,31 +259,33 @@ impl NativeIndexWriter {
                 .map(|t| t.len() + per_token)
                 .sum::<usize>()
         };
-        let mut reserved = reserve(&tokens);
-        if reserved > self.budget {
-            // Repeated tokens share one posting; dedup only here to keep the
-            // common path cheap.
-            if positioned {
+        let reserved = reserve(&tokens);
+        if self.charged + reserved > self.budget {
+            // Repeated tokens share one posting; dedup only before a flush to
+            // keep the common path cheap.
+            let reserved = if positioned {
                 // Positions need the tokens in order, and every occurrence
                 // still adds to them. Sorting indexes takes a quarter of the
                 // memory of a copy of the tokens.
                 if tokens.len() >= 1 << 31 {
                     return Err(too_large("too many tokens in a row"));
                 }
-                let mut order: Vec<u32> = (0..tokens.len() as u32).collect();
+                let mut order: Vec<u32> = (0..tokens.len() as u32)
+                    .filter(|&i| is_indexed_term(tokens[i as usize]))
+                    .collect();
+                let occurrences = order.len();
                 order.sort_unstable_by_key(|&i| tokens[i as usize]);
                 order.dedup_by_key(|i| tokens[*i as usize]);
-                reserved = order
+                order
                     .iter()
-                    .filter(|&&i| is_indexed_term(tokens[i as usize]))
                     .map(|&i| tokens[i as usize].len() + per_token)
                     .sum::<usize>()
-                    + (tokens.len() - order.len()) * POSITION_RESERVE_BYTES;
+                    + (occurrences - order.len()) * POSITION_RESERVE_BYTES
             } else {
                 tokens.sort_unstable();
                 tokens.dedup();
-                reserved = reserve(&tokens);
-            }
+                reserve(&tokens)
+            };
             ensure!(
                 reserved <= self.budget,
                 RowOverBudgetSnafu {
@@ -291,18 +293,16 @@ impl NativeIndexWriter {
                     budget: self.budget,
                 }
             );
-        }
-        if self.charged + reserved > self.budget {
-            self.encode_segment()?;
+            if self.charged + reserved > self.budget {
+                self.encode_segment()?;
+            }
         }
         let row = self.rows;
         match &mut self.terms {
             Terms::Rows(terms) => {
                 for token in tokens {
                     if let Some(rows) = terms.get_mut(token) {
-                        let before = rows.serialized_size();
-                        rows.insert(row);
-                        self.charged = self.charged - before + rows.serialized_size();
+                        self.charged += push_row(rows, row);
                     } else {
                         let rows = RoaringBitmap::from_iter([row]);
                         self.charged += token.len() + TERM_ENTRY_BYTES + rows.serialized_size();
@@ -317,9 +317,7 @@ impl NativeIndexWriter {
                     }
                     let posting = match terms.get_mut(token) {
                         Some(posting) => {
-                            let before = posting.rows.serialized_size();
-                            posting.rows.insert(row);
-                            self.charged = self.charged - before + posting.rows.serialized_size();
+                            self.charged += push_row(&mut posting.rows, row);
                             posting
                         }
                         None => {
@@ -579,6 +577,23 @@ impl Block {
     }
 }
 
+/// Adds `row`, which no row in `rows` exceeds, and returns how much the
+/// serialized size of `rows` grows.
+fn push_row(rows: &mut RoaringBitmap, row: u32) -> usize {
+    // Rows arrive in increasing order, so only the last container of the
+    // bitmap grows. Its serialized size is 8 bytes plus 2 per row up to 4096
+    // rows, after which it is a fixed-size bitmap.
+    let container_rows = rows.range_cardinality(row & !0xFFFF..);
+    if !rows.push(row) {
+        return 0;
+    }
+    match container_rows {
+        0 => 10,
+        1..4096 => 2,
+        _ => 0,
+    }
+}
+
 fn compress_frame(
     out: &mut Vec<u8>,
     raw: &[u8],
@@ -821,5 +836,51 @@ impl PairBuilder<'_> {
             })
             .collect::<Result<_>>()?;
         Ok(Some(pairs))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fulltext_index::native::{MAX_TERM_BUDGET, MIN_TERM_BUDGET};
+
+    #[test]
+    fn charge_tracks_serialized_postings() {
+        let mut writer = NativeIndexWriter::new(false, MAX_TERM_BUDGET);
+        // "a" crosses the array-to-bitmap switch and a container boundary,
+        // "s" stays an array, and a repeated token adds nothing.
+        for row in 0..70_000 {
+            if row % 1000 == 0 {
+                writer.push("a a s").unwrap();
+            } else {
+                writer.push("a").unwrap();
+            }
+        }
+        let Terms::Rows(terms) = &writer.terms else {
+            unreachable!()
+        };
+        let expected: usize = terms
+            .iter()
+            .map(|(term, rows)| term.len() + TERM_ENTRY_BYTES + rows.serialized_size())
+            .sum();
+        assert_eq!(writer.charged, expected);
+    }
+
+    #[test]
+    fn repeated_tokens_do_not_flush_segments() {
+        // Each row reserves just under the term budget before dedup.
+        for (mut writer, copies) in [
+            (NativeIndexWriter::new(false, MIN_TERM_BUDGET), 10_810),
+            (
+                NativeIndexWriter::with_positions(false, MIN_TERM_BUDGET),
+                3_426,
+            ),
+        ] {
+            let row = "a ".repeat(copies);
+            for _ in 0..3 {
+                writer.push(&row).unwrap();
+            }
+            assert!(writer.directories.is_empty());
+        }
     }
 }

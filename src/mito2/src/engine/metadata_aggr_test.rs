@@ -4009,20 +4009,15 @@ async fn test_metadata_aggr_counts_term_postings() {
     .await
     .unwrap();
     let selection = input.term_selection.unwrap();
-    assert_eq!(selection.proven.seq().files.len(), 3);
+    assert_eq!(selection.proven.files.len(), 3);
     assert!(
-        !selection
-            .proven
-            .seq()
-            .read_cols
-            .column_ids()
-            .contains(&text_id),
+        !selection.proven.read_cols.column_ids().contains(&text_id),
         "{:?}",
-        selection.proven.seq().read_cols.column_ids()
+        selection.proven.read_cols.column_ids()
     );
     assert!(input.read_cols.column_ids().contains(&text_id));
     let Some(crate::read::scan_region::aggr::TermRole::Proven(decision)) =
-        &selection.proven.seq().term_role
+        &selection.proven.term_role
     else {
         unreachable!()
     };
@@ -4037,36 +4032,34 @@ async fn test_metadata_aggr_counts_term_postings() {
     // A count over a time range that covers the third file and cuts the
     // second counts the third from metadata and selects the rows of the
     // second; neither part reads the third.
-    let input = crate::read::scan_region::ScanRegion::new(
-        region.version(),
-        region.access_layer.clone(),
-        ScanRequest {
-            filters: vec![term("error"), col("ts").gt_eq(ts(5000))],
-            projection: Some(vec![metadata.column_index_by_name("field_0").unwrap()]),
-            metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
-            select_term_rows: true,
-            ..Default::default()
-        },
-        crate::cache::CacheStrategy::EnableAll(cache.clone()),
-    )
-    .with_experimental_metadata_aggr(true)
-    .scan_input()
-    .await
-    .unwrap();
+    let request = ScanRequest {
+        filters: vec![term("error"), col("ts").gt_eq(ts(5000))],
+        projection: Some(vec![metadata.column_index_by_name("field_0").unwrap()]),
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        select_term_rows: true,
+        ..Default::default()
+    };
+    let scan_region = || {
+        crate::read::scan_region::ScanRegion::new(
+            region.version(),
+            region.access_layer.clone(),
+            request.clone(),
+            crate::cache::CacheStrategy::EnableAll(cache.clone()),
+        )
+        .with_experimental_metadata_aggr(true)
+    };
+    let input = scan_region().scan_input().await.unwrap();
     assert!(input.term_selection.is_none());
     let split = input.statistics_split.unwrap();
     assert_eq!(split.stats.exact_rows, Some(1));
     let [remaining] = split.remaining_file_indices[..] else {
         unreachable!("{:?}", split.remaining_file_indices)
     };
-    let crate::read::scan_region::SplitResidual::Selection(selection) = split.residual else {
-        unreachable!()
-    };
+    let selection = split.term_selection.unwrap();
     let file_id = |file: &crate::sst::file::FileHandle| file.file_id();
     assert_eq!(
         selection
             .proven
-            .seq()
             .files
             .iter()
             .map(file_id)
@@ -4076,13 +4069,18 @@ async fn test_metadata_aggr_counts_term_postings() {
     assert_eq!(
         selection
             .residual
-            .seq()
             .files
             .iter()
             .map(file_id)
             .collect::<Vec<_>>(),
         vec![input.files[remaining].file_id()]
     );
+
+    // The unordered scan hands the selection to its residual scan.
+    let mut scanner = scan_region().region_scanner().await.unwrap();
+    assert_eq!(scanner.name(), "UnorderedScan");
+    let mut residual = scanner.take_statistics_split().unwrap().residual;
+    assert!(residual.take_term_selection().is_some());
 }
 
 /// A phrase is counted and selected from the file written with positions;
@@ -4242,7 +4240,7 @@ async fn test_metadata_aggr_phrase_in_mixed_files() {
     .unwrap();
     let selection = input.term_selection.unwrap();
     let Some(crate::read::scan_region::aggr::TermRole::Proven(decision)) =
-        &selection.proven.seq().term_role
+        &selection.proven.term_role
     else {
         unreachable!()
     };
@@ -4460,7 +4458,7 @@ async fn test_term_selection_keeps_failed_file_residual() {
     let input = scan_region(&request).scan_input().await.unwrap();
     let selection = input.term_selection.unwrap();
     let Some(crate::read::scan_region::aggr::TermRole::Proven(decision)) =
-        &selection.proven.seq().term_role
+        &selection.proven.term_role
     else {
         unreachable!()
     };
@@ -4487,9 +4485,8 @@ async fn test_term_selection_keeps_failed_file_residual() {
         .unwrap();
     let text = displayable(plan.as_ref()).indent(true).to_string();
     assert!(text.contains("UnionExec"), "{text}");
-    // Both append-only parts are read without a merge.
-    assert!(text.contains("UnorderedScan"), "{text}");
-    assert!(!text.contains("SeqScan"), "{text}");
+    // An append-mode scan keeps the unordered scanner for both parts.
+    assert_eq!(text.matches("UnorderedScan:").count(), 2, "{text}");
     let batches = collect(plan, ctx.task_ctx()).await.unwrap();
     assert!(fail_next.lock().unwrap().is_none());
     let ts: Vec<_> = batches
@@ -4581,10 +4578,7 @@ async fn test_term_selection_keeps_failed_file_residual() {
     };
     assert_eq!(input.files[uncounted].file_id(), files[1].file_id());
     assert_eq!(split.remaining_file_indices, [uncounted]);
-    assert!(matches!(
-        split.residual,
-        crate::read::scan_region::SplitResidual::Remaining
-    ));
+    assert!(split.term_selection.is_none());
 
     // The same holds when no file is counted and the scan has no split.
     *fail_next.lock().unwrap() = Some(files[1].file_id().file_id().to_string());
@@ -4684,8 +4678,33 @@ async fn test_metadata_aggr_scans_sst_without_term_postings() {
         )
         .await;
     };
+    let udf = matches_term_udf();
+    let request = ScanRequest {
+        filters: vec![udf.call(vec![
+            datafusion::functions::string::lower().call(vec![col("field_0")]),
+            lit("error"),
+        ])],
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        ..Default::default()
+    };
+    let scan_region = |region: &crate::region::MitoRegionRef| {
+        crate::read::scan_region::ScanRegion::new(
+            region.version(),
+            region.access_layer.clone(),
+            request.clone(),
+            crate::cache::CacheStrategy::Disabled,
+        )
+        .with_experimental_metadata_aggr(true)
+    };
+
     put(0, 4).await;
     flush_region(&engine, region_id, None).await;
+    // Without postings to split the count, the scan stays unordered.
+    let region = engine.get_region(region_id).unwrap();
+    assert!(matches!(
+        scan_region(&region).scanner().await.unwrap(),
+        crate::read::scan_region::Scanner::Unordered(_)
+    ));
     engine
         .handle_request(
             region_id,
@@ -4714,15 +4733,6 @@ async fn test_metadata_aggr_scans_sst_without_term_postings() {
             .puffin_metadata_size(1 << 20)
             .build(),
     );
-    let udf = matches_term_udf();
-    let request = ScanRequest {
-        filters: vec![udf.call(vec![
-            datafusion::functions::string::lower().call(vec![col("field_0")]),
-            lit("error"),
-        ])],
-        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
-        ..Default::default()
-    };
     let scanner = crate::read::scan_region::ScanRegion::new(
         region.version(),
         region.access_layer.clone(),
@@ -4733,6 +4743,9 @@ async fn test_metadata_aggr_scans_sst_without_term_postings() {
     .region_scanner()
     .await
     .unwrap();
+    // A split keeps the unordered scan, which has no limit on the files a
+    // range reads at once.
+    assert_eq!(scanner.name(), "UnorderedScan");
     let (plan, count) = sql_aggregate_on(
         scanner,
         request,
