@@ -14819,11 +14819,12 @@ CREATE TABLE cte_native (
 INSERT INTO cte_native (host, ts, val) VALUES ('h', 0, 1), ('h', 1000, 3), ('h', 2000, 6), ('h', 3000, 10);
 "#;
 
-/// The statement under test: a TQL statement embedded in a CTE, so a fused subtree sits under the
-/// CTE's alias and the outer SQL projection instead of at the plan root.
+/// The statement under test: a TQL statement embedded in a CTE, so the region's fused pair sits
+/// behind the CTE's alias and the outer SQL projection instead of at the frontend plan root.
 ///
-/// The expression repeats one selector, which is the multi-input shape: the route answers it with
-/// one fused node reading one scan per occurrence.
+/// The expression repeats one selector, which is the multi-input shape: the route compiles it as
+/// one fused node over one scan per occurrence, and the single region owns every row so that
+/// region evaluates the pair behind the frontend merge scan.
 const CTE_NATIVE_STATEMENT: &str =
     "WITH tql AS (TQL EVAL (0, 3, '1s') cte_native + cte_native) SELECT * FROM tql";
 
@@ -15035,7 +15036,7 @@ fn cte_native_observed_names(observer: &NativePlanObserver) -> Vec<String> {
         .collect()
 }
 
-/// Every fused node the observer captured for the last statement.
+/// Every fused node the frontend plan holds for the last statement.
 fn cte_native_observed_fused(
     observer: &NativePlanObserver,
 ) -> Vec<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
@@ -15062,13 +15063,149 @@ fn cte_native_observed_plan_trees(observer: &NativePlanObserver) -> String {
         .join("\n")
 }
 
+/// Asserts the frontend tree reads the single-region fused pair through one merge scan, with no
+/// native node or join left on the frontend.
+fn assert_cte_native_frontend_merge_scan(
+    plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    context: &str,
+) {
+    let shape = native_plan_shape(plan);
+    assert_eq!(
+        0,
+        shape.fused,
+        "{context}: the frontend holds no fused node:\n{}",
+        display_plan_tree(plan)
+    );
+    assert_eq!(
+        vec![1],
+        shape.regions_per_scan,
+        "{context}: one merge scan reads the region that owns every row:\n{}",
+        display_plan_tree(plan)
+    );
+    let joins = native_plan_nodes(plan)
+        .into_iter()
+        .filter(|node| node.name().contains("Join"))
+        .map(|node| node.name().to_string())
+        .collect::<Vec<_>>();
+    assert!(
+        joins.is_empty(),
+        "{context}: a fused plan joins nothing, but these nodes ran: {joins:?}\n{}",
+        display_plan_tree(plan)
+    );
+}
+
+/// Asserts the single region holds one fused pair over both scan inputs, each read through a
+/// `SeriesRepartitionExec`.
+fn assert_cte_native_fused_pair(
+    fused: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    observer: &NativePlanObserver,
+    context: &str,
+) {
+    assert_eq!(
+        "FusedSeriesExec",
+        fused.name(),
+        "{context}: the region's native node is the fused pair:\n{}",
+        cte_native_observed_plan_trees(observer)
+    );
+    let fused_nodes = observed_physical_nodes(observer)
+        .into_iter()
+        .filter(|node| node.name() == "FusedSeriesExec")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        1,
+        fused_nodes.len(),
+        "{context}: the statement runs one fused node:\n{}",
+        cte_native_observed_plan_trees(observer)
+    );
+    let display = datafusion::physical_plan::displayable(fused.as_ref())
+        .indent(true)
+        .to_string();
+    assert_eq!(
+        2,
+        fused.children().len(),
+        "{context}: the fused pair reads both occurrences:\n{display}"
+    );
+    assert!(
+        display.contains("Binary: + ignoring [] one-to-one")
+            && display.contains("Instant")
+            && display.contains("Input: raw samples source=0")
+            && display.contains("Input: raw samples source=1")
+            && !display.contains("Input: evaluated samples"),
+        "{context}: the fused pair evaluates both instant occurrences over their raw scans:\n\
+         {display}"
+    );
+    let mut scans = Vec::with_capacity(2);
+    for (index, child) in fused.children().into_iter().enumerate() {
+        assert!(
+            find_plan_node(child, "SeriesRepartitionExec").is_some(),
+            "{context}: fused input {index} routes its scan through a SeriesRepartitionExec:\n\
+             {display}"
+        );
+        let scan = through_native_edge(child);
+        assert!(
+            scan.downcast_ref::<SeriesScanExec>().is_some(),
+            "{context}: fused input {index} reads a region series scan, got `{}`:\n{display}",
+            scan.name()
+        );
+        assert!(
+            !scans.iter().any(|seen| Arc::ptr_eq(seen, &scan)),
+            "{context}: the fused inputs read distinct scans:\n{display}"
+        );
+        scans.push(scan);
+    }
+    assert_eq!(
+        observed_series_scans(observer).len(),
+        scans.len(),
+        "{context}: the region plans one series scan per occurrence:\n{}",
+        cte_native_observed_plan_trees(observer)
+    );
+    assert!(
+        observer.take_raw_sources().is_empty(),
+        "{context}: the region evaluates bare scans without a raw source adapter:\n{}",
+        cte_native_observed_plan_trees(observer)
+    );
+    let joins = cte_native_observed_names(observer)
+        .into_iter()
+        .filter(|name| name.contains("Join"))
+        .collect::<Vec<_>>();
+    assert!(
+        joins.is_empty(),
+        "{context}: a fused plan joins nothing, but these nodes ran: {joins:?}\n{}",
+        cte_native_observed_plan_trees(observer)
+    );
+}
+
+/// The single fused pair the last statement's region plan evaluates behind the frontend merge scan.
+fn cte_native_region_fused_pair(
+    observer: &NativePlanObserver,
+    context: &str,
+) -> Arc<dyn datafusion::physical_plan::ExecutionPlan> {
+    assert_cte_native_frontend_merge_scan(&observer.root_plan(), context);
+    let region_plans = observer.region_plans();
+    assert_eq!(
+        1,
+        region_plans.len(),
+        "{context}: the single region plans once:\n{}",
+        cte_native_observed_plan_trees(observer)
+    );
+    let fused = find_plan_node(&region_plans[0], "FusedSeriesExec").unwrap_or_else(|| {
+        panic!(
+            "{context}: the region plan holds the fused pair:\n{}",
+            cte_native_observed_plan_trees(observer)
+        )
+    });
+    assert_cte_native_fused_pair(&fused, observer, context);
+    fused
+}
+
 /// A TQL statement embedded in a CTE runs the fused plan when the query asks for the route, so no
 /// fallback and no refusal.
 ///
-/// The CTE puts a SQL alias and the outer projection above the node, which is what this asserts
-/// changes nothing about where the node runs: the statement is answered by one `FusedSeriesExec`
-/// reading both occurrences of the selector, there is no join anywhere in the plan it ran, and the
-/// rows are the legacy route's rows.
+/// The CTE puts a SQL alias and the outer projection above the merge scan, which is what this
+/// asserts changes nothing about where the node runs: the single region owns every row, so it
+/// evaluates one `FusedSeriesExec` over both occurrences of the selector, the frontend reads that
+/// region through its merge scan, there is no join anywhere in the plan it ran, and the rows are
+/// the legacy route's rows.
 #[tokio::test(flavor = "multi_thread")]
 async fn cte_native_statement_runs_the_fused_plan() {
     common_telemetry::init_default_ut_logging();
@@ -15103,80 +15240,13 @@ async fn cte_native_statement_runs_the_fused_plan() {
         "legacy arrow types"
     );
 
-    // The native plan: one fused node answers both occurrences, and every row comes back in the
-    // order the statement asked for.
+    // The native plan: the single region evaluates one fused node over both occurrences behind
+    // the frontend's merge scan, and every row comes back in the order the statement asked for.
     observer.clear();
     let native_output = native_tql_output(&instance, CTE_NATIVE_ORDERED_STATEMENT, true).await;
     let native_schema = cte_native_published_schema(&native_output);
     let native_rows = cte_native_rows(native_output).await;
-    let fused = cte_native_observed_fused(&observer);
-    assert_eq!(
-        1,
-        fused.len(),
-        "the statement runs one fused node:\n{}",
-        cte_native_observed_plan_trees(&observer)
-    );
-    let joins = cte_native_observed_names(&observer)
-        .into_iter()
-        .filter(|name| name.contains("Join"))
-        .collect::<Vec<_>>();
-    assert!(
-        joins.is_empty(),
-        "a fused plan joins nothing, but these nodes ran: {joins:?}\n{}",
-        cte_native_observed_plan_trees(&observer)
-    );
-    // One logical table keeps both occurrences on their own region boundary: the node reads one
-    // merged region stream per occurrence, and the raw source behind each of them is the region's
-    // own, not a frontend scan per input.
-    let trees = cte_native_observed_plan_trees(&observer);
-    let scans = observed_series_scans(&observer);
-    assert_eq!(
-        scans.len(),
-        2,
-        "one independent scan per occurrence of the repeated selector:\n{trees}"
-    );
-    let occurrences = fused[0].children();
-    assert_eq!(
-        2,
-        occurrences.len(),
-        "one region boundary per occurrence of the repeated selector:\n{trees}"
-    );
-    for (index, occurrence) in occurrences.iter().enumerate() {
-        assert!(
-            find_plan_node(occurrence, "MergeScanExec").is_some(),
-            "occurrence {index} must read its own region merge:\n{trees}"
-        );
-        assert!(
-            find_plan_node(occurrence, "SeriesScanExec").is_none(),
-            "occurrence {index} must leave the series scan to its region:\n{trees}"
-        );
-    }
-    let region_plans = observer.region_plans();
-    assert_eq!(
-        region_plans.len(),
-        occurrences.len(),
-        "one region plan per occurrence of the repeated selector:\n{trees}"
-    );
-    for (index, plan) in region_plans.iter().enumerate() {
-        let fused_display = find_plan_node(plan, "FusedSeriesExec")
-            .map(|node| {
-                datafusion::physical_plan::displayable(node.as_ref())
-                    .one_line()
-                    .to_string()
-            })
-            .unwrap_or_else(|| {
-                panic!(
-                    "occurrence {index} evaluates in its region:\n{}",
-                    display_plan_tree(plan)
-                )
-            });
-        assert!(
-            fused_display.contains("Instant")
-                && fused_display.contains("Input: raw samples source=0")
-                && find_plan_node(plan, "SeriesScanExec").is_some(),
-            "occurrence {index} evaluates its instant prefix over the region scan: {fused_display}"
-        );
-    }
+    let _ = cte_native_region_fused_pair(&observer, "the statement");
     assert_eq!(
         native_schema, legacy_schema,
         "the CTE publishes the existing planner's columns, and no name column"
@@ -15197,28 +15267,23 @@ async fn cte_native_statement_runs_the_fused_plan() {
     assert_eq!(native_rows, cte_native_expected_rows(), "native");
     assert_eq!(native_rows, legacy_rows);
 
-    // `SELECT *` without an order returns the same rows, and the node still answers them.
+    // `SELECT *` without an order returns the same rows, and the region pair still answers them.
     observer.clear();
     let unordered_rows =
         cte_native_rows(native_tql_output(&instance, CTE_NATIVE_STATEMENT, true).await).await;
     let mut unordered = unordered_rows.clone();
     unordered.sort_by(|left, right| (left.0, &left.1).cmp(&(right.0, &right.1)));
     assert_eq!(unordered, cte_native_expected_rows(), "native, unordered");
-    assert_eq!(
-        1,
-        cte_native_observed_fused(&observer).len(),
-        "the unordered statement runs one fused node:\n{}",
-        cte_native_observed_plan_trees(&observer)
-    );
+    let _ = cte_native_region_fused_pair(&observer, "the unordered statement");
 }
 
-/// The CTE's own column list and an outer projection and filter over it place nothing: the fused
-/// node still answers the statement, and the columns and rows are the ones the existing plan
+/// The CTE's own column list and an outer projection and filter over it keep the fused pair in the
+/// single region behind the merge scan, and the columns and rows are the ones the existing plan
 /// answers with.
 ///
 /// The declared list is positional and exact, so the same three names apply on both routes. What
 /// the list declares, what the outer projection reads and what the outer filter keeps are all above
-/// the node, and none of them moves it.
+/// the merge scan, and none of them moves the pair off that region.
 #[tokio::test(flavor = "multi_thread")]
 async fn cte_native_column_aliases_and_outer_filter_keep_the_fused_plan() {
     common_telemetry::init_default_ut_logging();
@@ -15247,21 +15312,7 @@ async fn cte_native_column_aliases_and_outer_filter_keep_the_fused_plan() {
     let native_output = native_tql_output(&instance, CTE_NATIVE_ALIASED_STATEMENT, true).await;
     let native_schema = cte_native_published_schema(&native_output);
     let native_rows = cte_native_rows(native_output).await;
-    assert_eq!(
-        1,
-        cte_native_observed_fused(&observer).len(),
-        "the aliased statement runs one fused node:\n{}",
-        cte_native_observed_plan_trees(&observer)
-    );
-    let joins = cte_native_observed_names(&observer)
-        .into_iter()
-        .filter(|name| name.contains("Join"))
-        .collect::<Vec<_>>();
-    assert!(
-        joins.is_empty(),
-        "a fused plan joins nothing, but these nodes ran: {joins:?}\n{}",
-        cte_native_observed_plan_trees(&observer)
-    );
+    let _ = cte_native_region_fused_pair(&observer, "the aliased statement");
     assert_eq!(
         native_schema,
         cte_native_aliased_schema_expected(),
@@ -15334,7 +15385,9 @@ async fn cte_native_publishes_no_name_column() {
 /// Each statement keeps one row per input series, and every series carries two labels of the same
 /// type, so the published labels have to be paired with the native ones by name. The statements
 /// cover a range function, a selection that keeps input rows, a binary operation with an offset
-/// operand and a label rewrite.
+/// operand and a label rewrite. The offset pair is admitted as a complete single-region fused pair,
+/// so it runs in that region behind the frontend merge scan; the single-input statements keep the
+/// frontend fused node.
 #[tokio::test(flavor = "multi_thread")]
 async fn cte_native_per_series_statements_run_the_fused_plan() {
     common_telemetry::init_default_ut_logging();
@@ -15373,11 +15426,20 @@ async fn cte_native_per_series_statements_run_the_fused_plan() {
         let native = native_tql_output(&instance, &statement, true).await;
         let native_schema = cte_native_published_schema(&native);
         let native_rows = sorted_rows(native).await;
-        assert!(
-            !cte_native_observed_fused(&observer).is_empty(),
-            "{query} runs the fused plan:\n{}",
-            cte_native_observed_plan_trees(&observer)
-        );
+        if query == "cte_series + cte_series offset 1s" {
+            let fused = cte_native_region_fused_pair(&observer, query);
+            assert!(
+                fused_node_tree(&fused).contains("offset 1000"),
+                "{query}: the region fused pair keeps the offset operand:\n{}",
+                cte_native_observed_plan_trees(&observer)
+            );
+        } else {
+            assert!(
+                !cte_native_observed_fused(&observer).is_empty(),
+                "{query} runs the fused plan:\n{}",
+                cte_native_observed_plan_trees(&observer)
+            );
+        }
         assert_eq!(native_schema, legacy_schema, "{query}");
         assert!(!legacy_rows.is_empty(), "{query} answers rows");
         assert_eq!(native_rows, legacy_rows, "{query}");
@@ -15441,12 +15503,17 @@ async fn cte_native_without_the_hint_keeps_the_legacy_plan() {
 
 /// The same CTE statement against real datanodes.
 ///
-/// The topology differs from the in-process answer: every selector occurrence reads its region
-/// through a merge scan of its own, and the fused node that reads them both runs in the frontend.
-/// What does not differ is the answer, so the rows are the ones the legacy route returns.
+/// The single region owns every row, so the datanode evaluates the fused pair over its two scans
+/// and the frontend reads it through one merge scan. What does not differ is the answer, so the
+/// rows are the ones the legacy route returns.
 #[tokio::test(flavor = "multi_thread")]
 async fn distributed_cte_native_runs_the_fused_plan_over_raw_sources() {
     common_telemetry::init_default_ut_logging();
+    let datanode_observers = [
+        Arc::new(NativePlanObserver::default()),
+        Arc::new(NativePlanObserver::default()),
+    ];
+    let plugin_observers = datanode_observers.clone();
     let cluster = GreptimeDbClusterBuilder::new("distributed_cte_native")
         .await
         .with_datanodes(2)
@@ -15455,6 +15522,17 @@ async fn distributed_cte_native_runs_the_fused_plan_over_raw_sources() {
         .with_query_options(QueryOptions {
             experimental_native_promql: true,
             ..Default::default()
+        })
+        .with_datanode_plugins(move |datanode_id| {
+            let observer = Arc::clone(
+                plugin_observers
+                    .get(datanode_id.saturating_sub(1) as usize)
+                    .unwrap_or_else(|| panic!("unexpected datanode id {datanode_id}")),
+            );
+            let plugins = Plugins::new();
+            let wrapper: PhysicalPlanWrapperRef = observer;
+            plugins.insert(wrapper);
+            plugins
         })
         .build(false)
         .await;
@@ -15468,6 +15546,9 @@ async fn distributed_cte_native_runs_the_fused_plan_over_raw_sources() {
         )
     };
 
+    for observer in &datanode_observers {
+        observer.clear();
+    }
     let legacy_output = query(false).await.remove(0).unwrap();
     let legacy_schema = cte_native_published_schema(&legacy_output);
     let legacy_rows = cte_native_rows(legacy_output).await;
@@ -15478,54 +15559,58 @@ async fn distributed_cte_native_runs_the_fused_plan_over_raw_sources() {
     );
     assert_eq!(legacy_rows, cte_native_expected_rows(), "legacy");
 
+    for observer in &datanode_observers {
+        observer.clear();
+    }
     let output = query(true).await.remove(0).unwrap();
     let native_schema = cte_native_published_schema(&output);
     let plan = output.meta.plan.clone().expect("frontend physical plan");
-    let names = {
-        let mut names = Vec::new();
-        let mut stack = vec![Arc::clone(&plan)];
-        while let Some(node) = stack.pop() {
-            names.push(node.name().to_string());
-            stack.extend(node.children().into_iter().cloned());
+    assert_cte_native_frontend_merge_scan(&plan, "distributed CTE statement");
+    let mut fused_regions = Vec::new();
+    for (index, observer) in datanode_observers.iter().enumerate() {
+        let fused = observed_physical_nodes(observer)
+            .into_iter()
+            .filter(|node| node.name() == "FusedSeriesExec")
+            .collect::<Vec<_>>();
+        if fused.is_empty() {
+            continue;
         }
-        names
-    };
-    assert!(
-        names.iter().any(|name| name == "FusedSeriesExec"),
-        "the frontend must hold the fused node:\n{}",
-        display_plan_tree(&plan)
-    );
-    assert!(
-        names.iter().all(|name| !name.contains("Join")),
-        "a fused plan joins nothing, but these nodes ran: {names:?}\n{}",
-        display_plan_tree(&plan)
-    );
-    // Each child of the fused node reads its own region, so no region runs the pair: the frontend
-    // holds the node over one merge scan per occurrence.
-    let fused = find_plan_node(&plan, "FusedSeriesExec").expect("the frontend fused node");
+        fused_regions.push((index + 1, Arc::clone(observer), fused));
+    }
     assert_eq!(
-        2,
-        fused.children().len(),
-        "the node reads one region read per occurrence:\n{}",
-        display_plan_tree(&plan)
+        1,
+        fused_regions.len(),
+        "exactly one datanode owns the single region that runs the fused pair:\n{}",
+        datanode_observers
+            .iter()
+            .map(|observer| cte_native_observed_plan_trees(observer))
+            .collect::<Vec<_>>()
+            .join("\n")
     );
-    for (occurrence, child) in fused.children().iter().enumerate() {
+    let (datanode_id, observer, fused_nodes) = &fused_regions[0];
+    assert_eq!(
+        1,
+        fused_nodes.len(),
+        "datanode {datanode_id} runs one fused node:\n{}",
+        cte_native_observed_plan_trees(observer)
+    );
+    assert_cte_native_fused_pair(&fused_nodes[0], observer, "distributed CTE statement");
+    for observer in &datanode_observers {
+        let joins = cte_native_observed_names(observer)
+            .into_iter()
+            .filter(|name| name.contains("Join"))
+            .collect::<Vec<_>>();
         assert!(
-            find_plan_node(child, "MergeScanExec").is_some(),
-            "occurrence {occurrence} reads its region through a merge scan:\n{}",
-            display_plan_tree(&plan)
-        );
-        assert!(
-            find_plan_node(child, "FusedSeriesExec").is_none(),
-            "occurrence {occurrence} must not run a fused node in its region:\n{}",
-            display_plan_tree(&plan)
+            joins.is_empty(),
+            "a fused plan joins nothing, but these nodes ran: {joins:?}\n{}",
+            cte_native_observed_plan_trees(observer)
         );
     }
     let rows = cte_native_rows(output).await;
     assert_eq!(
         native_schema, legacy_schema,
-        "the CTE publishes the existing planner's columns over the distributed fused plan, and no \
-         name column"
+        "the CTE publishes the existing planner's columns over the region fused pair, and no name \
+         column"
     );
     assert_eq!(rows, cte_native_expected_rows(), "native");
     assert_eq!(rows, legacy_rows);
