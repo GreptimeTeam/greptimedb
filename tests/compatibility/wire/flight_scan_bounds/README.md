@@ -1,8 +1,9 @@
 # Flight `GetFlightInfo` scan bounds
 
 These v1 fixtures cover the internal Frontend-to-Datanode Flight command and reply.
-They were encoded with `protoc` from the field definitions in
-[`common-query`](../../../../src/common/query/src/request/batch_scan_bounds.rs).
+They were encoded with `protoc` before the schema moved from
+[`common-query`](https://github.com/GreptimeTeam/greptimedb/blob/24f79cb6e54bf5e06d5a50ffcc3cdef4d32d1fc9/src/common/query/src/request/batch_scan_bounds.rs)
+to [`greptime-proto`](https://github.com/GreptimeTeam/greptime-proto/blob/main/proto/greptime/v1/region/server.proto).
 An envelope carries the version in field 1 and the serialized body in field 2.
 Field numbers and scalar presence are part of the contract.
 
