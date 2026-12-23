@@ -2804,6 +2804,56 @@ mod tests {
     }
 
     #[test]
+    fn test_merge_uses_views_for_struct_to_string() -> Result<(), Box<dyn Error>> {
+        let settings = |path, data_type| {
+            JsonSettings::try_new(
+                vec![JsonTypeHint {
+                    path,
+                    data_type,
+                    inverted_index: false,
+                    skipping_index: None,
+                    fulltext_index: None,
+                }],
+                Some(0),
+            )
+        };
+        let source = mock_metadata_with_json2(settings(
+            vec!["payload".to_string(), "id".to_string()],
+            ConcreteDataType::int64_datatype(),
+        )?);
+        let target = mock_metadata_with_json2(settings(
+            vec!["payload".to_string()],
+            ConcreteDataType::string_datatype(),
+        )?);
+        let payload = json!({"id": 7, "body": "x".repeat(64 * 1024)});
+        let part = mock_bulk_part_with_json2_values(
+            &source,
+            vec![1000],
+            vec![json!({"payload": payload})],
+            100,
+        )?;
+        let root = part.batch.column(0).as_struct();
+        assert!(root["payload"].as_struct().column_by_name("id").is_some());
+        assert_eq!(
+            variant_to_json_values(&root[JSON2_REMAINDER_FIELD_NAME])?,
+            [Some(json!({"payload": {"body": payload["body"]}}))]
+        );
+
+        let repeated = take_record_batch(&part.batch, &UInt32Array::from(vec![0; 4]))?;
+        let plans = collect_json2_rewrite_plans(&target, &[(repeated.schema(), 4)])?;
+        let rewritten = rewrite_json2_batch(repeated, &plans)?;
+        let strings = &rewritten.column(0).as_struct()["payload"];
+        assert_eq!(strings.data_type(), &ArrowDataType::Utf8View);
+        for value in strings.as_string_view().iter() {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(value.ok_or("null payload")?)?,
+                payload
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_merge_preserves_json2_values_when_layout_narrows() -> Result<(), Box<dyn Error>> {
         let settings = JsonSettings::try_new(
             vec![JsonTypeHint {

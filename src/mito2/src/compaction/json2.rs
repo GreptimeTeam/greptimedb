@@ -118,16 +118,15 @@ fn needs_string_views(ty: &ArrowDataType) -> bool {
     }
 }
 
-// A hinted string missing from the explicit layout can come from repeated BinaryView
-// references in the remainder. Their expanded bytes can exceed Utf8's offset limit.
-fn promotes_string_hint(ty: &ArrowDataType, settings: &JsonSettings) -> bool {
-    let ArrowDataType::Struct(fields) = ty else {
-        return false;
-    };
-    if fields.find(JSON2_REMAINDER_FIELD_NAME).is_none() {
+fn can_keep_utf8(ty: &ArrowDataType, settings: &JsonSettings) -> bool {
+    if matches!(ty, ArrowDataType::Null) {
+        return true;
+    }
+    if needs_string_views(ty) {
         return false;
     }
 
+    // Both missing paths and objects coerced to strings can expand shared remainder bytes.
     for hint in settings
         .type_hints()
         .iter()
@@ -136,15 +135,18 @@ fn promotes_string_hint(ty: &ArrowDataType, settings: &JsonSettings) -> bool {
         let mut current = ty;
         for name in &hint.path {
             let ArrowDataType::Struct(fields) = current else {
-                return true;
+                return false;
             };
             let Some((_, child)) = fields.find(name) else {
-                return true;
+                return false;
             };
             current = child.data_type();
         }
+        if !matches!(current, ArrowDataType::Utf8) {
+            return false;
+        }
     }
-    false
+    true
 }
 
 fn collect_plans(
@@ -193,11 +195,7 @@ fn collect_plans(
             let Some((_, field)) = schema.fields().find(&column.name) else {
                 continue;
             };
-            // Keep all-Utf8 columns contiguous. Never expand shared views or narrow large offsets.
-            if strings == JsonStringEncoding::Utf8
-                && (needs_string_views(field.data_type())
-                    || promotes_string_hint(field.data_type(), settings))
-            {
+            if strings == JsonStringEncoding::Utf8 && !can_keep_utf8(field.data_type(), settings) {
                 strings = JsonStringEncoding::Utf8View;
             }
             collect_json2_path_stats(field, *rows, &hint_paths, &mut stats)?;
