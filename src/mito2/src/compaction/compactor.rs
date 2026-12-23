@@ -42,6 +42,7 @@ use crate::access_layer::{
     AccessLayer, AccessLayerRef, Metrics, OperationType, SstWriteRequest, WriteType,
 };
 use crate::cache::{CacheManager, CacheManagerRef};
+use crate::compaction::last_non_null::inputs_precede_memtables;
 use crate::compaction::picker::PickerOutput;
 use crate::compaction::reader::{CompactionSstReaderBuilder, spawn_merge};
 use crate::compaction::unit::CompactionUnit;
@@ -104,7 +105,9 @@ impl From<VersionRef> for CompactionVersion {
             metadata: value.metadata.clone(),
             options: value.options.clone(),
             ssts: value.ssts.clone(),
-            memtable_min_sequence: if value.options.merge_mode() == MergeMode::LastNonNull {
+            memtable_min_sequence: if value.options.merge_mode() == MergeMode::LastNonNull
+                || value.options.sst_format == Some(FormatType::Narthex)
+            {
                 value.memtables.min_sequence()
             } else {
                 None
@@ -205,6 +208,8 @@ pub struct CompactionContext {
     existing_index_inputs: Option<Arc<HashSet<RegionFileId>>>,
     /// Narthex samples always rebuild their sidecars from the merged rows.
     narthex: bool,
+    /// See [`CompactionVersion::memtable_min_sequence`].
+    memtable_min_sequence: Option<SequenceNumber>,
 }
 
 impl TryFrom<&CompactionRegion> for CompactionContext {
@@ -246,6 +251,7 @@ impl TryFrom<&CompactionRegion> for CompactionContext {
             index_registry: Arc::new(registry),
             existing_index_inputs: None,
             narthex,
+            memtable_min_sequence: region.current_version.memtable_min_sequence,
         })
     }
 }
@@ -846,6 +852,26 @@ fn output_sequence_metadata(
     }
 }
 
+/// The sequence that can stand for every output row, if their own ones no longer matter.
+///
+/// Readers resolve file overrides before merge and dedup, so raising a row's sequence could
+/// promote it above a newer version outside this merge. `filter_deleted` rules that out for
+/// SSTs: none of the others overlap the inputs. Pending memtable rows need their own check,
+/// because an imported SST gets a higher sequence than rows written before the import.
+///
+/// Limited to Narthex, where nearly random row sequences can outweigh the values.
+fn uniform_output_sequence(
+    context: &CompactionContext,
+    output: &CompactionOutput,
+) -> Option<SequenceNumber> {
+    (context.narthex
+        && output.filter_deleted
+        && inputs_precede_memtables(&output.inputs, context.memtable_min_sequence))
+    .then(|| known_max_input_sequence(&output.inputs))
+    .flatten()
+    .map(NonZeroU64::get)
+}
+
 /// Physical row-sequence proof for one output file of merging `inputs`.
 ///
 /// Affirmative only when every contributing input states that its own encoded
@@ -1029,10 +1055,7 @@ impl DefaultSstMerger {
             metadata: region_metadata.clone(),
             source,
             cache_manager: context.cache_manager.clone(),
-            // Readers resolve file overrides before merge/dedup. Replacing
-            // their effective sequences here could promote old rows above
-            // versions in SSTs that were not part of this merge.
-            max_sequence: None,
+            max_sequence: uniform_output_sequence(&context, &output),
             sst_write_format: if context.region_options.sst_format == Some(FormatType::Narthex) {
                 FormatType::Narthex
             } else if flat_format {
@@ -2251,6 +2274,7 @@ mod tests {
             )),
             existing_index_inputs: None,
             narthex: false,
+            memtable_min_sequence: None,
         };
         region
             .access_layer

@@ -935,6 +935,230 @@ fn strict_window_request(window_seconds: i64, parallelism: Option<u32>) -> Regio
     })
 }
 
+/// A merge that proves no other SST overlaps it can drop row sequences. One that proves nothing
+/// must keep them, or an old row could beat a newer version outside the merge.
+#[tokio::test]
+async fn test_narthex_compaction_drops_row_sequences_only_without_overlaps() {
+    use datatypes::arrow::datatypes::{Float64Type, UInt64Type};
+    use futures::TryStreamExt;
+
+    use crate::series_index::format::{SamplesFormatReader, SamplesReadRequest};
+    use crate::series_index::samples::reader::SamplesReader;
+    use crate::test_util::sst_util::new_sparse_primary_key;
+    use crate::test_util::{sparse_metric_create_request, sparse_metric_put};
+
+    for (region_id, proves_no_overlap) in
+        [(RegionId::new(1, 1), true), (RegionId::new(1, 2), false)]
+    {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                min_compaction_interval: Duration::from_secs(3600),
+                ..Default::default()
+            })
+            .await;
+        let mut create = sparse_metric_create_request("narthex");
+        for (key, value) in [("type", "twcs"), ("twcs.time_window", "1h")] {
+            create
+                .options
+                .insert(format!("compaction.{key}"), value.to_string());
+        }
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        let region = engine.get_region(region_id).unwrap();
+        let key = new_sparse_primary_key(&["a"], &region.metadata(), 42, 7);
+        let put = async |ts, value| {
+            engine
+                .handle_request(region_id, sparse_metric_put(key.clone(), ts, Some(value)))
+                .await
+                .unwrap();
+            flush(&engine, region_id).await;
+        };
+        for (ts, value) in [(1000, 1.0), (2000, 2.0), (3000, 3.0), (1000, 10.0)] {
+            put(ts, value).await;
+        }
+        if proves_no_overlap {
+            compact(&engine, region_id).await;
+        } else {
+            engine
+                .handle_request(region_id, strict_window_request(3600, None))
+                .await
+                .unwrap();
+        }
+
+        let version = region.version();
+        let files = version
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files.values())
+            .collect::<Vec<_>>();
+        let [file] = files.as_slice() else {
+            panic!("expected one merged file, got {}", files.len());
+        };
+        let file_sequence = file.meta_ref().sequence.unwrap().get();
+        let batches = SamplesReader::open(
+            region.access_layer.object_store().clone(),
+            (*file).clone(),
+            &region.access_layer.build_region_dir(region_id),
+        )
+        .await
+        .unwrap()
+        .read(SamplesReadRequest {
+            projection: vec!["__sequence".to_string()],
+            ..Default::default()
+        })
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+        let sequences = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<UInt64Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<HashSet<_>>();
+        if proves_no_overlap {
+            assert_eq!(HashSet::from([file_sequence]), sequences);
+        } else {
+            assert_eq!(3, sequences.len());
+        }
+
+        // A later write still replaces the merged row.
+        put(2000, 20.0).await;
+        let stream = engine
+            .scan_to_stream(region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        let mut rows = RecordBatches::try_collect(stream)
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|batch| {
+                let batch = batch.df_record_batch();
+                let ts = batch
+                    .column_by_name("ts")
+                    .unwrap()
+                    .as_primitive::<TimestampMillisecondType>();
+                let value = batch
+                    .column_by_name("field_0")
+                    .unwrap()
+                    .as_primitive::<Float64Type>();
+                (0..batch.num_rows())
+                    .map(|i| (ts.value(i), value.value(i)))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|row| row.0);
+        assert_eq!(vec![(1000, 10.0), (2000, 20.0), (3000, 3.0)], rows);
+        engine.stop().await.unwrap();
+    }
+}
+
+/// An imported SST gets a higher sequence than rows still in the memtable. Merging it with an
+/// older SST must not lift the old rows above those pending ones.
+#[tokio::test]
+async fn test_narthex_compaction_keeps_pending_rows_above_imported_inputs() {
+    use datatypes::arrow::datatypes::Float64Type;
+
+    use crate::manifest::action::RegionEdit;
+    use crate::test_util::sst_util::new_sparse_primary_key;
+    use crate::test_util::{sparse_metric_create_request, sparse_metric_put};
+
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            min_compaction_interval: Duration::from_secs(3600),
+            schedule_compaction_after_edit: false,
+            ..Default::default()
+        })
+        .await;
+    let source = RegionId::new(1, 1);
+    let target = RegionId::new(1, 2);
+    let mut create = sparse_metric_create_request("narthex");
+    for (key, value) in [("type", "twcs"), ("twcs.time_window", "1h")] {
+        create
+            .options
+            .insert(format!("compaction.{key}"), value.to_string());
+    }
+    for region_id in [source, target] {
+        engine
+            .handle_request(region_id, RegionRequest::Create(create.clone()))
+            .await
+            .unwrap();
+    }
+    let key = new_sparse_primary_key(
+        &["a"],
+        &engine.get_region(source).unwrap().metadata(),
+        42,
+        7,
+    );
+    let put = async |region_id, ts, value| {
+        engine
+            .handle_request(region_id, sparse_metric_put(key.clone(), ts, Some(value)))
+            .await
+            .unwrap();
+    };
+    for ts in [2000, 3000, 4000] {
+        put(source, ts, 1.0).await;
+        flush(&engine, source).await;
+    }
+    put(target, 1000, 1.0).await;
+    flush(&engine, target).await;
+    put(target, 1000, 10.0).await;
+
+    let manifest = engine
+        .get_region(source)
+        .unwrap()
+        .manifest_ctx
+        .manifest()
+        .await;
+    engine
+        .edit_region(
+            target,
+            RegionEdit {
+                files_to_add: manifest.files.values().cloned().collect(),
+                series_indexes_to_add: manifest.series_indexes.values().cloned().collect(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    compact(&engine, target).await;
+
+    let version = engine.get_region(target).unwrap().version();
+    let num_files: usize = version.ssts.levels().iter().map(|l| l.files.len()).sum();
+    assert_eq!(1, num_files);
+    assert!(!version.memtables.is_empty());
+    let stream = engine
+        .scan_to_stream(target, ScanRequest::default())
+        .await
+        .unwrap();
+    let mut values = RecordBatches::try_collect(stream)
+        .await
+        .unwrap()
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .df_record_batch()
+                .column_by_name("field_0")
+                .unwrap()
+                .as_primitive::<Float64Type>()
+                .values()
+                .to_vec()
+        })
+        .collect::<Vec<_>>();
+    values.sort_by(f64::total_cmp);
+    assert_eq!(vec![1.0, 1.0, 1.0, 10.0], values);
+    engine.stop().await.unwrap();
+}
+
 /// Pauses the first unit at merge or commit while observing sibling progress.
 struct UnitVisibilityGate {
     first: std::sync::atomic::AtomicU64,

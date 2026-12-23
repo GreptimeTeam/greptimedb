@@ -775,7 +775,7 @@ pub struct SstWriteRequest {
     pub cache_manager: CacheManagerRef,
     /// Optional uniform row sequence for writes that do not preserve sequences.
     /// The caller must supply a safe upper bound for the merged input source.
-    /// Compaction and LastNonNull flushes pass `None` to retain input sequences.
+    /// `None` retains input sequences: LastNonNull flushes and most compactions need them.
     pub max_sequence: Option<SequenceNumber>,
     pub sst_write_format: FormatType,
 
