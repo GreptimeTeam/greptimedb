@@ -473,13 +473,11 @@ async fn read_missing<R: RangeReader + ?Sized>(
         .map(|id| layout.page_range(*id).ok_or_else(invalid_request))
         .collect::<Result<Vec<_>, _>>()?;
     let buffers = reader.read_vec(&spans).await?;
-    if buffers.len() != spans.len()
-        || buffers
-            .iter()
-            .zip(&spans)
-            .any(|(buf, r)| buf.len() as u64 != r.end - r.start)
-    {
+    if buffers.len() != spans.len() {
         return Err(invalid_request());
+    }
+    for (span, buffer) in spans.iter().zip(&buffers) {
+        check_response_length(span, buffer)?;
     }
     Ok(PageRead::Pages(
         missing.into_iter().zip(buffers).collect(),

@@ -2958,8 +2958,7 @@ async fn series_merge_batches_misses_across_file_cache_eviction(
     let manager = Arc::new(
         CacheManager::builder()
             .write_cache(Some(cache))
-            .page_cache_size(2 << 20)
-            .build(),
+            .build_with_page_cache(2 << 20, sst_page::PAGE_SIZE),
     );
     let file = entry();
     let key = IndexKey::new(file.region_id, file.file_id, FileType::Series(0));

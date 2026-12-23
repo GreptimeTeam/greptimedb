@@ -77,6 +77,11 @@ impl SstPageKey {
 }
 
 impl SstPageCache {
+    /// Creates a cache with the given byte capacity and page size.
+    pub(crate) fn new(capacity: u64, page_size: u64) -> Self {
+        Self::with_ttl(capacity, page_size, PAGE_TTL)
+    }
+
     /// Resolves the shared page size once when constructing the cache.
     pub(crate) fn from_env(capacity: u64) -> Self {
         let value = std::env::var(PAGE_SIZE_ENV).ok();
@@ -171,11 +176,6 @@ impl SstPageCache {
         self.cache
             .contains(&SstPageKey::Parquet(file), page_id)
             .await
-    }
-
-    /// Creates a cache with the given byte capacity and page size.
-    fn new(capacity: u64, page_size: u64) -> Self {
-        Self::with_ttl(capacity, page_size, PAGE_TTL)
     }
 
     fn with_ttl(capacity: u64, page_size: u64, ttl: Duration) -> Self {
@@ -402,13 +402,15 @@ mod tests {
         let cache = strategy.sst_page_cache().unwrap();
         let reader = Reader::default();
         let file = RegionFileId::new(RegionId::new(1, 1), FileId::random());
+        let file_size = PAGE_SIZE * 2;
+        let page_size = parse_page_size(std::env::var(PAGE_SIZE_ENV).ok().as_deref());
         cache
-            .fetch_parquet(file, PAGE_SIZE * 2, std::slice::from_ref(&(0..1)), &reader)
+            .fetch_parquet(file, file_size, std::slice::from_ref(&(0..1)), &reader)
             .await
             .unwrap();
         assert_eq!(
             reader.0.lock().unwrap().as_slice(),
-            std::slice::from_ref(&(0..PAGE_SIZE))
+            std::slice::from_ref(&(0..page_size.min(file_size)))
         );
         let disabled = CacheStrategy::EnableAll(Arc::new(CacheManager::builder().build()));
         assert!(disabled.sst_page_cache().is_none());

@@ -1932,6 +1932,15 @@ impl CacheManagerBuilder {
         self.build_with_sst_meta_size_metric(CACHE_BYTES.bind(&[SST_META_TYPE]))
     }
 
+    /// Builds a manager with a fixed SST page size independent of the environment.
+    #[cfg(test)]
+    pub(crate) fn build_with_page_cache(self, capacity: u64, page_size: u64) -> CacheManager {
+        CacheManager {
+            page_cache: Some(SstPageCache::new(capacity, page_size)),
+            ..self.build()
+        }
+    }
+
     fn build_with_sst_meta_size_metric(
         self,
         sst_meta_size_metric: CacheSizeMetric,

@@ -532,34 +532,49 @@ async fn test_generic_page_fetch_has_a_send_future() {
 #[tokio::test]
 async fn test_direct_page_rejects_wrong_lengths_without_caching() {
     struct FixedReader(usize);
+
     #[async_trait]
     impl RangeReader for FixedReader {
         async fn metadata(&self) -> io::Result<Metadata> {
             unreachable!("fetch already has the immutable file size")
         }
+
         async fn read(&self, _: Range<u64>) -> io::Result<Bytes> {
             Ok(Bytes::from(vec![7; self.0]))
         }
     }
+
     for response_size in [3, 5] {
         let (cache, observation) = cache();
+        let invalid_reader = FixedReader(response_size);
         let range = 0..4;
         let ranges = std::slice::from_ref(&range);
         let error = cache
-            .fetch_lookup_only(1, 8, ranges, &FixedReader(response_size))
+            .fetch_lookup_only(1, 8, ranges, &invalid_reader)
             .await
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
         let error = cache
-            .fetch(1, 8, ranges, &FixedReader(response_size))
+            .fetch(1, 8, ranges, &invalid_reader)
             .await
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(observation.loaded.load(Ordering::Relaxed), 0);
         assert!(!cache.contains(&1, 0).await);
+
         let reader = Reader::default();
-        assert!(cache.fetch(1, 8, ranges, &reader).await.is_ok());
+        cache.fetch(1, 8, ranges, &reader).await.unwrap();
         assert_eq!(reader.count(), 1);
+
+        // A partial hit reads the second page through read_vec.
+        let both_pages = 0..8;
+        let error = cache
+            .fetch_lookup_only(1, 8, std::slice::from_ref(&both_pages), &invalid_reader)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(cache.contains(&1, 0).await);
+        assert!(!cache.contains(&1, 1).await);
     }
 }
 
