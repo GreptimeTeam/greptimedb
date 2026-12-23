@@ -169,22 +169,24 @@ pub fn build_regional_binary_pair(
     })
 }
 
+/// The vector child a pointwise wrapper passes through, judging only the wrapper shape.
+fn wrapper_input<'a>(expr: &'a NativeExpr) -> Option<&'a NativeNode> {
+    pointwise_input(expr, |_, child| child.is_data_free()).map(|(_, input)| input)
+}
+
 /// The vector child a pointwise wrapper passes through, when the wrapper is eligible to sit above
-/// a regional pair. `source_tags` is `None` where only the wrapper shape is known.
+/// a regional pair. `source_tags` gives the labels each source carries.
 fn regional_wrapper_input<'a>(
     expr: &'a NativeExpr,
-    source_tags: Option<&[Vec<String>]>,
+    source_tags: &[Vec<String>],
 ) -> Option<&'a NativeNode> {
     match expr {
         NativeExpr::Map { input, op } => {
             let eligible = op.ops.iter().all(|op| matches!(op, MapOp::Math(_)))
-                || match source_tags {
-                    Some(tags) => map_writes_only_fresh_ordinary_labels(input, op, tags),
-                    None => true,
-                };
+                || map_writes_only_fresh_ordinary_labels(input, op, source_tags);
             eligible.then_some(input.as_ref())
         }
-        _ => pointwise_input(expr, |_, child| child.is_data_free()).map(|(_, input)| input),
+        _ => wrapper_input(expr),
     }
 }
 
@@ -193,20 +195,13 @@ fn regional_match_node<'a>(
     node: &'a NativeNode,
     source_tags: &[Vec<String>],
 ) -> Option<&'a NativeNode> {
-    regional_match_node_with(node, Some(source_tags))
-}
-
-fn regional_match_node_with<'a>(
-    node: &'a NativeNode,
-    source_tags: Option<&[Vec<String>]>,
-) -> Option<&'a NativeNode> {
     match &node.expr {
         NativeExpr::Binary { left, right, .. }
             if left.output.samples().is_some() && right.output.samples().is_some() =>
         {
             Some(node)
         }
-        expr => regional_match_node_with(regional_wrapper_input(expr, source_tags)?, source_tags),
+        expr => regional_match_node(regional_wrapper_input(expr, source_tags)?, source_tags),
     }
 }
 
@@ -550,33 +545,24 @@ pub fn regional_placement(
 }
 
 pub fn independent_scan_pair(root: &NativeNode) -> bool {
-    independent_scan_pair_over(root, None)
+    independent_scan_pair_over(root)
 }
 
-/// [`independent_scan_pair`] with the labels each source carries, so a map wrapper that rewrites
-/// labels is judged the same way [`regional_match_node`] judges it.
-pub fn independent_scan_pair_with_tags(root: &NativeNode, source_tags: &[Vec<String>]) -> bool {
-    independent_scan_pair_over(root, Some(source_tags))
-}
-
-fn independent_scan_pair_over(root: &NativeNode, source_tags: Option<&[Vec<String>]>) -> bool {
+fn independent_scan_pair_over(root: &NativeNode) -> bool {
     match &root.expr {
         NativeExpr::Binary { left, right, .. }
             if left.output.samples().is_some() && right.output.samples().is_some() =>
         {
-            scan_operand(left, source_tags) && scan_operand(right, source_tags)
+            scan_operand(left) && scan_operand(right)
         }
-        NativeExpr::Set { left, right, .. } => {
-            scan_operand(left, source_tags) && scan_operand(right, source_tags)
-        }
+        NativeExpr::Set { left, right, .. } => scan_operand(left) && scan_operand(right),
         NativeExpr::Info { base, info, .. } => pointwise_operand(base) && pointwise_operand(info),
-        expr => regional_wrapper_input(expr, source_tags)
-            .is_some_and(|input| independent_scan_pair_over(input, source_tags)),
+        expr => wrapper_input(expr).is_some_and(|input| independent_scan_pair_over(input)),
     }
 }
 
-fn scan_operand(node: &NativeNode, source_tags: Option<&[Vec<String>]>) -> bool {
-    pointwise_operand(node) || independent_scan_pair_over(node, source_tags)
+fn scan_operand(node: &NativeNode) -> bool {
+    pointwise_operand(node) || independent_scan_pair_over(node)
 }
 
 /// Whether `node` answers an evaluated vector, the only thing a segment boundary carries.

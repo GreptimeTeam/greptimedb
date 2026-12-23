@@ -3504,6 +3504,27 @@ mod tests {
                 Some("tag_1"),
                 ["a", "b"],
             ),
+            (
+                "timestamp",
+                r#"timestamp(pair_metric{tag_1="a"} + ignoring(tag_1) pair_metric{tag_1="b"})"#,
+                &["tag_0"][..],
+                Some("tag_1"),
+                ["a", "b"],
+            ),
+            (
+                "clamp_min_time",
+                r#"clamp_min(pair_metric{tag_1="a"} + ignoring(tag_1) pair_metric{tag_1="b"}, time())"#,
+                &["tag_0"][..],
+                Some("tag_1"),
+                ["a", "b"],
+            ),
+            (
+                "multiply_time",
+                r#"(pair_metric{tag_1="a"} + ignoring(tag_1) pair_metric{tag_1="b"}) * time()"#,
+                &["tag_0"][..],
+                Some("tag_1"),
+                ["a", "b"],
+            ),
         ] {
             let admitted = plan_remote_native_promql(&engine, &query_ctx, query).await;
             let display = admitted.display_indent().to_string();
@@ -3698,6 +3719,102 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_native_regional_binary_pair_under_nonlocal_aggregate_keeps_both_cuts() {
+        let (engine, _backend, _routes) =
+            create_routed_promql_test_engine(crate::options::QueryOptions {
+                experimental_native_promql: true,
+                ..Default::default()
+            })
+            .await;
+        let query_ctx = Arc::new(
+            QueryContextBuilder::default()
+                .set_extension(NATIVE_PROMQL_EXTENSION_KEY.to_string(), "true".to_string())
+                .build(),
+        );
+        let state = engine.engine_state().session_state();
+        for query in [
+            r#"sum(pair_metric{tag_1="a"} + ignoring(tag_1) pair_metric{tag_1="b"})"#,
+            r#"sum(timestamp(pair_metric{tag_1="a"} + ignoring(tag_1) pair_metric{tag_1="b"}))"#,
+            r#"sum(clamp_min(pair_metric{tag_1="a"} + ignoring(tag_1) pair_metric{tag_1="b"}, time()))"#,
+            r#"sum((pair_metric{tag_1="a"} + ignoring(tag_1) pair_metric{tag_1="b"}) * time())"#,
+        ] {
+            let plan = plan_remote_native_promql(&engine, &query_ctx, query).await;
+            let display = plan.display_indent().to_string();
+            assert!(!display.contains("RawSeriesSource"), "{query}: {display}");
+            let fused = fused_series_nodes(&plan);
+            assert_eq!(3, fused.len(), "{query}: {display}");
+            assert_eq!(
+                promql::extension_plan::FusedOutputFormat::PlainRows,
+                fused[0].format(),
+                "{query}: {display}"
+            );
+            assert!(
+                matches!(
+                    &fused[0].tree().root().expr,
+                    promql::native::plan::NativeExpr::Aggregate { .. }
+                ),
+                "{query}: the nonlocal parent stays the aggregate: {display}"
+            );
+            for producer in &fused[1..] {
+                assert_eq!(
+                    promql::extension_plan::FusedOutputFormat::SeriesFrame,
+                    producer.format(),
+                    "{query}: each evaluated cut exports a frame: {display}"
+                );
+                assert!(
+                    matches!(producer.children(), [LogicalPlan::TableScan(_)]),
+                    "{query}: each evaluated cut reads one bare scan: {display}"
+                );
+                assert!(
+                    matches!(
+                        &producer.tree().root().expr,
+                        promql::native::plan::NativeExpr::Instant { .. }
+                    ),
+                    "{query}: each evaluated cut evaluates its selector: {display}"
+                );
+            }
+            state.create_physical_plan(&plan).await.unwrap();
+            let analyzed = state
+                .analyzer()
+                .execute_and_check(plan.clone(), state.config_options(), |_, _| {})
+                .unwrap();
+            let merge_scans = logical_plan_nodes(&analyzed)
+                .into_iter()
+                .filter_map(|node| match node {
+                    LogicalPlan::Extension(extension) => extension
+                        .node
+                        .as_any()
+                        .downcast_ref::<crate::dist_plan::MergeScanLogicalPlan>(
+                    ),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(2, merge_scans.len(), "{query}: {analyzed}");
+            for merge_scan in merge_scans {
+                let LogicalPlan::Extension(extension) = merge_scan.input() else {
+                    panic!("{query}: each evaluated cut has a region input: {analyzed}");
+                };
+                let producer = extension
+                    .node
+                    .as_any()
+                    .downcast_ref::<promql::extension_plan::FusedSeries>()
+                    .unwrap_or_else(|| {
+                        panic!("{query}: the region input is an evaluated cut: {analyzed}")
+                    });
+                assert_eq!(
+                    promql::extension_plan::FusedOutputFormat::SeriesFrame,
+                    producer.format(),
+                    "{query}: {analyzed}"
+                );
+                assert!(
+                    matches!(producer.children(), [LogicalPlan::TableScan(_)]),
+                    "{query}: the evaluated cut reads one scan: {analyzed}"
+                );
+            }
+        }
+    }
+
     /// Physical planning revalidates the complete route by the retained key: a route that still
     /// matches the captured layout and table shape is refused when one leader is staging, and a
     /// missing route never falls back locally.
@@ -3817,6 +3934,7 @@ mod tests {
             "rerouted_metric + rerouted_metric offset 1m",
             "rerouted_metric - ignoring(tag_0) rerouted_metric",
             r#"rerouted_metric{tag_1="a"} + ignoring(tag_1) rerouted_metric{tag_1="b"}"#,
+            r#"label_replace(rerouted_metric + rerouted_metric, "__unit__", "s", "tag_0", ".*")"#,
         ] {
             let plan = plan_remote_native_promql(&flow_engine, &query_ctx, query).await;
             let fused = fused_series_nodes(&plan);

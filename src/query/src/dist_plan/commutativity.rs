@@ -30,13 +30,13 @@ use promql::extension_plan::{
 use promql::native::plan::{
     AggregateStage, NativeExpr, paired_candidate_ranking, reads_across_series,
 };
-use promql::native::segment::{independent_scan_pair_with_tags, region_local_segment};
+use promql::native::segment::{independent_scan_pair, region_local_segment};
 use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
 
 use crate::dist_plan::MergeScanLogicalPlan;
 use crate::dist_plan::analyzer::AliasMapping;
 use crate::dist_plan::merge_sort::{MergeSortLogicalPlan, merge_sort_transformer};
-use crate::promql::planner::native::{fused_source_tags, same_table_scans};
+use crate::promql::planner::native::same_table_scans;
 
 /// generate the upper aggregation plan that will execute on the frontend.
 /// Basically a logical plan resembling the following:
@@ -264,9 +264,7 @@ impl Categorizer {
                     if !matches!(children[0], LogicalPlan::TableScan(_)) {
                         return Commutativity::NonCommutative;
                     }
-                } else if !same_table_scans(children)
-                    || !independent_scan_pair_with_tags(root, &fused_source_tags(fused))
-                {
+                } else if !same_table_scans(children) || !independent_scan_pair(root) {
                     return Commutativity::NonCommutative;
                 }
                 let binding = fused.binding();
