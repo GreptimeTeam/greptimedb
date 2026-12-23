@@ -692,20 +692,15 @@ impl PromPlanner {
         };
         let table = self.table_from_source(&scan.source)?;
         let info = table.table_info();
-        let proved = crate::dist_plan::table_series_disjoint(
-            query_engine_state.catalog_manager(),
-            partition_rule_manager,
-            &info,
-        )
-        .await;
-        if !proved {
-            return Ok((false, None));
-        }
-        let Ok((physical_table_id, physical_table_route)) = partition_rule_manager
-            .find_physical_table_route_with_id(info.ident.table_id)
+        let Some((physical_table_id, physical_table_route)) =
+            crate::dist_plan::table_series_disjoint(
+                query_engine_state.catalog_manager(),
+                partition_rule_manager,
+                &info,
+            )
             .await
         else {
-            return Ok((true, None));
+            return Ok((false, None));
         };
         if physical_table_id != info.ident.table_id {
             return Ok((true, None));

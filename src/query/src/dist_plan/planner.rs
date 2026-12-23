@@ -1121,30 +1121,34 @@ fn simplify_metric_partition_expr(
 /// Checks all regions of the table, so the proof holds for any regions physical planning selects
 /// unless the table is repartitioned in between; physical planning and execution separately
 /// recheck that the route layout still matches the captured scan.
+///
+/// Returns the physical table id and route snapshot the proof used, so callers can take their
+/// routing evidence from the same snapshot.
 pub(crate) async fn table_series_disjoint(
     catalog_manager: &CatalogManagerRef,
     partition_rule_manager: &PartitionRuleManagerRef,
     table_info: &TableInfoRef,
-) -> bool {
+) -> Option<(TableId, Arc<PhysicalTableRouteValue>)> {
     let Ok((physical_table_id, route)) = partition_rule_manager
         .find_physical_table_route_with_id(table_info.table_id())
         .await
     else {
-        return false;
+        return None;
     };
     let regions = route
         .region_routes
         .iter()
         .map(|route| RegionId::new(table_info.table_id(), route.region.id.region_number()))
         .collect::<Vec<_>>();
-    regions_series_disjoint(
+    let disjoint = regions_series_disjoint(
         catalog_manager,
         table_info,
         physical_table_id,
         &route.region_routes,
         &regions,
     )
-    .await
+    .await;
+    disjoint.then_some((physical_table_id, route))
 }
 
 /// The proof uses the physical table's metadata, not a logical metric table's possibly incomplete
