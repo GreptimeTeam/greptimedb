@@ -143,12 +143,14 @@ pub struct CompiledTree {
     pub inputs: Arc<[CompiledInput]>,
 }
 
-/// Compiles a single-selector `stmt` into a tree that reads `input`, bound as floats.
+/// Compiles a single-selector `stmt` into a tree whose only input is `input`, bound as floats.
 ///
 /// `input` must be the schema after the selector's `__field__`, `__schema__` and `__database__`
 /// matchers are applied; binding every field of the table folds fields the query did not select.
-/// `ordering` is what the scan guarantees; `Interleaved` is refused. A statement without exactly one
-/// selector is refused; use [`compile_selectors`] for several.
+/// `ordering` is what the scan guarantees; `Interleaved` is refused. A statement is refused unless
+/// it binds exactly one selector and that selector is the tree's one input: a subquery whose grid
+/// names no evaluation point binds a typed empty input in the selector's place. Use
+/// [`compile_selectors`] to bind each input.
 pub fn compile(
     stmt: &EvalStmt,
     input: Arc<SeriesSchema>,
@@ -169,6 +171,22 @@ pub fn compile(
         return Err(not_implemented(&format!(
             "`compile` with {} selector inputs; use `compile_selectors` to bind each input",
             bindings.get()
+        )));
+    }
+    if !matches!(
+        compiled.inputs.as_ref(),
+        [CompiledInput {
+            origin: CompiledInputOrigin::Selector {
+                binding_index: 0,
+                ..
+            },
+            ..
+        }]
+    ) {
+        return Err(not_implemented(&format!(
+            "`compile` with {} compiled input(s), where the statement has to compile to its one \
+             selector input; use `compile_selectors` to bind each input",
+            compiled.inputs.len()
         )));
     }
     Ok(compiled.tree)
