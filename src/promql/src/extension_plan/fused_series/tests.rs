@@ -66,6 +66,7 @@ use datafusion::logical_expr::{
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{
     Boundedness, ChildrenPropertiesMode, EmissionType, ReplaceChildrenOptions,
 };
@@ -2645,6 +2646,36 @@ fn rebuilt_scan_child_must_keep_its_binding_tags() {
     Arc::clone(&exec)
         .replace_children(vec![scan(&["host", "value", "ts"]).0], options())
         .expect("a replacement scan with the same binding rebuilds");
+
+    let same = scan(&["host", "value", "ts"]).0;
+    let other = scan(&["job", "value", "ts"]).0;
+    let same_frame = same.schema();
+    let other_frame = other.schema();
+    assert_eq!(
+        other_frame.as_ref(),
+        same_frame.as_ref(),
+        "the narrowed projection keeps the same explicit-label frame"
+    );
+    let coalesce = |input: Arc<dyn ExecutionPlan>| {
+        Arc::new(CoalescePartitionsExec::new(input)) as Arc<dyn ExecutionPlan>
+    };
+    let rebuilt = Arc::clone(&exec)
+        .replace_children(vec![coalesce(same)], options())
+        .expect("a coalesced replacement scan with the same binding rebuilds");
+    assert!(
+        !rebuilt
+            .downcast_ref::<FusedSeriesExec>()
+            .expect("the rebuilt node is the fused series node")
+            .has_partition_disjoint_identities(),
+        "coalescing the scan's partitions is not a partition-disjoint proof"
+    );
+    let error = Arc::clone(&exec)
+        .replace_children(vec![coalesce(other)], options())
+        .expect_err("a coalesced replacement scan with other labels is refused");
+    assert!(
+        error.to_string().contains("replacement scan binding"),
+        "{error}"
+    );
 }
 
 #[test]

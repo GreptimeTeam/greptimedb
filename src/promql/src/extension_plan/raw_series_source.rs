@@ -1888,6 +1888,24 @@ pub(crate) mod tests {
             .expect_err("a cooperative wrapper does not hide the narrower binding");
         assert!(error.to_string().contains("scan binding"), "{error}");
 
+        let broad = full();
+        let narrow_scan = narrow();
+        let broad_frame = broad.schema();
+        let narrow_frame = narrow_scan.schema();
+        assert_eq!(
+            narrow_frame.as_ref(),
+            broad_frame.as_ref(),
+            "the narrowed projection keeps the same explicit-label frame"
+        );
+        let coalesced: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(narrow_scan));
+        let error = Arc::clone(&root)
+            .replace_children(
+                vec![coalesced],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )
+            .expect_err("coalesced scan partitions do not hide the narrower binding");
+        assert!(error.to_string().contains("scan binding"), "{error}");
+
         let framed = raw_source(framed_child(
             child_frame(None, SeriesOrdering::Contiguous),
             vec![],
@@ -1926,6 +1944,12 @@ pub(crate) mod tests {
         assert!(
             provenance(&rebuilt),
             "a matching cooperative child keeps the binding"
+        );
+
+        let coalesced: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(full()));
+        assert!(
+            !provenance(&rebuilt_over(&root, coalesced)),
+            "a matching coalesced replacement is accepted but does not regain per-series provenance"
         );
 
         // `__name__` names the metric rather than a bound tag, including the multi-table form
