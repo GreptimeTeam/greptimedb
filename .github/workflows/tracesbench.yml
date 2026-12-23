@@ -541,12 +541,13 @@ jobs:
     - name: Stage benchmark artifacts
       if: always()
       run: |
-        mkdir -p "$RUNNER_TEMP/tracesbench-artifacts"
-        cp "$RUN_ROOT"-query-report.* "$RUNNER_TEMP/tracesbench-artifacts/" 2>/dev/null || true
-        if [[ -d "$METADATA_ROOT" ]]; then
-          rsync -a --no-owner --no-group "$METADATA_ROOT" "$RUNNER_TEMP/tracesbench-artifacts/"
-        fi
         archive="$RUNNER_TEMP/tracesbench-artifacts"
+        mkdir -p "$archive"
+        cp "$RUN_ROOT"-query-report.* "$archive/" 2>/dev/null || true
+        # Use the report's metadata paths even if the run stopped before rendering.
+        if [[ -d "$METADATA_ROOT" ]]; then
+          rsync -a --no-owner --no-group "$METADATA_ROOT/" "$archive/metadata/"
+        fi
         for arm in . s3 baseline baseline/s3; do
           [[ -d "$RUN_ROOT/$arm" ]] || continue
           mkdir -p "$archive/$arm"
