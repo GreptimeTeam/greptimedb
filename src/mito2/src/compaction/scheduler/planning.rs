@@ -30,7 +30,7 @@ use tokio::sync::mpsc::{self, Sender};
 
 use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheManagerRef;
-use crate::compaction::compactor::{CompactionRegion, CompactionVersion};
+use crate::compaction::compactor::{CompactionRegion, CompactionRegionBase, CompactionVersion};
 use crate::compaction::last_non_null;
 use crate::compaction::picker::{PickerOutput, new_picker, new_twcs_picker};
 use crate::compaction::scheduler::history::{PickHistory, PickKey};
@@ -356,19 +356,21 @@ impl CompactionScheduler {
         } = request;
 
         let compaction_region = CompactionRegion {
-            region_id,
+            base: CompactionRegionBase {
+                region_id,
+                region_options,
+                engine_config: engine_config.clone(),
+                region_metadata: current_version.metadata.clone(),
+                access_layer: access_layer.clone(),
+                manifest_ctx: manifest_ctx.clone(),
+                plugins,
+            },
             current_version: current_version.clone(),
-            region_options,
-            engine_config: engine_config.clone(),
-            region_metadata: current_version.metadata.clone(),
             cache_manager: cache_manager.clone(),
-            access_layer: access_layer.clone(),
-            manifest_ctx: manifest_ctx.clone(),
             file_purger: None,
             remote_publication: None,
             ttl: Some(ttl),
             max_parallelism,
-            plugins,
         };
 
         listener.on_compaction_pick_begin(region_id).await;

@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use common_telemetry::{debug, info};
 use snafu::ensure;
+use store_api::metric_engine_consts::is_metric_engine;
 use store_api::storage::{RegionNumber, TableId};
 
 use crate::ddl::TableMetadata;
@@ -157,9 +158,12 @@ impl TableMetadataAllocator {
             .iter()
             .map(|route| route.region.id.region_number())
             .collect::<Vec<_>>();
-        let region_wal_options = self
-            .create_wal_options(&region_numbers, task.table_info.meta.options.skip_wal)
-            .await?;
+        // A metric physical table always gets a WAL, as its metadata region writes to it. The data
+        // region still skips the WAL through its own `skip_wal` option.
+        let table_info = &task.table_info;
+        let skip_wal = table_info.meta.options.skip_wal
+            && !(is_metric_engine(&table_info.meta.engine) && table_info.is_physical_table());
+        let region_wal_options = self.create_wal_options(&region_numbers, skip_wal).await?;
 
         debug!(
             "Allocated region wal options {:?} for table {}",
@@ -186,5 +190,72 @@ impl TableMetadataAllocator {
     /// Returns the region routes allocator.
     pub fn region_routes_allocator(&self) -> RegionRoutesAllocatorRef {
         self.region_routes_allocator.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use common_wal::options::WalOptions;
+    use store_api::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY;
+
+    use super::*;
+    use crate::ddl::test_util::create_table::test_create_table_task;
+    use crate::ddl::test_util::test_create_physical_table_task;
+    use crate::kv_backend::memory::MemoryKvBackend;
+    use crate::sequence::SequenceBuilder;
+    use crate::wal_provider::WalProvider;
+
+    fn skip_wal(mut task: CreateTableTask, physical: bool) -> CreateTableTask {
+        let options = &mut task.table_info.meta.options;
+        options.skip_wal = true;
+        if physical {
+            options
+                .extra_options
+                .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new());
+        }
+        task
+    }
+
+    /// The metadata region of a metric physical table needs a WAL even if the rows skip it.
+    #[tokio::test]
+    async fn test_wal_options_of_skip_wal_tables() {
+        let allocator = TableMetadataAllocator::new(
+            // The table ids of the tasks must be out of the sequence's range.
+            Arc::new(
+                SequenceBuilder::new("test", Arc::new(MemoryKvBackend::new()))
+                    .initial(2048)
+                    .build(),
+            ),
+            Arc::new(WalProvider::RaftEngine),
+        );
+        for (case, task, expected) in [
+            (
+                "metric physical table",
+                skip_wal(test_create_physical_table_task("phy"), true),
+                WalOptions::RaftEngine,
+            ),
+            (
+                "metric table without the physical table option",
+                skip_wal(test_create_physical_table_task("metric"), false),
+                WalOptions::Noop,
+            ),
+            (
+                "mito table",
+                skip_wal(test_create_table_task("mito", 1024), false),
+                WalOptions::Noop,
+            ),
+            (
+                "mito table with the physical table option",
+                skip_wal(test_create_table_task("mito_physical", 1025), true),
+                WalOptions::Noop,
+            ),
+        ] {
+            let metadata = allocator.create(&task).await.unwrap();
+            assert_eq!(
+                RegionWalOptions::from([(0, expected)]),
+                metadata.region_wal_options,
+                "{case}"
+            );
+        }
     }
 }

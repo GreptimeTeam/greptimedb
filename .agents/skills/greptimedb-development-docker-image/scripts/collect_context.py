@@ -30,7 +30,10 @@ from binary_platform import PLATFORM_MACHINES, inspect_elf
 from image_config import image_reference, parse_env_file, validate_values
 
 
-ENV_KEYS = ("IMAGE_REGISTRY", "IMAGE_REPOSITORY", "IMAGE_TAG")
+RUST_TARGETS = {
+    "linux/amd64": "x86_64-unknown-linux-gnu",
+    "linux/arm64": "aarch64-unknown-linux-gnu",
+}
 PROFILE_DIRECTORIES = {"dev": "debug", "test": "debug", "bench": "release"}
 PLATFORM_ARCHITECTURES = {
     "x86_64": "linux/amd64",
@@ -47,7 +50,7 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--profile", default="nightly")
     parser.add_argument("--target", help="Rust target triple for cross-compilation")
     parser.add_argument("--package", help="Cargo package containing the selected binary")
-    parser.add_argument("--platform", choices=("linux/amd64", "linux/arm64"))
+    parser.add_argument("--platform", choices=RUST_TARGETS)
     parser.add_argument("--engine", choices=("auto", "docker", "podman"), default="auto")
     parser.add_argument("--registry")
     parser.add_argument("--repository")
@@ -62,6 +65,13 @@ def parse_arguments() -> argparse.Namespace:
 
 def native_platform(architecture: str) -> Optional[str]:
     return PLATFORM_ARCHITECTURES.get(architecture.lower())
+
+
+def resolve_platform(requested: Optional[str], configured: Optional[str], server: Optional[str]) -> str:
+    selected = requested or configured or ("linux/arm64" if server == "linux/arm64" else "linux/amd64")
+    if selected not in RUST_TARGETS:
+        raise RuntimeError("IMAGE_PLATFORM must be linux/amd64 or linux/arm64")
+    return selected
 
 
 def parse_env(env_path: Path) -> dict[str, object]:
@@ -151,18 +161,27 @@ def collect_report(args: argparse.Namespace) -> dict[str, object]:
     metadata = cargo_metadata(source)
     targets = binary_targets(metadata)
     target_dir = Path(metadata["target_directory"])
-    expected = expected_binary(target_dir, args.binary, args.profile, args.target)
+    host_os = platform.system()
     host_architecture = platform.machine()
     selected_target = next((target for target in targets if target["name"] == args.binary), None)
     environment = parse_env(source / ".env")
+    env_values = cast(dict[str, str], environment["values"])
     supplied_values = (args.registry, args.repository, args.tag)
     if any(value is not None for value in supplied_values) and not all(value is not None for value in supplied_values):
         raise RuntimeError("--registry, --repository, and --tag must be supplied together")
-    values: dict[str, str] = {"IMAGE_REGISTRY": args.registry or "", "IMAGE_REPOSITORY": args.repository or "", "IMAGE_TAG": args.tag or ""} if all(value is not None for value in supplied_values) else cast(dict[str, str], environment["values"])
+    values: dict[str, str] = {"IMAGE_REGISTRY": args.registry or "", "IMAGE_REPOSITORY": args.repository or "", "IMAGE_TAG": args.tag or ""} if all(value is not None for value in supplied_values) else env_values
     configuration_source = "arguments" if all(value is not None for value in supplied_values) else "environment"
     docker = engine_status("docker")
     podman = engine_status("podman")
     engine = args.engine if args.engine != "auto" else "docker" if docker["available"] else "podman"
+    selected_engine = docker if engine == "docker" else podman
+    image_platform = resolve_platform(
+        args.platform, env_values.get("IMAGE_PLATFORM"), cast(Optional[str], selected_engine["server_platform"])
+    )
+    rust_target = args.target
+    if not rust_target and (host_os != "Linux" or native_platform(host_architecture) != image_platform):
+        rust_target = RUST_TARGETS[image_platform]
+    expected = expected_binary(target_dir, args.binary, args.profile, rust_target)
     binary_details: dict[str, object] = {"platform": None, "error": None}
     if expected.is_file():
         try:
@@ -176,14 +195,26 @@ def collect_report(args: argparse.Namespace) -> dict[str, object]:
         except ValueError as exc:
             binary_details["error"] = str(exc)
     return {
-        "host": {"os": platform.system(), "arch": host_architecture, "native_platform": native_platform(host_architecture)},
+        "host": {"os": host_os, "arch": host_architecture, "native_platform": native_platform(host_architecture)},
         "docker": docker,
         "podman": podman,
         "environment": environment,
         "registry_tag": registry_tag_status(values, args.check_registry_tag, engine, configuration_source),
         "cargo": {"workspace_root": metadata["workspace_root"], "target_dir": str(target_dir), "binaries": targets},
         "selected_binary": {"name": args.binary, "package": args.package, "cargo_target_exists": selected_target is not None, "target": selected_target},
-        "expected_binary": {"profile": args.profile, "rust_target": args.target, "path": str(expected), "exists": expected.is_file(), "executable": os.access(expected, os.X_OK), "platform": binary_details["platform"], "requested_platform": args.platform, "platform_matches": binary_details["platform"] == args.platform if args.platform and binary_details["platform"] else None, "validation_error": binary_details["error"], "mtime": datetime.fromtimestamp(expected.stat().st_mtime, timezone.utc).isoformat() if expected.exists() else None, "freshness": "unverified"},
+        "expected_binary": {
+            "profile": args.profile,
+            "rust_target": rust_target,
+            "path": str(expected),
+            "exists": expected.is_file(),
+            "executable": os.access(expected, os.X_OK),
+            "platform": binary_details["platform"],
+            "requested_platform": image_platform,
+            "platform_matches": binary_details["platform"] == image_platform if binary_details["platform"] else None,
+            "validation_error": binary_details["error"],
+            "mtime": datetime.fromtimestamp(expected.stat().st_mtime, timezone.utc).isoformat() if expected.exists() else None,
+            "freshness": "unverified",
+        },
     }
 
 

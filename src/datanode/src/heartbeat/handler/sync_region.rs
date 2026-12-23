@@ -25,7 +25,6 @@ use crate::heartbeat::handler::{HandlerContext, InstructionHandler};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SyncRegionHandler;
 
-#[async_trait::async_trait]
 impl InstructionHandler for SyncRegionHandler {
     type Instruction = Vec<SyncRegion>;
 

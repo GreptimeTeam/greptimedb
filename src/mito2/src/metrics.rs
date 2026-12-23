@@ -28,6 +28,8 @@ pub const TYPE_LABEL: &str = "type";
 const CACHE_EVICTION_CAUSE: &str = "cause";
 /// Reason to flush.
 pub const FLUSH_REASON: &str = "reason";
+/// Reason to wait for writes in flight.
+const DRAIN_REASON: &str = "reason";
 /// File type label.
 pub const FILE_TYPE_LABEL: &str = "file_type";
 /// Region worker id label.
@@ -44,6 +46,24 @@ pub(crate) const INDEX_DISCARD_MEMORY_BUDGET_EXCEEDED: &str = "memory_budget_exc
 
 // Write metrics.
 lazy_static! {
+    /// Wall time per Narthex pair written by the bulk Remote Write frontend.
+    pub static ref NARTHEX_PAIR_STAGE_SECONDS: HistogramVec = register_histogram_vec!(
+        "greptime_mito_narthex_pair_stage_seconds",
+        concat!(
+            "Inclusive wall time per FE Narthex pair. Total includes the optional row observer ",
+            "but excludes publication and outer error cleanup. Sample time includes nested series ",
+            "appends. Open, write and close cover both writers, including buffering and waiting. ",
+            "Stages overlap."
+        ),
+        &[STAGE_LABEL],
+        {
+            let mut buckets = exponential_buckets(0.00001, 1.5, 23).unwrap();
+            buckets.extend([0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 60.0]);
+            buckets
+        },
+    )
+    .unwrap();
+
     /// Global write buffer size in bytes.
     pub static ref WRITE_BUFFER_BYTES: IntGauge =
         register_int_gauge!("greptime_mito_write_buffer_bytes", "mito write buffer bytes").unwrap();
@@ -66,6 +86,19 @@ lazy_static! {
             exponential_buckets(0.01, 10.0, 7).unwrap(),
         )
         .unwrap();
+
+    /// Queue timings are per request. Publication and apply timings are per edit.
+    pub static ref EDIT_STAGE_ELAPSED: HistogramVec = register_histogram_vec!(
+        "greptime_mito_region_edit_stage_elapsed_seconds",
+        "Direct Region edit elapsed seconds by stage",
+        &[STAGE_LABEL],
+        exponential_buckets(0.00001, 2.0, 25).unwrap(),
+    ).unwrap();
+    pub static ref NARTHEX_INGEST_PAIRS: Histogram = register_histogram!(
+        "greptime_mito_narthex_ingest_pairs",
+        "New samples and series pairs per successful manifest publication",
+        exponential_buckets(1.0, 2.0, 8).unwrap(),
+    ).unwrap();
 
     /// Close-time WAL releases that the log store failed to admit.
     pub static ref WAL_RELEASE_ADMISSION_FAILURE_TOTAL: IntCounter = register_int_counter!(
@@ -111,13 +144,39 @@ lazy_static! {
     /// Counter of rejected write requests.
     pub static ref WRITE_REJECT_TOTAL: IntCounter =
         register_int_counter!("greptime_mito_write_reject_total", "mito write reject total").unwrap();
-    /// Elapsed time of each write stage.
+    /// Elapsed time of each write stage. The `write_wal` stage runs from a batch's WAL
+    /// submission until the worker applies the batch, after the batches submitted before it. A
+    /// batch without WAL entries has no such stage.
     pub static ref WRITE_STAGE_ELAPSED: HistogramVec = register_histogram_vec!(
             "greptime_mito_write_stage_elapsed",
             "mito write stage elapsed",
             &[STAGE_LABEL],
             // 0.01 ~ 1000
             exponential_buckets(0.01, 10.0, 6).unwrap(),
+        )
+        .unwrap();
+    /// Number of submitted write batches each worker has not applied yet.
+    pub static ref WRITE_INFLIGHT_BATCHES: IntGaugeVec = register_int_gauge_vec!(
+            "greptime_mito_write_inflight_batches",
+            "mito submitted write batches waiting to be applied in each worker",
+            &[WORKER_LABEL]
+        ).unwrap();
+    /// Number of write batches each round of memtable writes applies.
+    pub static ref WRITE_APPLY_BATCHES: Histogram = register_histogram!(
+            "greptime_mito_write_apply_batches",
+            "mito write batches applied in one round of memtable writes",
+            // 1 ~ 128
+            exponential_buckets(1.0, 2.0, 8).unwrap(),
+        )
+        .unwrap();
+    /// Elapsed time a worker waits for the appends of its writes in flight, by the reason it
+    /// waits. It does not include applying them.
+    pub static ref WRITE_DRAIN_ELAPSED: HistogramVec = register_histogram_vec!(
+            "greptime_mito_write_drain_elapsed",
+            "mito elapsed time waiting for the appends of writes in flight",
+            &[DRAIN_REASON],
+            // 0.001 ~ 100
+            exponential_buckets(0.001, 10.0, 6).unwrap(),
         )
         .unwrap();
     /// Counter of rows to write.
@@ -427,6 +486,33 @@ lazy_static! {
         "mito_write_cache_inflight_download_count",
         "mito write cache inflight download tasks",
     ).unwrap();
+    /// Number of logical files waiting in the edit preload queue.
+    pub static ref EDIT_PRELOAD_QUEUED_FILES: IntGauge = register_int_gauge!(
+        "mito_edit_preload_queued_files",
+        "mito edit preload queued files",
+    ).unwrap();
+    /// Number of edit preload files evicted from the queue to admit newer data.
+    pub static ref EDIT_PRELOAD_EVICTED_FILES: IntCounter = register_int_counter!(
+        "mito_edit_preload_evicted_files_total",
+        "mito edit preload files evicted from the queue",
+    ).unwrap();
+    /// Number of edit preload files dropped because the queue is full or cancelled.
+    pub static ref EDIT_PRELOAD_DROPPED_FILES: IntCounter = register_int_counter!(
+        "mito_edit_preload_dropped_files_total",
+        "mito edit preload files dropped before download",
+    ).unwrap();
+    /// Number of edit preload files skipped before downloading, by reason.
+    pub static ref EDIT_PRELOAD_SKIPPED_FILES: IntCounterVec = register_int_counter_vec!(
+        "mito_edit_preload_skipped_files_total",
+        "mito edit preload files skipped before download",
+        &["reason"],
+    ).unwrap();
+    /// Seconds edit preload reads spent waiting for bandwidth.
+    pub static ref EDIT_PRELOAD_RATE_LIMIT_WAIT_SECONDS: Histogram = register_histogram!(
+        "mito_edit_preload_rate_limit_wait_seconds",
+        "mito edit preload seconds spent waiting for bandwidth",
+        exponential_buckets(0.001, 10.0, 6).unwrap(),
+    ).unwrap();
     /// Upload bytes counter.
     pub static ref UPLOAD_BYTES_TOTAL: IntCounter = register_int_counter!(
         "mito_upload_bytes_total",
@@ -479,6 +565,11 @@ lazy_static! {
         "index apply memory usage",
     )
     .unwrap();
+    /// Rows rejected by the ID-only sample writer's ordering check.
+    pub static ref NARTHEX_OUT_OF_ORDER_SAMPLES_SKIPPED: IntCounter = register_int_counter!(
+        "greptime_mito_narthex_out_of_order_samples_skipped_total",
+        "Narthex samples skipped for timestamp or sequence order violations",
+    ).unwrap();
     /// Timer of index creation.
     pub static ref INDEX_CREATE_ELAPSED: HistogramVec = register_histogram_vec!(
         "greptime_index_create_elapsed",
@@ -852,21 +943,11 @@ impl StagerNotifier for StagerMetrics {
     }
 }
 
-/// Stream-local counters avoid contended metric updates for every tiny sample block.
-/// Stage durations sum elapsed work within a stream, not CPU time or query wall latency.
-/// Stages ending in `_wall` include awaits; concurrent streams can overlap.
-/// Preparation components partition the work inside `columnar_prepare_wall`; reader
-/// stages (`columnar_series_*`) are nested within preparation's discovery stage.
-/// `columnar_prepare_acquire_wall` is per caller and includes waiting for shared
-/// preparation, so overlapping caller times must not be summed as execution time.
-/// Series decode includes decompression and integrity validation; materialization
-/// includes dictionary expansion into projected Arrow arrays. Counters are aggregated
-/// per stream/preparation, never labeled by query, file, column name, or series ID.
-#[derive(Default)]
-pub(crate) struct ColumnarReadMetrics {
-    pub(crate) counts: std::collections::BTreeMap<&'static str, u64>,
-    pub(crate) bytes: std::collections::BTreeMap<&'static str, u64>,
-    elapsed: std::collections::BTreeMap<&'static str, Duration>,
+pub(crate) fn columnar_timer(elapsed: &mut Duration) -> ColumnarStageTimer<'_> {
+    ColumnarStageTimer {
+        elapsed,
+        started: Instant::now(),
+    }
 }
 
 /// Records a stage's elapsed time even when an awaited operation fails or is cancelled.
@@ -882,36 +963,30 @@ impl Drop for ColumnarStageTimer<'_> {
     }
 }
 
-impl ColumnarReadMetrics {
-    pub(crate) fn timer(&mut self, stage: &'static str) -> ColumnarStageTimer<'_> {
-        ColumnarStageTimer {
-            elapsed: self.elapsed.entry(stage).or_default(),
-            started: Instant::now(),
-        }
-    }
-
-    pub(crate) fn add_elapsed(&mut self, stage: &'static str, elapsed: Duration) {
-        *self.elapsed.entry(stage).or_default() += elapsed;
+/// Adds a nonzero columnar event count to its Prometheus counter.
+pub(crate) fn observe_count(label: &str, value: u64) {
+    if value != 0 {
+        COLUMNAR_READ_COUNT
+            .with_label_values(&[label])
+            .inc_by(value);
     }
 }
 
-impl Drop for ColumnarReadMetrics {
-    fn drop(&mut self) {
-        for (stage, elapsed) in &self.elapsed {
-            READ_STAGE_ELAPSED
-                .with_label_values(&[stage])
-                .observe(elapsed.as_secs_f64());
-        }
-        for (kind, count) in &self.counts {
-            COLUMNAR_READ_COUNT
-                .with_label_values(&[kind])
-                .inc_by(*count);
-        }
-        for (kind, bytes) in &self.bytes {
-            COLUMNAR_READ_BYTES
-                .with_label_values(&[kind])
-                .inc_by(*bytes);
-        }
+/// Adds a nonzero columnar byte count to its Prometheus counter.
+pub(crate) fn observe_bytes(label: &str, value: u64) {
+    if value != 0 {
+        COLUMNAR_READ_BYTES
+            .with_label_values(&[label])
+            .inc_by(value);
+    }
+}
+
+/// Observes a nonzero stage duration in seconds in the Prometheus histogram.
+pub(crate) fn observe_elapsed(label: &str, value: Duration) {
+    if !value.is_zero() {
+        READ_STAGE_ELAPSED
+            .with_label_values(&[label])
+            .observe(value.as_secs_f64());
     }
 }
 
@@ -997,9 +1072,9 @@ mod tests {
 
     #[tokio::test]
     async fn stage_timer_retains_failed_and_cancelled_waits() {
-        let mut metrics = ColumnarReadMetrics::default();
+        let mut elapsed = Duration::ZERO;
         let result = async {
-            let mut timer = metrics.timer("columnar_series_fetch_wall");
+            let mut timer = columnar_timer(&mut elapsed);
             // Backdate the clock to keep the lifetime test deterministic without sleeping.
             timer.started -= Duration::from_secs(1);
             std::future::ready(Err::<(), ()>(())).await?;
@@ -1007,18 +1082,18 @@ mod tests {
         }
         .await;
         assert!(result.is_err());
-        let failed = metrics.elapsed["columnar_series_fetch_wall"];
+        let failed = elapsed;
         assert!(failed >= Duration::from_secs(1));
 
         let mut wait = Box::pin(async {
-            let mut timer = metrics.timer("columnar_series_fetch_wall");
+            let mut timer = columnar_timer(&mut elapsed);
             timer.started -= Duration::from_secs(1);
             std::future::pending::<()>().await;
         });
         assert!(futures::poll!(&mut wait).is_pending());
         drop(wait);
         // Dropping the suspended future must add to, rather than replace, earlier work.
-        assert!(metrics.elapsed["columnar_series_fetch_wall"] >= failed + Duration::from_secs(1));
+        assert!(elapsed >= failed + Duration::from_secs(1));
     }
 
     #[test]

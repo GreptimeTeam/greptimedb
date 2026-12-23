@@ -767,6 +767,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_bulk_once_fetch_bypasses_page_cache_and_reads_write_cache() {
+        use crate::cache::{CacheManager, file_cache::IndexValue};
+        use crate::test_util::TestEnv;
+        use common_base::readable_size::ReadableSize;
+        use common_test_util::temp_dir::create_temp_dir;
+        use object_store::services::{Fs, Memory};
+        use std::time::Duration;
+        use store_api::storage::{FileId, RegionId, ScanReadPolicy};
+
+        let env = TestEnv::new().await;
+        let dir = create_temp_dir("bulk-once-fetch");
+        let local = ObjectStore::new(Fs::default().root(dir.path().to_str().unwrap())).unwrap();
+        let write_cache = env.create_write_cache(local, ReadableSize::mb(64)).await;
+        let files = write_cache.file_cache();
+        let remote = ObjectStore::new(Memory::default()).unwrap();
+        remote
+            .write("remote.parquet", b"remote".as_slice())
+            .await
+            .unwrap();
+        let enable_all = CacheStrategy::EnableAll(Arc::new(
+            CacheManager::builder()
+                .page_cache_size(1024 * 1024)
+                .write_cache(Some(write_cache))
+                .build(),
+        ));
+        let bulk = enable_all
+            .clone()
+            .with_read_policy(ScanReadPolicy::BulkOnce);
+        let pages = enable_all.parquet_page_cache().unwrap();
+        let fetch = |id, path: &str, strategy: &CacheStrategy| {
+            SstParquetRangeFetcher::new(id, path.into(), remote.clone(), strategy.clone(), None)
+        };
+        let ranges = [0..3, 3..6];
+        let new_id = || RegionFileId::new(RegionId::new(1, 1), FileId::random());
+
+        let hot = new_id();
+        let remote_bytes = vec![Bytes::from_static(b"rem"), Bytes::from_static(b"ote")];
+        assert_eq!(
+            fetch(hot, "remote.parquet", &enable_all)
+                .fetch_bytes_with_cache(&ranges)
+                .await
+                .unwrap(),
+            remote_bytes
+        );
+        assert!(pages.known_file_size(hot, &ranges).await.is_some());
+
+        // Replace the remote object with different same-length bytes so a
+        // bulk-once read cannot accidentally succeed by reading the warmed hot pages.
+        remote
+            .write("remote.parquet", b"012345".as_slice())
+            .await
+            .unwrap();
+        let updated_bytes = vec![Bytes::from_static(b"012"), Bytes::from_static(b"345")];
+
+        // A bulk-once read bypasses the warmed hot pages, fills no cold pages,
+        // and leaves the warmed hot pages intact for default reads.
+        let cold = new_id();
+        for id in [hot, cold] {
+            assert_eq!(
+                fetch(id, "remote.parquet", &bulk)
+                    .fetch_bytes_with_cache(&ranges)
+                    .await
+                    .unwrap(),
+                updated_bytes
+            );
+        }
+        assert!(pages.known_file_size(cold, &ranges).await.is_none());
+        assert!(pages.known_file_size(hot, &ranges).await.is_some());
+        assert_eq!(
+            fetch(hot, "remote.parquet", &enable_all)
+                .fetch_bytes_with_cache(&ranges)
+                .await
+                .unwrap(),
+            remote_bytes
+        );
+
+        // It reads a file the write cache holds, without the remote copy.
+        let warm = new_id();
+        let key = IndexKey::new(warm.region_id(), warm.file_id(), FileType::Parquet);
+        let path = dir.path().join(files.cache_file_path(key));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"local!").unwrap();
+        files.put(key, IndexValue { file_size: 6 }).await;
+        assert_eq!(
+            fetch(warm, "missing.parquet", &bulk)
+                .fetch_bytes_with_cache(&ranges)
+                .await
+                .unwrap(),
+            vec![Bytes::from_static(b"loc"), Bytes::from_static(b"al!")]
+        );
+        assert!(pages.known_file_size(warm, &ranges).await.is_none());
+
+        // It queues no download. The worker downloads in queue order, so once a
+        // later download lands, an earlier one would have landed too.
+        let skipped = IndexKey::new(cold.region_id(), cold.file_id(), FileType::Parquet);
+        bulk.maybe_download_background(skipped, "remote.parquet".into(), remote.clone(), 6);
+        let barrier = IndexKey::new(hot.region_id(), hot.file_id(), FileType::Parquet);
+        enable_all.maybe_download_background(barrier, "remote.parquet".into(), remote.clone(), 6);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !files.contains_key(&barrier) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!files.contains_key(&skipped));
+    }
+
+    #[tokio::test]
     async fn test_page_fetch_partial_hits_preserve_request_metrics() {
         use crate::cache::CacheManager;
         use crate::cache::parquet_page::PAGE_SIZE;

@@ -1840,8 +1840,8 @@ async fn test_postgres_copy_in_prom_write_batching_parity() {
 
     use api::greptime_proto::io::prometheus::write::v2::Sample;
     use api::prom_store::remote;
-    use frontend::server::Services;
     use frontend::service_config::BatcherOptions;
+    use frontend_server::FrontendServerBuilder;
     use prost::Message;
     use servers::batcher::BatchingProtocol;
     use servers::prom_remote_write::v2::test_util as remote_write_v2;
@@ -1921,7 +1921,7 @@ async fn test_postgres_copy_in_prom_write_batching_parity() {
         } else {
             opts.pending_rows_batcher.logical_table = Some(batcher_options);
         }
-        let mut servers = Services::new(opts, instance.fe_instance().clone(), plugins)
+        let mut servers = FrontendServerBuilder::new(opts, instance.fe_instance().clone(), plugins)
             .build()
             .unwrap();
         servers.start_all().await.unwrap();
@@ -2804,7 +2804,7 @@ async fn test_postgres_copy_in_prom_write_v2_pipeline_exemplar_rejection() {
         Exemplar, Histogram, Request, Sample, TimeSeries,
     };
     use api::prom_store::remote;
-    use frontend::server::Services;
+    use frontend_server::FrontendServerBuilder;
     use http::StatusCode;
     use prost::Message;
     use servers::http::HTTP_SERVER;
@@ -2963,7 +2963,9 @@ transform:
         opts.grpc.bind_addr = "127.0.0.1:0".into();
         opts.mysql.enable = false;
         opts.prom_store.store_exemplars = store_exemplars;
-        let mut servers = Services::new(opts, fe, Default::default()).build().unwrap();
+        let mut servers = FrontendServerBuilder::new(opts, fe, Default::default())
+            .build()
+            .unwrap();
         servers.start_all().await.unwrap();
         let http_client = TestClient::from_addr(servers.addr(HTTP_SERVER).unwrap());
         let client = connect(servers.addr("POSTGRES_SERVER").unwrap().port()).await;

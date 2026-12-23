@@ -396,7 +396,7 @@ mod tests {
             .manifest_ctx
             .update_manifest_for_compaction(RegionMetaActionList::with_action(
                 RegionMetaAction::Edit(RegionEdit {
-                    files_to_add: vec![meta.clone()],
+                    files_to_add: vec![meta.clone().into()],
                     ..Default::default()
                 }),
             ))
@@ -563,7 +563,7 @@ mod tests {
             .manifest_ctx
             .update_manifest_for_compaction(RegionMetaActionList::with_action(
                 RegionMetaAction::Edit(RegionEdit {
-                    files_to_add: vec![a.clone(), b.clone()],
+                    files_to_add: vec![a.clone().into(), b.clone().into()],
                     ..Default::default()
                 }),
             ))

@@ -17,20 +17,23 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::time::Duration;
 
 use common_datasource::file_format::Format;
 use common_datasource::object_store::build_backend_for_write;
-use common_datasource::packed_writer::{PackedTableWriter, PackedWriter};
+use common_datasource::packed_writer::{PackedTableWriter, PackedWriter, PackedWriterRef};
 use common_meta::key::table_route::TableRouteValue;
 use common_telemetry::{info, warn};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
+use object_store::ObjectStore;
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::{LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME};
 use table::TableRef;
 use table::metadata::TableType;
 use table::requests::{CopyDatabaseRequest, CopyDirection, CopyTableRequest};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -215,8 +218,10 @@ impl StatementExecutor {
         {
             warn!("{warning}");
         }
-        let budget = ExportWriteBudget::new(parallelism);
-        let packed = if is_packed_export(&req.with) {
+        let budget = ExportWriteBudget::new();
+        let pack = if is_packed_export(&req.with) {
+            // A request that waits for its pack has not opened its directory yet.
+            let file = self.export_memory.reserve_pack(cancellation).await?;
             let store = build_backend_for_write(
                 &req.location,
                 &req.connection,
@@ -225,14 +230,11 @@ impl StatementExecutor {
             )
             .await
             .context(error::BuildBackendSnafu)?;
-            Some(
-                PackedWriter::new(store).context(error::WriteStreamToFileSnafu {
-                    path: &req.location,
-                })?,
-            )
+            Some(RequestPack::try_new(store, file, &req.location)?)
         } else {
             None
         };
+        let packed = pack.as_ref().map(|pack| pack.writer.clone());
         let started = Instant::now();
         let jobs = run_database_export_jobs(plan.jobs, parallelism, cancellation, |job, token| {
             let ctx = ctx.clone();
@@ -250,12 +252,11 @@ impl StatementExecutor {
                                 LogicalTableExportLimits::default(),
                                 &token,
                                 ctx,
-                                budget,
                                 packed,
                             )
                             .await?;
                         info!(
-                            "Export job finished: {stats} (Metric group: write includes demux, conversion and write-budget waits)"
+                            "Export job finished: {stats} (Metric group: write includes demux, conversion and export memory waits)"
                         );
                         Ok(stats)
                     }
@@ -277,7 +278,7 @@ impl StatementExecutor {
                             timestamp_range: req.time_range,
                             limit: None,
                         };
-                        let _permit = budget.writer(&token).await?;
+                        budget.check_cancelled(&token)?;
                         let destination = packed.map(|shared| {
                             PackedTableWriter::new(shared, info.name.clone(), info.table_id(), true)
                         });
@@ -297,32 +298,10 @@ impl StatementExecutor {
             }
         })
         .await;
-        let (jobs, output_files, pack_finish) = if let Some(packed) = packed {
-            let result =
-                async {
-                    let jobs = jobs?;
-                    let started = Instant::now();
-                    let files = packed.finish(cancellation).await.context(
-                        error::WriteStreamToFileSnafu {
-                            path: &req.location,
-                        },
-                    )?;
-                    let pack_finish = started.elapsed();
-                    let output_files = files
-                        .into_iter()
-                        .map(|file| {
-                            DatabaseExportFile::new(&req.location, &file, "").map(|f| f.location)
-                        })
-                        .collect::<Result<_>>()?;
-                    Ok((jobs, output_files, Some(pack_finish)))
-                }
-                .await;
-            if result.is_err()
-                && let Err(error) = packed.abort().await
-            {
-                common_telemetry::warn!(error; "Failed to abort Metric pack");
-            }
-            result?
+        let (jobs, output_files, pack_finish) = if let Some(pack) = pack {
+            let (jobs, output_files, pack_finish) =
+                pack.finish(jobs, &req.location, cancellation).await?;
+            (jobs, output_files, Some(pack_finish))
         } else {
             (jobs?, output_files, None)
         };
@@ -340,6 +319,60 @@ impl StatementExecutor {
             rows: jobs.iter().map(|job| job.rows).sum(),
             output_files,
         })
+    }
+}
+
+/// The pack that all jobs of a request share.
+pub(crate) struct RequestPack {
+    /// Holds the permit for its open file, since tasks that share the writer may outlive
+    /// the request.
+    pub(crate) writer: PackedWriterRef,
+}
+
+impl RequestPack {
+    /// `file` comes from [`ExportMemory::reserve_pack`].
+    ///
+    /// [`ExportMemory::reserve_pack`]: crate::statement::export_logical_tables::memory::ExportMemory::reserve_pack
+    pub(crate) fn try_new(
+        store: ObjectStore,
+        file: OwnedSemaphorePermit,
+        location: &str,
+    ) -> Result<Self> {
+        let writer = PackedWriter::with_file_permit(store, file)
+            .context(error::WriteStreamToFileSnafu { path: location })?;
+        Ok(Self { writer })
+    }
+
+    /// Publishes the pack if all `jobs` have succeeded, and aborts it otherwise. Returns
+    /// the jobs, the files of the pack and the time it took to finish it.
+    pub(crate) async fn finish<T>(
+        self,
+        jobs: Result<T>,
+        location: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<(T, Vec<String>, Duration)> {
+        let result = async {
+            let jobs = jobs?;
+            let started = Instant::now();
+            let files = self
+                .writer
+                .finish(cancellation)
+                .await
+                .context(error::WriteStreamToFileSnafu { path: location })?;
+            let pack_finish = started.elapsed();
+            let output_files = files
+                .into_iter()
+                .map(|file| DatabaseExportFile::new(location, &file, "").map(|f| f.location))
+                .collect::<Result<_>>()?;
+            Ok((jobs, output_files, pack_finish))
+        }
+        .await;
+        if result.is_err()
+            && let Err(error) = self.writer.abort().await
+        {
+            warn!(error; "Failed to abort Metric pack");
+        }
+        result
     }
 }
 

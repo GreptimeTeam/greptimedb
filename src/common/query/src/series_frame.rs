@@ -43,6 +43,7 @@ use std::time::Duration;
 use common_error::ext::BoxedError;
 use common_recordbatch::{DfRecordBatch, DfSendableRecordBatchStream};
 use datafusion_common::DataFusionError;
+use datafusion_physical_plan::RecordBatchStream;
 use datatypes::arrow::datatypes::{Schema as ArrowSchema, SchemaRef as ArrowSchemaRef};
 use datatypes::error::InvalidSeriesSnafu;
 use datatypes::series::aggregate_state::{AggregateStateSchema, StateSeries};
@@ -246,7 +247,13 @@ pub fn pack_raw_series_with(
     let labels = declared_label_mode(&decode);
     // The declared frame schema carries the producer ordering and the label decode description;
     // every ready batch is published under it, including when no row is ever produced.
-    let frame_schema = frame_schema_with(&schema, labels, decode.as_ref(), ordering)?;
+    let encoding = source.identity_encoding();
+    let frame_schema = encoding.declare(frame_schema_with(
+        &schema,
+        labels,
+        decode.as_ref(),
+        ordering,
+    )?);
     let builder = SeriesFrameBuilder::try_new(
         &schema,
         labels,
@@ -254,6 +261,7 @@ pub fn pack_raw_series_with(
         SeriesFrameBuilder::DEFAULT_MAX_ROWS,
         SeriesFrameBuilder::DEFAULT_MAX_BYTES,
     )
+    .and_then(|builder| builder.with_identity(encoding))
     .map_err(codec_error)?;
     Ok(Box::pin(PackStream {
         source: Some(source),
@@ -649,7 +657,7 @@ fn invalid(reason: impl Into<String>) -> DataFusionError {
 /// would have carried instead of trusting it.
 pub struct SequenceValidator {
     ordering: SeriesOrdering,
-    previous_key: Option<Vec<u8>>,
+    previous_key: Option<datatypes::series::raw::SeriesIdentity>,
     previous_timestamp: Option<i64>,
     previous_metric: Option<SeriesLabels>,
     previous_is_last: bool,
@@ -677,7 +685,7 @@ impl SequenceValidator {
 
     /// Checks `chunk` against the chain this validator has read so far.
     pub fn validate(&mut self, chunk: &RawSeriesChunk) -> datafusion_common::Result<()> {
-        let key = chunk.primary_key.as_slice();
+        let key = &chunk.identity;
         let timestamp = chunk
             .time
             .len()
@@ -685,7 +693,7 @@ impl SequenceValidator {
             .and_then(|last| chunk.time.timestamp(last))
             .ok_or_else(|| invalid("empty raw series chunk"))?;
         if let Some(previous) = &self.previous_key {
-            match previous.as_slice().cmp(key) {
+            match previous.cmp(key) {
                 std::cmp::Ordering::Equal => {
                     if self.previous_is_last {
                         return Err(invalid("raw series key recurred after final chunk"));
@@ -707,7 +715,7 @@ impl SequenceValidator {
                     if !self.previous_is_last {
                         return Err(invalid("raw series key changed before final chunk"));
                     }
-                    if self.ordering == SeriesOrdering::KeyThenTime && previous.as_slice() > key {
+                    if self.ordering == SeriesOrdering::KeyThenTime && previous > key {
                         return Err(invalid("raw series keys are not ordered"));
                     }
                 }
@@ -719,7 +727,7 @@ impl SequenceValidator {
             self.previous_metric = None;
             self.previous_is_last = false;
         } else {
-            self.previous_key = Some(key.to_vec());
+            self.previous_key = Some(key.clone());
             self.previous_timestamp = Some(timestamp);
             self.previous_metric = chunk.metric.clone();
             self.previous_is_last = chunk.is_last;
@@ -1212,7 +1220,7 @@ impl Stream for PackStream {
     }
 }
 
-impl datafusion::physical_plan::RecordBatchStream for PackStream {
+impl RecordBatchStream for PackStream {
     fn schema(&self) -> ArrowSchemaRef {
         self.batches.frame_schema.clone()
     }
@@ -1364,7 +1372,7 @@ impl<C: PackChunks> Stream for PackChunkStream<C> {
     }
 }
 
-impl<C: PackChunks> datafusion::physical_plan::RecordBatchStream for PackChunkStream<C> {
+impl<C: PackChunks> RecordBatchStream for PackChunkStream<C> {
     fn schema(&self) -> ArrowSchemaRef {
         self.batches.frame_schema.clone()
     }
@@ -1448,6 +1456,9 @@ struct UnpackStream {
 }
 
 impl RawSeriesStream for UnpackStream {
+    fn identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        datatypes::series::frame::SeriesIdentityEncoding::from_schema(&self.frame_schema)
+    }
     fn schema(&self) -> &Arc<SeriesSchema> {
         &self.schema
     }

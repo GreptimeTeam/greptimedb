@@ -172,6 +172,8 @@ struct SchemaCopy {
     server: Duration,
     /// Time the client waited for the response.
     wall: Duration,
+    /// Hostname of the server that ran the COPY, if it reported one.
+    host: Option<String>,
 }
 
 /// What one chunk export observed.
@@ -199,9 +201,13 @@ impl fmt::Display for ChunkStats {
         for copy in &self.copies {
             write!(
                 f,
-                " {} (wall {:.2?}, server {:.2?}, rows {}),",
+                " {} (wall {:.2?}, server {:.2?}, rows {}",
                 copy.schema, copy.wall, copy.server, copy.rows
             )?;
+            if let Some(host) = &copy.host {
+                write!(f, ", host {host}")?;
+            }
+            write!(f, "),")?;
         }
         write!(
             f,
@@ -608,6 +614,7 @@ async fn copy_schema(
         rows: output.rows,
         server: output.server_time,
         wall: started.elapsed(),
+        host: output.host,
     })
 }
 
@@ -654,6 +661,7 @@ mod tests {
             rows,
             server: Duration::from_secs(server_secs),
             wall: Duration::from_secs(wall_secs),
+            host: None,
         }
     }
 
@@ -731,6 +739,13 @@ mod tests {
             stats.to_string(),
             "chunk 3 [unbounded, unbounded) in 2.00s: public (wall 2.00s, server 1.00s, rows 10), \
              finalize 0.00ns, 2.0KiB (1.0KiB/s)"
+        );
+
+        stats.copies[0].host = Some("frontend-2".to_string());
+        assert!(
+            stats
+                .to_string()
+                .contains("public (wall 2.00s, server 1.00s, rows 10, host frontend-2), finalize")
         );
     }
 

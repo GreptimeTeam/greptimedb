@@ -34,6 +34,7 @@ use crate::request::{
     BackgroundNotify, CompactionFailed, CompactionFinished, OutputTx, WorkerRequest,
     WorkerRequestWithTime,
 };
+use crate::series_index::{SeriesIndexMergeJob, SeriesIndexMergeOutput};
 
 pub type RemoteJobSchedulerRef = Arc<dyn RemoteJobScheduler>;
 
@@ -63,6 +64,71 @@ pub trait RemoteJobScheduler: Send + Sync + 'static {
         job: RemoteJob,
         notifier: Box<dyn Notifier>,
     ) -> Result<JobId, RemoteJobSchedulerError>;
+
+    /// Returns the optional series-index merge capability implemented by this scheduler.
+    /// Older plugins keep the default and continue to maintain series indexes locally.
+    fn series_index_merger(&self) -> Option<&dyn RemoteSeriesIndexMerger> {
+        None
+    }
+}
+
+/// Whether a series-index merge submission may be retried locally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmissionFailure {
+    /// The remote side confirmed that it did not accept the job.
+    Rejected,
+    /// The request may have reached the remote side; replaying or running it locally is unsafe.
+    Unknown,
+}
+
+/// Failure returned by a remote series-index merger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SeriesIndexMergeError {
+    /// Submission failed, or its acceptance could not be confirmed.
+    /// See [`SubmissionFailure`].
+    Submission {
+        /// Whether acceptance is known to have failed.
+        kind: SubmissionFailure,
+        /// Human-readable failure reason.
+        reason: String,
+    },
+    /// The accepted job failed, or its result could not be collected.
+    Failed {
+        /// The remote job id assigned by the scheduler.
+        job_id: JobId,
+        /// Human-readable failure reason.
+        reason: String,
+    },
+}
+
+impl fmt::Display for SeriesIndexMergeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Submission { kind, reason } => match kind {
+                SubmissionFailure::Rejected => {
+                    write!(f, "series-index submission rejected: {reason}")
+                }
+                SubmissionFailure::Unknown => {
+                    write!(f, "series-index submission outcome unknown: {reason}")
+                }
+            },
+            Self::Failed { job_id, reason } => {
+                write!(f, "series-index job {job_id} failed: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SeriesIndexMergeError {}
+
+/// Optional capability that merges Narthex series indexes on a remote executor.
+#[async_trait::async_trait]
+pub trait RemoteSeriesIndexMerger: Send + Sync {
+    /// Merges one series-index job and returns the unpublished result for Datanode validation.
+    async fn merge_series_indexes(
+        &self,
+        job: SeriesIndexMergeJob,
+    ) -> std::result::Result<SeriesIndexMergeOutput, SeriesIndexMergeError>;
 }
 
 #[derive(Snafu, Debug)]

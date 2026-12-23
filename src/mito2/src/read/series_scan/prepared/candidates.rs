@@ -20,7 +20,7 @@ use snafu::ResultExt;
 
 use crate::error::{Result, ScanMemoryExhaustedSnafu};
 use crate::read::series_scan::prepared::{Candidate, invalid};
-use crate::series_index::identity::ExactSeriesKey;
+use crate::series_index::MetricSeriesId;
 
 /// Distinct series candidates collected from a sequence of readers.
 ///
@@ -42,8 +42,8 @@ pub(crate) struct CandidateRuns {
     /// Candidate slots charged to the reservation.
     slots: usize,
     /// The current reader's previous input key, including keys found to be duplicates.
-    /// Empty before the reader's first key; a valid key always has a prefix.
-    last_input: Vec<u8>,
+    /// Empty before the reader’s first ID.
+    last_input: Option<MetricSeriesId>,
     run_unsorted: bool,
     unsorted_runs: u64,
 }
@@ -53,9 +53,9 @@ impl CandidateRuns {
     ///
     /// Within one reader, a repeated key must be adjacent or the reader is unsorted; fresh keys
     /// of the current reader are not searched until [`Self::finish_run`].
-    pub(crate) fn contains(&mut self, key: &[u8]) -> bool {
-        if !self.last_input.is_empty() {
-            match key.cmp(self.last_input.as_slice()) {
+    pub(crate) fn contains(&mut self, key: MetricSeriesId) -> bool {
+        if let Some(previous) = self.last_input {
+            match key.cmp(&previous) {
                 Ordering::Equal => return true,
                 Ordering::Less if !self.run_unsorted => {
                     self.run_unsorted = true;
@@ -64,12 +64,11 @@ impl CandidateRuns {
                 _ => {}
             }
         }
-        self.last_input.clear();
-        self.last_input.extend_from_slice(key);
+        self.last_input = Some(key);
         if self.run_unsorted {
             // Cursors only move forward, so they cannot answer a smaller key.
             return self.stack.iter().any(|(run, _)| {
-                run.binary_search_by(|candidate| candidate.key.bytes().cmp(key))
+                run.binary_search_by(|candidate| candidate.key.cmp(&key))
                     .is_ok()
             });
         }
@@ -77,7 +76,7 @@ impl CandidateRuns {
             *cursor = gallop(run, *cursor, key);
             if run
                 .get(*cursor)
-                .is_some_and(|candidate| candidate.key.bytes() == key)
+                .is_some_and(|candidate| candidate.key == key)
             {
                 return true;
             }
@@ -113,10 +112,10 @@ impl CandidateRuns {
         for (_, cursor) in &mut self.stack {
             *cursor = 0;
         }
-        self.last_input.clear();
+        self.last_input = None;
         let mut run = std::mem::take(&mut self.run);
         if std::mem::take(&mut self.run_unsorted) {
-            run.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+            run.sort_unstable_by_key(|candidate| candidate.key);
             let mut released = 0;
             run.dedup_by(|dropped, kept| {
                 let duplicate = dropped.key == kept.key;
@@ -155,15 +154,15 @@ impl CandidateRuns {
 
     /// Snapshots the keys selected so far in key order. The current run must be finished
     /// and the stack collapsed.
-    pub(crate) fn keys(&self) -> Arc<[ExactSeriesKey]> {
+    pub(crate) fn keys(&self) -> Arc<[MetricSeriesId]> {
         debug_assert!(self.run.is_empty() && self.stack.len() <= 1);
         self.stack
             .first()
-            .map(|(run, _)| run.iter().map(|c| c.key.clone()).collect())
+            .map(|(run, _)| run.iter().map(|c| c.key).collect())
             .unwrap_or_else(|| Arc::from([]))
     }
 
-    /// Returns every candidate in key order. Their charge stays in `reservation`.
+    /// Returns one candidate per ID in strictly increasing order, including in append mode. Their charge stays in `reservation`.
     pub(crate) fn into_sorted(mut self, reservation: &MemoryReservation) -> Result<Vec<Candidate>> {
         self.finish_run(reservation)?;
         self.collapse(reservation)?;
@@ -234,15 +233,15 @@ const SLOT_BYTES: usize = size_of::<Candidate>();
 ///
 /// The answer is usually within a few slots of `from`, so probe outward before bisecting;
 /// a plain bisection over the remainder touches distant keys on every lookup.
-fn gallop(run: &[Candidate], from: usize, key: &[u8]) -> usize {
-    let less = |i: usize| run[i].key.bytes() < key;
+fn gallop(run: &[Candidate], from: usize, key: MetricSeriesId) -> usize {
+    let less = |i: usize| run[i].key < key;
     let mut low = from;
     let mut step = 1;
     while low < run.len() && less(low) {
         let next = low + step;
         if next >= run.len() || !less(next) {
             let high = next.min(run.len());
-            return low + 1 + run[low + 1..high].partition_point(|c| c.key.bytes() < key);
+            return low + 1 + run[low + 1..high].partition_point(|c| c.key < key);
         }
         low = next;
         step *= 2;

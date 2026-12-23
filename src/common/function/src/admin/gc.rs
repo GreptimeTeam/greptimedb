@@ -187,7 +187,6 @@ mod tests {
 
     use api::v1::meta::ReconcileRequest;
     use async_trait::async_trait;
-    use catalog::CatalogManagerRef;
     use common_meta::rpc::procedure::{
         GcResponse, ManageRegionFollowerRequest, MigrateRegionRequest, ProcedureStateResponse,
     };
@@ -301,10 +300,6 @@ mod tests {
             _query_ctx: QueryContextRef,
             _request: ManageRegionFollowerRequest,
         ) -> Result<()> {
-            unreachable!()
-        }
-
-        fn catalog_manager(&self) -> &CatalogManagerRef {
             unreachable!()
         }
 

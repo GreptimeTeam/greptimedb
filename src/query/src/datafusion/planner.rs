@@ -17,7 +17,7 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use arrow_schema::DataType;
-use catalog::table_source::DfTableSourceProvider;
+use catalog_api::table_source::DfTableSourceProvider;
 use common_function::function::FunctionContext;
 use datafusion::catalog::TableFunctionArgs;
 use datafusion::common::{DFSchema, TableReference};
@@ -32,9 +32,10 @@ use datafusion::variable::VarType;
 use datafusion_common::DataFusionError;
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::file_options::file_type::FileType;
-use datafusion_expr::planner::{ExprPlanner, TypePlanner};
+use datafusion_expr::planner::{ExprPlanner, RelationPlanner, TypePlanner};
 use datafusion_expr::var_provider::is_system_variables;
 use datafusion_expr::{AggregateUDF, HigherOrderUDF, ScalarUDF, TableSource, WindowUDF};
+use datafusion_optimizer::simplify_expressions::ExprSimplifier;
 use datafusion_sql::parser::Statement as DfStatement;
 use session::context::QueryContextRef;
 use snafu::{Location, ResultExt};
@@ -43,7 +44,7 @@ use crate::datafusion::json_expr_planner::JsonExprPlanner;
 use crate::datafusion::pg_oid_alias_expr_planner::PgOidAliasExprPlanner;
 use crate::error::{CatalogSnafu, Result};
 use crate::optimizer::count_wildcard::CountDistinctWildcardPlanner;
-use crate::query_engine::{DefaultPlanDecoder, QueryEngineState};
+use crate::query_engine::{DefaultPlanDecoder, QueryEngineState, bound_relation_planners};
 
 pub struct DfContextProviderAdapter {
     engine_state: Arc<QueryEngineState>,
@@ -51,6 +52,7 @@ pub struct DfContextProviderAdapter {
     tables: HashMap<String, Arc<dyn TableSource>>,
     table_provider: DfTableSourceProvider,
     query_ctx: QueryContextRef,
+    relation_planners: Vec<Arc<dyn RelationPlanner>>,
 
     // Fields from session state defaults:
     /// Holds registered external FileFormat implementations
@@ -68,13 +70,7 @@ impl DfContextProviderAdapter {
         df_stmt: Option<&DfStatement>,
         query_ctx: QueryContextRef,
     ) -> Result<Self> {
-        let table_names = if let Some(df_stmt) = df_stmt {
-            session_state.resolve_table_references(df_stmt)?
-        } else {
-            vec![]
-        };
-
-        let mut table_provider = DfTableSourceProvider::new(
+        let table_provider = DfTableSourceProvider::new(
             engine_state.catalog_manager().clone(),
             engine_state.disallow_cross_catalog_query(),
             query_ctx.clone(),
@@ -85,7 +81,6 @@ impl DfContextProviderAdapter {
                 .enable_ident_normalization,
         );
 
-        let tables = resolve_tables(table_names, &mut table_provider).await?;
         let file_formats = SessionStateDefaults::default_file_formats()
             .into_iter()
             .map(|format| (format.get_ext().to_lowercase(), format))
@@ -96,15 +91,52 @@ impl DfContextProviderAdapter {
         expr_planners.insert(0, Arc::new(PgOidAliasExprPlanner));
         expr_planners.insert(0, Arc::new(CountDistinctWildcardPlanner));
 
-        Ok(Self {
+        let mut adapter = Self {
             engine_state,
             session_state,
-            tables,
+            tables: HashMap::new(),
             table_provider,
             query_ctx,
             file_formats,
             expr_planners,
-        })
+            relation_planners: Vec::new(),
+        };
+        if let Some(df_stmt) = df_stmt {
+            let bound = match (df_stmt, adapter.engine_state.table_function_binder()) {
+                (DfStatement::Statement(stmt), Some(binder)) => {
+                    bound_relation_planners(
+                        stmt,
+                        binder.as_ref(),
+                        &adapter,
+                        &adapter.session_state,
+                        &adapter.query_ctx,
+                    )
+                    .await?
+                }
+                _ => None,
+            };
+            let table_names = if let Some((tables, planner)) = bound {
+                adapter.relation_planners.push(planner);
+                tables
+            } else {
+                adapter.session_state.resolve_table_references(df_stmt)?
+            };
+            adapter.tables = resolve_tables(table_names, &mut adapter.table_provider).await?;
+        }
+        Ok(adapter)
+    }
+
+    pub(crate) fn function_arg_simplifier(&self) -> ExprSimplifier {
+        ExprSimplifier::new(
+            datafusion_expr::simplify::SimplifyContext::builder()
+                .with_config_options(Arc::clone(self.session_state.config_options()))
+                .with_query_execution_start_time(
+                    self.session_state
+                        .execution_props()
+                        .query_execution_start_time,
+                )
+                .build(),
+        )
     }
 }
 
@@ -255,16 +287,7 @@ impl ContextProvider for DfContextProviderAdapter {
         // literal bounds. Folding here lets immutable-UDF bounds like
         // `array_upper(ARRAY[...], 1)` reach them as concrete literals.
         // Non-constant args are returned unchanged by the simplifier.
-        let simplify_info = datafusion_expr::simplify::SimplifyContext::builder()
-            .with_config_options(Arc::clone(self.session_state.config_options()))
-            .with_query_execution_start_time(
-                self.session_state
-                    .execution_props()
-                    .query_execution_start_time,
-            )
-            .build();
-        let simplifier =
-            datafusion_optimizer::simplify_expressions::ExprSimplifier::new(simplify_info);
+        let simplifier = self.function_arg_simplifier();
         let schema = DFSchema::empty();
         let args = args
             .into_iter()
@@ -302,6 +325,10 @@ impl ContextProvider for DfContextProviderAdapter {
 
     fn get_expr_planners(&self) -> &[Arc<dyn ExprPlanner>] {
         &self.expr_planners
+    }
+
+    fn get_relation_planners(&self) -> &[Arc<dyn RelationPlanner>] {
+        &self.relation_planners
     }
 
     fn get_type_planner(&self) -> Option<Arc<dyn TypePlanner>> {

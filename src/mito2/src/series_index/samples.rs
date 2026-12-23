@@ -33,9 +33,12 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use common_query::native_histogram::{is_native_histogram_value_type, native_histogram_value_type};
-use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use datatypes::arrow::array::{Array, BinaryArray, DictionaryArray, UInt32Array};
+use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit, UInt32Type};
 use datatypes::data_type::DataType as _;
+
 use serde::{Deserialize, Serialize};
+
 use store_api::storage::FileId;
 
 use crate::error::Result;
@@ -43,6 +46,7 @@ use crate::series_index::columnar::{invalid, require, unsupported};
 use crate::series_index::{MetricSeriesId, TABLE_ID_COLUMN, TSID_COLUMN};
 use crate::sst::file::FileMeta;
 use crate::sst::file::NarthexSamplePartMeta;
+use crate::sst::index::IndexOutput;
 
 /// Reject unsupported narthex schemas before accepting mutations that cannot flush.
 pub(crate) fn validate_narthex_metadata(
@@ -269,6 +273,17 @@ impl Part {
 enum SamplesLayout {
     SeriesBlocks,
     ArrowIpc,
+    SeriesBlocksId,
+    ArrowIpcId,
+}
+
+impl SamplesLayout {
+    fn by_id(self) -> bool {
+        matches!(self, Self::SeriesBlocksId | Self::ArrowIpcId)
+    }
+    fn ipc(self) -> bool {
+        matches!(self, Self::ArrowIpc | Self::ArrowIpcId)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,13 +331,23 @@ impl From<&MemorySamplePart> for NarthexSamplePartMeta {
 #[derive(Debug)]
 struct MemoryArtifact {
     file_id: FileId,
-    /// Series file and sidecar published together on a retry of this encoded part.
-    flush_series_index: Mutex<Option<FileMeta>>,
+    /// Artifacts one attempt produced for this encoded part, reused by a retry.
+    flush_outputs: Mutex<Option<NarthexFlushOutputs>>,
     parts: Vec<MemorySamplePart>,
-    /// Decoded keys addressed by the resident block descriptors.
-    keys: Bytes,
+    series: crate::series_index::columnar::writer::EncodedSeries,
     blocks: Vec<(usize, metadata::Block)>,
     fields: Vec<ValueColumn>,
+}
+
+/// Everything one encoded-part attempt publishes beyond the samples bytes.
+///
+/// The two artifacts are cached together because a retry must reuse exactly what the
+/// attempt that uploaded the part produced: the series index it wrote, and the sidecar
+/// of the samples part itself, including an explicitly empty one.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct NarthexFlushOutputs {
+    pub(crate) series_index: Option<FileMeta>,
+    pub(crate) samples_index: Option<IndexOutput>,
 }
 
 impl Manifest {
@@ -400,4 +425,70 @@ fn valid_rows(rows: usize, fields: usize) -> bool {
     (1..=MAX_ROWS).contains(&rows)
         && (1..=MAX_FIELDS).contains(&fields)
         && rows * (17 + 8 * fields) + fields * rows.div_ceil(8) <= BLOCK_BYTES
+}
+
+/// Encodes only the order-preserving sparse prefix for a flat dictionary entry.
+pub(crate) fn encode_metric_prefix(id: MetricSeriesId) -> [u8; 22] {
+    mito_codec::row_converter::sparse::encode_series_prefix(id.table_id, id.tsid)
+}
+
+pub(crate) fn series_id(key: &[u8]) -> Result<MetricSeriesId> {
+    let (table_id, tsid) = mito_codec::row_converter::sparse::read_prevalidated_series_ids(key)
+        .ok_or_else(|| invalid("truncated sample key prefix"))?;
+    Ok(MetricSeriesId { table_id, tsid })
+}
+
+/// Borrows the sparse keys of a raw write batch or a flat compaction batch.
+pub(crate) struct SampleIds<'a> {
+    values: &'a BinaryArray,
+    indices: Option<&'a UInt32Array>,
+}
+
+impl<'a> SampleIds<'a> {
+    pub(crate) fn new(keys: &'a dyn Array) -> Result<Self> {
+        require(keys.null_count() == 0, "null sample primary key")?;
+        let dict = keys.as_any().downcast_ref::<DictionaryArray<UInt32Type>>();
+        let values = dict
+            .map_or(keys, |d| d.values().as_ref())
+            .as_any()
+            .downcast_ref()
+            .ok_or_else(|| invalid("unsupported sample primary key"))?;
+        Ok(Self {
+            values,
+            indices: dict.map(|d| d.keys()),
+        })
+    }
+
+    pub(crate) fn bytes(&self, row: usize) -> Result<&'a [u8]> {
+        let index = self.indices.map_or(row, |keys| keys.value(row) as usize);
+        require(
+            index < self.values.len() && self.values.is_valid(index),
+            "invalid sample dictionary entry",
+        )?;
+        Ok(self.values.value(index))
+    }
+
+    pub(crate) fn id(&self, row: usize) -> Result<MetricSeriesId> {
+        series_id(self.bytes(row)?)
+    }
+
+    /// Returns the series and exclusive end of its run. Different dictionary
+    /// entries can encode the same ID, including keys with different tag bytes.
+    pub(crate) fn run(&self, row: usize, end: usize) -> Result<(MetricSeriesId, usize)> {
+        let id = self.id(row)?;
+        let mut next = row + 1;
+        while next < end {
+            if let Some(indices) = self.indices {
+                let index = indices.value(next - 1);
+                while next < end && indices.value(next) == index {
+                    next += 1;
+                }
+            }
+            if next == end || self.id(next)? != id {
+                break;
+            }
+            next += 1;
+        }
+        Ok((id, next))
+    }
 }

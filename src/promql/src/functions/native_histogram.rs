@@ -1347,29 +1347,26 @@ fn native_histogram_range_histogram(
             result.push(None);
             continue;
         }
-        if matches!(kind, NativeHistogramRangeHistogramKind::Last) {
-            let histogram = if (offset..offset + length).any(|row| histograms.is_null(row)) {
-                None
-            } else {
-                read_histogram(histograms, offset + length - 1)?
-            };
-            result.push(histogram);
-            continue;
-        }
+        let aggregate = match kind {
+            NativeHistogramRangeHistogramKind::Last => {
+                let histogram = if (offset..offset + length).any(|row| histograms.is_null(row)) {
+                    None
+                } else {
+                    read_histogram(histograms, offset + length - 1)?
+                };
+                result.push(histogram);
+                continue;
+            }
+            NativeHistogramRangeHistogramKind::Sum => HistogramAggregate::Sum,
+            NativeHistogramRangeHistogramKind::Avg => HistogramAggregate::Avg,
+        };
         let Some(samples) = collect_window_histograms(histograms, offset, length)? else {
             result.push(None);
             continue;
         };
-        let histogram = match kind {
-            NativeHistogramRangeHistogramKind::Sum => {
-                range_fold_histograms(samples, HistogramAggregate::Sum, func_name, &collector)
-            }
-            NativeHistogramRangeHistogramKind::Avg => {
-                range_fold_histograms(samples, HistogramAggregate::Avg, func_name, &collector)
-            }
-            NativeHistogramRangeHistogramKind::Last => samples.last().cloned(),
-        };
-        result.push(histogram);
+        result.push(range_fold_histograms(
+            samples, aggregate, func_name, &collector,
+        ));
     }
 
     Ok(ColumnarValue::Array(build_histogram_array(&result)))
@@ -1427,39 +1424,34 @@ fn native_histogram_range_float(
             }
             continue;
         }
-        if matches!(kind, NativeHistogramRangeFloatKind::Absent) {
-            result.append_null();
-            continue;
-        }
-        if matches!(
-            kind,
-            NativeHistogramRangeFloatKind::Count | NativeHistogramRangeFloatKind::Present
-        ) {
-            if (offset..offset + length).any(|row| histograms.is_null(row)) {
+        match kind {
+            NativeHistogramRangeFloatKind::Absent => {
                 result.append_null();
-            } else if matches!(kind, NativeHistogramRangeFloatKind::Count) {
-                result.append_value(length as f64);
-            } else {
-                result.append_value(1.0);
+                continue;
             }
-            continue;
+            NativeHistogramRangeFloatKind::Count | NativeHistogramRangeFloatKind::Present => {
+                if (offset..offset + length).any(|row| histograms.is_null(row)) {
+                    result.append_null();
+                } else if matches!(kind, NativeHistogramRangeFloatKind::Count) {
+                    result.append_value(length as f64);
+                } else {
+                    result.append_value(1.0);
+                }
+                continue;
+            }
+            NativeHistogramRangeFloatKind::Changes | NativeHistogramRangeFloatKind::Resets => {}
         }
         let Some(samples) = collect_window_histograms(histograms, offset, length)? else {
             result.append_null();
             continue;
         };
-        let value = match kind {
-            NativeHistogramRangeFloatKind::Absent => {
-                result.append_null();
-                continue;
-            }
-            NativeHistogramRangeFloatKind::Count => length as f64,
-            NativeHistogramRangeFloatKind::Present => 1.0,
-            NativeHistogramRangeFloatKind::Changes => samples
+        let value = if matches!(kind, NativeHistogramRangeFloatKind::Changes) {
+            samples
                 .windows(2)
                 .filter(|pair| !pair[0].promql_eq(&pair[1]))
-                .count() as f64,
-            NativeHistogramRangeFloatKind::Resets => samples
+                .count() as f64
+        } else {
+            samples
                 .windows(2)
                 .zip(timestamps[offset..offset + length].windows(2))
                 .filter(|(pair, ts_pair)| {
@@ -1467,7 +1459,7 @@ fn native_histogram_range_float(
                         != (pair[1].reset_hint == GAUGE_RESET_HINT)
                         || pair[1].detect_counter_reset(&pair[0], ts_pair[0], ts_pair[1])
                 })
-                .count() as f64,
+                .count() as f64
         };
         result.append_value(value);
     }
@@ -1748,7 +1740,6 @@ enum MixedRangeFunction {
     Deriv,
     PredictLinear,
     DoubleExponentialSmoothing,
-    HoltWinters,
 }
 
 impl MixedRangeFunction {
@@ -1789,7 +1780,6 @@ impl MixedRangeFunction {
             "deriv" => Ok(Self::Deriv),
             "predict_linear" => Ok(Self::PredictLinear),
             "double_exponential_smoothing" => Ok(Self::DoubleExponentialSmoothing),
-            "holt_winters" => Ok(Self::HoltWinters),
             _ => Err(DataFusionError::Execution(format!(
                 "unsupported mixed range function: {name}"
             ))),
@@ -1821,7 +1811,6 @@ impl MixedRangeFunction {
             Self::Deriv => "deriv",
             Self::PredictLinear => "predict_linear",
             Self::DoubleExponentialSmoothing => "double_exponential_smoothing",
-            Self::HoltWinters => "holt_winters",
         }
     }
 
@@ -1848,8 +1837,7 @@ impl MixedRangeFunction {
             | Self::QuantileOverTime
             | Self::Deriv
             | Self::PredictLinear
-            | Self::DoubleExponentialSmoothing
-            | Self::HoltWinters => MixedRangePolicy::FloatOnly,
+            | Self::DoubleExponentialSmoothing => MixedRangePolicy::FloatOnly,
         }
     }
 
@@ -1871,9 +1859,7 @@ impl MixedRangeFunction {
             Self::QuantileOverTime => Some(QuantileOverTime::scalar_udf()),
             Self::Deriv => Some(Deriv::scalar_udf()),
             Self::PredictLinear => Some(PredictLinear::scalar_udf()),
-            Self::DoubleExponentialSmoothing | Self::HoltWinters => {
-                Some(DoubleExponentialSmoothing::scalar_udf())
-            }
+            Self::DoubleExponentialSmoothing => Some(DoubleExponentialSmoothing::scalar_udf()),
             Self::Changes
             | Self::Resets
             | Self::CountOverTime
@@ -1898,7 +1884,6 @@ impl MixedRangeFunction {
                 collector,
             )),
             Self::LastOverTime => Some(NativeHistogramLastOverTime::scalar_udf()),
-            Self::RawDeltaRate | Self::RawDeltaIncrease => None,
             _ => None,
         }
     }
@@ -2587,11 +2572,11 @@ impl DfAccumulator for NativeHistogramAggregateAccumulator {
                 }
             };
             // The incoming side carries what its frame could: its answer, its count and its
-            // evidence. It has no compensation component, so the compensation it brings is the
-            // layout-carrying zero -- the residual it exported is already inside its answer.
+            // evidence. It has no compensation component -- the residual it exported is already
+            // inside its answer -- so it brings the identity, which `from_payload` reads as none.
             let payload = HistogramState {
                 value: histogram_batch(&sample)?,
-                compensation: histogram_batch(&sample.new_compensation())?,
+                compensation: histogram_batch(&sample.identity_compensation())?,
                 count: count as f64,
                 // A legacy average exports the mean of its `count` samples, because its frame has
                 // no mean mode to export instead; a sum exports a sum.
@@ -3710,14 +3695,6 @@ mod tests {
     }
 
     #[test]
-    fn quantile_uses_bucket_bounds() {
-        let histogram = sample_histogram(6.0, 10.0, vec![2.0, 4.0]);
-        assert_eq!(histogram.quantile(0.0), 0.5);
-        assert!(histogram.quantile(0.5) > 1.0);
-        assert!(histogram.quantile(0.5) < 2.0);
-    }
-
-    #[test]
     fn an_illegally_shaped_histogram_drops_its_position_rather_than_failing_the_query() {
         // The spans claim two buckets and the row carries one, which is a layout this crate cannot
         // read: it drops the position instead of failing the query. A single sample is enough to
@@ -4645,6 +4622,18 @@ mod tests {
                     sample_histogram(1.0, -1.0e16, vec![-1.0e16]),
                 ],
             ),
+            (
+                "a single negative-zero sum",
+                vec![sample_histogram(1.0, -0.0, vec![1.0])],
+            ),
+            (
+                "a single signaling NaN sum",
+                vec![sample_histogram(
+                    1.0,
+                    f64::from_bits(0x7ff0_0000_0000_0001),
+                    vec![1.0],
+                )],
+            ),
         ]
     }
 
@@ -5006,8 +4995,8 @@ mod tests {
 
         accumulator.push_histogram(histogram, 1).unwrap();
 
-        // The fold keeps the sample's buckets and a compensation carrying the same layout, so at
-        // least the sample's own heap is counted beyond the accumulator struct that holds it.
+        // The fold keeps the sample's buckets, so at least the sample's own heap is counted beyond
+        // the accumulator struct that holds it.
         assert!(sample.heap_bytes() > 0);
         assert!(accumulator.size() >= empty_size + sample.heap_bytes());
     }

@@ -39,10 +39,11 @@ use datatypes::series::samples::{Series, SeriesSchema};
 use datatypes::series::time::{GridSpan, TimeAxis};
 
 use crate::aggregate::{
-    AggregateOp, BLOCK_POINTS, FloatAggregator, FloatState, Group, HistogramAccumulator,
+    AggregateOp, BLOCK_POINTS, FloatAggregator, FloatState, Group, Grouping, HistogramAccumulator,
     HistogramEvidence, LabelKey, accumulator_bytes, block_bytes, btree_backing_bytes,
-    evidence_summary, finish_groups, finish_groups_budgeted, hash_map_backing_bytes,
-    histogram_backing_bytes, label_key, metric_bytes, next_hash_capacity, state_seen,
+    evidence_summary, finish_groups, finish_groups_budgeted, grouping_labels,
+    grouping_labels_budgeted, hash_map_backing_bytes, histogram_backing_bytes, label_key,
+    metric_bytes, next_hash_capacity, state_seen,
 };
 use crate::functions::kahan_inc;
 
@@ -269,11 +270,21 @@ pub(super) fn exported_payload_bytes(accumulator: &HistogramAccumulator) -> usiz
     .map(|histogram| histogram.heap_bytes())
     .max()
     .unwrap_or(0);
-    size_of::<HistogramState>().saturating_add(
-        HISTOGRAM_LAYOUT_ROW_BYTES
-            .saturating_add(widest)
-            .saturating_mul(2),
-    )
+    // A position that holds no compensation still exports two histograms with the value's layout:
+    // a fold no add reached builds the identity compensation, and a poisoned position builds two
+    // empty histograms that keep its custom bounds. The missing one is charged as held.
+    let missing_compensation = if accumulator.compensation.is_none() {
+        widest
+    } else {
+        0
+    };
+    size_of::<HistogramState>()
+        .saturating_add(
+            HISTOGRAM_LAYOUT_ROW_BYTES
+                .saturating_add(widest)
+                .saturating_mul(2),
+        )
+        .saturating_add(missing_compensation)
 }
 
 /// Emits one span per contiguous run of single-field states.
@@ -368,17 +379,23 @@ fn key_workspace_bytes(metric: &SeriesLabels) -> usize {
 }
 
 /// Merges the partial states of one aggregation into its result. Groups are keyed by their full
-/// label set and keep their first-arrival order.
+/// label set, the group key a `Partial` exports, and keep their first-arrival order.
 pub struct FloatMerger {
     schema: Arc<SeriesSchema>,
     op: AggregateOp,
+    /// A `without` grouping, whose result labels drop what its key keeps ([`grouping_labels`]).
+    without: bool,
     group_index: HashMap<LabelKey, usize>,
     groups: Vec<Group>,
     retained: usize,
 }
 
 impl FloatMerger {
-    pub fn try_new(schema: &Arc<SeriesSchema>, op: AggregateOp) -> Result<Self> {
+    pub fn try_new(
+        schema: &Arc<SeriesSchema>,
+        op: AggregateOp,
+        grouping: Grouping<'_>,
+    ) -> Result<Self> {
         if schema.eval_grid.is_none() {
             return Err(DataFusionError::Execution(
                 "Aggregate requires an evaluated grid".into(),
@@ -387,6 +404,7 @@ impl FloatMerger {
         Ok(Self {
             schema: schema.clone(),
             op,
+            without: matches!(grouping, Grouping::Without(_)),
             group_index: HashMap::new(),
             groups: Vec::new(),
             retained: 0,
@@ -663,11 +681,14 @@ impl FloatMerger {
         }
         let accumulator = histograms.get_mut(&key).expect("checked as occupied above");
         let before = accumulator_bytes(accumulator);
+        // A compensation the merge allocates is charged as already held, as the fold charges it.
+        let pending = accumulator.pending_compensation_bytes();
         let incoming = payload.value.as_arrow().get_array_memory_size()
             + payload.compensation.as_arrow().get_array_memory_size();
         budget(
             self.retained
                 .saturating_add(before)
+                .saturating_add(pending.saturating_mul(2))
                 .saturating_add(incoming),
         )?;
         accumulator.merge_state(self.op, payload)?;
@@ -803,15 +824,21 @@ impl FloatMerger {
 
     /// The result of every group, in the order the groups first arrived.
     pub fn finish(self) -> Result<Vec<Series>> {
-        finish_groups(self.schema, self.op, self.groups)
+        let schema = Arc::clone(&self.schema);
+        let output = finish_groups(self.schema, self.op, self.groups)?;
+        grouping_labels(self.without, &schema, output)
     }
 
     /// [`Self::finish`], admitting the result on top of what the merge still holds.
     pub(crate) fn finish_budgeted(
         self,
-        budget: impl FnMut(usize) -> Result<()>,
+        mut budget: impl FnMut(usize) -> Result<()>,
     ) -> Result<Vec<Series>> {
-        finish_groups_budgeted(self.schema, self.op, self.groups, self.retained, budget)
+        let schema = Arc::clone(&self.schema);
+        let retained = self.retained;
+        let output =
+            finish_groups_budgeted(self.schema, self.op, self.groups, retained, &mut budget)?;
+        grouping_labels_budgeted(self.without, &schema, output, retained, budget)
     }
 }
 
@@ -1169,46 +1196,6 @@ fn add_compensated(this: (f64, f64), other: (f64, f64)) -> (f64, f64) {
     kahan_inc(other.1, value, compensation)
 }
 
-/// Merges `count_values` results of several partitions: series with one label set (value label
-/// included) add their counts per point and field.
-#[cfg(test)]
-pub(crate) fn merge_count_values(
-    schema: &Arc<SeriesSchema>,
-    partials: impl IntoIterator<Item = Series>,
-) -> Result<Vec<Series>> {
-    use std::collections::hash_map::Entry;
-
-    use datatypes::series::samples::SampleRef;
-
-    use crate::aggregate::{Counts, count_series};
-    use crate::map::validate_float_series;
-
-    let width = schema.fields.len();
-    let mut group_index: HashMap<LabelKey, usize> = HashMap::new();
-    let mut groups: Counts = Vec::new();
-    for series in partials {
-        validate_float_series(schema, &series)?;
-        let index = match group_index.entry(label_key(&series.metric)) {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => {
-                groups.push((series.metric.clone(), BTreeMap::new()));
-                *entry.insert(groups.len() - 1)
-            }
-        };
-        for (field_index, field) in series.fields.iter().enumerate() {
-            for ((point, _), sample) in series.time.positions().zip(field.iter()) {
-                if let SampleRef::Float(count) = sample {
-                    groups[index]
-                        .1
-                        .entry(point)
-                        .or_insert_with(|| vec![0.0; width])[field_index] += count;
-                }
-            }
-        }
-    }
-    count_series(schema, groups)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1329,8 +1316,8 @@ mod tests {
         ] {
             let wire = AggregateStateSchema::try_new(kind, vec![StateComponent::Value]).unwrap();
             let metric = SeriesLabels::try_new(Some("m".into()), vec![]).unwrap();
-            let mut scalar = FloatMerger::try_new(&schema, op).unwrap();
-            let mut candidate = FloatMerger::try_new(&schema, op).unwrap();
+            let mut scalar = FloatMerger::try_new(&schema, op, Grouping::By(&[])).unwrap();
+            let mut candidate = FloatMerger::try_new(&schema, op, Grouping::By(&[])).unwrap();
             let mut budget = |_| Ok(());
             for (spans, values) in &inputs {
                 let time = TimeAxis::from_grid_spans(grid.clone(), spans.clone()).unwrap();
@@ -1406,7 +1393,8 @@ mod tests {
             fields: fields_batch(),
             kind: AggregateStateKind::Sum,
         };
-        let mut merger = FloatMerger::try_new(&schema, AggregateOp::Sum).unwrap();
+        let mut merger =
+            FloatMerger::try_new(&schema, AggregateOp::Sum, Grouping::By(&[])).unwrap();
         merger.merge_row(&row, |_| Ok(())).unwrap();
         let merged = merger.finish().unwrap();
         assert_eq!(merged.len(), 1, "one group, one series");

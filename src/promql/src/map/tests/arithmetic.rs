@@ -139,7 +139,6 @@ fn power_and_modulo_follow_go_special_cases() {
             .unwrap()
             .clone()
     };
-    // Main's DataFusion power fails on a zero base with a negative exponent.
     assert_floats(
         &field(ArithmeticOp::Power, ScalarOperand::Right(-1.0)),
         &[

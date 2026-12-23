@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use api::v1::SemanticType;
@@ -131,7 +132,9 @@ enum CompiledFastPath {
     LtEq(Vec<u8>),
     Gt(Vec<u8>),
     GtEq(Vec<u8>),
-    InList(Vec<Vec<u8>>),
+    /// Encoded literals of `col IN (...)` or an equality disjunction, keyed for one lookup per
+    /// distinct primary key.
+    InList(HashSet<Vec<u8>>),
 }
 
 impl CompiledFastPath {
@@ -170,16 +173,15 @@ impl CompiledFastPath {
         } else if filter.is_gt_eq() {
             let value = filter.literal_value()?;
             Some(Self::GtEq(encoded(&value)?))
-        } else if filter.is_or_eq_chain() {
-            let values = filter.literal_list_values()?;
-            let mut list = Vec::with_capacity(values.len());
+        } else if let Some(values) = filter.literal_list_values() {
+            let mut list = HashSet::with_capacity(values.len());
             for value in values {
                 let bytes = encoded(&value)?;
                 // `NULL` never matches in equality comparisons (`NULL = x` is NULL).
                 if bytes.first() == Some(&0) {
                     continue;
                 }
-                list.push(bytes);
+                list.insert(bytes);
             }
             Some(Self::InList(list))
         } else {
@@ -216,9 +218,7 @@ impl CompiledFastPath {
             CompiledFastPath::GtEq(encoded_literal) => {
                 encoded_literal.first() != Some(&0) && encoded_value >= &encoded_literal[..]
             }
-            CompiledFastPath::InList(encoded_literals) => {
-                encoded_literals.iter().any(|lit| encoded_value == &lit[..])
-            }
+            CompiledFastPath::InList(encoded_literals) => encoded_literals.contains(encoded_value),
         }
     }
 }
@@ -603,6 +603,59 @@ mod tests {
             let mut filter = SparsePrimaryKeyFilter::new(metadata.clone(), filters, codec.clone());
             assert_eq!(expected, filter.matches(&pk).unwrap());
         }
+    }
+
+    #[test]
+    fn test_dense_primary_key_filter_in_list_fast_path() {
+        let metadata = setup_metadata();
+        let pk = encode_dense_pk(&metadata, create_test_row());
+        let codec = DensePrimaryKeyCodec::new(&metadata);
+        let pod = || Expr::Column(Column::from_name("pod"));
+
+        let matching = pod().in_list(
+            vec![
+                "greptime-frontend-6989d9899-22221".lit(),
+                "greptime-frontend-6989d9899-22222".lit(),
+            ],
+            false,
+        );
+        let filter = SimpleFilterEvaluator::try_new(&matching).unwrap();
+        let fast_path =
+            CompiledFastPath::try_new(&filter, &ConcreteDataType::string_datatype()).unwrap();
+        let CompiledFastPath::InList(encoded) = &fast_path else {
+            panic!("an IN list must compile to the encoded-key fast path");
+        };
+        assert_eq!(2, encoded.len());
+
+        let mut filter =
+            DensePrimaryKeyFilter::new(metadata.clone(), Arc::new(vec![filter]), codec.clone());
+        assert!(filter.matches(&pk).unwrap());
+
+        let non_matching = pod().in_list(
+            vec![
+                "greptime-frontend-6989d9899-22221".lit(),
+                "greptime-frontend-6989d9899-22223".lit(),
+            ],
+            false,
+        );
+        let filters = Arc::new(vec![SimpleFilterEvaluator::try_new(&non_matching).unwrap()]);
+        let mut filter = DensePrimaryKeyFilter::new(metadata, filters, codec);
+        assert!(!filter.matches(&pk).unwrap());
+
+        // A disjunction that mixes the list with a comparison exposes no literal list, so the
+        // codec has to evaluate the disjunction value by value.
+        let mixed = pod()
+            .in_list(
+                vec![
+                    "greptime-frontend-6989d9899-22221".lit(),
+                    "greptime-frontend-6989d9899-22222".lit(),
+                ],
+                false,
+            )
+            .or(pod().eq("greptime-frontend-6989d9899-22223".lit()));
+        let filter = SimpleFilterEvaluator::try_new(&mixed).unwrap();
+        assert!(filter.literal_list_values().is_none());
+        assert!(CompiledFastPath::try_new(&filter, &ConcreteDataType::string_datatype()).is_none());
     }
 
     #[test]

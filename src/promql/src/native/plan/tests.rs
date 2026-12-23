@@ -24,11 +24,11 @@ use super::{
     AggregateKind, AggregateStage, BoundAggregate, BoundInput, BoundInstant, BoundMap, BoundScalar,
     BoundVectorOp, BoundWindow, Grouping, InstantValue, MapOp, NativeExpr, NativeNode, NativeTree,
     NativeType, ParameterizedOp, aggregate_state_binding, duplicates_canonical_labels,
-    fused_output_tags, leaves_a_drop_to_the_storage_keys, native_node_supported,
-    reads_across_series, unifies_its_own_contributions,
+    fused_output_tags, isolated_candidate_ranking, native_node_supported, reads_across_series,
+    unifies_its_own_contributions,
 };
 use crate::extension_plan::FieldKind;
-use crate::extension_plan::{FusedSeries, FusedSeriesBinding};
+use crate::extension_plan::{FusedSeries, FusedSeriesBinding, InputLocality};
 use crate::histogram_eval::NativeHistogramFunction;
 use crate::info::InfoSelector;
 use crate::map::MathOp;
@@ -275,6 +275,64 @@ fn window_on(
     }
 }
 
+/// A window folding `quantile_over_time` with a φ read at every point, as
+/// `quantile_over_time(scalar(a), m[5m])` is bound.
+fn parameterized_window_on(
+    inner: NativeNode,
+    out: Arc<EvalGrid>,
+    parameter: NativeNode,
+) -> NativeNode {
+    let fields = inner
+        .output
+        .samples()
+        .expect("a window reads samples")
+        .fields
+        .clone();
+    NativeNode {
+        expr: NativeExpr::ParameterizedWindow {
+            input: Box::new(inner),
+            op: BoundWindow {
+                function: RangeFunction::QuantileOverTime(0.0),
+                window: RangeWindow {
+                    range_ms: 300_000,
+                    offset_ms: 0,
+                    anchor_ms: None,
+                    modifier: None,
+                },
+                input_grid: None,
+                output_grid: Arc::clone(&out),
+            },
+            parameter: Box::new(parameter),
+        },
+        output: evaluated(fields, out),
+    }
+}
+
+/// A scan of one field whose chunks are already evaluated, such as a subquery's inner result.
+fn evaluated_field_input(source_index: usize, out: Arc<EvalGrid>) -> NativeNode {
+    let output = evaluated(fields(1), out);
+    NativeNode {
+        expr: NativeExpr::Input(BoundInput {
+            output: output.clone(),
+            source_index,
+            ordering: SeriesOrdering::Contiguous,
+            time_unit: Default::default(),
+        }),
+        output,
+    }
+}
+
+/// `scalar(v)` over the evaluated vector `inner`, which answers one value per grid point.
+fn scalar_of_on(inner: NativeNode) -> NativeNode {
+    let out = inner.output.grid().expect("scalar() reads a grid").clone();
+    NativeNode {
+        expr: NativeExpr::ScalarOf {
+            input: Box::new(inner),
+        },
+        output: NativeType::Scalar(out),
+    }
+}
+
 fn map_over(inner: NativeNode) -> NativeNode {
     let out = inner.output.grid().expect("a map needs a grid").clone();
     NativeNode {
@@ -385,6 +443,90 @@ fn a_parameterized_histogram_produces_samples() {
     assert!(
         error.to_string().contains("does not produce samples"),
         "{error}"
+    );
+}
+
+/// A window folding a φ read at every point validates, is admitted, and is placed above the scans it
+/// reads: its parameter is answered from a whole vector.
+#[test]
+fn a_parameterized_window_reads_its_parameter_across_series() {
+    let out = grid(0, 60_000, 4);
+    let parameter = scalar_of_on(evaluated_field_input(1, Arc::clone(&out)));
+    let node = parameterized_window_on(input(), Arc::clone(&out), parameter);
+    node.validate().expect("a per-point window is a legal tree");
+    assert!(
+        native_node_supported(&node),
+        "the admission predicate refuses a tree `validate` admits"
+    );
+    assert!(
+        reads_across_series(&node),
+        "a window folding a parameter read from a whole vector is not region-local"
+    );
+    // A window whose φ is a constant is the plain `Window`; binding one here would leave the
+    // parameter's chunk unread.
+    let literal =
+        parameterized_window_on(input(), Arc::clone(&out), scalar_on(0.5, Arc::clone(&out)));
+    let error = literal
+        .validate()
+        .expect_err("a fold that can never read its parameter was admitted");
+    assert!(
+        error.to_string().contains("not a literal"),
+        "the literal parameter was refused for another reason: {error}"
+    );
+    assert!(
+        !native_node_supported(&literal),
+        "the admission predicate admits a tree `validate` refuses"
+    );
+    // Only `quantile_over_time` reads a parameter per point.
+    let mut other = parameterized_window_on(
+        input(),
+        Arc::clone(&out),
+        scalar_of_on(evaluated_field_input(1, Arc::clone(&out))),
+    );
+    let NativeExpr::ParameterizedWindow { op, .. } = &mut other.expr else {
+        unreachable!()
+    };
+    op.function = RangeFunction::SumOverTime;
+    let error = other
+        .validate()
+        .expect_err("a fold without a parameter was admitted");
+    assert!(
+        error.to_string().contains("reads no parameter"),
+        "the fold was refused for another reason: {error}"
+    );
+}
+
+/// A parameter that reads no data is still classified across series: that is the placement policy
+/// keeping a dynamic φ above the regions, not a whole-vector read.
+#[test]
+fn a_data_free_parameter_window_reads_across_series() {
+    let out = grid(0, 60_000, 4);
+    let parameter = NativeNode {
+        expr: NativeExpr::Binary {
+            left: Box::new(NativeNode {
+                expr: NativeExpr::EvalTime { date: None },
+                output: NativeType::Scalar(Arc::clone(&out)),
+            }),
+            right: Box::new(scalar_on(120.0, Arc::clone(&out))),
+            matching: add(),
+        },
+        output: NativeType::Scalar(Arc::clone(&out)),
+    };
+    let node = parameterized_window_on(input(), Arc::clone(&out), parameter);
+    assert!(
+        reads_across_series(&node),
+        "a per-point fold is classified across series by placement policy"
+    );
+    assert!(
+        matches!(
+            crate::extension_plan::input_locality(&node),
+            InputLocality::SinglePartition
+        ),
+        "a per-point fold is placed on one partition by policy"
+    );
+    assert!(
+        !crate::native::segment::region_local_segment(&node),
+        "a per-point fold must not run inside a region"
     );
 }
 
@@ -2446,8 +2588,7 @@ fn an_unknown_source_may_alias() {
     ));
 }
 
-/// A name drop is proved only over a single-metric source without `__type__`/`__unit__` tags. The
-/// `NULL`/`''` key pair is deliberately outside the proof.
+/// A name drop is proved only over a single-metric source without `__type__`/`__unit__` tags.
 #[test]
 fn dropping_the_metric_name_is_a_new_source() {
     let out = grid(0, 60_000, 4);
@@ -2515,65 +2656,50 @@ fn dropping_the_metric_name_is_a_new_source() {
     ));
 }
 
-/// Counted when the labels prove the drop, no merge sits below it, and `keys_survive` is `false`.
 #[test]
-fn a_drop_the_labels_prove_is_counted_only_when_its_keys_do_not() {
+fn isolated_candidate_ranking_accepts_bottomk_grouping_and_fractional_or_sub_unit_k() {
     let out = grid(0, 60_000, 4);
-    let single = [Some(Arc::<str>::from("some_metric"))];
-    let named = named_scan_tags();
-    // `rate(x[5m])` and `abs(abs(x))` over one metric.
-    for keys in [false, true] {
-        let counted = !keys;
-        assert_eq!(
-            counted,
-            leaves_a_drop_to_the_storage_keys(
-                &NativeTree::try_new(window_fields(input_with_fields(1), Arc::clone(&out), 1))
-                    .unwrap(),
-                &named,
-                &single,
-                keys,
-            ),
-            "`rate(x[5m])` with keys_survive = {keys}"
-        );
-        assert_eq!(
-            counted,
-            leaves_a_drop_to_the_storage_keys(
-                &NativeTree::try_new(map_over(map_over(input_on(Arc::clone(&out))))).unwrap(),
-                &named,
-                &single,
-                keys,
-            ),
-            "`abs(abs(x))` with keys_survive = {keys}"
+    let candidate = |k, top, group| NativeNode {
+        expr: NativeExpr::Vector {
+            input: Box::new(instant_sample(input_with_fields(1), Arc::clone(&out))),
+            op: BoundVectorOp::TopK { k, top, group },
+        },
+        output: evaluated(fields(1), Arc::clone(&out)),
+    };
+    let ungrouped = || -> Grouping { Grouping::By(Arc::new([])) };
+    for (name, k, top, group) in [
+        ("topk(1)", 1.0, true, ungrouped()),
+        ("bottomk(1)", 1.0, false, ungrouped()),
+        (
+            "topk(1) by host",
+            1.0,
+            true,
+            Grouping::By(Arc::new(["host".into()])),
+        ),
+        (
+            "topk(1) without host",
+            1.0,
+            true,
+            Grouping::Without(Arc::new(["host".into()])),
+        ),
+        ("topk(1.5)", 1.5, true, ungrouped()),
+        ("topk(0.5)", 0.5, true, ungrouped()),
+    ] {
+        let node = candidate(k, top, group);
+        assert!(isolated_candidate_ranking(&node), "{name}");
+        assert!(node.validate().is_ok(), "{name}");
+    }
+    for (name, k) in [
+        ("NaN", f64::NAN),
+        ("+Inf", f64::INFINITY),
+        ("-Inf", f64::NEG_INFINITY),
+        ("2^63", 9_223_372_036_854_774_784.0),
+    ] {
+        assert!(
+            !isolated_candidate_ranking(&candidate(k, true, ungrouped())),
+            "{name}"
         );
     }
-    assert!(!leaves_a_drop_to_the_storage_keys(
-        &NativeTree::try_new(window_fields(input_with_fields(1), Arc::clone(&out), 1)).unwrap(),
-        &named,
-        &[None],
-        false,
-    ));
-    assert!(!leaves_a_drop_to_the_storage_keys(
-        &NativeTree::try_new(keeping_window_fields(
-            input_with_fields(1),
-            Arc::clone(&out),
-            1
-        ))
-        .unwrap(),
-        &named,
-        &single,
-        false,
-    ));
-    assert!(!leaves_a_drop_to_the_storage_keys(
-        &NativeTree::try_new(window_on(
-            merge_over(input_on(Arc::clone(&out))),
-            Some(Arc::clone(&out)),
-            Arc::clone(&out),
-        ))
-        .unwrap(),
-        &named,
-        &single,
-        false,
-    ));
 }
 
 /// Grouped `topk(1)` and an aggregate can each produce more than one series, which a rewrite above
@@ -2701,6 +2827,60 @@ fn count_values_reports_its_grouping_and_the_label_it_writes() {
     assert_eq!(
         None,
         fused_output_tags(&counted("", Grouping::By(Arc::new([]))), &source_tags)
+    );
+}
+
+/// The planner reports what the kernel's Prometheus v0.317 `generateGroupingLabels` answers:
+/// `without` drops `__type__` and `__unit__` with the name, for an aggregate and `count_values`
+/// alike; `by` keeps the ones it names.
+#[test]
+fn a_without_grouping_reports_no_metadata_labels() {
+    let out = grid(0, 60_000, 4);
+    let source_tags = vec![
+        ["instance", "job", "__type__", "__unit__", "__name__"]
+            .map(String::from)
+            .to_vec(),
+    ];
+    let input = || Box::new(evaluated_field_input(0, Arc::clone(&out)));
+    let aggregate = |group| NativeNode {
+        expr: NativeExpr::Aggregate {
+            input: input(),
+            op: BoundAggregate {
+                kind: AggregateKind::Sum,
+                group,
+                stage: AggregateStage::Complete,
+                field_kind: FieldKind::Float,
+            },
+        },
+        output: evaluated(fields(1), Arc::clone(&out)),
+    };
+    let count_values = |group| NativeNode {
+        expr: NativeExpr::Vector {
+            input: input(),
+            op: BoundVectorOp::CountValues {
+                label: Arc::from("value"),
+                group,
+            },
+        },
+        output: evaluated(fields(1), Arc::clone(&out)),
+    };
+    let without_instance = || Grouping::Without(Arc::new([Arc::from("instance")]));
+    let tags = |names: &[&str]| Some(names.iter().map(|name| name.to_string()).collect());
+
+    assert_eq!(
+        tags(&["job"]),
+        fused_output_tags(&aggregate(without_instance()), &source_tags)
+    );
+    assert_eq!(
+        tags(&["__type__"]),
+        fused_output_tags(
+            &aggregate(Grouping::By(Arc::new([Arc::from("__type__")]))),
+            &source_tags
+        )
+    );
+    assert_eq!(
+        tags(&["job", "value"]),
+        fused_output_tags(&count_values(without_instance()), &source_tags)
     );
 }
 
@@ -3027,6 +3207,25 @@ fn native_expr_variant_indices_are_a_wire_contract() {
             18,
             "ParameterizedAggregate",
         ),
+        (
+            NativeExpr::ParameterizedWindow {
+                input: Box::new(input()),
+                op: BoundWindow {
+                    function: RangeFunction::QuantileOverTime(0.0),
+                    window: RangeWindow {
+                        range_ms: 300_000,
+                        offset_ms: 0,
+                        anchor_ms: None,
+                        modifier: None,
+                    },
+                    input_grid: None,
+                    output_grid: on_grid(),
+                },
+                parameter: Box::new(scalar_of_on(evaluated_field_input(1, on_grid()))),
+            },
+            19,
+            "ParameterizedWindow",
+        ),
     ];
     for (expr, index, variant) in cases {
         assert_eq!(index, tag(&expr), "{variant} changed the index it encodes");
@@ -3068,6 +3267,11 @@ fn native_tree_non_prefix_shapes_round_trip() {
         output: evaluated(Arc::new([]), Arc::clone(&grid)),
     };
     let aggregate = partial_aggregate(window_on(input(), None, Arc::clone(&grid)));
+    let per_point_window = parameterized_window_on(
+        input(),
+        Arc::clone(&grid),
+        scalar_of_on(evaluated_field_input(1, Arc::clone(&grid))),
+    );
     let set = NativeNode {
         expr: NativeExpr::Set {
             left: Box::new(lhs),
@@ -3085,6 +3289,7 @@ fn native_tree_non_prefix_shapes_round_trip() {
         NativeTree::try_new(scalar_on(3.0, Arc::clone(&grid))).unwrap(),
         NativeTree::try_new(binary).unwrap(),
         NativeTree::try_new(aggregate).unwrap(),
+        NativeTree::try_new(per_point_window).unwrap(),
         NativeTree::try_new(set).unwrap(),
     ];
     for tree in trees {

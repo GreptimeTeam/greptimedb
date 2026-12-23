@@ -64,7 +64,7 @@ use query::QueryEngineFactory;
 use query::dummy_catalog::TableProviderFactoryRef;
 use query::region_query::RegionQueryHandlerFactoryRef;
 use relational_engine::engine::RelationalEngine;
-use servers::server::ServerHandlers;
+use servers_api::server::ServerHandlers;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::logstore::LogStore;
 use store_api::path_utils::WAL_DIR;

@@ -90,12 +90,20 @@ impl UpdateMetadata {
 mod tests {
     use std::assert_matches;
     use std::collections::HashMap;
+    use std::pin::pin;
     use std::sync::Arc;
 
+    use api::v1::region::{RegionRequest, region_request};
+    use common_meta::ddl::drop_table::{DropTableProcedure, DropTableState};
+    use common_meta::ddl::test_util::datanode_handler::DatanodeWatcher;
     use common_meta::key::test_utils::new_test_table_info;
     use common_meta::peer::Peer;
+    use common_meta::rpc::ddl::DropTableTask;
     use common_meta::rpc::router::{Region, RegionRoute};
+    use common_meta::test_util::{MockDatanodeManager, new_ddl_context_with_kv_backend};
+    use common_procedure::Procedure;
     use common_procedure_test::MockContextProvider;
+    use futures::poll;
     use store_api::storage::RegionId;
 
     use crate::error::Error;
@@ -214,5 +222,57 @@ mod tests {
             .unwrap();
 
         assert!(latest_table_route.region_routes().unwrap()[0].is_leader_downgrading());
+    }
+
+    #[tokio::test]
+    async fn test_downgrade_waits_for_running_drop_of_logical_table() {
+        let env = TestingEnv::new();
+        let mut ctx = env.context_factory().new_context(new_persistent_context());
+        let region_routes = vec![RegionRoute {
+            region: Region::new_test(RegionId::new(1024, 1)),
+            leader_peer: Some(Peer::empty(1)),
+            ..Default::default()
+        }];
+        env.create_physical_table_metadata(new_test_table_info(1024), region_routes.clone())
+            .await;
+        let is_downgrading = async || {
+            let storage = env.table_metadata_manager().table_route_manager();
+            let (_, route) = storage.get_physical_table_route(1024).await.unwrap();
+            route.region_routes[0].is_leader_downgrading()
+        };
+
+        // The channel is full, so the datanode does not answer until the test receives.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send((Peer::default(), RegionRequest::default()))
+            .unwrap();
+        let node_manager = Arc::new(MockDatanodeManager::new(DatanodeWatcher::new(tx)));
+        let ddl_context = new_ddl_context_with_kv_backend(node_manager, env.kv_backend());
+        let task = DropTableTask {
+            catalog: "greptime".to_string(),
+            schema: "public".to_string(),
+            table: "logical".to_string(),
+            table_id: 1025,
+            drop_if_exists: false,
+        };
+        let mut drop_table = DropTableProcedure::new(task, ddl_context);
+        drop_table.data.state = DropTableState::DatanodeDropRegions;
+        drop_table.data.physical_table_id = Some(1024);
+        drop_table.data.physical_region_routes = region_routes;
+
+        let procedure_ctx = new_procedure_context();
+        let mut drop_regions = pin!(drop_table.execute(&procedure_ctx));
+        assert!(poll!(&mut drop_regions).is_pending());
+        let state = UpdateMetadata::Downgrade;
+        let mut downgrade = pin!(state.downgrade_leader_region(&mut ctx, &procedure_ctx.provider));
+        assert!(poll!(&mut downgrade).is_pending());
+        assert!(!is_downgrading().await);
+
+        rx.recv().await.unwrap();
+        drop_regions.await.unwrap();
+        let (peer, request) = rx.recv().await.unwrap();
+        assert_eq!(peer.id, 1);
+        assert_matches!(request.body, Some(region_request::Body::Drop(_)));
+        downgrade.await.unwrap();
+        assert!(is_downgrading().await);
     }
 }

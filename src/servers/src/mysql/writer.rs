@@ -42,15 +42,15 @@ use opensrv_mysql::{
     Column, ColumnFlags, ColumnType, ErrorKind, OkResponse, QueryResultWriter, RowWriter,
     ToMysqlValue,
 };
+use servers_api::error::{
+    self, ConvertSqlValueSnafu, DataFusionSnafu, InternalSnafu, MysqlValueConversionSnafu,
+    NotSupportedSnafu, Result, TimestampOverflowSnafu,
+};
 use session::SessionRef;
 use session::context::QueryContextRef;
 use snafu::prelude::*;
 use tokio::io::AsyncWrite;
 
-use crate::error::{
-    self, ConvertSqlValueSnafu, DataFusionSnafu, InternalSnafu, MysqlValueConversionSnafu,
-    NotSupportedSnafu, Result, TimestampOverflowSnafu,
-};
 use crate::metrics::*;
 
 const MYSQL_DATETIME_MIN_YEAR: i32 = 1000;

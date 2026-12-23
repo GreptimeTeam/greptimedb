@@ -44,6 +44,7 @@ use strum::EnumString;
 use crate::error::{InvalidRegionOptionsSnafu, JsonOptionsSnafu, Result};
 use crate::memtable::bulk::BulkMemtableConfig;
 use crate::sst::FormatType;
+use crate::sst::index::kind::ExtensionIndexKind;
 use crate::sst::parquet::DEFAULT_ROW_GROUP_SIZE;
 
 const DEFAULT_INDEX_SEGMENT_ROW_COUNT: usize = 1024;
@@ -268,6 +269,32 @@ impl RegionOptions {
                 "Narthex storage requires exactly one value field",
             )?;
             crate::series_index::samples::validate_narthex_metadata(metadata)?;
+            // A samples file stores no labels, so compaction can only rebuild a sketch from
+            // the sparse identity and the timestamps. Only the two reserved identity columns
+            // are available for a sketch target.
+            for column in &metadata.column_metadatas {
+                let reserved_identity = column.column_id
+                    == store_api::storage::consts::ReservedColumnId::table_id()
+                    || column.column_id == store_api::storage::consts::ReservedColumnId::tsid();
+                let identity_column =
+                    column.semantic_type == SemanticType::Tag && reserved_identity;
+                for kind in ExtensionIndexKind::ALL {
+                    ensure!(
+                        identity_column
+                            || !column
+                                .column_schema
+                                .metadata()
+                                .contains_key(kind.required_metadata_key()),
+                        InvalidRegionOptionsSnafu {
+                            reason: format!(
+                                "Narthex sketch {} requires column {} to be __table_id or __tsid",
+                                kind.as_str(),
+                                column.column_schema.name
+                            ),
+                        }
+                    );
+                }
+            }
         }
         if self.sst_format == Some(FormatType::Flat)
             && metadata.primary_key_encoding == PrimaryKeyEncoding::Dense
@@ -779,6 +806,51 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    /// A samples file keeps no labels, so only the sparse identity can be summarized.
+    #[test]
+    fn test_narthex_sketch_target_must_be_an_identity_column() {
+        use datatypes::prelude::ConcreteDataType;
+
+        use crate::test_util::sst_util::sst_region_metadata_with_encoding;
+
+        let options = RegionOptions {
+            sst_format: Some(FormatType::Narthex),
+            ..Default::default()
+        };
+        for kind in ExtensionIndexKind::ALL {
+            for (column_name, accepted) in
+                [("tag_0", false), ("__table_id", true), ("__tsid", true)]
+            {
+                let mut metadata = sst_region_metadata_with_encoding(PrimaryKeyEncoding::Sparse);
+                // Narthex storage takes one nullable Float64 field.
+                metadata
+                    .column_metadatas
+                    .iter_mut()
+                    .find(|column| column.column_schema.name == "field_0")
+                    .unwrap()
+                    .column_schema
+                    .data_type = ConcreteDataType::float64_datatype();
+                metadata
+                    .column_metadatas
+                    .iter_mut()
+                    .find(|column| column.column_schema.name == column_name)
+                    .unwrap()
+                    .column_schema
+                    .mut_metadata()
+                    .insert(kind.required_metadata_key().into(), "{}".into());
+
+                let result = options.validate_schema(&metadata);
+                assert_eq!(
+                    result.is_ok(),
+                    accepted,
+                    "{} on {column_name}: {:?}",
+                    kind.as_str(),
+                    result.err()
+                );
+            }
+        }
     }
 
     #[test]

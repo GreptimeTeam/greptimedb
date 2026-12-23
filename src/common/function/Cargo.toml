@@ -22,7 +22,6 @@ arrow-schema.workspace = true
 async-trait.workspace = true
 auth.workspace = true
 bincode.workspace = true
-catalog.workspace = true
 common-base.workspace = true
 common-catalog.workspace = true
 common-error.workspace = true

@@ -29,10 +29,10 @@ mod region_info;
 pub mod region_peers;
 mod region_statistics;
 pub mod schemata;
+mod session_variables;
 mod ssts;
 pub mod statistics;
 mod table_constraints;
-mod table_names;
 mod table_semantics;
 pub mod tables;
 mod views;
@@ -43,8 +43,11 @@ mod recycle_bin_test;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
+use catalog_api::information_schema::table_names;
+pub use catalog_api::information_schema::{
+    DatanodeInspectKind, DatanodeInspectRequest, InformationExtension, InformationExtensionRef,
+};
 use common_catalog::consts::{self, DEFAULT_CATALOG_NAME, INFORMATION_SCHEMA_NAME};
-use common_error::ext::ErrorExt;
 use common_meta::cluster::NodeInfo;
 use common_meta::datanode::RegionStat;
 use common_meta::key::flow::FlowMetadataManager;
@@ -52,22 +55,15 @@ use common_meta::key::flow::flow_state::FlowStat;
 use common_meta::kv_backend::KvBackendRef;
 use common_procedure::ProcedureInfo;
 use common_recordbatch::SendableRecordBatchStream;
-use datafusion::error::DataFusionError;
-use datafusion::logical_expr::LogicalPlan;
-use datafusion::physical_plan::ExecutionPlan;
-use datatypes::schema::SchemaRef;
+use common_telemetry::warn;
 use lazy_static::lazy_static;
 use paste::paste;
 use process_list::InformationSchemaProcessList;
 use region_info::InformationSchemaRegionInfo;
 use session::context::QueryContextRef;
-use store_api::compaction_task::CompactionTaskEntry;
 use store_api::metric_engine_consts::{
     MEMTABLE_PARTITION_TREE_PRIMARY_KEY_ENCODING, PRIMARY_KEY_ENCODING,
 };
-use store_api::region_info::RegionInfoEntry;
-use store_api::sst_entry::{ManifestSstEntry, PuffinIndexMetaEntry, StorageSstEntry};
-use store_api::storage::ScanRequest;
 use table::TableRef;
 use table::metadata::FilterPushDownType;
 use table::requests::{SEMANTIC_TABLE_SCOPE, TableOptions};
@@ -75,6 +71,8 @@ pub use table_names::*;
 use views::InformationSchemaViews;
 
 use self::columns::InformationSchemaColumns;
+use self::session_variables::InformationSchemaSessionVariables;
+pub use self::session_variables::{QueryOptionValueProvider, QueryOptionValueProviderRef};
 use crate::CatalogManager;
 use crate::error::Error;
 use crate::process_manager::ProcessManagerRef;
@@ -98,6 +96,7 @@ use crate::system_schema::information_schema::table_semantics::InformationSchema
 use crate::system_schema::information_schema::tables::InformationSchemaTables;
 use crate::system_schema::memory_table::MemoryTable;
 pub(crate) use crate::system_schema::predicate::Predicates;
+use crate::system_schema::utils::query_option_value_provider;
 use crate::system_schema::visibility::{
     MetadataResource, bind_caller_scan, project_listing, restrict_resource_table,
 };
@@ -141,6 +140,7 @@ lazy_static! {
         TABLE_PRIVILEGES,
         GLOBAL_STATUS,
         SESSION_STATUS,
+        SESSION_VARIABLES,
         PLUGINS,
         USER_PRIVILEGES,
         PROCESSLIST,
@@ -232,13 +232,6 @@ impl InformationSchemaProvider {
             return Some(factory.make_information_table(req));
         }
 
-        if let Some(factory) = metadata_listing(name) {
-            return Some(factory(
-                self.catalog_name.clone(),
-                self.catalog_manager.clone(),
-                None,
-            ));
-        }
         match name.to_ascii_lowercase().as_str() {
             ENGINES => setup_memory_table!(ENGINES, PublicGlobal),
             COLUMN_PRIVILEGES => setup_memory_table!(COLUMN_PRIVILEGES, Global),
@@ -264,23 +257,7 @@ impl InformationSchemaProvider {
             PLUGINS => setup_memory_table!(PLUGINS, Global),
             USER_PRIVILEGES => setup_memory_table!(USER_PRIVILEGES, Global),
             PROCESSLIST => setup_memory_table!(PROCESSLIST, Global),
-            KEY_COLUMN_USAGE => Some(Arc::new(InformationSchemaKeyColumnUsage::new(
-                self.catalog_name.clone(),
-                self.catalog_manager.clone(),
-            )) as _),
-            PARTITIONS => Some(Arc::new(InformationSchemaPartitions::new(
-                self.catalog_name.clone(),
-                self.catalog_manager.clone(),
-            )) as _),
             REGION_PEERS => Some(Arc::new(InformationSchemaRegionPeers::new(
-                self.catalog_name.clone(),
-                self.catalog_manager.clone(),
-            )) as _),
-            TABLE_CONSTRAINTS => Some(Arc::new(InformationSchemaTableConstraints::new(
-                self.catalog_name.clone(),
-                self.catalog_manager.clone(),
-            )) as _),
-            STATISTICS => Some(Arc::new(InformationSchemaStatistics::new(
                 self.catalog_name.clone(),
                 self.catalog_manager.clone(),
             )) as _),
@@ -331,10 +308,6 @@ impl InformationSchemaProvider {
             SSTS_INDEX_META => Some(Arc::new(InformationSchemaSstsIndexMeta::new(
                 self.catalog_manager.clone(),
             )) as _),
-            TABLE_SEMANTICS => Some(Arc::new(InformationSchemaTableSemantics::new(
-                self.catalog_name.clone(),
-                self.catalog_manager.clone(),
-            )) as _),
             _ => None,
         }
     }
@@ -362,8 +335,18 @@ impl InformationSchemaProvider {
 
     pub(crate) fn with_extra_table_factories(
         mut self,
-        factories: HashMap<String, InformationSchemaTableFactoryRef>,
+        mut factories: HashMap<String, InformationSchemaTableFactoryRef>,
     ) -> Self {
+        // Listing visibility depends on the execution-time caller, which extra factories never receive.
+        factories.retain(|name, _| {
+            let allowed = metadata_listing(&name.to_ascii_lowercase()).is_none();
+            if !allowed {
+                warn!(
+                    "Ignoring extra information_schema table factory `{name}`: cannot override caller-filtered table"
+                );
+            }
+            allowed
+        });
         self.extra_table_factories = factories;
         self.build_tables();
         self
@@ -421,7 +404,16 @@ impl InformationSchemaProvider {
     }
 
     fn build_table(&self, name: &str, query_ctx: Option<QueryContextRef>) -> Option<TableRef> {
-        let table = self.information_table(name)?;
+        let listing = metadata_listing(name);
+        let table = if let Some(factory) = listing {
+            factory(
+                self.catalog_name.clone(),
+                self.catalog_manager.clone(),
+                None,
+            )
+        } else {
+            self.information_table(name)?
+        };
         let options = TableOptions {
             extra_options: HashMap::from([(
                 SEMANTIC_TABLE_SCOPE.to_string(),
@@ -435,15 +427,7 @@ impl InformationSchemaProvider {
             table,
             options,
         );
-        if let Some(kind) = resource_kind(name) {
-            return Some(restrict_resource_table(
-                table,
-                kind,
-                self.catalog_manager.clone(),
-                query_ctx,
-            ));
-        }
-        if let Some(factory) = metadata_listing(name) {
+        if let Some(factory) = listing {
             let catalog = self.catalog_name.clone();
             let catalog_manager = self.catalog_manager.clone();
             return Some(bind_caller_scan(
@@ -456,6 +440,14 @@ impl InformationSchemaProvider {
                         .to_stream(request)?;
                     project_listing(rows, projection)
                 },
+            ));
+        }
+        if let Some(kind) = resource_kind(name) {
+            return Some(restrict_resource_table(
+                table,
+                kind,
+                self.catalog_manager.clone(),
+                query_ctx,
             ));
         }
         Some(table)
@@ -503,6 +495,39 @@ fn metadata_listing(name: &str) -> Option<MetadataListingFactory> {
                 catalog, manager, ctx,
             ))
         }),
+        KEY_COLUMN_USAGE => Some(|catalog, manager, ctx| {
+            Arc::new(InformationSchemaKeyColumnUsage::with_query_ctx(
+                catalog, manager, ctx,
+            ))
+        }),
+        TABLE_CONSTRAINTS => Some(|catalog, manager, ctx| {
+            Arc::new(InformationSchemaTableConstraints::with_query_ctx(
+                catalog, manager, ctx,
+            ))
+        }),
+        STATISTICS => Some(|catalog, manager, ctx| {
+            Arc::new(InformationSchemaStatistics::with_query_ctx(
+                catalog, manager, ctx,
+            ))
+        }),
+        PARTITIONS => Some(|catalog, manager, ctx| {
+            Arc::new(InformationSchemaPartitions::with_query_ctx(
+                catalog, manager, ctx,
+            ))
+        }),
+        TABLE_SEMANTICS => Some(|catalog, manager, ctx| {
+            Arc::new(InformationSchemaTableSemantics::with_query_ctx(
+                catalog, manager, ctx,
+            ))
+        }),
+        // Reports the caller's session rather than catalog rows, but needs the
+        // same execution-time context so EXECUTE sees the live session.
+        SESSION_VARIABLES => Some(|_, manager, ctx| {
+            Arc::new(InformationSchemaSessionVariables::new(
+                ctx,
+                query_option_value_provider(&manager),
+            ))
+        }),
         _ => None,
     }
 }
@@ -523,95 +548,6 @@ pub trait InformationTable: SystemTable {
 
 pub type InformationTableRef = Arc<dyn InformationTable + Send + Sync>;
 
-pub type InformationExtensionRef = Arc<dyn InformationExtension<Error = Error> + Send + Sync>;
-
-/// The `InformationExtension` trait provides the extension methods for the `information_schema` tables.
-#[async_trait::async_trait]
-pub trait InformationExtension {
-    type Error: ErrorExt;
-
-    /// Gets the nodes information.
-    async fn nodes(&self) -> std::result::Result<Vec<NodeInfo>, Self::Error>;
-
-    /// Gets the procedures information.
-    async fn procedures(&self) -> std::result::Result<Vec<(String, ProcedureInfo)>, Self::Error>;
-
-    /// Gets the region statistics.
-    async fn region_stats(&self) -> std::result::Result<Vec<RegionStat>, Self::Error>;
-
-    /// Get the flow statistics. If no flownode is available, return `None`.
-    async fn flow_stats(&self) -> std::result::Result<Option<FlowStat>, Self::Error>;
-
-    /// Inspects the datanode.
-    async fn inspect_datanode(
-        &self,
-        request: DatanodeInspectRequest,
-    ) -> std::result::Result<SendableRecordBatchStream, Self::Error>;
-
-    /// Whether this extension can execute an inspection query on every datanode.
-    fn supports_inspect_query_plan(&self) -> bool {
-        false
-    }
-
-    /// Builds a plan that executes an inspection query independently on each datanode.
-    /// The caller supplies a plan over reserved inspection tables and retains any
-    /// required global aggregation. The returned schema is the query output schema.
-    fn inspect_datanode_query_plan(
-        &self,
-        _plan: LogicalPlan,
-    ) -> std::result::Result<Option<Arc<dyn ExecutionPlan>>, Self::Error> {
-        Ok(None)
-    }
-
-    /// Builds a physical plan for datanode inspect if the extension can expose
-    /// the distributed fan-in semantics to DataFusion.
-    fn inspect_datanode_plan(
-        &self,
-        _request: DatanodeInspectRequest,
-        _schema: SchemaRef,
-    ) -> std::result::Result<Option<Arc<dyn ExecutionPlan>>, Self::Error> {
-        Ok(None)
-    }
-}
-
-/// The request to inspect the datanode.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DatanodeInspectRequest {
-    /// Kind to fetch from datanode.
-    pub kind: DatanodeInspectKind,
-
-    /// Pushdown scan configuration (projection/predicate/limit) for the returned stream.
-    /// This allows server-side filtering to reduce I/O and network costs.
-    pub scan: ScanRequest,
-}
-
-/// The kind of the datanode inspect request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DatanodeInspectKind {
-    /// Live compaction cycles.
-    CompactionTasks,
-    /// List SST entries recorded in manifest
-    SstManifest,
-    /// List SST entries discovered in storage layer
-    SstStorage,
-    /// List index metadata collected from manifest
-    SstIndexMeta,
-    /// List region runtime and manifest info
-    RegionInfo,
-}
-
-impl DatanodeInspectRequest {
-    /// Builds a logical plan for the datanode inspect request.
-    pub fn build_plan(self) -> std::result::Result<LogicalPlan, DataFusionError> {
-        match self.kind {
-            DatanodeInspectKind::CompactionTasks => CompactionTaskEntry::build_plan(self.scan),
-            DatanodeInspectKind::SstManifest => ManifestSstEntry::build_plan(self.scan),
-            DatanodeInspectKind::SstStorage => StorageSstEntry::build_plan(self.scan),
-            DatanodeInspectKind::SstIndexMeta => PuffinIndexMetaEntry::build_plan(self.scan),
-            DatanodeInspectKind::RegionInfo => RegionInfoEntry::build_plan(self.scan),
-        }
-    }
-}
 pub struct NoopInformationExtension;
 
 #[async_trait::async_trait]
@@ -652,9 +588,12 @@ mod tests {
     use common_meta::kv_backend::memory::MemoryKvBackend;
     use common_meta::kv_backend::txn::TxnService;
     use common_meta::wal_provider::RegionWalOptions;
+    use datafusion::logical_expr::LogicalPlan;
     use datatypes::schema::Schema;
+    use datatypes::schema::SchemaRef;
     use futures_util::TryStreamExt;
     use store_api::region_info::RegionInfoEntry;
+    use store_api::storage::ScanRequest;
     use store_api::storage::TableId;
 
     use super::*;
@@ -708,6 +647,45 @@ mod tests {
     }
 
     #[test]
+    fn extra_factories_cannot_override_metadata_listings() {
+        let manager: Arc<dyn CatalogManager> = MemoryCatalogManager::new();
+        let backend = Arc::new(MemoryKvBackend::default());
+        let provider = InformationSchemaProvider::new(
+            DEFAULT_CATALOG_NAME.to_string(),
+            Arc::downgrade(&manager),
+            Arc::new(FlowMetadataManager::new(backend.clone())),
+            None,
+            backend,
+        );
+        let factory: InformationSchemaTableFactoryRef = Arc::new(ScopedFactory {
+            name: STATISTICS,
+            scope: InformationSchemaTableScope::Global,
+        });
+        let provider = provider.with_extra_table_factories(HashMap::from([
+            (STATISTICS.to_string(), factory.clone()),
+            (STATISTICS.to_ascii_uppercase(), factory),
+        ]));
+
+        assert!(provider.table(&STATISTICS.to_ascii_uppercase()).is_none());
+        let stats = provider.table(STATISTICS).unwrap();
+        assert!(stats.requires_frontend_scan());
+        assert_eq!(
+            stats.table_info().table_id(),
+            consts::INFORMATION_SCHEMA_STATISTICS_TABLE_ID
+        );
+        assert_eq!(
+            stats
+                .table_info()
+                .meta
+                .options
+                .extra_options
+                .get(SEMANTIC_TABLE_SCOPE)
+                .map(String::as_str),
+            Some(InformationSchemaTableScope::Catalog.as_str())
+        );
+    }
+
+    #[test]
     fn every_registered_information_schema_table_has_scope() {
         use InformationSchemaTableScope::{Catalog, Global, PublicGlobal};
 
@@ -739,7 +717,6 @@ mod tests {
             FLOW_STATISTICS,
             TABLE_SEMANTICS,
             PARTITIONS,
-            REGION_PEERS,
             #[cfg(feature = "enterprise")]
             RECYCLE_BIN,
             "future_catalog_table",
@@ -749,6 +726,7 @@ mod tests {
             CHARACTER_SETS,
             COLLATIONS,
             COLLATION_CHARACTER_SET_APPLICABILITY,
+            SESSION_VARIABLES,
             "future_public_table",
         ];
 
@@ -789,7 +767,7 @@ mod tests {
             // An extension replacing a built-in supplies the replacement table's scope.
             let provider = provider.with_extra_table_factories(factories.clone());
             let expected_count =
-                45 + usize::from(with_process_manager) + usize::from(cfg!(feature = "enterprise"))
+                46 + usize::from(with_process_manager) + usize::from(cfg!(feature = "enterprise"))
                     - if catalog == DEFAULT_CATALOG_NAME {
                         0
                     } else {

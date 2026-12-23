@@ -130,10 +130,6 @@ impl ArrowResponse {
         self.execution_time_ms = execution_time;
         self
     }
-
-    pub fn execution_time_ms(&self) -> u64 {
-        self.execution_time_ms
-    }
 }
 
 impl IntoResponse for ArrowResponse {

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_schema::DataType;
-use catalog::table_source::DfTableSourceProvider;
+use catalog_api::table_source::DfTableSourceProvider;
 use chrono::{DateTime, Utc};
 use common_function::aggrs::aggr_wrapper::get_aggr_func;
 use common_time::interval::{MS_PER_DAY, NANOS_PER_MILLI};
@@ -46,7 +46,6 @@ use table::table::adapter::DfTableProviderAdapter;
 use crate::error::{
     CatalogSnafu, RangeQuerySnafu, Result, TimeIndexNotFoundSnafu, UnknownTableSnafu,
 };
-use crate::plan::ExtractExpr;
 use crate::range_select::plan::{Fill, RangeFn, RangeSelect};
 
 /// `RangeExprRewriter` will recursively search certain `Expr`, find all `range_fn` scalar udf contained in `Expr`,
@@ -564,7 +563,7 @@ impl RangePlanRewriter {
                                 )?
                                 .build()
                         }
-                        _ => plan.with_new_exprs(plan.expressions_consider_join(), inputs),
+                        _ => plan.with_new_exprs(plan.expressions(), inputs),
                     }?;
                     Ok(Some(plan))
                 } else {
@@ -617,7 +616,7 @@ impl RangePlanRewriter {
                         // `TableNotExist` here usually means the qualifier now refers to a derived
                         // input instead of a base table. Skip it and let the checks below take the
                         // time index from field metadata or report `TimeIndexNotFound`.
-                        if matches!(&error, catalog::error::Error::TableNotExist { .. }) {
+                        if matches!(&error, catalog_api::error::Error::TableNotExist { .. }) {
                             continue;
                         }
                         return Err(error).context(CatalogSnafu);

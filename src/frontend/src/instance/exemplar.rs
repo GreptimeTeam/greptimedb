@@ -37,10 +37,10 @@ use datatypes::vectors::json::array::JsonArray;
 use datatypes::vectors::{Helper, VectorRef};
 use futures::StreamExt;
 use promql_parser::label::{METRIC_NAME, MatchOp, Matcher};
-use servers::error::{self, Result};
-use servers::exemplar::query::{Observation, Query, Selector, Series};
-use servers::interceptor::{PromQueryInterceptor, PromQueryInterceptorRef};
-use servers::prometheus_handler::PrometheusHandler;
+use servers_api::error::{self, Result};
+use servers_api::exemplar::query::{Observation, Query, Selector, Series};
+use servers_api::interceptor::{PromQueryInterceptor, PromQueryInterceptorRef};
+use servers_api::prometheus_handler::PrometheusHandler;
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metric_engine_consts::{

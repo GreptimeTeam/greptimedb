@@ -812,27 +812,6 @@ pub struct DynFilterRegistryManager {
 }
 
 impl DynFilterRegistryManager {
-    #[cfg(test)]
-    fn get(&self, query_id: &QueryId) -> Option<Arc<QueryDynFilterRegistry>> {
-        let (registry, stale_entry) = {
-            let registries = self.registries.read().unwrap();
-            let registry = registries.get(query_id)?;
-
-            (registry.upgrade(), registry.clone())
-        };
-
-        if registry.is_none() {
-            self.remove_if_dropped_registry(query_id, &stale_entry);
-        }
-
-        registry
-    }
-
-    #[cfg(test)]
-    fn remove(&self, query_id: &QueryId) -> Option<Weak<QueryDynFilterRegistry>> {
-        self.registries.write().unwrap().remove(query_id)
-    }
-
     fn remove_if_dropped_registry(
         &self,
         query_id: &QueryId,
@@ -1119,24 +1098,6 @@ mod tests {
                 REMOTE_DYN_FILTER_PAYLOAD_MAX_BYTES,
             )
             .unwrap()
-    }
-
-    #[test]
-    fn registry_manager_removes_registry_for_query() {
-        let manager = Arc::new(DynFilterRegistryManager::default());
-        let query_id = test_query_id(1);
-
-        let lease = manager.acquire_lease(query_id);
-
-        assert!(
-            manager
-                .remove(&query_id)
-                .unwrap()
-                .ptr_eq(&Arc::downgrade(lease.registry.as_ref().unwrap()))
-        );
-        assert!(manager.get(&query_id).is_none());
-        assert_eq!(manager.registry_count(), 0);
-        assert_eq!(manager.weak_entry_count(), 0);
     }
 
     #[test]

@@ -200,7 +200,7 @@ impl<'a> ParserContext<'a> {
             validate_time_index(&columns, &constraints)?;
         }
 
-        let options = self.parse_create_table_options()?;
+        let options = parse_with_options(&mut self.parser)?;
         Ok(Statement::CreateExternalTable(CreateExternalTable {
             name: table_name,
             columns,
@@ -288,7 +288,7 @@ impl<'a> ParserContext<'a> {
         }
 
         let engine = self.parse_table_engine(default_engine())?;
-        let options = self.parse_create_table_options()?;
+        let options = utils::parse_create_options(&mut self.parser)?;
         let create_table = CreateTable {
             if_not_exists,
             name: table_name,
@@ -582,10 +582,6 @@ impl<'a> ParserContext<'a> {
         Ok(false)
     }
 
-    fn parse_create_table_options(&mut self) -> Result<OptionMap> {
-        parse_with_options(&mut self.parser)
-    }
-
     /// "PARTITION ON COLUMNS (...)" clause
     fn parse_partitions(&mut self) -> Result<Option<Partitions>> {
         if !self.parser.parse_keyword(Keyword::PARTITION) {
@@ -720,7 +716,7 @@ impl<'a> ParserContext<'a> {
                 time_index_opt_idx = Some(index);
 
                 let constraint = TableConstraint::TimeIndex {
-                    column: Ident::new(column.name().value.clone()),
+                    column: column.name().clone(),
                 };
                 constraints.push(constraint);
             }
@@ -1353,7 +1349,7 @@ fn validate_time_index(columns: &[Column], constraints: &[TableConstraint]) -> R
             TableConstraint::TimeIndex { column } => Some(column),
             _ => None,
         })
-        .unique()
+        .unique_by(|column| &column.value)
         .collect();
 
     ensure!(!time_index_constraints.is_empty(), MissingTimeIndexSnafu);
@@ -2958,6 +2954,26 @@ ENGINE=mito";
             assert_eq!(ts.options()[1].option, NotNull);
         } else {
             unreachable!("should be create table statement");
+        }
+    }
+
+    #[test]
+    fn test_inline_time_index_roundtrips_column_name() {
+        let parse = |sql: &str| {
+            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+        for columns in [
+            "ts TIMESTAMP TIME INDEX",
+            r#""Ts" TIMESTAMP TIME INDEX"#,
+            "`Ts` TIMESTAMP TIME INDEX",
+            r#""Ts" TIMESTAMP TIME INDEX, TIME INDEX ("Ts")"#,
+            r#""ts" TIMESTAMP TIME INDEX, TIME INDEX (ts)"#,
+        ] {
+            let create = parse(&format!("CREATE TABLE t (v DOUBLE, {columns})"));
+            assert_eq!(create, parse(&create.to_string()), "{create}");
         }
     }
 

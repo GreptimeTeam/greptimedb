@@ -13,24 +13,28 @@
 // limitations under the License.
 
 //! SST version.
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
 use common_time::{TimeToLive, Timestamp};
 use store_api::metadata::RegionMetadataRef;
-use store_api::storage::{FileId, RegionId};
+#[cfg(test)]
+use store_api::storage::FileId;
+use store_api::storage::RegionId;
 
 use crate::sst::file::{self, FileHandle, FileMeta, FileMetaRef, FileTimeRange, Level};
+use crate::sst::file_map::FileMap;
 use crate::sst::file_purger::FilePurgerRef;
 use crate::sst::primary_key::PrimaryKeyRangeMapper;
 
 /// A version of all SSTs in a region.
 #[derive(Debug, Clone)]
 pub(crate) struct SstVersion {
+    /// Region whose manifest references this version.
+    region_id: RegionId,
     /// SST metadata organized by levels.
     levels: Arc<LevelMetaArray>,
-    series_indexes: Arc<HashMap<FileId, FileHandle>>,
+    series_indexes: Arc<FileMap<FileHandle>>,
     primary_key_mapper: Arc<PrimaryKeyRangeMapper>,
 }
 
@@ -72,13 +76,14 @@ impl SstVersion {
     /// Returns a new [SstVersion].
     pub(crate) fn new(metadata: RegionMetadataRef) -> SstVersion {
         SstVersion {
+            region_id: metadata.region_id,
             levels: Arc::new(new_level_meta_vec()),
-            series_indexes: Arc::new(HashMap::new()),
+            series_indexes: Arc::new(FileMap::default()),
             primary_key_mapper: Arc::new(PrimaryKeyRangeMapper::new(metadata)),
         }
     }
 
-    pub(crate) fn series_indexes(&self) -> &HashMap<FileId, FileHandle> {
+    pub(crate) fn series_indexes(&self) -> &FileMap<FileHandle> {
         &self.series_indexes
     }
 
@@ -112,6 +117,7 @@ impl SstVersion {
                 .get(&id.file_id())
                 .is_some_and(|file| file.file_id() == id)
                 && let Some(file) = indexes.remove(&id.file_id())
+                && id.region_id() == self.region_id
             {
                 file.mark_deleted();
             }
@@ -268,7 +274,7 @@ pub struct LevelMeta {
     /// Level number.
     pub level: Level,
     /// Handles of SSTs in this level.
-    pub files: HashMap<FileId, FileHandle>,
+    pub files: FileMap<FileHandle>,
 }
 
 impl LevelMeta {
@@ -276,7 +282,7 @@ impl LevelMeta {
     pub(crate) fn new(level: Level) -> LevelMeta {
         LevelMeta {
             level,
-            files: HashMap::new(),
+            files: FileMap::default(),
         }
     }
 
@@ -298,7 +304,10 @@ impl fmt::Debug for LevelMeta {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LevelMeta")
             .field("level", &self.level)
-            .field("files", &self.files.keys())
+            .field(
+                "files",
+                &fmt::from_fn(|f| f.debug_list().entries(self.files.keys()).finish()),
+            )
             .finish()
     }
 }
@@ -322,6 +331,38 @@ mod tests {
         fn purge_file(&self, meta: FileMeta) {
             self.0.lock().unwrap().push(meta);
         }
+    }
+
+    #[test]
+    fn test_snapshot_pins_removed_files_and_series_indexes() {
+        let purger = Arc::new(RecordingPurger::default());
+        let mut version = SstVersion::new(crate::test_util::memtable_util::metadata_for_test());
+        let file = FileMeta {
+            region_id: version.region_id,
+            file_id: FileId::random(),
+            ..Default::default()
+        };
+        let index = FileMeta {
+            file_id: FileId::random(),
+            ..file.clone()
+        };
+        version.add_files(purger.clone(), [file.clone()].into_iter());
+        version.add_series_indexes(purger.clone(), [index.clone()].into_iter());
+        let snapshot = version.clone();
+
+        version.remove_files([file.clone()].into_iter());
+        version.remove_series_indexes([index.file_id()].into_iter());
+        assert!(version.levels()[0].files.is_empty());
+        assert!(version.series_indexes().is_empty());
+        assert_eq!(&file, snapshot.levels()[0].files[&file.file_id].meta_ref());
+        assert_eq!(&index, snapshot.series_indexes()[&index.file_id].meta_ref());
+        assert!(purger.0.lock().unwrap().is_empty());
+
+        drop(snapshot);
+        let purged = purger.0.lock().unwrap();
+        assert_eq!(2, purged.len());
+        assert!(purged.contains(&file));
+        assert!(purged.contains(&index));
     }
 
     #[test]

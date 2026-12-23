@@ -734,7 +734,7 @@ mod tests {
         let changed = VersionBuilder::from_version(Arc::new(changed))
             .apply_edit(
                 RegionEdit {
-                    files_to_add: vec![added_meta],
+                    files_to_add: vec![added_meta.into()],
                     files_to_remove: vec![],
                     timestamp_ms: None,
                     compaction_time_window: None,

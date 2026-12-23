@@ -41,7 +41,7 @@ use common_workload::DatanodeWorkloadType;
 use meta_client::MetaClientRef;
 use meta_client::client::heartbeat::HeartbeatConfig;
 use meta_client::client::{HeartbeatSender, MetaClient};
-use servers::addrs;
+use servers_api::addrs;
 use snafu::{OptionExt as _, ResultExt};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::Instant;

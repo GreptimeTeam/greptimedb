@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use common_batcher::flush_policy::timing::TimingFlushPolicy;
 use serde::{Deserialize, Serialize};
-use servers::prom_remote_write::validation::PromValidationMode;
+use servers_api::prom_remote_write::validation::PromValidationMode;
 use tokio::sync::Semaphore;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

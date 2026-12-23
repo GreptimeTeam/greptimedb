@@ -37,9 +37,9 @@ runs:
     - name: Run CI scope gate tests
       shell: bash
       run: python3 .github/ci/tests/test_ci_scope.py
-    - name: Run metric snapshot benchmark tests
+    - name: Run metric benchmark tests
       shell: bash
-      run: python3 -m unittest discover -s .github/scripts/tests -p 'test_metric_snapshot*.py'
+      run: python3 -m unittest discover -s .github/scripts/tests -p 'test_metric_*.py'
     - name: Run query-regression Python tooling tests
       shell: bash
       run: |

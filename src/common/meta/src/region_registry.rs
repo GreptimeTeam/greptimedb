@@ -166,9 +166,9 @@ impl LeaderRegionManifestInfo {
 
     /// A region is considered inactive if the flushed entry id is less than the topic's latest entry id.
     ///
-    /// The `topic_latest_entry_id` of a region is updated only when its memtable is empty during a flush.
-    /// This means that within the range `[flushed_entry_id, topic_latest_entry_id]`,
-    /// there is no data written to the memtable.
+    /// The `topic_latest_entry_id` of a region is updated only when its memtables are empty or all its
+    /// WAL entries are flushed. This means that a replay of the region needs no WAL entry within the
+    /// range `(flushed_entry_id, topic_latest_entry_id]`, though it may hold rows written without the WAL.
     /// Therefore, such a region can be considered inactive.
     pub fn is_inactive(&self) -> bool {
         match *self {

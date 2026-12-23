@@ -169,6 +169,7 @@ EXPLAIN ANALYZE SELECT count(*) FROM power_per_minute WHERE time >= '2023-06-12 
 |_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_AggregateExec: mode=Partial, gby=[date_bin(IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 60000000000 }, ts@1) as date_bin(Utf8("1 minute"),greptime.public.power.ts), topic@0 as topic], aggr=[] REDACTED
 |_|_|_FilterExec: date_bin(IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 60000000000 }, ts@1) >= 1686528000000000000 REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_UnorderedScan: region=REDACTED, "partition_count":{"count":1, "mem_ranges":0, "files":1, "file_ranges":1}, "projection": ["topic", "ts"], "filters": ["date_bin(IntervalMonthDayNano(\"IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 60000000000 }\"), ts) >= TimestampNanosecond(1686528000000000000, None)"], "time_range": "TimestampRange{[1686528000000000000ns,#)}", "file_summary":REDACTED
 |_|_|_|
 |_|_| Total rows: 1_|
@@ -200,6 +201,7 @@ EXPLAIN ANALYZE SELECT count(*) FROM power_per_minute WHERE time < '2023-06-11 0
 |_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_AggregateExec: mode=Partial, gby=[date_bin(IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 60000000000 }, ts@1) as date_bin(Utf8("1 minute"),greptime.public.power.ts), topic@0 as topic], aggr=[] REDACTED
 |_|_|_FilterExec: date_bin(IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 60000000000 }, ts@1) < 1686441600000000000 REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_UnorderedScan: region=REDACTED, "partition_count":{"count":2, "mem_ranges":0, "files":2, "file_ranges":2}, "projection": ["topic", "ts"], "filters": ["date_bin(IntervalMonthDayNano(\"IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 60000000000 }\"), ts) < TimestampNanosecond(1686441600000000000, None)"], "time_range": "TimestampRange{[#,1686441660000000000ns)}", "file_summary":REDACTED
 |_|_|_|
 |_|_| Total rows: 1_|

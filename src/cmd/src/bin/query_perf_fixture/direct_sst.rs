@@ -35,6 +35,7 @@ use mito2::manifest::action::{RegionCheckpoint, RegionManifest, RemovedFilesReco
 use mito2::memtable::sort_primary_key_record_batch;
 use mito2::read::FlatSource;
 use mito2::sst::file::{FileMeta, FileMetaRef, RegionFileId};
+use mito2::sst::file_map::FileMap;
 use mito2::sst::index::{Indexer, IndexerBuilder};
 use mito2::sst::parquet::writer::ParquetWriter;
 use mito2::sst::parquet::{SstInfo, WriteOptions};
@@ -451,7 +452,7 @@ pub(super) async fn run_direct_sst(args: DirectArgs) {
     let ostorage = ObjectStore::new(FsBuilder::default().root(&obj_store_dir.to_string_lossy()))
         .expect("failed to create filesystem object store for fixture output");
     let metadata: RegionMetadataRef = Arc::new(build_region_metadata(table, region_id));
-    let mut files = HashMap::with_capacity(layout.sst_count);
+    let mut files = FileMap::with_capacity(layout.sst_count);
     let mut next_file_index = 1;
     for i in 0..layout.sst_count {
         let sequence = 1000 + i as u64;

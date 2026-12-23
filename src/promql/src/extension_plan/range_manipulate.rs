@@ -62,7 +62,6 @@ use crate::range_array::RangeArray;
 /// To pass runtime information to the execution plan (or the range function), This plan
 /// will add those extra columns:
 /// - timestamp range with type [RangeArray], which is the folded timestamp column.
-/// - end of current range with the same type as the timestamp column. (todo)
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct RangeManipulate {
     start: Millisecond,
@@ -117,10 +116,6 @@ impl RangeManipulate {
 
     pub fn build_timestamp_range_name(time_index: &str) -> String {
         format!("{time_index}_range")
-    }
-
-    pub fn internal_range_end_col_name() -> String {
-        "__internal_range_end".to_string()
     }
 
     fn range_timestamp_name(&self) -> String {

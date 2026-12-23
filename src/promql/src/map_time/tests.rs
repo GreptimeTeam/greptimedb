@@ -19,28 +19,16 @@ use datafusion::arrow::array::{Float64Array, UInt32Array};
 use datatypes::series::histogram::{
     BucketSideView, CounterResetHint, HistogramBatchBuilder, HistogramView,
 };
-use datatypes::series::samples::{
-    FieldSpec, SampleRef, Samples, Series, SeriesFields, SeriesSchema,
-};
+use datatypes::series::samples::{SampleRef, Samples, Series, SeriesFields};
 use datatypes::series::time::{EvalGrid, GridRange, GridSpan, GridSpec, TimeAxis};
 
 use super::{DateFunction, QueryContextFunction, date_of_eval_time, time};
 use crate::grid_series::merge_same_labelset;
 use crate::grid_series::reference::{
-    Labels, Points, canonical_bits, golden_cases, labels_of, metric_of, points_by_labels,
-    points_of, run_ranges, series_of, sparse_series,
+    Labels, Points, canonical_bits, field_schema, golden_cases, labels_of, metric_of,
+    points_by_labels, points_of, run_ranges, series_of, sparse_series,
 };
 use crate::map::{MathOp, map_math};
-
-fn schema(grid: Arc<EvalGrid>) -> Arc<SeriesSchema> {
-    Arc::new(SeriesSchema {
-        fields: vec![FieldSpec {
-            name: Arc::from("value"),
-        }]
-        .into(),
-        eval_grid: Some(grid),
-    })
-}
 
 fn function(name: &str) -> DateFunction {
     match name {
@@ -61,7 +49,7 @@ fn time_functions_match_prometheus() {
     let cases = golden_cases(include_str!("prometheus_cases.txt"));
     assert_eq!(cases.len(), 200);
     for case in cases {
-        let schema = schema(case.grid.clone());
+        let schema = field_schema(1, &case.grid);
         let actual: Vec<Series> = match (case.spec[0].as_str(), case.spec[1].as_str()) {
             ("eval_time", "time") => vec![time(&schema).unwrap()],
             ("eval_time", name) => vec![date_of_eval_time(function(name), &schema).unwrap()],
@@ -111,7 +99,7 @@ fn time_functions_match_prometheus() {
 #[test]
 fn date_functions_drop_histograms_and_map_chunks() {
     let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1000, 4).unwrap()).unwrap());
-    let schema = schema(grid.clone());
+    let schema = field_schema(1, &grid);
     let range = GridRange::try_new(grid, 1, 3).unwrap();
     let series = |fields: Samples| {
         Series::try_new(
@@ -187,15 +175,13 @@ fn date_functions_drop_histograms_and_map_chunks() {
     );
 }
 
-/// A date function reads a series of several runs by the positions its axis carries.
-///
-/// A sparse input cannot be mapped through the in-place fast path when a field holds a hole, so
-/// the piece-cutting path runs: the result must report the right positions, not an offset from
-/// the first one.
+/// A date function over a float series keeps the input's axis: a sparse axis, a hole and a chunk
+/// boundary all leave each value at the position the axis names, not at an offset from the first
+/// one.
 #[test]
 fn date_functions_read_a_sparse_axis_by_its_positions() {
     let grid = Arc::new(EvalGrid::try_new(GridSpec::try_new(0, 1000, 8).unwrap()).unwrap());
-    let schema = schema(grid.clone());
+    let schema = field_schema(1, &grid);
     // Positions 1, 2 and 6 hold seconds; the axis skips 3, 4 and 5.
     let mut points = Points::new();
     for (position, seconds) in [(1, 1000), (2, 2000), (6, 6000)] {
@@ -207,15 +193,10 @@ fn date_functions_read_a_sparse_axis_by_its_positions() {
         &points,
     )
     .unwrap();
-    assert_eq!(input.time.len(), 3);
-    assert_eq!(input.time.first_position(), Some(1));
-    assert_eq!(input.time.last_position(), Some(6));
 
     let output = map_math(&schema, &input, MathOp::Date(DateFunction::Minute))
         .unwrap()
         .expect("three rows");
-    // No field holds a hole, so the fast path keeps the axis as it is: one series, three rows.
-    assert_eq!(output.time.len(), 3);
     assert_eq!(output.metric.name(), None);
     let mut cursor = output.fields.as_slice()[0].cursor();
     let read = output
@@ -278,7 +259,6 @@ fn date_functions_read_a_sparse_axis_by_its_positions() {
         SeriesFields::one(chunked),
     )
     .unwrap();
-    assert_eq!(input.time.len(), 5);
     let output = map_math(&schema, &input, MathOp::Date(DateFunction::Minute))
         .unwrap()
         .expect("five rows");

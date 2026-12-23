@@ -107,19 +107,21 @@ tql explain (30, 30, '1s') range_vector_result[20s];
 +---------------+-----------------------------------------------------------------------------------------------------------------------------------------+
 | logical_plan  | FusedSeries                                                                                                                             |
 |               | native_tree=[                                                                                                                           |
-|               | Instant: lookback 0ms offset 0 on grid 10001/1x20000 matrix rows                                                                        |
-|               |   Input: raw samples source=0, contiguous                                                                                               |
+|               | Input: evaluated samples source=0, contiguous                                                                                           |
 |               | ]                                                                                                                                       |
 |               |   MergeScan [is_placeholder=false, remote_input=[                                                                                       |
-|               | RawSeriesSource: metric=range_vector_result, tags=[host], fields=[val]                                                                  |
-|               |   TableScan: range_vector_result, partial_filters=[ts >= TimestampMillisecond(10001, None) AND ts <= TimestampMillisecond(30000, None)] |
-|               | ]]                                                                                                                                      |
-| physical_plan | FusedSeriesExec                                                                                                                         |
+|               | FusedSeries: (output: series_frame)                                                                                                     |
 |               | native_tree=[                                                                                                                           |
 |               | Instant: lookback 0ms offset 0 on grid 10001/1x20000 matrix rows                                                                        |
 |               |   Input: raw samples source=0, contiguous                                                                                               |
 |               | ]                                                                                                                                       |
-|               |   SeriesRepartitionExec: outputs=4, input_partitions=1                                                                                  |
+|               |   TableScan: range_vector_result, partial_filters=[ts >= TimestampMillisecond(10001, None) AND ts <= TimestampMillisecond(30000, None)] |
+|               | ]]                                                                                                                                      |
+| physical_plan | FusedSeriesExec                                                                                                                         |
+|               | native_tree=[                                                                                                                           |
+|               | Input: evaluated samples source=0, contiguous                                                                                           |
+|               | ]                                                                                                                                       |
+|               |   CooperativeExec                                                                                                                       |
 |               |     MergeScanExec: REDACTED
 |               |                                                                                                                                         |
 +---------------+-----------------------------------------------------------------------------------------------------------------------------------------+

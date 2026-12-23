@@ -33,7 +33,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
 use arrow_schema::SchemaRef as ArrowSchemaRef;
-use common_catalog::consts::INFORMATION_SCHEMA_TABLE_SEMANTICS_TABLE_ID;
+use common_catalog::consts::{
+    INFORMATION_SCHEMA_NAME, INFORMATION_SCHEMA_TABLE_SEMANTICS_TABLE_ID,
+};
 use common_error::ext::BoxedError;
 use common_recordbatch::adapter::RecordBatchStreamAdapter;
 use common_recordbatch::{RecordBatch, SendableRecordBatchStream};
@@ -47,6 +49,7 @@ use datatypes::value::Value;
 use datatypes::vectors::{StringVectorBuilder, UInt32VectorBuilder};
 use futures::TryStreamExt;
 use serde::Serialize;
+use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt};
 use store_api::storage::{ScanRequest, TableId};
 use table::metadata::TableInfo;
@@ -65,6 +68,7 @@ use crate::system_schema::information_schema::{
 };
 use crate::system_schema::semantic_graph::{EntityGraphProviderRef, TableEntityDeclaration};
 use crate::system_schema::utils;
+use crate::system_schema::visibility::{MetadataObject, RowVisibility};
 
 pub const TABLE_CATALOG: &str = "table_catalog";
 pub const TABLE_SCHEMA: &str = "table_schema";
@@ -197,14 +201,20 @@ pub(super) struct InformationSchemaTableSemantics {
     schema: SchemaRef,
     catalog_name: String,
     catalog_manager: Weak<dyn CatalogManager>,
+    query_ctx: Option<QueryContextRef>,
 }
 
 impl InformationSchemaTableSemantics {
-    pub(super) fn new(catalog_name: String, catalog_manager: Weak<dyn CatalogManager>) -> Self {
+    pub(super) fn with_query_ctx(
+        catalog_name: String,
+        catalog_manager: Weak<dyn CatalogManager>,
+        query_ctx: Option<QueryContextRef>,
+    ) -> Self {
         Self {
             schema: Self::schema(),
             catalog_name,
             catalog_manager,
+            query_ctx,
         }
     }
 
@@ -233,6 +243,7 @@ impl InformationSchemaTableSemantics {
             self.schema.clone(),
             self.catalog_name.clone(),
             self.catalog_manager.clone(),
+            self.query_ctx.clone(),
         )
     }
 }
@@ -266,7 +277,7 @@ impl SystemTable for InformationSchemaTableSemantics {
                     .make_tables(Some(request))
                     .await
                     .map(|x| x.into_df_record_batch())
-                    .map_err(|err| datafusion::error::DataFusionError::External(Box::new(err)))
+                    .map_err(Into::into)
             }),
         ));
         Ok(Box::pin(
@@ -281,6 +292,7 @@ struct InformationSchemaSemanticTablesBuilder {
     schema: SchemaRef,
     catalog_name: String,
     catalog_manager: Weak<dyn CatalogManager>,
+    query_ctx: Option<QueryContextRef>,
 
     catalog_names: StringVectorBuilder,
     schema_names: StringVectorBuilder,
@@ -300,11 +312,13 @@ impl InformationSchemaSemanticTablesBuilder {
         schema: SchemaRef,
         catalog_name: String,
         catalog_manager: Weak<dyn CatalogManager>,
+        query_ctx: Option<QueryContextRef>,
     ) -> Self {
         Self {
             schema,
             catalog_name,
             catalog_manager,
+            query_ctx,
             catalog_names: StringVectorBuilder::with_capacity(INIT_CAPACITY),
             schema_names: StringVectorBuilder::with_capacity(INIT_CAPACITY),
             table_names: StringVectorBuilder::with_capacity(INIT_CAPACITY),
@@ -325,6 +339,12 @@ impl InformationSchemaSemanticTablesBuilder {
             .catalog_manager
             .upgrade()
             .context(UpgradeWeakCatalogManagerRefSnafu)?;
+        let visibility = RowVisibility::for_scan(
+            catalog_manager.as_ref(),
+            self.query_ctx.as_ref(),
+            &catalog_name,
+            INFORMATION_SCHEMA_NAME,
+        )?;
         let predicates = Predicates::from_scan_request(&request);
         // Resolved once for the whole scan: the lookup downcasts the catalog
         // manager, while the per-table call behind it is pure metadata work.
@@ -333,11 +353,19 @@ impl InformationSchemaSemanticTablesBuilder {
         for schema_name in catalog_manager.schema_names(&catalog_name, None).await? {
             let mut table_stream = catalog_manager.tables(&catalog_name, &schema_name, None);
             while let Some(table) = table_stream.try_next().await? {
+                let table_info = table.table_info();
+                if !visibility.is_visible(MetadataObject::table(
+                    &catalog_name,
+                    &schema_name,
+                    &table_info,
+                ))? {
+                    continue;
+                }
                 self.add_table(
                     &predicates,
                     &catalog_name,
                     &schema_name,
-                    table.table_info(),
+                    table_info,
                     graph_provider.as_ref(),
                 );
             }

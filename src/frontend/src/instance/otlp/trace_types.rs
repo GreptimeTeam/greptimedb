@@ -14,8 +14,8 @@
 
 use api::v1::value::ValueData;
 use api::v1::{ColumnDataType, Row, Rows};
-use servers::error;
-use servers::otlp::coerce::{
+use servers_api::error;
+use servers_api::otlp::coerce::{
     TraceCoerceError, coerce_value_data, is_supported_trace_coercion,
     resolve_new_trace_column_type, trace_value_datatype,
 };
@@ -94,7 +94,7 @@ pub(super) struct PreparedTraceColumnRewrites {
 /// Reports the column whose trace value could not be rewritten.
 #[derive(Debug)]
 pub(super) struct TraceColumnRewriteError {
-    pub(super) error: servers::error::Error,
+    pub(super) error: servers_api::error::Error,
     pub(super) column_name: String,
 }
 
@@ -262,7 +262,7 @@ pub(super) fn enrich_trace_reconcile_error(
     observed_types: &[ColumnDataType],
     existing_type: Option<ColumnDataType>,
     fixed_type: Option<ColumnDataType>,
-) -> servers::error::Error {
+) -> servers_api::error::Error {
     let observed_types = observed_types
         .iter()
         .map(|datatype| format!("{datatype:?}"))

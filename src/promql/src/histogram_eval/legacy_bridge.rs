@@ -498,22 +498,14 @@ mod tests {
         );
     }
 
-    /// The `common/query` estimator walks up from the lowest bucket; Prometheus (the kernel) walks
-    /// a finite-sum histogram down from the highest for q >= 0.5, so an exact tie between two
-    /// non-adjacent buckets resolves differently.
+    /// Prometheus walks a finite-sum histogram down from the highest bucket for q >= 0.5, so an
+    /// exact tie between two non-adjacent buckets answers with the lower bound of the higher one.
     #[test]
-    fn exact_tie_answers_one_from_the_legacy_walk_and_two_from_the_kernel() {
+    fn exact_tie_answers_the_lower_bound_of_the_higher_bucket() {
         let mut tie = empty(0, 0.0, 2.0, 3.75, 0.0);
         // One observation at index 0 and one at index 2.
         tie.positive_spans = vec![span(0, 1), span(1, 1)];
         tie.positive_buckets = vec![1.0, 1.0];
-
-        // Rank 1 fills the bucket at index 0 exactly: its upper bound.
-        assert_eq!(
-            tie.quantile_with_info(0.5),
-            (1.0, None),
-            "the legacy walk answers with the upper bound of (0.5, 1]"
-        );
 
         let (value, info) = quantile_with_info(&tie, 0.5);
         assert_eq!(

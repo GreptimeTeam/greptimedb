@@ -13,8 +13,10 @@
 // limitations under the License.
 
 use axum::Json;
+use axum::http::HeaderValue;
 use axum::response::{IntoResponse, Response};
-use common_error::ext::ErrorExt;
+use common_error::GREPTIME_DB_HEADER_ERROR_RETRY_HINT;
+use common_error::ext::{ErrorExt, RetryHint};
 use common_error::from_err_code_msg_to_header;
 use common_error::status_code::StatusCode;
 use common_telemetry::{debug, error};
@@ -27,6 +29,12 @@ pub struct ErrorResponse {
     code: u32,
     error: String,
     execution_time_ms: u64,
+    #[serde(skip, default = "default_retry_hint")]
+    retry_hint: RetryHint,
+}
+
+fn default_retry_hint() -> RetryHint {
+    RetryHint::NonRetryable
 }
 
 impl ErrorResponse {
@@ -41,6 +49,7 @@ impl ErrorResponse {
             code: code as u32,
             error: error.output_msg(),
             execution_time_ms: 0,
+            retry_hint: error.retry_hint(),
         }
     }
 
@@ -54,6 +63,7 @@ impl ErrorResponse {
             code: code as u32,
             error: msg,
             execution_time_ms: 0,
+            retry_hint: RetryHint::NonRetryable,
         }
     }
 
@@ -62,16 +72,16 @@ impl ErrorResponse {
         self
     }
 
-    pub fn execution_time_ms(&self) -> u64 {
-        self.execution_time_ms
-    }
-
     pub fn code(&self) -> u32 {
         self.code
     }
 
     pub fn error(&self) -> &str {
         &self.error
+    }
+
+    pub(crate) fn retry_hint(&self) -> RetryHint {
+        self.retry_hint
     }
 
     pub(crate) fn into_message(self) -> String {
@@ -83,6 +93,7 @@ impl IntoResponse for ErrorResponse {
     fn into_response(self) -> Response {
         let code = self.code;
         let execution_time = self.execution_time_ms;
+        let retry_hint = self.retry_hint;
         let new_header = from_err_code_msg_to_header(
             code,
             &format!(
@@ -92,10 +103,58 @@ impl IntoResponse for ErrorResponse {
         );
         let mut resp = Json(self).into_response();
         resp.headers_mut().extend(new_header);
+        resp.headers_mut().insert(
+            GREPTIME_DB_HEADER_ERROR_RETRY_HINT,
+            HeaderValue::from_static(retry_hint.as_str()),
+        );
 
         let status = StatusCode::from_u32(code).unwrap_or(StatusCode::Unknown);
         let status_code = status_code_to_http_status(&status);
 
         (status_code, resp).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use common_error::ext::RetryHint;
+    use common_error::mock::MockError;
+    use common_error::status_code::StatusCode;
+
+    use super::*;
+
+    #[test]
+    fn test_retry_hint_is_exposed_in_response_header() {
+        for (hint, expected) in [
+            (RetryHint::Retryable, "retryable"),
+            (
+                RetryHint::RetryAfterRouteRefresh,
+                "retry_after_route_refresh",
+            ),
+            (RetryHint::NonRetryable, "non_retryable"),
+        ] {
+            let error = MockError::new(StatusCode::IllegalState).with_retry_hint(hint);
+            let response = ErrorResponse::from_error(error).into_response();
+            let got = response
+                .headers()
+                .get(GREPTIME_DB_HEADER_ERROR_RETRY_HINT)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert_eq!(expected, got);
+        }
+    }
+
+    #[test]
+    fn test_from_error_message_defaults_to_non_retryable() {
+        let response = ErrorResponse::from_error_message(StatusCode::Internal, "boom".to_string())
+            .into_response();
+        let hint = response
+            .headers()
+            .get(GREPTIME_DB_HEADER_ERROR_RETRY_HINT)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!("non_retryable", hint);
     }
 }

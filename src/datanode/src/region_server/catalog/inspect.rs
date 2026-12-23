@@ -415,11 +415,14 @@ mod tests {
             .edit_region(
                 region_id,
                 RegionEdit {
-                    files_to_add: vec![FileMeta {
-                        region_id,
-                        file_id: FileId::from_bytes(1u128.to_be_bytes()),
-                        ..Default::default()
-                    }],
+                    files_to_add: vec![
+                        FileMeta {
+                            region_id,
+                            file_id: FileId::from_bytes(1u128.to_be_bytes()),
+                            ..Default::default()
+                        }
+                        .into(),
+                    ],
                     files_to_remove: vec![],
                     timestamp_ms: None,
                     compaction_time_window: None,

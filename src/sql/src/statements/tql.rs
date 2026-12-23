@@ -15,7 +15,7 @@
 use std::fmt::Display;
 
 use serde::Serialize;
-use sqlparser::ast::AnalyzeFormat;
+use sqlparser::ast::{self, AnalyzeFormat};
 use sqlparser_derive::{Visit, VisitMut};
 
 #[derive(Debug, Clone, PartialEq, Eq, Visit, VisitMut, Serialize)]
@@ -44,9 +44,17 @@ fn format_tql(
     query: &str,
     alias: &Option<String>,
 ) -> std::fmt::Result {
-    write!(f, "({start}, {end}, '{step}'")?;
+    f.write_str("(")?;
+    for timestamp in [start, end] {
+        if timestamp.parse::<f64>().is_ok_and(f64::is_finite) {
+            write!(f, "{timestamp}, ")?;
+        } else {
+            write!(f, "'{}', ", ast::escape_quoted_string(timestamp, '\''))?;
+        }
+    }
+    write!(f, "'{step}'")?;
     if let Some(lookback) = lookback {
-        write!(f, ", {lookback}")?;
+        write!(f, ", '{lookback}'")?;
     }
     if let Some(alias) = alias {
         write!(f, ") {query} AS {alias}")
