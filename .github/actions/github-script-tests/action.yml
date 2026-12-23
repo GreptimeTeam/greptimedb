@@ -51,3 +51,6 @@ runs:
         python3 tests/perf/test_ci_runner_scripts.py
         python3 tests/perf/test_agent_observability_summary.py
         python3 tests/perf/test_tracesbench_summary.py
+    - name: Run DataFusion pin check tests
+      shell: bash
+      run: python3 scripts/check-datafusion-pin-test.py
