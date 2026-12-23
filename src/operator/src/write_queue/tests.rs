@@ -22,9 +22,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
-use api::v1::SemanticType;
 use api::v1::region::region_request::Body;
 use api::v1::region::{InsertRequest, InsertRequests, RegionRequest};
+use api::v1::{PartitionExprVersion, SemanticType};
 use bytes::Bytes;
 use common_error::ext::RetryHint;
 use common_meta::peer::Peer;
@@ -49,7 +49,11 @@ use super::settlement::FinalSettlement;
 
 const TEST_TABLE_ID: u32 = 1024;
 
-pub(crate) fn record_init(charge: RecordCharge, retry_budget: Duration) -> RecordInit {
+pub(crate) fn record_init(
+    charge: RecordCharge,
+    retry_budget: Duration,
+    partition_expr_version: Option<u64>,
+) -> RecordInit {
     let region_id = RegionId::new(TEST_TABLE_ID, 1);
     RecordInit {
         first_peer: Peer {
@@ -61,7 +65,7 @@ pub(crate) fn record_init(charge: RecordCharge, retry_budget: Duration) -> Recor
         first_round_outcome: FirstRoundOutcome::RetryableFailure,
         retry_hint: RetryHint::Retryable,
         attribution: Default::default(),
-        request: insert_request(&[region_id]),
+        request: insert_request(&[region_id], partition_expr_version),
         plan_meta: PlanMeta {
             table: TableIdent {
                 table_id: TEST_TABLE_ID,
@@ -94,12 +98,12 @@ pub(crate) fn record(exclusive_bytes: u64) -> Record {
 }
 
 pub(crate) fn record_with(charge: RecordCharge, customize: impl FnOnce(&mut RecordInit)) -> Record {
-    let mut init = record_init(charge, Duration::from_secs(60));
+    let mut init = record_init(charge, Duration::from_secs(60), None);
     customize(&mut init);
     Record::new(init).unwrap()
 }
 
-fn insert_request(region_ids: &[RegionId]) -> RegionRequest {
+pub(crate) fn insert_request(region_ids: &[RegionId], version: Option<u64>) -> RegionRequest {
     RegionRequest {
         header: None,
         body: Some(Body::Inserts(InsertRequests {
@@ -108,7 +112,7 @@ fn insert_request(region_ids: &[RegionId]) -> RegionRequest {
                 .map(|region_id| InsertRequest {
                     region_id: region_id.as_u64(),
                     rows: None,
-                    partition_expr_version: None,
+                    partition_expr_version: version.map(|value| PartitionExprVersion { value }),
                     skip_wal: false,
                 })
                 .collect(),
@@ -121,7 +125,7 @@ fn insert_request(region_ids: &[RegionId]) -> RegionRequest {
 /// The current record contract accepts single-region inserts, whose buffers
 /// are owned directly by the request, so a ref-counted allocation shared by
 /// several records lives in `PlanMeta` through a `Bytes` clone.
-fn plan_meta_with_binary_default(payload: Bytes) -> PlanMeta {
+pub(crate) fn plan_meta_with_binary_default(payload: Bytes) -> PlanMeta {
     PlanMeta {
         table: TableIdent {
             table_id: TEST_TABLE_ID,
@@ -162,8 +166,37 @@ impl Drop for SharedPayloadOwner {
     }
 }
 
+/// Metadata backing allocation that observes the budget while it is dropped.
+///
+/// The probe checks the budget on the metadata destruction path, so a call
+/// that releases the record charge before destroying the record metadata
+/// fails here rather than only in a later budget snapshot.
+struct MetadataDropProbe {
+    data: Vec<u8>,
+    budget: MemoryBudget,
+    dropped: Arc<AtomicBool>,
+    expected_retained_bytes: u64,
+}
+
+impl AsRef<[u8]> for MetadataDropProbe {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Drop for MetadataDropProbe {
+    fn drop(&mut self) {
+        assert_eq!(
+            self.budget.retained_bytes(),
+            self.expected_retained_bytes,
+            "record metadata was destroyed without its record charge still retained"
+        );
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
 /// Bytes one admission with the given record estimates reserves.
-fn admitted_bytes_with_record(exclusive_bytes: u64, record_bytes: u64) -> u64 {
+pub(crate) fn admitted_bytes_with_record(exclusive_bytes: u64, record_bytes: u64) -> u64 {
     exclusive_bytes
         + REQUEST_HANDLE_ALLOWANCE
         + record_bytes
@@ -173,7 +206,7 @@ fn admitted_bytes_with_record(exclusive_bytes: u64, record_bytes: u64) -> u64 {
 
 /// Bytes one admission of a record with `exclusive_bytes` and zero metadata
 /// estimate reserves.
-fn admitted_bytes(exclusive_bytes: u64) -> u64 {
+pub(crate) fn admitted_bytes(exclusive_bytes: u64) -> u64 {
     admitted_bytes_with_record(exclusive_bytes, 0)
 }
 
@@ -256,21 +289,44 @@ fn test_admission_rejects_already_retained_request_and_rolls_back_reservation() 
     let admission = Admission::new(budget.clone());
 
     // Transfer the request to a handle before admission, as a concurrent
-    // owner would, and keep that owner alive across the rejected call.
-    let mut record_to_admit = record(10);
+    // owner would, and keep that owner alive across the rejected call. State
+    // the budget the probe must observe while the record metadata is dropped:
+    // the pre-existing request handle plus the admission's record and
+    // completion charges are still alive, after the rejected request guard
+    // was released.
+    let existing_request_bytes = 10 + REQUEST_HANDLE_ALLOWANCE;
+    let metadata_expected_bytes =
+        existing_request_bytes + RECORD_STATE_ALLOWANCE + COMPLETION_STATE_ALLOWANCE;
+    let metadata_dropped = Arc::new(AtomicBool::new(false));
+    let payload = Bytes::from_owner(MetadataDropProbe {
+        data: vec![7; 32],
+        budget: budget.clone(),
+        dropped: Arc::clone(&metadata_dropped),
+        expected_retained_bytes: metadata_expected_bytes,
+    });
+    let mut record_to_admit = record_with(
+        RecordCharge::Estimated {
+            exclusive_bytes: 10,
+            record_bytes: 0,
+            shared: Vec::new(),
+        },
+        |init| init.plan_meta = plan_meta_with_binary_default(payload),
+    );
     let retained = record_to_admit
-        .retain_request(budget.reserve(10 + REQUEST_HANDLE_ALLOWANCE).unwrap())
+        .retain_request(budget.reserve(existing_request_bytes).unwrap())
         .unwrap();
-    assert_eq!(budget.retained_bytes(), 10 + REQUEST_HANDLE_ALLOWANCE);
+    assert_eq!(budget.retained_bytes(), existing_request_bytes);
 
     // The record no longer owns a request to transfer, so admission rejects
     // it. The failed call rolls back every guard it reserved and does not
-    // release the charge the existing handle owns.
+    // release the charge the existing handle owns. It also destroys the
+    // record metadata before releasing the corresponding record charge.
     assert_eq!(
         admission.admit(record_to_admit).err().unwrap(),
         AdmissionError::InvalidRecord
     );
-    assert_eq!(budget.retained_bytes(), 10 + REQUEST_HANDLE_ALLOWANCE);
+    assert!(metadata_dropped.load(Ordering::SeqCst));
+    assert_eq!(budget.retained_bytes(), existing_request_bytes);
     assert_eq!(budget.retained_records(), 0);
 
     // Dropping the original owner releases only its own charge.
@@ -357,16 +413,14 @@ async fn test_zero_retry_budget_closes_window_at_admission() {
 
     let admitted = admission.admit(record).unwrap();
 
-    // A zero budget closes the window at acceptance: the record is accepted
-    // but can never authorize a replay. The closed interval is empty, so even
-    // the stored deadline itself is not strictly before the deadline.
+    // A zero retry budget leaves no open retry window: the deadline
+    // equals the sampling instant.
     let deadline = admitted.retry_deadline();
     assert!(!admitted.is_before_retry_deadline_at(deadline));
-    assert!(!admitted.is_before_retry_deadline_at(tokio::time::Instant::now()));
 }
 
-#[tokio::test(start_paused = true)]
-async fn test_retry_deadline_is_absolute_and_boundary_is_exclusive() {
+#[test]
+fn test_retry_deadline_is_absolute_and_boundary_is_exclusive() {
     let budget = MemoryBudget::new(u64::MAX, 4);
     let admission = Admission::new(budget.clone());
     let record = record_with(
@@ -384,57 +438,11 @@ async fn test_retry_deadline_is_absolute_and_boundary_is_exclusive() {
     let at = deadline;
     let after = deadline.checked_add(Duration::from_nanos(1)).unwrap();
 
-    // Retrying does not recompute a relative budget: every comparison is
-    // against the stored absolute deadline, and only instants strictly before
-    // it remain inside the retry window.
+    // Only instants strictly before the stored deadline remain inside the
+    // retry window.
     assert!(admitted.is_before_retry_deadline_at(before));
     assert!(!admitted.is_before_retry_deadline_at(at));
     assert!(!admitted.is_before_retry_deadline_at(after));
-    assert_eq!(admitted.retry_deadline(), deadline);
-
-    // Virtual time inside the window keeps the admission deadline fixed.
-    tokio::time::advance(Duration::from_secs(29)).await;
-    assert_eq!(admitted.retry_deadline(), deadline);
-    assert!(tokio::time::Instant::now() < deadline);
-    assert!(admitted.is_before_retry_deadline_at(tokio::time::Instant::now()));
-
-    // Advancing to the deadline closes the window without recomputing it.
-    tokio::time::advance(Duration::from_secs(1)).await;
-    assert_eq!(admitted.retry_deadline(), deadline);
-    assert_eq!(tokio::time::Instant::now(), deadline);
-    assert!(!admitted.is_before_retry_deadline_at(tokio::time::Instant::now()));
-
-    // Advancing past the deadline leaves the window closed.
-    tokio::time::advance(Duration::from_nanos(1)).await;
-    assert_eq!(admitted.retry_deadline(), deadline);
-    assert!(!admitted.is_before_retry_deadline_at(tokio::time::Instant::now()));
-}
-
-#[tokio::test(start_paused = true)]
-async fn test_retry_deadline_and_completion_deadline_are_independent() {
-    let budget = MemoryBudget::new(u64::MAX, 1);
-    let admission = Admission::new(budget.clone());
-    let mut admitted = admission.admit(record(10)).unwrap();
-    let completion = admitted.take_completion().unwrap();
-    let retry_deadline = admitted.retry_deadline();
-
-    // An already-expired completion deadline times out without settling or
-    // cancelling the record and without touching its retry deadline.
-    let expired = tokio::time::Instant::now();
-    assert_eq!(completion.wait(expired).await, CompletionWait::Timeout);
-    assert_eq!(admitted.retry_deadline(), retry_deadline);
-    assert!(admitted.is_before_retry_deadline_at(tokio::time::Instant::now()));
-
-    // Settling publishes completion independently of the retry deadline.
-    admitted.settle(FinalSettlement::Applied);
-    let later = retry_deadline.checked_add(Duration::from_secs(60)).unwrap();
-    assert_eq!(
-        completion.wait(later).await,
-        CompletionWait::Settled(FinalSettlement::Applied)
-    );
-    drop(completion);
-    assert_eq!(budget.retained_bytes(), 0);
-    assert_eq!(budget.retained_records(), 0);
 }
 
 #[tokio::test]

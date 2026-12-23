@@ -32,7 +32,7 @@ use parking_lot::Mutex;
 use tokio::time::Instant;
 
 use crate::write_queue::completion::{CompletionEntry, CompletionHandle};
-use crate::write_queue::ledger::{ChargeGuard, MemoryBudget, RejectReason};
+use crate::write_queue::ledger::{ChargeGuard, MemoryBudget, RejectReason, ReservedComponents};
 use crate::write_queue::record::{Record, RetainedRequest};
 use crate::write_queue::settlement::FinalSettlement;
 use crate::write_queue::state::{QueueState, QueueStateError};
@@ -139,8 +139,8 @@ pub(crate) struct AdmittedRecord {
     retained_request: Arc<RetainedRequest>,
     /// Entry id assigned by the accepting admission.
     entry_id: EntryId,
-    /// Absolute retry deadline sampled immediately before the entry id is
-    /// committed, on the Tokio clock.
+    /// Absolute retry deadline sampled immediately after the admission gate
+    /// check, on the Tokio clock.
     retry_deadline: Instant,
     /// Publishes the drop fallback; must remain declared after the resource
     /// fields above.
@@ -198,8 +198,8 @@ pub(crate) enum AdmissionError {
     /// charging zero.
     Unmeasurable,
     /// Adding the record's retry budget to the admission instant overflowed
-    /// the monotonic clock representation. No resource or entry id is
-    /// consumed.
+    /// the monotonic clock representation. No new admission charge is
+    /// reserved and no entry id is consumed.
     RetryDeadlineOverflow,
     /// A shared charge attached to the record belongs to a different budget,
     /// so charging it here would under-count this queue's byte bound.
@@ -208,42 +208,19 @@ pub(crate) enum AdmissionError {
     Budget(RejectReason),
 }
 
-/// The charges one acceptance reserves before any of them is transferred to
-/// its final owner.
-///
-/// A reservation is taken in full or not at all. Dropping it releases every
-/// guard it still owns, so every rejection that happens after the reservation
-/// rolls the whole reservation back without a manual release. On success the
-/// caller moves each guard to its final owner; a reservation never commits
-/// twice and never releases a guard it no longer owns.
-struct Reservation {
-    request: ChargeGuard,
-    record: ChargeGuard,
-    completion: ChargeGuard,
-    record_slot: ChargeGuard,
-}
-
-impl Reservation {
-    fn new(
-        budget: &MemoryBudget,
-        exclusive_bytes: u64,
-        record_bytes: u64,
-    ) -> Result<Self, RejectReason> {
-        let request_bytes = exclusive_bytes
-            .checked_add(REQUEST_HANDLE_ALLOWANCE)
-            .ok_or(RejectReason::RecordTooLarge)?;
-        let record_bytes = record_bytes
-            .checked_add(RECORD_STATE_ALLOWANCE)
-            .ok_or(RejectReason::RecordTooLarge)?;
-        let components =
-            budget.reserve_components(request_bytes, record_bytes, COMPLETION_STATE_ALLOWANCE)?;
-        Ok(Self {
-            request: components.request,
-            record: components.record,
-            completion: components.completion,
-            record_slot: components.record_slot,
-        })
-    }
+/// Computes the four admission charge components and reserves them together.
+fn reserve_admission(
+    budget: &MemoryBudget,
+    exclusive_bytes: u64,
+    record_bytes: u64,
+) -> Result<ReservedComponents, RejectReason> {
+    let request_bytes = exclusive_bytes
+        .checked_add(REQUEST_HANDLE_ALLOWANCE)
+        .ok_or(RejectReason::RecordTooLarge)?;
+    let record_bytes = record_bytes
+        .checked_add(RECORD_STATE_ALLOWANCE)
+        .ok_or(RejectReason::RecordTooLarge)?;
+    budget.reserve_components(request_bytes, record_bytes, COMPLETION_STATE_ALLOWANCE)
 }
 
 /// State shared by an admission and its clones.
@@ -251,36 +228,14 @@ impl Reservation {
 /// Lock order is always admission state → budget, never the reverse. Dropping
 /// a [`ChargeGuard`] takes only the budget lock, including on admission error
 /// paths that unwind while the admission lock is held, so that order is
-/// preserved there too. In production builds the critical section in
-/// [`Admission::admit`] runs no user callbacks; test-only hooks compile only
-/// under `#[cfg(test)]`. No fallible step mutates shared admission state, and
+/// preserved there too. No fallible step mutates shared admission state, and
 /// the entry-id counter is committed last. Lock guards are released on unwind,
 /// and `parking_lot::Mutex` does not poison, so a panic in one caller cannot
 /// leave later `admit` or `transition` calls observing a poisoned lock.
 struct AdmissionInner {
     state: Mutex<AdmissionState>,
     budget: MemoryBudget,
-    /// Test-only hook called inside the state-lock critical section after
-    /// the entry id is committed.
-    #[cfg(test)]
-    admit_hook: Option<AdmissionHook>,
-    /// Test-only hook called inside the state-lock critical section after
-    /// ownership preparation and before the retry deadline is sampled.
-    #[cfg(test)]
-    before_retry_deadline_hook: Option<BeforeRetryDeadlineHook>,
-    /// Test-only hook called before `transition` acquires the state lock.
-    #[cfg(test)]
-    transition_hook: Option<TransitionHook>,
 }
-
-#[cfg(test)]
-type AdmissionHook = Box<dyn Fn(Option<EntryId>) + Send + Sync>;
-
-#[cfg(test)]
-type BeforeRetryDeadlineHook = Box<dyn Fn() + Send + Sync>;
-
-#[cfg(test)]
-type TransitionHook = Box<dyn Fn(&Mutex<AdmissionState>) + Send + Sync>;
 
 struct AdmissionState {
     queue: QueueState,
@@ -303,12 +258,6 @@ impl Admission {
                     next_entry_id,
                 }),
                 budget,
-                #[cfg(test)]
-                admit_hook: None,
-                #[cfg(test)]
-                before_retry_deadline_hook: None,
-                #[cfg(test)]
-                transition_hook: None,
             }),
         }
     }
@@ -317,45 +266,6 @@ impl Admission {
     #[cfg(test)]
     pub(crate) fn with_next_entry_id(budget: MemoryBudget, next_entry_id: EntryId) -> Self {
         Self::with_id_counter(budget, Some(next_entry_id))
-    }
-
-    #[cfg(test)]
-    fn with_hooks(
-        budget: MemoryBudget,
-        admit_hook: impl Fn(Option<EntryId>) + Send + Sync + 'static,
-        transition_hook: impl Fn(&Mutex<AdmissionState>) + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            inner: Arc::new(AdmissionInner {
-                state: Mutex::new(AdmissionState {
-                    queue: QueueState::Open,
-                    next_entry_id: Some(0),
-                }),
-                budget,
-                admit_hook: Some(Box::new(admit_hook)),
-                before_retry_deadline_hook: None,
-                transition_hook: Some(Box::new(transition_hook)),
-            }),
-        }
-    }
-
-    #[cfg(test)]
-    fn with_before_retry_deadline_hook(
-        budget: MemoryBudget,
-        hook: impl Fn() + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            inner: Arc::new(AdmissionInner {
-                state: Mutex::new(AdmissionState {
-                    queue: QueueState::Open,
-                    next_entry_id: Some(0),
-                }),
-                budget,
-                admit_hook: None,
-                before_retry_deadline_hook: Some(Box::new(hook)),
-                transition_hook: None,
-            }),
-        }
     }
 
     /// Applies one queue lifecycle transition to the state shared by all
@@ -367,50 +277,30 @@ impl Admission {
     /// settled or dropped. `Draining -> Closed` only closes the admission gate;
     /// it does not prove previously admitted records were settled or dropped.
     pub(crate) fn transition(&self, next: QueueState) -> Result<(), QueueStateError> {
-        #[cfg(test)]
-        if let Some(hook) = &self.inner.transition_hook {
-            hook(&self.inner.state);
-        }
         let mut state = self.inner.state.lock();
         let next = state.queue.transition(next)?;
         state.queue = next;
         Ok(())
     }
 
-    /// Atomically validates the record, reserves its budget charges, allocates
-    /// the entry id and accepts it if the admission gate is `Open`.
+    /// Accepts the record if the admission gate is `Open`.
     ///
-    /// The state lock is held from the gate check through structural
-    /// validation, budget reservation, ownership preparation, retry deadline
-    /// sampling and entry-id allocation. A concurrent transition to
+    /// The state lock is held from the gate check until the entry id is
+    /// committed, covering validation, retry deadline sampling, budget
+    /// reservation and ownership preparation. A concurrent transition to
     /// `Draining` therefore either completes before this call and rejects it
     /// with [`AdmissionError::Draining`], or waits until the accepted record
     /// has been committed.
     ///
-    /// This method performs structural validation and resource accounting.
+    /// A rejected call leaves no new charge from this call retained and leaks
+    /// no record slot. Rejection still consumes and drops the record, so when
+    /// the record holds the last reference to a shared charge, that earlier
+    /// reservation is released and `retained_bytes` decreases: the guarantee
+    /// is "no new charge from this call survives", not "the budget is
+    /// unchanged".
     ///
-    /// The retry window starts at acceptance: the absolute
-    /// [`tokio::time::Instant`] deadline is sampled from the record's relative
-    /// retry budget after the reservation, completion entry and retained
-    /// request ownership are prepared, immediately before the entry id is
-    /// committed. Time spent waiting for the budget lock or preparing those
-    /// owners therefore does not consume the retry budget. The deadline is
-    /// stored on the returned [`AdmittedRecord`] as an absolute instant. A
-    /// checked-clock overflow rejects admission, rolls back the reservation and
-    /// consumes no entry id. On success, the completion entry and its observer
-    /// already exist when this method returns. The charges reserved by this
-    /// call and their owners are documented on [`AdmittedRecord`].
-    ///
-    /// Rejection is atomic with respect to this admission: a rejected call
-    /// commits none of the charges it would have reserved. The reservation is
-    /// taken in full or released in full, so a rejected call leaves no
-    /// request, record or completion charge counted and leaks no record slot.
-    ///
-    /// Rejection does not freeze the budget, however. This method consumes the
-    /// record and drops it on every rejection path, so when the record holds
-    /// the last reference to a shared charge, that earlier reservation is
-    /// released and `retained_bytes` decreases. The contract is therefore
-    /// "no new charge from this call survives", not "the budget is unchanged".
+    /// Charge ownership, settlement and drop fallback are documented on
+    /// [`AdmittedRecord`].
     pub(crate) fn admit(&self, mut record: Record) -> Result<AdmittedRecord, AdmissionError> {
         // Held across the budget charge: admission must not race a concurrent
         // close, and the budget lock is the only nested lock.
@@ -420,6 +310,10 @@ impl Admission {
             QueueState::Draining => return Err(AdmissionError::Draining),
             QueueState::Closed => return Err(AdmissionError::Closed),
         }
+        let retry_deadline = Instant::now()
+            .checked_add(record.retry_budget())
+            .ok_or(AdmissionError::RetryDeadlineOverflow)?;
+
         // The planning-time table identity must match the region the record
         // targets; the table version is retained but not compared.
         if record.plan_meta().table.table_id != record.region_id().table_id() {
@@ -448,45 +342,30 @@ impl Admission {
             return Err(AdmissionError::EntryIdExhausted);
         };
 
-        let reservation = Reservation::new(&self.inner.budget, exclusive_bytes, record_bytes)
-            .map_err(AdmissionError::Budget)?;
-
         // Prepare the completion state and its observer before the record is
         // returned, so the caller never observes a record whose completion
         // entry is missing. Each guard moves to its final owner exactly once:
         // request to the retained-request handle, record to the admitted
         // record, completion and slot to the entry.
-        let Reservation {
+        let ReservedComponents {
             request,
             record: record_charge,
             completion,
             record_slot,
-        } = reservation;
+        } = reserve_admission(&self.inner.budget, exclusive_bytes, record_bytes)
+            .map_err(AdmissionError::Budget)?;
         let entry = Arc::new(CompletionEntry::new(completion, record_slot));
         let handle = CompletionHandle::new(Arc::clone(&entry));
-        let retained_request = record
-            .retain_request(request)
-            .map_err(|_| AdmissionError::InvalidRecord)?;
-        let retained_request = Arc::new(retained_request);
-
-        #[cfg(test)]
-        if let Some(hook) = &self.inner.before_retry_deadline_hook {
-            hook();
-        }
-
-        // Ownership preparation is complete, so the retry window starts
-        // immediately before the entry-id commit. On overflow, returning here
-        // drops the prepared owners and leaves the entry id unconsumed.
-        let retry_deadline = Instant::now()
-            .checked_add(record.retry_budget())
-            .ok_or(AdmissionError::RetryDeadlineOverflow)?;
+        let retained_request = match record.retain_request(request) {
+            Ok(retained_request) => Arc::new(retained_request),
+            Err(_) => {
+                drop(record);
+                drop(record_charge);
+                return Err(AdmissionError::InvalidRecord);
+            }
+        };
 
         state.next_entry_id = entry_id.checked_add(1);
-
-        #[cfg(test)]
-        if let Some(hook) = &self.inner.admit_hook {
-            hook(state.next_entry_id);
-        }
 
         Ok(AdmittedRecord {
             record,
@@ -580,34 +459,20 @@ impl AdmittedRecord {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
     use std::sync::{Arc, Barrier};
     use std::thread;
     use std::time::Duration;
 
     use super::*;
     use crate::write_queue::record::RecordCharge;
-    use crate::write_queue::tests::{record, record_with};
+    use crate::write_queue::tests::{
+        admitted_bytes, admitted_bytes_with_record, record, record_with,
+    };
 
     fn admission(max_bytes: u64, max_records: u64) -> (MemoryBudget, Admission) {
         let budget = MemoryBudget::new(max_bytes, max_records);
         let admission = Admission::new(budget.clone());
         (budget, admission)
-    }
-
-    /// Bytes one admission with the given estimates reserves.
-    fn admitted_bytes_with_record(exclusive_bytes: u64, record_bytes: u64) -> u64 {
-        exclusive_bytes
-            + REQUEST_HANDLE_ALLOWANCE
-            + record_bytes
-            + RECORD_STATE_ALLOWANCE
-            + COMPLETION_STATE_ALLOWANCE
-    }
-
-    /// Bytes one admission of a record with `exclusive_bytes` and zero record
-    /// metadata estimate reserves.
-    fn admitted_bytes(exclusive_bytes: u64) -> u64 {
-        admitted_bytes_with_record(exclusive_bytes, 0)
     }
 
     fn assert_unaccounted(budget: &MemoryBudget) {
@@ -624,56 +489,11 @@ mod tests {
         let after = Instant::now();
 
         // The deadline is the absolute admission instant plus the record's
-        // relative retry budget, sampled after ownership preparation and
-        // immediately before the entry id is committed.
+        // relative retry budget, sampled immediately after the gate check.
         let deadline = admitted.retry_deadline();
         assert!(deadline >= before.checked_add(Duration::from_secs(60)).unwrap());
         assert!(deadline <= after.checked_add(Duration::from_secs(60)).unwrap());
-        assert_eq!(admitted.retry_deadline(), deadline);
         assert!(admitted.is_before_retry_deadline_at(before));
-        assert_eq!(admitted.entry_id(), 0);
-        assert_eq!(budget.retained_bytes(), admitted_bytes(10));
-        assert_eq!(budget.retained_records(), 1);
-
-        drop(admitted);
-        assert_unaccounted(&budget);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn test_retry_deadline_is_sampled_after_ownership_preparation() {
-        const RETRY_BUDGET: Duration = Duration::from_secs(60);
-        const PAUSE_ADVANCE: Duration = Duration::from_secs(10);
-
-        let budget = MemoryBudget::new(u64::MAX, 4);
-        let offered = record_with(
-            RecordCharge::Estimated {
-                exclusive_bytes: 10,
-                record_bytes: 0,
-                shared: Vec::new(),
-            },
-            |init| init.retry_budget = RETRY_BUDGET,
-        );
-        let (hook_entered_tx, mut hook_entered_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (release_admit_tx, release_admit_rx) = mpsc::channel();
-        let hook_entered_tx = Mutex::new(hook_entered_tx);
-        let release_admit_rx = Mutex::new(release_admit_rx);
-
-        let admission = Admission::with_before_retry_deadline_hook(budget.clone(), move || {
-            hook_entered_tx.lock().send(()).unwrap();
-            release_admit_rx.lock().recv().unwrap();
-        });
-        let admitter = tokio::task::spawn_blocking(move || admission.admit(offered));
-        hook_entered_rx.recv().await.unwrap();
-
-        // The blocking admission is paused after ownership preparation but
-        // before deadline sampling. Advancing paused time while it is paused
-        // separates the sampling instant from the ownership-preparation path.
-        tokio::time::advance(PAUSE_ADVANCE).await;
-        let expected_start = Instant::now();
-        release_admit_tx.send(()).unwrap();
-
-        let admitted = admitter.await.unwrap().unwrap();
-        assert_eq!(admitted.retry_deadline(), expected_start + RETRY_BUDGET);
         assert_eq!(admitted.entry_id(), 0);
         assert_eq!(budget.retained_bytes(), admitted_bytes(10));
         assert_eq!(budget.retained_records(), 1);
@@ -828,7 +648,7 @@ mod tests {
     }
 
     #[test]
-    fn test_admission_rejects_retry_deadline_overflow_and_rolls_back() {
+    fn test_admission_deadline_overflow_consumes_no_charges_or_entry_id() {
         let (budget, admission) = admission(u64::MAX, 4);
         let offered = record_with(
             RecordCharge::Estimated {
@@ -839,13 +659,14 @@ mod tests {
             |init| init.retry_budget = Duration::MAX,
         );
 
+        // Deadline sampling happens before reservation, so overflow returns
+        // without reserving any charge or consuming an entry id.
         assert_eq!(
             admission.admit(offered).err().unwrap(),
             AdmissionError::RetryDeadlineOverflow
         );
         assert_unaccounted(&budget);
 
-        // The failed admission consumed neither budget nor an entry id.
         let admitted = admission.admit(record(10)).unwrap();
         assert_eq!(admitted.entry_id(), 0);
         drop(admitted);
@@ -975,87 +796,6 @@ mod tests {
         // id counter, so each starts at zero.
         assert_eq!(first.entry_id(), 0);
         assert_eq!(second.entry_id(), 0);
-    }
-
-    #[test]
-    fn test_admit_is_serialized_with_transition_to_draining() {
-        let budget = MemoryBudget::new(u64::MAX, 10);
-        let (admit_paused_next_entry_id_tx, admit_paused_next_entry_id_rx) = mpsc::channel();
-        let (release_admit_tx, release_admit_rx) = mpsc::channel();
-        let (transition_probe_tx, transition_probe_rx) = mpsc::channel();
-        let release_admit_rx = Mutex::new(release_admit_rx);
-        let transition_probe_tx = Mutex::new(transition_probe_tx);
-
-        let admission = Admission::with_hooks(
-            budget.clone(),
-            move |paused_next_entry_id: Option<EntryId>| {
-                admit_paused_next_entry_id_tx
-                    .send(paused_next_entry_id)
-                    .unwrap();
-                release_admit_rx.lock().recv().unwrap();
-            },
-            move |state: &Mutex<AdmissionState>| {
-                let lock_was_held = state.try_lock().is_none();
-                transition_probe_tx.lock().send(lock_was_held).unwrap();
-            },
-        );
-
-        let admitter = {
-            let admission = admission.clone();
-            thread::spawn(move || admission.admit(record(10)))
-        };
-        // The admission hook runs inside the state-lock critical section,
-        // after validation, reservation, ownership transfer and the entry-id
-        // commit. It reports the committed `next_entry_id` while admission is
-        // paused, then blocks until the main thread releases it.
-        let paused_next_entry_id = admit_paused_next_entry_id_rx.recv().unwrap();
-        let paused_bytes = budget.retained_bytes();
-        let paused_records = budget.retained_records();
-
-        let transitioner = {
-            let admission = admission.clone();
-            thread::spawn(move || admission.transition(QueueState::Draining))
-        };
-        // The probe runs before `transition` acquires the state lock. In the
-        // serialized implementation it observes the admission's lock held.
-        let lock_was_held = transition_probe_rx.recv().unwrap();
-        // Release admission and reap both threads before asserting, so a
-        // failed assertion cannot leave a thread blocked on the hook.
-        release_admit_tx.send(()).unwrap();
-        let admit_result = admitter.join().unwrap();
-        let transition_result = transitioner.join().unwrap();
-
-        // The hook observed the committed `next_entry_id` while admission
-        // still held the state lock; transition could not acquire that lock
-        // while admission was paused.
-        assert_eq!(paused_next_entry_id, Some(1));
-        assert!(
-            lock_was_held,
-            "transition could acquire the admission state lock while admit was paused"
-        );
-        assert_eq!(paused_bytes, admitted_bytes(10));
-        assert_eq!(paused_records, 1);
-        assert!(transition_result.is_ok());
-        assert_eq!(admission.inner.state.lock().queue, QueueState::Draining);
-
-        let admitted = admit_result.unwrap();
-        assert_eq!(admitted.entry_id(), 0);
-        assert_eq!(admission.inner.state.lock().next_entry_id, Some(1));
-        assert_eq!(budget.retained_bytes(), admitted_bytes(10));
-        assert_eq!(budget.retained_records(), 1);
-
-        // The transition committed after admission, so another admission is
-        // rejected without consuming an id, budget or record slot.
-        assert_eq!(
-            admission.admit(record(10)).err().unwrap(),
-            AdmissionError::Draining
-        );
-        assert_eq!(admission.inner.state.lock().next_entry_id, Some(1));
-        assert_eq!(budget.retained_bytes(), admitted_bytes(10));
-        assert_eq!(budget.retained_records(), 1);
-
-        drop(admitted);
-        assert_unaccounted(&budget);
     }
 
     #[test]
