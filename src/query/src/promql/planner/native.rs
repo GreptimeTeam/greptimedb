@@ -1644,63 +1644,47 @@ impl PromPlanner {
             .find(|(scan, ..)| !is_typed_empty_input(scan))
             .or_else(|| prepared.first())
             .map(|(_, _, _, time, ..)| time.clone());
-        let inputs_aligned = compiled.inputs.len() == prepared.len()
-            && compiled
-                .inputs
-                .iter()
-                .enumerate()
-                .all(|(index, compiled_input)| {
-                    compiled_input.source_index == index
-                        && matches!(
-                            &compiled_input.origin,
-                            CompiledInputOrigin::Selector { binding_index, .. }
-                                if *binding_index == index
-                        )
-                });
-        if !inputs_aligned {
-            let mut used_prepared = Vec::with_capacity(compiled.inputs.len());
-            for (index, compiled_input) in compiled.inputs.iter().enumerate() {
-                if compiled_input.source_index != index {
-                    return Ok(declined("compiled_sources_out_of_order"));
+        let mut used_prepared = Vec::with_capacity(compiled.inputs.len());
+        for (index, compiled_input) in compiled.inputs.iter().enumerate() {
+            if compiled_input.source_index != index {
+                return Ok(declined("compiled_sources_out_of_order"));
+            }
+            match &compiled_input.origin {
+                CompiledInputOrigin::Selector { binding_index, .. } => {
+                    let Some(entry) = prepared.get(*binding_index) else {
+                        return Err(DataFusionError::Internal(
+                            "the compiled tree reads a selector the planner did not prepare".into(),
+                        ))
+                        .context(DataFusionPlanningSnafu);
+                    };
+                    used_prepared.push(entry.clone());
                 }
-                match &compiled_input.origin {
-                    CompiledInputOrigin::Selector { binding_index, .. } => {
-                        let Some(entry) = prepared.get(*binding_index) else {
-                            return Err(DataFusionError::Internal(
-                                "the compiled tree reads a selector the planner did not prepare"
-                                    .into(),
-                            ))
-                            .context(DataFusionPlanningSnafu);
-                        };
-                        used_prepared.push(entry.clone());
-                    }
-                    CompiledInputOrigin::TypedEmpty {
-                        layout_binding,
-                        tags,
-                        ..
-                    } => {
-                        let (metric, time) = (*layout_binding)
-                            .and_then(|binding| prepared.get(binding))
-                            .map(|(_, _, metric, time, ..)| (metric.clone(), time.clone()))
-                            .unwrap_or_else(|| (None, DEFAULT_TIME_INDEX_COLUMN.to_string()));
-                        let Some(tags) = tags else {
-                            return Ok(declined("typed_empty_has_no_output_tags"));
-                        };
-                        let schema = Arc::clone(&compiled_input.schema);
-                        used_prepared.push((
-                            typed_empty_frame(&schema)?,
-                            schema,
-                            metric,
-                            time,
-                            tags.clone(),
-                            false,
-                            false,
-                        ));
-                    }
+                CompiledInputOrigin::TypedEmpty {
+                    layout_binding,
+                    tags,
+                    ..
+                } => {
+                    let (metric, time) = (*layout_binding)
+                        .and_then(|binding| prepared.get(binding))
+                        .map(|(_, _, metric, time, ..)| (metric.clone(), time.clone()))
+                        .unwrap_or_else(|| (None, DEFAULT_TIME_INDEX_COLUMN.to_string()));
+                    let Some(tags) = tags else {
+                        return Ok(declined("typed_empty_has_no_output_tags"));
+                    };
+                    let schema = Arc::clone(&compiled_input.schema);
+                    used_prepared.push((
+                        typed_empty_frame(&schema)?,
+                        schema,
+                        metric,
+                        time,
+                        tags.clone(),
+                        false,
+                        false,
+                    ));
                 }
             }
-            prepared = used_prepared;
         }
+        prepared = used_prepared;
         // Scans over more than one table (or more than one metric logical table id) are read
         // through their own sources and the node runs above the regions. Empty inputs read no
         // table.
