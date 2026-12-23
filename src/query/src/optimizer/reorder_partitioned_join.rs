@@ -28,7 +28,7 @@ use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion_common::Result;
 use datafusion_common::tree_node::{Transformed, TransformedResult, TreeNode};
 
-use crate::dist_plan::{JoinScanBoundsOptions, MergeScanExec};
+use crate::dist_plan::{JoinScanBoundsOptions, MergeScanExec, MergeSortExec};
 
 /// Builds a partitioned hash join on the smaller of two comparable scan bounds.
 /// DataFusion and the PromQL rule have already decided the partition mode.
@@ -149,8 +149,11 @@ fn row_bound(mut plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
             || plan.is::<SortExec>()
             || plan.is::<CoalescePartitionsExec>()
             || plan.is::<CoalesceBatchesExec>()
+            || plan.is::<MergeSortExec>()
         {
-            // Local limits and partition-preserving TopK apply fetch independently.
+            // Local limits and partition-preserving TopK apply fetch independently;
+            // single-partition merges (CoalescePartitionsExec, MergeSortExec) have
+            // partition_count() == 1 so their fetch is a global cap.
             if let Some(fetch) = plan.fetch()
                 && let Some(total) = fetch.checked_mul(plan.output_partitioning().partition_count())
             {
@@ -167,13 +170,14 @@ fn row_bound(mut plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
 mod tests {
     use std::collections::HashMap;
 
-    use arrow_schema::{DataType, Field, Schema, TimeUnit};
+    use arrow_schema::{DataType, Field, Schema, SortOptions, TimeUnit};
     use datafusion::datasource::DefaultTableSource;
     use datafusion::datasource::empty::EmptyTable;
     use datafusion::execution::SessionStateBuilder;
     use datafusion::physical_plan::joins::JoinOn;
     use datafusion_common::{JoinType, NullEquality};
     use datafusion_expr::LogicalPlanBuilder;
+    use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr};
     use datatypes::schema::VERSION_KEY;
     use session::context::QueryContext;
     use store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME;
@@ -486,5 +490,98 @@ mod tests {
                 "expected join to swap for projection={projection:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_join_selection_handles_merge_sort_exec_bounds() {
+        let ordering = LexOrdering::new(vec![PhysicalSortExpr {
+            expr: Arc::new(Column::new("ts", 1)),
+            options: SortOptions::default(),
+        }])
+        .unwrap();
+
+        let bounded = scan(Some(500_000), true);
+        let unbounded_merge: Arc<dyn ExecutionPlan> =
+            Arc::new(MergeSortExec::new(ordering.clone(), bounded.clone(), None));
+        let capped_merge: Arc<dyn ExecutionPlan> = Arc::new(MergeSortExec::new(
+            ordering.clone(),
+            bounded.clone(),
+            Some(100_000),
+        ));
+        let loose_merge: Arc<dyn ExecutionPlan> = Arc::new(MergeSortExec::new(
+            ordering.clone(),
+            bounded,
+            Some(1_000_000),
+        ));
+        let missing_merge: Arc<dyn ExecutionPlan> = Arc::new(MergeSortExec::new(
+            ordering.clone(),
+            scan(None, true),
+            Some(100_000),
+        ));
+
+        // MergeSortExec merges all input partitions into a single sorted stream, so
+        // fetch is a global cap rather than multiplied by the child's 4 partitions.
+        assert_eq!(row_bound(&unbounded_merge), Some(500_000));
+        assert_eq!(row_bound(&capped_merge), Some(100_000));
+        assert_eq!(row_bound(&loose_merge), Some(500_000));
+        assert_eq!(row_bound(&missing_merge), None);
+
+        let mut config = ConfigOptions::default();
+        enable_bounds(&mut config);
+
+        // Smaller MergeSortExec on the right (capped by global fetch 100_000 < 300_000) swaps left.
+        let swapped = ReorderPartitionedJoin
+            .optimize(
+                join(
+                    scan(Some(300_000), false),
+                    capped_merge,
+                    PartitionMode::Partitioned,
+                ),
+                &config,
+            )
+            .unwrap();
+        let swapped_join = swapped.downcast_ref::<HashJoinExec>().unwrap();
+        assert_eq!(row_bound(swapped_join.left()), Some(100_000));
+        assert!(swapped_join.left().is::<MergeSortExec>());
+        assert_eq!(swapped_join.partition_mode(), &PartitionMode::Partitioned);
+
+        // Smaller scan bound on the right (4 < 500_000) swaps left when left is a MergeSortExec.
+        let swapped_from_left = ReorderPartitionedJoin
+            .optimize(
+                join(
+                    loose_merge,
+                    scan(Some(4), false),
+                    PartitionMode::Partitioned,
+                ),
+                &config,
+            )
+            .unwrap();
+        let swapped_from_left_join = swapped_from_left.downcast_ref::<HashJoinExec>().unwrap();
+        assert_eq!(row_bound(swapped_from_left_join.left()), Some(4));
+        assert!(swapped_from_left_join.right().is::<MergeSortExec>());
+        assert_eq!(
+            swapped_from_left_join.partition_mode(),
+            &PartitionMode::Partitioned
+        );
+
+        // Smaller scan bound under MergeSortExec with loose fetch on the right swaps left.
+        let small_merge: Arc<dyn ExecutionPlan> = Arc::new(MergeSortExec::new(
+            ordering,
+            scan(Some(4), false),
+            Some(1_000_000),
+        ));
+        let swapped_small_merge = ReorderPartitionedJoin
+            .optimize(
+                join(
+                    scan(Some(500_000), true),
+                    small_merge,
+                    PartitionMode::Partitioned,
+                ),
+                &config,
+            )
+            .unwrap();
+        let swapped_small_merge_join = swapped_small_merge.downcast_ref::<HashJoinExec>().unwrap();
+        assert_eq!(row_bound(swapped_small_merge_join.left()), Some(4));
+        assert!(swapped_small_merge_join.left().is::<MergeSortExec>());
     }
 }

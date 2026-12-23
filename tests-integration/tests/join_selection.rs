@@ -19,6 +19,7 @@ use std::time::Instant;
 use common_base::Plugins;
 use common_query::{Output, OutputData};
 use common_recordbatch::{RecordBatch, util};
+use datafusion::common::JoinType;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::{ExecutionPlan, StatisticsArgs, StatisticsContext};
 use datatypes::arrow::util::pretty::pretty_format_batches;
@@ -428,6 +429,66 @@ async fn test_distributed_join_selection_heterogeneous_and_self_join_flip() {
     assert_eq!(
         query_pretty_rows(fe, star_sql, star_on_ctx).await,
         query_pretty_rows(fe, star_sql, star_off_ctx).await,
+    );
+
+    // 4. Partitioned RIGHT JOIN with a distributed `MergeSortExec` (`ORDER BY ... LIMIT`):
+    // `find_side_merge_scan` admits `MergeSortLogicalPlan` for scan bounds and
+    // `ReorderPartitionedJoin` must traverse `MergeSortExec` so the smaller sorted
+    // right side flips to the build input (`RIGHT JOIN` -> `LEFT JOIN`) instead of
+    // paying for scan-bound RPCs without reordering.
+    let merge_sort_sql = "SELECT f.host, f.val, d.weight
+        FROM fact_wide f
+        RIGHT JOIN (
+            SELECT host, ts, weight
+            FROM dim_narrow
+            WHERE ts >= 50000 AND ts < 60000
+            ORDER BY ts ASC
+            LIMIT 1000000
+        ) d ON f.host = d.host
+        ORDER BY f.host, f.val, d.weight";
+    let ms_off_ctx = join_context(&[(BOUNDS, "false")]);
+    let ms_on_ctx = join_context(&[(BOUNDS, "true")]);
+    let ms_off_plan = build_physical_plan(fe, merge_sort_sql, ms_off_ctx.clone()).await;
+    let ms_off_join = find_hash_join(&ms_off_plan).expect("expected HashJoinExec");
+    assert_eq!(ms_off_join.partition_mode(), &PartitionMode::Partitioned);
+    assert_eq!(ms_off_join.join_type(), &JoinType::Right);
+
+    let before = flight_info_calls(&cluster);
+    let ms_on_plan = build_physical_plan(fe, merge_sort_sql, ms_on_ctx.clone()).await;
+    assert!(flight_info_calls(&cluster) > before);
+    let ms_on_display = datafusion::physical_plan::displayable(ms_on_plan.as_ref())
+        .indent(false)
+        .to_string();
+    assert!(
+        ms_on_display.contains("MergeSortExec"),
+        "expected MergeSortExec in plan:\n{ms_on_display}"
+    );
+    let ms_on_join = find_hash_join(&ms_on_plan).expect("expected HashJoinExec");
+    assert_eq!(ms_on_join.partition_mode(), &PartitionMode::Partitioned);
+    assert_eq!(
+        ms_on_join.join_type(),
+        &JoinType::Left,
+        "expected RIGHT JOIN with MergeSortExec right side to flip to LEFT JOIN:\n{ms_on_display}"
+    );
+    let mut ms_left = Vec::new();
+    let mut ms_right = Vec::new();
+    collect_merge_scans(ms_on_join.left(), &mut ms_left);
+    collect_merge_scans(ms_on_join.right(), &mut ms_right);
+    assert_eq!(ms_left.len(), 1);
+    assert_eq!(ms_right.len(), 1);
+    assert_eq!(ms_left[0].table().table_name, "dim_narrow");
+    assert_eq!(
+        ms_left[0].resolved_scan_bounds().map(|b| b.max_rows),
+        Some(4)
+    );
+    assert_eq!(ms_right[0].table().table_name, "fact_wide");
+    assert_eq!(
+        ms_right[0].resolved_scan_bounds().map(|b| b.max_rows),
+        Some(402)
+    );
+    assert_eq!(
+        query_pretty_rows(fe, merge_sort_sql, ms_on_ctx).await,
+        query_pretty_rows(fe, merge_sort_sql, ms_off_ctx).await,
     );
 }
 
