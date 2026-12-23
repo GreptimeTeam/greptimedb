@@ -1977,14 +1977,20 @@ mod tests {
         }
     }
 
-    /// Sums the bytes the collector samples for `metrics`.
-    fn sampled_bytes(metrics: &CacheSizeMetrics) -> f64 {
+    /// Sums the bytes the collector samples for `metrics` under `label`.
+    fn sampled_bytes(metrics: &CacheSizeMetrics, label: &str) -> f64 {
         use prometheus::core::Collector;
 
         metrics
             .collect()
             .iter()
             .flat_map(|family| family.get_metric())
+            .filter(|metric| {
+                metric
+                    .get_label()
+                    .iter()
+                    .any(|pair| pair.get_name() == "type" && pair.get_value() == label)
+            })
             .map(|metric| metric.get_gauge().value())
             .sum()
     }
@@ -2006,7 +2012,9 @@ mod tests {
             .await
             .unwrap();
         first.put(first_key, IndexValue::new(5)).await;
-        assert_eq!(sampled_bytes(&metrics), 5.0);
+        // A Parquet file reports under `file`; the index pool stays empty.
+        assert_eq!(sampled_bytes(&metrics, "file"), 5.0);
+        assert_eq!(sampled_bytes(&metrics, "index"), 0.0);
 
         // Two instances over two directories are sampled as one sum.
         let second_dir = create_temp_dir("");
@@ -2018,13 +2026,14 @@ mod tests {
             .await
             .unwrap();
         second.put(second_key, IndexValue::new(5)).await;
-        assert_eq!(sampled_bytes(&metrics), 10.0);
+        assert_eq!(sampled_bytes(&metrics, "file"), 10.0);
+        assert_eq!(sampled_bytes(&metrics, "index"), 0.0);
 
         // Dropping an instance withdraws its contribution.
         drop(first);
-        assert_eq!(sampled_bytes(&metrics), 5.0);
+        assert_eq!(sampled_bytes(&metrics, "file"), 5.0);
         drop(second);
-        assert_eq!(sampled_bytes(&metrics), 0.0);
+        assert_eq!(sampled_bytes(&metrics, "file"), 0.0);
     }
 
     #[test]
