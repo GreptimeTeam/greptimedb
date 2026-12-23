@@ -1174,7 +1174,9 @@ impl SeriesIndexTask {
                         // parking a driver that holds neither permit, so the node-wide
                         // dispatch permit still bounds the attempts in flight. The driver
                         // holding the slot reports its completion, which resumes the queue.
-                        drop(dispatch_permit);
+                        // The permit stays in hand for the next candidate of this pass,
+                        // instead of being handed to another worker that already waits.
+                        permit = Some(dispatch_permit);
                         // The selection consumed a planned group; re-plan on the next pass.
                         self.planned.remove(&region_id);
                         parked.push((region_id, wake));
