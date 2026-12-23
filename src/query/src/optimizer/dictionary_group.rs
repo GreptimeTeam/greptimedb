@@ -1,0 +1,511 @@
+// Copyright 2023 Greptime Team
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+
+use arrow::array::{Array, AsArray, DictionaryArray, Int64Array, RecordBatch, StringViewArray};
+use arrow::compute::cast;
+use arrow::datatypes::Int32Type;
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use async_stream::try_stream;
+use common_function::scalars::json::json_get::{JsonGetWithType, json_object_path};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::functions_aggregate::count::Count;
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
+use datafusion::physical_plan::execution_plan::EmissionType;
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
+    PlanProperties, apply_expression_roots,
+};
+use datafusion_common::config::ConfigOptions;
+use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion_common::{Result, ScalarValue, internal_datafusion_err, internal_err};
+use datafusion_physical_expr::expressions::{Column as PhysicalColumn, Literal};
+use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr, ScalarFunctionExpr};
+use datatypes::arrow_array::cast_string_array;
+use datatypes::extension::json::is_json2_extension_type;
+use datatypes::schema::STRING_DICTIONARY_TYPE;
+use futures::TryStreamExt;
+
+/// Group by dictionary keys locally, restoring the original string type before
+/// exchange so regions can independently accept or decline the scan hint.
+#[derive(Debug)]
+pub(crate) struct DictionaryGroupPhysicalRule;
+
+impl PhysicalOptimizerRule for DictionaryGroupPhysicalRule {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        _: &ConfigOptions,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        Ok(plan.transform_up(specialize_dictionary_aggregate)?.data)
+    }
+
+    fn name(&self) -> &str {
+        "DictionaryGroupPhysicalRule"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
+fn specialize_dictionary_aggregate(
+    plan: Arc<dyn ExecutionPlan>,
+) -> Result<Transformed<Arc<dyn ExecutionPlan>>> {
+    let Some(agg) = plan.downcast_ref::<AggregateExec>() else {
+        return Ok(Transformed::no(plan));
+    };
+    let Some((function, name)) = string_group(agg) else {
+        return Ok(Transformed::no(plan));
+    };
+    let [arg] = function.args() else {
+        return Ok(Transformed::no(plan));
+    };
+    let Some(key) = dictionary_key(arg, &agg.input().schema())? else {
+        return Ok(Transformed::no(plan));
+    };
+    if can_count_rows(agg)? {
+        let exec = PositionCountExec::new(agg.input().clone(), key, agg.schema());
+        return Ok(Transformed::yes(Arc::new(exec)));
+    }
+    let grouped = AggregateExec::try_new(
+        *agg.mode(),
+        PhysicalGroupBy::new_single(vec![(key, name.to_owned())]),
+        agg.aggr_expr().to_vec(),
+        agg.filter_expr().to_vec(),
+        agg.input().clone(),
+        agg.input().schema(),
+    )?;
+    Ok(Transformed::yes(Arc::new(restore_string_group(
+        grouped,
+        &agg.schema(),
+        function,
+    )?)))
+}
+
+fn string_group(agg: &AggregateExec) -> Option<(&ScalarFunctionExpr, &str)> {
+    if agg.mode() != &AggregateMode::Partial
+        || agg.input().boundedness().is_unbounded()
+        || agg.limit_options().is_some()
+        || !agg.group_expr().is_single()
+    {
+        return None;
+    }
+    let [(expr, name)] = agg.group_expr().expr() else {
+        return None;
+    };
+    let marker = expr.downcast_ref::<ScalarFunctionExpr>()?;
+    if marker.name() != "to_low_cardinality" {
+        return None;
+    }
+    Some((marker, name))
+}
+
+fn dictionary_result(function: &ScalarFunctionExpr) -> Arc<dyn PhysicalExpr> {
+    Arc::new(ScalarFunctionExpr::new(
+        function.name(),
+        Arc::new(function.fun().clone()),
+        function.args().to_vec(),
+        Arc::new(Field::new(
+            function.name(),
+            STRING_DICTIONARY_TYPE.clone(),
+            function.nullable(),
+        )),
+        Arc::new(function.config_options().clone()),
+    ))
+}
+
+fn dictionary_key(
+    arg: &Arc<dyn PhysicalExpr>,
+    schema: &Schema,
+) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+    if let Some(column) = arg.downcast_ref::<PhysicalColumn>() {
+        return Ok((column.data_type(schema)? == *STRING_DICTIONARY_TYPE).then(|| arg.clone()));
+    }
+    let Some(get) = arg.downcast_ref::<ScalarFunctionExpr>() else {
+        return Ok(None);
+    };
+    dictionary_json_get(get, schema)
+}
+
+/// Only a direct JSON2 object path can return the scan's dictionary without encoding.
+fn dictionary_json_get(
+    get: &ScalarFunctionExpr,
+    schema: &Schema,
+) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+    if get.name() != JsonGetWithType::NAME || get.return_type() != &DataType::Utf8View {
+        return Ok(None);
+    }
+    let (root, path) = match get.args() {
+        [root, path] => (root, path),
+        [root, path, hint]
+            if matches!(
+                hint.downcast_ref::<Literal>().map(Literal::value),
+                Some(ScalarValue::Utf8View(None))
+            ) =>
+        {
+            (root, path)
+        }
+        _ => return Ok(None),
+    };
+    let Some(root) = root.downcast_ref::<PhysicalColumn>() else {
+        return Ok(None);
+    };
+    let field = schema.field(root.index());
+    let Some(path) = path
+        .downcast_ref::<Literal>()
+        .and_then(|p| p.value().try_as_str().flatten())
+    else {
+        return Ok(None);
+    };
+    if !is_json2_extension_type(field) {
+        return Ok(None);
+    }
+    let Some(keys) = json_object_path(path)? else {
+        return Ok(None);
+    };
+    let leaf = keys.iter().try_fold(field.data_type(), |ty, key| {
+        let DataType::Struct(fields) = ty else {
+            return None;
+        };
+        Some(fields.find(key)?.1.data_type())
+    });
+    Ok((leaf == Some(&*STRING_DICTIONARY_TYPE)).then(|| dictionary_result(get)))
+}
+
+fn restore_string_group(
+    grouped: AggregateExec,
+    output_schema: &Schema,
+    marker: &ScalarFunctionExpr,
+) -> Result<ProjectionExec> {
+    let columns = output_schema.fields().iter().enumerate().map(|(i, f)| {
+        let column: Arc<dyn PhysicalExpr> = Arc::new(PhysicalColumn::new(f.name(), i));
+        let expr = if i == 0 {
+            Arc::new(ScalarFunctionExpr::new(
+                marker.name(),
+                Arc::new(marker.fun().clone()),
+                vec![column],
+                f.clone(),
+                Arc::new(marker.config_options().clone()),
+            ))
+        } else {
+            column
+        };
+        (expr, f.name().clone())
+    });
+    ProjectionExec::try_new(columns, Arc::new(grouped))
+}
+
+// Only COUNT of a non-null input column has the same semantics as counting rows.
+fn can_count_rows(agg: &AggregateExec) -> Result<bool> {
+    let [expr] = agg.aggr_expr() else {
+        return Ok(false);
+    };
+    if !expr.fun().inner().is::<Count>()
+        || expr.is_distinct()
+        || !expr.order_bys().is_empty()
+        || agg.filter_expr().iter().any(Option::is_some)
+        || agg.schema().fields().len() != 2
+        || agg.schema().field(1).data_type() != &DataType::Int64
+    {
+        return Ok(false);
+    }
+    let args = expr.expressions();
+    let [arg] = args.as_slice() else {
+        return Ok(false);
+    };
+    Ok(arg.downcast_ref::<PhysicalColumn>().is_some() && !arg.nullable(&agg.input().schema())?)
+}
+
+#[derive(Debug)]
+struct PositionCountExec {
+    input: Arc<dyn ExecutionPlan>,
+    key: Arc<dyn PhysicalExpr>,
+    properties: Arc<PlanProperties>,
+}
+
+impl PositionCountExec {
+    fn new(input: Arc<dyn ExecutionPlan>, key: Arc<dyn PhysicalExpr>, schema: SchemaRef) -> Self {
+        let properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(schema),
+            Partitioning::UnknownPartitioning(input.output_partitioning().partition_count()),
+            EmissionType::Incremental,
+            input.boundedness(),
+        ));
+        Self {
+            input,
+            key,
+            properties,
+        }
+    }
+}
+
+impl DisplayAs for PositionCountExec {
+    fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PositionCountExec: key={}", self.key)
+    }
+}
+
+impl ExecutionPlan for PositionCountExec {
+    fn name(&self) -> &str {
+        "PositionCountExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        apply_expression_roots([&self.key], f)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let [input] = children.as_slice() else {
+            return internal_err!("Expected one position count input");
+        };
+        Ok(Arc::new(Self::new(
+            input.clone(),
+            self.key.clone(),
+            self.schema(),
+        )))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let key = self.key.clone();
+        let schema = self.schema();
+        let reservation = MemoryConsumer::new(format!("PositionCountExec[{partition}]"))
+            .register(context.memory_pool());
+        let mut input = self.input.execute(partition, context)?;
+        let stream = try_stream! {
+            let mut totals = Totals::new();
+            while let Some(batch) = input.try_next().await? {
+                let array = key.evaluate(&batch)?.into_array(batch.num_rows())?;
+                let dict = array.as_dictionary_opt::<Int32Type>()
+                    .ok_or_else(|| internal_datafusion_err!("Expected Int32 dictionary"))?;
+                if !reserve_counts(dict, &totals, &reservation) {
+                    if !totals.is_empty() {
+                        yield emit_counts(&schema, &mut totals)?;
+                        reservation.free();
+                    }
+                    // A partial count of one per row is valid input to the final aggregate.
+                    yield row_counts(&schema, dict)?;
+                    continue;
+                }
+                add_positions(dict, &mut totals);
+                if totals.len() >= MAX_GROUPS {
+                    yield emit_counts(&schema, &mut totals)?;
+                    reservation.free();
+                }
+            }
+            if !totals.is_empty() {
+                yield emit_counts(&schema, &mut totals)?;
+            }
+        };
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            self.schema(),
+            stream,
+        )))
+    }
+}
+
+type Totals = BTreeMap<Option<String>, i64>;
+
+const MAX_GROUPS: usize = 1024;
+const MAX_KEY_BYTES: usize = 256 * 1024;
+
+fn reserve_counts(
+    dict: &DictionaryArray<Int32Type>,
+    totals: &Totals,
+    pool: &MemoryReservation,
+) -> bool {
+    let values = dict.values().as_string::<i32>();
+    if values.len() > MAX_GROUPS {
+        return false;
+    }
+    // Reserve before copying strings. Allow for both the live tree and its output arrays.
+    let slots = values.len() + 1;
+    let key_bytes =
+        totals.keys().flatten().map(String::len).sum::<usize>() + values.value_data().len();
+    if key_bytes > MAX_KEY_BYTES {
+        return false;
+    }
+    let bytes = 2 * key_bytes + 128 * (totals.len() + slots) + slots * size_of::<i64>();
+    pool.size() >= bytes || pool.try_resize(bytes).is_ok()
+}
+
+fn row_counts(schema: &SchemaRef, dict: &DictionaryArray<Int32Type>) -> Result<RecordBatch> {
+    let names = cast_string_array(dict, schema.field(0).data_type())?;
+    let counts = Int64Array::from_iter_values(std::iter::repeat_n(1, dict.len()));
+    Ok(RecordBatch::try_new(
+        schema.clone(),
+        vec![names, Arc::new(counts)],
+    )?)
+}
+
+fn add_positions(dict: &DictionaryArray<Int32Type>, totals: &mut Totals) {
+    let values = dict.values().as_string::<i32>();
+    let mut counts = vec![0i64; values.len() + 1];
+    for key in dict.keys().iter() {
+        counts[key.map_or(values.len(), |k| k as usize)] += 1;
+    }
+    // Key indices are batch-local. Merge by value, including null values and null keys.
+    for (i, n) in counts.into_iter().enumerate().filter(|(_, n)| *n > 0) {
+        let name = (i < values.len() && values.is_valid(i)).then(|| values.value(i).to_owned());
+        *totals.entry(name).or_default() += n;
+    }
+}
+
+fn emit_counts(schema: &SchemaRef, totals: &mut Totals) -> Result<RecordBatch> {
+    let names = StringViewArray::from_iter(totals.keys().map(Option::as_deref));
+    let counts = Int64Array::from_iter_values(totals.values().copied());
+    totals.clear();
+    Ok(RecordBatch::try_new(
+        schema.clone(),
+        vec![cast(&names, schema.field(0).data_type())?, Arc::new(counts)],
+    )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::array::{Int32Array, StringArray};
+    use common_function::function_registry::FUNCTION_REGISTRY;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use datafusion::physical_plan::streaming::StreamingTableExec;
+
+    use super::*;
+
+    fn output_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Utf8View, true),
+            Field::new("count", DataType::Int64, false),
+        ]))
+    }
+
+    #[test]
+    fn test_dictionary_group_requires_bounded_input() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "key",
+            STRING_DICTIONARY_TYPE.clone(),
+            true,
+        )]));
+        let udf = FUNCTION_REGISTRY
+            .get_function("to_low_cardinality")
+            .ok_or_else(|| internal_datafusion_err!("missing to_low_cardinality"))?
+            .provide(Default::default());
+        let marker = Arc::new(ScalarFunctionExpr::try_new(
+            Arc::new(udf),
+            vec![Arc::new(PhysicalColumn::new("key", 0))],
+            &schema,
+            Arc::default(),
+        )?);
+        for infinite in [false, true] {
+            let input =
+                StreamingTableExec::try_new(schema.clone(), vec![], None, None, infinite, None)?;
+            let agg = AggregateExec::try_new(
+                AggregateMode::Partial,
+                PhysicalGroupBy::new_single(vec![(marker.clone(), "key".into())]),
+                vec![],
+                vec![],
+                Arc::new(input),
+                schema.clone(),
+            )?;
+            assert_eq!(string_group(&agg).is_some(), !infinite);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_dictionary_positions_across_batches() -> Result<()> {
+        let first = DictionaryArray::try_new(
+            Int32Array::from(vec![Some(0), None, Some(1), Some(2), Some(3)]),
+            Arc::new(StringArray::from(vec![
+                Some("a"),
+                None,
+                Some("b"),
+                Some("a"),
+                Some("unused"),
+            ])),
+        )?;
+        let second = DictionaryArray::try_new(
+            Int32Array::from(vec![0, 0, 1]),
+            Arc::new(StringArray::from(vec!["b", "a"])),
+        )?;
+        let mut totals = Totals::new();
+        add_positions(&first, &mut totals);
+        add_positions(&second, &mut totals);
+        assert_eq!(
+            totals,
+            Totals::from([(None, 2), (Some("a".into()), 3), (Some("b".into()), 3)])
+        );
+        let batch = emit_counts(&output_schema(), &mut totals)?;
+        assert!(totals.is_empty());
+        assert_eq!(batch.num_rows(), 3);
+        assert!(batch.column(0).is_null(0));
+        Ok(())
+    }
+
+    #[test]
+    fn test_dictionary_budget_fallback() -> Result<()> {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
+        let reservation = MemoryConsumer::new("counts").register(&pool);
+        let dict = DictionaryArray::try_new(
+            Int32Array::from(vec![Some(0), None, Some(1)]),
+            Arc::new(StringArray::from(vec![Some("a"), None])),
+        )?;
+        let totals = Totals::new();
+        assert!(reserve_counts(&dict, &totals, &reservation));
+        assert!(pool.reserved() > 0);
+        reservation.free();
+        assert_eq!(pool.reserved(), 0);
+
+        let held = MemoryConsumer::new("held").register(&pool);
+        held.try_grow(4096)?;
+        assert!(!reserve_counts(&dict, &totals, &reservation));
+        let rows = row_counts(&output_schema(), &dict)?;
+        assert_eq!(
+            rows.column(0).as_string_view().iter().collect::<Vec<_>>(),
+            vec![Some("a"), None, None]
+        );
+        assert_eq!(rows.column(1).as_ref(), &Int64Array::from(vec![1, 1, 1]));
+        held.free();
+
+        let wide = DictionaryArray::try_new(
+            Int32Array::from(vec![0]),
+            Arc::new(StringArray::from(vec!["x"; MAX_GROUPS + 1])),
+        )?;
+        assert!(!reserve_counts(&wide, &totals, &reservation));
+        Ok(())
+    }
+}

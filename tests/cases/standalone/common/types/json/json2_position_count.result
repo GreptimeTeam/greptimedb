@@ -1,0 +1,430 @@
+CREATE TABLE json2_position_count (
+    payload JSON2(max_auto_expanded_paths = 0, event.kind String),
+    ts TIMESTAMP TIME INDEX
+) WITH ('append_mode' = 'true', 'sst_format' = 'flat');
+
+Affected Rows: 0
+
+INSERT INTO json2_position_count VALUES
+    ('{"event":{"kind":"post"}}', 1), ('{"event":{"kind":"like"}}', 2), ('{}', 3);
+
+Affected Rows: 3
+
+ADMIN FLUSH_TABLE('json2_position_count');
+
++-------------------------------------------+
+| ADMIN FLUSH_TABLE('json2_position_count') |
++-------------------------------------------+
+| 0                                         |
++-------------------------------------------+
+
+INSERT INTO json2_position_count VALUES
+    ('{"event":{"kind":"like"}}', 4), ('{"event":{"kind":"post"}}', 5),
+    (NULL, 6), ('{"event":{"kind":"like"}}', 7);
+
+Affected Rows: 4
+
+SELECT to_low_cardinality(payload.event.kind) AS event, count(*) AS n
+FROM json2_position_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
++-------+---+
+| event | n |
++-------+---+
+| like  | 3 |
+| post  | 2 |
+|       | 2 |
++-------+---+
+
+-- Mixed input keeps ordinary string grouping when the scan declines dictionary output.
+-- SQLNESS REPLACE (?m)^\|.*PositionCountExec.*$ PositionCountExec
+-- SQLNESS REPLACE (?m)^\|.*AggregateExec:\s+mode=Partial.*$ Partial aggregate
+-- SQLNESS REPLACE (?m)^\|.*UnorderedScan:.*"physical_field_overrides":.*Dictionary\(Int32,\s*Utf8\).*$ Dictionary scan
+-- SQLNESS REPLACE (?m)^[+|].*\n?
+EXPLAIN ANALYZE VERBOSE SELECT to_low_cardinality(payload.event.kind) AS event, count(*) AS n
+FROM json2_position_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
+Partial aggregate
+
+
+SELECT payload.event.kind AS event, count() AS n
+FROM json2_position_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
++-------+---+
+| event | n |
++-------+---+
+| like  | 3 |
+| post  | 2 |
+|       | 2 |
++-------+---+
+
+ADMIN FLUSH_TABLE('json2_position_count');
+
++-------------------------------------------+
+| ADMIN FLUSH_TABLE('json2_position_count') |
++-------------------------------------------+
+| 0                                         |
++-------------------------------------------+
+
+-- Group by value across both SSTs, preserving the NULL bucket.
+SELECT payload.event.kind AS event, count() AS n
+FROM json2_position_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
++-------+---+
+| event | n |
++-------+---+
+| like  | 3 |
+| post  | 2 |
+|       | 2 |
++-------+---+
+
+SELECT to_low_cardinality(payload.event.kind) AS event, count(*) AS n
+FROM json2_position_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
++-------+---+
+| event | n |
++-------+---+
+| like  | 3 |
+| post  | 2 |
+|       | 2 |
++-------+---+
+
+-- Without the marker, the same SSTs retain the ordinary aggregate.
+-- SQLNESS REPLACE (?m)^\|.*AggregateExec:\s+mode=Partial.*$ Partial aggregate
+-- SQLNESS REPLACE (?m)^\|.*UnorderedScan:.*"physical_field_overrides":.*Dictionary\(Int32,\s*Utf8\).*$ Dictionary scan
+-- SQLNESS REPLACE (?m)^[+|].*\n?
+EXPLAIN ANALYZE VERBOSE SELECT payload.event.kind AS event, count(*) AS n
+FROM json2_position_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
+Partial aggregate
+
+
+-- Explicitly request dictionary grouping.
+-- SQLNESS REPLACE (?m)^\|.*PositionCountExec.*$ PositionCountExec
+-- SQLNESS REPLACE (?m)^\|.*UnorderedScan:.*"physical_field_overrides":.*Dictionary\(Int32,\s*Utf8\).*$ Dictionary scan
+-- SQLNESS REPLACE (?m)^[+|].*\n?
+EXPLAIN ANALYZE VERBOSE SELECT to_low_cardinality(payload.event.kind) AS event, count(*) AS n
+FROM json2_position_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
+PositionCountExec
+Dictionary scan
+
+
+-- A nullable argument must not be treated as a row count.
+SELECT to_low_cardinality(payload.event.kind) AS event, count(payload.event.kind) AS n
+FROM json2_position_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
++-------+---+
+| event | n |
++-------+---+
+| like  | 3 |
+| post  | 2 |
+|       | 0 |
++-------+---+
+
+-- An aggregate sharing the root must keep its ordinary scan.
+-- SQLNESS REPLACE (?m)^\|.*AggregateExec:\s+mode=Partial.*$ Partial aggregate
+-- SQLNESS REPLACE (?m)^\|.*UnorderedScan:.*"physical_field_overrides":.*Dictionary\(Int32,\s*Utf8\).*$ Dictionary scan
+-- SQLNESS REPLACE (?m)^[+|].*\n?
+EXPLAIN ANALYZE VERBOSE SELECT to_low_cardinality(payload.event.kind) AS event, count(payload.event.kind) AS n
+FROM json2_position_count GROUP BY event;
+
+Partial aggregate
+
+
+-- A single aggregate must decode the key even when the scan returns a dictionary.
+-- SQLNESS PROTOCOL MYSQL
+SET query.parallelism = 1;
+
+affected_rows: 0
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT to_low_cardinality(payload.event.kind) AS event, count(*) AS n
+FROM json2_position_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
++-------+---+
+| event | n |
++-------+---+
+| like  | 3 |
+| post  | 2 |
+|       | 2 |
++-------+---+
+
+-- SQLNESS PROTOCOL MYSQL
+SET query.parallelism = 4;
+
+affected_rows: 0
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT to_low_cardinality(payload.event.kind) AS event, max(ts) AS latest
+FROM json2_position_count GROUP BY event ORDER BY latest DESC NULLS LAST LIMIT 2;
+
++-------+-------------------------+
+| event | latest                  |
++-------+-------------------------+
+| like  | 1970-01-01 00:00:00.007 |
+|       | 1970-01-01 00:00:00.006 |
++-------+-------------------------+
+
+-- DISTINCT and FILTER must use their own aggregate semantics.
+INSERT INTO json2_position_count VALUES ('{"event":{"kind":"like"}}', 7);
+
+Affected Rows: 1
+
+ADMIN FLUSH_TABLE('json2_position_count');
+
++-------------------------------------------+
+| ADMIN FLUSH_TABLE('json2_position_count') |
++-------------------------------------------+
+| 0                                         |
++-------------------------------------------+
+
+SELECT to_low_cardinality(payload.event.kind) AS event, count(DISTINCT ts) AS n
+FROM json2_position_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
++-------+---+
+| event | n |
++-------+---+
+| like  | 3 |
+| post  | 2 |
+|       | 2 |
++-------+---+
+
+SELECT to_low_cardinality(payload.event.kind) AS event, count(*) FILTER (WHERE ts >= TIMESTAMP '1970-01-01 00:00:00.004') AS n
+FROM json2_position_count GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
++-------+---+
+| event | n |
++-------+---+
+| like  | 3 |
+| post  | 1 |
+|       | 1 |
++-------+---+
+
+DROP TABLE json2_position_count;
+
+Affected Rows: 0
+
+-- Scalar calls preserve string and NULL values.
+SELECT to_low_cardinality('post'), to_low_cardinality(NULL);
+
++----------------------------------+--------------------------+
+| to_low_cardinality(Utf8("post")) | to_low_cardinality(NULL) |
++----------------------------------+--------------------------+
+| post                             |                          |
++----------------------------------+--------------------------+
+
+SELECT to_low_cardinality(42);
+
+Error: 3000(PlanQuery), Failed to plan SQL: Error during planning: to_low_cardinality expects one string argument
+
+-- A path stored only in the remainder needs ordinary JSON extraction first.
+CREATE TABLE json2_low_cardinality_remainder (
+    payload JSON2(max_auto_expanded_paths = 0),
+    ts TIMESTAMP TIME INDEX
+) WITH ('append_mode' = 'true', 'sst_format' = 'flat');
+
+Affected Rows: 0
+
+INSERT INTO json2_low_cardinality_remainder VALUES
+    ('{"event":{"kind":"post"}}', 1), ('{}', 2), ('{"event":{"kind":"post"}}', 3);
+
+Affected Rows: 3
+
+ADMIN FLUSH_TABLE('json2_low_cardinality_remainder');
+
++------------------------------------------------------+
+| ADMIN FLUSH_TABLE('json2_low_cardinality_remainder') |
++------------------------------------------------------+
+| 0                                                    |
++------------------------------------------------------+
+
+SELECT to_low_cardinality(json_get(payload, '$.event.kind')) AS event, count(*) AS n
+FROM json2_low_cardinality_remainder GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
++-------+---+
+| event | n |
++-------+---+
+| post  | 2 |
+|       | 1 |
++-------+---+
+
+DROP TABLE json2_low_cardinality_remainder;
+
+Affected Rows: 0
+
+-- Ordinary string fields use the same scan and partial aggregate as JSON2 leaves.
+CREATE TABLE low_cardinality_strings (
+    host STRING,
+    ts TIMESTAMP TIME INDEX
+) WITH ('append_mode' = 'true', 'sst_format' = 'flat');
+
+Affected Rows: 0
+
+INSERT INTO low_cardinality_strings VALUES ('post', 1), ('like', 2), (NULL, 3);
+
+Affected Rows: 3
+
+ADMIN FLUSH_TABLE('low_cardinality_strings');
+
++----------------------------------------------+
+| ADMIN FLUSH_TABLE('low_cardinality_strings') |
++----------------------------------------------+
+| 0                                            |
++----------------------------------------------+
+
+INSERT INTO low_cardinality_strings VALUES ('like', 4), ('post', 5), (NULL, 6), ('like', 7);
+
+Affected Rows: 4
+
+-- No dictionary is built by the UDF before the second flush.
+SELECT to_low_cardinality(host) AS event, count(*) AS n
+FROM low_cardinality_strings GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
++-------+---+
+| event | n |
++-------+---+
+| like  | 3 |
+| post  | 2 |
+|       | 2 |
++-------+---+
+
+-- SQLNESS REPLACE (?m)^\|.*PositionCountExec.*$ PositionCountExec
+-- SQLNESS REPLACE (?m)^\|.*AggregateExec:\s+mode=Partial.*$ Partial aggregate
+-- SQLNESS REPLACE (?m)^\|.*UnorderedScan:.*"physical_field_overrides":.*Dictionary\(Int32,\s*Utf8\).*$ Dictionary scan
+-- SQLNESS REPLACE (?m)^[+|].*\n?
+EXPLAIN ANALYZE VERBOSE SELECT to_low_cardinality(host) AS event, count(*) AS n
+FROM low_cardinality_strings GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
+Partial aggregate
+
+
+ADMIN FLUSH_TABLE('low_cardinality_strings');
+
++----------------------------------------------+
+| ADMIN FLUSH_TABLE('low_cardinality_strings') |
++----------------------------------------------+
+| 0                                            |
++----------------------------------------------+
+
+SELECT host AS event, count(*) AS n
+FROM low_cardinality_strings GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
++-------+---+
+| event | n |
++-------+---+
+| like  | 3 |
+| post  | 2 |
+|       | 2 |
++-------+---+
+
+SELECT to_low_cardinality(host) AS event, count(*) AS n
+FROM low_cardinality_strings GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
++-------+---+
+| event | n |
++-------+---+
+| like  | 3 |
+| post  | 2 |
+|       | 2 |
++-------+---+
+
+-- SQLNESS REPLACE (?m)^\|.*PositionCountExec.*$ PositionCountExec
+-- SQLNESS REPLACE (?m)^\|.*UnorderedScan:.*"physical_field_overrides":.*Dictionary\(Int32,\s*Utf8\).*$ Dictionary scan
+-- SQLNESS REPLACE (?m)^[+|].*\n?
+EXPLAIN ANALYZE VERBOSE SELECT to_low_cardinality(host) AS event, count(*) AS n
+FROM low_cardinality_strings GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
+PositionCountExec
+Dictionary scan
+
+
+SELECT to_low_cardinality(host) AS event, max(ts) AS latest
+FROM low_cardinality_strings GROUP BY event ORDER BY latest DESC;
+
++-------+-------------------------+
+| event | latest                  |
++-------+-------------------------+
+| like  | 1970-01-01T00:00:00.007 |
+|       | 1970-01-01T00:00:00.006 |
+| post  | 1970-01-01T00:00:00.005 |
++-------+-------------------------+
+
+-- SQLNESS PROTOCOL MYSQL
+SET query.parallelism = 1;
+
+affected_rows: 0
+
+-- SQLNESS PROTOCOL MYSQL
+SELECT to_low_cardinality(host) AS event, count(*) AS n
+FROM low_cardinality_strings GROUP BY event ORDER BY n DESC, event ASC NULLS LAST;
+
++-------+---+
+| event | n |
++-------+---+
+| like  | 3 |
+| post  | 2 |
+|       | 2 |
++-------+---+
+
+-- SQLNESS PROTOCOL MYSQL
+SET query.parallelism = 4;
+
+affected_rows: 0
+
+DROP TABLE low_cardinality_strings;
+
+Affected Rows: 0
+
+-- Only the second region has a memtable. Both regions contribute to the same groups.
+CREATE TABLE low_cardinality_regions (
+    shard INT,
+    host STRING,
+    ts TIMESTAMP TIME INDEX
+) PARTITION ON COLUMNS (shard) (
+    shard < 1, shard >= 1
+) WITH ('append_mode' = 'true', 'sst_format' = 'flat');
+
+Affected Rows: 0
+
+INSERT INTO low_cardinality_regions VALUES
+    (0, 'a', 1), (0, NULL, 2), (1, 'a', 3), (1, '', 4);
+
+Affected Rows: 4
+
+ADMIN FLUSH_TABLE('low_cardinality_regions');
+
++----------------------------------------------+
+| ADMIN FLUSH_TABLE('low_cardinality_regions') |
++----------------------------------------------+
+| 0                                            |
++----------------------------------------------+
+
+INSERT INTO low_cardinality_regions VALUES (1, 'a', 5), (1, NULL, 6);
+
+Affected Rows: 2
+
+SELECT event IS NULL AS is_null, event, n FROM (
+    SELECT to_low_cardinality(host) AS event, count(*) AS n
+    FROM low_cardinality_regions GROUP BY event
+) AS grouped ORDER BY n DESC, event ASC NULLS LAST;
+
++---------+-------+---+
+| is_null | event | n |
++---------+-------+---+
+| false   | a     | 3 |
+| true    |       | 2 |
+| false   |       | 1 |
++---------+-------+---+
+
+-- SQLNESS REPLACE (?m)^\|.*UnorderedScan:.*"physical_field_overrides":.*Dictionary\(Int32,\s*Utf8\).*$ Dictionary scan
+-- SQLNESS REPLACE (?m)^[+|].*\n?
+EXPLAIN ANALYZE VERBOSE SELECT to_low_cardinality(host) AS event, count(*) AS n
+FROM low_cardinality_regions GROUP BY event;
+
+Dictionary scan
+
+
+DROP TABLE low_cardinality_regions;
+
+Affected Rows: 0
+
