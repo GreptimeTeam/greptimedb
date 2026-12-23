@@ -115,7 +115,7 @@ pub enum Error {
     Catalog {
         #[snafu(implicit)]
         location: Location,
-        source: catalog::error::Error,
+        source: catalog_api::error::Error,
     },
 
     #[snafu(display("Expect a range selector, but not found"))]
@@ -188,18 +188,6 @@ pub enum Error {
     #[snafu(display("Invalid function argument for {}", fn_name))]
     FunctionInvalidArgument {
         fn_name: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display(
-        "Attempt to combine two tables with different column sets, left: {:?}, right: {:?}",
-        left,
-        right
-    ))]
-    CombineTableColumnMismatch {
-        left: Vec<String>,
-        right: Vec<String>,
         #[snafu(implicit)]
         location: Location,
     },
@@ -288,7 +276,6 @@ impl ErrorExt for Error {
             | ColumnNotFound { .. }
             | FunctionInvalidArgument { .. }
             | UnsupportedVectorMatch { .. }
-            | CombineTableColumnMismatch { .. }
             | UnexpectedPlanExpr { .. }
             | UnsupportedMatcherOp { .. }
             | TimestampOutOfRange { .. }

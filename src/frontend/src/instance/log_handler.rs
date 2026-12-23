@@ -24,11 +24,11 @@ use client::Output;
 use common_error::ext::BoxedError;
 use datatypes::timestamp::TimestampNanosecond;
 use pipeline::{Pipeline, PipelineInfo, PipelineOptions, PipelineVersion};
-use servers::error::{
+use servers_api::error::{
     AuthSnafu, Error as ServerError, ExecuteGrpcRequestSnafu, PipelineSnafu, Result as ServerResult,
 };
-use servers::interceptor::{LogIngestInterceptor, LogIngestInterceptorRef};
-use servers::query_handler::PipelineHandler;
+use servers_api::interceptor::{LogIngestInterceptor, LogIngestInterceptorRef};
+use servers_api::query_handler::PipelineHandler;
 use session::context::{QueryContext, QueryContextRef};
 use snafu::ResultExt;
 use table::Table;
@@ -82,7 +82,7 @@ impl PipelineHandler for Instance {
         operator::insert::admit_row_insert_batches(&mut prepared)
             .await
             .map_err(BoxedError::new)
-            .context(servers::error::ExecuteGrpcQuerySnafu)?;
+            .context(servers_api::error::ExecuteGrpcQuerySnafu)?;
 
         let mut outputs = Vec::with_capacity(prepared.len());
         for (ctx, log) in prepared {
@@ -91,8 +91,19 @@ impl PipelineHandler for Instance {
         Ok(outputs)
     }
 
-    fn check_pipeline_query_permission(&self, query_ctx: &QueryContextRef) -> ServerResult<()> {
-        self.check_permission(query_ctx, PermissionReq::Action(PIPELINE_QUERY))
+    fn check_pipeline_query_permission(
+        &self,
+        query_ctx: &QueryContextRef,
+        name: Option<&str>,
+    ) -> ServerResult<()> {
+        self.check_permission(
+            query_ctx,
+            PermissionReq::Pipeline {
+                catalog: query_ctx.current_catalog(),
+                action: PIPELINE_QUERY,
+                name,
+            },
+        )
     }
 
     async fn get_pipeline(
@@ -114,7 +125,14 @@ impl PipelineHandler for Instance {
         pipeline: &str,
         query_ctx: QueryContextRef,
     ) -> ServerResult<PipelineInfo> {
-        self.check_permission(&query_ctx, PermissionReq::Action(PIPELINE_INSERT))?;
+        self.check_permission(
+            &query_ctx,
+            PermissionReq::Pipeline {
+                catalog: query_ctx.current_catalog(),
+                action: PIPELINE_INSERT,
+                name: Some(name),
+            },
+        )?;
         self.pipeline_operator
             .insert_pipeline(name, content_type, pipeline, query_ctx)
             .await
@@ -127,7 +145,14 @@ impl PipelineHandler for Instance {
         version: PipelineVersion,
         ctx: QueryContextRef,
     ) -> ServerResult<Option<()>> {
-        self.check_permission(&ctx, PermissionReq::Action(PIPELINE_DELETE))?;
+        self.check_permission(
+            &ctx,
+            PermissionReq::Pipeline {
+                catalog: ctx.current_catalog(),
+                action: PIPELINE_DELETE,
+                name: Some(name),
+            },
+        )?;
         self.pipeline_operator
             .delete_pipeline(name, version, ctx)
             .await
@@ -162,7 +187,14 @@ impl PipelineHandler for Instance {
         version: PipelineVersion,
         query_ctx: QueryContextRef,
     ) -> ServerResult<(String, TimestampNanosecond)> {
-        self.check_permission(&query_ctx, PermissionReq::Action(PIPELINE_QUERY))?;
+        self.check_permission(
+            &query_ctx,
+            PermissionReq::Pipeline {
+                catalog: query_ctx.current_catalog(),
+                action: PIPELINE_QUERY,
+                name: Some(name),
+            },
+        )?;
         self.pipeline_operator
             .get_pipeline_str(name, version, query_ctx)
             .await

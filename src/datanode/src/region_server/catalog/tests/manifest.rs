@@ -67,6 +67,7 @@ async fn manifest_engine(regions: u32, files_per_region: usize) -> (TestEnv, Mit
                             sequence: None,
                             ..Default::default()
                         })
+                        .map(Into::into)
                         .collect(),
                     files_to_remove: vec![],
                     timestamp_ms: None,
@@ -178,12 +179,15 @@ async fn test_manifest_referring_region_and_origin_path() {
         .edit_region(
             referring,
             RegionEdit {
-                files_to_add: vec![FileMeta {
-                    region_id: origin,
-                    file_id,
-                    file_size: 4096,
-                    ..Default::default()
-                }],
+                files_to_add: vec![
+                    FileMeta {
+                        region_id: origin,
+                        file_id,
+                        file_size: 4096,
+                        ..Default::default()
+                    }
+                    .into(),
+                ],
                 files_to_remove: vec![],
                 timestamp_ms: None,
                 compaction_time_window: None,

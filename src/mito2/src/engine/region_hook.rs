@@ -53,7 +53,8 @@
 //! | Flush (memtable → SST)       | ✅ Yes                 | ✅ Yes                |
 //! | Local compaction             | ✅ Yes                 | ✅ Yes                |
 //! | Pending WAL tail replay      | ✅ Yes                 | ✅ Yes                |
-//! | Remote compaction            | ✅ (compactor node) ¹     | ✅ (compactor node) ¹    |
+//! | Remote compaction, per-unit  | ✅ (owning Datanode) ¹ | ✅ (owning Datanode) ¹ |
+//! | Remote compaction, whole-plan | ✅ (owning Datanode) ¹ | ✅ (owning Datanode) ¹ |
 //! | RegionEdit / bulk ingestion  | ❌ (files pre-written)  | ✅ Yes                |
 //! | Copy region                  | ❌ (object-store copy)  | ✅ Yes                |
 //! | Apply staging (promote)      | ❌ (delegates to edit)  | ✅ Yes ²               |
@@ -62,12 +63,15 @@
 //! | Enter staging                | ❌ (no SST files)       | ❌ (in memory)        |
 //! | Operations during staging    | N/A                    | ❌ (in memory)        |
 //! | Async index build            | ❌ (index files only)   | ✅ Yes                |
-//! | Writable catchup ³           | ❌ (no SST files)       | ✅ Yes                |
+//! | Writable catchup ³           | ❌ (no SST files) ⁴     | ✅ Yes                |
 //!
-//! ¹ Remote compaction runs on a dedicated compactor node via `CompactionRegionOpener::open()`;
-//!   pass plugins via `OpenCompactionRegionRequest` to enable hooks there. `sst_infos` is
-//!   `#[serde(skip)]` over the wire, so each [`SstInfo`] is rebuilt from [`FileMeta`] with
-//!   empty footer/index — see [`SstFileInfo`] for field-level detail.
+//! ¹ Remote compaction never writes the region manifest on the Compactor. The owning
+//!   Datanode fires `on_sst_files_written` immediately before its manifest edit: inside
+//!   the guarded per-unit publication after revalidating the selected inputs, or in the
+//!   whole-plan result callback. `on_manifest_updated` fires on that Datanode when the
+//!   edit commits. `sst_infos` is `#[serde(skip)]` over the wire, so each [`SstInfo`] is
+//!   rebuilt from [`FileMeta`] with an empty footer/index — see [`SstFileInfo`] for
+//!   field-level detail.
 //! ² Apply staging fires `on_manifest_updated` once when `end_staging_locked` commits
 //!   all staged manifest actions (including the SST file additions) into the live manifest.
 //!   The intermediate staging `RegionEdit` is staged in memory and does not
@@ -77,6 +81,9 @@
 //!   records this node's handoff floor. If the source bound exceeds its replay start, it also records the
 //!   region's pending tails with the source's new tail appended, and the raised committed
 //!   sequence.
+//! ⁴ Except the handover or takeover of a region at a metadata path (a metric engine's metadata
+//!   region): it replays the source's entries into SSTs, fires `on_sst_files_written` for them,
+//!   and its edit adds them instead of appending a tail.
 //!
 //! The following paths do **not** trigger any hook:
 //! - Follower region sync, and a catchup that does not make the region writable (manifest
@@ -112,8 +119,9 @@
 //!   requests to other regions.
 //! - `on_region_files_removed` runs on the background drop GC task, outside the worker loop.
 //! - When global GC is enabled and a normal table region is dropped with `partial_drop`, its
-//!   directory is left for global reclamation and `on_region_files_removed` is **not** fired
-//!   by the drop worker (observe it via the global GC path instead).
+//!   directory is removed by the drop worker only if no SST is left, otherwise left for global
+//!   reclamation, and `on_region_files_removed` is **not** fired by the drop worker (observe it
+//!   via the global GC path instead).
 //! - The offline cleanup path (`handle_offline_cleanup_request`, reached by a soft-drop
 //!   `PURGE`) force-removes the region directory but has no `RegionMetadataRef` for the
 //!   offline region, so it cannot fire `on_region_files_removed`. It fires `on_region_gc`
@@ -299,8 +307,9 @@ pub struct SstFileInfo<'a> {
 pub trait RegionHook: Send + Sync + Debug {
     /// Called after SST **data files** are physically written, before manifest commit.
     ///
-    /// This fires only when mito2 itself writes SST files (flush, compaction and the replay
-    /// of pending WAL tails).
+    /// This fires only when mito2 itself writes SST files (flush, compaction, the replay
+    /// of pending WAL tails, and the replay of a source's WAL in the catchup of a region at a
+    /// metadata path).
     /// It does **not** fire when SST files are pre-written externally (bulk ingestion,
     /// copy region) or when only index files are written (async index build).
     ///
@@ -404,9 +413,9 @@ pub trait RegionHook: Send + Sync + Debug {
     /// This is the terminal event in a region's file lifecycle; no further
     /// callbacks fire for this region id afterwards. Fires only when the drop
     /// worker itself deletes the directory. When global GC is enabled and the
-    /// region is a normal table region dropped with `partial_drop`, the
-    /// directory is left for global reclamation and this hook is **not** fired
-    /// by the drop worker.
+    /// region is a normal table region dropped with `partial_drop`, the drop
+    /// worker removes the directory only if no SST is left, otherwise leaves it
+    /// for global reclamation, and does **not** fire this hook in either case.
     ///
     /// Runs on a background task, outside the region worker loop.
     async fn on_region_files_removed(

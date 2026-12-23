@@ -1,0 +1,36 @@
+{
+  "region_id": 0,
+  "file_id": "807da231-1fc2-4521-a6e4-5ee4ba9f1c60",
+  "time_range": [
+    {
+      "value": 0,
+      "unit": "Second"
+    },
+    {
+      "value": 100,
+      "unit": "Second"
+    }
+  ],
+  "level": 0,
+  "file_size": 417,
+  "max_row_group_uncompressed_size": 0,
+  "available_indexes": [],
+  "indexes": [],
+  "index_file_size": 0,
+  "index_version": 0,
+  "num_rows": 0,
+  "num_row_groups": 0,
+  "sequence": null,
+  "partition_expr": null,
+  "num_series": 0,
+  "format": {
+    "narthex_series_index": {
+      "catalog_tail_size": 265,
+      "parts": [
+        {
+          "file_size": 417
+        }
+      ]
+    }
+  }
+}

@@ -35,7 +35,9 @@ use crate::metrics::INDEX_PUBLICATION_STALE_TOTAL;
 use crate::region::options::IndexOptions;
 use crate::region::{IndexBuildSource, MitoRegionRef, RegionLeaderState, RegionRoleState};
 use crate::request::{BuildIndexRequest, IndexBuildFinished, IndexBuildStopped, OptionOutputTx};
-use crate::sst::file::{FileHandle, FileMeta, FileMetaRef, RegionFileId, RegionIndexId};
+use crate::sst::file::{
+    FileFormat, FileHandle, FileMeta, FileMetaRef, RegionFileId, RegionIndexId,
+};
 use crate::sst::index::handler::{IndexKindProviderRef, PlanContext};
 use crate::sst::index::kind::{ExtensionIndexKind, IndexKind};
 use crate::sst::index::registry::{IndexRegistry, IndexRegistryRef};
@@ -206,17 +208,7 @@ impl<S> RegionWorkerLoop<S> {
             );
             return;
         }
-        let Some(state) = &self.series_index_task_state else {
-            sender.send(
-                InvalidRequestSnafu {
-                    region_id,
-                    reason: "series index is disabled; enable experimental_enable_series_index",
-                }
-                .fail(),
-            );
-            return;
-        };
-        let receiver = match state.try_reconcile(region) {
+        let receiver = match self.series_index_task_state.try_reconcile(region) {
             Ok(receiver) => receiver,
             Err(error) => {
                 sender.send(Err(error));
@@ -302,6 +294,14 @@ impl<S> RegionWorkerLoop<S> {
                 .iter()
                 .flat_map(|level| level.files.iter())
                 .filter(|(_, handle)| !handle.is_deleted() && !handle.compacting())
+                // Narthex samples own their extension indexes, which the writer builds from
+                // the rows it stores. Every rebuild entry point reads this collection, so
+                // excluding them here also covers explicit file lists and retries. A generic
+                // task would otherwise open a samples file with a Parquet reader, or publish
+                // empty index metadata over the sidecar the writer produced.
+                .filter(|(_, handle)| {
+                    !matches!(handle.meta_ref().format, FileFormat::NarthexSamples(_))
+                })
                 .map(|(id, handle)| (*id, handle.clone()))
                 .collect();
             let snapshot = IndexBuildSnapshot {
@@ -542,12 +542,14 @@ impl<S> RegionWorkerLoop<S> {
 
         let manager = region.manifest_ctx.manifest_manager.read().await;
         let manifest = manager.manifest();
-        let is_current =
-            manifest.files.get(&file_meta.file_id).map(AsRef::as_ref) == Some(&file_meta);
-        if is_current {
+        let current = manifest
+            .files
+            .get(&file_meta.file_id)
+            .filter(|meta| meta.as_ref() == &file_meta);
+        if let Some(current) = current {
             region.version_control.apply_edit(
                 Some(RegionEdit {
-                    files_to_add: vec![file_meta.clone()],
+                    files_to_add: vec![current.clone()],
                     files_to_remove: Vec::new(),
                     timestamp_ms: None,
                     flushed_sequence: None,
@@ -562,7 +564,7 @@ impl<S> RegionWorkerLoop<S> {
         }
         drop(manager);
 
-        let outcome = if is_current {
+        let outcome = if current.is_some() {
             self.listener.on_index_build_finish(region_file_id).await;
             IndexBuildOutcome::Finished
         } else {

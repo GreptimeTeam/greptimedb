@@ -32,7 +32,7 @@ use datafusion::functions_aggregate::min_max::{max, min};
 use datafusion::functions_nested::expr_fn::make_array;
 use datafusion::prelude::SessionContext;
 use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::{ExprSchema, JoinType, ScalarValue, TableReference};
+use datafusion_common::{Column, ExprSchema, JoinType, ScalarValue, TableReference};
 use datafusion_expr::expr::{Exists, NullTreatment, ScalarFunction};
 use datafusion_expr::utils::split_conjunction;
 use datafusion_expr::{
@@ -41,7 +41,7 @@ use datafusion_expr::{
 };
 use datafusion_functions::datetime::date_bin;
 use datafusion_functions::datetime::expr_fn::now;
-use datafusion_functions::unicode::expr_fn::substring;
+use datafusion_functions::unicode::expr_fn::{character_length, substring};
 use datatypes::data_type::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, SchemaBuilder, SchemaRef};
 use datatypes::series::SeriesOrdering;
@@ -55,6 +55,7 @@ use promql::extension_plan::{
 use regex::Regex;
 use store_api::data_source::DataSource;
 use store_api::storage::ScanRequest;
+use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 use table::metadata::{
     FilterPushDownType, TableId, TableInfoBuilder, TableInfoRef, TableMeta, TableType,
 };
@@ -79,6 +80,36 @@ fn analyzer() -> DistPlannerAnalyzer {
 }
 
 #[test]
+fn test_catalog_table_function_distribution() {
+    use datafusion::catalog::TableProvider;
+    use datafusion::catalog::streaming::StreamingTable;
+    use datafusion::datasource::provider_as_source;
+
+    // Same table type, schema and display name: only the bound instance runs locally.
+    let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+        "x",
+        DataType::Int64,
+        false,
+    )]));
+    let ordinary: Arc<dyn TableProvider> =
+        Arc::new(StreamingTable::try_new(schema, vec![]).unwrap());
+    let bound: Arc<dyn TableProvider> =
+        Arc::new(crate::query_engine::BoundTableProvider(ordinary.clone()));
+    for (provider, distributed) in [(bound, false), (ordinary, true)] {
+        let scan = LogicalPlanBuilder::scan("probe()", provider_as_source(provider), None)
+            .unwrap()
+            .build()
+            .unwrap();
+        for plan in [
+            analyzer().try_push_down(scan.clone()).unwrap(),
+            analyzer().use_fallback(scan).unwrap(),
+        ] {
+            assert_eq!(count_merge_scans(&plan), usize::from(distributed), "{plan}");
+        }
+    }
+}
+
+#[test]
 fn ordinary_encodable_plan_reports_encodability() {
     let table = TestTable::table_with_name(0, "t".to_string());
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
@@ -89,11 +120,12 @@ fn ordinary_encodable_plan_reports_encodability() {
         .build()
         .unwrap();
 
-    assert!(
-        DFLogicalSubstraitConvertor
-            .encode(&plan, DefaultSerializer)
-            .is_ok()
-    );
+    let encoded = DFLogicalSubstraitConvertor
+        .encode(&plan, DefaultSerializer)
+        .unwrap();
+    let encoder = DefaultSerializer::encoder();
+    assert_eq!(encoder.encode(&plan).unwrap(), encoded);
+    assert!(encoder.check_encodable(&plan).is_ok());
 
     let rewriter = PlanRewriter::new(&plan);
     assert!(rewriter.whole_plan_encodable);
@@ -1171,6 +1203,77 @@ fn expand_sort_alias_conflict_limit() {
     assert_eq!(expected, result.to_string());
 }
 
+/// Fallback must also wrap the scans inside expression subqueries.
+#[test]
+fn expand_fallback_scalar_subquery() {
+    init_default_ut_logging();
+    let test_table = TestTable::table_with_name(0, "t".to_string());
+    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
+        DfTableProviderAdapter::new(test_table),
+    )));
+    // SELECT max(number) FROM t
+    let subquery = LogicalPlanBuilder::scan_with_filters("t", table_source.clone(), None, vec![])
+        .unwrap()
+        .aggregate(Vec::<Expr>::new(), vec![max(col("number"))])
+        .unwrap()
+        .build()
+        .unwrap();
+    // The alias conflicts with the sort key, so the normal push down fails.
+    let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+        .unwrap()
+        .sort(vec![col("pk1").sort(true, false)])
+        .unwrap()
+        .project(vec![col("pk2").alias("pk1")])
+        .unwrap()
+        .limit(0, Some(10))
+        .unwrap()
+        .project(vec![
+            col("pk1"),
+            Expr::ScalarSubquery(Subquery {
+                subquery: Arc::new(subquery),
+                outer_ref_columns: vec![],
+                spans: Default::default(),
+            })
+            .alias("n"),
+        ])
+        .unwrap()
+        .build()
+        .unwrap();
+
+    let mut config = ConfigOptions::default();
+    let err = analyzer().analyze(plan.clone(), &config).unwrap_err();
+    assert!(format!("{err:?}").contains("AmbiguousReference"));
+
+    config.extensions.insert(DistPlannerOptions {
+        allow_query_fallback: true,
+    });
+    let result = analyzer().analyze(plan.clone(), &config).unwrap();
+    assert_eq!(plan.schema(), result.schema());
+
+    // The walk cannot see into a MergeScan, so any TableScan it reaches is unwrapped.
+    let mut merge_scan_count = 0;
+    result
+        .apply_with_subqueries(|node| {
+            assert!(
+                !matches!(node, LogicalPlan::TableScan(_)),
+                "unwrapped TableScan in plan:\n{result}"
+            );
+            if let LogicalPlan::Extension(extension) = node
+                && let Some(merge_scan) = extension
+                    .node
+                    .as_any()
+                    .downcast_ref::<MergeScanLogicalPlan>()
+            {
+                // Everything above the scan, such as the aggregate, stays on the frontend.
+                assert!(matches!(merge_scan.input(), LogicalPlan::TableScan(_)));
+                merge_scan_count += 1;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+    assert_eq!(2, merge_scan_count, "unexpected plan:\n{result}");
+}
+
 #[test]
 fn expand_sort_alias_conflict_but_not_really_limit() {
     // use logging for better debugging
@@ -1956,9 +2059,6 @@ fn test_simplify_select_now_expression() {
     let test_table = TestTable::table_with_name(0, "t".to_string());
     let table_provider = Arc::new(DfTableProviderAdapter::new(test_table));
     let table_source = Arc::new(DefaultTableSource::new(table_provider.clone()));
-    let ctx = SessionContext::new();
-    ctx.register_table(TableReference::bare("t"), table_provider.clone() as _)
-        .unwrap();
 
     let plan = LogicalPlanBuilder::scan_with_filters("t", table_source.clone(), None, vec![])
         .unwrap()
@@ -2570,6 +2670,45 @@ fn transform_aggregator() {
 }
 
 #[test]
+fn distinct_outer_projection_preserves_global_keys() {
+    let input = LogicalPlanBuilder::from(aliased_scan("s"))
+        .project([col("pk1"), col("pk2")])
+        .unwrap()
+        .distinct()
+        .unwrap()
+        .alias("q")
+        .unwrap()
+        .build()
+        .unwrap();
+
+    for (exprs, push_down) in [
+        (vec![col("pk1"), col("pk2")], true),
+        (vec![col("pk1")], false),
+        (
+            vec![col("pk1"), character_length(col("pk2")).alias("n")],
+            false,
+        ),
+    ] {
+        let plan = LogicalPlanBuilder::from(input.clone())
+            .project(exprs)
+            .unwrap()
+            .build()
+            .unwrap();
+        let result = analyzer()
+            .analyze(plan.clone(), &ConfigOptions::default())
+            .unwrap();
+        let remote = find_merge_scan(&result).unwrap().input();
+        assert_eq!(remote, if push_down { &plan } else { &input }, "{result}");
+        assert!(
+            result
+                .exists(|node| Ok(matches!(node, LogicalPlan::Distinct(_))))
+                .unwrap(),
+            "{result}"
+        );
+    }
+}
+
+#[test]
 fn transform_distinct_order() {
     let numbers_table = NumbersTable::table(0);
     let table_source = Arc::new(DefaultTableSource::new(Arc::new(
@@ -2767,6 +2906,45 @@ fn remote_dyn_filter_producer_ids_do_not_collide_between_subquery_and_outer_plan
     collect_merge_scan_remote_dyn_filter_producer_ids(&rewritten, &mut producer_ids);
 
     assert_eq!(producer_ids.len(), 2);
+}
+
+/// A subquery whose root is an extension is wrapped in a projection over the extension's columns,
+/// each named as the extension names it: `col` would re-parse a stored name as identifier text.
+#[test]
+fn subquery_over_an_extension_projects_its_mixed_case_field() {
+    let test_table = TestTable::table_with_name(0, "t".to_string());
+    let table_source = Arc::new(DefaultTableSource::new(Arc::new(
+        DfTableProviderAdapter::new(test_table),
+    )));
+    let inner = LogicalPlanBuilder::scan_with_filters("t", table_source, None, vec![])
+        .unwrap()
+        .project(vec![col("pk1").alias("Tag"), col("pk2").alias("tag")])
+        .unwrap()
+        .build()
+        .unwrap();
+    let subquery = Subquery {
+        subquery: Arc::new(MergeScanLogicalPlan::new(inner, false).into_logical_plan()),
+        outer_ref_columns: Default::default(),
+        spans: Default::default(),
+    };
+
+    let rewritten = DistPlannerAnalyzer::handle_subquery(subquery).unwrap();
+
+    let LogicalPlan::Projection(projection) = rewritten.subquery.as_ref() else {
+        panic!(
+            "the extension root is projected over: {}",
+            rewritten.subquery
+        );
+    };
+    assert_eq!(
+        projection.expr,
+        vec![
+            Expr::Column(Column::from_name("Tag")),
+            Expr::Column(Column::from_name("tag")),
+        ],
+        "the projection references the two fields it wraps: {}",
+        rewritten.subquery
+    );
 }
 
 #[test]
@@ -2991,9 +3169,6 @@ fn test_table_scan_projection() {
     let test_table = TestTable::table_with_name(0, "t".to_string());
     let table_provider = Arc::new(DfTableProviderAdapter::new(test_table));
     let table_source = Arc::new(DefaultTableSource::new(table_provider.clone() as _));
-    let ctx = SessionContext::new();
-    ctx.register_table(TableReference::bare("t"), table_provider.clone() as _)
-        .unwrap();
 
     let plan = LogicalPlanBuilder::scan_with_filters("t", table_source, Some(vec![3]), vec![])
         .unwrap()
@@ -3018,9 +3193,6 @@ fn test_table_scan_cast_projection_pushdown() {
     let test_table = TestTable::table_with_name(0, "t".to_string());
     let table_provider = Arc::new(DfTableProviderAdapter::new(test_table));
     let table_source = Arc::new(DefaultTableSource::new(table_provider.clone() as _));
-    let ctx = SessionContext::new();
-    ctx.register_table(TableReference::bare("t"), table_provider.clone() as _)
-        .unwrap();
 
     let scan = LogicalPlanBuilder::scan_with_filters("t", table_source, Some(vec![3]), vec![])
         .unwrap()
@@ -3060,9 +3232,6 @@ fn test_cast_filter_simplified_after_pushdown() {
         TestTable::table_with_filter_pushdown(0, "t".to_string(), FilterPushDownType::Inexact);
     let table_provider = Arc::new(DfTableProviderAdapter::new(test_table));
     let table_source = Arc::new(DefaultTableSource::new(table_provider.clone() as _));
-    let ctx = SessionContext::new();
-    ctx.register_table(TableReference::bare("t"), table_provider.clone() as _)
-        .unwrap();
 
     let scan = LogicalPlanBuilder::scan_with_filters("t", table_source, Some(vec![3]), vec![])
         .unwrap()
@@ -3288,7 +3457,7 @@ fn test_join_cross_table_predicate_not_pushed_to_single_side() {
 }
 
 /// When `ScheduledTimeExtension` is injected into `ConfigOptions`, the
-/// `SimplifyExpressions` pass (driven by `PatchOptimizerContext`) uses the
+/// `SimplifyExpressions` pass uses the
 /// scheduled time instead of wall-clock time. The remote sub-plan must contain
 /// the scheduled literal — not a variable wall-clock value.
 #[test]

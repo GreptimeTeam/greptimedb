@@ -51,11 +51,11 @@ where
         opts: &SelectorOptions<'_>,
     ) -> Result<Vec<Peer>> {
         // 1. get alive datanodes.
-        let alive_datanodes = common::active_schedulable_datanodes(ctx, opts.workload_filter)
+        let alive_datanodes = common::active_schedulable_datanodes(ctx, opts.workload_filter())
             .await?
             .into_iter()
             .filter(|node| {
-                opts.affinity
+                opts.affinity()
                     .is_none_or(|requirements| ctx.affinity.matches(requirements, node))
             })
             .map(|node| node.peer)
@@ -75,7 +75,7 @@ where
         let mut weight_array = self.weight_compute.compute(&stat_kvs);
 
         // 4. filter out excluded peers.
-        filter_out_excluded_peers(&mut weight_array, &opts.exclude_peer_ids);
+        filter_out_excluded_peers(&mut weight_array, opts.exclude_peer_ids());
         // 5. choose peers by weight_array.
         let mut weighted_choose = RandomWeightedChoose::new(weight_array);
         let selected = choose_items(opts, &mut weighted_choose)?;
@@ -97,22 +97,17 @@ where
     type Context = SelectorContext;
     type Output = Vec<Peer>;
 
-    async fn select(
-        &self,
-        ctx: &Self::Context,
-        mut opts: SelectorOptions<'_>,
-    ) -> Result<Self::Output> {
+    async fn select(&self, ctx: &Self::Context, opts: SelectorOptions<'_>) -> Result<Self::Output> {
         match self.select_once(ctx, &opts).await {
             Err(error::Error::NoEnoughAvailableNode {
                 required,
                 available,
                 ..
-            }) if opts.affinity.is_some()
+            }) if opts.affinity().is_some()
                 && ctx.affinity_fallback == AffinityFallback::Unconstrained
                 && available < required =>
             {
-                opts.affinity = None;
-                self.select_once(ctx, &opts).await
+                self.select_once(ctx, &opts.without_affinity()).await
             }
             result => result,
         }

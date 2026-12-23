@@ -123,6 +123,7 @@ impl MetricEngineInner {
             region_id.table_id(),
             &tag_columns,
             &non_tag_indices,
+            self.data_region_tsid_hash(data_region_id)?,
         )?;
         let (schema, data_header, payload) = record_batch_to_ipc(&modified_batch)?;
 
@@ -245,22 +246,20 @@ mod tests {
     use mito2::config::MitoConfig;
     use mito2::sst::parquet::metadata::MetadataLoader;
     use mito2::sst::parquet::reader::MetadataCacheMetrics;
-    use store_api::metric_engine_consts::{
-        DATA_SCHEMA_TABLE_ID_COLUMN_NAME, METRIC_ENGINE_NAME, PHYSICAL_TABLE_METADATA_KEY,
-        PRIMARY_KEY_ENCODING,
-    };
+    use store_api::metric_engine_consts::{DATA_SCHEMA_TABLE_ID_COLUMN_NAME, PRIMARY_KEY_ENCODING};
     use store_api::mito_engine_options::EXPERIMENTAL_SST_FLOAT_FIELD_ENCODING;
     use store_api::path_utils::table_dir;
     use store_api::region_engine::RegionEngine;
     use store_api::region_request::{
-        PathType, RegionBulkInsertsRequest, RegionCloseRequest, RegionFlushRequest,
-        RegionOpenRequest, RegionPutRequest, RegionRequest,
+        RegionBulkInsertsRequest, RegionCloseRequest, RegionFlushRequest, RegionPutRequest,
+        RegionRequest,
     };
     use store_api::storage::{RegionId, ScanRequest};
 
+    use mito_codec::tsid::TsidHash;
+
     use super::record_batch_to_ipc;
     use crate::batch_modifier::{TagColumnInfo, modify_batch_sparse};
-    use crate::engine::MetricEngine;
     use crate::error::Error;
     use crate::test_util::{self, TestEnv};
 
@@ -360,6 +359,7 @@ mod tests {
             logical_region_id.table_id(),
             &tag_columns,
             &[0, 1],
+            TsidHash::Fxhash,
         )
         .unwrap();
         let primary_key_index = batch.schema().index_of(PRIMARY_KEY_COLUMN_NAME).unwrap();
@@ -514,6 +514,7 @@ mod tests {
             logical_region_id.table_id(),
             &tag_columns,
             &non_tag_indices,
+            TsidHash::Fxhash,
         )
         .unwrap();
         assert_eq!(
@@ -556,7 +557,7 @@ mod tests {
 
         let stat = env.mito().region_statistic(physical_region_id).unwrap();
         assert_eq!(stat.sst_num, 0);
-        let reopened = if close {
+        if close {
             env.metric()
                 .handle_request(
                     physical_region_id,
@@ -564,28 +565,16 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            // Recreating the wrapper prevents its metadata cache from hiding data loss.
-            MetricEngine::try_new(env.mito(), Default::default()).unwrap()
         } else {
             // Stopping workers without Close exercises recovery from WAL alone.
             env.reopen_engine(Default::default()).await;
-            env.metric()
-        };
-        reopened.inner.flush_task.stop().await.unwrap();
+            env.metric().inner.flush_task.stop().await.unwrap();
+        }
+        let reopened = env.metric();
         reopened
             .handle_request(
                 physical_region_id,
-                RegionRequest::Open(RegionOpenRequest {
-                    engine: METRIC_ENGINE_NAME.to_string(),
-                    table_dir: TestEnv::default_table_dir(),
-                    path_type: PathType::Bare,
-                    options: [(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new())]
-                        .into_iter()
-                        .collect(),
-                    skip_wal_replay: false,
-                    checkpoint: None,
-                    requirements: Default::default(),
-                }),
+                RegionRequest::Open(test_util::open_default_physical_region_request()),
             )
             .await
             .unwrap();
@@ -604,6 +593,67 @@ mod tests {
             if skip_wal && !close { 0 } else { 6 },
         );
         batches.pretty_print().unwrap()
+    }
+
+    /// A bulk insert the datanode transforms for a Narthex logical region stores the id of the
+    /// physical region's hash, not the FxHash one.
+    #[tokio::test]
+    async fn test_narthex_bulk_insert_uses_the_region_hash() {
+        let env = TestEnv::new().await;
+        let physical_region_id = env.default_physical_region_id();
+        env.create_narthex_physical_region(
+            physical_region_id,
+            &TestEnv::default_table_dir(),
+            vec![("sst_format".to_string(), "narthex".to_string())],
+        )
+        .await;
+        let logical_region_id = env.default_logical_region_id();
+        let request = test_util::create_logical_region_request(
+            &["job"],
+            physical_region_id,
+            &table_dir("test", logical_region_id.table_id()),
+        );
+        env.metric()
+            .handle_request(logical_region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        env.metric().inner.flush_task.stop().await.unwrap();
+
+        // The datanode transforms these logical rows itself.
+        env.metric()
+            .handle_request(
+                logical_region_id,
+                build_bulk_request(logical_region_id, build_logical_batch(0, 2), false),
+            )
+            .await
+            .unwrap();
+
+        let stream = env
+            .metric()
+            .scan_to_stream(physical_region_id, ScanRequest::default())
+            .await
+            .unwrap();
+        let batches = RecordBatches::try_collect(stream).await.unwrap();
+        let mut tsids = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name(store_api::metric_engine_consts::DATA_SCHEMA_TSID_COLUMN_NAME)
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<datatypes::arrow::array::UInt64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        tsids.sort_unstable();
+        tsids.dedup();
+        assert_eq!(tsids.len(), 1, "{tsids:?}");
+        assert_eq!(
+            tsids[0],
+            TsidHash::Xxh3.tsid_from_sorted_tags([("job", "tag_0")].into_iter())
+        );
     }
 
     #[tokio::test]

@@ -26,9 +26,11 @@ use async_stream::try_stream;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use common_base::readable_size::ReadableSize;
+use common_error::ext::BoxedError;
 use common_recordbatch::{RecordBatch, SendableRecordBatchStream};
 use datafusion::prelude::{col, lit};
 use futures_util::TryStreamExt;
+use futures_util::future::try_join_all;
 use futures_util::stream::BoxStream;
 use mito2::engine::MitoEngine;
 use moka::future::Cache;
@@ -254,13 +256,34 @@ impl MetadataRegion {
 
         // remove region key and column keys
         column_keys.push(region_key);
-        self.delete(region_id, &column_keys).await?;
+        self.delete(region_id, &column_keys).await
+    }
 
+    /// Removes the lock of a logical region, the reverse of [`Self::open_logical_region`].
+    pub async fn close_logical_region(&self, logical_region_id: RegionId) {
         self.logical_region_lock
             .write()
             .await
             .remove(&logical_region_id);
+    }
 
+    /// Waits until the metadata written so far to each of the physical regions is durable.
+    ///
+    /// A DDL calls it after its last metadata write and without holding a logical region lock,
+    /// because the catalog must not name a logical region or a column that a crash can still take
+    /// back.
+    pub(crate) async fn wait_durable(
+        &self,
+        physical_region_ids: impl IntoIterator<Item = RegionId>,
+    ) -> Result<()> {
+        let waits = physical_region_ids.into_iter().map(|region_id| {
+            self.mito
+                .wait_region_durable(utils::to_metadata_region_id(region_id))
+        });
+        try_join_all(waits)
+            .await
+            .map_err(BoxedError::new)
+            .context(MitoWriteOperationSnafu)?;
         Ok(())
     }
 
@@ -598,6 +621,17 @@ impl MetadataRegion {
         let delete_request = Self::build_delete_request(keys);
         self.write_metadata(metadata_region_id, RegionRequest::Delete(delete_request))
             .await
+    }
+
+    /// Drops the cached contents of the physical region's metadata region.
+    ///
+    /// Waits for in-flight cache fills, so none started before this call
+    /// publishes its result after it.
+    pub(crate) async fn invalidate_cache(&self, physical_region_id: RegionId) {
+        let metadata_region_id = utils::to_metadata_region_id(physical_region_id);
+        let cache_access_lock = self.cache_access_lock(metadata_region_id);
+        let _cache_guard = cache_access_lock.write().await;
+        self.cache.invalidate(&metadata_region_id).await;
     }
 
     /// Writes metadata and invalidates the corresponding cache entry.

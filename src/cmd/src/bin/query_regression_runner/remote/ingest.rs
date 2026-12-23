@@ -68,7 +68,6 @@ fn render_promql_rollup_cache(cache: &PromqlRollupCache) -> Result<String> {
     let mut text = String::from("\n[promql_rollup_cache]\nenable = true\n");
     for (key, value) in [
         ("max_bytes", &cache.max_bytes),
-        ("chunk", &cache.chunk),
         ("tail", &cache.tail),
         ("ttl", &cache.ttl),
     ] {
@@ -533,18 +532,14 @@ mod tests {
     fn the_runner_reads_the_fixture_rollup_cache_json_without_defaults() {
         // The plan JSON the query_perf_fixture test pins, read as the runner does.
         let cache: PromqlRollupCache =
-            serde_json::from_str(r#"{"max_bytes":"256MB","chunk":"5m","tail":"0s","ttl":"1h"}"#)
-                .unwrap();
+            serde_json::from_str(r#"{"max_bytes":"256MB","tail":"0s","ttl":"1h"}"#).unwrap();
         assert_eq!(Some("256MB"), cache.max_bytes.as_deref());
-        assert_eq!(Some("5m"), cache.chunk.as_deref());
         assert_eq!(Some("0s"), cache.tail.as_deref());
         assert_eq!(Some("1h"), cache.ttl.as_deref());
 
         let cache: PromqlRollupCache =
-            serde_json::from_str(r#"{"max_bytes":null,"chunk":null,"tail":"0s","ttl":"1h"}"#)
-                .unwrap();
+            serde_json::from_str(r#"{"max_bytes":null,"tail":"0s","ttl":"1h"}"#).unwrap();
         assert_eq!(None, cache.max_bytes);
-        assert_eq!(None, cache.chunk);
         assert_eq!(
             Some("0s"),
             cache.tail.as_deref(),
@@ -556,8 +551,7 @@ mod tests {
     #[test]
     fn the_candidate_render_writes_only_the_bounds_the_case_sets() {
         let store = prom_store(Some(
-            serde_json::from_str(r#"{"max_bytes":null,"chunk":null,"tail":"0s","ttl":"1h"}"#)
-                .unwrap(),
+            serde_json::from_str(r#"{"max_bytes":null,"tail":"0s","ttl":"1h"}"#).unwrap(),
         ));
         let base = frontend_prom_config(&store, RemoteTarget::Base).unwrap();
         assert!(!base.contains("[promql_rollup_cache]"));

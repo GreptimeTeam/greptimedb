@@ -24,6 +24,7 @@ use itertools::Itertools;
 use serde::Serialize;
 use snafu::ResultExt;
 use sqlparser::ast::{ColumnOptionDef, DataType, Expr, visit_expressions_mut};
+use sqlparser::dialect::Dialect;
 use sqlparser_derive::{Visit, VisitMut};
 
 use crate::ast::{ColumnDef, Ident, ObjectName};
@@ -31,6 +32,8 @@ use crate::error::{
     InvalidFlowQuerySnafu, InvalidSqlSnafu, Result, SetCompressionOptionSnafu,
     SetFulltextOptionSnafu, SetSkippingIndexOptionSnafu,
 };
+use crate::parser::ParserContext;
+use crate::parsers::utils;
 use crate::statements::query::Query as GtQuery;
 use crate::statements::statement::Statement;
 use crate::statements::tql::Tql;
@@ -155,6 +158,15 @@ pub struct ColumnExtensions {
 
     /// Fulltext index options.
     pub fulltext_index_options: Option<OptionMap>,
+    /// HLL distinct-count sketch precision.
+    #[cfg(feature = "enterprise")]
+    pub hll_precision: Option<u8>,
+    /// MG frequent-items sketch capacity.
+    #[cfg(feature = "enterprise")]
+    pub mg_capacity: Option<u32>,
+    /// KLL quantile sketch parameters.
+    #[cfg(feature = "enterprise")]
+    pub kll_capacity: Option<u16>,
     /// Skipping index options.
     pub skipping_index_options: Option<OptionMap>,
     /// Inverted index options.
@@ -202,31 +214,14 @@ impl Display for Json2Options {
             f.write_char(' ')?;
             write_data_type(f, &hint.data_type)?;
             if let Some(options) = &hint.skipping_index {
-                write!(
-                    f,
-                    " SKIPPING INDEX WITH (granularity = '{}', false_positive_rate = '{}', type = '{}')",
-                    options.granularity,
-                    options.false_positive_rate(),
-                    options.index_type
-                )?;
+                f.write_char(' ')?;
+                write_skipping_index(f, options)?;
             }
             if let Some(options) = &hint.fulltext_index
                 && options.enable
             {
-                write!(
-                    f,
-                    " FULLTEXT INDEX WITH (analyzer = '{}', case_sensitive = '{}', backend = '{}'",
-                    options.analyzer, options.case_sensitive, options.backend
-                )?;
-                if options.backend == datatypes::schema::FulltextBackend::Bloom {
-                    write!(
-                        f,
-                        ", granularity = '{}', false_positive_rate = '{}'",
-                        options.granularity,
-                        options.false_positive_rate()
-                    )?;
-                }
-                f.write_char(')')?;
+                f.write_char(' ')?;
+                write_fulltext_index(f, options)?;
             }
             if hint.inverted_index {
                 f.write_str(" INVERTED INDEX")?;
@@ -234,6 +229,42 @@ impl Display for Json2Options {
         }
         f.write_str("\n  )")
     }
+}
+
+/// Writes a SKIPPING INDEX clause for a column or JSON2 type hint.
+pub(crate) fn write_skipping_index(
+    f: &mut Formatter<'_>,
+    options: &SkippingIndexOptions,
+) -> std::fmt::Result {
+    write!(
+        f,
+        "SKIPPING INDEX WITH (granularity = '{}', false_positive_rate = '{}', type = '{}')",
+        options.granularity,
+        options.false_positive_rate(),
+        options.index_type
+    )
+}
+
+/// Writes a FULLTEXT INDEX clause, including granularity and false positive rate
+/// only for [`datatypes::schema::FulltextBackend::Bloom`].
+pub(crate) fn write_fulltext_index(
+    f: &mut Formatter<'_>,
+    options: &FulltextOptions,
+) -> std::fmt::Result {
+    write!(
+        f,
+        "FULLTEXT INDEX WITH (analyzer = '{}', case_sensitive = '{}', backend = '{}'",
+        options.analyzer, options.case_sensitive, options.backend
+    )?;
+    if options.backend == datatypes::schema::FulltextBackend::Bloom {
+        write!(
+            f,
+            ", granularity = '{}', false_positive_rate = '{}'",
+            options.granularity,
+            options.false_positive_rate()
+        )?;
+    }
+    f.write_char(')')
 }
 
 impl Json2Options {
@@ -313,6 +344,19 @@ impl Column {
         }
         for option in &self.column_def.options {
             write!(f, " {option}")?;
+        }
+
+        #[cfg(feature = "enterprise")]
+        if let Some(precision) = self.extensions.hll_precision {
+            write!(f, " HLL INDEX WITH(precision={precision})")?;
+        }
+        #[cfg(feature = "enterprise")]
+        if let Some(capacity) = self.extensions.mg_capacity {
+            write!(f, " MG INDEX WITH(capacity={capacity})")?;
+        }
+        #[cfg(feature = "enterprise")]
+        if let Some(capacity) = self.extensions.kll_capacity {
+            write!(f, " KLL INDEX WITH(capacity={capacity})")?;
         }
 
         for (kind, options) in [
@@ -611,13 +655,19 @@ pub struct CreateTableLike {
     pub table_name: ObjectName,
     /// The table that is designated to be imitated by `Like`
     pub source_name: ObjectName,
+    /// Allows an existing destination table. The source table must still exist.
+    pub if_not_exists: bool,
 }
 
 impl Display for CreateTableLike {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let table_name = &self.table_name;
         let source_name = &self.source_name;
-        write!(f, r#"CREATE TABLE {table_name} LIKE {source_name}"#)
+        write!(f, "CREATE TABLE ")?;
+        if self.if_not_exists {
+            write!(f, "IF NOT EXISTS ")?;
+        }
+        write!(f, "{table_name} LIKE {source_name}")
     }
 }
 
@@ -669,6 +719,19 @@ impl std::fmt::Display for SqlOrTql {
 }
 
 impl SqlOrTql {
+    /// Formats a stored flow query for SHOW CREATE FLOW and information_schema.flows.
+    /// TQL parsing evaluates `now()`, so keep the original text for TQL and TQL CTEs.
+    pub fn parse_for_display(dialect: &dyn Dialect, sql: &str) -> Result<Self> {
+        let stmt = ParserContext::new(dialect, sql)?.parse_statement()?;
+        match stmt {
+            Statement::Query(query) if !utils::has_tql_cte(&query) => {
+                let formatted = query.to_string();
+                Ok(Self::Sql(*query, formatted))
+            }
+            _ => Self::try_from_statement(stmt, sql),
+        }
+    }
+
     pub fn try_from_statement(
         value: Statement,
         original_query: &str,
@@ -1351,25 +1414,33 @@ WITH(
 
     #[test]
     fn test_display_create_table_like() {
-        let sql = r"create table t2 like t1;";
-        let stmts =
-            ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default())
-                .unwrap();
-        assert_eq!(1, stmts.len());
-        assert_matches!(&stmts[0], Statement::CreateTableLike { .. });
+        for (sql, expected) in [
+            ("create table t2 like t1;", "CREATE TABLE t2 LIKE t1"),
+            (
+                "create table if not exists t2 like t1;",
+                "CREATE TABLE IF NOT EXISTS t2 LIKE t1",
+            ),
+        ] {
+            let stmts = ParserContext::create_with_dialect(
+                sql,
+                &GreptimeDbDialect {},
+                ParseOptions::default(),
+            )
+            .unwrap();
+            let [Statement::CreateTableLike(create)] = stmts.as_slice() else {
+                panic!("expected a single CreateTableLike statement, got {stmts:?}");
+            };
 
-        match &stmts[0] {
-            Statement::CreateTableLike(create) => {
-                let new_sql = format!("\n{}", create);
-                assert_eq!(
-                    r#"
-CREATE TABLE t2 LIKE t1"#,
-                    &new_sql
-                );
-            }
-            _ => {
-                unreachable!();
-            }
+            let formatted = create.to_string();
+            assert_eq!(expected, formatted);
+
+            let reparsed = ParserContext::create_with_dialect(
+                &formatted,
+                &GreptimeDbDialect {},
+                ParseOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(reparsed, stmts);
         }
     }
 
@@ -1414,6 +1485,20 @@ WITH(
                 unreachable!();
             }
         }
+    }
+
+    #[test]
+    fn test_display_stored_flow_query() {
+        let tql = "TQL EVAL (now() - '1m'::interval, now(), '5s') metric";
+        for sql in [
+            tql.to_string(),
+            format!("WITH m AS ({tql}) SELECT * FROM m"),
+        ] {
+            let query = SqlOrTql::parse_for_display(&GreptimeDbDialect {}, &sql).unwrap();
+            assert_eq!(query.to_string(), sql);
+        }
+        let query = SqlOrTql::parse_for_display(&GreptimeDbDialect {}, "select 1").unwrap();
+        assert_eq!(query.to_string(), "SELECT 1");
     }
 
     #[test]

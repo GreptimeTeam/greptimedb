@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod default_serializer;
 mod df_substrait;
 pub mod error;
 pub mod extension_serializer;
@@ -25,7 +26,8 @@ pub use datafusion_substrait::extensions::Extensions;
 pub use datafusion_substrait::substrait as substrait_proto_df;
 pub use datafusion_substrait::{logical_plan as df_logical_plan, variation_const};
 
-pub use crate::df_substrait::DFLogicalSubstraitConvertor;
+pub use crate::default_serializer::DefaultSerializer;
+pub use crate::df_substrait::{DFLogicalSubstraitConvertor, LogicalPlanEncoder};
 #[async_trait]
 pub trait SubstraitPlan {
     type Error: std::error::Error;

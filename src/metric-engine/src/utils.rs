@@ -39,13 +39,22 @@ pub fn to_data_region_id(region_id: RegionId) -> RegionId {
     RegionId::with_group_and_seq(table_id, METRIC_DATA_REGION_GROUP, region_sequence)
 }
 
-/// Get the region statistic of the given [RegionId].
+/// Retrieves the region statistics for the given [RegionId].
 pub fn get_region_statistic(mito: &MitoEngine, region_id: RegionId) -> Option<RegionStatistic> {
+    get_region_statistic_with(region_id, |id| mito.region_statistic(id))
+}
+
+/// Looks up the data and metadata halves of a physical region and merges their statistics
+/// when both are present.
+pub(crate) fn get_region_statistic_with(
+    region_id: RegionId,
+    lookup: impl Fn(RegionId) -> Option<RegionStatistic>,
+) -> Option<RegionStatistic> {
     let metadata_region_id = to_metadata_region_id(region_id);
     let data_region_id = to_data_region_id(region_id);
 
-    let metadata_stat = mito.region_statistic(metadata_region_id);
-    let data_stat = mito.region_statistic(data_region_id);
+    let metadata_stat = lookup(metadata_region_id);
+    let data_stat = lookup(data_region_id);
 
     match (&metadata_stat, &data_stat) {
         (Some(metadata_stat), Some(data_stat)) => {

@@ -18,20 +18,20 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use async_stream::try_stream;
 use common_catalog::consts::{
-    DEFAULT_CATALOG_NAME, DEFAULT_PRIVATE_SCHEMA_NAME, DEFAULT_SCHEMA_NAME,
-    INFORMATION_SCHEMA_NAME, PG_CATALOG_NAME,
+    DASHBOARD_TABLE_NAME, DEFAULT_CATALOG_NAME, DEFAULT_PRIVATE_SCHEMA_NAME, DEFAULT_SCHEMA_NAME,
+    INFORMATION_SCHEMA_NAME, PG_CATALOG_NAME, PIPELINE_TABLE_NAME,
 };
 use common_error::ext::BoxedError;
 use common_meta::cache::{
     LayeredCacheRegistryRef, TableInfoCacheRef, TableNameCacheRef, TableRoute, TableRouteCacheRef,
     ViewInfoCacheRef,
 };
-use common_meta::key::TableMetadataManagerRef;
 use common_meta::key::catalog_name::CatalogNameKey;
 use common_meta::key::flow::FlowMetadataManager;
 use common_meta::key::schema_name::SchemaNameKey;
 use common_meta::key::table_info::TableInfoValue;
 use common_meta::key::table_name::TableNameKey;
+use common_meta::key::{MetadataKey, TableMetadataManagerRef};
 use common_meta::kv_backend::KvBackendRef;
 use common_procedure::ProcedureManagerRef;
 use futures_util::stream::BoxStream;
@@ -39,12 +39,12 @@ use futures_util::{Stream, StreamExt, TryStreamExt};
 use itertools::Either;
 use moka::sync::Cache;
 use partition::manager::PartitionRuleManagerRef;
-use session::context::{Channel, QueryContext};
+use session::context::{Channel, QueryContext, QueryContextRef};
 use snafu::prelude::*;
-use store_api::metric_engine_consts::METRIC_ENGINE_NAME;
+use store_api::metric_engine_consts::{LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME};
 use table::TableRef;
 use table::dist_table::DistTable;
-use table::metadata::{TableId, TableInfoRef};
+use table::metadata::{TableId, TableInfo, TableInfoRef};
 use table::table::PartitionRules;
 use table::table_name::TableName;
 
@@ -52,10 +52,11 @@ use crate::CatalogManager;
 use crate::batch_scan::BatchScanner;
 use crate::error::{
     CacheNotFoundSnafu, GetTableCacheSnafu, ListCatalogsSnafu, ListSchemasSnafu, ListTablesSnafu,
-    Result, TableMetadataManagerSnafu,
+    QueryAccessDeniedSnafu, Result, TableMetadataManagerSnafu,
 };
 use crate::information_schema::{
     InformationExtensionRef, InformationSchemaProvider, InformationSchemaTableFactoryRef,
+    QueryOptionValueProviderRef,
 };
 use crate::kvbackend::TableCacheRef;
 use crate::process_manager::ProcessManagerRef;
@@ -63,6 +64,10 @@ use crate::system_schema::SystemSchemaProvider;
 use crate::system_schema::numbers_table_provider::NumbersTableProvider;
 use crate::system_schema::pg_catalog::PGCatalogProvider;
 use crate::system_schema::semantic_graph::{EntityGraphProviderRef, SemanticGraphTableProvider};
+use crate::system_schema::stored_table::{StoredTableReader, restrict_stored_table};
+use crate::system_schema::visibility::{
+    MetadataObject, MetadataResource, MetadataVisibilityProviderRef, RowVisibility,
+};
 
 /// Access all existing catalog, schema and tables.
 ///
@@ -79,6 +84,15 @@ pub struct KvBackendCatalogManager {
     /// stays shared across `Clone`s of the manager (a plain `OnceLock` would
     /// fork on clone).
     pub(super) entity_graph_provider: Arc<OnceLock<EntityGraphProviderRef>>,
+    /// Resolves `query.*` options to their effective values for
+    /// `information_schema.session_variables`; set once the query engine
+    /// exists, until when the table omits those options.
+    pub(crate) query_option_value_provider: Arc<OnceLock<QueryOptionValueProviderRef>>,
+    /// Narrows system metadata rows to what the querying user
+    /// may read. Injected by the frontend once the permission checker exists;
+    /// `None` keeps the unfiltered enumeration (OSS default checker).
+    pub(super) metadata_visibility_provider: Arc<OnceLock<MetadataVisibilityProviderRef>>,
+    pub(super) stored_table_reader: Arc<OnceLock<Arc<dyn StoredTableReader>>>,
     /// Manages partition rules.
     pub(super) partition_manager: PartitionRuleManagerRef,
     /// Manages table metadata.
@@ -99,7 +113,11 @@ impl KvBackendCatalogManager {
         &self.system_catalog.information_schema_provider
     }
 
-    pub(crate) async fn schema_options(&self, catalog: &str) -> Result<BTreeMap<String, String>> {
+    pub(crate) async fn schema_options(
+        &self,
+        catalog: &str,
+        query_ctx: Option<&QueryContext>,
+    ) -> Result<BTreeMap<String, String>> {
         let mut schemas = self
             .table_metadata_manager
             .schema_manager()
@@ -109,7 +127,7 @@ impl KvBackendCatalogManager {
             .await
             .map_err(BoxedError::new)
             .context(ListSchemasSnafu { catalog })?;
-        for name in self.system_catalog.schema_names(None) {
+        for name in self.system_catalog.schema_names(query_ctx) {
             schemas.entry(name).or_default();
         }
         Ok(schemas)
@@ -143,6 +161,76 @@ impl KvBackendCatalogManager {
         let _ = self.entity_graph_provider.set(provider);
     }
 
+    /// Returns the query-option resolver, or `None` if it has not been injected
+    /// yet. `information_schema.session_variables` omits `query.*` options until
+    /// it is set.
+    pub fn query_option_value_provider(&self) -> Option<QueryOptionValueProviderRef> {
+        self.query_option_value_provider.get().cloned()
+    }
+
+    /// Injects the query-option resolver once the query engine exists. A second
+    /// call is a no-op (the first binding wins).
+    pub fn set_query_option_value_provider(&self, provider: QueryOptionValueProviderRef) {
+        let _ = self.query_option_value_provider.set(provider);
+    }
+
+    /// Returns the metadata-visibility provider, or `None` when none has been
+    /// injected. System tables then enumerate the whole catalog.
+    pub fn metadata_visibility_provider(&self) -> Option<MetadataVisibilityProviderRef> {
+        self.metadata_visibility_provider.get().cloned()
+    }
+
+    /// Injects the metadata-visibility provider once. A second call is a no-op
+    /// (the first binding wins), mirroring [`Self::set_entity_graph_provider`].
+    pub fn set_metadata_visibility_provider(&self, provider: MetadataVisibilityProviderRef) {
+        let _ = self.metadata_visibility_provider.set(provider);
+    }
+
+    pub fn set_stored_table_reader(&self, reader: Arc<dyn StoredTableReader>) {
+        let _ = self.stored_table_reader.set(reader);
+    }
+
+    /// The management delete path already authorized the dashboard by name and needs
+    /// its original storage keys, even when the caller has no read grant.
+    pub async fn dashboard_storage_table(&self, catalog: &str) -> Result<Option<TableRef>> {
+        self.cached_table(catalog, DEFAULT_PRIVATE_SCHEMA_NAME, DASHBOARD_TABLE_NAME)
+            .await
+    }
+
+    async fn cached_table(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+    ) -> Result<Option<TableRef>> {
+        let cache: TableCacheRef = self.cache_registry.get().context(CacheNotFoundSnafu {
+            name: "table_cache",
+        })?;
+        cache
+            .get_by_ref(&TableName::new(catalog, schema, table))
+            .await
+            .context(GetTableCacheSnafu)
+    }
+
+    /// A physical table under `greptime_private` that stores catalog-scoped
+    /// resources is narrowed to the rows the caller may read, keyed by the
+    /// resource name in each row.
+    fn apply_row_visibility(&self, table: TableRef) -> TableRef {
+        let info = table.table_info();
+        if info.schema_name != DEFAULT_PRIVATE_SCHEMA_NAME {
+            return table;
+        }
+        let kind = match info.name.as_str() {
+            DASHBOARD_TABLE_NAME => MetadataResource::Dashboard,
+            PIPELINE_TABLE_NAME => MetadataResource::Pipeline,
+            _ => return table,
+        };
+        let Some(policy) = self.metadata_visibility_provider() else {
+            return table;
+        };
+        restrict_stored_table(table, kind, policy, self.stored_table_reader.get().cloned())
+    }
+
     pub fn partition_manager(&self) -> PartitionRuleManagerRef {
         self.partition_manager.clone()
     }
@@ -155,8 +243,10 @@ impl KvBackendCatalogManager {
         self.procedure_manager.clone()
     }
 
-    // Override logical table's partition key indices with physical table's.
-    async fn override_logical_table_partition_key_indices(
+    // Rebuild the logical table view with the physical table's current info: override
+    // its partition key indices from the physical table, and refresh its stored
+    // `on_physical_table` option to the physical table's current name.
+    async fn override_logical_table_with_physical_info(
         table_route_cache: &TableRouteCacheRef,
         table_info_cache: &TableInfoCacheRef,
         table: TableRef,
@@ -239,6 +329,17 @@ impl KvBackendCatalogManager {
     fn logical_table(info: TableInfoRef, physical_table_info: &TableInfoRef) -> TableRef {
         let mut new_table_info = info.as_ref().clone();
 
+        // The stored `on_physical_table` is the CREATE-time physical table name; renaming
+        // the physical table does not update dependent logical tables' metadata.
+        if let Some(physical_table_name) = new_table_info
+            .meta
+            .options
+            .extra_options
+            .get_mut(LOGICAL_TABLE_METADATA_KEY)
+        {
+            *physical_table_name = physical_table_info.name.clone();
+        }
+
         let mut phy_part_cols_not_in_logical_table = vec![];
 
         // Remap partition key indices from physical table to logical table
@@ -285,6 +386,33 @@ impl KvBackendCatalogManager {
 impl CatalogManager for KvBackendCatalogManager {
     fn as_any(&self) -> &dyn Any {
         self
+    }
+
+    fn partition_rule_manager(&self) -> Option<PartitionRuleManagerRef> {
+        Some(self.partition_manager())
+    }
+
+    fn information_extension(&self) -> Option<InformationExtensionRef> {
+        Some(KvBackendCatalogManager::information_extension(self))
+    }
+
+    fn view_info_cache(&self) -> Result<ViewInfoCacheRef> {
+        KvBackendCatalogManager::view_info_cache(self)
+    }
+
+    fn authorize_system_table(
+        &self,
+        catalog: &str,
+        schema: &str,
+        info: &TableInfo,
+        query_ctx: Option<&QueryContextRef>,
+    ) -> Result<()> {
+        let visibility = RowVisibility::for_scan(self, query_ctx, catalog, schema)?;
+        ensure!(
+            visibility.is_visible(MetadataObject::table(catalog, schema, info))?,
+            QueryAccessDeniedSnafu { catalog, schema }
+        );
+        Ok(())
     }
 
     async fn catalog_names(&self) -> Result<Vec<String>> {
@@ -360,11 +488,17 @@ impl CatalogManager for KvBackendCatalogManager {
             return Ok(true);
         }
 
+        // Use `kv_backend().get` rather than `schema_manager().exists` so distributed
+        // frontends hit `CachedKvBackend::get` instead of forwarding an uncached
+        // `RangeRequest` RPC to metasrv on every call. Checking raw key presence also
+        // avoids deserializing `SchemaNameValue` and tolerates legacy `b"null"` entries.
+        let key = SchemaNameKey::new(catalog, schema).to_bytes();
         self.table_metadata_manager
-            .schema_manager()
-            .exists(SchemaNameKey::new(catalog, schema))
+            .kv_backend()
+            .get(&key)
             .await
             .context(TableMetadataManagerSnafu)
+            .map(|kv| kv.is_some())
     }
 
     async fn table_exists(
@@ -394,7 +528,6 @@ impl CatalogManager for KvBackendCatalogManager {
         table_name: &str,
         query_ctx: Option<&QueryContext>,
     ) -> Result<Option<TableRef>> {
-        let channel = query_ctx.map_or(Channel::Unknown, |ctx| ctx.channel());
         if let Some(table) =
             self.system_catalog
                 .table(catalog_name, schema_name, table_name, query_ctx)
@@ -402,20 +535,10 @@ impl CatalogManager for KvBackendCatalogManager {
             return Ok(Some(table));
         }
 
-        let table_cache: TableCacheRef = self.cache_registry.get().context(CacheNotFoundSnafu {
-            name: "table_cache",
-        })?;
-
-        let table = table_cache
-            .get_by_ref(&TableName {
-                catalog_name: catalog_name.to_string(),
-                schema_name: schema_name.to_string(),
-                table_name: table_name.to_string(),
-            })
-            .await
-            .context(GetTableCacheSnafu)?;
-
-        if let Some(table) = table {
+        if let Some(table) = self
+            .cached_table(catalog_name, schema_name, table_name)
+            .await?
+        {
             let table_route_cache: TableRouteCacheRef =
                 self.cache_registry.get().context(CacheNotFoundSnafu {
                     name: "table_route_cache",
@@ -424,23 +547,13 @@ impl CatalogManager for KvBackendCatalogManager {
                 self.cache_registry.get().context(CacheNotFoundSnafu {
                     name: "table_info_cache",
                 })?;
-            return Self::override_logical_table_partition_key_indices(
+            return Self::override_logical_table_with_physical_info(
                 &table_route_cache,
                 &table_info_cache,
                 table,
             )
             .await
-            .map(Some);
-        }
-
-        if channel == Channel::Postgres {
-            // falldown to pg_catalog
-            if let Some(table) =
-                self.system_catalog
-                    .table(catalog_name, PG_CATALOG_NAME, table_name, query_ctx)
-            {
-                return Ok(Some(table));
-            }
+            .map(|table| Some(self.apply_row_visibility(table)));
         }
 
         Ok(None)
@@ -453,7 +566,6 @@ impl CatalogManager for KvBackendCatalogManager {
         table_name: &str,
         query_ctx: Option<&QueryContext>,
     ) -> Result<Option<TableId>> {
-        let channel = query_ctx.map_or(Channel::Unknown, |ctx| ctx.channel());
         if let Some(table) =
             self.system_catalog
                 .table(catalog_name, schema_name, table_name, query_ctx)
@@ -466,30 +578,14 @@ impl CatalogManager for KvBackendCatalogManager {
                 name: "table_name_cache",
             })?;
 
-        let table = table_cache
+        table_cache
             .get_by_ref(&TableName {
                 catalog_name: catalog_name.to_string(),
                 schema_name: schema_name.to_string(),
                 table_name: table_name.to_string(),
             })
             .await
-            .context(GetTableCacheSnafu)?;
-
-        if let Some(table) = table {
-            return Ok(Some(table));
-        }
-
-        if channel == Channel::Postgres {
-            // falldown to pg_catalog
-            if let Some(table) =
-                self.system_catalog
-                    .table(catalog_name, PG_CATALOG_NAME, table_name, query_ctx)
-            {
-                return Ok(Some(table.table_info().table_id()));
-            }
-        }
-
-        Ok(None)
+            .context(GetTableCacheSnafu)
     }
 
     async fn table_ids(&self, names: &[TableName]) -> Result<Vec<Option<TableId>>> {
@@ -561,7 +657,7 @@ impl CatalogManager for KvBackendCatalogManager {
         let tables = table_info_values
             .into_values()
             .filter(|t| t.table_info.catalog_name == catalog && t.table_info.schema_name == schema)
-            .map(build_table)
+            .map(|value| self.apply_row_visibility(build_table(value)))
             .collect::<Vec<_>>();
 
         Ok(tables)
@@ -584,7 +680,7 @@ impl CatalogManager for KvBackendCatalogManager {
             let mut batches = std::pin::pin!(batches);
             while let Some(batch) = batches.try_next().await? {
                 for table in batch {
-                    yield table;
+                    yield self.apply_row_visibility(table);
                 }
             }
         }
@@ -645,7 +741,8 @@ impl KvBackendCatalogManager {
             let mut batches = self.user_table_ids(catalog, schema).ready_chunks(BATCH_SIZE);
             while let Some(batch) = batches.next().await {
                 let ids = batch.into_iter().collect::<Result<Vec<_>>>()?;
-                yield Either::Right(Self::load_tables(ids, &infos, &routes).await?);
+                let tables = Self::load_tables(ids, &infos, &routes).await?;
+                yield Either::Right(tables.map(|table| self.apply_row_visibility(table)));
             }
         }
     }
@@ -754,10 +851,15 @@ impl SystemCatalog {
                         .with_extra_table_factories(self.extra_information_table_factories.clone());
                     Arc::new(provider)
                 });
-            information_schema_provider.table(table_name)
+            // Caller-scoped tables and resource tables use the resolving
+            // context for direct scans. SQL scans use the execution context.
+            information_schema_provider
+                .table_for_query(table_name, query_ctx.cloned().map(Arc::new))
         } else if schema == PG_CATALOG_NAME && channel == Channel::Postgres {
+            let query_ctx = query_ctx.cloned().map(Arc::new);
             if catalog == DEFAULT_CATALOG_NAME {
-                self.pg_catalog_provider.table(table_name)
+                self.pg_catalog_provider
+                    .table_for_query(table_name, query_ctx)
             } else {
                 let pg_catalog_provider =
                     self.pg_catalog_cache.get_with_by_ref(catalog, move || {
@@ -766,7 +868,7 @@ impl SystemCatalog {
                             self.catalog_manager.clone(),
                         ))
                     });
-                pg_catalog_provider.table(table_name)
+                pg_catalog_provider.table_for_query(table_name, query_ctx)
             }
         } else if schema == DEFAULT_SCHEMA_NAME {
             self.numbers_table_provider.table(table_name)
@@ -806,6 +908,7 @@ mod tests {
     use table::table::numbers::NUMBERS_TABLE_NAME;
 
     use super::*;
+    use crate::system_schema::visibility::{MetadataObject, MetadataVisibilityProvider};
 
     fn batch_lookup_manager(
         backend: KvBackendRef,
@@ -817,6 +920,85 @@ mod tests {
             registry,
         )
         .build()
+    }
+
+    fn pg_catalog_manager() -> Arc<KvBackendCatalogManager> {
+        let backend = Arc::new(MemoryKvBackend::default());
+        let registry = cache::build_datanode_layered_cache_registry(backend.clone());
+        batch_lookup_manager(backend, Arc::new(registry))
+    }
+
+    // Both paths must resolve exactly the requested schema and agree on table identity.
+    async fn pg_lookup(
+        manager: &KvBackendCatalogManager,
+        schema: &str,
+        name: &str,
+        channel: Option<Channel>,
+    ) -> Option<TableId> {
+        let ctx = channel.map(|channel| {
+            QueryContext::with_channel(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, channel)
+        });
+        let table = manager
+            .table(DEFAULT_CATALOG_NAME, schema, name, ctx.as_ref())
+            .await
+            .unwrap();
+        let id = manager
+            .table_id(DEFAULT_CATALOG_NAME, schema, name, ctx.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            id,
+            table.map(|table| {
+                let info = table.table_info();
+                assert_eq!(info.schema_name, schema);
+                assert_eq!(info.name, name);
+                info.table_id()
+            })
+        );
+        id
+    }
+
+    #[tokio::test]
+    async fn test_pg_catalog_qualified_miss() {
+        let manager = pg_catalog_manager();
+        for (schema, name) in [(DEFAULT_SCHEMA_NAME, "pg_class"), ("my_db", "pg_tables")] {
+            let id = pg_lookup(&manager, schema, name, Some(Channel::Postgres)).await;
+            assert_eq!(id, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pg_catalog_channel_gating() {
+        let manager = pg_catalog_manager();
+        for channel in [
+            Some(Channel::Postgres),
+            Some(Channel::Mysql),
+            Some(Channel::HttpSql),
+            None,
+        ] {
+            let id = pg_lookup(&manager, PG_CATALOG_NAME, "pg_class", channel).await;
+            assert_eq!(id.is_some(), channel == Some(Channel::Postgres));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pg_catalog_local_name_collision() {
+        let manager = pg_catalog_manager();
+        manager
+            .table_metadata_manager
+            .create_table_metadata(
+                test_create_table_task("pg_tables", 1024).table_info,
+                TableRouteValue::physical(vec![]),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+
+        let pg = Some(Channel::Postgres);
+        let local = pg_lookup(&manager, DEFAULT_SCHEMA_NAME, "pg_tables", pg).await;
+        let system = pg_lookup(&manager, PG_CATALOG_NAME, "pg_tables", pg).await;
+        assert_eq!(local, Some(1024));
+        assert_ne!(system.unwrap(), 1024);
     }
 
     #[tokio::test]
@@ -980,6 +1162,315 @@ mod tests {
                 (Some("user_schema"), Some("'ttl'='9s'\n'region'='east'\n")),
             ]
         );
+    }
+
+    struct CurrentSchemaVisibility;
+
+    impl MetadataVisibilityProvider for CurrentSchemaVisibility {
+        fn is_visible(
+            &self,
+            ctx: &QueryContext,
+            object: MetadataObject<'_>,
+        ) -> std::result::Result<bool, BoxedError> {
+            Ok(
+                matches!(object, MetadataObject::Schema { schema, .. } if schema == ctx.current_schema()),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn test_schemata_scan_uses_execution_context() {
+        use datafusion::prelude::{SessionConfig, SessionContext};
+        use datatypes::arrow_array::string_array_value_at_index;
+        use table::table::adapter::DfTableProviderAdapter;
+
+        let backend = Arc::new(MemoryKvBackend::default());
+        let registry = cache::build_datanode_layered_cache_registry(backend.clone());
+        let manager = batch_lookup_manager(backend, Arc::new(registry));
+        for schema in ["visible", "hidden"] {
+            manager
+                .table_metadata_manager
+                .schema_manager()
+                .create(SchemaNameKey::new(DEFAULT_CATALOG_NAME, schema), None, true)
+                .await
+                .unwrap();
+        }
+        manager.set_metadata_visibility_provider(Arc::new(CurrentSchemaVisibility));
+
+        let planning_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "hidden");
+        let schemata = manager
+            .table(
+                DEFAULT_CATALOG_NAME,
+                INFORMATION_SCHEMA_NAME,
+                "schemata",
+                Some(&planning_ctx),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let table = Arc::new(DfTableProviderAdapter::new(schemata));
+
+        let mut config = SessionConfig::new();
+        config.set_extension(Arc::new(QueryContext::with(
+            DEFAULT_CATALOG_NAME,
+            "visible",
+        )));
+        let batches = SessionContext::new_with_config(config)
+            .read_table(table.clone())
+            .unwrap()
+            .select_columns(&[
+                "schema_name",
+                "catalog_name",
+                "options",
+                "sql_path",
+                "default_collation_name",
+                "default_character_set_name",
+            ])
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let schemas = batches
+            .iter()
+            .flat_map(|batch| {
+                let names = batch.column_by_name("schema_name").unwrap();
+                (0..batch.num_rows()).map(|row| string_array_value_at_index(names, row).unwrap())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(schemas, ["visible"]);
+
+        let error = SessionContext::new()
+            .read_table(table)
+            .unwrap()
+            .collect()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("information_schema"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn test_table_listings_use_execution_context() {
+        use common_error::ext::PlainError;
+        use common_error::status_code::StatusCode;
+        use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
+        use datatypes::arrow_array::string_array_value_at_index;
+        use table::metadata::FilterPushDownType;
+        use table::table::adapter::DfTableProviderAdapter;
+
+        use crate::information_schema::{
+            KEY_COLUMN_USAGE, PARTITIONS, STATISTICS, TABLE_CONSTRAINTS, TABLE_SEMANTICS, TABLES,
+        };
+
+        #[derive(Default)]
+        struct ListingVisibility {
+            seen: std::sync::Mutex<BTreeSet<String>>,
+        }
+
+        impl MetadataVisibilityProvider for ListingVisibility {
+            fn is_visible(
+                &self,
+                ctx: &QueryContext,
+                object: MetadataObject<'_>,
+            ) -> std::result::Result<bool, BoxedError> {
+                let MetadataObject::Table {
+                    catalog,
+                    schema,
+                    table,
+                    is_physical_metric_table,
+                    is_system_object,
+                } = object
+                else {
+                    panic!("expected a table");
+                };
+                assert_eq!(catalog, DEFAULT_CATALOG_NAME);
+                assert_eq!(
+                    is_physical_metric_table,
+                    table == "physical_metric",
+                    "{table}"
+                );
+                assert_eq!(
+                    is_system_object,
+                    matches!(
+                        schema,
+                        INFORMATION_SCHEMA_NAME | DEFAULT_PRIVATE_SCHEMA_NAME
+                    ),
+                    "{schema}.{table}"
+                );
+                self.seen.lock().unwrap().insert(table.to_string());
+                match ctx.current_schema().as_str() {
+                    "planning" => Ok(true),
+                    "executing" => Ok(matches!(table, "ordinary_visible" | "logical_metric")),
+                    "failing" => Err(BoxedError::new(PlainError::new(
+                        "visibility failed".into(),
+                        StatusCode::Unexpected,
+                    ))),
+                    _ => panic!("unexpected caller"),
+                }
+            }
+        }
+
+        fn session(schema: &str) -> SessionContext {
+            let mut config = SessionConfig::new();
+            config.set_extension(Arc::new(QueryContext::with(DEFAULT_CATALOG_NAME, schema)));
+            SessionContext::new_with_config(config)
+        }
+
+        let manager = table_listing_manager().await;
+        let policy = Arc::new(ListingVisibility::default());
+        manager.set_metadata_visibility_provider(policy.clone());
+        let planning_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, "planning");
+        let executing = session("executing");
+        let failing = session("failing");
+        let missing = SessionContext::new();
+        let logical = "logical_metric";
+        let ordinary = "ordinary_visible";
+        // Both tables have a time index and a primary key. Only the ordinary table
+        // has an additional inverted index.
+        let keys: &[&str] = &[logical, logical, ordinary, ordinary];
+        let indexes: &[&str] = &[logical, logical, ordinary, ordinary, ordinary];
+        for (name, column, expected) in [
+            (KEY_COLUMN_USAGE, "table_name", keys),
+            (TABLE_CONSTRAINTS, "table_name", keys),
+            (STATISTICS, "table_name", indexes),
+            (PARTITIONS, "table_name", &[logical, ordinary]),
+            (TABLE_SEMANTICS, "table_name", &[logical, ordinary]),
+            (TABLE_SEMANTICS, "signal_type", &["log", "metric"]),
+        ] {
+            let listing = manager
+                .table(
+                    DEFAULT_CATALOG_NAME,
+                    INFORMATION_SCHEMA_NAME,
+                    name,
+                    Some(&planning_ctx),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(listing.requires_frontend_scan(), "{name}");
+            assert_eq!(
+                listing
+                    .supports_filters_pushdown(&[&col("table_name").eq(lit("ordinary_visible"))])
+                    .unwrap(),
+                [FilterPushDownType::Inexact],
+                "{name}"
+            );
+            let table = Arc::new(DfTableProviderAdapter::new(listing));
+            let scan = |session: &SessionContext| {
+                session
+                    .read_table(table.clone())
+                    .unwrap()
+                    .select_columns(&[column])
+                    .unwrap()
+                    .collect()
+            };
+            policy.seen.lock().unwrap().clear();
+            let batches = scan(&executing).await.unwrap();
+            let mut values = batches
+                .iter()
+                .flat_map(|batch| {
+                    let values = batch.column(0);
+                    (0..batch.num_rows())
+                        .map(|row| string_array_value_at_index(values, row).unwrap())
+                })
+                .collect::<Vec<_>>();
+            values.sort_unstable();
+            assert_eq!(values, expected, "{name}.{column}");
+            {
+                let seen = policy.seen.lock().unwrap();
+                for table in [
+                    ordinary,
+                    "ordinary_hidden",
+                    "physical_metric",
+                    logical,
+                    "private_table",
+                ] {
+                    assert!(seen.contains(table), "{name} missed {table}");
+                }
+                // Partitions skips temporary system tables before checking visibility.
+                if name != PARTITIONS {
+                    assert!(seen.contains(TABLES), "{name}");
+                }
+            }
+            let error = scan(&missing).await.unwrap_err();
+            assert!(
+                error.to_string().contains(INFORMATION_SCHEMA_NAME),
+                "{name}: {error}"
+            );
+            let error = scan(&failing).await.unwrap_err();
+            assert!(
+                snafu::ChainCompat::new(&error).any(|err| err.to_string() == "visibility failed"),
+                "{name}: {error:?}"
+            );
+        }
+    }
+
+    async fn table_listing_manager() -> Arc<KvBackendCatalogManager> {
+        use common_meta::rpc::router::{Region, RegionRoute};
+        use datatypes::schema::Schema;
+        use store_api::metric_engine_consts::{
+            LOGICAL_TABLE_METADATA_KEY, PHYSICAL_TABLE_METADATA_KEY,
+        };
+        use store_api::storage::RegionId;
+        use table::requests::SEMANTIC_SIGNAL_TYPE;
+
+        const PHYSICAL: TableId = 1026;
+        let backend = Arc::new(MemoryKvBackend::default());
+        let registry = cache::build_datanode_layered_cache_registry(backend.clone());
+        let manager = batch_lookup_manager(backend, Arc::new(registry));
+        let metadata = manager.table_metadata_manager_ref();
+        for schema in [DEFAULT_SCHEMA_NAME, DEFAULT_PRIVATE_SCHEMA_NAME] {
+            metadata
+                .schema_manager()
+                .create(SchemaNameKey::new(DEFAULT_CATALOG_NAME, schema), None, true)
+                .await
+                .unwrap();
+        }
+        for (name, id) in [
+            ("ordinary_visible", 1024),
+            ("ordinary_hidden", 1025),
+            ("physical_metric", PHYSICAL),
+            ("logical_metric", 1027),
+            ("private_table", 1028),
+        ] {
+            let mut info = test_create_table_task(name, id).table_info;
+            let options = &mut info.meta.options.extra_options;
+            let signal = match name {
+                "physical_metric" => {
+                    info.meta.engine = METRIC_ENGINE_NAME.into();
+                    options.insert(PHYSICAL_TABLE_METADATA_KEY.into(), String::new());
+                    "metric"
+                }
+                "logical_metric" => {
+                    info.meta.engine = METRIC_ENGINE_NAME.into();
+                    options.insert(LOGICAL_TABLE_METADATA_KEY.into(), "physical_metric".into());
+                    "metric"
+                }
+                "private_table" => {
+                    info.schema_name = DEFAULT_PRIVATE_SCHEMA_NAME.into();
+                    "trace"
+                }
+                _ => {
+                    let mut columns = info.meta.schema.column_schemas().to_vec();
+                    columns[2].set_inverted_index(true);
+                    info.meta.schema = Arc::new(Schema::new(columns));
+                    "log"
+                }
+            };
+            options.insert(SEMANTIC_SIGNAL_TYPE.into(), signal.into());
+            let route = if name == "logical_metric" {
+                TableRouteValue::logical(PHYSICAL)
+            } else {
+                TableRouteValue::physical(vec![RegionRoute {
+                    region: Region::new_test(RegionId::new(id, 1)),
+                    ..Default::default()
+                }])
+            };
+            metadata
+                .create_table_metadata(info, route, Default::default())
+                .await
+                .unwrap();
+        }
+        manager
     }
 
     #[tokio::test]
@@ -1183,13 +1674,14 @@ mod tests {
             CacheIdent::table_id_key,
         ));
 
-        let logical_table = DistTable::table(Arc::new(metric_table_info(
-            LOGICAL_TABLE_ID,
-            "logical",
-            vec![],
-        )));
+        let mut logical_info = metric_table_info(LOGICAL_TABLE_ID, "logical", vec![]);
+        logical_info.meta.options.extra_options.insert(
+            LOGICAL_TABLE_METADATA_KEY.to_string(),
+            "stale_physical".to_string(),
+        );
+        let logical_table = DistTable::table(Arc::new(logical_info));
         for _ in 0..2 {
-            let table = KvBackendCatalogManager::override_logical_table_partition_key_indices(
+            let table = KvBackendCatalogManager::override_logical_table_with_physical_info(
                 &table_route_cache,
                 &table_info_cache,
                 logical_table.clone(),
@@ -1197,7 +1689,177 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(table.table_info().meta.partition_key_indices, vec![1]);
+            assert_eq!(
+                table
+                    .table_info()
+                    .meta
+                    .options
+                    .extra_options
+                    .get(LOGICAL_TABLE_METADATA_KEY)
+                    .map(String::as_str),
+                Some("physical")
+            );
         }
         assert_eq!(load_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn test_schema_exists_uses_cached_get_and_invalidates() {
+        use std::sync::RwLock;
+
+        use common_meta::cache_invalidator::{CacheInvalidator, Context};
+        use common_meta::key::schema_name::SchemaName;
+        use common_meta::kv_backend::{KvBackend, TxnService};
+        use common_meta::rpc::KeyValue;
+        use common_meta::rpc::store::{
+            BatchDeleteRequest, BatchDeleteResponse, BatchGetRequest, BatchGetResponse,
+            BatchPutRequest, BatchPutResponse, DeleteRangeRequest, DeleteRangeResponse, PutRequest,
+            PutResponse, RangeRequest, RangeResponse,
+        };
+
+        #[derive(Default)]
+        struct CountingGetOnlyKv {
+            entries: RwLock<HashMap<Vec<u8>, Vec<u8>>>,
+            get_count: AtomicUsize,
+        }
+
+        impl TxnService for CountingGetOnlyKv {
+            type Error = common_meta::error::Error;
+        }
+
+        #[async_trait::async_trait]
+        impl KvBackend for CountingGetOnlyKv {
+            fn name(&self) -> &str {
+                "CountingGetOnlyKv"
+            }
+
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+
+            async fn range(
+                &self,
+                _req: RangeRequest,
+            ) -> std::result::Result<RangeResponse, Self::Error> {
+                unreachable!("schema_exists must use cached get, not uncached range")
+            }
+
+            async fn get(&self, key: &[u8]) -> std::result::Result<Option<KeyValue>, Self::Error> {
+                self.get_count.fetch_add(1, Ordering::SeqCst);
+                Ok(self.entries.read().unwrap().get(key).map(|value| KeyValue {
+                    key: key.to_vec(),
+                    value: value.clone(),
+                }))
+            }
+
+            async fn put(&self, req: PutRequest) -> std::result::Result<PutResponse, Self::Error> {
+                self.entries.write().unwrap().insert(req.key, req.value);
+                Ok(PutResponse { prev_kv: None })
+            }
+
+            async fn batch_put(
+                &self,
+                _req: BatchPutRequest,
+            ) -> std::result::Result<BatchPutResponse, Self::Error> {
+                unimplemented!()
+            }
+
+            async fn batch_get(
+                &self,
+                _req: BatchGetRequest,
+            ) -> std::result::Result<BatchGetResponse, Self::Error> {
+                unimplemented!()
+            }
+
+            async fn delete_range(
+                &self,
+                _req: DeleteRangeRequest,
+            ) -> std::result::Result<DeleteRangeResponse, Self::Error> {
+                unimplemented!()
+            }
+
+            async fn batch_delete(
+                &self,
+                _req: BatchDeleteRequest,
+            ) -> std::result::Result<BatchDeleteResponse, Self::Error> {
+                unimplemented!()
+            }
+        }
+
+        let inner = Arc::new(CountingGetOnlyKv::default());
+        let public_key = SchemaNameKey::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME).to_bytes();
+        // Store legacy `b"null"` bytes to ensure existence checks do not fail JSON decoding.
+        inner
+            .entries
+            .write()
+            .unwrap()
+            .insert(public_key.clone(), b"null".to_vec());
+
+        let cached_kv =
+            Arc::new(crate::kvbackend::CachedKvBackendBuilder::new(inner.clone()).build());
+        let registry = cache::build_datanode_layered_cache_registry(cached_kv.clone());
+        let manager = batch_lookup_manager(cached_kv.clone(), Arc::new(registry));
+
+        // 1. System schemas short-circuit without touching KV.
+        assert!(
+            manager
+                .schema_exists(DEFAULT_CATALOG_NAME, INFORMATION_SCHEMA_NAME, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(inner.get_count.load(Ordering::SeqCst), 0);
+
+        // 2. Cold miss performs 1 remote `get`; warm hits perform 0 remote `get`s.
+        for _ in 0..5 {
+            assert!(
+                manager
+                    .schema_exists(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, None)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(inner.get_count.load(Ordering::SeqCst), 1);
+
+        // 3. Missing schemas are not negative-cached, so creation becomes visible immediately.
+        let analytics_key = SchemaNameKey::new(DEFAULT_CATALOG_NAME, "analytics").to_bytes();
+        assert!(
+            !manager
+                .schema_exists(DEFAULT_CATALOG_NAME, "analytics", None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(inner.get_count.load(Ordering::SeqCst), 2);
+        inner
+            .entries
+            .write()
+            .unwrap()
+            .insert(analytics_key, br#"{}"#.to_vec());
+        assert!(
+            manager
+                .schema_exists(DEFAULT_CATALOG_NAME, "analytics", None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(inner.get_count.load(Ordering::SeqCst), 3);
+
+        // 4. SchemaName invalidation evicts dropped schemas from `CachedKvBackend`.
+        inner.entries.write().unwrap().remove(&public_key);
+        CacheInvalidator::invalidate(
+            cached_kv.as_ref(),
+            &Context::default(),
+            &[CacheIdent::SchemaName(SchemaName {
+                catalog_name: DEFAULT_CATALOG_NAME.to_string(),
+                schema_name: DEFAULT_SCHEMA_NAME.to_string(),
+            })],
+        )
+        .await
+        .unwrap();
+        assert!(
+            !manager
+                .schema_exists(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(inner.get_count.load(Ordering::SeqCst), 4);
     }
 }

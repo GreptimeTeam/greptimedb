@@ -29,10 +29,12 @@ use common_error::ext::{BoxedError, ErrorExt};
 use common_error::status_code::StatusCode;
 use common_recordbatch::RecordBatches;
 use common_time::Timestamp;
+use object_store::layers::mock::MockLayerBuilder;
 use rstest::rstest;
 use rstest_reuse::apply;
 use store_api::region_engine::{
-    RegionEngine, RegionRole, SetRegionRoleStateResponse, SettableRegionRoleState,
+    RegionEngine, RegionRole, RemapManifestsRequest, SetRegionRoleStateResponse,
+    SettableRegionRoleState,
 };
 use store_api::region_request::{
     EnterStagingRequest, RegionAlterRequest, RegionBuildIndexRequest, RegionCatchupRequest,
@@ -420,11 +422,72 @@ async fn test_reopened_region_ignores_earlier_grants(#[case] close: bool) {
     assert!(engine.get_region(REGION_ID).unwrap().is_writable());
 }
 
+#[rstest]
+#[case::valid(false)]
+#[case::expired(true)]
+#[tokio::test]
+async fn test_local_remap_rechecks_lease_before_upload(#[case] expire: bool) {
+    let uploads = Arc::new(AtomicUsize::new(0));
+    let observed = uploads.clone();
+    let layer = MockLayerBuilder::default()
+        .writer_factory(Arc::new(move |path, _, writer| {
+            if path.contains("/staging/blob/") {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+            writer
+        }))
+        .build()
+        .unwrap();
+    let mut env = TestEnv::new().await.with_mock_layer(layer);
+    let (_, engine, _) = create_region(&mut env, None).await;
+    let deadline = Instant::now() + LEASE;
+    grant(&engine, RegionRole::Leader, deadline);
+    enter_staging(&engine, REGION_ID).await;
+    let region = engine.get_region(REGION_ID).unwrap();
+    let session = region.staging_session().unwrap();
+    let expr = float_range_expr("field_0", 0., 100.).as_json_str().unwrap();
+    let request = RemapManifestsRequest {
+        validate_only: false,
+        use_remap_staging_blob: false,
+        region_id: REGION_ID,
+        input_regions: vec![REGION_ID],
+        region_mapping: [(REGION_ID, vec![REGION_ID])].into(),
+        new_partition_exprs: [(REGION_ID, expr)].into(),
+    };
+
+    // Allow the snapshot read. Tokio's write-preferring lock blocks new readers
+    // once the remap queues for the write lock after the version lookup.
+    let manager = &region.manifest_ctx.manifest_manager;
+    let guard = manager.read().await;
+    let remap_engine = engine.clone();
+    let remap = tokio::spawn(async move { remap_engine.remap_manifests(request).await });
+    wait_until(|| manager.try_read().is_err()).await;
+    assert!(region.manifest_ctx.has_valid_leader_lease());
+    if expire {
+        engine.freeze_lease_clock(deadline);
+    }
+    drop(guard);
+
+    let result = remap.await.unwrap();
+    assert_eq!(Some(session), region.staging_session());
+    if expire {
+        let err = result.unwrap_err();
+        assert_eq!(StatusCode::RegionBusy, err.status_code(), "{err:?}");
+        assert_eq!(0, uploads.load(Ordering::Relaxed));
+    } else {
+        result.unwrap();
+        assert_eq!(1, uploads.load(Ordering::Relaxed));
+    }
+}
+
 #[tokio::test]
 async fn test_leader_grant_exits_staging() {
     common_telemetry::init_default_ut_logging();
     let mut env = TestEnv::with_prefix("staging-leader-grant").await;
     let (_listener, engine, _schema) = create_region(&mut env, None).await;
+    // Later than the region's creation, which ignores grants sent before it, and earlier than
+    // the staging entry below.
+    let sent_before = Instant::now();
     let request = EnterStagingRequest {
         partition_directive: StagingPartitionDirective::RejectAllWrites,
     };
@@ -435,11 +498,63 @@ async fn test_leader_grant_exits_staging() {
     let state = || engine.get_region(REGION_ID).unwrap().state();
     assert_eq!(RegionRoleState::Leader(RegionLeaderState::Staging), state());
 
+    // A grant for a heartbeat sent before staging began may predate the staging route.
+    assert!(!grant_at(&engine, RegionRole::Leader, sent_before, None));
+    assert_eq!(RegionRoleState::Leader(RegionLeaderState::Staging), state());
+
+    // A rolled back repartition leaves the region staging, and the next one repeats the entry.
+    let sent_before_repeat = Instant::now();
+    let request = EnterStagingRequest {
+        partition_directive: StagingPartitionDirective::RejectAllWrites,
+    };
+    engine
+        .handle_request(REGION_ID, RegionRequest::EnterStaging(request))
+        .await
+        .unwrap();
+    assert!(!grant_at(
+        &engine,
+        RegionRole::Leader,
+        sent_before_repeat,
+        None
+    ));
+    assert_eq!(RegionRoleState::Leader(RegionLeaderState::Staging), state());
+
     grant(&engine, RegionRole::Leader, Instant::now() + LEASE);
     assert_eq!(
         RegionRoleState::Leader(RegionLeaderState::Writable),
         state()
     );
+}
+
+/// The datanode finalizes a promotion from a Leader lease after applying the lease. A staging
+/// entry may finish in between; the finalization must not end it, and the worker defers the
+/// save it could not do.
+#[tokio::test]
+async fn test_promotion_finalization_keeps_new_staging() {
+    common_telemetry::init_default_ut_logging();
+    let mut env = TestEnv::with_prefix("promotion-finalization-staging").await;
+    let listener = Arc::new(LeaseWaitEndedListener::default());
+    let (engine, _schema) =
+        create_region_with_config(&mut env, None, MitoConfig::default(), listener.clone()).await;
+    engine
+        .set_region_role_state_gracefully(REGION_ID, SettableRegionRoleState::Follower)
+        .await
+        .unwrap();
+    assert!(grant_at(&engine, RegionRole::Leader, Instant::now(), None));
+    let request = EnterStagingRequest {
+        partition_directive: StagingPartitionDirective::RejectAllWrites,
+    };
+    engine
+        .handle_request(REGION_ID, RegionRequest::EnterStaging(request))
+        .await
+        .unwrap();
+
+    engine.persist_backfilled_metadata(REGION_ID).await.unwrap();
+    assert_eq!(
+        RegionRoleState::Leader(RegionLeaderState::Staging),
+        engine.get_region(REGION_ID).unwrap().state()
+    );
+    listener.wait_for_backfill_deferrals(1).await;
 }
 
 #[tokio::test]
@@ -1493,7 +1608,7 @@ async fn create_index_region(
 async fn mark_extension_index(engine: &MitoEngine, files: &mut [FileMeta]) {
     files[0].available_indexes.push(IndexType::HllIndex);
     let edit = RegionEdit {
-        files_to_add: files.to_vec(),
+        files_to_add: files.iter().cloned().map(Into::into).collect(),
         ..Default::default()
     };
     engine.edit_region(REGION_ID, edit).await.unwrap();
@@ -1508,7 +1623,7 @@ async fn submit_index_build_retry(
     let notify = BackgroundNotify::IndexBuildRetry(BuildIndexRequest {
         region_id: REGION_ID,
         build_type: IndexBuildType::Manual,
-        file_metas: files,
+        file_metas: files.into_iter().map(Into::into).collect(),
         result_senders,
     });
     let request = WorkerRequest::Background {
