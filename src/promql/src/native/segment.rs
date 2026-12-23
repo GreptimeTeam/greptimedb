@@ -98,7 +98,7 @@ pub struct SelectorRoute {
 struct EvaluatedPrefix {
     /// The scan the prefix reads.
     source: usize,
-    /// Fewest points per series any legal cut on the prefix hands over so far.
+    /// The fewest grid points any legal cut on the prefix has on its output grid so far.
     points: u64,
     /// Chain steps below this node's own root where that cut stands; `0` for this node itself.
     boundary: u64,
@@ -201,7 +201,7 @@ fn split_boundary(mut node: NativeNode, depth: u64, source: usize) -> (NativeNod
 /// failures are errors.
 ///
 /// A subquery window over a per-series prefix joins the prefix when a region may run the window, so
-/// a chain of them cuts where it hands over the fewest points per series.
+/// a chain of them cuts at the node whose output grid has the fewest grid points per series.
 pub fn regional_placement(
     tree: &NativeTree,
     routes: &[SelectorRoute],
@@ -318,15 +318,16 @@ pub fn regional_placement(
                 _ => Placement::NotRegionLocal,
             },
             // A subquery window over an open per-series prefix stays with it when the region may run
-            // the window. The boundary is the cheapest point count any legal cut of the prefix hands
-            // over, so a grid no smaller than that boundary leaves the boundary where it is.
+            // the window. `points` is the fewest grid points on any legal cut's output grid below:
+            // a window whose output grid has no more grid points moves the cut up to itself, tie
+            // included, and a wider output grid leaves the boundary where it is.
             NativeExpr::Window { op, .. } => match children[0].1 {
                 Placement::Evaluated(prefix)
                     if region_local_segment(node)
                         && (!op.function.drops_metric_name()
                             || keys_survive(routes, prefix.source)) =>
                 {
-                    if op.output_grid.spec().len < prefix.points {
+                    if op.output_grid.spec().len <= prefix.points {
                         placed_prefix(node, prefix.source)
                     } else {
                         Placement::Evaluated(EvaluatedPrefix {
@@ -2042,9 +2043,10 @@ mod tests {
     }
 
     #[test]
-    fn regional_placement_folds_a_subquery_window_only_when_its_grid_is_smaller() {
+    fn regional_placement_folds_a_subquery_window_when_its_grid_is_no_larger() {
         let input_grid = grid();
         let coarse = point_count_grid(2, 2);
+        let equal = point_count_grid(2, 4);
         let wider = point_count_grid(1, 8);
         let routes = [proven_route()];
         let window_tree = |output_grid: &Arc<EvalGrid>| {
@@ -2057,33 +2059,39 @@ mod tests {
             .unwrap()
         };
 
-        let placed = regional_placement(&window_tree(&coarse), &routes, &[], true)
-            .unwrap()
-            .expect("a proven subquery window places");
-        assert!(
-            placed.at_root(),
-            "the outer window folds where its input is read and ships its smaller grid"
-        );
-        assert!(placed.cuts.is_empty());
-
-        for output_grid in [&input_grid, &wider] {
-            let placement = regional_placement(&window_tree(output_grid), &routes, &[], true)
+        for (output_grid, message) in [
+            (
+                &coarse,
+                "a smaller output grid folds where its input is read",
+            ),
+            (
+                &equal,
+                "an equal output grid point count folds on the regions too",
+            ),
+        ] {
+            let placed = regional_placement(&window_tree(output_grid), &routes, &[], true)
                 .unwrap()
-                .expect("the inner evaluated prefix still places");
-            assert!(
-                !placement.at_root(),
-                "an output grid no smaller than the input grid keeps the inner cut"
-            );
-            assert!(
-                matches!(placement.cuts.as_slice(), [(0, cut)] if matches!(cut.expr, NativeExpr::Instant { .. })),
-                "the boundary is the evaluated input grid the window folds"
-            );
-            let frontend = placement
-                .frontend
-                .as_ref()
-                .expect("the outer window stays above the cut");
-            assert!(matches!(frontend.root().expr, NativeExpr::Window { .. }));
+                .expect("a proven subquery window places");
+            assert!(placed.at_root(), "{message}");
+            assert!(placed.cuts.is_empty(), "{message}");
         }
+
+        let placement = regional_placement(&window_tree(&wider), &routes, &[], true)
+            .unwrap()
+            .expect("the inner evaluated prefix still places");
+        assert!(
+            !placement.at_root(),
+            "a wider output grid keeps the inner cut"
+        );
+        assert!(
+            matches!(placement.cuts.as_slice(), [(0, cut)] if matches!(cut.expr, NativeExpr::Instant { .. })),
+            "the boundary is the evaluated input grid the window folds"
+        );
+        let frontend = placement
+            .frontend
+            .as_ref()
+            .expect("the outer window stays above the cut");
+        assert!(matches!(frontend.root().expr, NativeExpr::Window { .. }));
     }
 
     #[test]
@@ -2160,24 +2168,31 @@ mod tests {
         );
         assert!(folded.cuts.is_empty());
 
-        for output_grid in [&middle_grid, &inner_grid] {
-            let placement = regional_placement(&chain(output_grid), &routes, &[], true)
-                .unwrap()
-                .expect("the name-keeping inner window still places");
-            assert!(
-                !placement.at_root(),
-                "an outer grid no smaller than its input keeps the inner boundary"
-            );
-            assert!(
-                matches!(
-                    placement.cuts.as_slice(),
-                    [(0, cut)]
-                        if matches!(&cut.expr, NativeExpr::Window { input, .. }
-                            if matches!(input.expr, NativeExpr::Instant { .. }))
-                ),
-                "the inner window, not the finer evaluated grid it folds, is the boundary"
-            );
-        }
+        let tied = regional_placement(&chain(&middle_grid), &routes, &[], true)
+            .unwrap()
+            .expect("an equal-grid outer window joins the chain");
+        assert!(
+            tied.at_root(),
+            "an outer grid with the same grid point count joins the regional chain"
+        );
+        assert!(tied.cuts.is_empty());
+
+        let placement = regional_placement(&chain(&inner_grid), &routes, &[], true)
+            .unwrap()
+            .expect("the name-keeping inner window still places");
+        assert!(
+            !placement.at_root(),
+            "an outer grid wider than its input keeps the inner boundary"
+        );
+        assert!(
+            matches!(
+                placement.cuts.as_slice(),
+                [(0, cut)]
+                    if matches!(&cut.expr, NativeExpr::Window { input, .. }
+                        if matches!(input.expr, NativeExpr::Instant { .. }))
+            ),
+            "the inner window, not the finer evaluated grid it folds, is the boundary"
+        );
     }
 
     #[test]
@@ -2475,8 +2490,9 @@ mod tests {
             "the cut is the map over the outer window, not the inner evaluated grid"
         );
 
+        let wider = point_count_grid(1, 8);
         let gathered_inner = regional_placement(
-            &NativeTree::try_new(aggregate(&input_grid)).unwrap(),
+            &NativeTree::try_new(aggregate(&wider)).unwrap(),
             &routes,
             &[],
             true,
@@ -2485,7 +2501,7 @@ mod tests {
         .expect("the inner evaluated prefix still places below the aggregate");
         assert!(
             matches!(gathered_inner.cuts.as_slice(), [(0, cut)] if matches!(cut.expr, NativeExpr::Instant { .. })),
-            "a grid no smaller keeps the inner cut in a nested placement as well"
+            "a wider output grid keeps the inner cut in a nested placement as well"
         );
     }
 }
