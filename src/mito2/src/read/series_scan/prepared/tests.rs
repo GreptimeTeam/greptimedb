@@ -75,8 +75,15 @@ async fn indexed_fixture(merge_mode: &str) -> (TestEnv, MitoEngine, MitoRegionRe
     (env, engine, region)
 }
 
+#[rstest::rstest]
+#[case::samples(false, false)]
+#[case::series_indexes(true, true)]
+#[case::index_waits_for_samples(true, false)]
 #[tokio::test]
-async fn cold_sample_opens_overlap_and_preserve_file_order() {
+async fn cold_opens_overlap_and_preserve_file_order(
+    #[case] first_is_index: bool,
+    #[case] second_is_index: bool,
+) {
     use object_store::layers::mock;
     use tokio::sync::Semaphore;
 
@@ -122,9 +129,20 @@ async fn cold_sample_opens_overlap_and_preserve_file_order() {
         (0..region.metadata().column_metadatas.len()).collect(),
     );
     input.files.sort_by_key(|file| file.time_range().0);
-    assert_eq!(input.files.len(), 2);
-    let first = input.files[0].meta_ref().file_id.to_string();
-    let second = input.files[1].meta_ref().file_id.to_string();
+    input
+        .narthex_series_indexes
+        .sort_by_key(|file| file.time_range().0);
+    let file_id = |is_index: bool, i: usize| {
+        let files = if is_index {
+            &input.narthex_series_indexes
+        } else {
+            &input.files
+        };
+        assert_eq!(files.len(), 2);
+        files[i].meta_ref().file_id.to_string()
+    };
+    let first = file_id(first_is_index, 0);
+    let second = file_id(second_is_index, 1);
     let second_done = Arc::new(Semaphore::new(0));
     let layer = mock::MockLayerBuilder::default()
         .reader_factory(Arc::new(move |path, _, inner| {
@@ -152,7 +170,7 @@ async fn cold_sample_opens_overlap_and_preserve_file_order() {
     let pool: Arc<dyn MemoryPool> =
         Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
     // Serial opens deadlock on the first tail. Unordered opens return the second TSID first.
-    let (sources, _) = tokio::time::timeout(
+    let (sources, series) = tokio::time::timeout(
         Duration::from_secs(10),
         narthex::open_sources(&context, &context.partition_ranges(), None, &pool),
     )
@@ -175,6 +193,9 @@ async fn cold_sample_opens_overlap_and_preserve_file_order() {
         ids.push(id.tsid);
     }
     assert_eq!(ids, [1, 2]);
+    let ranges = series.iter().map(|(_, range)| *range).collect::<Vec<_>>();
+    assert_eq!(ranges.len(), 2);
+    assert!(ranges.is_sorted());
 }
 
 async fn parquet_fixture() -> (TestEnv, MitoEngine, MitoRegionRef) {
@@ -1311,6 +1332,217 @@ async fn identity_merge_preserves_tag_and_mixed_predicates(#[case] last_non_null
     engine.stop().await.unwrap();
 }
 
+#[test]
+fn sparse_labels_prune_unused_large_value_and_preserve_null_and_empty() {
+    let giant = "x".repeat(8192);
+    let values: ArrayRef = Arc::new(StringArray::from(vec![
+        None,
+        Some(&giant[..]),
+        Some(""),
+        Some("small"),
+    ]));
+    let keys = UInt32Array::from(vec![Some(1), Some(2), None, Some(3), Some(3)]);
+    let dict: ArrayRef = Arc::new(DictionaryArray::<UInt32Type>::try_new(keys, values).unwrap());
+    let dense = RecordBatch::try_from_iter([("tag", dict.clone())]).unwrap();
+    let dense = compact_label_dictionaries(dense).unwrap();
+    assert!(Arc::ptr_eq(dense.column(0), &dict));
+    let fresh = take_record_batch(&dense, &UInt64Array::from(vec![1, 2, 3, 4])).unwrap();
+    // More rows than non-null slots, but the largest value is no longer referenced.
+    for sparse in [fresh, dense.slice(1, 4)] {
+        let retained = compact_label_dictionaries(sparse).unwrap();
+        assert!(Arc::ptr_eq(retained.schema_ref(), dense.schema_ref()));
+        let dict = retained
+            .column(0)
+            .as_any()
+            .downcast_ref::<DictionaryArray<UInt32Type>>()
+            .unwrap();
+        let strings = dict
+            .values()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(strings.len(), 2);
+        assert_eq!(
+            dict.keys_iter()
+                .map(|k| k.map(|i| strings.value(i)))
+                .collect::<Vec<_>>(),
+            [Some(""), None, Some("small"), Some("small")]
+        );
+        assert!(dict.get_buffer_memory_size() < giant.len());
+    }
+}
+
+#[test]
+fn label_dictionary_shares_dense_values_and_prunes_sparse_values() {
+    let values: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..1024).map(|id| format!("{id:0256}")),
+    ));
+    let keys = UInt32Array::from_iter_values(0..1024);
+    let dict: ArrayRef =
+        Arc::new(DictionaryArray::<UInt32Type>::try_new(keys, values.clone()).unwrap());
+    let batch = RecordBatch::try_from_iter([("tag", dict)]).unwrap();
+    for (rows, shared) in [(768, true), (512, true), (256, false)] {
+        let retained = compact_label_dictionaries(batch.slice(0, rows)).unwrap();
+        let dict = retained
+            .column(0)
+            .as_any()
+            .downcast_ref::<DictionaryArray<UInt32Type>>()
+            .unwrap();
+        assert_eq!(Arc::ptr_eq(dict.values(), &values), shared, "rows={rows}");
+        assert_eq!(dict.values().len(), if shared { 1024 } else { rows });
+    }
+}
+
+#[test]
+fn one_fresh_label_does_not_pin_a_dense_dictionary() {
+    let values: ArrayRef = Arc::new(StringArray::from(vec![
+        None,
+        Some("a"),
+        Some("b"),
+        Some("c"),
+    ]));
+    let keys = UInt32Array::from(vec![1, 2, 3]);
+    let dict: ArrayRef = Arc::new(DictionaryArray::<UInt32Type>::try_new(keys, values).unwrap());
+    let batch = RecordBatch::try_from_iter([("tag", dict.clone())]).unwrap();
+    let full = compact_label_dictionaries(batch).unwrap();
+    assert!(Arc::ptr_eq(full.column(0), &dict));
+    let fresh = take_record_batch(&full, &UInt64Array::from(vec![2])).unwrap();
+    for sparse in [fresh, full.slice(2, 1)] {
+        let retained = compact_label_dictionaries(sparse).unwrap();
+        let dict = retained
+            .column(0)
+            .as_any()
+            .downcast_ref::<DictionaryArray<UInt32Type>>()
+            .unwrap();
+        assert_eq!(dict.values().len(), 1);
+        assert_eq!(dict.key(0), Some(0));
+        assert_eq!(
+            dict.values()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0),
+            "c"
+        );
+    }
+}
+
+#[test]
+fn small_key_slice_keeps_shared_label_values() {
+    let values: ArrayRef = Arc::new(StringArray::from(vec![None, Some("a")]));
+    let keys = UInt32Array::from(vec![1; 1024]);
+    let dict: ArrayRef =
+        Arc::new(DictionaryArray::<UInt32Type>::try_new(keys, values.clone()).unwrap());
+    let batch = RecordBatch::try_from_iter([("tag", dict)]).unwrap();
+    let retained = compact_label_dictionaries(batch.slice(0, 1)).unwrap();
+    let dict = retained
+        .column(0)
+        .as_any()
+        .downcast_ref::<DictionaryArray<UInt32Type>>()
+        .unwrap();
+    assert!(Arc::ptr_eq(dict.values(), &values));
+    assert_eq!(dict.key(0), Some(1));
+    assert!(dict.keys().get_buffer_memory_size() < 1024 * size_of::<u32>());
+}
+
+#[tokio::test]
+async fn prepared_labels_share_repeated_values_with_sample_time_filter() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion_common::ScalarValue;
+
+    use crate::cache::{CacheManager, CacheStrategy};
+
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    let repeated = "x".repeat(256);
+    for id in 0..4 {
+        write_with_tags(
+            &engine,
+            &region,
+            id,
+            1000 + id as i64,
+            Some(1.0),
+            &["a", &repeated],
+        )
+        .await;
+    }
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+    let metadata = region.metadata();
+    let strategy = CacheStrategy::EnableAll(Arc::new(
+        CacheManager::builder()
+            .index_result_cache_size(1024 * 1024)
+            .build(),
+    ));
+    let ctx = QueryScanContext {
+        explain_verbose: false,
+        memory_pool: Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024)),
+    };
+    let prepare = async || {
+        let mut input = scan_input(&region, (0..metadata.column_metadatas.len()).collect());
+        input.cache_strategy = strategy.clone();
+        input.predicate = PredicateGroup::new(
+            &metadata,
+            &[
+                col("tag_0").eq(lit("a")),
+                col("ts").gt(lit(ScalarValue::TimestampMillisecond(Some(1000), None))),
+            ],
+        )
+        .unwrap();
+        let scan = SeriesScan::new(input);
+        let source = scan
+            .prepare_series(
+                &ctx,
+                &ExecutionPlanMetricsSet::new(),
+                &labels(scan.metadata()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let chunks = source
+            .read_series(0..source.num_series())
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            samples(&chunks),
+            vec![(1001, 1.0), (1002, 1.0), (1003, 1.0)]
+        );
+        let tags = chunks
+            .iter()
+            .map(|chunk| chunk.metric.as_ref().unwrap().get("tag_1").unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(tags.len(), 3);
+        assert!(
+            tags.iter()
+                .all(|tag| *tag == repeated && tag.as_ptr() == tags[0].as_ptr())
+        );
+        chunks[0].metric.clone().unwrap()
+    };
+
+    let old = prepare().await;
+    let original = old.get("tag_1").unwrap().as_ptr() as usize;
+    let shared = prepare().await;
+    assert_eq!(shared.get("tag_1").unwrap().as_ptr() as usize, original);
+    drop(shared);
+    strategy
+        .index_result_cache()
+        .unwrap()
+        .invalidate_all()
+        .await;
+    let fresh = prepare().await;
+    assert_ne!(fresh.get("tag_1").unwrap().as_ptr() as usize, original);
+    drop(fresh);
+
+    // Only the original label still owns a query reservation, independently of the cache.
+    assert_eq!(old.get("tag_1"), Some(repeated.as_str()));
+    assert_eq!(old.get("tag_1").unwrap().as_ptr() as usize, original);
+    assert!(ctx.memory_pool.reserved() > 0);
+    drop(old);
+    assert_eq!(ctx.memory_pool.reserved(), 0);
+    engine.stop().await.unwrap();
+}
+
 #[tokio::test]
 async fn overlapping_indexes_retain_only_new_label_rows() {
     let (_env, engine, region) = fixture().await;
@@ -2396,6 +2628,8 @@ async fn authoritative_compaction_and_raw_reads_use_last_non_null() {
         .flat_map(|level| level.files.values().cloned())
         .collect();
     let mut source = crate::compaction::CompactionSstReaderBuilder {
+        #[cfg(feature = "enterprise")]
+        remote_read: None,
         metadata: region.metadata(),
         sst_layer: region.access_layer.clone(),
         cache: engine.cache_manager(),
@@ -2560,7 +2794,7 @@ async fn authoritative_copy_preserves_source_order(#[case] delete: bool) {
             .unwrap()
             .version_control
             .committed_sequence(),
-        0
+        2
     );
     for reopen in [false, true] {
         if reopen {

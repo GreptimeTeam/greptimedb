@@ -512,6 +512,7 @@ fn dropped_region_stat(region_id: RegionId) -> RegionStat {
         min_timestamp: None,
         max_timestamp: None,
         has_pending_tails: false,
+        compaction_progress: None,
     }
 }
 

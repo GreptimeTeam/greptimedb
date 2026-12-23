@@ -71,6 +71,7 @@ use crate::read::series_scan::{RawScanPreparation, raw};
 use crate::read::stream::ScanBatch;
 use crate::read::{BoxedRecordBatchStream, ScannerMetrics};
 use crate::region::options::MergeMode;
+use crate::series_index::columnar::reader::READ_AHEAD_PERMITS;
 use crate::series_index::format::{
     self, FormatReader, MergeSamples, SampleSelection, SamplesBatch, SamplesFormatReader,
     SamplesReadRequest, SeriesReadRequest,
@@ -335,6 +336,9 @@ pub(crate) struct PreparedSamplesSource {
     file_id: Option<crate::sst::file::RegionFileId>,
 }
 
+/// Series indexes whose first batch is read before discovery reaches them.
+const INDEX_READ_AHEAD: usize = 8;
+
 /// Index readers carry time bounds and precede memtable readers.
 pub(crate) type SeriesDiscovery = VecDeque<(Box<dyn FormatReader>, Option<FileTimeRange>)>;
 
@@ -421,6 +425,8 @@ impl PreparedData {
                 }
             }
         }
+        let needs_tag_values =
+            batch_output || sample_schema.is_none() || sample_partition.is_some();
         let mut retained_rows = 0_usize;
         let mut candidates = candidates::CandidateRuns::default();
         let prepare_reader = |reader: &dyn FormatReader,
@@ -504,10 +510,13 @@ impl PreparedData {
                         .map_err(|error| invalid(error.to_string()))?,
                 );
             }
+            // Discovery residuals expect the logical Utf8 schema. Sample predicates run
+            // separately on the merged sample columns, not on these label arrays.
+            request.dictionary_labels = !needs_tag_values && filters.is_empty();
             let elapsed = started.elapsed();
             Ok((tags, filters, reader.read(request)?, elapsed))
         };
-        let mut prefetched = None;
+        let mut read_ahead = VecDeque::new();
         let discovered_id_reservation = reservation.new_empty();
         let mut discovered_ids: Option<Arc<[MetricSeriesId]>> = None;
         let mut first_memtable_reader = true;
@@ -536,7 +545,7 @@ impl PreparedData {
                     discovered_ids = Some(candidates.keys());
                 }
             }
-            let (tags, filters, mut batches, elapsed, mut head) = match prefetched.take() {
+            let (tags, filters, mut batches, elapsed, mut head) = match read_ahead.pop_front() {
                 Some(prefetched) => prefetched,
                 None => {
                     let (tags, filters, stream, elapsed) = prepare_reader(
@@ -551,23 +560,31 @@ impl PreparedData {
                 }
             };
             preparation_metrics.columnar_prepare_compile += elapsed;
-            if index_range.is_some()
-                && let Some((next, next_range @ Some(_))) = series.front()
+            // Index readers precede the memtable readers, which wait for the discovered IDs.
+            for (next, next_range) in series
+                .iter()
+                .take(INDEX_READ_AHEAD)
+                .skip(read_ahead.len())
+                .take_while(|(_, index_range)| index_range.is_some())
             {
+                let Ok(permit) = READ_AHEAD_PERMITS.try_acquire() else {
+                    break;
+                };
                 let (next_tags, next_filters, mut next_batches, elapsed) =
                     prepare_reader(next.as_ref(), *next_range, None)?;
-                // Read one batch ahead while consuming the current index.
+                // Read the first batch ahead while consuming the current index.
                 let task = common_runtime::spawn_query(async move {
                     let batch = next_batches.try_next().await;
                     (batch, next_batches)
                 });
                 let abort = crate::read::stream::AbortOnDrop(task.abort_handle());
-                prefetched = Some((next_tags, next_filters, None, elapsed, Some((task, abort))));
+                let head = Some((task, abort, permit));
+                read_ahead.push_back((next_tags, next_filters, None, elapsed, head));
             }
             loop {
                 let timer =
                     columnar_timer(&mut preparation_metrics.columnar_prepare_discovery_wall);
-                let batch = if let Some((task, _abort)) = head.take() {
+                let batch = if let Some((task, _abort, _permit)) = head.take() {
                     let (batch, stream) = task.await.context(crate::error::JoinSnafu)?;
                     batches = Some(stream);
                     batch
@@ -607,6 +624,7 @@ impl PreparedData {
                     .ok_or_else(|| invalid("invalid TSID column"))?;
                 let tag_arrays = tags
                     .iter()
+                    .filter(|_| needs_tag_values)
                     .map(|(id, index)| {
                         let strings = batch
                             .columns()
@@ -629,6 +647,11 @@ impl PreparedData {
                     } else {
                         fresh.push((id, row));
                     }
+                }
+                if fresh.is_empty() {
+                    preparation_metrics.prepare_duplicate_rows += duplicate_rows;
+                    preparation_metrics.columnar_prepare_candidates += started.elapsed();
+                    continue;
                 }
                 // Retain only rows that introduce a new identity; the retained batch backs
                 // both explicit labels and the metadata rows of direct-label candidates.
@@ -660,9 +683,12 @@ impl PreparedData {
                     let owner = Arc::new(
                         MemoryConsumer::new("ColumnarSeriesLabelBatch").register(&scan_pool),
                     );
-                    let label_batch =
-                        SeriesLabelBatch::try_new(retained.clone(), columns, owner.clone())
-                            .map_err(|e| invalid(e.to_string()))?;
+                    let label_batch = SeriesLabelBatch::try_new(
+                        compact_label_dictionaries(retained)?,
+                        columns,
+                        owner.clone(),
+                    )
+                    .map_err(|e| invalid(e.to_string()))?;
                     owner
                         .try_grow(label_batch.estimated_size())
                         .context(crate::error::ScanMemoryExhaustedSnafu)?;
@@ -1195,6 +1221,58 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
             ),
         ))
     }
+}
+
+/// Shares the decoded block unless filtering or deduplication left a sparse dictionary.
+fn compact_label_dictionaries(batch: RecordBatch) -> Result<RecordBatch> {
+    // Check occupancy only for unusually heavy values; this is not a reservation estimate.
+    const BYTES_PER_ROW: usize = 256;
+    let rows = batch.num_rows();
+    let mut compact = None;
+    for (index, array) in batch.columns().iter().enumerate() {
+        let Some(dict) = array.as_any().downcast_ref::<DictionaryArray<UInt32Type>>() else {
+            continue;
+        };
+        // Narthex represents slot zero with null keys. Unconditional Arrow GC would
+        // drop that slot and copy even a fully referenced dictionary on every scan.
+        let values = dict.values();
+        let slots = values.len() - values.null_count();
+        let prune = slots > rows.saturating_mul(2)
+            || values
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .is_some_and(|strings| {
+                    let payload = strings.value_data().len();
+                    if payload <= rows.saturating_mul(BYTES_PER_ROW) {
+                        return false;
+                    }
+                    // Count each referenced slot once, excluding offsets and allocation padding.
+                    let used = dict.occupancy().set_indices().fold(0usize, |bytes, i| {
+                        bytes.saturating_add(strings.value(i).len())
+                    });
+                    payload > used.saturating_mul(2)
+                });
+        let retained = if prune {
+            arrow_select::dictionary::garbage_collect_dictionary::<UInt32Type>(dict)
+                .context(ComputeArrowSnafu)?
+        } else if dict.keys().values().inner().capacity()
+            > rows.saturating_mul(4 * size_of::<u32>())
+        {
+            // A small contiguous slice can still pin all block keys. Keep the shared values.
+            DictionaryArray::<UInt32Type>::try_new(
+                UInt32Array::from_iter(dict.keys().iter()),
+                values.clone(),
+            )
+            .context(ComputeArrowSnafu)?
+        } else {
+            continue;
+        };
+        compact.get_or_insert_with(|| batch.columns().to_vec())[index] = Arc::new(retained);
+    }
+    let Some(arrays) = compact else {
+        return Ok(batch);
+    };
+    RecordBatch::try_new(batch.schema(), arrays).context(ComputeArrowSnafu)
 }
 
 /// Omits tags only when every predicate is enforced either on the series index

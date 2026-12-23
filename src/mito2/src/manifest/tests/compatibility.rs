@@ -131,3 +131,20 @@ fn test_file_meta_row_sequence_provenance_is_optional() {
             .is_none()
     );
 }
+
+#[test]
+fn test_file_meta_copied_row_sequence_is_optional() {
+    let actions = RegionMetaActionList::decode(EDIT.as_bytes()).unwrap();
+    let RegionMetaAction::Edit(edit) = &actions.actions[0] else {
+        panic!("expected edit");
+    };
+    let legacy = edit.files_to_add[0].as_ref();
+    assert_eq!(None, legacy.copied_row_sequence);
+    let mut encoded = serde_json::to_value(legacy).unwrap();
+    assert!(encoded.get("copied_row_sequence").is_none());
+
+    encoded["copied_row_sequence"] = json!(5);
+    let copied: FileMeta = serde_json::from_value(encoded.clone()).unwrap();
+    assert_eq!(std::num::NonZeroU64::new(5), copied.copied_row_sequence);
+    assert_eq!(encoded, serde_json::to_value(&copied).unwrap());
+}
