@@ -60,7 +60,7 @@ use crate::engine::listener::{EventListener, GateIndexBuildListener, IndexBuildL
 use crate::manifest::action::RegionEdit;
 use crate::read::Batch;
 use crate::read::scan_region::{ScanRegion, Scanner};
-use crate::sst::file::{FileMeta, IndexType, RegionFileId, RegionIndexId};
+use crate::sst::file::{FileMeta, IndexType, JsonPathIndexSkip, RegionFileId, RegionIndexId};
 use crate::sst::index::handler::{
     BuildContext, IndexCreator, IndexKindHandler, IndexKindProvider, IndexKindProviderRef,
     PlanContext, PlanEntry, PlannedIndex,
@@ -3781,8 +3781,16 @@ async fn test_narthex_series_merge_leaves_sample_sketches() {
     use crate::test_util::sst_util::new_sparse_primary_key;
 
     let mut env = TestEnv::new().await;
-    let (request, plugins, _, _) =
+    let (mut request, plugins, _, _) =
         narthex_sketch_setup(store_api::storage::consts::ReservedColumnId::table_id());
+    // The fourth flush triggers a series merge. Keep TWCS from merging the samples files too.
+    for (key, value) in [
+        ("compaction.type", "twcs"),
+        ("compaction.twcs.active_window.trigger_file_num", "100"),
+        ("compaction.twcs.inactive_window.trigger_file_num", "100"),
+    ] {
+        request.options.insert(key.to_string(), value.to_string());
+    }
     let engine = env
         .create_engine_with_plugins(MitoConfig::default(), plugins)
         .await;
@@ -4512,6 +4520,114 @@ async fn test_async_flush_without_sketch_provider_builds_builtin_indexes() {
     .await
     .expect("async flush did not publish built-in indexes");
     engine.stop().await.unwrap();
+}
+
+/// A native full-text target skipped for exceeding the native index limits is
+/// recorded through flush, compaction, and async rebuilds without a Puffin file,
+/// so a manual build treats the file as complete instead of rebuilding it.
+#[rstest::rstest]
+#[case::sync(IndexBuildMode::Sync)]
+#[case::async_build(IndexBuildMode::Async)]
+#[tokio::test]
+async fn test_manual_build_accepts_skipped_native_fulltext_target(
+    #[case] build_mode: IndexBuildMode,
+) {
+    let mut env = TestEnv::new().await;
+    let mut config = MitoConfig::default();
+    config.index.build_mode = build_mode;
+    let engine = env.create_engine(config).await;
+    let region_id = RegionId::new(1, 1);
+    let mut request = CreateRequestBuilder::new().build_with_index();
+    // The full-text target is the only index, so files have no Puffin file.
+    request.column_metadatas[0]
+        .column_schema
+        .set_inverted_index(false);
+    request.column_metadatas[1].column_schema =
+        ColumnSchema::new("field_0", ConcreteDataType::string_datatype(), true);
+    request.column_metadatas[1]
+        .column_schema
+        .set_fulltext_options(&FulltextOptions {
+            enable: true,
+            backend: FulltextBackend::Tantivy,
+            ..Default::default()
+        })
+        .unwrap();
+    let skip = JsonPathIndexSkip {
+        column_id: request.column_metadatas[1].column_id,
+        path: Vec::new(),
+        index_type: IndexType::FulltextIndex,
+    };
+    let schema = rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    // More distinct terms in one row than the largest per-target budget.
+    let wide: String = (0..200_000).map(|i| format!("w{i} ")).collect();
+    for start in 0..2 {
+        let mut rows = build_rows(start, start + 1);
+        rows[0].values[1] = api::v1::Value {
+            value_data: Some(api::v1::value::ValueData::StringValue(wide.clone())),
+        };
+        put_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: schema.clone(),
+                rows,
+            },
+        )
+        .await;
+        flush_region(&engine, region_id, None).await;
+    }
+    let region = engine.get_region(region_id).unwrap();
+    let wait_for_skips = |num_files: usize| {
+        let region = region.clone();
+        let skip = skip.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let files = region.all_manifest_files().await.0;
+                    if files.len() == num_files
+                        && files
+                            .iter()
+                            .all(|file| file.json_path_index_skips == [skip.clone()])
+                    {
+                        return files;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("skipped target was not recorded")
+        }
+    };
+    wait_for_skips(2).await;
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::Compact(RegionCompactRequest {
+                options: compact_request::Options::StrictWindow(StrictWindow {
+                    window_seconds: 3600,
+                }),
+                parallelism: None,
+                time_range: None,
+            }),
+        )
+        .await
+        .unwrap();
+    let files = wait_for_skips(1).await;
+    assert!(files[0].available_indexes.is_empty());
+    assert_eq!(files[0].index_file_size, 0);
+
+    engine
+        .handle_request(
+            region_id,
+            RegionRequest::BuildIndex(RegionBuildIndexRequest::default()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(region.all_manifest_files().await.0, files);
 }
 
 #[tokio::test]

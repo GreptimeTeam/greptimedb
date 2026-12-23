@@ -78,6 +78,8 @@ pub trait CatalogManager: Send + Sync {
         query_ctx: Option<&QueryContext>,
     ) -> Result<Vec<String>>;
 
+    /// Lists table names within the given catalog and schema. Computed system
+    /// overlays shadow same-named physical tables, as in [Self::table].
     async fn table_names(
         &self,
         catalog: &str,
@@ -165,7 +167,8 @@ pub trait CatalogManager: Send + Sync {
         table_ids: &[TableId],
     ) -> Result<Vec<TableRef>>;
 
-    /// Returns all tables with a stream by catalog and schema.
+    /// Streams tables within the given catalog and schema. Computed system
+    /// overlays shadow same-named physical tables, as in [Self::table].
     fn tables<'a>(
         &'a self,
         catalog: &'a str,

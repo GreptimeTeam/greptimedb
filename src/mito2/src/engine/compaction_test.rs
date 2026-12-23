@@ -1111,7 +1111,7 @@ impl object_store::layers::mock::Write for FailingUnitSstWriter {
     ) -> object_store::layers::mock::Result<object_store::layers::mock::Metadata> {
         let previous = self
             .remaining
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
         if previous == Ok(1) {
             return Err(object_store::layers::mock::Error::new(
                 object_store::layers::mock::ErrorKind::Unexpected,

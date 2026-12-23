@@ -143,19 +143,11 @@ jobs:
             printf '## Build binaries cache lookup\n\n'
             printf -- '- Dependency cache: `%s`\n' "${{ steps.build-binaries-cache.outputs.cache-hit }}"
           } >>"${GITHUB_STEP_SUMMARY}"
-      - name: Install cargo-gc-bin
-        shell: bash
-        run: |
-          started_epoch="$(date +%s)"
-          cargo install cargo-gc-bin --force
-          elapsed_secs=$(( $(date +%s) - started_epoch ))
-          printf -- '- cargo-gc-bin install: **%ss**\n' "${elapsed_secs}" >>"${GITHUB_STEP_SUMMARY}"
       - name: Build greptime binaries
         shell: bash
-        # `cargo gc` will invoke `cargo build` with specified args
         run: |
           started_epoch="$(date +%s)"
-          cargo gc -- --bin greptime --bin sqlness-runner --features "pg_kvbackend,mysql_kvbackend,ai_functions"
+          cargo build --bin greptime --bin sqlness-runner --features "pg_kvbackend,mysql_kvbackend,ai_functions"
           elapsed_secs=$(( $(date +%s) - started_epoch ))
           printf -- '- Binary build: **%ss**\n' "${elapsed_secs}" >>"${GITHUB_STEP_SUMMARY}"
       - name: Pack greptime binaries
@@ -732,19 +724,11 @@ jobs:
             printf '## Build profile-CI cache lookup\n\n'
             printf -- '- Dependency cache: `%s`\n' "${{ steps.build-greptime-ci-cache.outputs.cache-hit }}"
           } >>"${GITHUB_STEP_SUMMARY}"
-      - name: Install cargo-gc-bin
-        shell: bash
-        run: |
-          started_epoch="$(date +%s)"
-          cargo install cargo-gc-bin --force
-          elapsed_secs=$(( $(date +%s) - started_epoch ))
-          printf -- '- cargo-gc-bin install: **%ss**\n' "${elapsed_secs}" >>"${GITHUB_STEP_SUMMARY}"
       - name: Build greptime binary
         shell: bash
-        # `cargo gc` will invoke `cargo build` with specified args
         run: |
           started_epoch="$(date +%s)"
-          cargo gc --profile ci -- --bin greptime --features "pg_kvbackend,mysql_kvbackend"
+          cargo build --profile ci --bin greptime --features "pg_kvbackend,mysql_kvbackend"
           elapsed_secs=$(( $(date +%s) - started_epoch ))
           printf -- '- Profile-CI binary build: **%ss**\n' "${elapsed_secs}" >>"${GITHUB_STEP_SUMMARY}"
       - name: Pack greptime binary

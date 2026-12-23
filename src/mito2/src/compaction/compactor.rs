@@ -53,7 +53,9 @@ use crate::error::{
     EmptyRegionDirSnafu, InvalidPartitionExprSnafu, ObjectStoreNotFoundSnafu, Result,
 };
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
-use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
+use crate::manifest::manager::{
+    DecodedCheckpointCache, RegionManifestManager, RegionManifestOptions,
+};
 use crate::region::options::{MergeMode, RegionOptions};
 use crate::region::version::VersionRef;
 use crate::region::{ManifestContext, RegionLeaderState, RegionRoleState};
@@ -309,6 +311,7 @@ pub struct OpenCompactionRegionRequest {
 /// stale intermediate files, so repeating it can delete another job's live files.
 #[derive(Clone)]
 pub struct CompactionRegionOpener {
+    checkpoints: DecodedCheckpointCache,
     file_metadata_interner: FileMetadataInternerRef,
     mito_config: Arc<MitoConfig>,
     object_store_manager: ObjectStoreManagerRef,
@@ -334,6 +337,7 @@ impl CompactionRegionOpener {
             IntermediateManager::init_fs(&mito_config.index.aux_path).await?;
 
         Ok(Self {
+            checkpoints: DecodedCheckpointCache::new(),
             file_metadata_interner: FileMetadataInterner::new(),
             mito_config: Arc::new(mito_config),
             object_store_manager,
@@ -384,16 +388,16 @@ impl CompactionRegionOpener {
                 self.file_metadata_interner.clone(),
             );
 
-            RegionManifestManager::open(region_manifest_options, &Default::default())
-                .await?
-                .with_context(|| EmptyRegionDirSnafu {
-                    region_id: req.region_id,
-                    region_dir: region_dir_from_table_dir(
-                        &req.table_dir,
-                        req.region_id,
-                        req.path_type,
-                    ),
-                })?
+            RegionManifestManager::open_with_cache(
+                region_manifest_options,
+                &Default::default(),
+                Some((&self.checkpoints, &req.region_options.storage)),
+            )
+            .await?
+            .with_context(|| EmptyRegionDirSnafu {
+                region_id: req.region_id,
+                region_dir: region_dir_from_table_dir(&req.table_dir, req.region_id, req.path_type),
+            })?
         };
 
         let manifest = manifest_manager.manifest();
@@ -1081,7 +1085,7 @@ impl DefaultSstMerger {
                     max_row_group_decoded_size: sst_info.max_row_group_decoded_size,
                     available_indexes: sst_info.index_metadata.build_available_indexes(),
                     indexes: sst_info.index_metadata.build_indexes()?,
-                    json_path_index_skips: Vec::new(),
+                    json_path_index_skips: sst_info.index_metadata.json_path_index_skips.clone(),
                     index_file_size: sst_info.index_metadata.file_size,
                     index_version: 0,
                     num_rows: sst_info.num_rows as u64,
