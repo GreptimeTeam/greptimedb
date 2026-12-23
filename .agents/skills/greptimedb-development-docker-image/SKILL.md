@@ -33,7 +33,7 @@ Collect or discover the following before any build or push:
 | Source repository | Treat the directory in which this skill is invoked as the default workspace. Include it as an editable field in the batch configuration; do not ask a separate confirmation. Do not assume open-source versus Enterprise. |
 | Edition and binary | Default to `greptime`; use the binary name the user requests for Enterprise builds. The copied Docker-context filename must always be `greptime`. |
 | Cargo profile and binary source | Include this in the batch configuration. Default to rebuilding `nightly`; reuse an existing binary only after the user explicitly accepts that its freshness is unverified. |
-| Target platform | Preselect `linux/amd64` unless Docker's server is `linux/arm64`, then preselect `linux/arm64`. Let the user override it in the batch configuration. Ubuntu 24.04 is the runtime base image, not a target-platform choice. Each image has exactly one target platform, but it may differ from the host platform. |
+| Target platform | Use the user's explicit platform, then the workspace's optional `IMAGE_PLATFORM`, then the selected container engine's server platform. Default to `linux/amd64` if the server platform is unavailable or unsupported. |
 | Build mode | Ask whether the user wants a locally loadable debug image or a registry push. |
 | Registry/repository | Read `IMAGE_REGISTRY` and `IMAGE_REPOSITORY` only from the selected workspace's `.env` and prefill them in the batch configuration. Example: `registry.example.com/team` + `greptimedb-dev`. |
 | Tag | Read `IMAGE_TAG` only from the selected workspace's `.env` and prefill it in the batch configuration. When the tag exists in the selected registry, preselect an incremented version. |
@@ -79,7 +79,7 @@ choices:
 | Decision | Required choices |
 | --- | --- |
 | Cargo output | Rebuild `nightly` (recommended), reuse an existing binary only with a freshness-unverified acknowledgement, choose a profile/binary |
-| Target platform | `linux/amd64` (default unless Docker server is arm64), `linux/arm64` (default when Docker server is arm64). The selected image may be cross-built with Buildx. |
+| Target platform | Offer `linux/amd64` and `linux/arm64`. Preselect the collector's `expected_binary.requested_platform`. |
 | Build mode | Load locally (recommended), push to development registry |
 | Registry/repository | Use `.env` defaults, enter new values |
 | Tag | Use proposed increment when the configured tag exists, enter a version |
@@ -112,7 +112,7 @@ python3 <skill-dir>/scripts/collect_context.py \
   --source <source-checkout> \
   --bin greptime \
   --profile nightly \
-  [--target <rust-target>]
+  [--platform <image-platform>] [--target <rust-target>]
 ```
 
 Use its report to identify:
@@ -123,8 +123,11 @@ Use its report to identify:
   `--bin` exists;
 - the resolved Cargo target directory, expected profile output path, and whether
   that binary already exists; and
-- macOS/Linux host architecture plus Docker's server platform when Docker is
-  available.
+- macOS/Linux host architecture and the server platform of the selected engine.
+
+If the user changes the platform, rerun the collector with the selected
+`--platform` before previewing the binary. Pass `--target` only for an explicit
+Rust target override. Otherwise let the collector infer it.
 
 When push is selected and image configuration is complete, rerun the collector
 with `--check-registry-tag` and all selected image values. It uses the selected
@@ -137,6 +140,7 @@ python3 <skill-dir>/scripts/collect_context.py \
   --source <source-checkout> \
   --bin <binary> \
   --profile <profile> \
+  --platform <image-platform> \
   --engine <docker|podman> \
   --registry <registry> \
   --repository <repository> \
@@ -177,7 +181,12 @@ values:
 IMAGE_REGISTRY=registry.example.com/team
 IMAGE_REPOSITORY=greptimedb-dev
 IMAGE_TAG=dev-001
+IMAGE_PLATFORM=linux/amd64
 ```
+
+`IMAGE_PLATFORM` is an optional read-only preference. Leave it unset to follow
+the selected engine's server platform. A one-off selection does not change
+it. Only the registry, repository and tag are managed below.
 
 1. Read `.env` if it exists. Ignore blank lines and `#` comments.
 2. Show the discovered registry, repository, and proposed tag to the user.
@@ -221,7 +230,7 @@ python3 <skill-dir>/scripts/update_image_env.py \
 
 ### 1. Inspect the host and container tooling
 
-Run these checks and report the selected path:
+For Docker, run these checks and report the selected path:
 
 ```bash
 uname -s
@@ -231,9 +240,10 @@ docker buildx version
 docker buildx inspect --bootstrap
 ```
 
-For a native-platform build, Podman can be used if Docker is unavailable. For
-any non-native request, require Docker Buildx. Do not silently fall back to a
-native build when the requested image platform differs.
+For Podman, check the server platform with
+`podman info --format '{{.Host.Os}}/{{.Host.Arch}}'`. Only native builds
+are supported with Podman. For a different platform, require Docker Buildx.
+Do not silently fall back to a native build when the requested image platform differs.
 
 If the requested target is unavailable, stop and ask the user to configure a
 Buildx builder and cross-compilation toolchain externally. Do not automate
@@ -241,36 +251,15 @@ privileged QEMU or binfmt setup, and never run an unpinned privileged image.
 
 ### 2. Build the executable for the image platform
 
-From the source checkout, build the requested binary. For open-source amd64:
+Use the selected package, binary, profile and features with
+`scripts/build_binary.sh` unless the user opted to reuse a binary. Pass
+`--target` with the collector's `expected_binary.rust_target` when set.
+Omit it for a native Linux build. Use `expected_binary.path` for packaging.
 
-```bash
-<skill-dir>/scripts/build_binary.sh \
-  --source <source-checkout> --package cmd --bin greptime --profile nightly
-```
-
-For open-source arm64:
-
-```bash
-<skill-dir>/scripts/build_binary.sh \
-  --source <source-checkout> \
-  --package cmd \
-  --bin greptime \
-  --profile nightly \
-  --target aarch64-unknown-linux-gnu
-```
-
-For Enterprise, use the user-provided executable target, for example:
-
-```bash
-<skill-dir>/scripts/build_binary.sh \
-  --source <source-checkout> --bin greptime-ent-cloud --profile nightly
-```
-
-For a user-selected profile, replace `nightly` in the helper call and resolve
-the binary under `target/<profile>/<binary>` (or
-`target/<rust-target>/<profile>/<binary>` for cross-compilation). Reuse the
-existing target file only when the interactive profile question selected reuse;
-otherwise invoke the helper to rebuild it.
+On macOS, Cargo needs a Linux target even when the Mac and container engine
+share the same CPU architecture. For both `linux/amd64` and `linux/arm64`, see
+the [macOS GNU cross-compilation guide](references/macos-cross-compile.md)
+for setup, the helper invocation and jemalloc troubleshooting.
 
 Do not use a binary compiled for the host architecture in an image intended for
 another architecture. Determine the binary path from the Cargo target and
@@ -313,9 +302,11 @@ target platform per image:
   --mode local|push
 ```
 
-`--mode local` builds a native image locally or uses `docker buildx --load` for
-a non-native image. `--mode push` pushes the selected single-platform image.
-The helper never pushes in `local` mode.
+The helper compares the image platform with the Docker server platform.
+For a match it runs `docker build` and, in push mode, `docker push`.
+For example, an ARM64 Docker Desktop server building a `linux/amd64` image
+uses `docker buildx build --platform linux/amd64` with `--load` for local
+use or `--push` for registry publication. Local mode never pushes.
 
 This is intentionally a runtime image built from a precompiled binary, not a
 multi-stage Dockerfile. Ubuntu 24.04 is the runtime base image only; select one
@@ -337,7 +328,7 @@ start it with `--help`:
 
 ```bash
 docker image inspect <image-reference> --format '{{.Os}}/{{.Architecture}}'
-docker run --rm <image-reference> --help
+docker run --rm --platform <platform> <image-reference> --help
 ```
 
 For Podman, use `podman image inspect <image-reference>` and
@@ -363,6 +354,6 @@ whether the image was loaded locally or pushed.
   overwrite a tag without confirmation.
 - Do not delete existing images, builders, binaries, or `.env` entries as part
   of this workflow.
-- Stop and explain if Docker's server is unavailable, Buildx cannot support the
+- Stop and explain if the selected engine is unavailable, Buildx cannot support the
   requested platform, or the copied binary architecture does not match the
   image platform.

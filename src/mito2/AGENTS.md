@@ -47,6 +47,19 @@ of one request to several regions (one message per worker) → worker loop
 writes SSTs via `access_layer.rs` and appends a `RegionEdit` to the manifest
 (`manifest/manager.rs`).
 
+The worker keeps a submitted batch in flight (`InFlightWrites` in `worker/handle_write.rs`) until
+its WAL append completes. A round applies the completed writes at the front of the queue: it answers
+the waiters of the `RegionWriteCtx`s that failed, then merges the others of each region, including
+those that skip the WAL, into one. Each of its waiters gets the result of its own write after the
+memtable writes finish.
+Every region state or schema change the worker makes drains the writes in flight first
+(`drain_writes`). Of the worker's own changes, only a memtable freeze may happen while a write is in
+flight, so a write applies to the region's current mutable memtable. Ending staging runs outside the
+worker and may change the partition expression meanwhile, but not the columns. The Leader lease may
+expire while a write is in flight; applying the write checks it. Until it is applied, a write's
+estimated size counts toward the engine's rejection limit, its region's stall and rejection limits
+and, for a staging region, the staging limit.
+
 When reconstructing primary key bytes, follow the writer's ordering. Mito encodes
 raw tags in declared primary key order. Metric-engine sparse keys encode table ID
 and TSID first, then non-null labels in label-name order.
@@ -166,6 +179,8 @@ Tests live next to the code as `*_test.rs` (e.g. `src/mito2/src/engine/flush_tes
   The region worker owns COPY locks; task guards hold them through publication and
   installation so retries cannot race failure cleanup, including across region reopen.
   The last active or queued task removes its lock entry, including on cancellation.
+- Regions that share a `WalEntryDistributor` get no WAL entry until each has called `read` or
+  dropped its `WalEntryReceiver`, so nothing before that call may wait for another of them.
 - Sequence numbers are strictly increasing per region; dedup and snapshot reads
   depend on this. Do not change assignment lightly.
 - Manifest version is monotonic — never reset or skip it. Staging takes no version:
@@ -350,3 +365,6 @@ path entry points, or alter a persisted format (manifest, SST, WAL).
 
 A new `FileMeta` field (`sst/file.rs`) must stay optional and fail closed when
 absent, and needs manifest fixture coverage.
+
+Independent Narthex sample and index writers are exported from `access_layer`.
+`MitoEngine::ingest_narthex_group` uses the same ingest path as paired writes.

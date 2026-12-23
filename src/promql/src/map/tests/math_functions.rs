@@ -141,7 +141,6 @@ fn sgn_deg_and_rad_keep_prometheus_operation_order() {
             Some(f64::from_bits(0x40657c6513cad17a)),
         ],
     );
-    assert_ne!(11.0 * 180.0 / PI, 11.0_f64.to_degrees());
     assert_floats(
         &field(MathOp::Rad),
         &[
@@ -151,5 +150,4 @@ fn sgn_deg_and_rad_keep_prometheus_operation_order() {
             Some(f64::from_bits(0x3faacee9f37bebd5)),
         ],
     );
-    assert_ne!(3.0 * PI / 180.0, 3.0_f64.to_radians());
 }

@@ -38,20 +38,21 @@ use rstest_reuse::{self, apply};
 use store_api::ManifestVersion;
 use store_api::metadata::RegionMetadataRef;
 use store_api::mito_engine_options::WRITE_BUFFER_SIZE_KEY;
-use store_api::region_engine::{RegionEngine, RegionRole};
+use store_api::region_engine::{RegionEngine, RegionManifestInfo, RegionRole};
 use store_api::region_request::{
-    AlterKind, PathType, RegionAlterRequest, RegionCloseRequest, RegionCompactRequest,
-    RegionFlushRequest, RegionOpenRequest, RegionPutRequest, RegionRequest, ReplayCheckpoint,
-    SetRegionOption, UnsetRegionOption,
+    AlterKind, PathType, RegionAlterRequest, RegionCatchupRequest, RegionCloseRequest,
+    RegionCompactRequest, RegionFlushRequest, RegionOpenRequest, RegionPutRequest, RegionRequest,
+    ReplayCheckpoint, SetRegionOption, UnsetRegionOption,
 };
 use store_api::storage::{RegionId, ScanRequest, consts};
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 
 use crate::access_layer::AccessLayerRef;
 use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::compaction_test::ManifestWriteFailure;
-use crate::engine::listener::{EventListener, FlushListener, StallListener};
+use crate::engine::listener::{AlterFlushListener, EventListener, FlushListener, StallListener};
 use crate::engine::region_hook::{RegionGcInfo, RegionHook, RegionHookRef, SstFileInfo};
 use crate::error::Error;
 use crate::manifest::action::RegionMetaActionList;
@@ -517,7 +518,7 @@ async fn test_narthex_flush_and_reopen_with_large_label() {
 }
 
 #[tokio::test]
-async fn test_narthex_flush_and_rebuild_record_series_time_bounds() {
+async fn test_narthex_flush_and_merge_record_series_time_bounds() {
     let mut env = TestEnv::new().await;
     let engine = env.create_engine(MitoConfig::default()).await;
     let id = RegionId::new(1024, 0);
@@ -546,18 +547,11 @@ async fn test_narthex_flush_and_rebuild_record_series_time_bounds() {
         .next()
         .unwrap()
         .clone();
-    let sample = version
-        .ssts
-        .levels()
-        .iter()
-        .flat_map(|level| level.files.values())
-        .next()
-        .unwrap();
     let rebuilt = crate::sst::narthex::write_series(
         &region.access_layer,
         None,
         version.metadata.clone(),
-        std::slice::from_ref(sample),
+        std::slice::from_ref(&flushed),
     )
     .await
     .unwrap();
@@ -583,7 +577,10 @@ async fn test_narthex_flush_and_rebuild_record_series_time_bounds() {
     engine.stop().await.unwrap();
 }
 
-async fn set_write_buffer_size_to_current_usage(engine: &MitoEngine, region_id: RegionId) {
+pub(crate) async fn set_write_buffer_size_to_current_usage(
+    engine: &MitoEngine,
+    region_id: RegionId,
+) {
     let version = engine.get_region(region_id).unwrap().version();
     let memory_usage = version.memtables.mutable_usage() + version.memtables.immutables_usage();
     assert!(memory_usage > 0);
@@ -940,7 +937,7 @@ async fn test_ingested_parquet_bytes() {
             .edit_region(
                 region_id,
                 crate::manifest::action::RegionEdit {
-                    files_to_add: vec![file.as_ref().clone()],
+                    files_to_add: vec![file],
                     files_to_remove: vec![],
                     timestamp_ms: None,
                     compaction_time_window: None,
@@ -2231,6 +2228,212 @@ async fn test_update_topic_latest_entry_id(factory: Option<LogStoreFactory>) {
     assert_eq!(region.topic_latest_entry_id.load(Ordering::Relaxed), 1);
 }
 
+/// Rows written without the WAL don't hold back the topic's prunable entry id, while an unflushed
+/// WAL entry does, also when a flush runs or the memtable mixes both kinds of rows.
+#[apply(single_kafka_log_store_factory)]
+async fn test_topic_latest_entry_id_with_skip_wal_rows(factory: Option<LogStoreFactory>) {
+    common_telemetry::init_default_ut_logging();
+    let Some(factory) = factory else {
+        return;
+    };
+    let listener = Arc::new(AlterFlushListener::default());
+    let mut env = TestEnv::new().await.with_log_store_factory(factory.clone());
+    let engine = env
+        .create_engine_with(MitoConfig::default(), None, Some(listener.clone()), None)
+        .await;
+    // Two regions share the topic.
+    let topic = prepare_test_for_kafka_log_store(&factory).await;
+    let request = CreateRequestBuilder::new().kafka_topic(topic).build();
+    let schema = rows_schema(&request);
+    let (region_id, other_region_id) = (RegionId::new(1, 1), RegionId::new(1, 2));
+    for region_id in [region_id, other_region_id] {
+        engine
+            .handle_request(region_id, RegionRequest::Create(request.clone()))
+            .await
+            .unwrap();
+    }
+    let region = engine.get_region(region_id).unwrap();
+    let last_entry_id = |region_id| {
+        let region = engine.get_region(region_id).unwrap();
+        region.version_control.current().last_entry_id
+    };
+    let put = async |region_id, start: usize, skip_wal| {
+        let rows = Rows {
+            schema: schema.clone(),
+            rows: build_rows(start, start + 1),
+        };
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Put(RegionPutRequest {
+                    skip_wal,
+                    rows,
+                    hint: None,
+                    partition_expr_version: None,
+                }),
+            )
+            .await
+            .unwrap();
+    };
+    // Starts a flush, which updates the id before and after it runs, and writes to the region while
+    // the flush runs, so the memtable is empty at neither update.
+    let flush_during_write = async |start: usize, skip_wal| {
+        let mut flush = tokio::spawn({
+            let engine = engine.clone();
+            async move { flush_region(&engine, region_id, None).await }
+        });
+        wait_flush_begin(&listener, &mut flush).await;
+        let id_at_begin = region.topic_latest_entry_id.load(Ordering::Relaxed);
+        put(region_id, start, skip_wal).await;
+        put(other_region_id, start, false).await;
+        listener.wake_flush();
+        flush.await.unwrap();
+        assert!(!region.version().memtables.is_empty());
+        (
+            id_at_begin,
+            region.topic_latest_entry_id.load(Ordering::Relaxed),
+        )
+    };
+
+    put(region_id, 0, true).await;
+    put(other_region_id, 0, false).await;
+    let latest = last_entry_id(other_region_id);
+    let (at_begin, before_entry) = flush_during_write(1, true).await;
+    assert_eq!(latest, at_begin);
+    assert_eq!(last_entry_id(other_region_id), before_entry);
+    assert!(before_entry > latest);
+
+    // The memtable holds a WAL entry between rows written without the WAL.
+    put(region_id, 2, false).await;
+    let unflushed = last_entry_id(region_id);
+    put(region_id, 3, true).await;
+    put(other_region_id, 2, false).await;
+    let (at_begin, at_end) = flush_during_write(4, false).await;
+    assert_eq!(before_entry, at_begin);
+    assert!(at_begin < unflushed);
+    // The entry that the flush persisted no longer counts, the one written meanwhile does.
+    assert_eq!(unflushed, region.version().flushed_entry_id);
+    assert!(at_end < last_entry_id(region_id));
+
+    let (_, at_end) = flush_during_write(5, true).await;
+    assert_eq!(last_entry_id(other_region_id), at_end);
+
+    // An entry whose write failed to install is in no memtable and holds back nothing either.
+    let other_region = engine.get_region(other_region_id).unwrap();
+    listener.wake_flush();
+    flush_region(&engine, other_region_id, None).await;
+    assert!(other_region.version().memtables.is_empty());
+    let failed = last_entry_id(other_region_id) + 1;
+    other_region.version_control.set_entry_id(failed);
+    put(region_id, 6, false).await;
+    put(region_id, 7, false).await;
+    flush_region(&engine, other_region_id, None).await;
+    assert!(other_region.version().flushed_entry_id < failed);
+    assert_eq!(
+        last_entry_id(region_id),
+        other_region.topic_latest_entry_id.load(Ordering::Relaxed)
+    );
+}
+
+/// A follower that installed a newer manifest keeps its old last entry id. Once promoted, its rows
+/// written without the WAL don't hold back the topic's prunable entry id either.
+#[apply(single_kafka_log_store_factory)]
+async fn test_topic_latest_entry_id_of_promoted_follower(factory: Option<LogStoreFactory>) {
+    common_telemetry::init_default_ut_logging();
+    let Some(factory) = factory else {
+        return;
+    };
+    let mut env = TestEnv::new().await.with_log_store_factory(factory.clone());
+    let engine = env.create_engine(MitoConfig::default()).await;
+    let listener = Arc::new(AlterFlushListener::default());
+    let follower_engine = env
+        .create_engine_with(MitoConfig::default(), None, Some(listener.clone()), None)
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let topic = prepare_test_for_kafka_log_store(&factory).await;
+    let request = CreateRequestBuilder::new().kafka_topic(topic).build();
+    let rows = Rows {
+        schema: rows_schema(&request),
+        rows: build_rows(0, 1),
+    };
+    engine
+        .handle_request(region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+    reopen_region(
+        &follower_engine,
+        region_id,
+        request.table_dir,
+        false,
+        request.options,
+    )
+    .await;
+
+    put_rows(&engine, region_id, rows.clone()).await;
+    flush_region(&engine, region_id, None).await;
+    let leader = engine.get_region(region_id).unwrap();
+    let flushed_entry_id = leader.version().flushed_entry_id;
+    let manifest_version = leader.manifest_ctx.manifest_version().await;
+    follower_engine
+        .sync_region(
+            region_id,
+            RegionManifestInfo::mito(manifest_version, flushed_entry_id, 0).into(),
+        )
+        .await
+        .unwrap();
+    engine
+        .set_region_role(region_id, RegionRole::Follower)
+        .unwrap();
+    follower_engine
+        .handle_request(
+            region_id,
+            RegionRequest::Catchup(RegionCatchupRequest {
+                set_writable: true,
+                entry_id: Some(flushed_entry_id),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let region = follower_engine.get_region(region_id).unwrap();
+    assert!(region.version_control.current().last_entry_id < flushed_entry_id);
+
+    follower_engine
+        .handle_request(
+            region_id,
+            RegionRequest::Put(RegionPutRequest {
+                skip_wal: true,
+                rows,
+                hint: None,
+                partition_expr_version: None,
+            }),
+        )
+        .await
+        .unwrap();
+    // Reset after the put, so only an update with the row in the memtable can restore the id.
+    region.topic_latest_entry_id.store(0, Ordering::Relaxed);
+    let mut flush = tokio::spawn({
+        let engine = follower_engine.clone();
+        async move { flush_region(&engine, region_id, None).await }
+    });
+    // The flush request updates the id while the memtable still holds the row.
+    wait_flush_begin(&listener, &mut flush).await;
+    assert_eq!(
+        flushed_entry_id,
+        region.topic_latest_entry_id.load(Ordering::Relaxed)
+    );
+    listener.wake_flush();
+    flush.await.unwrap();
+}
+
+/// Waits for the flush to begin, failing if `flush` ends first.
+async fn wait_flush_begin(listener: &AlterFlushListener, flush: &mut JoinHandle<()>) {
+    tokio::select! {
+        () = listener.wait_flush_begin() => {}
+        result = flush => panic!("The flush ended before it began: {result:?}"),
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct MockRegionHook {
     pub(super) sst_written_count: AtomicUsize,
@@ -3021,5 +3224,288 @@ async fn test_flush_bounds_row_group_bytes_of_wide_rows() {
         );
         // A row group holds up to 32 rows of 4 MiB.
         assert!(meta.max_row_group_decoded_size >= 4 << 20, "{meta:?}");
+    }
+}
+
+#[rstest]
+#[case::primary_key(false, false)]
+#[case::flat_unordered_bulk(true, false)]
+#[case::flat_encoded_bulk(true, true)]
+#[tokio::test]
+async fn test_flush_manifest_time_range_covers_delete_tombstones(
+    #[case] flat_format: bool,
+    #[case] encode_bulk_parts: bool,
+) {
+    use common_time::Timestamp;
+    use store_api::storage::FileId;
+
+    use crate::test_util::batch_util::sort_batches_and_print;
+
+    // Reaches BulkMemtable's 1,024-row unordered threshold so each batch forms a regular part.
+    const BULK_REGULAR_PART_ROWS: usize = 1024;
+
+    async fn assert_flushed_sst_time_range(
+        engine: &MitoEngine,
+        region_id: RegionId,
+        expected_ranges: &mut HashMap<FileId, (Timestamp, Timestamp)>,
+        expected_range: (Timestamp, Timestamp),
+    ) {
+        let region = engine.get_region(region_id).unwrap();
+        let version_files: HashMap<FileId, (Timestamp, Timestamp)> = region
+            .version()
+            .ssts
+            .levels()
+            .iter()
+            .flat_map(|level| level.files.values())
+            .map(|file| {
+                let meta = file.meta_ref();
+                (meta.file_id, meta.time_range)
+            })
+            .collect();
+        let new_ids: Vec<FileId> = version_files
+            .keys()
+            .copied()
+            .filter(|id| !expected_ranges.contains_key(id))
+            .collect();
+        assert_eq!(new_ids.len(), 1, "expected one newly flushed SST");
+        let file_id = new_ids[0];
+
+        let manifest = region.manifest_ctx.manifest().await;
+        let entries: HashMap<String, (Timestamp, Timestamp)> = engine
+            .all_ssts_from_manifest()
+            .await
+            .into_iter()
+            .filter(|entry| entry.region_id == region_id)
+            .map(|entry| (entry.file_id, (entry.min_ts, entry.max_ts)))
+            .collect();
+
+        assert_eq!(version_files[&file_id], expected_range);
+        assert_eq!(manifest.files[&file_id].time_range, expected_range);
+        assert_eq!(entries[&file_id.to_string()], expected_range);
+        expected_ranges.insert(file_id, expected_range);
+    }
+
+    fn compact_and_assert_encoded(engine: &MitoEngine, region_id: RegionId) {
+        compact_bulk_memtables(engine, region_id);
+        let version = engine.get_region(region_id).unwrap().version();
+        let (total_ranges, encoded_ranges) = version.memtables.list_memtables().into_iter().fold(
+            (0usize, 0usize),
+            |(total, encoded), mem| {
+                let mem_ranges = mem.ranges(None, RangesOptions::for_flush()).unwrap();
+                let mem_total = mem_ranges.ranges.len();
+                let mem_encoded = mem_ranges
+                    .ranges
+                    .values()
+                    .filter(|range| range.encoded().is_some())
+                    .count();
+                (total + mem_total, encoded + mem_encoded)
+            },
+        );
+        assert!(
+            encoded_ranges > 0 && encoded_ranges == total_ranges,
+            "expected bulk compaction to produce only encoded parts, got {encoded_ranges}/{total_ranges}"
+        );
+    }
+
+    fn pad_put_rows(prefix: &str, count: usize, ts_sec: usize) -> Vec<api::v1::Row> {
+        (0..count)
+            .flat_map(|i| build_rows_for_key(&format!("{prefix}_{i}"), ts_sec, ts_sec + 1, 0))
+            .collect()
+    }
+
+    fn pad_delete_rows(prefix: &str, count: usize, ts_sec: usize) -> Vec<api::v1::Row> {
+        (0..count)
+            .flat_map(|i| build_delete_rows_for_key(&format!("{prefix}_{i}"), ts_sec, ts_sec + 1))
+            .collect()
+    }
+
+    let mut env = TestEnv::new().await;
+    let config = MitoConfig {
+        default_flat_format: flat_format,
+        min_compaction_interval: Duration::from_secs(3600),
+        ..Default::default()
+    };
+    let engine = env.create_engine(config.clone()).await;
+
+    let region_id = RegionId::new(1, 1);
+    let mut builder = CreateRequestBuilder::new();
+    if encode_bulk_parts {
+        builder = builder
+            .insert_option("memtable.type", "bulk")
+            .insert_option("memtable.bulk.merge_threshold", "2")
+            .insert_option("memtable.bulk.encode_row_threshold", "1");
+    }
+    let request = builder.build();
+    let put_schema = rows_schema(&request);
+    let delete_schema = delete_rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request.clone()))
+        .await
+        .unwrap();
+
+    let ts = |secs: i64| Timestamp::new_millisecond(secs * 1000);
+    let mut expected_ranges = HashMap::new();
+
+    // Seed an older SST with rows that later tombstones will delete.
+    let mut seed_rows = build_rows_for_key("k", 2, 3, 2);
+    seed_rows.extend(build_rows_for_key("k", 5, 6, 5));
+    seed_rows.extend(build_rows_for_key("k", 20, 21, 20));
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: put_schema.clone(),
+            rows: seed_rows,
+        },
+    )
+    .await;
+    flush_region(&engine, region_id, None).await;
+    assert_flushed_sst_time_range(&engine, region_id, &mut expected_ranges, (ts(2), ts(20))).await;
+
+    // Mixed memtable: puts at 10s..11s + earlier delete tombstone at 2s.
+    let mut earlier_puts = build_rows_for_key("k", 10, 12, 10);
+    let mut earlier_deletes = build_delete_rows_for_key("k", 2, 3);
+    if encode_bulk_parts {
+        let pad_count = BULK_REGULAR_PART_ROWS - earlier_puts.len();
+        earlier_puts.extend(pad_put_rows("pad_early", pad_count, 10));
+        earlier_deletes.extend(pad_delete_rows("pad_early", pad_count, 10));
+        earlier_deletes.extend(build_delete_rows_for_key("pad_early_extra", 10, 11));
+    }
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: put_schema.clone(),
+            rows: earlier_puts,
+        },
+    )
+    .await;
+    delete_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: delete_schema.clone(),
+            rows: earlier_deletes,
+        },
+    )
+    .await;
+    if encode_bulk_parts {
+        compact_and_assert_encoded(&engine, region_id);
+    }
+    flush_region(&engine, region_id, None).await;
+    assert_flushed_sst_time_range(&engine, region_id, &mut expected_ranges, (ts(2), ts(11))).await;
+
+    // Mixed memtable: puts at 12s..13s + later delete tombstone at 20s.
+    let mut later_puts = build_rows_for_key("k", 12, 14, 12);
+    let mut later_deletes = build_delete_rows_for_key("k", 20, 21);
+    if encode_bulk_parts {
+        let pad_count = BULK_REGULAR_PART_ROWS - later_puts.len();
+        later_puts.extend(pad_put_rows("pad_late", pad_count, 12));
+        later_deletes.extend(pad_delete_rows("pad_late", pad_count, 12));
+        later_deletes.extend(build_delete_rows_for_key("pad_late_extra", 12, 13));
+    }
+    put_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: put_schema.clone(),
+            rows: later_puts,
+        },
+    )
+    .await;
+    delete_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: delete_schema.clone(),
+            rows: later_deletes,
+        },
+    )
+    .await;
+    if encode_bulk_parts {
+        compact_and_assert_encoded(&engine, region_id);
+    }
+    flush_region(&engine, region_id, None).await;
+    assert_flushed_sst_time_range(&engine, region_id, &mut expected_ranges, (ts(12), ts(20))).await;
+
+    // Tombstone-only memtable deleting a row already flushed in the seed SST.
+    let mut delete_only_part1 = build_delete_rows_for_key("k", 5, 6);
+    if encode_bulk_parts {
+        delete_only_part1.extend(pad_delete_rows(
+            "pad_del_a",
+            BULK_REGULAR_PART_ROWS - delete_only_part1.len(),
+            5,
+        ));
+    }
+    delete_rows(
+        &engine,
+        region_id,
+        Rows {
+            schema: delete_schema.clone(),
+            rows: delete_only_part1,
+        },
+    )
+    .await;
+    if encode_bulk_parts {
+        delete_rows(
+            &engine,
+            region_id,
+            Rows {
+                schema: delete_schema,
+                rows: pad_delete_rows("pad_del_b", BULK_REGULAR_PART_ROWS, 5),
+            },
+        )
+        .await;
+        compact_and_assert_encoded(&engine, region_id);
+    }
+    flush_region(&engine, region_id, None).await;
+    assert_flushed_sst_time_range(&engine, region_id, &mut expected_ranges, (ts(5), ts(5))).await;
+
+    let stream = engine
+        .scan_to_stream(region_id, ScanRequest::default())
+        .await
+        .unwrap();
+    let batches = RecordBatches::try_collect(stream).await.unwrap();
+    let expected = "\
++-------+---------+---------------------+
+| tag_0 | field_0 | ts                  |
++-------+---------+---------------------+
+| k     | 10.0    | 1970-01-01T00:00:10 |
+| k     | 11.0    | 1970-01-01T00:00:11 |
+| k     | 12.0    | 1970-01-01T00:00:12 |
+| k     | 13.0    | 1970-01-01T00:00:13 |
++-------+---------+---------------------+";
+    assert_eq!(expected, sort_batches_and_print(&batches, &["ts"]));
+
+    let engine = env.reopen_engine(engine, config).await;
+    reopen_region(
+        &engine,
+        region_id,
+        request.table_dir,
+        false,
+        request.options,
+    )
+    .await;
+    let after_reopen: HashMap<FileId, (Timestamp, Timestamp)> = engine
+        .get_region(region_id)
+        .unwrap()
+        .manifest_ctx
+        .manifest()
+        .await
+        .files
+        .iter()
+        .map(|(id, meta)| (*id, meta.time_range))
+        .collect();
+    assert_eq!(expected_ranges, after_reopen);
+    let reopened_entries: HashMap<String, (Timestamp, Timestamp)> = engine
+        .all_ssts_from_manifest()
+        .await
+        .into_iter()
+        .filter(|entry| entry.region_id == region_id)
+        .map(|entry| (entry.file_id, (entry.min_ts, entry.max_ts)))
+        .collect();
+    assert_eq!(reopened_entries.len(), expected_ranges.len());
+    for (file_id, time_range) in &expected_ranges {
+        assert_eq!(reopened_entries[&file_id.to_string()], *time_range);
     }
 }

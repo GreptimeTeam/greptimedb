@@ -78,6 +78,34 @@ SELECT * FROM "TQL";
 
 Affected Rows: 0
 
+SHOW CREATE FLOW calc_cte;
+
++----------+--------------------------------------------------------------------------------+
+| Flow     | Create Flow                                                                    |
++----------+--------------------------------------------------------------------------------+
+| calc_cte | CREATE FLOW IF NOT EXISTS calc_cte                                             |
+|          | SINK TO public.metric_cte_sink                                                 |
+|          | EVAL INTERVAL '60 s'                                                           |
+|          | AS WITH tql (ts, the_value) AS (                                               |
+|          |   TQL EVAL (now() - now(), now() - (now() - '15s'::interval), '5s') metric_cte |
+|          | )                                                                              |
+|          | SELECT * FROM tql                                                              |
++----------+--------------------------------------------------------------------------------+
+
+SELECT flow_definition FROM information_schema.flows WHERE flow_name = 'calc_cte';
+
++--------------------------------------------------------------------------------+
+| flow_definition                                                                |
++--------------------------------------------------------------------------------+
+| CREATE FLOW IF NOT EXISTS calc_cte                                             |
+| SINK TO public.metric_cte_sink                                                 |
+| EVAL INTERVAL '60 s'                                                           |
+| AS WITH tql (ts, the_value) AS (                                               |
+|   TQL EVAL (now() - now(), now() - (now() - '15s'::interval), '5s') metric_cte |
+| )                                                                              |
+| SELECT * FROM tql                                                              |
++--------------------------------------------------------------------------------+
+
 SHOW CREATE TABLE metric_cte_sink;
 
 +-----------------+---------------------------------------------------+

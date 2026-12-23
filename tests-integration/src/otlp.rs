@@ -641,6 +641,89 @@ mod test {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_trace_v0_v1_reject_only_spans_with_overflowing_timestamps()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let standalone = GreptimeDbStandaloneBuilder::new("trace_v0_v1_timestamp_overflow")
+            .build()
+            .await;
+        let instance = standalone.fe_instance();
+        let request: ExportTraceServiceRequest = serde_json::from_value(json!({
+            "resourceSpans": [{
+                "resource": {"attributes": [
+                    {"key": "service.name", "value": {"stringValue": "svc"}}
+                ]},
+                "scopeSpans": [{"spans": [{
+                    "traceId": "c05d7a4ec8e1f231f02ed6e8da8655b4",
+                    "spanId": "9630f2916e2f7909", "name": "op", "kind": 2,
+                    "startTimeUnixNano": "1736480942444376000",
+                    "endTimeUnixNano": "1736480942444499000"
+                }]}]
+            }]
+        }))?;
+
+        for (v1, table) in [(false, "trace_v0_overflow"), (true, "trace_v1_overflow")] {
+            let pipeline = || {
+                if v1 {
+                    PipelineWay::OtlpTraceDirectV1
+                } else {
+                    PipelineWay::OtlpTraceDirectV0
+                }
+            };
+            let mut context = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
+            context.set_extension(common_catalog::consts::TRACE_TABLE_NAME_SESSION_KEY, table);
+            context.set_extension(table::requests::TRACE_TABLE_PARTITIONS_HINT_KEY, "1");
+            let ctx = Arc::new(context);
+            // The bad span sits in the second 512-span chunk, after the first committed.
+            let mut mixed = request.clone();
+            let spans = &mut mixed.resource_spans[0].scope_spans[0].spans;
+            spans.resize(514, spans[0].clone());
+            for (index, span) in spans.iter_mut().enumerate() {
+                span.span_id = (index as u64).to_be_bytes().to_vec();
+            }
+            spans[512].end_time_unix_nano = u64::MAX;
+            let result = instance
+                .traces(
+                    instance.clone(),
+                    mixed,
+                    pipeline(),
+                    GreptimePipelineParams::default(),
+                    table.to_string(),
+                    ctx.clone(),
+                )
+                .await?;
+            assert_eq!((result.accepted_spans, result.rejected_spans), (513, 1));
+            assert!(
+                result
+                    .error_message
+                    .as_deref()
+                    .is_some_and(|s| s.contains("Timestamp overflow")),
+                "{result:?}"
+            );
+            assert_trace_v2_query(
+                instance,
+                &format!("SELECT COUNT(*) = 513 FROM {table}"),
+                ctx.clone(),
+            )
+            .await?;
+
+            let mut invalid = request.clone();
+            invalid.resource_spans[0].scope_spans[0].spans[0].start_time_unix_nano = u64::MAX;
+            let result = instance
+                .traces(
+                    instance.clone(),
+                    invalid,
+                    pipeline(),
+                    GreptimePipelineParams::default(),
+                    table.to_string(),
+                    ctx.clone(),
+                )
+                .await?;
+            assert_eq!((result.accepted_spans, result.rejected_spans), (0, 1));
+        }
+        Ok(())
+    }
+
     async fn test_trace_v2(instance: &Arc<Instance>) -> Result<(), Box<dyn std::error::Error>> {
         let mut context = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
         context.set_extension(
@@ -1120,8 +1203,8 @@ WITH(
         use common_base::Plugins;
         use datatypes::arrow::array::AsArray;
         use datatypes::arrow::datatypes::{TimestampMicrosecondType, TimestampNanosecondType};
-        use frontend::server::Services;
         use frontend::service_config::pending_rows_batcher::BatcherOptions;
+        use frontend_server::FrontendServerBuilder;
         use prost::Message;
         use servers::batcher::BatchingProtocol;
         use servers::http::test_helpers::TestClient;
@@ -1138,7 +1221,8 @@ WITH(
                 .await;
         let instance = standalone.fe_instance();
         let options = standalone.opts.clone();
-        let services = Services::new(options.clone(), instance.clone(), Plugins::default());
+        let services =
+            FrontendServerBuilder::new(options.clone(), instance.clone(), Plugins::default());
         let server = services
             .http_server_builder(
                 &options.frontend_options(),
@@ -1246,8 +1330,8 @@ WITH(
         use common_base::Plugins;
         use datatypes::arrow::array::AsArray;
         use datatypes::arrow::datatypes::TimestampMicrosecondType;
-        use frontend::server::Services;
         use frontend::service_config::pending_rows_batcher::BatcherOptions;
+        use frontend_server::FrontendServerBuilder;
         use prost::Message;
         use servers::batcher::BatchingProtocol;
         use servers::http::test_helpers::TestClient;
@@ -1269,7 +1353,8 @@ WITH(
             .await;
         let instance = standalone.fe_instance();
         let options = standalone.opts.clone();
-        let services = Services::new(options.clone(), instance.clone(), Plugins::default());
+        let services =
+            FrontendServerBuilder::new(options.clone(), instance.clone(), Plugins::default());
         let server = services
             .http_server_builder(
                 &options.frontend_options(),
@@ -1354,8 +1439,8 @@ WITH(
         use std::time::Duration;
 
         use common_base::Plugins;
-        use frontend::server::Services;
         use frontend::service_config::pending_rows_batcher::BatcherOptions;
+        use frontend_server::FrontendServerBuilder;
         use otel_arrow_rust::proto::opentelemetry::metrics::v1::{
             ExponentialHistogram, ExponentialHistogramDataPoint, exponential_histogram_data_point,
         };
@@ -1382,7 +1467,8 @@ WITH(
                 .await;
             let instance = standalone.fe_instance();
             let options = standalone.opts.clone();
-            let services = Services::new(options.clone(), instance.clone(), Plugins::default());
+            let services =
+                FrontendServerBuilder::new(options.clone(), instance.clone(), Plugins::default());
             let server = services
                 .http_server_builder(
                     &options.frontend_options(),
@@ -3398,7 +3484,7 @@ WITH(
             release: release_rx,
         });
         let options = standalone.opts.clone();
-        let services = frontend::server::Services::new(
+        let services = frontend_server::FrontendServerBuilder::new(
             options.clone(),
             instance.clone(),
             common_base::Plugins::default(),

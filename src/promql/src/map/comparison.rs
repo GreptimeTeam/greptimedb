@@ -96,20 +96,26 @@ impl Comparison {
     }
 }
 
+impl std::fmt::Display for ComparisonOp {
+    /// The operator as written in the query.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Equal => "==",
+            Self::NotEqual => "!=",
+            Self::Less => "<",
+            Self::LessEqual => "<=",
+            Self::Greater => ">",
+            Self::GreaterEqual => ">=",
+        })
+    }
+}
+
 impl std::fmt::Display for Comparison {
     /// The operator as written in the query, which names it in the dropped-histogram info.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let op = match self {
-            Self::Filter(op) | Self::Bool(op) => op,
-        };
-        f.write_str(match op {
-            ComparisonOp::Equal => "==",
-            ComparisonOp::NotEqual => "!=",
-            ComparisonOp::Less => "<",
-            ComparisonOp::LessEqual => "<=",
-            ComparisonOp::Greater => ">",
-            ComparisonOp::GreaterEqual => ">=",
-        })
+        match self {
+            Self::Filter(op) | Self::Bool(op) => op.fmt(f),
+        }
     }
 }
 

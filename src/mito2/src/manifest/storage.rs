@@ -23,6 +23,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
+use bytes::Buf;
 use common_datasource::compression::CompressionType;
 use common_error::ext::ErrorExt;
 use common_telemetry::{debug, warn};
@@ -455,10 +456,16 @@ impl ManifestObjectStore {
         Ok(deleted)
     }
 
-    /// Save the delta manifest file.
-    pub async fn save(&mut self, version: ManifestVersion, bytes: &[u8]) -> Result<()> {
+    /// Saves the delta manifest for the given version.
+    pub async fn save(
+        &mut self,
+        version: ManifestVersion,
+        bytes: impl Buf + AsRef<[u8]>,
+    ) -> Result<()> {
         if self.conditional_publication {
-            self.delta_storage.save_conditional(version, bytes).await
+            self.delta_storage
+                .save_conditional(version, bytes.as_ref())
+                .await
         } else {
             self.delta_storage.save(version, bytes).await
         }
@@ -486,15 +493,18 @@ impl ManifestObjectStore {
         .fail()
     }
 
-    /// Save the checkpoint manifest file.
+    /// Publishes a checkpoint directly for storage tests.
+    #[cfg(test)]
     pub(crate) async fn save_checkpoint(
         &self,
         version: ManifestVersion,
         bytes: &[u8],
     ) -> Result<()> {
-        self.checkpoint_storage
-            .save_checkpoint(version, bytes)
-            .await
+        let checkpoint = self
+            .checkpoint_storage
+            .prepare_checkpoint(version, bytes.to_vec())
+            .await?;
+        self.checkpoint_storage.publish_checkpoint(checkpoint).await
     }
 
     /// Load the latest checkpoint.
@@ -643,7 +653,7 @@ impl ManifestObjectStore {
             .map(|v| v.to_vec())
     }
 
-    #[cfg(test)]
+    /// Returns the checkpoint storage for this manifest.
     pub(crate) fn checkpoint_storage(&self) -> &CheckpointStorage<CheckpointTracker> {
         &self.checkpoint_storage
     }
@@ -873,7 +883,7 @@ mod tests {
             None,
         );
         for v in 1..=4 {
-            store.save(v, b"delta").await.unwrap();
+            store.save(v, b"delta".as_slice()).await.unwrap();
         }
         store.save_checkpoint(5, b"checkpoint").await.unwrap();
 
@@ -899,7 +909,7 @@ mod tests {
     async fn test_latest_version_counts_deltas_and_checkpoints() {
         let mut store = new_test_manifest_store();
         for v in 0..3 {
-            store.save(v, b"delta").await.unwrap();
+            store.save(v, b"delta".as_slice()).await.unwrap();
         }
         assert_eq!(2, store.latest_version(0).await.unwrap());
         assert_eq!(5, store.latest_version(5).await.unwrap());
@@ -1160,7 +1170,7 @@ mod tests {
         if matches!(payload, PayloadKind::Checkpoint { .. }) {
             store.save_checkpoint(3, data).await.unwrap();
         } else {
-            store.save(3, data).await.unwrap();
+            store.save(3, data.as_slice()).await.unwrap();
         }
         let encoded = remote.read(&key).await.unwrap().to_vec();
         if source == CacheSource::LegacyDecoded {
