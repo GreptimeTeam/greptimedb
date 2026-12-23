@@ -1643,15 +1643,10 @@ impl PromPlanner {
                 .raw_scan_bounds()
                 .context(DataFusionPlanningSnafu)?;
             if let LogicalPlan::Extension(extension) = scan
-                && extension.node.as_any().is::<RawSeriesSource>()
+                && let Some(source) = extension.node.as_any().downcast_ref::<RawSeriesSource>()
             {
-                let mut inputs = extension
-                    .node
-                    .inputs()
-                    .into_iter()
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let Some(LogicalPlan::TableScan(table_scan)) = inputs.first_mut() else {
+                let mut input = source.input().clone();
+                let LogicalPlan::TableScan(table_scan) = &mut input else {
                     return Err(DataFusionError::Internal(
                         "RawSeriesSource input is not a TableScan".into(),
                     ))
@@ -1664,7 +1659,7 @@ impl PromPlanner {
                 input_time_units.push(RawTimeUnit::from(unit));
                 let replacement = extension
                     .node
-                    .with_exprs_and_inputs(vec![], inputs)
+                    .with_exprs_and_inputs(vec![], vec![input])
                     .context(DataFusionPlanningSnafu)?;
                 *scan = LogicalPlan::Extension(Extension { node: replacement });
             } else if let LogicalPlan::Union(union) = scan {
@@ -1688,8 +1683,8 @@ impl PromPlanner {
                             ))
                         })
                         .context(DataFusionPlanningSnafu)?;
-                    let mut inputs = source.inputs().into_iter().cloned().collect::<Vec<_>>();
-                    let Some(LogicalPlan::TableScan(table_scan)) = inputs.first_mut() else {
+                    let mut input = source.input().clone();
+                    let LogicalPlan::TableScan(table_scan) = &mut input else {
                         return Err(DataFusionError::Internal(format!(
                             "RawSeriesSource child at {index} is not backed by a TableScan"
                         )))
@@ -1723,7 +1718,7 @@ impl PromPlanner {
                     table_scan.filters.push(source_filter);
                     let replacement = extension
                         .node
-                        .with_exprs_and_inputs(vec![], inputs)
+                        .with_exprs_and_inputs(vec![], vec![input])
                         .context(DataFusionPlanningSnafu)?;
                     *child = Arc::new(LogicalPlan::Extension(Extension { node: replacement }));
                 }
@@ -1873,39 +1868,39 @@ impl PromPlanner {
         };
         let split_candidate = matches!(&split, Ok(Some(_)));
         let has_split_series = prepared.iter().any(|input| input.6);
+        let bare_scans = prepared
+            .iter()
+            .map(|(scan, ..)| scan.clone())
+            .collect::<Vec<_>>();
         // A splittable aggregate over one bare scan, or over a discovered selector's per-metric
         // bare scans of one physical table, can run its `Partial` on the regions and ship aggregate
         // state instead of raw samples to the `Final` above them. A `Partial` cannot reconcile a
         // series split across regions, so the routes must prove none is. Histogram inputs stay
         // above too: the infos a `Partial` records on skipped histogram samples go to the
         // collector of the process that runs it.
-        let (partial_candidate, partial_on_regions, split_discovered) = {
-            let discovered =
-                if split_candidate && spans_regions && statement_kind == Some(FieldKind::Float) {
-                    segment::discovered_raw_sources(&prepared[0].0)
-                } else {
-                    None
-                };
+        let discovered =
+            if split_candidate && spans_regions && statement_kind == Some(FieldKind::Float) {
+                segment::discovered_raw_sources(&bare_scans[0])
+            } else {
+                None
+            };
+        let (partial_candidate, partial_on_regions) = {
             let partial_candidate = (single_bare_scan || discovered.is_some())
                 && native_tree_supported(&tree)
                 && statement_kind != Some(FieldKind::Histogram)
                 && required_placement
                 && split_candidate;
             let partial_input = discovered
-                .as_ref()
-                .and_then(|inputs| inputs.first())
-                .map_or(&prepared[0].0, |input| input.input);
+                .as_deref()
+                .and_then(|sources| sources.first().copied())
+                .map_or(&bare_scans[0], |source| source.input());
             let partial_on_regions = if partial_candidate {
                 self.routes_keep_series_in_one_region(partial_input, query_engine_state)
                     .await?
             } else {
                 false
             };
-            (
-                partial_candidate,
-                partial_on_regions,
-                partial_on_regions && discovered.is_some(),
-            )
+            (partial_candidate, partial_on_regions)
         };
         // The compiler assigns a distinct source index to each selector occurrence. Fetch
         // the routing fact once per table, before folding the tree from those occurrences.
@@ -1924,13 +1919,13 @@ impl PromPlanner {
                         let Some(sources) = segment::discovered_raw_sources(scan) else {
                             continue;
                         };
-                        let Some(source) = sources.first() else {
+                        let Some(source) = sources.first().copied() else {
                             continue;
                         };
-                        let LogicalPlan::TableScan(table) = source.input else {
+                        let LogicalPlan::TableScan(table) = source.input() else {
                             continue;
                         };
-                        (&table.table_name, source.input)
+                        (&table.table_name, source.input())
                     }
                 };
                 let proved = if let Some(proved) = tables.get(table_name) {
@@ -1979,10 +1974,6 @@ impl PromPlanner {
                         .iter()
                         .any(|(scan, ..)| is_empty_discovered_input(scan))));
         let any_split_series = !regional_scan && has_split_series;
-        let bare_scans = prepared
-            .iter()
-            .map(|(scan, ..)| scan.clone())
-            .collect::<Vec<_>>();
         let per_source = prepared
             .iter()
             .map(|(_, _, metric, time_index, tags, ..)| {
@@ -2081,10 +2072,7 @@ impl PromPlanner {
                 if format == FusedOutputFormat::SeriesFrame && frame_metadata.is_none() {
                     return Ok(declined("frame_operand_needs_an_evaluated_layout"));
                 }
-                let inputs = if split_discovered
-                    && let Some(sources) =
-                        children.first().and_then(segment::discovered_raw_sources)
-                {
+                let inputs = if partial_on_regions && let Some(sources) = discovered {
                     sources
                         .into_iter()
                         .map(segment::DiscoveredRawSource::from)

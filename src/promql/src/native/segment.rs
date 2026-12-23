@@ -1050,31 +1050,21 @@ pub struct DiscoveredRawSource {
     pub tags: Vec<String>,
 }
 
-/// A discovered raw source borrowed from its plan to check its table and scan and route it.
-#[derive(Clone, Copy)]
-pub struct DiscoveredRawSourceRef<'a> {
-    /// The bare scan the source reads.
-    pub input: &'a LogicalPlan,
-    /// The metric the source binds its series to.
-    pub metric: &'a str,
-    pub tags: &'a [String],
-}
-
-impl From<DiscoveredRawSourceRef<'_>> for DiscoveredRawSource {
-    fn from(source: DiscoveredRawSourceRef<'_>) -> Self {
+impl From<&RawSeriesSource> for DiscoveredRawSource {
+    fn from(source: &RawSeriesSource) -> Self {
         Self {
-            input: source.input.clone(),
-            metric: Some(Arc::from(source.metric)),
-            tags: source.tags.to_vec(),
+            input: source.input().clone(),
+            metric: Some(Arc::from(source.metric_name())),
+            tags: source.tags().to_vec(),
         }
     }
 }
 
-/// Borrows the scans and bindings behind `plan` when it is one [`RawSeriesSource`] or the
-/// `Union` of them, all reading one physical table without merging label sets. Only direct
-/// [`RawSeriesSource`] nodes are accepted - a frame redeclaration is not accepted as one - and
-/// their layouts are not compared here.
-pub fn discovered_raw_sources(plan: &LogicalPlan) -> Option<Vec<DiscoveredRawSourceRef<'_>>> {
+/// Borrows the [`RawSeriesSource`] nodes behind `plan` when it is one or the `Union` of them, all
+/// reading one physical table without merging label sets. Only direct [`RawSeriesSource`] nodes
+/// are accepted - a frame redeclaration is not accepted as one - and their layouts are not
+/// compared here.
+pub fn discovered_raw_sources(plan: &LogicalPlan) -> Option<Vec<&RawSeriesSource>> {
     let (sources, single): (&[Arc<LogicalPlan>], Option<&LogicalPlan>) = match plan {
         LogicalPlan::Union(union) => (union.inputs.as_slice(), None),
         single => (&[], Some(single)),
@@ -1089,22 +1079,13 @@ pub fn discovered_raw_sources(plan: &LogicalPlan) -> Option<Vec<DiscoveredRawSou
         if source.merges_label_sets() {
             return None;
         }
-        let inputs = source.inputs();
-        let [scan] = inputs.as_slice() else {
-            return None;
-        };
-        let scan = *scan;
-        let LogicalPlan::TableScan(table_scan) = scan else {
+        let LogicalPlan::TableScan(table_scan) = source.input() else {
             return None;
         };
         if *table.get_or_insert(&table_scan.table_name) != &table_scan.table_name {
             return None;
         }
-        scans.push(DiscoveredRawSourceRef {
-            input: scan,
-            metric: source.metric_name(),
-            tags: source.tags(),
-        });
+        scans.push(source);
     }
     Some(scans)
 }
