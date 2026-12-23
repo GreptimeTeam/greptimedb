@@ -258,6 +258,20 @@ fn slice_metric(explain: &str, name: &str) -> Option<usize> {
     )
 }
 
+/// The data rows of a pretty-printed result, each split into trimmed cells.
+fn table_cells(pretty: &str) -> Vec<Vec<String>> {
+    let mut lines = pretty.lines().filter(|line| line.starts_with('|'));
+    lines.next();
+    lines
+        .map(|line| {
+            line.trim_matches('|')
+                .split('|')
+                .map(|cell| cell.trim().to_string())
+                .collect()
+        })
+        .collect()
+}
+
 async fn create_table(instance: &Arc<Instance>, rng: &mut Rng) {
     execute_sql(
         instance,
@@ -677,4 +691,86 @@ async fn test_slice_agg_cache_in_distributed_mode() {
         "expected cache hits: {explain}"
     );
     assert_eq!(expected, query(&instance, &sql, true).await);
+}
+
+/// `SAMPLE SERIES` on a classic table keeps one contiguous primary-key range, so sampling
+/// half of two equal, key-disjoint SSTs (`a` and `z`) keeps only `a`. The slice states
+/// cached for the unsampled query must not answer it, nor be overwritten by it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_slice_agg_cache_does_not_serve_sampled_scan() {
+    let standalone = GreptimeDbStandaloneBuilder::new("slice_agg_cache_sample")
+        .build()
+        .await;
+    let instance = Arc::clone(standalone.fe_instance());
+    let table = "slice_sample";
+    execute_sql(
+        &instance,
+        &format!(
+            "CREATE TABLE {table} (ts TIMESTAMP(3) TIME INDEX, host STRING, v DOUBLE, \
+             PRIMARY KEY (host)) WITH ('compaction.type' = 'twcs', \
+             'compaction.twcs.active_window.trigger_file_num' = '100', \
+             'compaction.twcs.inactive_window.trigger_file_num' = '100')"
+        ),
+    )
+    .await;
+
+    // One row per 20 minute bucket over a 12 hour aligned window, so every slice is full
+    // and each host's rows fall into one SST file.
+    let start = BASE_MS - BASE_MS % (12 * HOUR_MS);
+    let end = start + 12 * HOUR_MS;
+    let buckets = ((end - start) / (20 * MINUTE_MS)) as usize;
+    for (host, v) in [("a", 1.0), ("z", 2.0)] {
+        let rows: Vec<_> = (0..buckets)
+            .map(|i| format!("({}, '{host}', {v:.1})", start + i as i64 * 20 * MINUTE_MS))
+            .collect();
+        execute_sql(
+            &instance,
+            &format!(
+                "INSERT INTO {table} (ts, host, v) VALUES {}",
+                rows.join(",")
+            ),
+        )
+        .await;
+        execute_sql(&instance, &format!("ADMIN FLUSH_TABLE('{table}')")).await;
+    }
+
+    let range = format!("ts >= {start}::TIMESTAMP(3) AND ts < {end}::TIMESTAMP(3)");
+    let sql = format!(
+        "SELECT date_bin('20 minutes', ts) AS b, count(*), sum(v) FROM {table} \
+         WHERE {range} GROUP BY b ORDER BY b"
+    );
+    let expected = query(&instance, &sql, false).await;
+    assert_eq!(expected, query(&instance, &sql, true).await);
+    let explain = explain_cached(&instance, &sql).await;
+    assert!(
+        slice_hits(&explain).is_some_and(|h| h > 0),
+        "expected cache hits for `{sql}`: {explain}"
+    );
+    let ordinary = table_cells(&expected);
+    assert_eq!(buckets, ordinary.len());
+    assert!(
+        ordinary.iter().all(|row| row[1] == "2" && row[2] == "3.0"),
+        "the unsampled query must count both hosts: {expected}"
+    );
+
+    let sampled = format!(
+        "SELECT date_bin('20 minutes', ts) AS b, count(*), sum(v) FROM {table} \
+         SAMPLE SERIES (1/2) WHERE {range} GROUP BY b ORDER BY b"
+    );
+    let expected_sampled = query(&instance, &sampled, false).await;
+    assert_eq!(expected_sampled, query(&instance, &sampled, true).await);
+    let sampled_rows = table_cells(&expected_sampled);
+    assert_eq!(buckets, sampled_rows.len());
+    assert!(
+        sampled_rows
+            .iter()
+            .all(|row| row[1] == "1" && row[2] == "1.0"),
+        "the sampled query must keep only host `a`: {expected_sampled}"
+    );
+
+    assert_eq!(expected, query(&instance, &sql, true).await);
+    assert!(
+        slice_hits(&explain_cached(&instance, &sql).await).is_some_and(|h| h > 0),
+        "the unsampled query must keep hitting the cache"
+    );
 }

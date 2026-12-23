@@ -45,10 +45,11 @@ use crate::metrics::{
 use crate::read::dedup::{DedupMetrics, DedupMetricsReport};
 use crate::read::flat_merge::{MergeMetrics, MergeMetricsReport};
 use crate::read::last_row::FlatLastTimestampSelector;
+use crate::read::pk_sample;
 use crate::read::pruner::PartitionPruner;
 use crate::read::range::{RangeMeta, RowGroupIndex};
 use crate::read::read_ahead::{MAX_ROW_GROUPS, ReadAhead, read_ahead_enabled};
-use crate::read::scan_region::StreamContext;
+use crate::read::scan_region::{ScanInput, StreamContext};
 use crate::read::{BoxedRecordBatchStream, ScannerMetrics};
 use crate::sst::file::{FileTimeRange, RegionFileId};
 use crate::sst::index::bloom_filter::applier::BloomFilterIndexApplyMetrics;
@@ -991,6 +992,7 @@ columnar_metrics! {
             prepare_fallback_duplicate_keys,
             prepare_index_readers,
             prepare_retained_rows,
+            prepare_sample_dropped_series,
             prepare_sample_readers,
             prepare_selected_rows,
             prepare_series_indexes,
@@ -1040,6 +1042,7 @@ columnar_metrics! {
             series_block_projection,
             series_blocks_considered,
             series_blocks_read,
+            series_blocks_sample_pruned,
             series_column_reads,
             series_columns_served,
             series_filter_columns,
@@ -1067,6 +1070,10 @@ impl SeriesReadMetrics {
     fn observe(&self) {
         observe_count("series_rows_examined", self.series_rows_examined);
         observe_count("series_rows_output", self.series_rows_output);
+        observe_count(
+            "series_blocks_sample_pruned",
+            self.series_blocks_sample_pruned,
+        );
         observe_bytes("series_payload_fetched", self.series_payload_fetched_bytes);
         observe_elapsed("columnar_series_decode", self.columnar_series_decode);
         observe_elapsed(
@@ -1544,6 +1551,16 @@ pub(crate) fn scan_flat_mem_ranges(
             part_metrics.inc_build_reader_cost(build_reader_start.elapsed());
 
             while let Some(record_batch) = iter.next().transpose()? {
+                // A memtable has no key statistics, so the sample cannot prune it; it
+                // still applies the exact interval test to every row, so that a key with
+                // both a memtable and an SST version is kept or dropped as a whole.
+                let record_batch = match stream_ctx.input.pk_sample.as_ref() {
+                    Some(sample) => match pk_sample::filter_flat_batch(record_batch, sample)? {
+                        Some(record_batch) => record_batch,
+                        None => continue,
+                    },
+                    None => record_batch,
+                };
                 yield record_batch;
             }
 
@@ -1821,6 +1838,50 @@ pub(crate) fn new_filter_metrics(explain_verbose: bool) -> ReaderFilterMetrics {
     }
 }
 
+/// Drops the row groups whose encoded key statistics miss a sample interval.
+///
+/// This is the row-group half of both samples: the row groups of a file record the
+/// encoded key range of their rows, so a group entirely outside the interval never
+/// builds a reader. A group without statistics is kept (the sample over-shoots)
+/// because dropping it could lose rows. A group that needs schema compatibility is
+/// kept too: its raw statistics use the file's key encoding and order, which the
+/// compat batch may rewrite before the exact row-level test.
+fn prune_file_ranges_by_sample(
+    input: &ScanInput,
+    ranges: SmallVec<[FileRange; 2]>,
+) -> SmallVec<[FileRange; 2]> {
+    let pk_sample = input.pk_sample.as_ref();
+    let series_sample = input.series_sample.as_ref();
+    if pk_sample.is_none() && series_sample.is_none() {
+        return ranges;
+    }
+    let mut kept = SmallVec::with_capacity(ranges.len());
+    let mut pruned = 0u64;
+    let mut checked = 0u64;
+    for range in ranges {
+        checked += 1;
+        let misses = if range.compat_batch().is_some() {
+            false
+        } else {
+            match range.primary_key_range() {
+                Some((min, max)) => {
+                    pk_sample.is_some_and(|sample| !sample.overlaps(&min, &max))
+                        || series_sample.is_some_and(|sample| !sample.overlaps(&min, &max))
+                }
+                None => false,
+            }
+        };
+        if misses {
+            pruned += 1;
+        } else {
+            kept.push(range);
+        }
+    }
+    pk_sample::inc("row_groups_checked", checked);
+    pk_sample::inc("row_groups_pruned", pruned);
+    kept
+}
+
 /// Scans file ranges at `index` using flat reader that returns RecordBatch.
 #[tracing::instrument(
     skip_all,
@@ -1844,6 +1905,7 @@ pub(crate) async fn scan_flat_file_ranges(
     let ranges = partition_pruner
         .build_file_ranges(index, &part_metrics, &mut reader_metrics)
         .await?;
+    let ranges = prune_file_ranges_by_sample(&stream_ctx.input, ranges);
     part_metrics.inc_num_file_ranges(ranges.len());
     part_metrics.merge_reader_metrics(&reader_metrics, None);
 
@@ -2003,6 +2065,16 @@ pub fn build_flat_file_range_scan_stream(
             while let Some(batch) = next_aligned_file_batch(
                 range, &mut reader, stream_ctx.input.sequence_range, file_sequence_trusted,
             ).await? {
+                // The exact interval test runs on the aligned key, after any
+                // compatibility rewrite: a straddling row group keeps only its
+                // rows that fall inside the sample.
+                let batch = match stream_ctx.input.pk_sample.as_ref() {
+                    Some(sample) => match pk_sample::filter_flat_batch(batch, sample)? {
+                        Some(batch) => batch,
+                        None => continue,
+                    },
+                    None => batch,
+                };
                 yield batch;
             }
 
@@ -2162,32 +2234,52 @@ pub(crate) fn split_record_batch(record_batch: RecordBatch, batches: &mut VecDeq
 
 #[cfg(test)]
 mod tests {
+    use api::v1::SemanticType;
     use arrow_select::concat::concat_batches;
     use common_time::Timestamp;
     use datatypes::arrow::array::{BinaryArray, TimestampMillisecondArray, UInt64Array};
+    use datatypes::prelude::ConcreteDataType;
+    use datatypes::schema::{ColumnDefaultConstraint, ColumnSchema};
     use datatypes::types::json_type::JsonNativeType;
+    use datatypes::value::Value;
     use futures::TryStreamExt;
     use smallvec::{SmallVec, smallvec};
     use std::sync::Arc;
     use std::time::Instant;
+    use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
+    use store_api::region_request::PathType;
     use store_api::storage::RegionId;
 
     use super::*;
+    use crate::access_layer::{Metrics, RegionFilePathFactory, WriteType};
     use crate::cache::CacheStrategy;
+    use crate::config::IndexConfig;
     use crate::memtable::bulk::context::BulkIterContext;
     use crate::memtable::bulk::part_reader::BulkPartBatchIter;
     use crate::memtable::{
         BoxedBatchIterator, BoxedRecordBatchIterator, IterBuilder, MemtableRange,
         MemtableRangeContext, MemtableStats,
     };
+    use crate::read::compat::FlatCompatBatch;
     use crate::read::flat_projection::FlatProjectionMapper;
-    use crate::read::range::{MemRangeBuilder, SourceIndex};
+    use crate::read::pk_sample::PkSampleInterval;
+    use crate::read::range::{FileRangeBuilder, MemRangeBuilder, SourceIndex};
     use crate::read::read_columns::ReadColumns;
     use crate::read::scan_region::ScanInput;
-    use crate::sst::file::{FileHandle, FileMeta};
+    use crate::sst::file::{FileHandle, FileMeta, RegionFileId};
     use crate::sst::file_purger::NoopFilePurger;
+    use crate::sst::index::{Indexer, IndexerBuilder};
+    use crate::sst::parquet::WriteOptions;
+    use crate::sst::parquet::reader::ParquetReaderBuilder;
+    use crate::sst::parquet::writer::ParquetWriter;
+    use crate::sst::primary_key::PrimaryKeyRangeMapper;
+    use crate::test_util::TestEnv;
     use crate::test_util::memtable_util::metadata_for_test;
     use crate::test_util::scheduler_util::SchedulerEnv;
+    use crate::test_util::sst_util::{
+        new_flat_source_from_record_batches, new_record_batch_with_custom_sequence,
+        sst_region_metadata,
+    };
 
     #[test]
     fn test_range_cache_reporter_preserves_metrics_and_lifetime() {
@@ -2685,6 +2777,145 @@ mod tests {
         assert!(batches.is_empty());
 
         assert_eq!(split_ts(&[42]), vec![vec![42]]);
+    }
+
+    struct NoopSampleIndexBuilder;
+
+    #[async_trait::async_trait]
+    impl IndexerBuilder for NoopSampleIndexBuilder {
+        async fn build(
+            &self,
+            _region_file_id: RegionFileId,
+            _index_version: u64,
+            _row_group_size: Option<usize>,
+        ) -> Indexer {
+            Indexer::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sample_pruning_keeps_ranges_needing_compat() {
+        let mut env = TestEnv::new().await;
+        let object_store = env.init_object_store_manager();
+        let actual = Arc::new(sst_region_metadata());
+        let mut expected_builder = RegionMetadataBuilder::from_existing(actual.as_ref().clone());
+        expected_builder.push_column_metadata(ColumnMetadata {
+            column_schema: ColumnSchema::new("tag_2", ConcreteDataType::string_datatype(), true)
+                .with_default_constraint(Some(ColumnDefaultConstraint::Value(Value::String(
+                    "m".into(),
+                ))))
+                .unwrap(),
+            semantic_type: SemanticType::Tag,
+            column_id: 4,
+        });
+        expected_builder.primary_key(vec![0, 1, 4]);
+        let expected = Arc::new(expected_builder.build().unwrap());
+
+        let file_path = RegionFilePathFactory::new("/".to_string(), PathType::Bare);
+        let mut write_metrics = Metrics::new(WriteType::Flush);
+        let mut writer = ParquetWriter::new_with_object_store(
+            object_store.clone(),
+            actual.clone(),
+            IndexConfig::default(),
+            NoopSampleIndexBuilder,
+            file_path,
+            &mut write_metrics,
+        )
+        .await;
+        let info = writer
+            .write_all_flat(
+                new_flat_source_from_record_batches(vec![
+                    new_record_batch_with_custom_sequence(&["a", "d"], 0, 5, 1),
+                    new_record_batch_with_custom_sequence(&["c", "d"], 0, 5, 1),
+                ]),
+                None,
+                &WriteOptions {
+                    row_group_size: 5,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .remove(0);
+        let handle = FileHandle::new(
+            FileMeta {
+                region_id: actual.region_id,
+                file_id: info.file_id,
+                time_range: info.time_range,
+                file_size: info.file_size,
+                num_rows: info.num_rows as u64,
+                num_row_groups: info.num_row_groups,
+                ..Default::default()
+            },
+            Arc::new(NoopFilePurger),
+        );
+
+        let mapper = FlatProjectionMapper::new(&expected, [0, 2, 3]).unwrap();
+        let (mut context, selection) = ParquetReaderBuilder::new(
+            "/".to_string(),
+            PathType::Bare,
+            handle.clone(),
+            object_store.clone(),
+        )
+        .projection(Some(mapper.read_columns().clone()))
+        .expected_metadata(Some(expected.clone()))
+        .cache(CacheStrategy::Disabled)
+        .build_reader_input(&mut ReaderMetrics::default())
+        .await
+        .unwrap()
+        .unwrap();
+        let compat = FlatCompatBatch::try_new(&mapper, context.read_format(), false)
+            .unwrap()
+            .expect("the expected schema appends a primary key column");
+        context.set_compat_batch(Some(compat));
+        let mut ranges = SmallVec::new();
+        FileRangeBuilder::new(Arc::new(context), selection).build_ranges(-1, &mut ranges);
+        assert_eq!(2, ranges.len());
+
+        let raw_a = ranges[0].primary_key_range().unwrap().0;
+        let aligned_a = PrimaryKeyRangeMapper::new(expected)
+            .map((raw_a.clone(), raw_a.clone()))
+            .unwrap()
+            .unwrap()
+            .0;
+        assert!(raw_a < aligned_a);
+        let input = ScanInput::builder(SchedulerEnv::new().await.access_layer.clone(), mapper)
+            .with_pk_sample(Some(PkSampleInterval {
+                lo: aligned_a.clone(),
+                hi: aligned_a,
+            }))
+            .build();
+        let num_ranges = ranges.len();
+        let kept = prune_file_ranges_by_sample(&input, ranges);
+        assert_eq!(
+            num_ranges,
+            kept.len(),
+            "a range whose raw key stats miss the interval must be kept while compat may rewrite the key"
+        );
+
+        let old_mapper = FlatProjectionMapper::new(&actual, [0, 2, 3]).unwrap();
+        let (context, selection) =
+            ParquetReaderBuilder::new("/".to_string(), PathType::Bare, handle, object_store)
+                .projection(Some(old_mapper.read_columns().clone()))
+                .expected_metadata(Some(actual))
+                .cache(CacheStrategy::Disabled)
+                .build_reader_input(&mut ReaderMetrics::default())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(context.compat_batch().is_none());
+        let mut ordinary_ranges = SmallVec::new();
+        FileRangeBuilder::new(Arc::new(context), selection).build_ranges(-1, &mut ordinary_ranges);
+        assert_eq!(2, ordinary_ranges.len());
+        let raw_c = ordinary_ranges[1].primary_key_range().unwrap().0;
+        let input = ScanInput::builder(SchedulerEnv::new().await.access_layer.clone(), old_mapper)
+            .with_pk_sample(Some(PkSampleInterval {
+                lo: raw_c.clone(),
+                hi: raw_c,
+            }))
+            .build();
+        let kept = prune_file_ranges_by_sample(&input, ordinary_ranges);
+        assert_eq!(1, kept.len(), "ranges without compat still prune by sample");
     }
 }
 

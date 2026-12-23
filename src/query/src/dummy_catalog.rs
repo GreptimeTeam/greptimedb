@@ -46,8 +46,8 @@ use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::is_metric_engine;
 use store_api::region_engine::RegionEngineRef;
 use store_api::storage::{
-    MetadataAggrHint, MetadataTagScan, RegionId, ScanRequest, TimeSeriesDistribution,
-    TimeSeriesRowSelector,
+    MetadataAggrHint, MetadataTagScan, PkSample, RegionId, ScanRequest, SeriesSample,
+    TimeSeriesDistribution, TimeSeriesRowSelector,
 };
 use table::TableRef;
 use table::metadata::{TableId, TableInfoRef};
@@ -57,6 +57,7 @@ use table::table::scan::RegionScanExec;
 use crate::error::{GetRegionMetadataSnafu, Result};
 use crate::optimizer::slice_agg_cache::{slice_agg_cache_enabled, slicing_range};
 use crate::options::{FlowIncrementalMode, FlowQueryExtensions, scan_read_policy};
+use crate::series_sample::scan::SampleMethod;
 
 fn prometheus_metadata_refusal(reason: &'static str) -> DataFusionError {
     DataFusionError::Plan(format!(
@@ -384,6 +385,26 @@ impl DummyTableProvider {
     /// Sets the time series selector hint of the query to the provider.
     pub fn with_time_series_selector_hint(&self, selector: TimeSeriesRowSelector) {
         self.scan_request.lock().unwrap().series_row_selector = Some(selector);
+    }
+
+    /// Sets the sampling hint of the query to the provider.
+    ///
+    /// A scan keeps a fraction of one dimension only, so the hint clears the
+    /// other one: the two describe different scans. A series sample prunes whole
+    /// series by `tsid`, which only a per-series scan produces.
+    pub fn with_sample(&self, method: SampleMethod) {
+        let mut request = self.scan_request.lock().unwrap();
+        match method {
+            SampleMethod::Series { num, den } => {
+                request.pk_sample = None;
+                request.sample = Some(SeriesSample { num, den });
+                request.distribution = Some(TimeSeriesDistribution::PerSeries);
+            }
+            SampleMethod::PrimaryKey { num, den } => {
+                request.sample = None;
+                request.pk_sample = Some(PkSample { num, den });
+            }
+        }
     }
 
     /// Clones this provider for one logical table-scan use-site.

@@ -1247,6 +1247,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_metadata_aggr_rejects_sampled_requests() {
+        use store_api::storage::{PkSample, SeriesSample};
+
+        let input = input(vec![keyed_file(0, 10, 3, ("x", 1), ("x", 9))], &[]).await;
+        let clean = ScanRequest {
+            metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+            ..Default::default()
+        };
+        assert_eq!(Some(3), exact_count(&input, &clean));
+        for request in [
+            ScanRequest {
+                sample: Some(SeriesSample { num: 1, den: 4 }),
+                ..clean.clone()
+            },
+            ScanRequest {
+                pk_sample: Some(PkSample { num: 1, den: 4 }),
+                ..clean
+            },
+        ] {
+            assert_eq!(None, exact_count(&input, &request), "{request:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn test_metadata_aggr_requires_trusted_marker_for_non_append_multi_row_files() {
         for (num_rows, append_mode, expected) in
             [(2, false, None), (1, false, Some(1)), (2, true, Some(2))]

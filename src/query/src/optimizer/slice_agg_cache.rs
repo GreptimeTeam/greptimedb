@@ -461,6 +461,8 @@ fn ineligible(
         || request.snapshot_on_scan
         || request.skip_sst_files
         || request.exact_sequence_range
+        || request.sample.is_some()
+        || request.pk_sample.is_some()
     {
         return Some("scan_request");
     }
@@ -655,18 +657,13 @@ mod tests {
     use datafusion_expr::{ScalarUDF, col, lit};
     use datafusion_physical_expr::aggregate::AggregateExprBuilder;
     use store_api::region_engine::{PartitionRange, SinglePartitionScanner};
-    use store_api::storage::ScanRequest;
+    use store_api::storage::{PkSample, ScanRequest, SeriesSample};
 
     use super::*;
     use crate::optimizer::test_util::log_region_metadata;
 
-    fn make_bounded_scan(partitions: usize) -> Arc<dyn ExecutionPlan> {
-        let metadata = log_region_metadata();
-        let stream = RecordBatches::try_new(metadata.schema.clone(), vec![])
-            .unwrap()
-            .as_stream();
-        let scanner = Box::new(SinglePartitionScanner::new(stream, false, metadata, None));
-        let request = ScanRequest {
+    fn bounded_request() -> ScanRequest {
+        ScanRequest {
             filters: vec![
                 col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(0), None))),
                 col("ts").lt(lit(ScalarValue::TimestampMillisecond(
@@ -675,7 +672,22 @@ mod tests {
                 ))),
             ],
             ..Default::default()
-        };
+        }
+    }
+
+    fn make_bounded_scan(partitions: usize) -> Arc<dyn ExecutionPlan> {
+        make_bounded_scan_with_request(partitions, bounded_request())
+    }
+
+    fn make_bounded_scan_with_request(
+        partitions: usize,
+        request: ScanRequest,
+    ) -> Arc<dyn ExecutionPlan> {
+        let metadata = log_region_metadata();
+        let stream = RecordBatches::try_new(metadata.schema.clone(), vec![])
+            .unwrap()
+            .as_stream();
+        let scanner = Box::new(SinglePartitionScanner::new(stream, false, metadata, None));
         let scan = RegionScanExec::new(scanner, request, None).unwrap();
         let ranges: Vec<Vec<PartitionRange>> = (0..partitions)
             .map(|id| {
@@ -858,6 +870,49 @@ mod tests {
             .expect("bucket_below must look through RoundRobinBatch and rewrite immediately");
         assert!(!slice_exec.slice_column.added);
         assert_eq!(slice_exec.slice_column.index, 0);
+    }
+
+    #[test]
+    fn test_sampled_requests_are_not_cached() {
+        let mut config = ConfigOptions::default();
+        config
+            .extensions
+            .insert(SliceAggCacheExtension { enabled: true });
+
+        // Runs the rule twice with a fresh store so `seen` holds only this request's entry.
+        // A cacheable request skips the first run and rewrites on the second.
+        let optimize_twice = |request: ScanRequest| {
+            let rule = SliceAggCache::new(&QueryOptions::default());
+            let build = || {
+                count_partial_agg(
+                    make_bounded_scan_with_request(1, request.clone()),
+                    PhysicalGroupBy::new_single(vec![]),
+                )
+            };
+            let first = rule.optimize(build(), &config).unwrap();
+            assert!(first.is::<AggregateExec>());
+            rule.optimize(build(), &config).unwrap()
+        };
+
+        let sampled = [
+            ScanRequest {
+                sample: Some(SeriesSample { num: 1, den: 2 }),
+                ..bounded_request()
+            },
+            ScanRequest {
+                pk_sample: Some(PkSample { num: 1, den: 2 }),
+                ..bounded_request()
+            },
+        ];
+        for request in sampled {
+            let optimized = optimize_twice(request);
+            assert!(
+                optimized.is::<AggregateExec>(),
+                "a sampled scan must not reuse cached slice states"
+            );
+        }
+
+        assert!(optimize_twice(bounded_request()).is::<SliceAggExec>());
     }
 
     #[test]

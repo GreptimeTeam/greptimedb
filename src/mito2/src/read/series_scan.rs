@@ -60,8 +60,9 @@ use tokio::sync::mpsc::{self, Receiver, Sender};
 
 use crate::compaction::format_panic_reason;
 use crate::error::{
-    Error, InvalidRecordBatchSnafu, InvalidSenderSnafu, JoinSnafu, PartitionOutOfRangeSnafu,
-    Result, ScanMultiTimesSnafu, ScanSeriesSnafu, TooManyFilesToReadSnafu, UnexpectedSnafu,
+    Error, InvalidRecordBatchSnafu, InvalidRequestSnafu, InvalidSenderSnafu, JoinSnafu,
+    PartitionOutOfRangeSnafu, Result, ScanMultiTimesSnafu, ScanSeriesSnafu,
+    TooManyFilesToReadSnafu, UnexpectedSnafu,
 };
 use crate::metrics::SCAN_MAX_CONCURRENT_FILES;
 use crate::read::ScannerMetrics;
@@ -440,6 +441,20 @@ impl SeriesScan {
         }))
     }
 
+    /// Returns the sample-coverage counter handle for this partition's metrics set.
+    ///
+    /// The counters are registered by the shared preparation, which runs once per scan,
+    /// so building the handle for each caller costs nothing.
+    fn sample_metrics(
+        &self,
+        metrics_set: &ExecutionPlanMetricsSet,
+    ) -> Option<prepared::SeriesSampleMetrics> {
+        self.stream_ctx
+            .input
+            .sample
+            .map(|_| prepared::SeriesSampleMetrics::new(metrics_set))
+    }
+
     /// Starts scanner-wide preparation from the preflight already performed by the caller.
     fn prepare_series_with_raw(
         &self,
@@ -470,12 +485,21 @@ impl SeriesScan {
             partition,
             &self.metrics_list,
         );
+        let sample_metrics = self.sample_metrics(metrics_set);
         Box::pin(async move {
             let Some(preparation) = preparation? else {
                 return Ok(None);
             };
             state
-                .prepare(stream_ctx, ranges, labels, preparation, metrics, scan_pool)
+                .prepare(
+                    stream_ctx,
+                    ranges,
+                    labels,
+                    preparation,
+                    metrics,
+                    sample_metrics,
+                    scan_pool,
+                )
                 .await
                 .map(Some)
         })
@@ -585,7 +609,7 @@ impl SeriesScan {
         );
 
         match self.mode {
-            SeriesScanMode::Prepared => Ok(prepared::scan_batches(
+            SeriesScanMode::Prepared => Ok(prepared::scan_batches_with_sample_metrics(
                 self.prepared.clone(),
                 self.stream_ctx.clone(),
                 self.properties
@@ -597,6 +621,7 @@ impl SeriesScan {
                 partition,
                 self.properties.num_partitions().max(1),
                 part_metrics,
+                self.sample_metrics(metrics_set),
                 ctx.memory_pool.clone(),
             )),
             SeriesScanMode::Legacy => self.scan_legacy_batch_in_partition(
@@ -615,6 +640,16 @@ impl SeriesScan {
         metrics_set: &ExecutionPlanMetricsSet,
         explain_verbose: bool,
     ) -> Result<ScanBatchStream> {
+        // The legacy distributor discovers series from the row data, so it has no
+        // `tsid`-ordered series source to prune. Fail closed instead of returning
+        // every series to a caller that asked for a sample.
+        ensure!(
+            self.stream_ctx.input.sample.is_none(),
+            InvalidRequestSnafu {
+                region_id: self.stream_ctx.input.region_metadata().region_id,
+                reason: "series sampling requires the prepared (Narthex) series scan",
+            }
+        );
         self.maybe_start_legacy_distributor(metrics_set, explain_verbose);
         let mut receiver = self.legacy_receivers.lock().unwrap()[partition]
             .take()

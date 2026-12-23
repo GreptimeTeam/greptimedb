@@ -58,6 +58,10 @@ pub(crate) struct SeriesReadRequest {
     pub(crate) discovered_ids: Option<Arc<[MetricSeriesId]>>,
     /// Predicates the reader applies to select rows, including when mask caching is disabled.
     pub(crate) filters: Vec<SimpleFilterEvaluator>,
+    /// Exclusive `tsid` upper bound. Entries are sorted by `(table_id, tsid)`, so
+    /// a block whose first entry is at or above the bound cannot hold a selected
+    /// series unless it also crosses a table boundary.
+    pub(crate) tsid_max: Option<u64>,
     /// Original expressions in filter order, used for structural mask-cache identity.
     pub(crate) filter_exprs: std::sync::Arc<[datafusion::logical_expr::Expr]>,
     /// Scan range `[start, end)`. Readers with per-series time bounds skip series that
@@ -68,6 +72,14 @@ pub(crate) struct SeriesReadRequest {
 pub(crate) trait FormatReader: Send + Sync {
     fn schema(&self) -> SchemaRef;
     fn read(&self, request: SeriesReadRequest) -> Result<BoxStream<'static, Result<RecordBatch>>>;
+
+    /// Returns how many series this artifact stores, if the format records it.
+    ///
+    /// The count comes from the artifact's own metadata, so a reader reports the series
+    /// it holds before any range or sample pruning skips a block.
+    fn num_series(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Selection in the stored timestamp unit. No visibility filtering is implicit.

@@ -41,28 +41,33 @@ use datafusion::physical_plan::DisplayFormatType;
 use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, ScalarValue, ToDFSchema};
-use datafusion_expr::Expr;
 use datafusion_expr::simplify::SimplifyContext;
-use datafusion_expr::utils::expr_to_columns;
+use datafusion_expr::utils::{expr_to_columns, split_conjunction};
+use datafusion_expr::{Expr, Operator, col, lit};
 use datatypes::arrow::array::{ArrayRef, BooleanArray, UInt64Array};
 use datatypes::extension::json::is_json2_extension_type;
 use datatypes::prelude::ConcreteDataType;
 use datatypes::types::json_type::JsonNativeType;
 use datatypes::value::timestamp_to_scalar_value;
 use futures::{FutureExt, StreamExt};
-use mito_codec::row_converter::{SortField, build_primary_key_codec_with_fields};
+use mito_codec::row_converter::{
+    SortField, SparsePrimaryKeyCodec, build_primary_key_codec_with_fields,
+};
 use partition::expr::PartitionExpr;
 use serde_json::{Value as JsonValue, json};
 use smallvec::SmallVec;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::metadata::{ColumnMetadata, RegionMetadata, RegionMetadataRef};
+use store_api::metric_engine_consts::{
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
+};
 use store_api::region_engine::{
     MetadataAggrStats, PartitionRange, RegionScanner, RegionScannerRef, ScannerProperties,
     TimeRangeFingerprint, TimeRangeRows,
 };
 use store_api::storage::{
     ColumnId, MetadataTagScan, RegionId, ScanReadPolicy, ScanRequest, SequenceNumber,
-    SequenceRange, TimeSeriesDistribution, TimeSeriesRowSelector,
+    SequenceRange, SeriesSample, TimeSeriesDistribution, TimeSeriesRowSelector,
 };
 use table::predicate::{
     Predicate, build_time_range_predicate, extract_time_range_without_bucketing,
@@ -74,8 +79,9 @@ use crate::access_layer::AccessLayerRef;
 use crate::cache::CacheStrategy;
 use crate::config::DEFAULT_MAX_CONCURRENT_SCAN_FILES;
 use crate::error::{
-    EvalPartitionFilterSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu, JoinSnafu,
-    RegionSequenceDomainBrokenSnafu, Result, SequenceRangeUnsupportedSnafu, UnexpectedSnafu,
+    EncodeSnafu, EvalPartitionFilterSnafu, InvalidPartitionExprSnafu, InvalidRequestSnafu,
+    JoinSnafu, RegionSequenceDomainBrokenSnafu, Result, SequenceRangeUnsupportedSnafu,
+    UnexpectedSnafu,
 };
 #[cfg(feature = "enterprise")]
 use crate::extension::{BoxedExtensionRange, BoxedExtensionRangeProvider};
@@ -84,6 +90,9 @@ use crate::metrics::READ_SST_COUNT;
 use crate::read::compat::{self, FlatCompatBatch};
 use crate::read::flat_projection::FlatProjectionMapper;
 use crate::read::key_order::KeyOrderedRanges;
+use crate::read::pk_sample::{
+    PkSampleFileStat, PkSampleInterval, PkSampleStats, SeriesSampleInterval,
+};
 use crate::read::range::{FileRangeBuilder, MemRangeBuilder, RangeMeta, RowGroupIndex};
 use crate::read::range_cache::{ScanRequestFingerprint, implied_time_range_from_exprs};
 use crate::read::read_columns::ReadColumns;
@@ -95,6 +104,7 @@ use crate::read::unordered_scan::UnorderedScan;
 use crate::read::{BoxedRecordBatchStream, RecordBatch};
 use crate::region::options::MergeMode;
 use crate::region::version::VersionRef;
+use crate::series_index::is_sparse_metric_metadata;
 use crate::sst::file::FileHandle;
 use crate::sst::index::bloom_filter::applier::{
     BloomFilterIndexApplierBuilder, BloomFilterIndexApplierRef,
@@ -477,10 +487,12 @@ impl ScanRegion {
         let keep_fixed_columns = self.keep_fixed_columns;
         let mut input = self.scan_input().await?;
         // The projection mapper only reads the projected columns; nothing else in an
-        // unordered scan reads the fixed columns under these conditions.
+        // unordered scan reads the fixed columns under these conditions. A primary-key
+        // sample filters every flat batch on its encoded `__primary_key` fixed column.
         input.skip_fixed_columns = !keep_fixed_columns
             && input.series_row_selector.is_none()
             && input.sequence_range.is_none()
+            && input.pk_sample.is_none()
             && !input
                 .read_cols
                 .column_ids_iter()
@@ -517,6 +529,348 @@ impl ScanRegion {
     fn use_series_scan(&self) -> bool {
         self.request.distribution == Some(TimeSeriesDistribution::PerSeries)
             || self.version.options.sst_format == Some(crate::sst::FormatType::Narthex)
+    }
+
+    /// Rejects a series sample this scan cannot honor.
+    ///
+    /// Sampling prunes whole series by their `tsid`, which only a sparse metric
+    /// region orders its rows by. A Narthex region enumerates series before any row
+    /// is read, and a flat region turns the sample into a `tsid` bound over its
+    /// encoded primary keys (see [Self::consume_series_sample]). Rejecting every
+    /// other region keeps a caller from silently receiving every series.
+    fn validate_sample(&self) -> Result<()> {
+        let Some(sample) = self.request.sample else {
+            return Ok(());
+        };
+        let region_id = self.version.metadata.region_id;
+        ensure!(
+            sample.den > 0 && sample.num < sample.den,
+            InvalidRequestSnafu {
+                region_id,
+                reason: format!("invalid series sample {sample}: need num < den and den > 0"),
+            }
+        );
+        let sst_format = self.version.options.sst_format;
+        let narthex = sst_format == Some(crate::sst::FormatType::Narthex);
+        ensure!(
+            self.request.distribution == Some(TimeSeriesDistribution::PerSeries)
+                && (narthex || sst_format == Some(crate::sst::FormatType::Flat))
+                && is_sparse_metric_metadata(&self.version.metadata),
+            InvalidRequestSnafu {
+                region_id,
+                reason: format!(
+                    "series sample {sample} requires a per-series ({}) scan of a sparse metric \
+                     region with __table_id/__tsid primary keys and a Narthex- or flat-formatted \
+                     region (got {sst_format:?})",
+                    TimeSeriesDistribution::PerSeries
+                ),
+            }
+        );
+        Ok(())
+    }
+
+    /// Turns the series sample of a flat metric region into the exact `tsid`
+    /// predicate of the scan, plus the encoded-key interval it prunes with.
+    ///
+    /// The rows of a kept series must stay complete: the sample drops a series
+    /// everywhere or nowhere, so it is applied to the physical `__tsid` column of
+    /// every row instead of to a per-file or per-row-group decision. The interval
+    /// only skips files and row groups whose encoded key range cannot hold a kept
+    /// row, and it needs the scan to read one logical table: `(__table_id, __tsid)`
+    /// orders the key, so `tsid < tsid_max` is a contiguous key interval only inside
+    /// a single `__table_id`. Without that restriction the sample still filters
+    /// exactly, it only prunes nothing.
+    ///
+    /// A Narthex region keeps its sample for the prepared series scan, and a request
+    /// without a sample is not touched.
+    fn consume_series_sample(&mut self) -> Result<Option<SeriesSampleInterval>> {
+        let Some(sample) = self.request.sample else {
+            return Ok(None);
+        };
+        if self.version.options.sst_format == Some(crate::sst::FormatType::Narthex) {
+            return Ok(None);
+        }
+        // A negative `tsid` does not exist, so the predicate keeps `num/den` of the
+        // hash space, and the interval below states the same bound on the key order.
+        let tsid_max = sample.tsid_max();
+        self.request
+            .filters
+            .push(col(DATA_SCHEMA_TSID_COLUMN_NAME).lt(lit(tsid_max)));
+        // Every row source of this scan now filters by the same predicate, so the
+        // sample itself must not reach a scanner that would sample again.
+        self.request.sample = None;
+
+        let Some(table_id) = self.sampled_table_id() else {
+            debug!(
+                "Series sample {sample} of region {} reads more than one __table_id, so it keeps \
+                 the tsid predicate and prunes no file",
+                self.version.metadata.region_id
+            );
+            return Ok(None);
+        };
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        let mut lo = Vec::with_capacity(22);
+        codec
+            .encode_internal(table_id, 0, &mut lo)
+            .context(EncodeSnafu)?;
+        let mut hi = Vec::with_capacity(22);
+        codec
+            .encode_internal(table_id, tsid_max, &mut hi)
+            .context(EncodeSnafu)?;
+        debug!(
+            "Series sample {sample} of region {} keeps __table_id {table_id} with __tsid < \
+             {tsid_max}",
+            self.version.metadata.region_id
+        );
+        Ok(Some(SeriesSampleInterval {
+            lo: lo.into(),
+            hi: hi.into(),
+        }))
+    }
+
+    /// Returns the `__table_id` the request restricts the scan to, if it has one.
+    fn sampled_table_id(&self) -> Option<u32> {
+        self.request
+            .filters
+            .iter()
+            .flat_map(split_conjunction)
+            .find_map(|expr| {
+                let Expr::BinaryExpr(binary) = expr else {
+                    return None;
+                };
+                if binary.op != Operator::Eq {
+                    return None;
+                }
+                let (column, value) = match (binary.left.as_ref(), binary.right.as_ref()) {
+                    (Expr::Column(column), Expr::Literal(value, _)) => (column, value),
+                    (Expr::Literal(value, _), Expr::Column(column)) => (column, value),
+                    _ => return None,
+                };
+                if column.name != DATA_SCHEMA_TABLE_ID_COLUMN_NAME {
+                    return None;
+                }
+                match value {
+                    ScalarValue::UInt32(Some(table_id)) => Some(*table_id),
+                    _ => None,
+                }
+            })
+    }
+
+    /// Rejects a classic-table primary-key sample this scan cannot honor.
+    ///
+    /// The sample maps the requested fraction onto one interval of the encoded
+    /// primary key, which only means something when the region's rows are
+    /// ordered by that key and the request asks for a proper fraction of them.
+    /// A sparse metric region orders its rows by `(__table_id, __tsid)`, where
+    /// `tsid` is a tag hash, so its series are already sampled by [SeriesSample]
+    /// and an interval over the encoded key would mix series across tables.
+    fn validate_pk_sample(&self) -> Result<()> {
+        let Some(sample) = self.request.pk_sample else {
+            return Ok(());
+        };
+        let region_id = self.version.metadata.region_id;
+        ensure!(
+            sample.num > 0 && sample.num < sample.den,
+            InvalidRequestSnafu {
+                region_id,
+                reason: format!(
+                    "invalid primary-key sample {sample}: need 0 < num < den and den > 0"
+                ),
+            }
+        );
+        ensure!(
+            !is_sparse_metric_metadata(&self.version.metadata),
+            InvalidRequestSnafu {
+                region_id,
+                reason: format!(
+                    "primary-key sample {sample} is unsupported for sparse (__table_id, __tsid) \
+                     metric regions, whose key order does not follow the value order of the \
+                     sampled series; use the series sample instead"
+                ),
+            }
+        );
+        ensure!(
+            !self.version.metadata.primary_key.is_empty(),
+            InvalidRequestSnafu {
+                region_id,
+                reason: format!(
+                    "primary-key sample {sample} requires a region with primary key columns"
+                ),
+            }
+        );
+        ensure!(
+            !self.use_series_scan(),
+            InvalidRequestSnafu {
+                region_id,
+                reason: format!(
+                    "primary-key sample {sample} is unsupported for a per-series scan, which \
+                     reads through the series index instead of the primary-key ordered ranges"
+                ),
+            }
+        );
+        Ok(())
+    }
+
+    /// Plans the primary-key sample over the files this scan would read.
+    ///
+    /// The step function is built from the files the request's key predicate can
+    /// still match, so the fraction is a fraction of the rows *this query* reads.
+    /// Building it over the whole key axis and intersecting later would select an
+    /// interval the predicate never reads, and the scan would then return no row
+    /// at all.
+    ///
+    /// Files without key statistics cannot be placed on the key axis: they are
+    /// kept whole (the sample over-shoots) and counted. Files whose stored
+    /// statistics need a schema alignment are rejected, because their stored key
+    /// bytes would not compare with the row-level test.
+    ///
+    /// Fails closed when candidate files remain but no interval can be chosen:
+    /// either every candidate lacks encoded key statistics, or every file that
+    /// carries them records `num_rows == 0`, which a legacy manifest uses for an
+    /// unknown row count. An empty candidate set (no file in range, or the key
+    /// predicate excluding them all) is the only legitimate empty sample.
+    fn plan_pk_sample(
+        &self,
+        files: &[FileHandle],
+    ) -> Result<Option<(PkSampleInterval, PkSampleStats)>> {
+        let Some(sample) = self.request.pk_sample else {
+            return Ok(None);
+        };
+        let metadata = &self.version.metadata;
+        let region_id = metadata.region_id;
+        let mapper = self.version.ssts.primary_key_mapper();
+        let key_predicate = self.key_predicate();
+        let mut stats = Vec::with_capacity(files.len());
+        let mut files_without_stats = 0;
+        let mut rows_without_stats = 0_u64;
+        let mut files_outside_key_predicate = 0;
+        for file in files {
+            // A file the key predicate excludes contributes no row to this query,
+            // so it must not enter the step function either.
+            if let Some(predicate) = &key_predicate
+                && let Some(stats) = file_level_pruning_stats(metadata, &mapper, file)
+                && prunes_by_file_level_stats(&stats, predicate, metadata)
+            {
+                files_outside_key_predicate += 1;
+                continue;
+            }
+            let Some((min, max)) = file.primary_key_range(&mapper) else {
+                files_without_stats += 1;
+                // The scan keeps every row of this file, so its rows are outside the
+                // interval the metrics account for.
+                rows_without_stats = rows_without_stats.saturating_add(file.meta_ref().num_rows);
+                continue;
+            };
+            ensure!(
+                file.raw_primary_key_range().as_ref() == Some(&(min.clone(), max.clone())),
+                InvalidRequestSnafu {
+                    region_id,
+                    reason: format!(
+                        "primary-key sample {sample} is unsupported for file {} of region {}, \
+                         whose stored key statistics do not match this schema version",
+                        file.file_id(),
+                        region_id
+                    ),
+                }
+            );
+            stats.push(PkSampleFileStat {
+                min,
+                max,
+                num_rows: file.meta_ref().num_rows,
+            });
+        }
+
+        let files_ordered = stats.len();
+        let plan = crate::read::pk_sample::plan_from_stats(
+            stats,
+            sample.num,
+            sample.den,
+            files_without_stats,
+        );
+        crate::read::pk_sample::inc("files_in_range", files.len() as u64);
+        crate::read::pk_sample::inc(
+            "files_outside_key_predicate",
+            files_outside_key_predicate as u64,
+        );
+        crate::read::pk_sample::inc("files_without_stats", plan.files_without_stats as u64);
+        let Some(interval) = plan.interval.clone() else {
+            // No interval means nothing could be ordered by key. Unless there is no
+            // candidate file at all, the scan could only read every row: candidate files
+            // either lack encoded key statistics, or their `num_rows == 0` is a legacy
+            // manifest's unknown row count rather than a zero-row file.
+            let candidate_files = files_ordered + plan.files_without_stats;
+            ensure!(
+                candidate_files == 0,
+                InvalidRequestSnafu {
+                    region_id,
+                    reason: format!(
+                        "primary-key sample {sample} of region {region_id} cannot be planned: \
+                         {candidate_files} candidate files, {} of them without encoded \
+                         primary-key statistics, {} rows in the key order; the sample needs a \
+                         candidate file with encoded primary-key statistics and a known row \
+                         count (a legacy SST records num_rows = 0 when its row count is \
+                         unknown)",
+                        plan.files_without_stats, plan.rows_total
+                    ),
+                }
+            );
+            warn!(
+                "Primary-key sample {sample} has no candidate files in region {}: {} files \
+                 outside the key predicate",
+                region_id, files_outside_key_predicate
+            );
+            return Ok(None);
+        };
+        debug!(
+            "Primary-key sample {sample} of region {}: keys {:?}..{:?} cover about {}/{} rows \
+             (target {}), files outside the key predicate {}, files without statistics {}",
+            region_id,
+            interval.lo,
+            interval.hi,
+            plan.rows_covered,
+            plan.rows_total,
+            plan.rows_target,
+            files_outside_key_predicate,
+            plan.files_without_stats
+        );
+        Ok(Some((
+            interval,
+            PkSampleStats {
+                rows_total: plan.rows_total,
+                rows_covered: plan.rows_covered,
+                rows_without_stats,
+            },
+        )))
+    }
+
+    /// Returns the filters that constrain the primary key.
+    ///
+    /// A primary-key sample keeps `num/den` of the rows the request reads, so its
+    /// step function must only count the files a key filter can still match. A
+    /// filter on a value column does not narrow which keys the request reads, so
+    /// it stays out of the predicate: a request without a key filter plans exactly
+    /// the same interval as before.
+    fn key_predicate(&self) -> Option<Predicate> {
+        let metadata = &self.version.metadata;
+        let mut columns = HashSet::new();
+        let mut key_filters = Vec::new();
+        for expr in &self.request.filters {
+            columns.clear();
+            // `expr_to_columns` won't return error for a filter the request carries.
+            if expr_to_columns(expr, &mut columns).is_err() {
+                continue;
+            }
+            let constrains_key = columns.iter().any(|column| {
+                metadata
+                    .column_by_name(&column.name)
+                    .is_some_and(|meta| metadata.primary_key.contains(&meta.column_id))
+            });
+            if constrains_key {
+                key_filters.push(expr.clone());
+            }
+        }
+
+        (!key_filters.is_empty()).then(|| Predicate::new(key_filters))
     }
 
     /// Creates a scan input.
@@ -579,6 +933,13 @@ impl ScanRegion {
                 .fail();
             }
         }
+        self.validate_sample()?;
+        self.validate_pk_sample()?;
+        let row_preserving_request = request_preserves_rows(&self.request);
+        // A flat metric region consumes the series sample here, before the predicate is
+        // built: the sample becomes a `tsid` bound the scan filters every row by, plus an
+        // interval the file and row-group pruning may skip.
+        let series_sample = self.consume_series_sample()?;
         // Only SeqScan consumes a split. Other scanners can still use a
         // full count when every source is covered.
         let allow_partial = !self.use_unordered_scan() && !self.use_series_scan();
@@ -610,6 +971,13 @@ impl ScanRegion {
             } else {
                 exact_sequence_range(&self.request, &self.version)?
             };
+        // The primary-key sample turns the requested fraction into one interval of the
+        // encoded key over the files this scan would read, before any range is built.
+        // Its coverage travels with the scan so the scan node can report it.
+        let (pk_sample, pk_sample_stats) = match self.plan_pk_sample(&files)? {
+            Some((interval, stats)) => (Some(interval), Some(stats)),
+            None => (None, None),
+        };
         if sst_min_sequence.is_some() && sequence_range.is_some() {
             return SequenceRangeUnsupportedSnafu {
                 region_id: self.region_id(),
@@ -689,6 +1057,22 @@ impl ScanRegion {
         }
 
         let region_id = self.region_id();
+        if let Some(sample) = self.request.pk_sample
+            && pk_sample.is_none()
+            && !mem_range_builders.is_empty()
+        {
+            return InvalidRequestSnafu {
+                region_id,
+                reason: format!(
+                    "primary-key sample {sample} of region {region_id} cannot be planned: no SST \
+                     file provides an encoded primary-key interval to sample, while {} \
+                     candidate memtable range(s) would otherwise be read whole",
+                    mem_range_builders.len()
+                ),
+            }
+            .fail();
+        }
+
         debug!(
             "Scan region {}, request: {:?}, time range: {:?}, memtables: {}, ssts_to_read: {}, append_mode: {}",
             region_id,
@@ -747,6 +1131,10 @@ impl ScanRegion {
             .with_merge_mode(self.version.options.merge_mode())
             .with_series_row_selector(self.request.series_row_selector)
             .with_distribution(self.request.distribution)
+            .with_sample(self.request.sample)
+            .with_pk_sample(pk_sample)
+            .with_pk_sample_stats(pk_sample_stats)
+            .with_series_sample(series_sample)
             .with_read_policy(self.request.read_policy)
             .with_explain_flat_format(
                 self.version.options.sst_format == Some(crate::sst::FormatType::Flat),
@@ -789,7 +1177,7 @@ impl ScanRegion {
             input
         };
         let mut input = input.build();
-        input.row_preserving_request = request_preserves_rows(&self.request);
+        input.row_preserving_request = row_preserving_request;
         if input.allows_exact_row_count() && input.files.is_empty() && input.memtables.is_empty() {
             input.metadata_aggr_stats = Some(MetadataAggrStats::exact_rows(0));
         }
@@ -1102,6 +1490,8 @@ pub(crate) fn request_preserves_rows(request: &ScanRequest) -> bool {
         && !request.snapshot_on_scan
         && !request.exact_sequence_range
         && !request.skip_sst_files
+        && request.sample.is_none()
+        && request.pk_sample.is_none()
 }
 
 /// Returns true if `time_range` contains the inclusive time range of `file`.
@@ -1176,6 +1566,21 @@ pub struct ScanInput {
     pub(crate) series_row_selector: Option<TimeSeriesRowSelector>,
     /// Hint for the required distribution of the scanner.
     pub(crate) distribution: Option<TimeSeriesDistribution>,
+    /// Hint to keep only a deterministic fraction of the series of this scan.
+    pub(crate) sample: Option<SeriesSample>,
+    /// Resolved interval of encoded primary keys kept by a classic-table sample.
+    /// `None` when the scan is unsampled, or when no file carries key statistics.
+    pub(crate) pk_sample: Option<PkSampleInterval>,
+    /// What the resolved interval covers, in rows, as the scan node reports it.
+    /// `None` when the scan is unsampled, so an unsampled scan has no sample metric.
+    pub(crate) pk_sample_stats: Option<PkSampleStats>,
+    /// Interval of encoded primary keys a flat metric series sample keeps.
+    ///
+    /// The sample's exactness comes from the `tsid` predicate it added to the request;
+    /// this interval only lets the file and row-group pruning skip the ranges that
+    /// cannot hold a kept row. `None` when no such sample is active, or when the scan
+    /// reads more than one `__table_id` and the bound is not a key interval.
+    pub(crate) series_sample: Option<SeriesSampleInterval>,
     /// Whether the region's configured SST format is flat.
     explain_flat_format: bool,
     /// Snapshot upper bound bound at scan open and propagated back to the caller.
@@ -1189,6 +1594,8 @@ pub struct ScanInput {
     pub(crate) compaction: bool,
     /// Whether SST batches may leave out the time index and internal columns. See
     /// [ParquetReaderBuilder::skip_fixed_columns](crate::sst::parquet::reader::ParquetReaderBuilder::skip_fixed_columns).
+    /// A primary-key sample needs the encoded `__primary_key` fixed column, so it keeps
+    /// them.
     pub(crate) skip_fixed_columns: bool,
     /// Max number of compaction inputs decoded concurrently ahead of the merge.
     /// Values below 2 decode inputs on the merging task.
@@ -1264,6 +1671,10 @@ impl ScanInput {
             merge_mode: self.merge_mode,
             series_row_selector: self.series_row_selector,
             distribution: self.distribution,
+            sample: self.sample,
+            pk_sample: self.pk_sample.clone(),
+            pk_sample_stats: self.pk_sample_stats,
+            series_sample: self.series_sample.clone(),
             explain_flat_format: self.explain_flat_format,
             snapshot_sequence: self.snapshot_sequence,
             sequence_range: self.sequence_range,
@@ -1315,6 +1726,10 @@ impl ScanInput {
                 merge_mode: MergeMode::default(),
                 series_row_selector: None,
                 distribution: None,
+                sample: None,
+                pk_sample: None,
+                pk_sample_stats: None,
+                series_sample: None,
                 explain_flat_format: false,
                 snapshot_sequence: None,
                 sequence_range: None,
@@ -1453,7 +1868,13 @@ impl ScanInputBuilder {
             implied_time_range_from_exprs(&time_index_name, ts_col_unit, &time_only_exprs);
 
         // We only cache requests that have tag filters to avoid caching all series.
-        let fingerprint = if eligible && has_tag_filter {
+        // A sampled scan is not cacheable yet: the fingerprint cannot tell two sample
+        // intervals apart, so reusing a range result would return another interval's rows.
+        let fingerprint = if eligible
+            && has_tag_filter
+            && input.pk_sample.is_none()
+            && input.series_sample.is_none()
+        {
             let mut time_filters: Vec<String> =
                 time_only_exprs.iter().map(|e| e.to_string()).collect();
 
@@ -1642,6 +2063,36 @@ impl ScanInputBuilder {
         self
     }
 
+    /// Sets the series sampling hint.
+    #[must_use]
+    pub(crate) fn with_sample(mut self, sample: Option<SeriesSample>) -> Self {
+        self.input.sample = sample;
+        self
+    }
+
+    /// Sets the resolved classic-table primary-key sample interval.
+    #[must_use]
+    pub(crate) fn with_pk_sample(mut self, pk_sample: Option<PkSampleInterval>) -> Self {
+        self.input.pk_sample = pk_sample;
+        self
+    }
+
+    /// Adds the coverage of the [`ScanInput::pk_sample`] this scan plans.
+    pub(crate) fn with_pk_sample_stats(mut self, stats: Option<PkSampleStats>) -> Self {
+        self.input.pk_sample_stats = stats;
+        self
+    }
+
+    /// Sets the interval a flat metric series sample prunes with.
+    #[must_use]
+    pub(crate) fn with_series_sample(
+        mut self,
+        series_sample: Option<SeriesSampleInterval>,
+    ) -> Self {
+        self.input.series_sample = series_sample;
+        self
+    }
+
     /// Sets the metadata tag scan hint.
     #[must_use]
     pub(crate) fn with_metadata_tag_scan(
@@ -1775,64 +2226,7 @@ impl ScanInput {
         &'a self,
         file: &'a FileHandle,
     ) -> Option<FileLevelPruningStats<'a>> {
-        let (ts_min, ts_max) = file.time_range();
-        let time_index = self.mapper.metadata().time_index_column();
-        let time_index_unit = time_index.column_schema.data_type.as_timestamp()?.unit();
-
-        // Convert file timestamps to the time index column's unit. Use `convert_to_ceil` for
-        // the upper bound to avoid accidentally shrinking the manifest range.
-        let min_ts = ts_min.convert_to(time_index_unit)?;
-        let max_ts = ts_max.convert_to_ceil(time_index_unit)?;
-
-        Some(FileLevelPruningStats {
-            min_scalar: timestamp_to_scalar_value(time_index_unit, Some(min_ts.value())),
-            max_scalar: timestamp_to_scalar_value(time_index_unit, Some(max_ts.value())),
-            time_index_col_name: time_index.column_schema.name.clone(),
-            first_primary_key: self.first_primary_key_stats(file),
-        })
-    }
-
-    /// Returns the first primary key column of `file`. Its range is decoded only when pruning
-    /// asks for the column.
-    fn first_primary_key_stats<'a>(
-        &'a self,
-        file: &'a FileHandle,
-    ) -> Option<FirstPrimaryKeyStats<'a>> {
-        let metadata = self.mapper.metadata();
-        let column = metadata.column_by_id(*metadata.primary_key.first()?)?;
-        Some(FirstPrimaryKeyStats {
-            input: self,
-            file,
-            column,
-            range: OnceLock::new(),
-        })
-    }
-
-    /// Decodes the min and max of `column`, the first primary key column, from the primary key
-    /// range of `file`.
-    fn decode_first_primary_key_range(
-        &self,
-        file: &FileHandle,
-        column: &ColumnMetadata,
-    ) -> Option<(ArrayRef, ArrayRef)> {
-        use datatypes::data_type::DataType as _;
-
-        let metadata = self.mapper.metadata();
-        let (min, max) = file.primary_key_range(self.primary_key_mapper())?;
-        let codec = build_primary_key_codec_with_fields(
-            metadata.primary_key_encoding,
-            std::iter::once((
-                column.column_id,
-                SortField::new(column.column_schema.data_type.clone()),
-            )),
-        );
-        let to_array = |bytes: &[u8]| -> Option<ArrayRef> {
-            let value = codec.decode_leftmost(bytes).ok()??;
-            let mut builder = column.column_schema.data_type.create_mutable_vector(1);
-            builder.try_push_value_ref(&value.as_value_ref()).ok()?;
-            Some(builder.to_vector().to_arrow_array())
-        };
-        Some((to_array(&min)?, to_array(&max)?))
+        file_level_pruning_stats(self.mapper.metadata(), self.primary_key_mapper(), file)
     }
 
     /// Checks whether a file can be definitively pruned using only its manifest-level
@@ -1846,19 +2240,57 @@ impl ScanInput {
         self.manifest_prunes_file(file, predicate.as_ref())
     }
 
-    fn manifest_prunes_file(&self, file: &FileHandle, predicate: Option<&Predicate>) -> bool {
-        if let Some(pred) = predicate
-            && !pred.is_empty()
-            && let Some(file_level_stats) = self.try_file_level_pruning_stats(file)
-        {
-            let pruning_results = pred.prune_with_stats(
-                &file_level_stats,
-                self.mapper.metadata().schema.arrow_schema(),
-            );
-            pruning_results.first() == Some(&false)
-        } else {
-            false
+    /// Returns `true` if the file's manifest primary-key range misses the sample
+    /// interval entirely, so the sample prunes the whole file.
+    ///
+    /// A file without statistics cannot be ordered on the key axis: the sample
+    /// keeps it whole (over-sampling) instead of dropping it silently.
+    fn pk_sample_prunes_file(&self, file: &FileHandle) -> bool {
+        let Some(sample) = &self.pk_sample else {
+            return false;
+        };
+        let Some((min, max)) = file.primary_key_range(self.primary_key_mapper()) else {
+            return false;
+        };
+        if sample.overlaps(&min, &max) {
+            return false;
         }
+        crate::read::pk_sample::inc("files_pruned", 1);
+        true
+    }
+
+    /// Returns `true` if the file's manifest primary-key range misses the interval a
+    /// flat metric series sample keeps, so the sample prunes the whole file.
+    ///
+    /// Only a definite miss prunes: a file without statistics, or with bounds this
+    /// schema cannot compare, keeps every row for the `tsid` predicate to filter.
+    fn series_sample_prunes_file(&self, file: &FileHandle) -> bool {
+        let Some(sample) = &self.series_sample else {
+            return false;
+        };
+        let Some((min, max)) = file.primary_key_range(self.primary_key_mapper()) else {
+            return false;
+        };
+        if sample.overlaps(&min, &max) {
+            return false;
+        }
+        crate::read::pk_sample::inc("files_pruned", 1);
+        true
+    }
+
+    fn manifest_prunes_file(&self, file: &FileHandle, predicate: Option<&Predicate>) -> bool {
+        // Both sample intervals are range predicates on the encoded key, so they reuse
+        // this manifest-level check and its pruner-wide result cache.
+        if self.pk_sample_prunes_file(file) || self.series_sample_prunes_file(file) {
+            return true;
+        }
+        let Some(pred) = predicate.filter(|pred| !pred.is_empty()) else {
+            return false;
+        };
+        let Some(stats) = self.try_file_level_pruning_stats(file) else {
+            return false;
+        };
+        prunes_by_file_level_stats(&stats, pred, self.mapper.metadata())
     }
 
     /// Prunes a file to scan and returns the builder to build readers.
@@ -2079,6 +2511,9 @@ impl ScanInput {
             return false;
         }
         self.row_preserving_request
+            && self.sample.is_none()
+            && self.pk_sample.is_none()
+            && self.series_sample.is_none()
             && !self.compaction
             && self.series_row_selector.is_none()
             && self.snapshot_sequence.is_none()
@@ -2225,6 +2660,93 @@ impl ScanInput {
     }
 }
 
+/// Builds file-level pruning statistics from the time range and primary key range the
+/// [FileHandle]'s manifest entry records, without reading any parquet metadata.
+///
+/// Returns `None` if timestamp unit conversion overflows (conservative: keep the file).
+fn file_level_pruning_stats<'a>(
+    metadata: &'a RegionMetadata,
+    mapper: &'a PrimaryKeyRangeMapper,
+    file: &'a FileHandle,
+) -> Option<FileLevelPruningStats<'a>> {
+    let (ts_min, ts_max) = file.time_range();
+    let time_index = metadata.time_index_column();
+    let time_index_unit = time_index.column_schema.data_type.as_timestamp()?.unit();
+
+    // Convert file timestamps to the time index column's unit. Use `convert_to_ceil` for
+    // the upper bound to avoid accidentally shrinking the manifest range.
+    let min_ts = ts_min.convert_to(time_index_unit)?;
+    let max_ts = ts_max.convert_to_ceil(time_index_unit)?;
+
+    Some(FileLevelPruningStats {
+        min_scalar: timestamp_to_scalar_value(time_index_unit, Some(min_ts.value())),
+        max_scalar: timestamp_to_scalar_value(time_index_unit, Some(max_ts.value())),
+        time_index_col_name: time_index.column_schema.name.clone(),
+        first_primary_key: first_primary_key_stats(metadata, mapper, file),
+    })
+}
+
+/// Returns the first primary key column of `file`. Its range is decoded only when pruning
+/// asks for the column.
+fn first_primary_key_stats<'a>(
+    metadata: &'a RegionMetadata,
+    mapper: &'a PrimaryKeyRangeMapper,
+    file: &'a FileHandle,
+) -> Option<FirstPrimaryKeyStats<'a>> {
+    let column = metadata.column_by_id(*metadata.primary_key.first()?)?;
+    Some(FirstPrimaryKeyStats {
+        metadata,
+        mapper,
+        file,
+        column,
+        range: OnceLock::new(),
+    })
+}
+
+/// Decodes the min and max of `column`, the first primary key column, from the primary key
+/// range of `file`.
+fn decode_first_primary_key_range(
+    metadata: &RegionMetadata,
+    mapper: &PrimaryKeyRangeMapper,
+    file: &FileHandle,
+    column: &ColumnMetadata,
+) -> Option<(ArrayRef, ArrayRef)> {
+    use datatypes::data_type::DataType as _;
+
+    let (min, max) = file.primary_key_range(mapper)?;
+    let codec = build_primary_key_codec_with_fields(
+        metadata.primary_key_encoding,
+        std::iter::once((
+            column.column_id,
+            SortField::new(column.column_schema.data_type.clone()),
+        )),
+    );
+    let to_array = |bytes: &[u8]| -> Option<ArrayRef> {
+        let value = codec.decode_leftmost(bytes).ok()??;
+        let mut builder = column.column_schema.data_type.create_mutable_vector(1);
+        builder.try_push_value_ref(&value.as_value_ref()).ok()?;
+        Some(builder.to_vector().to_arrow_array())
+    };
+    Some((to_array(&min)?, to_array(&max)?))
+}
+
+/// Returns whether `predicate` proves that the file described by `stats` cannot contain a
+/// matching row.
+///
+/// The proof only uses the time range and the first primary key range recorded in the
+/// manifest, so it never reads parquet metadata. A predicate on a column those statistics
+/// do not cover is never proven false, so the file is kept.
+fn prunes_by_file_level_stats(
+    stats: &FileLevelPruningStats<'_>,
+    predicate: &Predicate,
+    metadata: &RegionMetadata,
+) -> bool {
+    predicate
+        .prune_with_stats(stats, metadata.schema.arrow_schema())
+        .first()
+        == Some(&false)
+}
+
 /// Lightweight [PruningStatistics] that only uses the time range and first primary key range
 /// known by the file handle, avoiding any parquet metadata reads. Used for early file-level
 /// pruning before accessing row-group-level statistics.
@@ -2242,7 +2764,8 @@ pub(crate) struct FileLevelPruningStats<'a> {
 /// Min and max of the first primary key column of a file, decoded from the file's primary key
 /// range on first use. Predicates that do not reference the column skip the decoding.
 pub(crate) struct FirstPrimaryKeyStats<'a> {
-    input: &'a ScanInput,
+    metadata: &'a RegionMetadata,
+    mapper: &'a PrimaryKeyRangeMapper,
     file: &'a FileHandle,
     column: &'a ColumnMetadata,
     range: OnceLock<Option<(ArrayRef, ArrayRef)>>,
@@ -2255,8 +2778,7 @@ impl FirstPrimaryKeyStats<'_> {
         }
         self.range
             .get_or_init(|| {
-                self.input
-                    .decode_first_primary_key_range(self.file, self.column)
+                decode_first_primary_key_range(self.metadata, self.mapper, self.file, self.column)
             })
             .as_ref()
     }
@@ -2718,6 +3240,23 @@ impl StreamContext {
         }
         if let Some(distribution) = &self.input.distribution {
             write!(f, ", \"distribution\":\"{}\"", distribution)?;
+        }
+        if let Some(sample) = &self.input.sample {
+            write!(f, ", \"sample\":\"{}\"", sample)?;
+        }
+        if let Some(pk_sample) = &self.input.pk_sample {
+            write!(
+                f,
+                ", \"pk_sample\":\"{:?}..{:?}\"",
+                pk_sample.lo, pk_sample.hi
+            )?;
+        }
+        if let Some(series_sample) = &self.input.series_sample {
+            write!(
+                f,
+                ", \"series_sample\":\"{:?}..{:?}\"",
+                series_sample.lo, series_sample.hi
+            )?;
         }
 
         self.format_scan_details(f)?;
@@ -3290,6 +3829,63 @@ mod tests {
             assert_eq!(properties.total_rows(), expected_rows);
             assert_eq!(properties.total_rows_is_exact(), exact);
         }
+    }
+
+    #[tokio::test]
+    async fn test_sampled_requests_are_never_exact_counts() {
+        use store_api::storage::PkSample;
+
+        let metadata = Arc::new(metadata_with_primary_key(vec![0, 1], false));
+        let file = FileHandle::new(
+            FileMeta {
+                num_rows: 10,
+                ..Default::default()
+            },
+            Arc::new(crate::sst::file_purger::NoopFilePurger),
+        );
+        let mut input = new_scan_input(metadata, vec![])
+            .await
+            .with_append_mode(true)
+            .with_files(vec![file])
+            .build();
+        assert!(input.allows_exact_row_count());
+        assert!(input.source_row_counts_are_exact());
+        assert!(input.scanner_properties().total_rows_is_exact());
+
+        let interval = |lo: &'static [u8], hi: &'static [u8]| {
+            (bytes::Bytes::from_static(lo), bytes::Bytes::from_static(hi))
+        };
+        for request in [
+            ScanRequest {
+                sample: Some(SeriesSample { num: 1, den: 4 }),
+                ..Default::default()
+            },
+            ScanRequest {
+                pk_sample: Some(PkSample { num: 1, den: 4 }),
+                ..Default::default()
+            },
+        ] {
+            assert!(!request_preserves_rows(&request), "{request:?}");
+        }
+
+        input.sample = Some(SeriesSample { num: 1, den: 4 });
+        assert!(!input.allows_exact_row_count());
+        assert!(!input.source_row_counts_are_exact());
+        assert!(!input.scanner_properties().total_rows_is_exact());
+        input.sample = None;
+
+        let (lo, hi) = interval(b"b", b"c");
+        input.pk_sample = Some(crate::read::pk_sample::PkSampleInterval { lo, hi });
+        assert!(!input.allows_exact_row_count());
+        assert!(!input.source_row_counts_are_exact());
+        assert!(!input.scanner_properties().total_rows_is_exact());
+        input.pk_sample = None;
+
+        let (lo, hi) = interval(b"b", b"c");
+        input.series_sample = Some(crate::read::pk_sample::SeriesSampleInterval { lo, hi });
+        assert!(!input.allows_exact_row_count());
+        assert!(!input.source_row_counts_are_exact());
+        assert!(!input.scanner_properties().total_rows_is_exact());
     }
 
     #[tokio::test]
@@ -4064,6 +4660,60 @@ mod tests {
         let hydrated = file(None);
         hydrated.set_primary_key_range((key("c"), key("d")));
         assert!(input.can_manifest_prune_file(&hydrated));
+    }
+
+    #[tokio::test]
+    async fn test_pk_sample_prunes_by_manifest_range_and_keeps_unknown_bounds() {
+        let metadata = Arc::new(metadata_with_primary_key(vec![0, 1], false));
+        let mapper = FlatProjectionMapper::new(&metadata, [0, 2, 3]).unwrap();
+        let predicate_group = PredicateGroup::new(metadata.as_ref(), &[]).unwrap();
+        use mito_codec::row_converter::PrimaryKeyCodec as _;
+
+        let key = |k0: &str| {
+            let mut bytes = Vec::new();
+            mito_codec::row_converter::DensePrimaryKeyCodec::new(&metadata)
+                .encode_values(
+                    &[
+                        (0, datatypes::value::Value::from(k0)),
+                        (1, datatypes::value::Value::from(1u32)),
+                    ],
+                    &mut bytes,
+                )
+                .unwrap();
+            bytes::Bytes::from(bytes)
+        };
+        let file = |range: Option<(&str, &str)>| {
+            FileHandle::new(
+                FileMeta {
+                    region_id: metadata.region_id,
+                    time_range: (
+                        Timestamp::new_millisecond(0),
+                        Timestamp::new_millisecond(1000),
+                    ),
+                    primary_key_min: range.map(|(min, _)| key(min)),
+                    primary_key_max: range.map(|(_, max)| key(max)),
+                    ..Default::default()
+                },
+                Arc::new(crate::sst::file_purger::NoopFilePurger),
+            )
+        };
+
+        // `b..c` keeps only the keys the sample interval covers.
+        let input = ScanInput::builder(SchedulerEnv::new().await.access_layer.clone(), mapper)
+            .with_predicate(predicate_group)
+            .with_pk_sample(Some(crate::read::pk_sample::PkSampleInterval {
+                lo: key("b"),
+                hi: key("c"),
+            }))
+            .build();
+
+        assert!(!input.can_manifest_prune_file(&file(Some(("b", "b")))));
+        assert!(!input.can_manifest_prune_file(&file(Some(("a", "c")))));
+        assert!(input.can_manifest_prune_file(&file(Some(("a", "a")))));
+        assert!(input.can_manifest_prune_file(&file(Some(("d", "z")))));
+        // A file without key statistics cannot be ordered: the sample keeps it and
+        // counts it as a file without statistics instead of dropping it silently.
+        assert!(!input.can_manifest_prune_file(&file(None)));
     }
 
     #[tokio::test]

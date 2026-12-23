@@ -19,7 +19,7 @@ use std::time::Duration;
 use api::v1::helper::row;
 use api::v1::value::ValueData;
 use api::v1::{ColumnDataType, ColumnSchema, Rows};
-use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use datafusion_expr::{col, ident, lit};
 use datatypes::arrow_array::string_array_value_at_index;
 use datatypes::prelude::ConcreteDataType;
@@ -31,7 +31,7 @@ use store_api::region_engine::{
     BoundTag, PrepareRequest, QueryScanContext, RegionEngine, RegionScanner,
 };
 use store_api::region_request::{RegionDeleteRequest, RegionPutRequest, RegionRequest};
-use store_api::storage::{ScanRequest, TimeSeriesDistribution};
+use store_api::storage::{ScanRequest, SeriesSample, TimeSeriesDistribution};
 
 use super::*;
 use crate::config::MitoConfig;
@@ -2883,6 +2883,388 @@ async fn narthex_appended_raw_read_keeps_the_last_write_across_memtable() {
             key.len()
         );
     }
+    engine.stop().await.unwrap();
+}
+
+/// Series sampling keeps a deterministic fraction of the series and never splits a series
+/// across the memtable and the SSTs.
+#[tokio::test]
+#[allow(clippy::print_stdout)] // The reported coverage is this test's evidence; report it.
+async fn series_sampling_keeps_whole_series_and_reports_coverage() {
+    let (_env, engine, region) = fixture().await;
+
+    // `tsid` is a tag hash, so the fixture spreads a couple of hundred series over the whole
+    // hash space and a quarter sample keeps a contiguous prefix of the sorted order.
+    const SERIES: u64 = 200;
+    let step = u64::MAX / SERIES;
+    let tsid_of = |i: u64| (i + 1) * step;
+    let tag = |i: u64| format!("s{i}");
+    for round in 0..2 {
+        for i in 0..SERIES {
+            let name = tag(i);
+            let tags = [name.as_str(), "x"];
+            write_with_tags(
+                &engine,
+                &region,
+                tsid_of(i),
+                1000 + round * 1000,
+                Some(i as f64 + round as f64),
+                &tags,
+            )
+            .await;
+        }
+        flush_region(&engine, region.region_id, None).await;
+    }
+    // Two flushed SSTs, then the columnar series index and samples over both of them.
+    build(&engine, &region).await;
+
+    let full_request = ScanRequest {
+        distribution: Some(TimeSeriesDistribution::PerSeries),
+        ..Default::default()
+    };
+    let sampled_request = ScanRequest {
+        sample: Some(SeriesSample { num: 1, den: 4 }),
+        ..full_request.clone()
+    };
+    let full = read_series_rows(&engine, region.region_id, full_request.clone()).await;
+    let sampled = read_series_rows(&engine, region.region_id, sampled_request.clone()).await;
+    let ratio = series_of(&sampled).len() as f64 / series_of(&full).len() as f64;
+    println!(
+        "series sample: kept {} of {} series (ratio={ratio:.3})",
+        series_of(&sampled).len(),
+        series_of(&full).len()
+    );
+    assert!(
+        ratio > 0.0 && ratio < 1.0,
+        "a quarter sample must keep a proper fraction of the series: ratio={ratio}"
+    );
+
+    assert_sampled_subset(&full, &sampled, 0.15..=0.38);
+
+    // The scan node reports the same coverage: the series the artifacts hold and the ones
+    // the sample kept, both counted as series, never as series-index blocks.
+    let (sampled_rows, sampled_metrics) =
+        read_series_rows_with_metrics(&engine, region.region_id, sampled_request.clone()).await;
+    let series_total = reported(&sampled_metrics, "sample_series_total")
+        .expect("a sampled scan reports the series it could read");
+    let series_kept = reported(&sampled_metrics, "sample_series_kept")
+        .expect("a sampled scan reports the series it kept");
+    let observe = |series_total: usize, series_kept: usize| {
+        let full_series = series_of(&full).len();
+        let artifact_series: u64 = region
+            .version()
+            .ssts
+            .series_indexes()
+            .values()
+            .map(|file| file.meta_ref().num_series)
+            .sum();
+        let observed = series_kept as f64 / full_series as f64;
+        println!(
+            "series sample metrics: sample_series_total={series_total:?}, \
+             sample_series_kept={series_kept:?}, kept ratio={observed:.3}"
+        );
+        assert_eq!(
+            artifact_series as usize, series_total,
+            "the artifacts report the series they hold, counted per artifact"
+        );
+        assert!(
+            series_total >= full_series,
+            "the artifacts cover every series the unsampled scan returns"
+        );
+        assert!(
+            series_kept < series_total,
+            "the sample keeps a proper subset: {series_kept} of {series_total}"
+        );
+        assert!(
+            (0.15..=0.38).contains(&observed),
+            "the reported kept fraction matches the rows the scan returned: {observed}"
+        );
+        assert_eq!(
+            series_of(&sampled).len(),
+            series_kept,
+            "the reported kept series are the series the scan returned"
+        );
+        assert_eq!(
+            series_of(&sampled),
+            series_of(&sampled_rows),
+            "the same request reads the same series twice"
+        );
+    };
+    observe(series_total, series_kept);
+
+    // A scan without a sample reports neither name, not even a zero.
+    let (_, full_metrics) =
+        read_series_rows_with_metrics(&engine, region.region_id, full_request.clone()).await;
+    assert_eq!(None, reported(&full_metrics, "sample_series_kept"));
+    assert_eq!(None, reported(&full_metrics, "sample_series_total"));
+
+    // A memtable version of every series must never split a sampled series: a series keeps
+    // its SST rows and its memtable row together, or it disappears entirely.
+    for i in 0..SERIES {
+        let name = tag(i);
+        let tags = [name.as_str(), "x"];
+        write_with_tags(
+            &engine,
+            &region,
+            tsid_of(i),
+            3000,
+            Some(i as f64 + 100.0),
+            &tags,
+        )
+        .await;
+    }
+    let full = read_series_rows(&engine, region.region_id, full_request).await;
+    let sampled = read_series_rows(&engine, region.region_id, sampled_request).await;
+    assert_sampled_subset(&full, &sampled, 0.15..=0.38);
+    let kept_series = series_of(&sampled);
+    for i in 0..SERIES {
+        let times: Vec<_> = sampled
+            .iter()
+            .filter(|(tsid, _, _)| *tsid == tsid_of(i))
+            .map(|(_, time, _)| *time)
+            .collect();
+        if kept_series.contains(&tsid_of(i)) {
+            assert_eq!(
+                vec![1000, 2000, 3000],
+                times,
+                "series {i} keeps its SST rows and its memtable row"
+            );
+        } else {
+            assert!(
+                times.is_empty(),
+                "dropped series {i} must not surface rows: {times:?}"
+            );
+        }
+    }
+    engine.stop().await.unwrap();
+}
+
+/// The ordinary batch scan reports the sample coverage once for the shared preparation,
+/// even when every partition reads its own series range.
+#[tokio::test]
+async fn batch_series_sampling_reports_coverage_once_across_partitions() {
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+
+    const SERIES: u64 = 32;
+    const PARTITIONS: usize = 3;
+    let step = u64::MAX / SERIES;
+    let tsid_of = |i: u64| (i + 1) * step;
+    let tag = |i: u64| format!("s{i}");
+    for round in 0..2 {
+        for i in 0..SERIES {
+            let name = tag(i);
+            let tags = [name.as_str(), "x"];
+            write_with_tags(
+                &engine,
+                &region,
+                tsid_of(i),
+                1000 + round * 1000,
+                Some(i as f64 + round as f64),
+                &tags,
+            )
+            .await;
+        }
+        flush_region(&engine, region.region_id, None).await;
+    }
+    build(&engine, &region).await;
+
+    let mut scanner = engine
+        .handle_query(
+            region.region_id,
+            ScanRequest {
+                distribution: Some(TimeSeriesDistribution::PerSeries),
+                sample: Some(SeriesSample { num: 1, den: 4 }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let ranges = scanner.properties().partitions[0].clone();
+    assert!(!ranges.is_empty());
+    let mut assigned = vec![ranges];
+    assigned.resize_with(PARTITIONS, Vec::new);
+    scanner
+        .prepare(PrepareRequest::default().with_ranges(assigned))
+        .unwrap();
+    assert_eq!(PARTITIONS, scanner.properties().num_partitions());
+
+    let ctx = QueryScanContext::default();
+    let metrics = ExecutionPlanMetricsSet::new();
+    let mut kept = BTreeSet::new();
+    let mut partition_rows = Vec::with_capacity(PARTITIONS);
+    for partition in 0..PARTITIONS {
+        let stream = scanner.scan_partition(&ctx, &metrics, partition).unwrap();
+        let batches = common_recordbatch::RecordBatches::try_collect(stream)
+            .await
+            .unwrap();
+        let mut rows = 0;
+        for batch in batches.iter() {
+            rows += batch.num_rows();
+            let tags = batch.column_by_name("tag_0").unwrap();
+            for row in 0..batch.num_rows() {
+                kept.insert(
+                    string_array_value_at_index(tags, row)
+                        .expect("fixture series have tag_0")
+                        .to_string(),
+                );
+            }
+        }
+        partition_rows.push(rows);
+    }
+    assert!(
+        partition_rows.iter().all(|rows| *rows > 0),
+        "every partition reads its sampled series: {partition_rows:?}"
+    );
+
+    let metrics = metrics.clone_inner();
+    let series_total = reported(&metrics, "sample_series_total")
+        .expect("the batch scan reports the series the artifacts hold");
+    let series_kept = reported(&metrics, "sample_series_kept")
+        .expect("the batch scan reports the series it kept");
+    let artifact_series: u64 = region
+        .version()
+        .ssts
+        .series_indexes()
+        .values()
+        .map(|file| file.meta_ref().num_series)
+        .sum();
+    assert_eq!(
+        artifact_series as usize, series_total,
+        "the shared preparation counts the artifact series once, not once per partition"
+    );
+    assert_eq!(
+        kept.len(),
+        series_kept,
+        "the shared preparation counts the kept series once, not once per partition"
+    );
+    assert!(series_kept < series_total);
+
+    let unsampled = engine
+        .handle_query(
+            region.region_id,
+            ScanRequest {
+                distribution: Some(TimeSeriesDistribution::PerSeries),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let totals = ExecutionPlanMetricsSet::new();
+    let stream = unsampled.scan_partition(&ctx, &totals, 0).unwrap();
+    let _ = common_recordbatch::RecordBatches::try_collect(stream)
+        .await
+        .unwrap();
+    let totals = totals.clone_inner();
+    assert_eq!(None, reported(&totals, "sample_series_kept"));
+    assert_eq!(None, reported(&totals, "sample_series_total"));
+
+    engine.stop().await.unwrap();
+}
+
+/// Reads the raw series of every partition as `(tsid, time, value)` rows.
+async fn read_series_rows(
+    engine: &MitoEngine,
+    region_id: store_api::storage::RegionId,
+    request: ScanRequest,
+) -> Vec<(u64, i64, f64)> {
+    read_series_rows_with_metrics(engine, region_id, request)
+        .await
+        .0
+}
+
+/// Reads the raw series and the plan metrics the scan node reported for them.
+async fn read_series_rows_with_metrics(
+    engine: &MitoEngine,
+    region_id: store_api::storage::RegionId,
+    request: ScanRequest,
+) -> (Vec<(u64, i64, f64)>, MetricsSet) {
+    let scanner = engine.handle_query(region_id, request).await.unwrap();
+    let binding = labels(scanner.metadata());
+    let ctx = QueryScanContext::default();
+    let metrics = ExecutionPlanMetricsSet::new();
+    let mut collected = Vec::new();
+    for partition in 0..scanner.properties().num_partitions().max(1) {
+        let stream = scanner
+            .scan_series_partition(&ctx, &metrics, partition, &binding)
+            .unwrap()
+            .unwrap();
+        for (key, time, value) in rows(&stream.try_collect::<Vec<_>>().await.unwrap()) {
+            // `rows` re-encodes each chunk identity as `(u32 table_id, u64 tsid)` big-endian.
+            let tsid = u64::from_be_bytes(key[4..12].try_into().unwrap());
+            collected.push((tsid, time, value));
+        }
+    }
+    collected.sort_unstable_by_key(|row| (row.0, row.1));
+    (collected, metrics.clone_inner())
+}
+
+/// Returns a reported counter by its name, or `None` if the scan never registered it.
+fn reported(metrics: &MetricsSet, name: &str) -> Option<usize> {
+    metrics.sum_by_name(name).map(|value| value.as_usize())
+}
+
+fn series_of(rows: &[(u64, i64, f64)]) -> std::collections::BTreeSet<u64> {
+    rows.iter().map(|(tsid, _, _)| *tsid).collect()
+}
+
+/// Checks that the sampled read kept a proper fraction of the series and every row of
+/// each kept series.
+fn assert_sampled_subset(
+    full: &[(u64, i64, f64)],
+    sampled: &[(u64, i64, f64)],
+    ratio: std::ops::RangeInclusive<f64>,
+) {
+    let full_series = series_of(full);
+    let kept_series = series_of(sampled);
+    assert!(kept_series.is_subset(&full_series));
+    let observed = kept_series.len() as f64 / full_series.len() as f64;
+    assert!(
+        ratio.contains(&observed),
+        "sampled {}/{} series ({observed})",
+        kept_series.len(),
+        full_series.len()
+    );
+    let kept: Vec<_> = full
+        .iter()
+        .filter(|(tsid, _, _)| kept_series.contains(tsid))
+        .copied()
+        .collect();
+    assert_eq!(kept, sampled, "a kept series must keep every row");
+}
+
+/// A sample on a scan that cannot prune by `tsid` is refused instead of ignored.
+#[tokio::test]
+async fn series_sample_requires_a_tsid_series_scan() {
+    let (_env, engine, region) = fixture().await;
+    let request = ScanRequest {
+        sample: Some(SeriesSample { num: 1, den: 4 }),
+        ..Default::default()
+    };
+    // Without a per-series distribution the scan has no candidate phase to prune.
+    let error = engine
+        .handle_query(region.region_id, request.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("series sample 1/4"),
+        "unexpected error: {error}"
+    );
+    // An invalid fraction is refused as well.
+    let error = engine
+        .handle_query(
+            region.region_id,
+            ScanRequest {
+                distribution: Some(TimeSeriesDistribution::PerSeries),
+                sample: Some(SeriesSample { num: 4, den: 4 }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("invalid series sample 4/4"),
+        "unexpected error: {error}"
+    );
     engine.stop().await.unwrap();
 }
 

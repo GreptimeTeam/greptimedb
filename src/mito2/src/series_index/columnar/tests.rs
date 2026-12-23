@@ -237,6 +237,191 @@ fn request(names: &[&str]) -> SeriesReadRequest {
     }
 }
 
+/// A series sample keeps a prefix of the `(table_id, tsid)` order, so whole blocks
+/// above the bound are skipped while a straddling block stays readable.
+#[test]
+fn series_sample_bounds_range_matching() {
+    use super::reader::matches_range;
+
+    let id = |table_id: u32, tsid: u64| MetricSeriesId { table_id, tsid };
+    let bounded = |tsid_max| SeriesReadRequest {
+        tsid_max,
+        ..request(&[TSID_COLUMN])
+    };
+    let tsid_max: u64 = 1 << 62;
+
+    // Without a bound every block, the highest `tsid` included, is read.
+    assert!(matches_range(id(7, 0), id(7, u64::MAX), &bounded(None)));
+    assert!(matches_range(
+        id(7, u64::MAX),
+        id(7, u64::MAX),
+        &bounded(None)
+    ));
+
+    // A block that starts at or above the bound holds no kept series.
+    assert!(!matches_range(
+        id(7, tsid_max),
+        id(7, u64::MAX),
+        &bounded(Some(tsid_max))
+    ));
+    assert!(!matches_range(
+        id(7, u64::MAX),
+        id(7, u64::MAX),
+        &bounded(Some(tsid_max))
+    ));
+
+    // A block straddling the bound keeps its in-range entries, and a block crossing a
+    // table boundary may hold smaller `tsid`s of the later table.
+    assert!(matches_range(
+        id(7, tsid_max - 1),
+        id(7, tsid_max),
+        &bounded(Some(tsid_max))
+    ));
+    assert!(matches_range(
+        id(7, u64::MAX),
+        id(8, 0),
+        &bounded(Some(tsid_max))
+    ));
+}
+
+/// A series sample bounds the series-index read: blocks that start at or above the bound
+/// are skipped whole, while a straddling block stays readable and is filtered by the scan.
+#[tokio::test]
+async fn series_sample_prunes_series_index_blocks() {
+    let meta = metadata();
+    let store = store();
+    let format = ColumnarSeriesFormat {
+        block_rows: 4,
+        ..Default::default()
+    };
+    let keys: Vec<_> = (0..16)
+        .map(|tsid| new_sparse_primary_key(&["a", "x"], &meta, 1, tsid))
+        .collect();
+    let handle = build(&format, &store, &[batch(&keys, false, 0)]).await;
+    let reader = format.reader(store, handle).await.unwrap();
+    let tsids = |batches: &[RecordBatch]| {
+        let mut tsids = Vec::new();
+        for batch in batches {
+            let column = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            tsids.extend(column.values().iter().copied());
+        }
+        tsids
+    };
+
+    let all = reader
+        .read(request(&[TSID_COLUMN]))
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!((0..16).collect::<Vec<_>>(), tsids(&all));
+
+    let pruned = || {
+        crate::metrics::COLUMNAR_READ_COUNT
+            .with_label_values(&["series_blocks_sample_pruned"])
+            .get()
+    };
+    let before = pruned();
+    let bounded = reader
+        .read(SeriesReadRequest {
+            tsid_max: Some(8),
+            ..request(&[TSID_COLUMN])
+        })
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!((0..8).collect::<Vec<_>>(), tsids(&bounded));
+    assert_eq!(
+        2,
+        pruned() - before,
+        "the two blocks above the bound are skipped"
+    );
+}
+
+#[tokio::test]
+async fn series_sample_prunes_leaves_within_one_part() {
+    let meta = metadata();
+    let store = store();
+    let format = ColumnarSeriesFormat {
+        block_rows: 1,
+        page_bytes: 600,
+        compression: Compression::None,
+        ..Default::default()
+    };
+    let keys: Vec<_> = (0..8)
+        .map(|tsid| new_sparse_primary_key(&["a", "x"], &meta, 1, tsid))
+        .collect();
+    let handle = build(&format, &store, &[batch(&keys, false, 0)]).await;
+    let catalog = manifest(&store, &handle).await;
+    assert_eq!(catalog.files.len(), 1);
+    assert_eq!(catalog.final_trailer.depth, 2);
+    let reader = format.reader(store.clone(), handle.clone()).await.unwrap();
+    let tsids = |batches: &[RecordBatch]| {
+        let mut tsids = Vec::new();
+        for batch in batches {
+            let column = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            tsids.extend(column.values().iter().copied());
+        }
+        tsids
+    };
+
+    let all = reader
+        .read(request(&[TSID_COLUMN]))
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!((0..8).collect::<Vec<_>>(), tsids(&all));
+
+    let pruned = || {
+        crate::metrics::COLUMNAR_READ_COUNT
+            .with_label_values(&["series_blocks_sample_pruned"])
+            .get()
+    };
+    let before = pruned();
+    let bounded = reader
+        .read(SeriesReadRequest {
+            tsid_max: Some(5),
+            ..request(&[TSID_COLUMN])
+        })
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!((0..5).collect::<Vec<_>>(), tsids(&bounded));
+    assert_eq!(1, pruned() - before);
+
+    let path = part_path(&handle, 0);
+    let mut bytes = store.read(&path).await.unwrap().to_vec();
+    let needle = b"\"num_series\":8";
+    let offset = bytes
+        .windows(needle.len())
+        .position(|window| window == needle)
+        .unwrap();
+    bytes[offset + needle.len() - 1] = b'9';
+    store.write(&path, bytes).await.unwrap();
+    let reader = format.reader(store, handle).await.unwrap();
+    let error = reader
+        .read(request(&[TSID_COLUMN]))
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("series part row count mismatch"),
+        "{error}"
+    );
+}
+
 #[test]
 fn sparse_dictionary_reuse_preserves_null_runs_and_bounds() {
     let mut builder = codec::DictionaryBuilder::default();

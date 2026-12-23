@@ -20,6 +20,7 @@ use std::ops::BitAnd;
 use std::sync::Arc;
 
 use api::v1::{OpType, SemanticType};
+use bytes::Bytes;
 use common_telemetry::error;
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::physical_plan::expressions::DynamicFilterPhysicalExpr;
@@ -30,6 +31,7 @@ use datatypes::schema::Schema;
 use mito_codec::row_converter::PrimaryKeyCodec;
 use parquet::arrow::arrow_reader::RowSelection;
 use parquet::file::metadata::ParquetMetaData;
+use parquet::file::statistics::Statistics;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::metadata::RegionMetadataRef;
@@ -48,6 +50,7 @@ use crate::sst::file::FileHandle;
 use crate::sst::parquet::flat_format::{
     DecodedPrimaryKeys, FlatReadFormat, decode_primary_keys, time_index_column_index,
 };
+use crate::sst::parquet::metadata::primary_key_leaf_index;
 use crate::sst::parquet::push_decoder::PrefetchedRanges;
 use crate::sst::parquet::reader::{
     FlatRowGroupReader, MaybeFilter, RowGroupBuildContext, RowGroupReaderBuilder,
@@ -109,6 +112,26 @@ impl FileRange {
             row_selection,
             prefetched: None,
         }
+    }
+
+    /// Returns the encoded primary-key range recorded by this row group.
+    ///
+    /// A row group that records no byte-array statistics, or whose statistics are not for the
+    /// top-level `__primary_key` column, reports `None`.
+    pub(crate) fn primary_key_range(&self) -> Option<(Bytes, Bytes)> {
+        let metadata = self.context.reader_builder.parquet_metadata();
+        let leaf = primary_key_leaf_index(metadata.file_metadata().schema_descr())?;
+        let Statistics::ByteArray(statistics) = metadata
+            .row_group(self.row_group_idx)
+            .column(leaf)
+            .statistics()?
+        else {
+            return None;
+        };
+        Some((
+            Bytes::copy_from_slice(statistics.min_bytes_opt()?),
+            Bytes::copy_from_slice(statistics.max_bytes_opt()?),
+        ))
     }
 
     /// Hands bytes read ahead to the reader of this range.

@@ -30,7 +30,7 @@ use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::context::SessionState;
 use datafusion::sql::planner::PlannerContext;
 use datafusion_common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion_common::{ScalarValue, ToDFSchema};
+use datafusion_common::{DataFusionError, ScalarValue, ToDFSchema};
 use datafusion_expr::expr::{Exists, InSubquery};
 use datafusion_expr::{
     Analyze, Explain, ExplainFormat, Expr as DfExpr, LogicalPlan, LogicalPlanBuilder, PlanType,
@@ -425,6 +425,15 @@ fn publish_empty_time_columns(native: &LogicalPlan, legacy: &LogicalPlan) -> Opt
     ))
 }
 
+/// Keeps SAMPLE SERIES diagnostics visible; other SQL plan errors keep the wrapper.
+fn map_plan_sql_error(error: DataFusionError) -> Result<LogicalPlan> {
+    if crate::series_sample::is_plan_error(&error) {
+        Err(error.into())
+    } else {
+        Err(error).context(PlanSqlSnafu)
+    }
+}
+
 pub struct DfLogicalPlanner {
     engine_state: Arc<QueryEngineState>,
     session_state: SessionState,
@@ -629,11 +638,11 @@ impl DfLogicalPlanner {
             fold_statement_identifiers(&mut sqlparser_stmt);
             sql_to_rel
                 .sql_statement_to_plan_with_context(sqlparser_stmt, &mut planner_context)
-                .context(PlanSqlSnafu)?
+                .or_else(map_plan_sql_error)?
         } else {
             sql_to_rel
                 .statement_to_plan(df_stmt)
-                .context(PlanSqlSnafu)?
+                .or_else(map_plan_sql_error)?
         };
 
         expr_depth::validate_plan(&result)?;

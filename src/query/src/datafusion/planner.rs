@@ -45,6 +45,7 @@ use crate::datafusion::pg_oid_alias_expr_planner::PgOidAliasExprPlanner;
 use crate::error::{CatalogSnafu, Result};
 use crate::optimizer::count_wildcard::CountDistinctWildcardPlanner;
 use crate::query_engine::{DefaultPlanDecoder, QueryEngineState, bound_relation_planners};
+use crate::series_sample::SeriesSampleRelationPlanner;
 
 pub struct DfContextProviderAdapter {
     engine_state: Arc<QueryEngineState>,
@@ -99,7 +100,9 @@ impl DfContextProviderAdapter {
             query_ctx,
             file_formats,
             expr_planners,
-            relation_planners: Vec::new(),
+            relation_planners: vec![
+                Arc::new(SeriesSampleRelationPlanner) as Arc<dyn RelationPlanner>
+            ],
         };
         if let Some(df_stmt) = df_stmt {
             let bound = match (df_stmt, adapter.engine_state.table_function_binder()) {

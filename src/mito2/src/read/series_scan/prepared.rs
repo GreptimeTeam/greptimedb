@@ -28,6 +28,7 @@ use api::v1::SemanticType;
 use common_error::ext::BoxedError;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
 use datafusion_expr::{Expr, utils::split_conjunction};
 use datatypes::arrow::array::{
     Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, StringArray, UInt32Array,
@@ -86,6 +87,39 @@ fn invalid(reason: impl Into<String>) -> Error {
     .build()
 }
 
+/// Where a sampled series scan reports how many series it kept.
+///
+/// Every caller may build one, but only [`Self::record`] registers the counters, and the
+/// preparation it is passed to runs once per scan: a scan without a sample, or one whose
+/// preparation never ran, therefore never shows these names, not even with a `0` value.
+#[derive(Clone)]
+pub(crate) struct SeriesSampleMetrics {
+    metrics_set: ExecutionPlanMetricsSet,
+}
+
+impl SeriesSampleMetrics {
+    pub(crate) fn new(metrics_set: &ExecutionPlanMetricsSet) -> Self {
+        Self {
+            metrics_set: metrics_set.clone(),
+        }
+    }
+
+    /// Reports the series the sample kept out of the series the artifacts hold.
+    ///
+    /// `total` is `None` when an artifact cannot report how many series it stores: the
+    /// kept fraction is then unknown, and it is not derived from block counts.
+    fn record(&self, kept: u64, total: Option<u64>) {
+        MetricBuilder::new(&self.metrics_set)
+            .global_counter("sample_series_kept")
+            .add(kept as usize);
+        if let Some(total) = total {
+            MetricBuilder::new(&self.metrics_set)
+                .global_counter("sample_series_total")
+                .add(total as usize);
+        }
+    }
+}
+
 /// Errors are shared too: a failed execution must not restart discovery in another partition.
 #[derive(Default)]
 pub(crate) struct Preparation {
@@ -98,6 +132,7 @@ impl Preparation {
         context: Arc<StreamContext>,
         ranges: Vec<PartitionRange>,
         metrics: PartitionMetrics,
+        sample_metrics: Option<SeriesSampleMetrics>,
         scan_pool: Arc<dyn MemoryPool>,
     ) -> Result<Arc<ColumnarPreparedSource>> {
         let source = self
@@ -116,6 +151,7 @@ impl Preparation {
                     RawLabelSource::Explicit,
                     raw,
                     metrics,
+                    sample_metrics,
                     scan_pool,
                 )
             })
@@ -126,6 +162,7 @@ impl Preparation {
         Ok(source)
     }
 
+    #[allow(clippy::too_many_arguments)] // One more handle than the scan context carries.
     pub(crate) async fn prepare(
         &self,
         context: Arc<StreamContext>,
@@ -133,13 +170,22 @@ impl Preparation {
         labels: RawLabelSource,
         raw: RawScanPreparation,
         metrics: PartitionMetrics,
+        sample_metrics: Option<SeriesSampleMetrics>,
         scan_pool: Arc<dyn MemoryPool>,
     ) -> std::result::Result<Arc<dyn PreparedSeriesSource>, BoxedError> {
         metrics.on_first_poll();
         let expected = labels.clone();
         let source = self
             .acquire(metrics, |metrics| {
-                PreparedData::prepare(context, ranges, labels, raw, metrics, scan_pool)
+                PreparedData::prepare(
+                    context,
+                    ranges,
+                    labels,
+                    raw,
+                    metrics,
+                    sample_metrics,
+                    scan_pool,
+                )
             })
             .await
             .map_err(BoxedError::new)?;
@@ -345,12 +391,22 @@ impl PreparedData {
         labels: RawLabelSource,
         raw: RawScanPreparation,
         metrics: PartitionMetrics,
+        sample_metrics: Option<SeriesSampleMetrics>,
         scan_pool: Arc<dyn MemoryPool>,
     ) -> Result<Self> {
         // Direct preparation can overflow a caller's default stack during catalog discovery,
         // as exercised by the Narthex physical COPY test in debug builds.
         let task = common_runtime::spawn_query(async move {
-            Self::prepare_inner(context, ranges, labels, raw, metrics, scan_pool).await
+            Self::prepare_inner(
+                context,
+                ranges,
+                labels,
+                raw,
+                metrics,
+                sample_metrics,
+                scan_pool,
+            )
+            .await
         });
         let _abort = crate::read::stream::AbortOnDrop(task.abort_handle());
         task.await.context(crate::error::JoinSnafu)?
@@ -362,6 +418,7 @@ impl PreparedData {
         labels: RawLabelSource,
         raw: RawScanPreparation,
         metrics: PartitionMetrics,
+        sample_metrics: Option<SeriesSampleMetrics>,
         scan_pool: Arc<dyn MemoryPool>,
     ) -> Result<Self> {
         let mut reporter = PreparationMetrics::for_scan(Some(&metrics));
@@ -374,6 +431,20 @@ impl PreparedData {
         let (samples, mut series) =
             narthex::open_sources(&context, &ranges, Some(&metrics), &scan_pool).await?;
         let preparation_start = started;
+        // The artifacts state how many series they store, so the sample's kept fraction is
+        // measured against every series the scan could return - including those of the
+        // series-index blocks the sample skips whole, which never reach the loop below.
+        // The count is per artifact, so a series stored by two of them counts twice; an
+        // artifact that does not state its series leaves the total unknown, not guessed.
+        let sample_series_total = if sample_metrics.is_some() && !series.is_empty() {
+            series
+                .iter()
+                .map(|(reader, _)| reader.num_series())
+                .collect::<Option<Vec<_>>>()
+                .map(|counts| counts.into_iter().sum::<u64>())
+        } else {
+            None
+        };
         preparation_metrics.columnar_prepare_coverage += started.elapsed();
         preparation_metrics.prepare_sample_readers = samples.len() as u64;
         preparation_metrics.prepare_series_indexes = series.len() as u64;
@@ -395,6 +466,9 @@ impl PreparedData {
         };
         preparation_metrics.columnar_prepare_schema += started.elapsed();
         let direct_labels = !batch_output;
+        // Series sampling keeps whole series, so the bound is computed once and applied
+        // both to the index read (block pruning) and to the candidates discovered from it.
+        let tsid_max = input.sample.map(|sample| sample.tsid_max());
         let conjuncts = predicate_conjuncts(input.predicate_group().predicate());
         let partition = narthex_partition_filter(metadata.partition_expr.as_deref(), None)?;
         let mut required = HashSet::new();
@@ -445,6 +519,9 @@ impl PreparedData {
                 ) || projected.contains(name)
             });
             request.discovered_ids = discovered_ids;
+            // Series sampling keeps whole series, so the bound is applied to the index
+            // read (block pruning) as well as to the candidates discovered from it.
+            request.tsid_max = tsid_max;
             // Every row of an index lies inside its time range, so an index the scan range
             // covers cannot prune anything and its bounds are not read.
             request.time_range = index_range.and_then(|(first, last)| {
@@ -593,6 +670,7 @@ impl PreparedData {
                 preparation_metrics.prepare_selected_rows += batch.num_rows() as u64;
                 let started = Instant::now();
                 let mut duplicate_rows = 0_u64;
+                let mut sample_dropped_series = 0_u64;
                 let table = batch
                     .column_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
                     .ok_or_else(|| invalid("missing table ID column"))?
@@ -620,6 +698,10 @@ impl PreparedData {
                     .collect::<Result<Vec<_>>>()?;
                 let mut fresh = Vec::new();
                 for row in 0..batch.num_rows() {
+                    if tsid_max.is_some_and(|tsid_max| tsid.value(row) >= tsid_max) {
+                        sample_dropped_series += 1;
+                        continue;
+                    }
                     let id = MetricSeriesId {
                         table_id: table.value(row),
                         tsid: tsid.value(row),
@@ -629,6 +711,12 @@ impl PreparedData {
                     } else {
                         fresh.push((id, row));
                     }
+                }
+                if fresh.is_empty() {
+                    // The sample dropped every series of this batch: no candidate, no label
+                    // batch, and no further row materialization.
+                    preparation_metrics.prepare_sample_dropped_series += sample_dropped_series;
+                    continue;
                 }
                 // Retain only rows that introduce a new identity; the retained batch backs
                 // both explicit labels and the metadata rows of direct-label candidates.
@@ -719,6 +807,7 @@ impl PreparedData {
                     };
                     candidates.push(candidate, &reservation)?;
                 }
+                preparation_metrics.prepare_sample_dropped_series += sample_dropped_series;
                 preparation_metrics.prepare_tag_values += tag_values;
                 preparation_metrics.prepare_duplicate_rows += duplicate_rows;
                 preparation_metrics.prepare_batch_series += batch_series;
@@ -735,6 +824,9 @@ impl PreparedData {
         preparation_metrics.prepare_retained_rows = retained_rows as u64;
         let candidates = candidates.into_sorted(&reservation)?;
         preparation_metrics.columnar_prepare_sort += started.elapsed();
+        if let Some(sample_metrics) = &sample_metrics {
+            sample_metrics.record(candidates.len() as u64, sample_series_total);
+        }
         metrics.record_prepared_discovery(preparation_start.elapsed());
         Ok(Self {
             context,
@@ -1819,10 +1911,34 @@ pub(crate) fn scan_batches(
     metrics: PartitionMetrics,
     scan_pool: Arc<dyn MemoryPool>,
 ) -> crate::read::stream::ScanBatchStream {
+    scan_batches_with_sample_metrics(
+        preparation,
+        context,
+        ranges,
+        partition,
+        partitions,
+        metrics,
+        None,
+        scan_pool,
+    )
+}
+
+/// [`scan_batches`] with the sample-coverage handle for this partition's metrics set.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_batches_with_sample_metrics(
+    preparation: Arc<Preparation>,
+    context: Arc<StreamContext>,
+    ranges: Vec<PartitionRange>,
+    partition: usize,
+    partitions: usize,
+    metrics: PartitionMetrics,
+    sample_metrics: Option<SeriesSampleMetrics>,
+    scan_pool: Arc<dyn MemoryPool>,
+) -> crate::read::stream::ScanBatchStream {
     let partition_metrics = metrics.clone();
     let open = async move {
         let source = preparation
-            .prepare_batches(context, ranges, metrics, scan_pool)
+            .prepare_batches(context, ranges, metrics, sample_metrics, scan_pool)
             .await?;
         let n = source.num_series() as u128;
         let start = (n * partition as u128 / partitions as u128) as usize;
