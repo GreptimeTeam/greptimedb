@@ -4654,18 +4654,14 @@ fn a_histogram_outside_every_smoothed_window_is_accepted() {
     }
 }
 
-/// One histogram sample of one field, with the reset hint, count and start timestamp the caller
-/// names.
-fn histogram_chunk_hinted(
-    schema: &SeriesSchema,
-    ts: i64,
+/// Pushes one histogram sample with a single positive bucket of `count` and returns its index.
+fn push_single_bucket(
+    builder: &mut HistogramBatchBuilder,
     count: f64,
     reset_hint: CounterResetHint,
     start_timestamp: Option<i64>,
-    is_last: bool,
-) -> RawSeriesChunk {
-    let mut builder = HistogramBatchBuilder::new();
-    let index = builder
+) -> u32 {
+    builder
         .push(HistogramView {
             schema: 0,
             zero_threshold: 0.0,
@@ -4686,7 +4682,21 @@ fn histogram_chunk_hinted(
                 buckets: &[],
             },
         })
-        .unwrap();
+        .unwrap()
+}
+
+/// One histogram sample of one field, with the reset hint, count and start timestamp the caller
+/// names.
+fn histogram_chunk_hinted(
+    schema: &SeriesSchema,
+    ts: i64,
+    count: f64,
+    reset_hint: CounterResetHint,
+    start_timestamp: Option<i64>,
+    is_last: bool,
+) -> RawSeriesChunk {
+    let mut builder = HistogramBatchBuilder::new();
+    let index = push_single_bucket(&mut builder, count, reset_hint, start_timestamp);
     let samples = Samples::try_from_histogram(
         UInt32Array::from(vec![Some(index)]),
         builder.finish().unwrap(),
@@ -4711,42 +4721,43 @@ fn histogram_chunk_with(
     start_timestamp: Option<i64>,
     is_last: bool,
 ) -> RawSeriesChunk {
-    let offsets = [0];
-    let lengths = [1];
-    let buckets = [count];
-    let mut builder = HistogramBatchBuilder::new();
-    let index = builder
-        .push(HistogramView {
-            schema: 0,
-            zero_threshold: 0.0,
-            zero_count: 0.0,
-            count,
-            sum: count,
-            reset_hint: CounterResetHint::Unknown,
-            start_timestamp,
-            custom_values: &[],
-            positive: BucketSideView {
-                span_offsets: &offsets,
-                span_lengths: &lengths,
-                buckets: &buckets,
-            },
-            negative: BucketSideView {
-                span_offsets: &[],
-                span_lengths: &[],
-                buckets: &[],
-            },
-        })
-        .unwrap();
-    let samples = Samples::try_from_histogram(
-        UInt32Array::from(vec![Some(index)]),
-        builder.finish().unwrap(),
+    histogram_chunk_hinted(
+        schema,
+        ts,
+        count,
+        CounterResetHint::Unknown,
+        start_timestamp,
+        is_last,
     )
-    .unwrap();
+}
+
+/// One raw chunk of one field holding native histogram samples at `points`, each with one
+/// positive bucket of the named count.
+fn histogram_points_chunk(
+    schema: &SeriesSchema,
+    points: &[(i64, f64)],
+    is_last: bool,
+) -> RawSeriesChunk {
+    let mut builder = HistogramBatchBuilder::new();
+    let mut indices = Vec::with_capacity(points.len());
+    for &(_, count) in points {
+        indices.push(Some(push_single_bucket(
+            &mut builder,
+            count,
+            CounterResetHint::Unknown,
+            None,
+        )));
+    }
+    let samples =
+        Samples::try_from_histogram(UInt32Array::from(indices), builder.finish().unwrap()).unwrap();
     RawSeriesChunk::try_new(
         schema,
         Buffer::from(0u64.to_le_bytes().to_vec()),
         Some(metric(0)),
-        RawTimestamps::try_new(ScalarBuffer::from(vec![ts])).unwrap(),
+        RawTimestamps::try_new(ScalarBuffer::from(
+            points.iter().map(|&(ts, _)| ts).collect::<Vec<_>>(),
+        ))
+        .unwrap(),
         SeriesFields::try_from_vec(vec![samples]).unwrap(),
         is_last,
     )
@@ -5030,4 +5041,436 @@ fn rate_over_gauge_histograms_records_the_flavor_warning() {
             .any(|warning| warning.contains("should be a counter histogram")),
         "rate over gauge histograms recorded no flavor warning: {warnings:?}"
     );
+}
+
+/// A sub-millisecond timestamp is selected by the millisecond its stored tick rounds up to, not
+/// by the millisecond its payload truncates to: several samples in one millisecond stay distinct,
+/// the lower bound stays open and the upper bound stays closed for both finer units.
+#[test]
+fn sub_millisecond_histogram_windows_keep_same_millisecond_samples_and_boundaries() {
+    let window = RangeWindow {
+        range_ms: 300_000,
+        offset_ms: 0,
+        anchor_ms: None,
+        modifier: None,
+    };
+    for (unit, scale) in [
+        (RawTimeUnit::Microsecond, 1_i64),
+        (RawTimeUnit::Nanosecond, 1_000_i64),
+    ] {
+        let schema = raw_schema(1);
+        let points: Vec<_> = [
+            -1_000_i64,
+            0,
+            1,
+            999,
+            1_000,
+            999_999,
+            1_000_000,
+            300_000_000,
+            300_000_001,
+            300_001_000,
+        ]
+        .into_iter()
+        .map(|tick| (tick * scale, 1.0))
+        .collect();
+        let mut evaluator = RangeEvaluator::try_new(
+            &schema,
+            grid(300_000, 1_000, 1),
+            window,
+            RangeFunction::CountOverTime,
+        )
+        .unwrap()
+        .with_raw_time_unit(unit);
+        let chunks = collect_chunks(
+            &mut evaluator,
+            &[histogram_points_chunk(&schema, &points, true)],
+        );
+        let series = fold_chunks(&chunks, evaluator.output_schema()).unwrap();
+        match series.fields.as_slice()[0].cursor().at(0) {
+            // Included: 1us (window 1, payload 0), 999us (window 1, payload 0), 1ms, 999.999ms
+            // and 1s (both window 1000), and 300s (window 300000). Excluded: -1ms and 0ms
+            // (left-open lower bound), and the two samples past 300s.
+            SampleRef::Float(count) => assert_eq!(count, 6.0, "{unit:?}"),
+            other => panic!(
+                "{unit:?}: expected a float count, got {}",
+                describe_sample(Some(other))
+            ),
+        }
+        evaluator.finish().unwrap();
+    }
+}
+
+/// `rate` over sub-millisecond histogram input reads the samples selected by their window times
+/// but keeps their payload timestamps for its extrapolation. The window `(0, 300s]` holds two
+/// samples with payload times 299001ms and 299999ms; a truncation that admitted the sample just
+/// past 300s, or window times substituted for the payloads, would change the answer.
+#[test]
+fn sub_millisecond_histogram_rate_keeps_payload_times_and_window_boundaries() {
+    let window = RangeWindow {
+        range_ms: 300_000,
+        offset_ms: 0,
+        anchor_ms: None,
+        modifier: None,
+    };
+    for (unit, scale) in [
+        (RawTimeUnit::Microsecond, 1_i64),
+        (RawTimeUnit::Nanosecond, 1_000_i64),
+    ] {
+        let schema = raw_schema(1);
+        let points: Vec<_> = [
+            (0_i64, 1.0),
+            (299_001_500, 2.0),
+            (299_999_500, 6.0),
+            (300_000_001, 100.0),
+        ]
+        .into_iter()
+        .map(|(tick, count)| (tick * scale, count))
+        .collect();
+        let mut evaluator = RangeEvaluator::try_new(
+            &schema,
+            grid(300_000, 1_000, 1),
+            window,
+            RangeFunction::Rate,
+        )
+        .unwrap()
+        .with_raw_time_unit(unit);
+        let chunks = collect_chunks(
+            &mut evaluator,
+            &[histogram_points_chunk(&schema, &points, true)],
+        );
+        let series = fold_chunks(&chunks, evaluator.output_schema()).unwrap();
+        let expected = 4.0 * 1_498.0 / 998.0 / 300.0;
+        match series.fields.as_slice()[0].cursor().at(0) {
+            SampleRef::Histogram(view) => {
+                assert!(
+                    (view.count - expected).abs() < 1e-12,
+                    "{unit:?}: histogram count {} vs {expected}",
+                    view.count
+                );
+                assert!(
+                    (view.sum - expected).abs() < 1e-12,
+                    "{unit:?}: histogram sum {} vs {expected}",
+                    view.sum
+                );
+                assert_eq!(view.reset_hint, CounterResetHint::Gauge, "{unit:?}");
+            }
+            other => panic!(
+                "{unit:?}: expected a histogram, got {}",
+                describe_sample(Some(other))
+            ),
+        }
+        evaluator.finish().unwrap();
+    }
+}
+
+/// Finer input stores a histogram's window times beside its payload, and drops them with the
+/// evicted sample. A millisecond input keeps no such vector.
+#[test]
+fn sub_millisecond_histogram_window_times_are_charged_and_evicted() {
+    let schema = raw_schema(1);
+    let window = RangeWindow {
+        range_ms: 20_000,
+        offset_ms: 0,
+        anchor_ms: None,
+        modifier: None,
+    };
+    let make = |unit| {
+        let mut evaluator = RangeEvaluator::try_new(
+            &schema,
+            grid(0, 10_000, 10),
+            window,
+            RangeFunction::CountOverTime,
+        )
+        .unwrap()
+        .with_raw_time_unit(unit);
+        evaluator
+            .push(&histogram_points_chunk(&schema, &[(0, 1.0)], false))
+            .unwrap();
+        evaluator
+    };
+    let ms = make(RawTimeUnit::Millisecond);
+    assert!(ms.fields[0].histogram_windows.is_none());
+    let mut fine = make(RawTimeUnit::Microsecond);
+    assert_eq!(
+        fine.fields[0].histogram_windows.as_deref(),
+        Some(&[(0_i64, 0_u64)][..])
+    );
+    fine.push(&histogram_points_chunk(&schema, &[(9_999_500, 2.0)], false))
+        .unwrap();
+    let field = &fine.fields[0];
+    assert_eq!(
+        field.histogram_windows.as_deref(),
+        Some(&[(0_i64, 0_u64), (10_000, 0)][..])
+    );
+    let payloads: Vec<_> = field.histograms.iter().map(|(ts, _)| *ts).collect();
+    assert_eq!(payloads, [0, 9_999]);
+    let charged = field.histogram_bytes;
+
+    fine.push(&chunk(&[(19_000_000, vec![Some(1.0)])], 1, 0, false))
+        .unwrap();
+    let field = &fine.fields[0];
+    assert_eq!(
+        field.histogram_windows.as_deref(),
+        Some(&[(10_000_i64, 0_u64)][..])
+    );
+    assert_eq!(field.histograms.len(), 1);
+    assert_eq!(field.histograms[0].0, 9_999);
+    let payload: usize = field
+        .histograms
+        .iter()
+        .map(|(_, histogram)| histogram.heap_bytes())
+        .sum();
+    assert!(payload > 0);
+    assert_eq!(field.histogram_bytes, payload);
+    assert!(field.histogram_bytes < charged);
+
+    fine.push(&chunk(&[(60_000_000, vec![Some(1.0)])], 1, 0, true))
+        .unwrap();
+    assert!(
+        fine.fields[0]
+            .histogram_windows
+            .as_ref()
+            .is_some_and(Vec::is_empty)
+    );
+    assert!(fine.fields[0].histograms.is_empty());
+    assert_eq!(fine.fields[0].histogram_bytes, 0);
+    fine.finish().unwrap();
+
+    let mut charged = FieldSamples::new(true);
+    let empty = charged.bytes();
+    charged.histogram_windows = Some(Vec::with_capacity(16));
+    let windows =
+        charged.histogram_windows.as_ref().unwrap().capacity() * std::mem::size_of::<(i64, u64)>();
+    assert_eq!(charged.bytes() - empty, windows);
+}
+
+/// A parameterized window over mixed float and histogram sub-millisecond input selects both by
+/// their window times and still folds its floats with each point's own φ.
+#[test]
+fn parameterized_sub_millisecond_histogram_window_keeps_its_parameters() {
+    let schema = raw_schema(1);
+    let mut builder = HistogramBatchBuilder::new();
+    let index = push_single_bucket(&mut builder, 7.0, CounterResetHint::Unknown, None);
+    let histograms = HistogramSamples::try_new(
+        UInt32Array::from(vec![None, None, Some(index), None]),
+        builder.finish().unwrap(),
+    )
+    .unwrap();
+    let samples = Samples::try_from_mixed(
+        Float64Array::from(vec![Some(1.0), Some(2.0), None, Some(3.0)]),
+        histograms,
+    )
+    .unwrap();
+    let ticks = [0_i64, 30_000_000, 45_000_500, 59_999_500];
+    let sample_chunk = RawSeriesChunk::try_new(
+        &schema,
+        Buffer::from(0u64.to_le_bytes().to_vec()),
+        Some(metric(0)),
+        RawTimestamps::try_new(ScalarBuffer::from(ticks.to_vec())).unwrap(),
+        SeriesFields::try_from_vec(vec![samples]).unwrap(),
+        true,
+    )
+    .unwrap();
+    let mut evaluator = RangeEvaluator::try_new_parameterized(
+        &schema,
+        grid(0, 30_000, 4),
+        RangeWindow {
+            range_ms: 120_000,
+            offset_ms: 0,
+            anchor_ms: Some(60_000),
+            modifier: None,
+        },
+        RangeFunction::QuantileOverTime(0.5),
+    )
+    .unwrap()
+    .with_raw_time_unit(RawTimeUnit::Microsecond);
+    evaluator
+        .set_point_parameters(vec![Some(0.0), Some(0.5), Some(1.0), None])
+        .unwrap();
+    let chunks = collect_chunks(&mut evaluator, &[sample_chunk]);
+    let series = fold_chunks(&chunks, evaluator.output_schema()).expect("the fold answered");
+    let field = &series.fields.as_slice()[0];
+    let values: Vec<f64> = (0..4)
+        .map(|row| match field.sample(row) {
+            SampleRef::Float(value) => value,
+            other => panic!(
+                "row {row}: expected a float quantile, got {}",
+                describe_sample(Some(other))
+            ),
+        })
+        .collect();
+    assert_eq!(values[..3], [1.0, 2.0, 3.0], "{values:?}");
+    assert!(
+        values[3].is_nan(),
+        "a missing parameter is not NaN: {values:?}"
+    );
+    evaluator.finish().unwrap();
+}
+
+/// Across chunks in one millisecond, `first_over_time` and `last_over_time` order a float and a
+/// histogram by arrival, in both orders and both finer units.
+#[test]
+fn sub_millisecond_cross_chunk_first_and_last_keep_histogram_float_order() {
+    let schema = raw_schema(1);
+    for (unit, scale) in [
+        (RawTimeUnit::Microsecond, 1_i64),
+        (RawTimeUnit::Nanosecond, 1_000_i64),
+    ] {
+        let first_tick = 100 * scale;
+        let second_tick = 300 * scale;
+        let histogram_first = [
+            histogram_points_chunk(&schema, &[(first_tick, 2.0)], false),
+            chunk(&[(second_tick, vec![Some(3.0)])], 1, 0, true),
+        ];
+        let float_first = [
+            chunk(&[(first_tick, vec![Some(3.0)])], 1, 0, false),
+            histogram_points_chunk(&schema, &[(second_tick, 2.0)], true),
+        ];
+        let pick = |chunks: &[RawSeriesChunk], function: RangeFunction| {
+            let mut evaluator = RangeEvaluator::try_new(
+                &schema,
+                grid(1_000, 1_000, 1),
+                RangeWindow {
+                    range_ms: 3_000,
+                    offset_ms: 0,
+                    anchor_ms: None,
+                    modifier: None,
+                },
+                function,
+            )
+            .unwrap()
+            .with_raw_time_unit(unit);
+            let chunks = collect_chunks(&mut evaluator, chunks);
+            let series = fold_chunks(&chunks, evaluator.output_schema())
+                .expect("first/last has a sample to select");
+            let mut cursor = series.fields.as_slice()[0].cursor();
+            match cursor.at(0) {
+                SampleRef::Float(value) => (false, value),
+                SampleRef::Histogram(view) => (true, view.count),
+                SampleRef::Missing => panic!("{unit:?} {function:?} answered no sample"),
+            }
+        };
+        assert_eq!(
+            pick(&histogram_first, RangeFunction::FirstOverTime),
+            (true, 2.0),
+            "{unit:?}: H→F first_over_time did not select the histogram"
+        );
+        assert_eq!(
+            pick(&histogram_first, RangeFunction::LastOverTime),
+            (false, 3.0),
+            "{unit:?}: H→F last_over_time did not select the float"
+        );
+        assert_eq!(
+            pick(&float_first, RangeFunction::FirstOverTime),
+            (false, 3.0),
+            "{unit:?}: F→H first_over_time did not select the float"
+        );
+        assert_eq!(
+            pick(&float_first, RangeFunction::LastOverTime),
+            (true, 2.0),
+            "{unit:?}: F→H last_over_time did not select the histogram"
+        );
+    }
+}
+
+/// A float, a histogram and a float sharing rounded window and payload times keep their
+/// arrival order in `changes` and `resets`.
+#[test]
+fn sub_millisecond_cross_chunk_float_histogram_float_edges_keep_order() {
+    let schema = raw_schema(1);
+    for (unit, scale) in [
+        (RawTimeUnit::Microsecond, 1_i64),
+        (RawTimeUnit::Nanosecond, 1_000_i64),
+    ] {
+        let chunks = [
+            chunk(&[(100 * scale, vec![Some(1.0)])], 1, 0, false),
+            histogram_points_chunk(&schema, &[(300 * scale, 5.0)], false),
+            chunk(&[(500 * scale, vec![Some(1.0)])], 1, 0, true),
+        ];
+        let edges = |function: RangeFunction| {
+            let mut evaluator = RangeEvaluator::try_new(
+                &schema,
+                grid(1_000, 1_000, 1),
+                RangeWindow {
+                    range_ms: 3_000,
+                    offset_ms: 0,
+                    anchor_ms: None,
+                    modifier: None,
+                },
+                function,
+            )
+            .unwrap()
+            .with_raw_time_unit(unit);
+            let out = collect_chunks(&mut evaluator, &chunks);
+            let series = fold_chunks(&out, evaluator.output_schema()).expect("edges has a value");
+            let mut cursor = series.fields.as_slice()[0].cursor();
+            match cursor.at(0) {
+                SampleRef::Float(value) => value,
+                other => panic!(
+                    "{unit:?} {function:?}: expected float edges, got {}",
+                    describe_sample(Some(other))
+                ),
+            }
+        };
+        assert_eq!(
+            edges(RangeFunction::Changes),
+            2.0,
+            "{unit:?}: F H F changes did not follow arrival order"
+        );
+        assert_eq!(
+            edges(RangeFunction::Resets),
+            2.0,
+            "{unit:?}: F H F resets did not follow arrival order"
+        );
+    }
+}
+
+/// A float, histogram and float sharing rounded times make the last two samples mixed, so
+/// `irate` and `idelta` answer nothing and record the mixed-last-two warning in both finer units.
+#[test]
+fn sub_millisecond_cross_chunk_last_two_mixed_irate_and_idelta_answer_nothing() {
+    let schema = raw_schema(1);
+    for (unit, scale) in [
+        (RawTimeUnit::Microsecond, 1_i64),
+        (RawTimeUnit::Nanosecond, 1_000_i64),
+    ] {
+        for function in [RangeFunction::Irate, RangeFunction::Idelta] {
+            let collector = common_query::promql_annotations::PromqlAnnotationCollector::default();
+            let mut evaluator = RangeEvaluator::try_new(
+                &schema,
+                grid(1_000, 1_000, 1),
+                RangeWindow {
+                    range_ms: 3_000,
+                    offset_ms: 0,
+                    anchor_ms: None,
+                    modifier: None,
+                },
+                function,
+            )
+            .unwrap()
+            .with_raw_time_unit(unit);
+            evaluator.set_annotations(Some(collector.clone()));
+            let chunks = [
+                chunk(&[(100 * scale, vec![Some(1.0)])], 1, 0, false),
+                histogram_points_chunk(&schema, &[(300 * scale, 5.0)], false),
+                chunk(&[(500 * scale, vec![Some(1.0)])], 1, 0, true),
+            ];
+            let out = collect_chunks(&mut evaluator, &chunks);
+            let series = fold_chunks(&out, evaluator.output_schema());
+            assert!(
+                series.is_none(),
+                "{unit:?} {function:?}: answered for a mixed last two"
+            );
+            let mut warnings = Vec::new();
+            collector.append_to(&mut warnings, &mut Vec::new());
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.contains("in the last two points")),
+                "{unit:?} {function:?}: expected the mixed last-two warning, got {warnings:?}"
+            );
+            evaluator.finish().unwrap();
+        }
+    }
 }

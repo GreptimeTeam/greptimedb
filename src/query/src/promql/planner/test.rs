@@ -4521,10 +4521,10 @@ async fn native_fused_instant_histogram_over_a_microsecond_time_index_is_admitte
     assert_eq!(take_reported_decline(), None, "{display}");
 }
 
-/// A window keeps one time per sample, where a histogram sample finer than a millisecond needs the
-/// window time beside the payload, so a raw histogram window is still refused.
+/// A raw histogram window over a microsecond time index plans natively: the evaluator carries the
+/// window time beside each sample's payload.
 #[tokio::test]
-async fn native_fused_histogram_window_over_a_microsecond_time_index_is_declined() {
+async fn native_fused_histogram_window_over_a_microsecond_time_index_is_admitted() {
     let table_provider = build_test_table_provider_with_options(
         &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
         1,
@@ -4536,37 +4536,92 @@ async fn native_fused_histogram_window_over_a_microsecond_time_index_is_declined
         MITO_ENGINE,
     )
     .await;
-    assert_eq!(
-        "histogram_over_a_sub_millisecond_time_index",
-        native_decline_reason("count_over_time(some_metric[5m])", table_provider).await,
-        "a raw histogram window needs a millisecond timeline"
+    let native = build_native_fused_plan_with_provider(
+        "count_over_time(some_metric[5m])",
+        true,
+        table_provider,
+    )
+    .await;
+    let display = native.display_indent().to_string();
+    let fused = find_fused_series(&native)
+        .unwrap_or_else(|| panic!("`count_over_time` left the native route: {display}"));
+    assert!(
+        matches!(fused.tree().root().expr, NativeExpr::Window { .. }),
+        "the histogram window is not the native root: {display}"
     );
+    assert_eq!(take_reported_decline(), None, "{display}");
 }
 
-/// A per-point quantile window keeps one time per sample as a plain window does, so a raw histogram
-/// window over a sub-millisecond time index is declined at planning rather than failing while it
-/// ingests a timestamp it cannot carry.
+/// A per-point quantile window over a raw histogram finer than a millisecond is admitted by the
+/// distributed planner, which leaves the fold above the merge scan; standalone refuses it as a
+/// cross-series consumer over one bare scan.
 #[tokio::test]
-async fn native_fused_parameterized_histogram_window_over_a_microsecond_time_index_is_declined() {
-    let table_provider = build_test_table_provider_with_options(
-        &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
-        1,
-        1,
-        vec![],
-        ConcreteDataType::timestamp_microsecond_datatype(),
-        false,
-        native_histogram_value_type().clone(),
-        MITO_ENGINE,
-    )
-    .await;
-    assert_eq!(
-        "histogram_over_a_sub_millisecond_time_index",
-        native_decline_reason(
-            "quantile_over_time(time() / 120, some_metric[5m])",
-            table_provider
+async fn native_fused_parameterized_histogram_window_over_a_microsecond_time_index_is_admitted() {
+    async fn table_provider() -> DfTableSourceProvider {
+        build_test_table_provider_with_options(
+            &[(DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string())],
+            1,
+            1,
+            vec![],
+            ConcreteDataType::timestamp_microsecond_datatype(),
+            false,
+            native_histogram_value_type().clone(),
+            MITO_ENGINE,
         )
-        .await,
-        "a per-point histogram window needs a millisecond timeline"
+        .await
+    }
+    let query = "quantile_over_time(time() / 120, some_metric[5m])";
+    assert_eq!(
+        "cross_series_consumer_over_one_scan",
+        native_decline_reason(query, table_provider().await).await,
+        "`{query}` is refused as a cross-series consumer over one bare scan"
+    );
+    assert_eq!(
+        Some("cross_series_consumer_over_one_scan"),
+        take_reported_decline(),
+        "`{query}` reports the reason it declined with"
+    );
+
+    let state = build_dist_query_engine_state();
+    let plan = PromPlanner::stmt_to_plan_with_annotations(
+        table_provider().await,
+        &build_eval_stmt(query),
+        &state,
+        None,
+        true,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("`{query}` is admitted by the distributed planner: {error}"));
+    let analyzed = datafusion_optimizer::analyzer::AnalyzerRule::analyze(
+        &crate::dist_plan::DistPlannerAnalyzer::default(),
+        plan,
+        &datafusion_common::config::ConfigOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        holds_parameterized_window(&analyzed),
+        "`{query}` keeps the per-point fold above the merge scan: {}",
+        analyzed.display_indent()
+    );
+    let mut inputs = Vec::new();
+    merge_scan_remote_inputs(&analyzed, &mut inputs);
+    assert!(
+        !inputs.is_empty(),
+        "`{query}` reads a region: {}",
+        analyzed.display_indent()
+    );
+    for input in inputs {
+        assert!(
+            !holds_parameterized_window(input),
+            "`{query}` must not hand the fold to a region: {}",
+            input.display_indent()
+        );
+    }
+    assert_eq!(
+        None,
+        take_reported_decline(),
+        "`{query}` is admitted without recording a decline: {}",
+        analyzed.display_indent()
     );
 }
 
