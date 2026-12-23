@@ -33,7 +33,7 @@ use datatypes::series::samples::{FieldSpec, SeriesSchema};
 use crate::map::MathOp;
 use crate::native::plan::{
     AggregateStage, AggregateStateSchema, BoundAggregate, BoundInput, BoundVectorOp, Grouping,
-    InstantValue, MapOp, NativeExpr, NativeNode, NativeTree, NativeType, aggregate_state_binding,
+    MapOp, NativeExpr, NativeNode, NativeTree, NativeType, aggregate_state_binding,
 };
 
 pub(crate) struct Split {
@@ -457,12 +457,7 @@ pub(crate) fn admit_prefix_with<'a>(
         _ => false,
     };
     match &node.expr {
-        NativeExpr::Instant { input, op } if raw(input) => {
-            if op.value == InstantValue::Row {
-                on_read(OTLP_AGGREGATION_TEMPORALITY_LABEL);
-            }
-            Ok(())
-        }
+        NativeExpr::Instant { input, .. } if raw(input) => Ok(()),
         NativeExpr::Window { input, op } if raw(input) => {
             if op.window.modifier.is_none()
                 && op

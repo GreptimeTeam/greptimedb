@@ -49,8 +49,7 @@ use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
 };
 use store_api::region_engine::{
-    BoundTag, PartitionRange, PreparedSeriesSource, RawLabelSource, SendableRawSeriesStream,
-    SeriesInfo,
+    PartitionRange, PreparedSeriesSource, RawLabelSource, SendableRawSeriesStream, SeriesInfo,
 };
 use store_api::storage::SequenceRange;
 use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME};
@@ -118,54 +117,35 @@ impl Preparation {
                     raw,
                     metrics,
                     scan_pool,
-                    None,
                 )
             })
             .await?;
-        if !matches!(source.data.labels, RawLabelSource::Explicit)
-            || source.data.projected_tags.is_some()
-        {
+        if !matches!(source.data.labels, RawLabelSource::Explicit) {
             return Err(invalid("cannot change prepared output representation"));
         }
         Ok(source)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn prepare_source(
+    pub(crate) async fn prepare(
         &self,
         context: Arc<StreamContext>,
         ranges: Vec<PartitionRange>,
         labels: RawLabelSource,
         raw: RawScanPreparation,
-        projected_tags: Option<Arc<[BoundTag]>>,
         metrics: PartitionMetrics,
         scan_pool: Arc<dyn MemoryPool>,
-    ) -> std::result::Result<Arc<ColumnarPreparedSource>, BoxedError> {
+    ) -> std::result::Result<Arc<dyn PreparedSeriesSource>, BoxedError> {
         metrics.on_first_poll();
-        let expected_labels = labels.clone();
-        let expected_tags = projected_tags.clone();
+        let expected = labels.clone();
         let source = self
             .acquire(metrics, |metrics| {
-                PreparedData::prepare(
-                    context,
-                    ranges,
-                    labels,
-                    raw,
-                    metrics,
-                    scan_pool,
-                    projected_tags,
-                )
+                PreparedData::prepare(context, ranges, labels, raw, metrics, scan_pool)
             })
             .await
             .map_err(BoxedError::new)?;
-        if !same_labels(&source.data.labels, &expected_labels) {
+        if !same_labels(&source.data.labels, &expected) {
             return Err(BoxedError::new(invalid(
                 "label binding changed after series preparation",
-            )));
-        }
-        if source.data.projected_tags.as_deref() != expected_tags.as_deref() {
-            return Err(BoxedError::new(invalid(
-                "projected label binding changed after series preparation",
             )));
         }
         Ok(source)
@@ -202,7 +182,6 @@ impl Preparation {
 
 pub(super) fn same_labels(left: &RawLabelSource, right: &RawLabelSource) -> bool {
     match (left, right) {
-        (RawLabelSource::Explicit, RawLabelSource::Explicit) => true,
         (
             RawLabelSource::PrimaryKey {
                 metric_name: a,
@@ -337,8 +316,6 @@ pub(crate) struct ColumnarPreparedSource {
 struct PreparedData {
     context: Arc<StreamContext>,
     labels: RawLabelSource,
-    /// When set, every produced chunk carries only these labels and this source is local-only.
-    projected_tags: Option<Arc<[BoundTag]>>,
     raw: Arc<RawScanPreparation>,
     sample_schema: Option<SchemaRef>,
     merge_field_start: usize,
@@ -350,8 +327,6 @@ struct PreparedData {
     scan_pool: Arc<dyn MemoryPool>,
     // Readers retain this reservation with the candidate set.
     reservation: Arc<MemoryReservation>,
-    #[cfg(test)]
-    series_requests: Arc<std::sync::Mutex<Vec<SeriesReadRequest>>>,
 }
 
 pub(crate) struct PreparedSamplesSource {
@@ -371,21 +346,11 @@ impl PreparedData {
         raw: RawScanPreparation,
         metrics: PartitionMetrics,
         scan_pool: Arc<dyn MemoryPool>,
-        projected_tags: Option<Arc<[BoundTag]>>,
     ) -> Result<Self> {
         // Direct preparation can overflow a caller's default stack during catalog discovery,
         // as exercised by the Narthex physical COPY test in debug builds.
         let task = common_runtime::spawn_query(async move {
-            Self::prepare_inner(
-                context,
-                ranges,
-                labels,
-                raw,
-                metrics,
-                scan_pool,
-                projected_tags,
-            )
-            .await
+            Self::prepare_inner(context, ranges, labels, raw, metrics, scan_pool).await
         });
         let _abort = crate::read::stream::AbortOnDrop(task.abort_handle());
         task.await.context(crate::error::JoinSnafu)?
@@ -398,7 +363,6 @@ impl PreparedData {
         raw: RawScanPreparation,
         metrics: PartitionMetrics,
         scan_pool: Arc<dyn MemoryPool>,
-        projected_tags: Option<Arc<[BoundTag]>>,
     ) -> Result<Self> {
         let mut reporter = PreparationMetrics::for_scan(Some(&metrics));
         let preparation_metrics = &mut reporter.data;
@@ -430,13 +394,6 @@ impl PreparedData {
             input.mapper.field_column_start()
         };
         preparation_metrics.columnar_prepare_schema += started.elapsed();
-        let label_tags: Arc<[BoundTag]> = match &projected_tags {
-            Some(tags) => Arc::clone(tags),
-            None => match &labels {
-                RawLabelSource::PrimaryKey { logical_tags, .. } => Arc::clone(logical_tags),
-                RawLabelSource::Explicit => Arc::from([]),
-            },
-        };
         let direct_labels = !batch_output;
         let conjuncts = predicate_conjuncts(input.predicate_group().predicate());
         let partition = narthex_partition_filter(metadata.partition_expr.as_deref(), None)?;
@@ -457,8 +414,8 @@ impl PreparedData {
         if batch_output || sample_schema.is_none() {
             required.extend(output.fields().iter().map(|field| field.name().clone()));
         }
-        if matches!(labels, RawLabelSource::PrimaryKey { .. }) {
-            for tag in label_tags.iter() {
+        if let RawLabelSource::PrimaryKey { logical_tags, .. } = &labels {
+            for tag in logical_tags.iter() {
                 if let Some(column) = metadata.column_by_id(tag.column_id) {
                     required.insert(column.column_schema.name.clone());
                 }
@@ -466,10 +423,6 @@ impl PreparedData {
         }
         let mut retained_rows = 0_usize;
         let mut candidates = candidates::CandidateRuns::default();
-        #[cfg(test)]
-        let series_requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        #[cfg(test)]
-        let recorded_requests = series_requests.clone();
         let prepare_reader = |reader: &dyn FormatReader,
                               index_range: Option<FileTimeRange>,
                               discovered_ids: Option<Arc<[MetricSeriesId]>>|
@@ -552,8 +505,6 @@ impl PreparedData {
                 );
             }
             let elapsed = started.elapsed();
-            #[cfg(test)]
-            recorded_requests.lock().unwrap().push(request.clone());
             Ok((tags, filters, reader.read(request)?, elapsed))
         };
         let mut prefetched = None;
@@ -693,10 +644,10 @@ impl PreparedData {
                     retained_rows += retained.num_rows();
                 }
                 let label_batch = if direct_labels {
-                    if !matches!(labels, RawLabelSource::PrimaryKey { .. }) {
+                    let RawLabelSource::PrimaryKey { logical_tags, .. } = &labels else {
                         return Err(invalid("expected bound labels"));
-                    }
-                    let columns = label_tags
+                    };
+                    let columns = logical_tags
                         .iter()
                         .map(|tag| {
                             let (_, index) = tags
@@ -788,7 +739,6 @@ impl PreparedData {
         Ok(Self {
             context,
             labels,
-            projected_tags,
             raw: Arc::new(raw),
             sample_schema,
             merge_field_start,
@@ -798,8 +748,6 @@ impl PreparedData {
             samples: Arc::new(samples),
             scan_pool,
             reservation: Arc::new(reservation),
-            #[cfg(test)]
-            series_requests,
         })
     }
 }
@@ -1157,12 +1105,28 @@ impl PreparedData {
     }
 }
 
-impl ColumnarPreparedSource {
-    fn read_chunks(
+impl PreparedSeriesSource for ColumnarPreparedSource {
+    fn num_series(&self) -> usize {
+        self.data.candidates.len()
+    }
+    fn label_source(&self) -> &RawLabelSource {
+        &self.data.labels
+    }
+    fn series_info(&self, ordinal: usize) -> std::result::Result<SeriesInfo, BoxedError> {
+        let candidate = self
+            .data
+            .candidates
+            .get(ordinal)
+            .ok_or_else(|| BoxedError::new(invalid("series ordinal out of bounds")))?;
+        Ok(SeriesInfo {
+            identity: SeriesIdentity::Metric(candidate.key),
+            metric: candidate.metric.clone(),
+        })
+    }
+    fn read_series(
         &self,
         range: Range<usize>,
-    ) -> std::result::Result<BoxStream<'static, Result<RawSeriesChunk, BoxedError>>, BoxedError>
-    {
+    ) -> std::result::Result<SendableRawSeriesStream, BoxedError> {
         let direct = self.data.direct_raw_output();
         let mut output = self
             .data
@@ -1220,76 +1184,19 @@ impl ColumnarPreparedSource {
                 yield attach(last)?;
             }
         };
-        Ok(measure_output(
-            std::future::ready(Ok(Box::pin(chunks))),
-            self.metrics.clone(),
-            |chunk| chunk.time.len(),
-        ))
-    }
-
-    fn read_full_chunks(
-        &self,
-        range: Range<usize>,
-    ) -> std::result::Result<BoxStream<'static, Result<RawSeriesChunk, BoxedError>>, BoxedError>
-    {
-        if self.data.projected_tags.is_some() {
-            return Err(BoxedError::new(invalid(
-                "local projected scan cannot be read as complete raw series",
-            )));
-        }
-        self.read_chunks(range)
-    }
-
-    fn read_projected_chunks(
-        &self,
-        range: Range<usize>,
-    ) -> std::result::Result<BoxStream<'static, Result<RawSeriesChunk, BoxedError>>, BoxedError>
-    {
-        if self.data.projected_tags.is_none() {
-            return Err(BoxedError::new(invalid(
-                "scan is not a local projected series source",
-            )));
-        }
-        self.read_chunks(range)
-    }
-}
-
-impl PreparedSeriesSource for ColumnarPreparedSource {
-    fn num_series(&self) -> usize {
-        self.data.candidates.len()
-    }
-    fn label_source(&self) -> &RawLabelSource {
-        &self.data.labels
-    }
-    fn series_info(&self, ordinal: usize) -> std::result::Result<SeriesInfo, BoxedError> {
-        if self.data.projected_tags.is_some() {
-            return Err(BoxedError::new(invalid(
-                "local projected scan has no complete series labels",
-            )));
-        }
-        let candidate = self
-            .data
-            .candidates
-            .get(ordinal)
-            .ok_or_else(|| BoxedError::new(invalid("series ordinal out of bounds")))?;
-        Ok(SeriesInfo {
-            identity: SeriesIdentity::Metric(candidate.key),
-            metric: candidate.metric.clone(),
-        })
-    }
-    fn read_series(
-        &self,
-        range: Range<usize>,
-    ) -> std::result::Result<SendableRawSeriesStream, BoxedError> {
-        let chunks = self.read_full_chunks(range)?;
         Ok(raw::from_stream(
             self.data.raw.schema.clone(),
             self.data.labels.clone(),
             SeriesOrdering::KeyThenTime,
-            chunks,
+            measure_output(
+                std::future::ready(Ok(Box::pin(chunks))),
+                self.metrics.clone(),
+                |chunk| chunk.time.len(),
+            ),
         ))
     }
 }
+
 /// Omits tags only when every predicate is enforced either on the series index
 /// or on sample columns. Conjunctions can be separated; mixed disjunctions
 /// retain the ordinary flat adapter.
@@ -1902,38 +1809,6 @@ where
     })
 }
 
-pub(crate) fn partition_range(len: usize, partition: usize, partitions: usize) -> Range<usize> {
-    let partitions = partitions.max(1) as u128;
-    let start = (len as u128 * partition as u128 / partitions) as usize;
-    let end = (len as u128 * (partition as u128 + 1) / partitions) as usize;
-    start..end
-}
-
-pub(crate) fn partition_chunks(
-    future: futures::future::BoxFuture<
-        'static,
-        std::result::Result<Option<Arc<ColumnarPreparedSource>>, BoxedError>,
-    >,
-    partition: usize,
-    partitions: usize,
-    projected: bool,
-) -> BoxStream<'static, std::result::Result<RawSeriesChunk, BoxedError>> {
-    Box::pin(async_stream::try_stream! {
-        let source = future.await?.ok_or_else(|| {
-            BoxedError::new(invalid("columnar prepared capability disappeared"))
-        })?;
-        let range = partition_range(source.num_series(), partition, partitions);
-        let mut chunks = if projected {
-            source.read_projected_chunks(range)?
-        } else {
-            source.read_full_chunks(range)?
-        };
-        while let Some(chunk) = chunks.try_next().await? {
-            yield chunk;
-        }
-    })
-}
-
 /// Shares narthex discovery across partitions and assigns disjoint exact-series ranges.
 pub(crate) fn scan_batches(
     preparation: Arc<Preparation>,
@@ -1949,8 +1824,10 @@ pub(crate) fn scan_batches(
         let source = preparation
             .prepare_batches(context, ranges, metrics, scan_pool)
             .await?;
-        let range = partition_range(source.num_series(), partition, partitions);
-        source.read_batches(range)
+        let n = source.num_series() as u128;
+        let start = (n * partition as u128 / partitions as u128) as usize;
+        let end = (n * (partition + 1) as u128 / partitions as u128) as usize;
+        source.read_batches(start..end)
     };
     measure_output(open, partition_metrics, RecordBatch::num_rows)
         .map_ok(ScanBatch::RecordBatch)

@@ -42,8 +42,8 @@ use datatypes::vectors::{Int32Vector, TimestampMillisecondVector, VectorRef};
 use futures::{Stream, StreamExt, TryStreamExt};
 use store_api::metadata::{ColumnMetadata, RegionMetadataBuilder};
 use store_api::region_engine::{
-    BoundTag, LocalProjectedSeriesStream, PrepareRequest, QueryScanContext, RawLabelSource,
-    RawSeriesStream, RegionScanner, ScannerProperties,
+    BoundTag, PrepareRequest, QueryScanContext, RawLabelSource, RawSeriesStream, RegionScanner,
+    ScannerProperties,
 };
 use store_api::storage::{RegionId, ScanRequest};
 
@@ -69,9 +69,6 @@ struct State {
     planned_ordering: Option<SeriesOrdering>,
     stream_ordering: Option<SeriesOrdering>,
     identity_encoding: SeriesIdentityEncoding,
-    chunks: Option<Vec<RawSeriesChunk>>,
-    projected_preflights: usize,
-    projected_calls: usize,
 }
 
 fn raw_error(reason: &str) -> BoxedError {
@@ -95,7 +92,6 @@ struct RawStream {
     error_after_poll: Option<usize>,
     pending_at_poll: Option<usize>,
     ordering: SeriesOrdering,
-    identity_encoding: SeriesIdentityEncoding,
 }
 
 impl Drop for RawStream {
@@ -128,9 +124,6 @@ impl Stream for RawStream {
 }
 
 impl RawSeriesStream for RawStream {
-    fn identity_encoding(&self) -> SeriesIdentityEncoding {
-        self.identity_encoding
-    }
     fn schema(&self) -> &Arc<SeriesSchema> {
         &self.schema
     }
@@ -210,23 +203,11 @@ impl RegionScanner for TestScanner {
             .clone()
             .unwrap_or_else(|| self.raw_schema.clone()))
     }
-    fn raw_series_projected_schema(
-        &self,
-        _source: &RawLabelSource,
-        _projected_tags: &[BoundTag],
-    ) -> Result<Option<Arc<SeriesSchema>>, BoxedError> {
-        let mut state = self.state.lock().unwrap();
-        state.projected_preflights += 1;
-        Ok(state
-            .raw_schema
-            .clone()
-            .unwrap_or_else(|| self.raw_schema.clone()))
+    fn raw_series_has_explicit_labels(&self, _source: &RawLabelSource) -> Result<bool, BoxedError> {
+        Ok(self.state.lock().unwrap().explicit_labels)
     }
     fn raw_series_identity_encoding(&self) -> SeriesIdentityEncoding {
         self.state.lock().unwrap().identity_encoding
-    }
-    fn raw_series_has_explicit_labels(&self, _source: &RawLabelSource) -> Result<bool, BoxedError> {
-        Ok(self.state.lock().unwrap().explicit_labels)
     }
     fn scan_series_partition(
         &self,
@@ -260,61 +241,12 @@ impl RegionScanner for TestScanner {
                 common_query::series_frame::label_decode_spec(&source)
             },
             source,
-            chunks: state.chunks.clone().unwrap_or_else(|| self.chunks.clone()),
+            chunks: self.chunks.clone(),
             state: self.state.clone(),
             fail_first_poll: state.fail_first_poll,
             error_after_poll: state.error_after_poll,
             pending_at_poll: state.pending_at_poll,
-            identity_encoding: state.identity_encoding,
         })))
-    }
-    fn scan_projected_series_partition(
-        &self,
-        _ctx: &QueryScanContext,
-        _metrics: &ExecutionPlanMetricsSet,
-        _partition: usize,
-        source: &RawLabelSource,
-        projected_tags: &[BoundTag],
-    ) -> Result<Option<LocalProjectedSeriesStream>, BoxedError> {
-        let mut state = self.state.lock().unwrap();
-        state.projected_calls += 1;
-        if state.raw_none {
-            return Ok(None);
-        }
-        let ordering = state.stream_ordering.unwrap_or(SeriesOrdering::KeyThenTime);
-        let source = state
-            .stream_source
-            .clone()
-            .unwrap_or_else(|| source.clone());
-        let label_decode_spec = if state.explicit_labels {
-            None
-        } else {
-            common_query::series_frame::label_decode_spec(&source)
-        };
-        let schema = state
-            .stream_schema
-            .clone()
-            .unwrap_or_else(|| self.raw_schema.clone().unwrap());
-        let raw = RawStream {
-            ordering,
-            schema: schema.clone(),
-            label_decode_spec,
-            source,
-            chunks: state.chunks.clone().unwrap_or_else(|| self.chunks.clone()),
-            state: self.state.clone(),
-            fail_first_poll: state.fail_first_poll,
-            error_after_poll: state.error_after_poll,
-            pending_at_poll: state.pending_at_poll,
-            identity_encoding: state.identity_encoding,
-        };
-        let inner: futures::stream::BoxStream<'static, Result<RawSeriesChunk, BoxedError>> =
-            Box::pin(raw);
-        Ok(Some(LocalProjectedSeriesStream::new(
-            schema,
-            ordering,
-            projected_tags.to_vec().into(),
-            inner,
-        )))
     }
     fn has_predicate_without_region(&self) -> bool {
         false
@@ -386,7 +318,23 @@ fn fixture(
     )
 }
 
-fn named_fixture(
+fn named_fixture() -> (
+    Arc<RegionScanExec>,
+    Arc<Mutex<State>>,
+    store_api::metadata::RegionMetadataRef,
+) {
+    named_fixture_with_tag_count(false)
+}
+
+fn named_fixture_with_two_tags() -> (
+    Arc<RegionScanExec>,
+    Arc<Mutex<State>>,
+    store_api::metadata::RegionMetadataRef,
+) {
+    named_fixture_with_tag_count(true)
+}
+
+fn named_fixture_with_tag_count(
     two_tags: bool,
 ) -> (
     Arc<RegionScanExec>,
@@ -462,12 +410,24 @@ fn named_fixture(
         });
     builder.primary_key(if two_tags { vec![7, 8] } else { vec![7] });
     let metadata = Arc::new(builder.build().unwrap());
+    let raw_schema = Arc::new(SeriesSchema {
+        fields: vec![
+            FieldSpec {
+                name: Arc::from("aux"),
+            },
+            FieldSpec {
+                name: Arc::from("value"),
+            },
+        ]
+        .into(),
+        eval_grid: None,
+    });
     let state = Arc::new(Mutex::new(State::default()));
     let scanner = TestScanner {
         properties: ScannerProperties::default(),
         metadata: metadata.clone(),
         batches,
-        raw_schema: Some(named_series_schema()),
+        raw_schema: Some(raw_schema),
         chunks: vec![],
         state: state.clone(),
     };
@@ -476,20 +436,6 @@ fn named_fixture(
         state,
         metadata,
     )
-}
-
-fn named_bound_tags() -> Arc<[BoundTag]> {
-    vec![
-        BoundTag {
-            column_id: 7,
-            name: Arc::from("host"),
-        },
-        BoundTag {
-            column_id: 8,
-            name: Arc::from("rack"),
-        },
-    ]
-    .into()
 }
 
 fn series_schema() -> Arc<SeriesSchema> {
@@ -522,8 +468,27 @@ fn context() -> Arc<TaskContext> {
 }
 
 #[test]
+fn partial_label_projection_support_requires_prepared_untracked_logical_metric_scan() {
+    let (scan, state, _) = named_fixture();
+    assert!(!scan.supports_partial_label_projection());
+    let mut scan = scan
+        .with_new_partitions(vec![vec![]], 1)
+        .expect("the fixture scanner prepares");
+    assert!(!scan.supports_partial_label_projection());
+
+    scan.scanner.lock().unwrap().set_logical_region(true);
+    assert!(!scan.supports_partial_label_projection());
+
+    state.lock().unwrap().identity_encoding = SeriesIdentityEncoding::MetricId;
+    assert!(scan.supports_partial_label_projection());
+
+    scan.query_memory_tracker = Some(QueryMemoryTracker::builder(1024 * 1024).build());
+    assert!(!scan.supports_partial_label_projection());
+}
+
+#[test]
 fn named_series_scan_uses_actual_metadata_and_requested_field_order() {
-    let (scan, state, metadata) = named_fixture(false);
+    let (scan, state, metadata) = named_fixture();
     let scan = Arc::new(scan.with_new_partitions(vec![vec![]], 1).unwrap());
     let native = scan
         .try_to_named_series_scan(
@@ -563,7 +528,7 @@ fn named_series_scan_uses_actual_metadata_and_requested_field_order() {
 
 #[test]
 fn named_series_scan_declines_invalid_names_before_raw_preflight() {
-    let (scan, state, _) = named_fixture(false);
+    let (scan, state, _) = named_fixture();
     let scan = Arc::new(scan.with_new_partitions(vec![vec![]], 1).unwrap());
     for (tags, fields) in [
         (vec!["missing"], vec!["value"]),
@@ -595,7 +560,7 @@ fn named_series_scan_declines_invalid_names_before_raw_preflight() {
 
 #[tokio::test]
 async fn named_series_scan_raw_capability_declines_and_legacy_scan_is_unchanged() {
-    let (scan, state, _) = named_fixture(false);
+    let (scan, state, _) = named_fixture();
     state.lock().unwrap().raw_schema = Some(None);
     let scan = Arc::new(scan.with_new_partitions(vec![vec![]], 1).unwrap());
     assert!(
@@ -1028,9 +993,19 @@ async fn malformed_returned_stream_binding_fails_before_poll_even_when_empty() {
 
 #[tokio::test]
 async fn primary_key_binding_mismatch_is_rejected_before_poll() {
-    let logical_tags = named_bound_tags();
+    let logical_tags: Arc<[BoundTag]> = vec![
+        BoundTag {
+            column_id: 7,
+            name: Arc::from("host"),
+        },
+        BoundTag {
+            column_id: 8,
+            name: Arc::from("rack"),
+        },
+    ]
+    .into();
     for case in 0..6 {
-        let (scan, state, metadata) = named_fixture(true);
+        let (scan, state, metadata) = named_fixture_with_two_tags();
         let bound = RawLabelSource::PrimaryKey {
             metric_name: Arc::from("cpu"),
             physical_metadata: metadata.clone(),
@@ -1067,11 +1042,20 @@ async fn primary_key_binding_mismatch_is_rejected_before_poll() {
 
 #[tokio::test]
 async fn unchanged_primary_key_binding_accepts_empty_stream() {
-    let (scan, state, metadata) = named_fixture(true);
+    let (scan, state, metadata) = named_fixture_with_two_tags();
     let source = RawLabelSource::PrimaryKey {
         metric_name: Arc::from("cpu"),
         physical_metadata: metadata,
-        logical_tags: named_bound_tags(),
+        logical_tags: Arc::from([
+            BoundTag {
+                column_id: 7,
+                name: Arc::from("host"),
+            },
+            BoundTag {
+                column_id: 8,
+                name: Arc::from("rack"),
+            },
+        ]),
     };
     let plan = scan.try_to_series_scan(source).unwrap().unwrap();
     assert!(
@@ -1473,282 +1457,4 @@ async fn bound_source_can_declare_explicit_labels_and_detect_representation_chan
     state.lock().unwrap().explicit_labels = false;
     assert!(plan.execute(0, context()).is_err());
     assert_eq!(state.lock().unwrap().raw_calls, 1);
-}
-
-fn named_raw_chunk(schema: &SeriesSchema, labels: Vec<datatypes::series::Label>) -> RawSeriesChunk {
-    RawSeriesChunk::try_new(
-        schema,
-        datatypes::series::raw::SeriesIdentity::Metric(datatypes::series::raw::MetricSeriesId {
-            table_id: 1,
-            tsid: 7,
-        }),
-        Some(
-            datatypes::series::SeriesLabels::try_new(Some(Arc::from("cpu_usage")), labels).unwrap(),
-        ),
-        RawTimestamps::try_new(vec![10, 20].into()).unwrap(),
-        SeriesFields::try_from_vec(vec![
-            Samples::from_float(Float64Array::from(vec![Some(2.0), None])),
-            Samples::from_float(Float64Array::from(vec![Some(1.0), None])),
-        ])
-        .unwrap(),
-        true,
-    )
-    .unwrap()
-}
-
-fn named_series_schema() -> Arc<SeriesSchema> {
-    Arc::new(SeriesSchema {
-        fields: vec![
-            FieldSpec {
-                name: Arc::from("aux"),
-            },
-            FieldSpec {
-                name: Arc::from("value"),
-            },
-        ]
-        .into(),
-        eval_grid: None,
-    })
-}
-
-fn logical_named_scan(
-    chunks: Vec<RawSeriesChunk>,
-    explicit_labels: bool,
-) -> (Arc<RegionScanExec>, Arc<Mutex<State>>) {
-    let (scan, state, _) = named_fixture(true);
-    {
-        let mut state = state.lock().unwrap();
-        state.identity_encoding = SeriesIdentityEncoding::MetricId;
-        state.explicit_labels = explicit_labels;
-        state.chunks = Some(chunks);
-    }
-    let scan = Arc::new(scan.with_new_partitions(vec![vec![]], 1).unwrap());
-    scan.scanner.lock().unwrap().set_logical_region(true);
-    (scan, state)
-}
-
-fn project_named_scan(mut scan: Arc<RegionScanExec>, columns: &[&str]) -> Arc<RegionScanExec> {
-    let schema = scan.arrow_schema.clone();
-    let indices = columns
-        .iter()
-        .map(|name| schema.index_of(name).expect("the fixture column exists"))
-        .collect::<Vec<_>>();
-    Arc::get_mut(&mut scan)
-        .expect("the fixture scan is unique")
-        .arrow_schema = Arc::new(schema.project(&indices).expect("the projection is valid"));
-    scan
-}
-
-fn projected_named_scan(chunks: Vec<RawSeriesChunk>) -> (Arc<SeriesScanExec>, Arc<Mutex<State>>) {
-    let (scan, state) = logical_named_scan(chunks, false);
-    let scan = project_named_scan(scan, &["host", "aux", "value", "ts"]);
-    let plan = scan
-        .try_to_named_local_projected_series_scan(
-            "cpu",
-            &["host".to_string(), "rack".to_string()],
-            &["aux".to_string(), "value".to_string()],
-        )
-        .unwrap()
-        .unwrap();
-    (plan, state)
-}
-
-#[tokio::test]
-async fn local_projected_scan_validates_chunks_and_records_metrics() {
-    let chunk = named_raw_chunk(
-        &named_series_schema(),
-        vec![datatypes::series::Label {
-            name: Arc::from("host"),
-            value: Arc::from("node"),
-        }],
-    );
-    let (plan, state) = projected_named_scan(vec![chunk]);
-    let projected = plan.projected_tags().unwrap();
-    assert_eq!(projected.len(), 1);
-    assert_eq!(projected[0].column_id, 7);
-    assert_eq!(projected[0].name.as_ref(), "host");
-
-    let mut stream = plan
-        .execute_local_projected_series(0, &context())
-        .unwrap()
-        .unwrap();
-    let chunk = stream.next().await.unwrap().unwrap();
-    assert_eq!(chunk.time.len(), 2);
-    assert_eq!(chunk.metric.as_ref().unwrap().name(), Some("cpu_usage"));
-    assert_eq!(chunk.metric.as_ref().unwrap().tags().len(), 1);
-    assert!(stream.next().await.is_none());
-
-    let metrics = plan.metrics().unwrap();
-    assert_eq!(metrics.output_rows(), Some(2));
-    let output_bytes = metrics
-        .iter()
-        .find_map(|metric| match metric.value() {
-            MetricValue::OutputBytes(count) => Some(count.value()),
-            _ => None,
-        })
-        .unwrap();
-    assert!(output_bytes > 0);
-    assert_eq!(state.lock().unwrap().projected_calls, 1);
-}
-
-#[tokio::test]
-async fn local_projected_scan_rejects_missing_projected_label() {
-    let mut unlabeled = named_raw_chunk(&named_series_schema(), vec![]);
-    unlabeled.metric = None;
-    let (plan, _) = projected_named_scan(vec![unlabeled]);
-    let mut stream = plan
-        .execute_local_projected_series(0, &context())
-        .unwrap()
-        .unwrap();
-    let error = stream.next().await.unwrap().unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("projected chunk is missing its partial labels"),
-        "{error}"
-    );
-    assert!(stream.next().await.is_none());
-}
-
-#[test]
-fn local_projected_scan_uses_actual_projection_in_binding_order() {
-    let (scan, state) = logical_named_scan(vec![], false);
-    let scan = project_named_scan(scan, &["rack", "host", "aux", "value", "ts"]);
-    let tags = vec!["host".to_string(), "rack".to_string()];
-    let fields = vec!["aux".to_string(), "value".to_string()];
-    let plan = scan
-        .try_to_named_local_projected_series_scan("cpu", &tags, &fields)
-        .unwrap()
-        .unwrap();
-    let projected = plan.projected_tags().unwrap();
-    assert_eq!(
-        projected
-            .iter()
-            .map(|tag| (tag.column_id, tag.name.as_ref()))
-            .collect::<Vec<_>>(),
-        [(7, "host"), (8, "rack")]
-    );
-    assert_eq!(state.lock().unwrap().projected_preflights, 1);
-
-    let (scan, _) = logical_named_scan(vec![], false);
-    let scan = project_named_scan(scan, &["rack", "aux", "value", "ts"]);
-    let plan = scan
-        .try_to_named_local_projected_series_scan("cpu", &tags, &fields)
-        .unwrap()
-        .unwrap();
-    let projected = plan.projected_tags().unwrap();
-    assert_eq!(projected.len(), 1);
-    assert_eq!(
-        (projected[0].column_id, projected[0].name.as_ref()),
-        (8, "rack")
-    );
-}
-
-#[test]
-fn local_projected_scan_preserves_empty_projection_distinct_from_complete_scan() {
-    let (scan, _) = logical_named_scan(vec![], false);
-    let scan = project_named_scan(scan, &["aux", "value", "ts"]);
-    let tags = vec!["host".to_string(), "rack".to_string()];
-    let fields = vec!["aux".to_string(), "value".to_string()];
-    let projected = scan
-        .clone()
-        .try_to_named_local_projected_series_scan("cpu", &tags, &fields)
-        .unwrap()
-        .unwrap();
-    assert!(
-        projected
-            .projected_tags()
-            .expect("the local projection is configured")
-            .is_empty()
-    );
-    let complete = scan
-        .try_to_named_series_scan("cpu", &tags, &fields)
-        .unwrap()
-        .unwrap();
-    assert!(complete.projected_tags().is_none());
-}
-
-#[test]
-fn local_projected_scan_refuses_a_projection_missing_a_requested_field() {
-    let (scan, state) = logical_named_scan(vec![], false);
-    let scan = project_named_scan(scan, &["host", "aux", "ts"]);
-    assert!(
-        scan.clone()
-            .try_to_named_local_projected_series_scan(
-                "cpu",
-                &["host".to_string()],
-                &["aux".to_string(), "value".to_string()],
-            )
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        scan.try_to_named_series_scan(
-            "cpu",
-            &["host".to_string()],
-            &["aux".to_string(), "value".to_string()],
-        )
-        .unwrap()
-        .is_none()
-    );
-    assert_eq!(state.lock().unwrap().projected_preflights, 0);
-}
-
-#[tokio::test]
-async fn tracked_scan_refuses_local_projection_and_keeps_full_tracked_frames() {
-    let chunk = named_raw_chunk(
-        &named_series_schema(),
-        vec![
-            datatypes::series::Label {
-                name: Arc::from("host"),
-                value: Arc::from("node"),
-            },
-            datatypes::series::Label {
-                name: Arc::from("rack"),
-                value: Arc::from("r1"),
-            },
-        ],
-    );
-    let (mut scan, state) = logical_named_scan(vec![chunk], true);
-    let tracker = QueryMemoryTracker::builder(1024 * 1024).build();
-    let tracker_for_assertion = tracker.clone();
-    Arc::get_mut(&mut scan).unwrap().query_memory_tracker = Some(tracker);
-
-    let tags = vec!["host".to_string(), "rack".to_string()];
-    let fields = vec!["aux".to_string(), "value".to_string()];
-    let projected = scan
-        .clone()
-        .try_to_named_local_projected_series_scan("cpu", &tags, &fields)
-        .unwrap();
-    assert!(projected.is_none());
-    {
-        let state = state.lock().unwrap();
-        assert_eq!(state.projected_preflights, 0);
-        assert_eq!(state.projected_calls, 0);
-        assert_eq!(state.preflights, 0);
-    }
-
-    let plan = scan
-        .try_to_named_series_scan("cpu", &tags, &fields)
-        .unwrap()
-        .unwrap();
-    assert!(plan.projected_tags().is_none());
-    let RawLabelSource::PrimaryKey { logical_tags, .. } = plan.scan_binding() else {
-        panic!("expected complete primary-key binding");
-    };
-    assert_eq!(
-        logical_tags
-            .iter()
-            .map(|tag| tag.name.as_ref())
-            .collect::<Vec<_>>(),
-        ["host", "rack"]
-    );
-
-    let mut stream = plan.execute(0, context()).unwrap();
-    let frame = stream.next().await.unwrap().unwrap();
-    assert_eq!(frame.schema(), plan.schema());
-    assert!(tracker_for_assertion.current() > 0);
-    drop(stream);
-    assert_eq!(tracker_for_assertion.current(), 0);
-    assert_eq!(state.lock().unwrap().projected_calls, 0);
 }

@@ -576,8 +576,6 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
     let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let data = PreparedData {
-        projected_tags: source.projected_tags.clone(),
-        series_requests: source.series_requests.clone(),
         samples: Arc::new(
             source
                 .samples
@@ -3035,12 +3033,19 @@ fn bound_tag(metadata: &store_api::metadata::RegionMetadata, name: &str) -> Boun
     }
 }
 
-fn projection_labels(metadata: store_api::metadata::RegionMetadataRef) -> RawLabelSource {
-    let tags = ["tag_0", "tag_1", "tag_2"].map(|name| bound_tag(&metadata, name));
+fn narrowed_labels(
+    metadata: store_api::metadata::RegionMetadataRef,
+    names: &[&str],
+) -> RawLabelSource {
+    let logical_tags = names
+        .iter()
+        .map(|name| bound_tag(&metadata, name))
+        .collect::<Vec<_>>()
+        .into();
     RawLabelSource::PrimaryKey {
         metric_name: Arc::from("fixture"),
         physical_metadata: metadata,
-        logical_tags: tags.to_vec().into(),
+        logical_tags,
     }
 }
 
@@ -3076,12 +3081,14 @@ async fn projection_fixture() -> (TestEnv, MitoEngine, MitoRegionRef) {
         .unwrap();
     let region = engine.get_region(id).unwrap();
     let metadata = region.metadata();
-    for (tsid, tags, timestamp) in [
-        (1u64, ["x", "y", "z"], 1000i64),
-        (2, ["x", "w", "z"], 2000),
-        (3, ["x", "absent", "z"], 3000),
+    for (table_id, tsid, tags, timestamp) in [
+        (10u32, 1u64, ["x", "y", "z"], 1000i64),
+        (10, 2, ["x", "w", "z"], 2000),
+        (10, 3, ["x", "absent", "z"], 3000),
+        (10, 4, ["x", "w", "other"], 3500),
+        (11, 1, ["x", "w", "z"], 4000),
     ] {
-        let key = new_sparse_primary_key(&tags, &metadata, 10, tsid);
+        let key = new_sparse_primary_key(&tags, &metadata, table_id, tsid);
         engine
             .handle_request(
                 region.region_id,
@@ -3102,7 +3109,7 @@ fn projection_scan_input(
     let version = region.version();
     let mapper = FlatProjectionMapper::new(
         &version.metadata,
-        0..version.metadata.column_metadatas.len(),
+        (0..version.metadata.column_metadatas.len()).collect(),
     )
     .unwrap();
     ScanInput::builder(region.access_layer.clone(), mapper)
@@ -3122,98 +3129,63 @@ fn projection_scan_input(
         .build()
 }
 
+fn metric_id(chunk: &RawSeriesChunk) -> (u32, u64) {
+    match &chunk.identity {
+        SeriesIdentity::Metric(id) => (id.table_id, id.tsid),
+        other => panic!("expected metric identity, got {other:?}"),
+    }
+}
+
 #[tokio::test]
-async fn projected_scan_series_read_request_projection_keeps_matcher_and_partition_dependencies() {
+async fn narrow_primary_key_binding_keeps_filter_and_partition_dependencies() {
     use datafusion_expr::Expr;
 
     let (_env, engine, region) = projection_fixture().await;
-    let metadata = region.metadata();
     let matcher = Expr::Not(Box::new(col("tag_1").eq(lit("absent"))));
-    let cases: [(Vec<BoundTag>, Vec<&str>); 2] = [
-        (
-            Vec::new(),
-            vec![
-                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
-                DATA_SCHEMA_TSID_COLUMN_NAME,
-                "tag_1",
-                "tag_2",
-            ],
-        ),
-        (
-            vec![bound_tag(&metadata, "tag_0")],
-            vec![
-                DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
-                DATA_SCHEMA_TSID_COLUMN_NAME,
-                "tag_0",
-                "tag_1",
-                "tag_2",
-            ],
-        ),
-    ];
-    for (projected, expected) in cases {
-        let mut scan = SeriesScan::new(projection_scan_input(&region, vec![matcher.clone()]));
-        scan.set_logical_region(true);
-        let binding = projection_labels(scan.metadata());
-        let projected: Arc<[BoundTag]> = projected.into();
-        let ctx = QueryScanContext::default();
-        let metrics = ExecutionPlanMetricsSet::new();
-        let stream = scan
-            .scan_projected_series_partition(&ctx, &metrics, 0, &binding, &projected)
-            .unwrap()
-            .unwrap();
-        let chunks = stream.try_collect::<Vec<_>>().await.unwrap();
-        assert_eq!(
-            2,
-            chunks.len(),
-            "distinct series stay separate after label pruning"
-        );
-        let mut expected_tags = projected
-            .iter()
-            .map(|tag| tag.name.to_string())
-            .collect::<Vec<_>>();
-        expected_tags.sort_unstable();
-        for chunk in &chunks {
-            let labels = chunk
-                .metric
-                .as_ref()
-                .expect("projected chunks carry partial labels");
-            let mut emitted = labels
-                .tags()
-                .iter()
-                .map(|label| label.name.to_string())
-                .collect::<Vec<_>>();
-            emitted.sort_unstable();
-            assert_eq!(
-                emitted, expected_tags,
-                "emitted partial labels must be exactly the projected tags"
-            );
-        }
-        let mut tsids = chunks
-            .iter()
-            .map(|chunk| match &chunk.identity {
-                SeriesIdentity::Metric(id) => id.tsid,
-                other => panic!("expected metric identity, got {other:?}"),
-            })
-            .collect::<Vec<_>>();
-        tsids.sort_unstable();
-        assert_eq!(tsids, [1, 2]);
-        let source = scan.prepared.source.get().unwrap().as_ref().unwrap();
-        let requests = source.series_requests.lock().unwrap();
-        assert!(!requests.is_empty());
-        for request in requests.iter() {
-            let mut projection = request.projection.clone();
-            projection.sort_unstable();
-            assert_eq!(
-                expected,
-                projection.iter().map(String::as_str).collect::<Vec<_>>()
-            );
-        }
+    let mut scan = SeriesScan::new(projection_scan_input(&region, vec![matcher]));
+    scan.set_logical_region(true);
+    let binding = narrowed_labels(scan.metadata(), &["tag_0"]);
+    let ctx = QueryScanContext::default();
+    let metrics = ExecutionPlanMetricsSet::new();
+    let stream = scan
+        .scan_series_partition(&ctx, &metrics, 0, &binding)
+        .unwrap()
+        .unwrap();
+    let chunks = stream.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(
+        3,
+        chunks.len(),
+        "filtered series must stay distinct even when their projected labels agree"
+    );
+    for chunk in &chunks {
+        assert_eq!(1, chunk.time.len());
+        let labels = chunk
+            .metric
+            .as_ref()
+            .expect("bound raw series carry labels");
+        assert_eq!(labels.name(), Some("fixture"));
+        assert_eq!(labels.tags().len(), 1);
+        assert_eq!(labels.get("tag_0"), Some("x"));
+        assert_eq!(labels.get("tag_1"), None);
+        assert_eq!(labels.get("tag_2"), None);
     }
+    let mut identities = chunks
+        .iter()
+        .map(|chunk| {
+            let (table_id, tsid) = metric_id(chunk);
+            (table_id, tsid, chunk.time.timestamp(0).unwrap())
+        })
+        .collect::<Vec<_>>();
+    identities.sort_unstable();
+    assert_eq!(
+        identities,
+        [(10u32, 1u64, 1000i64), (10, 2, 2000), (11, 1, 4000)]
+    );
     engine.stop().await.unwrap();
 }
 
 #[tokio::test]
-async fn preparation_rejects_incompatible_projection_and_binding_reuse() {
+async fn preparation_reuses_matching_binding_and_rejects_changed_bindings() {
     use datafusion_expr::Expr;
 
     let (_env, engine, region) = projection_fixture().await;
@@ -3221,7 +3193,7 @@ async fn preparation_rejects_incompatible_projection_and_binding_reuse() {
     let matcher = Expr::Not(Box::new(col("tag_1").eq(lit("absent"))));
     let mut scan = SeriesScan::new(projection_scan_input(&region, vec![matcher]));
     scan.set_logical_region(true);
-    let binding = projection_labels(scan.metadata());
+    let binding = narrowed_labels(scan.metadata(), &["tag_0", "tag_1"]);
     let raw = scan.prepare_raw_scan(&binding).unwrap().unwrap();
     let context = scan.stream_ctx.clone();
     let ranges = scan
@@ -3241,10 +3213,7 @@ async fn preparation_rejects_incompatible_projection_and_binding_reuse() {
         &metrics_set,
     );
     let pool = QueryScanContext::default().memory_pool.clone();
-    let projected: Arc<[BoundTag]> = vec![bound_tag(&metadata, "tag_0")].into();
-    let prepare = |preparation: &Arc<Preparation>,
-                   labels: RawLabelSource,
-                   projected: Option<Arc<[BoundTag]>>| {
+    let prepare = |preparation: &Arc<Preparation>, labels: RawLabelSource| {
         let preparation = Arc::clone(preparation);
         let context = context.clone();
         let ranges = ranges.clone();
@@ -3253,41 +3222,76 @@ async fn preparation_rejects_incompatible_projection_and_binding_reuse() {
         let pool = pool.clone();
         async move {
             preparation
-                .prepare_source(context, ranges, labels, raw, projected, metrics, pool)
+                .prepare(context, ranges, labels, raw, metrics, pool)
                 .await
         }
     };
+
     let preparation = Arc::new(Preparation::default());
-    let source = prepare(&preparation, binding.clone(), Some(projected.clone()))
-        .await
-        .unwrap();
-    let reused = prepare(&preparation, binding.clone(), Some(projected.clone()))
-        .await
-        .unwrap();
-    assert!(Arc::ptr_eq(&source.data, &reused.data));
+    let first = prepare(&preparation, binding.clone()).await.unwrap();
+    assert!(first.num_series() > 0);
+    let cached = Arc::clone(preparation.source.get().unwrap().as_ref().unwrap());
+    let reused = prepare(&preparation, binding.clone()).await.unwrap();
+    assert!(Arc::ptr_eq(
+        &cached,
+        preparation.source.get().unwrap().as_ref().unwrap()
+    ));
+    assert_eq!(first.num_series(), reused.num_series());
 
-    let other: Arc<[BoundTag]> = Vec::new().into();
-    let error = match prepare(&preparation, binding.clone(), Some(other)).await {
-        Ok(_) => panic!("a different projection must not reuse the prepared source"),
-        Err(error) => format!("{error:?}"),
-    };
-    assert!(error.contains("projected label binding changed"), "{error}");
-
-    let error = match prepare(&preparation, binding.clone(), None).await {
-        Ok(_) => panic!("a full binding must not reuse a projected source"),
-        Err(error) => format!("{error:?}"),
-    };
-    assert!(error.contains("projected label binding changed"), "{error}");
-
-    let mut changed = binding.clone();
-    if let RawLabelSource::PrimaryKey { metric_name, .. } = &mut changed {
+    let mut changed_metric = binding.clone();
+    if let RawLabelSource::PrimaryKey { metric_name, .. } = &mut changed_metric {
         *metric_name = Arc::from("other");
     }
-    let error = match prepare(&preparation, changed, Some(projected.clone())).await {
-        Ok(_) => panic!("a different binding must not reuse the prepared source"),
-        Err(error) => format!("{error:?}"),
+    let error = match prepare(&preparation, changed_metric).await {
+        Ok(_) => panic!("a different metric name must not reuse the prepared source"),
+        Err(error) => error,
     };
-    assert!(error.contains("label binding changed"), "{error}");
+    assert!(
+        format!("{error:?}").contains("label binding changed"),
+        "{error:?}"
+    );
+
+    let RawLabelSource::PrimaryKey {
+        metric_name,
+        physical_metadata,
+        logical_tags,
+    } = binding.clone()
+    else {
+        unreachable!("the fixture binds a primary key source");
+    };
+    let changed_metadata = RawLabelSource::PrimaryKey {
+        metric_name: metric_name.clone(),
+        physical_metadata: Arc::new(physical_metadata.as_ref().clone()),
+        logical_tags: logical_tags.clone(),
+    };
+    let error = match prepare(&preparation, changed_metadata).await {
+        Ok(_) => panic!("a distinct metadata snapshot must not reuse the prepared source"),
+        Err(error) => error,
+    };
+    assert!(
+        format!("{error:?}").contains("label binding changed"),
+        "{error:?}"
+    );
+
+    let mut reordered = logical_tags.to_vec();
+    reordered.reverse();
+    let error = match prepare(
+        &preparation,
+        RawLabelSource::PrimaryKey {
+            metric_name: metric_name.clone(),
+            physical_metadata,
+            logical_tags: reordered.into(),
+        },
+    )
+    .await
+    {
+        Ok(_) => panic!("reordered logical tags must not reuse the prepared source"),
+        Err(error) => error,
+    };
+    assert!(
+        format!("{error:?}").contains("label binding changed"),
+        "{error:?}"
+    );
 
     assert!(
         preparation
@@ -3303,11 +3307,17 @@ async fn preparation_rejects_incompatible_projection_and_binding_reuse() {
     );
 
     let preparation = Arc::new(Preparation::default());
-    prepare(&preparation, binding.clone(), None).await.unwrap();
-    let error = match prepare(&preparation, binding, Some(projected)).await {
-        Ok(_) => panic!("a projected scan must not reuse a full source"),
-        Err(error) => format!("{error:?}"),
+    preparation
+        .prepare_batches(context.clone(), ranges, metrics, pool)
+        .await
+        .unwrap();
+    let error = match prepare(&preparation, binding).await {
+        Ok(_) => panic!("a primary-key source must not reuse an explicit batch source"),
+        Err(error) => error,
     };
-    assert!(error.contains("projected label binding changed"), "{error}");
+    assert!(
+        format!("{error:?}").contains("label binding changed"),
+        "{error:?}"
+    );
     engine.stop().await.unwrap();
 }

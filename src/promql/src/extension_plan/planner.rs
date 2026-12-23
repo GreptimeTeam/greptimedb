@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -173,16 +174,23 @@ fn plan_fused_series(
             return Ok(None);
         };
         let prepared_scan = prepared_region_scan(scan, target_partitions)?;
-        let series_scan = if local_projection {
-            match series_scan_projected(&prepared_scan, metric_name, &binding.tags, &field_names)? {
-                Some(scan) => scan,
-                None => {
-                    series_scan_ready(&prepared_scan, metric_name, &binding.tags, &field_names)?
-                }
-            }
-        } else {
-            series_scan_ready(&prepared_scan, metric_name, &binding.tags, &field_names)?
-        };
+        let projected_tags =
+            (local_projection && prepared_scan.supports_partial_label_projection()).then(|| {
+                let schema = prepared_scan.schema();
+                let scan_names = schema
+                    .fields()
+                    .iter()
+                    .map(|field| field.name().as_str())
+                    .collect::<HashSet<_>>();
+                binding
+                    .tags
+                    .iter()
+                    .filter(|tag| scan_names.contains(tag.as_str()))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            });
+        let tags: &[String] = projected_tags.as_deref().unwrap_or(binding.tags.as_slice());
+        let series_scan = series_scan_ready(&prepared_scan, metric_name, tags, &field_names)?;
         series_inputs.push((
             series_scan.clone() as Arc<dyn ExecutionPlan>,
             series_scan.label_source().clone(),
@@ -283,16 +291,6 @@ fn series_scan_ready(
                  the scanner refused the raw series path for this scan"
             ))
         })
-}
-
-fn series_scan_projected(
-    scan: &Arc<RegionScanExec>,
-    metric_name: &str,
-    tags: &[String],
-    fields: &[String],
-) -> DfResult<Option<Arc<SeriesScanExec>>> {
-    let logical_tags = logical_scan_tags(tags);
-    Arc::clone(scan).try_to_named_local_projected_series_scan(metric_name, &logical_tags, fields)
 }
 
 /// The ordering an input declares when it produces raw frames that carry their own labels.

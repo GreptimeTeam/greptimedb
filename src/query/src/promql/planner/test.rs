@@ -4948,82 +4948,6 @@ async fn build_dist_count_projection_plan(
         .unwrap()
 }
 
-/// Direct `count`/`sum` over one verified Narthex logical table keeps only grouping tags in the
-/// bare Partial scan projection while the binding keeps the full tag list and order; a pushed-only
-/// filter column stays in the scan predicate.
-#[tokio::test]
-async fn native_direct_aggregate_over_narthex_projects_only_grouping_tags() {
-    let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
-    for (query, keep_tag, tag_predicate) in [
-        ("count(some_metric)", false, false),
-        ("sum(some_metric)", false, false),
-        (r#"sum(some_metric{tag_0="x"})"#, false, true),
-        ("count by (tag_0) (some_metric)", true, false),
-        ("sum by (tag_0) (some_metric)", true, false),
-    ] {
-        let plan = build_dist_count_projection_plan(
-            query,
-            count_narthex_metric_provider(true).await,
-            &state,
-        )
-        .await;
-        let display = plan.display_indent_schema().to_string();
-        let final_node = find_final_split(&plan)
-            .unwrap_or_else(|| panic!("`{query}` over the verified table must split: {display}"));
-        let partial = partial_below(final_node)
-            .unwrap_or_else(|| panic!("the final half must read a partial producer: {display}"));
-        assert_eq!(
-            Some("some_metric"),
-            partial.binding().metric_name.as_deref(),
-            "{display}"
-        );
-        assert_eq!(
-            vec!["tag_0".to_string()],
-            partial.binding().tags,
-            "`{query}` keeps the full label binding: {display}"
-        );
-        let [LogicalPlan::TableScan(scan)] = partial.inputs()[..] else {
-            panic!("`{query}` must keep the bare region scan: {display}");
-        };
-        assert_eq!(Some(vec!["field_0"]), scan_projected_field_names(&plan));
-        assert_eq!(
-            keep_tag,
-            scan.projected_schema
-                .fields()
-                .iter()
-                .any(|field| field.name() == "tag_0"),
-            "`{query}` keeps a tag the projection reads: {display}"
-        );
-        assert!(
-            scan.filters
-                .iter()
-                .any(|filter| format!("{filter:?}").contains("__table_id")),
-            "`{query}` keeps the logical table restriction: {display}"
-        );
-        assert!(
-            scan.filters
-                .iter()
-                .any(|filter| format!("{filter:?}").contains("timestamp")),
-            "`{query}` keeps the time bound: {display}"
-        );
-        assert_eq!(
-            tag_predicate,
-            scan.filters
-                .iter()
-                .any(|filter| format!("{filter:?}").contains("tag_0")),
-            "`{query}` keeps a tag predicate when stated: {display}"
-        );
-        if tag_predicate {
-            datafusion_optimizer::analyzer::AnalyzerRule::analyze(
-                &crate::optimizer::const_normalization::ConstNormalizationRule,
-                plan.clone(),
-                &datafusion_common::config::ConfigOptions::default(),
-            )
-            .unwrap_or_else(|error| panic!("`{query}` must normalize its matcher filter: {error}"));
-        }
-    }
-}
-
 /// The `Partial` split is placed by the complete-series route proof, so a table without the
 /// verified Narthex rewrite keeps its full scan projection. A two-field table splits while pruning
 /// tags the ungrouped count does not read, and an unproven route keeps a raw source with complete
@@ -5132,6 +5056,11 @@ async fn native_group_projection_follows_partial_label_dependencies() {
 async fn native_partial_projection_keeps_dependencies_and_drops_unrelated_tags() {
     let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
     for (query, expected) in [
+        ("count(some_metric)", vec![]),
+        ("sum(some_metric)", vec![]),
+        (r#"sum(some_metric{tag_1="x"})"#, vec![]),
+        ("count by (tag_0) (some_metric)", vec!["tag_0"]),
+        ("sum by (tag_0) (some_metric)", vec!["tag_0"]),
         ("count(rate(some_metric[5m]))", vec![]),
         ("sum by (tag_0) (rate(some_metric[5m]))", vec!["tag_0"]),
         ("sum by (__name__) (some_metric)", vec![]),
@@ -5151,12 +5080,6 @@ async fn native_partial_projection_keeps_dependencies_and_drops_unrelated_tags()
             "sum without (missing) (some_metric)",
             vec!["tag_0", "tag_1", "tag_2"],
         ),
-        ("avg by (tag_0) (rate(some_metric[5m]))", vec!["tag_0"]),
-        ("min by (tag_0) (some_metric)", vec!["tag_0"]),
-        ("max by (tag_0) (some_metric)", vec!["tag_0"]),
-        ("group by (tag_0) (some_metric)", vec!["tag_0"]),
-        ("stddev by (tag_0) (some_metric)", vec!["tag_0"]),
-        ("stdvar by (tag_0) (some_metric)", vec!["tag_0"]),
         ("sum by (tag_0) (abs(rate(some_metric[5m])))", vec!["tag_0"]),
         ("sum by (tag_0) (rate(some_metric[5m]) * 2)", vec!["tag_0"]),
         ("sum by (tag_0) (2 - rate(some_metric[5m]))", vec!["tag_0"]),
@@ -5210,6 +5133,44 @@ async fn native_partial_projection_keeps_dependencies_and_drops_unrelated_tags()
             scan_projected_field_names(&plan),
             "`{query}` keeps its value field: {display}"
         );
+        assert_eq!(
+            Some("some_metric"),
+            partial.binding().metric_name.as_deref(),
+            "{display}"
+        );
+        assert_eq!(
+            ["tag_0", "tag_1", "tag_2"],
+            partial.binding().tags,
+            "`{query}` keeps the full label binding: {display}"
+        );
+        assert!(
+            scan.filters
+                .iter()
+                .any(|filter| format!("{filter:?}").contains("__table_id")),
+            "`{query}` keeps the logical table restriction: {display}"
+        );
+        assert!(
+            scan.filters
+                .iter()
+                .any(|filter| format!("{filter:?}").contains("timestamp")),
+            "`{query}` keeps the time bound: {display}"
+        );
+        let tag_predicate = query.contains(r#"{tag_1="x"}"#);
+        assert_eq!(
+            tag_predicate,
+            scan.filters
+                .iter()
+                .any(|filter| format!("{filter:?}").contains("tag_1")),
+            "`{query}` keeps a tag predicate when stated: {display}"
+        );
+        if tag_predicate {
+            datafusion_optimizer::analyzer::AnalyzerRule::analyze(
+                &crate::optimizer::const_normalization::ConstNormalizationRule,
+                plan.clone(),
+                &datafusion_common::config::ConfigOptions::default(),
+            )
+            .unwrap_or_else(|error| panic!("`{query}` must normalize its matcher filter: {error}"));
+        }
     }
 }
 

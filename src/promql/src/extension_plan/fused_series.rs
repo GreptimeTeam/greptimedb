@@ -96,7 +96,7 @@ use datatypes::series::samples::{DenseSamplesRef, FieldSpec, SampleRef, Samples,
 use datatypes::series::time::{EvalGrid, GridSpec};
 use futures::stream::SelectAll;
 use futures::{Stream, StreamExt, TryStreamExt};
-use store_api::region_engine::RawLabelSource;
+use store_api::region_engine::{BoundTag, RawLabelSource};
 use table::table::scan::SeriesScanExec;
 
 use crate::evaluated::EvaluatedChunk;
@@ -836,11 +836,13 @@ impl FusedSeries {
                 self.children.len()
             )));
         }
-        let tags = if matches!(self.tree.root().output, NativeType::AggregateState(_)) {
-            self.binding.tags.clone()
-        } else {
-            self.output_tags()?
-        };
+        let binding_tags: Arc<[String]> = Arc::from(self.binding.tags.clone());
+        let tags: Arc<[String]> =
+            if matches!(self.tree.root().output, NativeType::AggregateState(_)) {
+                Arc::clone(&binding_tags)
+            } else {
+                Arc::from(self.output_tags()?)
+            };
         let isolated_candidate =
             isolated_candidate_context(self) && candidate_scan_proof(self.tree.root(), &inputs);
         let locality = if isolated_candidate {
@@ -948,10 +950,6 @@ impl FusedSeries {
                         && count < width
                         && matching_policy.is_none()
                         && !isolated_candidate
-                        && crate::extension_plan::raw_series_source::projected_series_scan(
-                            input.as_ref(),
-                        )
-                        .is_none()
                     {
                         return routed_frames(input, width, SeriesRouting::RawPrimaryKey);
                     }
@@ -1028,6 +1026,7 @@ impl FusedSeries {
             output_schema,
             self.binding.time_index.clone(),
             tags,
+            binding_tags,
             self.binding.metric_name.clone(),
             self.format,
             self.canonical_producer,
@@ -1813,8 +1812,12 @@ fn validate_binding(
     binding: &FusedSeriesBinding,
     children: &[LogicalPlan],
 ) -> DataFusionResult<()> {
-    tree.root().validate()?;
     let schemas = collect_source_schemas(tree)?;
+    // A tree built without its constructor carries no proof of its contracts, and one without an
+    // input has no scan to refuse it later.
+    if schemas.is_empty() {
+        tree.root().validate()?;
+    }
     if schemas.len() != children.len() {
         return Err(DataFusionError::Plan(
             "FusedSeries source indexes must densely match its children".into(),
@@ -2216,6 +2219,9 @@ pub struct FusedSeriesExec {
     time_column: String,
     /// The tag column names, indexed by [`OutputColumn::Tag`].
     tags: Arc<[String]>,
+    /// The full logical tags the tree's input was bound with; a scan bound to a narrow subset is a
+    /// local label projection.
+    binding_tags: Arc<[String]>,
     /// The one metric every input series is named, taken from the binding.
     ///
     /// The canonical pass judged a dropped label set by this: a node that drops the metric name is
@@ -2432,6 +2438,31 @@ fn broadcast_preserves_partition_identity(
         && preserves_partition_identity(vector, labels)
 }
 
+/// The tags a scan binds when they are narrower than the full logical binding of the tree.
+fn narrow_scan_tags<'a>(
+    plan: &'a dyn ExecutionPlan,
+    binding_tags: &[String],
+) -> Option<&'a [BoundTag]> {
+    if let Some(scan) = crate::extension_plan::raw_series_source::series_scan(plan) {
+        let RawLabelSource::PrimaryKey { logical_tags, .. } = scan.scan_binding() else {
+            return None;
+        };
+        let full = logical_tags
+            .iter()
+            .map(|tag| tag.name.as_ref())
+            .eq(binding_tags
+                .iter()
+                .filter(|tag| tag.as_str() != METRIC_NAME)
+                .map(String::as_str));
+        return (!full).then_some(&logical_tags[..]);
+    }
+    let router = plan.downcast_ref::<SeriesRepartitionExec>()?;
+    router
+        .children()
+        .into_iter()
+        .find_map(|child| narrow_scan_tags(child.as_ref(), binding_tags))
+}
+
 /// Returns whether the bound logical tags cover every user-visible primary-key column.
 ///
 /// A scan of one logical metric region reads one logical table of a shared physical table; its
@@ -2553,7 +2584,8 @@ impl FusedSeriesExec {
         tree: Arc<NativeTree>,
         output_schema: SchemaRef,
         time_column: String,
-        tags: Vec<String>,
+        tags: Arc<[String]>,
+        binding_tags: Arc<[String]>,
         metric_name: Option<Arc<str>>,
         format: FusedOutputFormat,
         canonical_producer: bool,
@@ -2689,12 +2721,7 @@ impl FusedSeriesExec {
                 )));
             }
             ensure_frame_matches_label_source(input.schema().as_ref(), label_source)?;
-            if let Some(scan) =
-                crate::extension_plan::raw_series_source::projected_series_scan(input.as_ref())
-            {
-                let projected = scan
-                    .projected_tags()
-                    .expect("a projected scan carries a projection");
+            if let Some(projected) = narrow_scan_tags(input.as_ref(), &binding_tags) {
                 let mut needed = HashSet::with_capacity(tags.len());
                 let admitted = local_partial_reads(&tree, &tags, &mut needed).is_some();
                 let mut projected_tags = projected.iter();
@@ -2791,7 +2818,8 @@ impl FusedSeriesExec {
             inputs,
             classification: classification.into(),
             time_column,
-            tags: tags.into(),
+            tags,
+            binding_tags,
             metric_name,
             output_schema,
             duplicate_evidence: Mutex::new(EvidenceClaims {
@@ -2937,7 +2965,8 @@ impl ExecutionPlan for FusedSeriesExec {
             Arc::clone(&self.tree),
             self.output_schema.clone(),
             self.time_column.clone(),
-            self.tags.to_vec(),
+            Arc::clone(&self.tags),
+            Arc::clone(&self.binding_tags),
             self.metric_name.clone(),
             self.format,
             self.canonical_producer,
@@ -3103,18 +3132,11 @@ impl FusedSeriesExec {
             let chunks = match series_execution_plan(input.as_ref()) {
                 Some(plan) => Some(plan.execute_series(partition, Arc::clone(&context))?),
                 None if matches!(kind, FusedInputKind::Raw) => {
-                    match crate::extension_plan::raw_series_source::local_projected_scan_chunks(
+                    crate::extension_plan::raw_series_source::typed_scan_chunks(
                         input.as_ref(),
                         partition,
                         &context,
-                    )? {
-                        Some(chunks) => Some(chunks),
-                        None => crate::extension_plan::raw_series_source::typed_scan_chunks(
-                            input.as_ref(),
-                            partition,
-                            &context,
-                        )?,
-                    }
+                    )?
                 }
                 None => None,
             };

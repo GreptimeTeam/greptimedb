@@ -24562,8 +24562,10 @@ async fn distributed_native_promql_narthex_count_projects_only_its_labels() {
             .into_iter()
             .find_map(|node| Arc::downcast::<SeriesScanExec>(node).ok())
             .expect("the aggregate reads the region's native series scan");
-        scan.projected_tags()
-            .expect("the regional partial aggregate reads a local projected scan")
+        let RawLabelSource::PrimaryKey { logical_tags, .. } = scan.scan_binding() else {
+            panic!("the regional partial aggregate reads a scan bound to its primary key");
+        };
+        logical_tags
             .iter()
             .map(|tag| tag.name.to_string())
             .collect::<Vec<_>>()

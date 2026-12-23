@@ -67,16 +67,15 @@ use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::{FrameLabelMode, LabelDecodeSpec, SeriesIdentityEncoding};
 use datatypes::series::raw::RawSeriesChunk;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
-use futures::stream::BoxStream;
 use futures::{Stream, StreamExt};
 use store_api::metadata::RegionMetadataRef;
 use store_api::metric_engine_consts::{
     DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME,
 };
 use store_api::region_engine::{
-    BoundTag, ExactValueStat, LocalProjectedSeriesStream, MetadataAggrStats, PartitionRange,
-    PrepareRequest, QueryScanContext, RawLabelSource, RawSeriesStream, RegionScannerRef,
-    SendableRawSeriesStream, TableScanProgress, TimeRangeRows,
+    BoundTag, ExactValueStat, MetadataAggrStats, PartitionRange, PrepareRequest, QueryScanContext,
+    RawLabelSource, RawSeriesStream, RegionScannerRef, SendableRawSeriesStream, TableScanProgress,
+    TimeRangeRows,
 };
 use store_api::storage::{ColumnId, ScanRequest, TimeSeriesDistribution};
 
@@ -249,8 +248,6 @@ pub fn assign_partition_ranges_with_min_rows(
 
     partition_ranges
 }
-
-type NamedSeriesBinding = (RawLabelSource, Arc<SeriesSchema>, Option<Arc<[BoundTag]>>);
 
 impl RegionScanExec {
     pub fn new(
@@ -443,6 +440,17 @@ impl RegionScanExec {
 
     pub fn is_partition_set(&self) -> bool {
         self.is_partition_set
+    }
+
+    /// Returns true when this prepared scan may be planned with only the logical tags its
+    /// own output schema projects.
+    pub fn supports_partial_label_projection(&self) -> bool {
+        if !self.is_partition_set || self.query_memory_tracker.is_some() {
+            return false;
+        }
+        let scanner = self.scanner.lock().unwrap();
+        scanner.properties().is_logical_region()
+            && scanner.raw_series_identity_encoding() == SeriesIdentityEncoding::MetricId
     }
 
     /// Returns the number of distinct SST files scanned by this scanner.
@@ -733,19 +741,18 @@ impl RegionScanExec {
             .query_stat_counters()
     }
 
-    /// Resolves the authorized logical tags and requested fields against this prepared scanner's
-    /// physical metadata, narrowing any local projection to the binding's source order.
+    /// Resolves authorized logical names against this prepared scanner's physical metadata,
+    /// then selects a native raw-series leaf.
     ///
-    /// Returns the complete binding, the raw-series field schema and, when a local projection was
-    /// requested, the ordered tags the scan's actual projection intersects with the authorized
-    /// binding.
-    fn resolve_named_series_binding(
-        &self,
+    /// The caller is responsible for authorizing the logical table and supplying its complete
+    /// logical tag names and requested field names. This method resolves them only against this
+    /// scanner's metadata snapshot.
+    pub fn try_to_named_series_scan(
+        self: Arc<Self>,
         metric_name: &str,
         logical_tags: &[String],
         field_names: &[String],
-        local_projection: bool,
-    ) -> DfResult<Option<NamedSeriesBinding>> {
+    ) -> DfResult<Option<Arc<SeriesScanExec>>> {
         if !self.is_partition_set || field_names.is_empty() {
             return Ok(None);
         }
@@ -813,7 +820,7 @@ impl RegionScanExec {
             (metadata, expected_field_ids, fields, tags)
         };
         // The requested field sequence must exactly match the scanner's projected field IDs.
-        let projected_fields = self
+        let projected = self
             .arrow_schema
             .fields()
             .iter()
@@ -824,30 +831,9 @@ impl RegionScanExec {
                     .map(|column| column.column_id)
             })
             .collect::<Vec<_>>();
-        if expected_field_ids != projected_fields {
+        if expected_field_ids != projected {
             return Ok(None);
         }
-        let local_projection = if local_projection {
-            let scanner = self.scanner.lock().unwrap();
-            if !scanner.properties().is_logical_region()
-                || scanner.raw_series_identity_encoding() != SeriesIdentityEncoding::MetricId
-            {
-                return Ok(None);
-            }
-            let projected_tags: Vec<BoundTag> = tags
-                .iter()
-                .filter(|tag| {
-                    self.arrow_schema
-                        .fields()
-                        .iter()
-                        .any(|field| field.name().as_str() == tag.name.as_ref())
-                })
-                .cloned()
-                .collect();
-            Some(projected_tags.into())
-        } else {
-            None
-        };
         let source = RawLabelSource::PrimaryKey {
             metric_name: Arc::from(metric_name),
             physical_metadata: metadata,
@@ -857,59 +843,18 @@ impl RegionScanExec {
             fields: fields.into(),
             eval_grid: None,
         });
-        Ok(Some((source, schema, local_projection)))
-    }
-
-    /// Resolves authorized logical names against this prepared scanner's physical metadata,
-    /// then selects a native raw-series leaf.
-    ///
-    /// The caller is responsible for authorizing the logical table and supplying its complete
-    /// logical tag names and requested field names. This method resolves them only against this
-    /// scanner's metadata snapshot.
-    pub fn try_to_named_series_scan(
-        self: Arc<Self>,
-        metric_name: &str,
-        logical_tags: &[String],
-        field_names: &[String],
-    ) -> DfResult<Option<Arc<SeriesScanExec>>> {
-        self.try_to_named_series_scan_with_projection(metric_name, logical_tags, field_names, false)
-    }
-
-    /// Selects a local projected raw-series leaf for the tags this scan actually projects.
-    ///
-    /// The projected tags are the authorized `logical_tags` the prepared scan's actual output
-    /// projection contains, in the complete binding's source order. It is accepted only for a
-    /// verified logical Narthex scanner.
-    pub fn try_to_named_local_projected_series_scan(
-        self: Arc<Self>,
-        metric_name: &str,
-        logical_tags: &[String],
-        field_names: &[String],
-    ) -> DfResult<Option<Arc<SeriesScanExec>>> {
-        self.try_to_named_series_scan_with_projection(metric_name, logical_tags, field_names, true)
-    }
-
-    fn try_to_named_series_scan_with_projection(
-        self: Arc<Self>,
-        metric_name: &str,
-        logical_tags: &[String],
-        field_names: &[String],
-        local_projection: bool,
-    ) -> DfResult<Option<Arc<SeriesScanExec>>> {
-        let Some((source, schema, local_projection)) = self.resolve_named_series_binding(
-            metric_name,
-            logical_tags,
-            field_names,
-            local_projection,
-        )?
-        else {
+        let Some(native) = self.try_to_series_scan(source)? else {
             return Ok(None);
         };
-        let Some(native) = self.try_to_series_scan_with_projection(source, local_projection)?
-        else {
-            return Ok(None);
-        };
-        if !series_schema_matches(&schema, &native.series_schema) {
+        if native.series_schema.eval_grid.is_some()
+            || native.series_schema.fields.len() != schema.fields.len()
+            || native
+                .series_schema
+                .fields
+                .iter()
+                .zip(schema.fields.iter())
+                .any(|(actual, expected)| actual.name != expected.name)
+        {
             return Ok(None);
         }
         Ok(Some(native))
@@ -923,33 +868,14 @@ impl RegionScanExec {
         self: Arc<Self>,
         label_source: RawLabelSource,
     ) -> DfResult<Option<Arc<SeriesScanExec>>> {
-        self.try_to_series_scan_with_projection(label_source, None)
-    }
-
-    fn try_to_series_scan_with_projection(
-        self: Arc<Self>,
-        label_source: RawLabelSource,
-        local_projection: Option<Arc<[BoundTag]>>,
-    ) -> DfResult<Option<Arc<SeriesScanExec>>> {
         if !self.pushed_dyn_filters.lock().unwrap().is_empty() {
             return Ok(None);
         }
-        // A tracked scan charges retained frames through `MemoryTrackedStream`; a local projection
-        // hands raw chunks straight to the typed consumer and would bypass that accounting, so the
-        // caller must keep the complete binding and execute tracked frames instead.
-        if local_projection.is_some() && self.query_memory_tracker.is_some() {
-            return Ok(None);
-        }
         let scanner = self.scanner.lock().unwrap();
-        let schema = match &local_projection {
-            Some(projected_tags) => scanner
-                .raw_series_projected_schema(&label_source, projected_tags)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?,
-            None => scanner
-                .raw_series_schema(&label_source)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?,
-        };
-        let Some(schema) = schema else {
+        let Some(schema) = scanner
+            .raw_series_schema(&label_source)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+        else {
             return Ok(None);
         };
         let ordering = scanner
@@ -991,7 +917,6 @@ impl RegionScanExec {
             scan: self,
             label_source: frame_labels,
             scan_binding: label_source,
-            local_projection,
             series_schema: schema,
             arrow_schema,
             ordering,
@@ -1006,8 +931,6 @@ pub struct SeriesScanExec {
     label_source: RawLabelSource,
     scan: Arc<RegionScanExec>,
     scan_binding: RawLabelSource,
-    /// The ordered local-only tag projection when this leaf serves one typed aggregate.
-    local_projection: Option<Arc<[BoundTag]>>,
     series_schema: Arc<SeriesSchema>,
     arrow_schema: ArrowSchemaRef,
     ordering: SeriesOrdering,
@@ -1040,14 +963,6 @@ impl SeriesScanExec {
     /// Returns the label representation carried by output frames.
     pub fn label_source(&self) -> &RawLabelSource {
         &self.label_source
-    }
-
-    /// Returns the ordered tags a local typed scan reads, when this scan is a local projection.
-    ///
-    /// The binding above still names the complete label set; this subset only tells a matching
-    /// in-process aggregate which labels the chunks it receives carry.
-    pub fn projected_tags(&self) -> Option<&[BoundTag]> {
-        self.local_projection.as_deref()
     }
 
     /// Returns true if the underlying scan reads one logical metric region, including a
@@ -1089,11 +1004,6 @@ impl SeriesScanExec {
         partition: usize,
         context: &TaskContext,
     ) -> DfResult<Option<SendableRawSeriesStream>> {
-        if self.local_projection.is_some() {
-            return Err(DataFusionError::Execution(
-                "a local projected series scan cannot serve complete raw frames".into(),
-            ));
-        }
         if self.scan.query_memory_tracker.is_some() {
             return Ok(None);
         }
@@ -1115,110 +1025,15 @@ impl SeriesScanExec {
                 "raw series label representation changed after planning".into(),
             ));
         }
-        let schema = inner.schema().clone();
-        let ordering = inner.ordering();
-        Ok(Some(Box::pin(ChunkStream::new(
+        Ok(Some(Box::pin(RawScanStream {
+            validator: SequenceValidator::new(inner.ordering()),
+            label_mode: labels,
+            done: false,
             inner,
-            schema,
-            ordering,
-            ChunkLabels::Frame(labels),
-            StreamMetrics::new(&self.scan.metric, partition),
+            metric: StreamMetrics::new(&self.scan.metric, partition),
             span,
-        ))))
-    }
-
-    /// Opens a local-only projected scan for a typed aggregate that proved it reads only
-    /// [`Self::projected_tags`].
-    ///
-    /// The returned stream carries partial labels and is deliberately not a raw frame stream.
-    /// `None` means this scan has no local projection configured; a scan with one refuses the
-    /// ordinary frame and complete-series execution paths instead.
-    pub fn execute_local_projected_series(
-        &self,
-        partition: usize,
-        context: &TaskContext,
-    ) -> DfResult<Option<LocalProjectedSeriesStream>> {
-        let Some(projected_tags) = self.local_projection.clone() else {
-            return Ok(None);
-        };
-        let projected = projected_tags.as_ref();
-        if self.scan.query_memory_tracker.is_some() {
-            return Err(DataFusionError::Execution(
-                "a tracked series scan cannot execute a local projected stream".into(),
-            ));
-        }
-        let partitions = self.check_series_partition(partition)?;
-        let span = series_scan_span(context, partition);
-        let _enter = span.enter();
-        let ctx = self.series_scan_context(context);
-        let scanner = self.scan.scanner.lock().unwrap();
-        if !scanner.properties().is_logical_region()
-            || scanner.raw_series_identity_encoding() != SeriesIdentityEncoding::MetricId
-        {
-            return Err(DataFusionError::Execution(
-                "local projected scan no longer reads a verified logical Narthex region".into(),
-            ));
-        }
-        let current = scanner
-            .raw_series_projected_schema(&self.scan_binding, projected)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .ok_or_else(|| {
-                DataFusionError::Execution(
-                    "local projected raw series capability changed after planning".into(),
-                )
-            })?;
-        let current_ordering = scanner
-            .raw_series_ordering()
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        if !series_schema_matches(&self.series_schema, &current)
-            || current_ordering != self.ordering
-            || scanner.properties().num_partitions().max(1) != partitions
-        {
-            return Err(DataFusionError::Execution(
-                "local projected raw series schema or ordering changed after planning".into(),
-            ));
-        }
-        let stream = scanner
-            .scan_projected_series_partition(
-                &ctx,
-                &self.scan.metric,
-                partition,
-                &self.scan_binding,
-                projected,
-            )
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .ok_or_else(|| {
-                DataFusionError::Execution(
-                    "local projected raw series capability disappeared during execution".into(),
-                )
-            })?;
-        if !series_schema_matches(&self.series_schema, stream.schema())
-            || stream.ordering() != current_ordering
-            || stream.projected_tags() != projected
-        {
-            return Err(DataFusionError::Execution(
-                "local projected raw series stream does not match its planned projection".into(),
-            ));
-        }
-        drop(scanner);
-        drop(_enter);
-        let schema = stream.schema().clone();
-        let ordering = stream.ordering();
-        let checks = ChunkStream::new(
-            stream,
-            schema.clone(),
-            ordering,
-            ChunkLabels::Projected,
-            StreamMetrics::new(&self.scan.metric, partition),
-            span,
-        );
-        let inner: BoxStream<'static, Result<RawSeriesChunk, BoxedError>> = Box::pin(checks);
-        Ok(Some(LocalProjectedSeriesStream::new(
-            schema,
-            ordering,
-            projected_tags,
-            inner,
-        )))
+            await_timer: None,
+        })))
     }
 
     fn open_raw_series(
@@ -1226,15 +1041,27 @@ impl SeriesScanExec {
         partition: usize,
         context: &TaskContext,
     ) -> DfResult<(SendableRawSeriesStream, Span)> {
-        if self.local_projection.is_some() {
+        let partitions = self.properties.output_partitioning().partition_count();
+        if partition >= partitions {
+            return Err(DataFusionError::Execution(format!(
+                "partition {partition} out of bounds for {partitions} partitions"
+            )));
+        }
+        if !self.scan.pushed_dyn_filters.lock().unwrap().is_empty() {
             return Err(DataFusionError::Execution(
-                "a local projected series scan cannot be exchanged as complete raw frames".into(),
+                "dynamic filters changed after native series planning".into(),
             ));
         }
-        let partitions = self.check_series_partition(partition)?;
-        let span = series_scan_span(context, partition);
+        let tracing_context = TracingContext::from_json(context.session_id().as_str());
+        let span = tracing_context.attach(common_telemetry::tracing::info_span!(
+            "read_from_region",
+            partition = partition
+        ));
         let _enter = span.enter();
-        let ctx = self.series_scan_context(context);
+        let ctx = QueryScanContext {
+            explain_verbose: self.scan.explain_verbose,
+            memory_pool: context.memory_pool().clone(),
+        };
         let scanner = self.scan.scanner.lock().unwrap();
         let current = scanner
             .raw_series_schema(&self.scan_binding)
@@ -1281,7 +1108,14 @@ impl SeriesScanExec {
                 "raw series stream ordering does not match its planned guarantee".into(),
             ));
         }
-        if !series_schema_matches(&self.series_schema, raw.schema())
+        if raw.schema().fields.len() != self.series_schema.fields.len()
+            || raw
+                .schema()
+                .fields
+                .iter()
+                .zip(self.series_schema.fields.iter())
+                .any(|(a, b)| a.name != b.name)
+            || raw.schema().eval_grid.is_some()
             || !same_label_source(raw.label_source(), &self.scan_binding)
         {
             return Err(DataFusionError::Execution(
@@ -1291,95 +1125,19 @@ impl SeriesScanExec {
         drop(_enter);
         Ok((raw, span))
     }
-
-    fn check_series_partition(&self, partition: usize) -> DfResult<usize> {
-        let partitions = self.properties.output_partitioning().partition_count();
-        if partition >= partitions {
-            return Err(DataFusionError::Execution(format!(
-                "partition {partition} out of bounds for {partitions} partitions"
-            )));
-        }
-        if !self.scan.pushed_dyn_filters.lock().unwrap().is_empty() {
-            return Err(DataFusionError::Execution(
-                "dynamic filters changed after native series planning".into(),
-            ));
-        }
-        Ok(partitions)
-    }
-
-    fn series_scan_context(&self, context: &TaskContext) -> QueryScanContext {
-        QueryScanContext {
-            explain_verbose: self.scan.explain_verbose,
-            memory_pool: context.memory_pool().clone(),
-        }
-    }
 }
 
-fn series_scan_span(context: &TaskContext, partition: usize) -> Span {
-    let tracing_context = TracingContext::from_json(context.session_id().as_str());
-    tracing_context.attach(common_telemetry::tracing::info_span!(
-        "read_from_region",
-        partition = partition
-    ))
-}
-
-fn series_schema_matches(expected: &SeriesSchema, actual: &SeriesSchema) -> bool {
-    actual.eval_grid.is_none()
-        && actual.fields.len() == expected.fields.len()
-        && actual
-            .fields
-            .iter()
-            .zip(expected.fields.iter())
-            .all(|(actual, expected)| actual.name == expected.name)
-}
-
-#[derive(Clone, Copy)]
-enum ChunkLabels {
-    Frame(FrameLabelMode),
-    /// Projected chunks carry partial labels in `metric` rather than a frame's label mode.
-    Projected,
-}
-
-struct ChunkStream<S> {
-    schema: Arc<SeriesSchema>,
+struct RawScanStream {
     validator: SequenceValidator,
-    labels: ChunkLabels,
+    label_mode: FrameLabelMode,
     done: bool,
-    inner: S,
+    inner: SendableRawSeriesStream,
     metric: StreamMetrics,
     span: Span,
     await_timer: Option<Instant>,
 }
 
-impl<S> ChunkStream<S>
-where
-    S: Stream<Item = Result<RawSeriesChunk, BoxedError>> + Unpin,
-{
-    fn new(
-        inner: S,
-        schema: Arc<SeriesSchema>,
-        ordering: SeriesOrdering,
-        labels: ChunkLabels,
-        metric: StreamMetrics,
-        span: Span,
-    ) -> Self {
-        Self {
-            schema,
-            validator: SequenceValidator::new(ordering),
-            labels,
-            done: false,
-            inner,
-            metric,
-            span,
-            await_timer: None,
-        }
-    }
-}
-
-impl<S> Stream for ChunkStream<S>
-where
-    S: Stream<Item = Result<RawSeriesChunk, BoxedError>> + Unpin,
-{
+impl Stream for RawScanStream {
     type Item = Result<RawSeriesChunk, BoxedError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -1391,7 +1149,7 @@ where
         let _enter = this.span.enter();
         let timer = this.metric.poll_timer();
         this.await_timer.get_or_insert(Instant::now());
-        let result = this.inner.poll_next_unpin(cx);
+        let result = this.inner.as_mut().poll_next(cx);
         drop(timer);
         let Poll::Ready(chunk) = result else {
             return Poll::Pending;
@@ -1404,24 +1162,13 @@ where
             Some(Ok(chunk)) => {
                 let validation = (|| {
                     this.validator.validate(&chunk).map_err(raw_scan_error)?;
-                    match this.labels {
-                        ChunkLabels::Frame(mode) => {
-                            if chunk.metric.is_some() != (mode == FrameLabelMode::Explicit) {
-                                return Err(raw_scan_error(
-                                    "raw chunk label mode does not match frame mode",
-                                ));
-                            }
-                        }
-                        ChunkLabels::Projected => {
-                            if chunk.metric.is_none() {
-                                return Err(raw_scan_error(
-                                    "projected chunk is missing its partial labels",
-                                ));
-                            }
-                        }
+                    if chunk.metric.is_some() != (this.label_mode == FrameLabelMode::Explicit) {
+                        return Err(raw_scan_error(
+                            "raw chunk label mode does not match frame mode",
+                        ));
                     }
                     RawSeriesChunk::try_new(
-                        &this.schema,
+                        this.inner.schema(),
                         chunk.identity,
                         chunk.metric,
                         chunk.time,
@@ -1460,13 +1207,12 @@ fn raw_scan_error(error: impl std::fmt::Display) -> BoxedError {
     BoxedError::new(PlainError::new(error.to_string(), StatusCode::Unexpected))
 }
 
-impl RawSeriesStream for ChunkStream<SendableRawSeriesStream> {
-    fn identity_encoding(&self) -> SeriesIdentityEncoding {
+impl RawSeriesStream for RawScanStream {
+    fn identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
         self.inner.identity_encoding()
     }
-
     fn schema(&self) -> &Arc<SeriesSchema> {
-        &self.schema
+        self.inner.schema()
     }
 
     fn label_source(&self) -> &RawLabelSource {

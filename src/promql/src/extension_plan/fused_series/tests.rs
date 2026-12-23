@@ -2603,12 +2603,10 @@ fn local_projected_scan_requires_semantic_labels_and_allows_filter_only_tags() {
     )
     .unwrap();
     let input = local_projected_scan(&[HOST, JOB], &["value", "ts"]);
-    assert!(
-        input
-            .projected_tags()
-            .expect("the fixture is a projected scan")
-            .is_empty()
-    );
+    let RawLabelSource::PrimaryKey { logical_tags, .. } = input.scan_binding() else {
+        panic!("the fixture is a projected scan");
+    };
+    assert!(logical_tags.is_empty());
     let source = input.label_source().clone();
     let ordering = input.raw_series_ordering();
     node.to_execution_plan(vec![(input as Arc<dyn ExecutionPlan>, source, ordering)])

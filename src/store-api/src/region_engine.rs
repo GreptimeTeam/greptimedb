@@ -19,7 +19,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::{Debug, Display};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
 use std::time::Instant;
 
 use api::greptime_proto::v1::meta::{GrantedRegion as PbGrantedRegion, RegionRole as PbRegionRole};
@@ -43,7 +42,6 @@ use datatypes::series::samples::SeriesSchema;
 use futures::FutureExt;
 use futures::Stream;
 use futures::future::{BoxFuture, join_all};
-use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
@@ -733,7 +731,7 @@ impl Default for QueryScanContext {
 }
 
 /// A tag bound to a physical column in the scan's metadata snapshot.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct BoundTag {
     /// Physical region column identifier for this logical tag.
     pub column_id: ColumnId,
@@ -819,69 +817,6 @@ pub trait RawSeriesStream: Stream<Item = Result<RawSeriesChunk, BoxedError>> + S
 
 /// A pinned raw-series stream that can be sent between threads.
 pub type SendableRawSeriesStream = Pin<Box<dyn RawSeriesStream>>;
-
-/// A local-only stream of raw chunks whose `metric` carries only a projected label subset.
-///
-/// The chunks are valid storage series with their [`datatypes::series::raw::SeriesIdentity`], time
-/// and fields, but their labels are not complete: `metric` holds only the tags in
-/// [`Self::projected_tags`] (plus the metric name), never the full label set a frame declares.
-/// This type deliberately implements neither [`RawSeriesStream`] nor any frame encoding, so a
-/// projected stream cannot be exchanged through a frame or handed to a consumer expecting complete
-/// labels. It is produced only for an in-process typed scan that proved it needs exactly those
-/// tags.
-pub struct LocalProjectedSeriesStream {
-    schema: Arc<SeriesSchema>,
-    ordering: SeriesOrdering,
-    projected_tags: Arc<[BoundTag]>,
-    inner: BoxStream<'static, Result<RawSeriesChunk, BoxedError>>,
-}
-
-impl std::fmt::Debug for LocalProjectedSeriesStream {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LocalProjectedSeriesStream")
-            .field("projected_tags", &self.projected_tags)
-            .field("ordering", &self.ordering)
-            .finish()
-    }
-}
-
-impl LocalProjectedSeriesStream {
-    /// Creates a local projected stream. The caller owns ensuring the inner chunks carry exactly
-    /// `projected_tags` and no other labels.
-    pub fn new(
-        schema: Arc<SeriesSchema>,
-        ordering: SeriesOrdering,
-        projected_tags: Arc<[BoundTag]>,
-        inner: BoxStream<'static, Result<RawSeriesChunk, BoxedError>>,
-    ) -> Self {
-        Self {
-            schema,
-            ordering,
-            projected_tags,
-            inner,
-        }
-    }
-
-    pub fn schema(&self) -> &Arc<SeriesSchema> {
-        &self.schema
-    }
-
-    pub fn ordering(&self) -> SeriesOrdering {
-        self.ordering
-    }
-
-    pub fn projected_tags(&self) -> &[BoundTag] {
-        &self.projected_tags
-    }
-}
-
-impl Stream for LocalProjectedSeriesStream {
-    type Item = Result<RawSeriesChunk, BoxedError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.inner.as_mut().poll_next(cx)
-    }
-}
 
 /// Stable identity metadata for one ordinal in a prepared series source.
 #[derive(Clone, Debug)]
@@ -1051,20 +986,6 @@ pub trait RegionScanner: Debug + DisplayAs + Send {
         Ok(None)
     }
 
-    /// Preflights a local typed scan that reads only `projected_tags` of `label_source`.
-    ///
-    /// `projected_tags` must be an in-order subset of the binding's logical tags. The answer is
-    /// the same raw-series field schema as [`Self::raw_series_schema`]. Returning `None` means
-    /// the scanner cannot serve this projection; a stream produced under it carries partial
-    /// labels and [`LocalProjectedSeriesStream`] keeps it out of frames.
-    fn raw_series_projected_schema(
-        &self,
-        _label_source: &RawLabelSource,
-        _projected_tags: &[BoundTag],
-    ) -> Result<Option<Arc<SeriesSchema>>, BoxedError> {
-        Ok(None)
-    }
-
     /// The transport identity used by this scanner's raw streams.
     fn raw_series_identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
         Default::default()
@@ -1112,24 +1033,6 @@ pub trait RegionScanner: Debug + DisplayAs + Send {
         _label_source: &RawLabelSource,
     ) -> Result<Option<SendableRawSeriesStream>, BoxedError> {
         todo!()
-    }
-
-    /// Scans one partition as local raw series carrying only `projected_tags`.
-    ///
-    /// This is the typed counterpart of [`Self::scan_series_partition`] for a consumer that proved
-    /// it reads only those tags in [`Self::raw_series_projected_schema`]. The returned stream's
-    /// chunks carry partial labels and are not a [`RawSeriesStream`]; callers must consume it in
-    /// process under that same proof and must never frame, serialize, or hand it to another
-    /// consumer. `None` means the projected capability is unavailable before execution.
-    fn scan_projected_series_partition(
-        &self,
-        _ctx: &QueryScanContext,
-        _metrics_set: &ExecutionPlanMetricsSet,
-        _partition: usize,
-        _label_source: &RawLabelSource,
-        _projected_tags: &[BoundTag],
-    ) -> Result<Option<LocalProjectedSeriesStream>, BoxedError> {
-        Ok(None)
     }
 
     /// Prepares scanner-wide candidates once for independent ordinal-range reads.
