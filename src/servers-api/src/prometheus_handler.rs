@@ -202,8 +202,8 @@ pub trait PrometheusHandler {
         Ok(())
     }
 
-    /// Whether `query_ctx`'s statement is planned on the fused-series route. `false` keeps
-    /// per-metric evaluation.
+    /// Whether discovery may use the fused-series route. When the option is unset,
+    /// the authorized inputs determine whether a native aggregate is needed.
     async fn uses_fused_series_planner(&self, _query_ctx: &QueryContextRef) -> Result<bool> {
         Ok(false)
     }
@@ -265,15 +265,15 @@ pub trait PrometheusHandler {
         ctx: &QueryContextRef,
     ) -> Result<Vec<String>>;
 
-    async fn legacy_discovery_metric_names(
+    /// Returns a Narthex-backed table among the authorized inputs. Statically named
+    /// metrics may be absent, but every discovered metric must still resolve.
+    async fn discovery_narthex_table(
         &self,
-        _static_targets: Vec<PermissionTableTarget>,
-        _matchers: Vec<Matcher>,
-        _schema: &str,
-        _ctx: &QueryContextRef,
-    ) -> Result<Vec<String>> {
+        _static_targets: &[PermissionTableTarget],
+        _discovered: &[PermissionTableTarget],
+    ) -> Result<Option<String>> {
         crate::error::NotSupportedSnafu {
-            feat: "legacy discovery metric names",
+            feat: "discovery storage routing",
         }
         .fail()
     }

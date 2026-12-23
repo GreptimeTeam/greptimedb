@@ -1220,35 +1220,58 @@ impl PromPlanner {
                     if matches!(scope, MetricDiscoveryScope::Unavailable) {
                         return Ok(declined("metric_discovery_unavailable"));
                     }
-                    let mut metrics = self
+                    let (mut metrics, ordinary_tables) = self
                         .table_provider
-                        .logical_metric_tables(&effective_schema)
+                        .discovery_tables(&effective_schema)
                         .await
                         .map_err(|error| DataFusionError::External(Box::new(error)))
                         .context(DataFusionPlanningSnafu)?;
-                    if let MetricDiscoveryScope::Allowed(allowed) = scope {
-                        let catalog = self.table_provider.query_ctx().current_catalog();
-                        let permitted = allowed
-                            .iter()
-                            .map(|target| {
-                                (
-                                    target.catalog.as_str(),
-                                    target.schema.as_str(),
-                                    target.table.as_str(),
-                                )
-                            })
-                            .collect::<std::collections::HashSet<_>>();
-                        metrics.retain(|table| {
+                    let permitted = match scope {
+                        MetricDiscoveryScope::Allowed(allowed) => {
+                            let catalog =
+                                self.table_provider.query_ctx().current_catalog().to_string();
+                            let permitted = allowed
+                                .iter()
+                                .map(|target| {
+                                    (
+                                        target.catalog.as_str(),
+                                        target.schema.as_str(),
+                                        target.table.as_str(),
+                                    )
+                                })
+                                .collect::<std::collections::HashSet<_>>();
+                            Some((catalog, permitted))
+                        }
+                        _ => None,
+                    };
+                    let visible = |table: &table::TableRef| match &permitted {
+                        Some((catalog, permitted)) => {
                             let info = table.table_info();
                             // Reject metadata that disagrees with where the table was enumerated.
-                            info.catalog_name == catalog
+                            info.catalog_name == catalog.as_str()
                                 && info.schema_name == effective_schema
                                 && permitted.contains(&(
                                     info.catalog_name.as_str(),
                                     info.schema_name.as_str(),
                                     info.name.as_str(),
                                 ))
-                        });
+                        }
+                        None => true,
+                    };
+                    metrics.retain(|table| visible(table));
+                    if self.ctx.protect_ordinary_discovery
+                        && ordinary_tables.iter().any(|table| {
+                            visible(table)
+                                && name_matchers
+                                    .iter()
+                                    .all(|matcher| matcher.is_match(&table.table_info().name))
+                        })
+                    {
+                        return Err(DataFusionError::Plan(
+                            "PromQL metric discovery cannot match ordinary time-series tables by name; name the table explicitly"
+                                .to_string(),
+                        ))
+                        .context(DataFusionPlanningSnafu);
                     }
                     metrics.retain(|table| {
                         name_matchers

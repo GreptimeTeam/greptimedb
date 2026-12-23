@@ -397,6 +397,44 @@ fn publish_empty_time_columns(native: &LogicalPlan, legacy: &LogicalPlan) -> Opt
     ))
 }
 
+/// The native relation, with its per-row metric-name column removed.
+///
+/// A Narthex-backed table has no existing plan to publish over the native answer, so the relation
+/// publishes the native rows themselves. The per-row name column serves the Prometheus HTTP
+/// response and is not a column the existing planner publishes, so it is the one column left out.
+fn publish_native_relation(plan: LogicalPlan) -> Option<LogicalPlan> {
+    let schema = plan.schema();
+    let metadata = schema.metadata().clone();
+    let mut fields = Vec::with_capacity(schema.fields().len());
+    let mut columns = Vec::with_capacity(schema.fields().len());
+    for (qualifier, field) in schema.iter() {
+        if datatypes::schema::is_metric_name_field(field) {
+            continue;
+        }
+        fields.push((qualifier.cloned(), Arc::clone(field)));
+        columns.push(
+            DfExpr::Column(datafusion_common::Column::new(
+                qualifier.cloned(),
+                field.name().clone(),
+            ))
+            .alias(field.name().clone()),
+        );
+    }
+    if columns.is_empty() {
+        return None;
+    }
+    if columns.len() == schema.fields().len() {
+        return Some(plan);
+    }
+    let expected = DFSchema::new_with_metadata(fields, metadata).ok()?;
+    let published = LogicalPlanBuilder::from(plan)
+        .project(columns)
+        .ok()?
+        .build()
+        .ok()?;
+    publishes_columns(published.schema().as_ref(), &expected).then_some(published)
+}
+
 pub struct DfLogicalPlanner {
     engine_state: Arc<QueryEngineState>,
     session_state: SessionState,
@@ -722,13 +760,20 @@ impl DfLogicalPlanner {
         }
         let mut table_provider =
             table_provider_for(&self.engine_state, &scheduled_state, &query_ctx)?;
+        let mut protect_ordinary_discovery = false;
         let native_requested = native_route_allowed
             && if native_promql {
                 true
             } else if native_option_stated {
                 false
             } else {
-                default_native_route(&mut table_provider, stmt).await?
+                let automatic = default_native_route(&mut table_provider, stmt).await?;
+                protect_ordinary_discovery = automatic
+                    && !matches!(
+                        query_ctx.channel(),
+                        session::context::Channel::Prometheus | session::context::Channel::Promql
+                    );
+                automatic
             };
         let plan = PromPlanner::stmt_to_plan_with_native_route(
             table_provider,
@@ -737,6 +782,7 @@ impl DfLogicalPlanner {
             promql_annotations,
             native_requested,
             native_requested || !native_route_allowed,
+            protect_ordinary_discovery,
         )
         .await
         .map_err(BoxedError::new)
@@ -866,18 +912,42 @@ impl DfLogicalPlanner {
         if discovers_any_metric(eval) && !publishes_series_frame(plan.schema()) {
             return Ok(plan);
         }
-        // The relation's columns are SQL-visible, and this route names and orders its output its own
-        // way, so its own schema cannot stand in for the existing planner's: plan the statement for
-        // that schema and publish it over the native answer. A statement whose columns that
-        // projection cannot fill faithfully is refused: publishing the existing plan instead would
-        // answer a statement this route was asked to plan.
-        let existing = self.plan_pql(eval, query_ctx, false).await?;
         let native: Vec<String> = plan
             .schema()
             .fields()
             .iter()
             .map(|field| field.name().clone())
             .collect();
+        // A Narthex-backed table has no existing plan to publish over the native answer: the
+        // existing planner refuses to read it. The relation publishes the native rows themselves,
+        // without the per-row name column the Prometheus HTTP response reads.
+        if !publishes_series_frame(plan.schema()) {
+            let (_, named) = crate::promql::planner::statement_tables(eval);
+            if !named.is_empty() {
+                let engine_context =
+                    self.derive_session_state_with_scheduled_time(query_ctx.clone())?;
+                if first_narthex_table(&self.engine_state, &engine_context, &named)
+                    .await?
+                    .is_some()
+                {
+                    let expected: Vec<String> = plan
+                        .schema()
+                        .iter()
+                        .filter(|(_, field)| !datatypes::schema::is_metric_name_field(field))
+                        .map(|(_, field)| field.name().clone())
+                        .collect();
+                    return publish_native_relation(plan).ok_or_else(|| {
+                        NativeColumnsNotPublishableSnafu { native, expected }.build()
+                    });
+                }
+            }
+        }
+        // The relation's columns are SQL-visible, and this route names and orders its output its own
+        // way, so its own schema cannot stand in for the existing planner's: plan the statement for
+        // that schema and publish it over the native answer. A statement whose columns that
+        // projection cannot fill faithfully is refused: publishing the existing plan instead would
+        // answer a statement this route was asked to plan.
+        let existing = self.plan_pql(eval, query_ctx, false).await?;
         let expected: Vec<String> = existing
             .schema()
             .fields()
@@ -1267,7 +1337,7 @@ mod tests {
     use datatypes::series::frame::{FrameContent, SeriesFrameDeclaration};
     use promql::range_eval::RangeFunction;
     use session::context::{
-        MetricDiscoveryScope, QueryContext, QueryContextBuilder, QueryContextRef,
+        Channel, MetricDiscoveryScope, QueryContext, QueryContextBuilder, QueryContextRef,
     };
     use store_api::metric_engine_consts::{
         DATA_SCHEMA_TABLE_ID_COLUMN_NAME, DATA_SCHEMA_TSID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY,
@@ -1930,6 +2000,16 @@ mod tests {
         Arc::new(ctx)
     }
 
+    fn promql_query_ctx_with_channel(
+        channel: Channel,
+        extension: Option<&str>,
+        scope: MetricDiscoveryScope,
+    ) -> QueryContextRef {
+        let mut ctx = (*promql_query_ctx(extension, scope)).clone();
+        ctx.set_channel(channel);
+        Arc::new(ctx)
+    }
+
     fn allowed_discovery_scope(tables: &[&str]) -> MetricDiscoveryScope {
         MetricDiscoveryScope::allowed(tables.iter().map(|table| {
             (
@@ -2101,6 +2181,176 @@ mod tests {
             .unwrap_err();
         let message = common_error::ext::ErrorExt::output_msg(&error);
         assert!(message.contains("not supported"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn test_automatic_tql_discovery_refuses_ordinary_table_matches() {
+        let engine = create_promql_test_engine();
+        let ctx = promql_query_ctx_with_channel(
+            Channel::HttpSql,
+            None,
+            MetricDiscoveryScope::Unrestricted,
+        );
+        for query in [r#"{__name__=~"split.*"}"#, r#"{__name__=~".*_metric"}"#] {
+            let error = plan_promql_query(&engine, query, &ctx).await.unwrap_err();
+            let message = common_error::ext::ErrorExt::output_msg(&error);
+            assert!(
+                message.contains("ordinary time-series tables"),
+                "{query}: {message}"
+            );
+        }
+
+        for query in [
+            r#"{__name__=~"no_such_.*"}"#,
+            r#"{__name__=~"some_.*"}"#,
+            r#"{__name__=~"phy"}"#,
+        ] {
+            let plan = plan_promql_query(&engine, query, &ctx)
+                .await
+                .unwrap_or_else(|error| panic!("{query}: {error}"));
+            assert!(
+                !fused_series_nodes(&plan).is_empty(),
+                "{query}: {}",
+                plan.display_indent()
+            );
+        }
+
+        for query in ["split_metric", r#"{__name__="split_metric"}"#] {
+            let named = plan_promql_query(&engine, query, &ctx)
+                .await
+                .unwrap_or_else(|error| panic!("{query}: {error}"));
+            assert!(
+                named.display_indent().to_string().contains("split_metric"),
+                "{query}: {}",
+                named.display_indent()
+            );
+        }
+
+        let stmt = QueryLanguageParser::parse_promql(&prom_query(r#"{__name__=~"split.*"}"#), &ctx)
+            .unwrap();
+        let error = engine
+            .planner()
+            .plan_relation(&stmt, ctx.clone())
+            .await
+            .unwrap_err();
+        let message = common_error::ext::ErrorExt::output_msg(&error);
+        assert!(message.contains("ordinary time-series tables"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn test_ordinary_table_discovery_protection_is_only_for_automatic_tql() {
+        let engine = create_promql_test_engine();
+        let query = r#"{__name__=~"split.*"}"#;
+
+        let explicit_native = promql_query_ctx_with_channel(
+            Channel::HttpSql,
+            Some("true"),
+            MetricDiscoveryScope::Unrestricted,
+        );
+        let plan = plan_promql_query(&engine, query, &explicit_native)
+            .await
+            .unwrap();
+        assert!(!fused_series_nodes(&plan).is_empty());
+
+        for channel in [Channel::Prometheus, Channel::Promql] {
+            let http =
+                promql_query_ctx_with_channel(channel, None, MetricDiscoveryScope::Unrestricted);
+            let plan = plan_promql_query(&engine, query, &http).await.unwrap();
+            assert!(!fused_series_nodes(&plan).is_empty(), "{channel}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ordinary_table_discovery_respects_the_discovery_scope() {
+        let engine = create_promql_test_engine();
+        let query = r#"{__name__=~"split.*"}"#;
+
+        let denied = promql_query_ctx_with_channel(
+            Channel::HttpSql,
+            None,
+            allowed_discovery_scope(&["some_metric"]),
+        );
+        let plan = plan_promql_query(&engine, query, &denied).await.unwrap();
+        assert!(!fused_series_nodes(&plan).is_empty());
+
+        let allowed = promql_query_ctx_with_channel(
+            Channel::HttpSql,
+            None,
+            allowed_discovery_scope(&["split_metric"]),
+        );
+        let error = plan_promql_query(&engine, query, &allowed)
+            .await
+            .unwrap_err();
+        let message = common_error::ext::ErrorExt::output_msg(&error);
+        assert!(message.contains("ordinary time-series tables"), "{message}");
+    }
+
+    /// A Narthex-backed relation publishes the native rows, without the per-row name column the
+    /// Prometheus HTTP response reads.
+    ///
+    /// The existing planner refuses a Narthex table, so there is no legacy schema to publish over
+    /// the native answer. `count` is the shape that tells the two planners apart: the native rows
+    /// hold a `Float64`, while the existing planner counts in an integer.
+    #[tokio::test]
+    async fn a_narthex_relation_publishes_the_native_rows_without_the_name_column() {
+        let engine =
+            create_promql_test_engine_with_narthex(crate::options::QueryOptions::default(), false);
+        let query_ctx = promql_query_ctx(None, MetricDiscoveryScope::Unavailable);
+        let query = "count(some_metric)";
+        let stmt = QueryLanguageParser::parse_promql(&prom_query(query), &query_ctx).unwrap();
+        let relation = engine
+            .planner()
+            .plan_relation(&stmt, query_ctx)
+            .await
+            .unwrap_or_else(|error| panic!("{query}: {error}"));
+        assert!(
+            !fused_series_nodes(&relation).is_empty(),
+            "{query}: {}",
+            relation.display_indent()
+        );
+        let value = promql_parser::parser::parse(query).unwrap().to_string();
+        let fields = relation.schema().fields();
+        assert_eq!(
+            vec!["timestamp".to_string(), value],
+            fields
+                .iter()
+                .map(|field| field.name().clone())
+                .collect::<Vec<_>>(),
+            "{query}: {}",
+            relation.display_indent()
+        );
+        assert_eq!(
+            &DataType::Float64,
+            fields[1].data_type(),
+            "{query}: {}",
+            relation.display_indent()
+        );
+        assert!(
+            fields
+                .iter()
+                .all(|field| !datatypes::schema::is_metric_name_field(field)),
+            "the relation publishes no per-row name column: {}",
+            relation.schema()
+        );
+    }
+
+    /// A Flat-backed relation still refuses a column the existing planner cannot fill.
+    #[tokio::test]
+    async fn a_flat_relation_whose_planners_disagree_on_a_column_is_refused() {
+        let engine = create_promql_test_engine();
+        let query_ctx = promql_query_ctx(Some("true"), MetricDiscoveryScope::Unavailable);
+        let query = "count(some_metric)";
+        let stmt = QueryLanguageParser::parse_promql(&prom_query(query), &query_ctx).unwrap();
+        let error = engine
+            .planner()
+            .plan_relation(&stmt, query_ctx)
+            .await
+            .unwrap_err();
+        let message = common_error::ext::ErrorExt::output_msg(&error);
+        assert!(
+            message.contains("Native PromQL columns cannot be published"),
+            "{query}: {message}"
+        );
     }
 
     #[test]

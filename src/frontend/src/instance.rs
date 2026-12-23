@@ -35,7 +35,7 @@ mod query_option_value;
 mod region_query;
 mod schema_selection;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock, atomic};
@@ -1737,7 +1737,7 @@ struct MetricDiscoveryVisitor {
     /// any selector is not discoverable, the check must stay unresolved rather than be replaced by
     /// a set that silently stops naming a table the query reads.
     all_unresolved_are_discoverable: bool,
-    schemas: HashSet<String>,
+    name_matchers: HashMap<String, Vec<Vec<Matcher>>>,
     current_schema: String,
     /// Addresses of the label selectors of `info` calls, which the walk reaches after their call.
     /// Compared only, never read through; plain integers keep the visitor `Send` across awaits.
@@ -1824,7 +1824,10 @@ impl MetricDiscoveryVisitor {
             })
             .map(|m| m.value.clone())
             .unwrap_or_else(|| self.current_schema.clone());
-        self.schemas.insert(effective_schema);
+        self.name_matchers
+            .entry(effective_schema)
+            .or_default()
+            .push(names);
     }
 }
 
@@ -1860,9 +1863,7 @@ impl ExprVisitor for MetricDiscoveryVisitor {
 }
 
 impl Instance {
-    /// Bounds the metric tables this request may discover by the caller's grants, before anything
-    /// reads the catalog. `Unavailable` would make the planner decline discovery entirely, so this
-    /// always resolves to something explicit.
+    /// Collects the discovery targets for the permission check before planning.
     async fn prepare_metric_discovery_scope(
         &self,
         expr: &promql_parser::parser::Expr,
@@ -1880,8 +1881,7 @@ impl Instance {
         })
     }
 
-    /// [`Self::prepare_metric_discovery_scope`] for the expressions one request evaluates, keeping
-    /// each discovered table that `req` may read.
+    /// Collects the discovery targets for all expressions in the same request.
     async fn prepare_metric_discovery_scope_with(
         &self,
         exprs: &[promql_parser::parser::Expr],
@@ -1905,9 +1905,32 @@ impl Instance {
         if !visitor.needs_discovery {
             return Ok(());
         }
-        let schemas = visitor.schemas;
+        let native_promql = query::promql::planner::native_promql_resolved(
+            query_ctx,
+            self.query_engine
+                .engine_state()
+                .experimental_native_promql(),
+        )
+        .map_err(BoxedError::new)
+        .context(ExternalSnafu)?;
+        // Default PromQL must authorize every matched name together, even when the
+        // statement cannot be expanded (for example, two discovery selectors).
+        // Explicit Native and TQL retain their grants-bounded discovery semantics.
+        let require_all = matches!(req, PermissionReq::Action(PROMQL_QUERY)) && !native_promql;
+        let native_option_stated = query_ctx
+            .extension(query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY)
+            .is_some()
+            || query_ctx
+                .configuration_parameter()
+                .query_options()
+                .contains_key(query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY);
+        // Automatic TQL's ordinary-name guard reads this scope to decide visibility.
+        let include_ordinary = matches!(req, PermissionReq::SqlStatement(_))
+            && !native_promql
+            && !native_option_stated
+            && !matches!(query_ctx.channel(), Channel::Prometheus | Channel::Promql);
         let mut allowed = HashSet::new();
-        for schema in schemas {
+        for (schema, selectors) in visitor.name_matchers {
             let mut tables = self
                 .catalog_manager
                 .tables(query_ctx.current_catalog(), &schema, Some(query_ctx))
@@ -1917,9 +1940,20 @@ impl Instance {
             tables.sort_by_key(|table| table.table_info().name.clone());
             for table in tables {
                 let info = table.table_info();
-                if info.meta.engine != store_api::metric_engine_consts::METRIC_ENGINE_NAME
-                    || info.is_physical_table()
-                {
+                let logical_metric = info.meta.engine
+                    == store_api::metric_engine_consts::METRIC_ENGINE_NAME
+                    && !info.is_physical_table();
+                let matching_ordinary = include_ordinary
+                    && info.meta.engine != store_api::metric_engine_consts::METRIC_ENGINE_NAME
+                    && info.table_type == table::metadata::TableType::Base
+                    && !info.is_physical_table()
+                    && table.schema().timestamp_column().is_some()
+                    && selectors.iter().any(|matchers| {
+                        matchers
+                            .iter()
+                            .all(|matcher| matcher.is_match(info.name.as_str()))
+                    });
+                if !logical_metric && !matching_ordinary {
                     continue;
                 }
                 if info.catalog_name != query_ctx.current_catalog() || info.schema_name != schema {
@@ -1930,6 +1964,17 @@ impl Instance {
                     &schema,
                     info.name.as_str(),
                 );
+                if require_all {
+                    if selectors.iter().any(|matchers| {
+                        matchers
+                            .iter()
+                            .all(|matcher| matcher.is_match(&target.table))
+                    }) {
+                        // do_query_parsed checks the entire set alongside the statically named tables.
+                        allowed.insert(target);
+                    }
+                    continue;
+                }
                 match checker.as_ref().check_permission_with_table_targets(
                     query_ctx.current_user(),
                     req.clone(),
@@ -1939,12 +1984,6 @@ impl Instance {
                     Ok(_) => {
                         allowed.insert(target);
                     }
-                    // A rejected metric is skipped rather than failing the query, which is what
-                    // makes discovery mean "every metric you can see": a table the caller cannot
-                    // read is one the expression never mentions, the same way a query naming it
-                    // would be rejected only where it names it. The split route instead rejects a
-                    // query whose name matchers reach a denied table, so the same regex query
-                    // answers with the readable metrics here and with `PermissionDenied` there.
                     Err(error)
                         if error.status_code()
                             == common_error::status_code::StatusCode::PermissionDenied => {}
@@ -2029,8 +2068,7 @@ impl PrometheusHandler for Instance {
             QueryStatement::Promql(eval_stmt, _) => &eval_stmt.expr,
             _ => unreachable!("query is parsed from promql"),
         };
-        // Authorization precedes any catalog read for discovery, so a denied name never reaches
-        // the plan, an error message, or an output column.
+        // Resolve discovery and static targets before handing the expression to the planner.
         let mut scoped_ctx = query_ctx.clone();
         self.prepare_metric_discovery_scope(parsed_expr, &mut scoped_ctx)
             .await?;
@@ -2227,20 +2265,28 @@ impl PrometheusHandler for Instance {
         schema: &str,
         ctx: &QueryContextRef,
     ) -> server_error::Result<Vec<String>> {
-        self.handle_query_metric_names(matchers, schema, ctx, Some(MAX_METRICS_NUM))
+        let names = self
+            .handle_query_metric_names(matchers, schema, ctx)
             .await
             .map_err(BoxedError::new)
-            .context(ExecuteQuerySnafu)
+            .context(ExecuteQuerySnafu)?;
+        ensure!(
+            names.len() <= MAX_METRICS_NUM,
+            server_error::InvalidQuerySnafu {
+                reason: format!(
+                    "PromQL discovery exceeds the limit of {MAX_METRICS_NUM} metrics; narrow the name matcher"
+                ),
+            }
+        );
+        Ok(names)
     }
 
-    async fn legacy_discovery_metric_names(
+    async fn discovery_narthex_table(
         &self,
-        static_targets: Vec<PermissionTableTarget>,
-        matchers: Vec<Matcher>,
-        schema: &str,
-        ctx: &QueryContextRef,
-    ) -> server_error::Result<Vec<String>> {
-        self.handle_legacy_discovery_metric_names(static_targets, matchers, schema, ctx)
+        static_targets: &[PermissionTableTarget],
+        discovered: &[PermissionTableTarget],
+    ) -> server_error::Result<Option<String>> {
+        self.handle_discovery_narthex_table(static_targets, discovered)
             .await
     }
 
@@ -6854,123 +6900,97 @@ mod tests {
         .await?;
         let ctx = test_query_ctx(1);
 
-        let result = PrometheusHandler::legacy_discovery_metric_names(
-            &instance,
-            vec![PermissionTableTarget::new(
-                ctx.current_catalog(),
-                "public",
-                "static_target",
-            )],
-            vec![Matcher::new(
-                promql_parser::label::MatchOp::NotEqual,
-                "__name__",
-                "",
-            )],
-            "public",
-            &ctx,
-        )
-        .await;
-        assert!(
-            matches!(result, Err(ref error) if error.status_code() == StatusCode::PermissionDenied),
-            "{result:?}"
-        );
-
-        Ok(())
-    }
-
-    async fn test_narthex_beyond_expansion_instance(plugins: Plugins) -> TestResult<Instance> {
-        let catalog = catalog::memory::MemoryCatalogManager::with_default_setup();
-        let mut physical = test_table_info(999, "physical_metric")?;
-        physical.meta.engine = METRIC_ENGINE_NAME.to_string();
-        physical
-            .meta
-            .options
-            .extra_options
-            .insert(PHYSICAL_TABLE_METADATA_KEY.to_string(), String::new());
-        physical.meta.options.extra_options.insert(
-            store_api::mito_engine_options::SST_FORMAT_KEY.to_string(),
-            "narthex".to_string(),
-        );
-        {
-            let register = |name: &str, id: u32, table: TableRef| {
-                catalog
-                    .register_table_sync(catalog::RegisterTableRequest {
-                        catalog: "greptime".to_string(),
-                        schema: "public".to_string(),
-                        table_name: name.to_string(),
-                        table_id: id,
-                        table,
-                    })
-                    .unwrap();
-            };
-            register(
-                "physical_metric",
-                999,
-                EmptyTable::from_table_info(&physical),
-            );
-            register("nx_beyond", 1026, test_logical_table(1026, "nx_beyond")?);
-        }
-        let flat_names = (0..1024)
-            .map(|index| format!("flat_{index}"))
-            .collect::<Vec<_>>();
-        let mut rows = flat_names
-            .iter()
-            .map(|name| (name.as_str(), "on_physical_table=flat_missing"))
-            .collect::<Vec<_>>();
-        rows.push(("nx_beyond", "on_physical_table=physical_metric"));
-        test_instance_with_catalog_manager(
-            catalog,
-            test_table(1025, "target")?,
-            plugins,
-            Some(test_metric_names_table(&rows)),
-            Arc::new(NoopProcedureExecutor),
-        )
-        .await
-    }
-
-    #[tokio::test]
-    async fn test_legacy_discovery_rejects_narthex_beyond_expansion_limit() -> TestResult<()> {
-        let instance = test_narthex_beyond_expansion_instance(Plugins::new()).await?;
-        let ctx = test_query_ctx(1);
-        let matcher = || Matcher::new(promql_parser::label::MatchOp::NotEqual, "__name__", "");
-
-        let error = instance
-            .handle_legacy_discovery_metric_names(Vec::new(), vec![matcher()], "public", &ctx)
-            .await
-            .unwrap_err();
-        assert_eq!(StatusCode::Unsupported, error.status_code());
-        assert!(
-            error
-                .output_msg()
-                .contains("Legacy PromQL cannot query Narthex-backed table `nx_beyond`"),
-            "{}",
-            error.output_msg()
-        );
-
-        let plugins = Plugins::new();
-        plugins.insert::<PermissionCheckerRef>(Arc::new(RejectCombinedTargets(&[
-            "static_target",
-            "flat_0",
-            "nx_beyond",
-        ])));
-        let instance = test_narthex_beyond_expansion_instance(plugins).await?;
-        let result = instance
-            .handle_legacy_discovery_metric_names(
-                vec![PermissionTableTarget::new(
-                    "greptime",
-                    "public",
-                    "static_target",
-                )],
-                vec![matcher()],
+        let names = instance
+            .query_metric_names(
+                vec![Matcher::new(MatchOp::NotEqual, "__name__", "")],
                 "public",
                 &ctx,
             )
-            .await;
-        assert!(
-            matches!(result, Err(ref error) if error.status_code() == StatusCode::PermissionDenied),
-            "{result:?}"
-        );
+            .await
+            .unwrap();
+        assert_eq!(2, names.len());
+        let queries = names
+            .iter()
+            .map(|name| {
+                ParsedPromQuery::parse(metric_range_query(&format!("static_target + {name}")), &ctx)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let error = instance
+            .check_query_permission_parsed(&queries, &ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::PermissionDenied, error.status_code());
+        Ok(())
+    }
 
+    #[tokio::test]
+    async fn test_discovery_expansion_limit_rejects_instead_of_truncating() -> TestResult<()> {
+        let names = (0..=MAX_METRICS_NUM)
+            .map(|i| format!("metric_{i}"))
+            .collect::<Vec<_>>();
+        let rows = names
+            .iter()
+            .map(|name| (name.as_str(), "on_physical_table=physical_metric"))
+            .collect::<Vec<_>>();
+        let instance = test_instance_with_plugins_and_metric_names(
+            test_logical_table(1024, "metric_0")?,
+            test_logical_table(1025, "target")?,
+            Plugins::new(),
+            Some(test_metric_names_table(&rows)),
+        )
+        .await?;
+        let ctx = test_query_ctx(1);
+        let names = instance
+            .query_metric_names(
+                vec![Matcher::new(MatchOp::NotEqual, "__name__", "metric_0")],
+                "public",
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(MAX_METRICS_NUM, names.len());
+        let error = instance
+            .query_metric_names(
+                vec![Matcher::new(MatchOp::NotEqual, "__name__", "")],
+                "public",
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::InvalidArguments, error.status_code());
+        assert!(error.output_msg().contains(&MAX_METRICS_NUM.to_string()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_discovery_fails_closed_on_missing_physical_binding() -> TestResult<()> {
+        let instance =
+            test_metric_discovery_instance(Arc::new(RejectUnresolvedPermissionChecker)).await?;
+        let absent = [PermissionTableTarget::new(
+            "greptime",
+            "public",
+            "missing_metric",
+        )];
+        assert_eq!(
+            None,
+            instance
+                .discovery_narthex_table(&absent, &[])
+                .await
+                .unwrap()
+        );
+        let missing_owner = [PermissionTableTarget::new(
+            "greptime",
+            "public",
+            "cpu_usage",
+        )];
+        for discovered in [&absent, &missing_owner] {
+            let error = instance
+                .discovery_narthex_table(&[], discovered)
+                .await
+                .unwrap_err();
+            assert_eq!(StatusCode::Unexpected, error.status_code());
+        }
         Ok(())
     }
 
@@ -8455,10 +8475,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(
-            vec!["target".to_string()],
-            allowed_tables(ctx.metric_discovery_scope())
-        );
+        assert!(allowed_tables(ctx.metric_discovery_scope()).is_empty());
         assert!(
             ctx.extension(NATIVE_PROMQL_OPTION).is_none(),
             "computing the scope must not state the option"
@@ -8471,6 +8488,23 @@ mod tests {
             "the route stays on the engine default"
         );
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_default_multi_discovery_rejects_a_denied_match_before_planning() -> TestResult<()>
+    {
+        let instance = test_metric_discovery_instance(Arc::new(RejectCombinedTargets(&[
+            "cpu_usage",
+            "target",
+        ])))
+        .await?;
+        let ctx = test_query_ctx(1);
+        let query = metric_range_query(r#"sum({__name__=~"cpu.*"}) + sum({__name__=~"target.*"})"#);
+        let error = PrometheusHandler::do_query(&instance, &query, ctx)
+            .await
+            .unwrap_err();
+        assert_eq!(StatusCode::PermissionDenied, error.status_code());
         Ok(())
     }
 
@@ -8726,6 +8760,86 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(StatusCode::PermissionDenied, err.status_code());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_automatic_tql_scope_authorizes_matching_ordinary_names_for_guard()
+    -> TestResult<()> {
+        let plugins = Plugins::new();
+        plugins.insert::<PermissionCheckerRef>(Arc::new(RejectUnresolvedPermissionChecker));
+        let catalog = catalog::memory::MemoryCatalogManager::new_with_table(test_logical_table(
+            1024,
+            "cpu_metric",
+        )?);
+        for (table_id, table_name) in [
+            (1026, "cpu_ordinary"),
+            (1027, "denied"),
+            (1028, "other_ordinary"),
+        ] {
+            catalog
+                .register_table_sync(catalog::RegisterTableRequest {
+                    catalog: "greptime".to_string(),
+                    schema: "public".to_string(),
+                    table_name: table_name.to_string(),
+                    table_id,
+                    table: test_table(table_id, table_name)?,
+                })
+                .with_context(|_| RegisterTableSnafu {
+                    table_name: table_name.to_string(),
+                })?;
+        }
+        let instance = test_instance_with_catalog_manager(
+            catalog,
+            test_logical_table(1025, "target")?,
+            plugins,
+            None,
+            Arc::new(NoopProcedureExecutor),
+        )
+        .await?;
+        let sql = r#"TQL EVAL (0, 10, '5s') {__name__=~"cpu_.*|denied"}"#;
+        let statement = parse_one_sql(sql);
+        let ctx = test_query_ctx(1);
+        let planning_ctx = instance
+            .check_sql_permission(&statement, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            vec![
+                "cpu_metric".to_string(),
+                "cpu_ordinary".to_string(),
+                "target".to_string(),
+            ],
+            allowed_tables(planning_ctx.metric_discovery_scope())
+        );
+
+        let Statement::Tql(tql) = statement else {
+            unreachable!()
+        };
+        let error = instance
+            .statement_executor()
+            .plan_tql(tql, &planning_ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:?}").contains("ordinary time-series tables"),
+            "{error:?}"
+        );
+
+        let native_ctx = test_query_ctx(1);
+        native_ctx
+            .configuration_parameter()
+            .set_query_option(NATIVE_PROMQL_OPTION, "true")
+            .unwrap();
+        let native_planning_ctx = instance
+            .check_sql_permission(&parse_one_sql(sql), &native_ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            vec!["cpu_metric".to_string(), "target".to_string()],
+            allowed_tables(native_planning_ctx.metric_discovery_scope())
+        );
 
         Ok(())
     }

@@ -259,7 +259,8 @@ pub enum Error {
 
     #[snafu(display(
         "Legacy PromQL cannot query Narthex-backed table `{table}`; \
-         use Native PromQL with experimental_narthex=true"
+         use Native PromQL with experimental_narthex=true. \
+         Views over Narthex metrics are not supported"
     ))]
     NarthexTableUnsupported {
         table: String,

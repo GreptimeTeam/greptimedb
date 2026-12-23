@@ -22384,27 +22384,18 @@ async fn narthex_native_histograms_match_parquet() {
         let narthex = tables[0].0;
         let flat = tables[1].0;
         let metrics = tables.iter().map(|(metric, _)| *metric).collect::<Vec<_>>();
-        // The aggregates over histograms run on the existing route only: the native planner
-        // fails to plan their split state, whatever the storage. The existing route answers
-        // the flat table; Narthex answers only on the native route.
-        for (query, supports_native) in [
-            ("histogram_quantile(0.9, rate({m}[5m]))", true),
-            ("histogram_count(rate({m}[5m]))", true),
-            ("histogram_sum({m})", true),
-            (
-                "histogram_quantile(0.5, sum by (job) (rate({m}[5m])))",
-                false,
-            ),
-            ("histogram_count(sum by (job) (rate({m}[5m])))", false),
+        for query in [
+            "histogram_quantile(0.9, rate({m}[5m]))",
+            "histogram_count(rate({m}[5m]))",
+            "histogram_sum({m})",
+            "histogram_quantile(0.5, sum by (job) (rate({m}[5m])))",
+            "histogram_count(sum by (job) (rate({m}[5m])))",
         ] {
             let flat_query = query.replace("{m}", flat);
             let flat_sql = format!("TQL EVAL (0, 600, '60s') {flat_query}");
             let legacy =
                 float_answer_rows(native_tql_output(instance, &flat_sql, false).await).await;
             assert!(!legacy.is_empty(), "{stage}: {flat_sql} answered nothing");
-            if !supports_native {
-                continue;
-            }
             let flat_analyze = native_tql_output(
                 instance,
                 &format!("TQL ANALYZE (0, 600, '60s') {flat_query}"),

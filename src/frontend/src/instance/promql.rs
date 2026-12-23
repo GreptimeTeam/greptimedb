@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use auth::{PROMQL_QUERY, PermissionReq, PermissionTableTarget, PermissionTableTargets};
+use auth::PermissionTableTarget;
 use client::OutputData;
 use common_catalog::format_full_table_name;
 use common_error::ext::BoxedError;
@@ -40,9 +40,14 @@ use servers_api::prometheus_handler::{
 };
 use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt};
-use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
+use store_api::metric_engine_consts::{
+    DATA_SCHEMA_TABLE_ID_COLUMN_NAME, LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME,
+};
+use store_api::mito_engine_options::SST_FORMAT_KEY;
 use store_api::storage::TableId;
 use table::TableRef;
+use table::metadata::TableInfoRef;
+use table::table_name::TableName;
 
 pub(super) use self::permission::{filter_metadata_metric_names, filter_metadata_schema_names};
 use crate::error::{
@@ -78,7 +83,6 @@ impl Instance {
         matchers: Vec<Matcher>,
         schema: &str,
         ctx: &QueryContextRef,
-        limit: Option<usize>,
     ) -> Result<Vec<String>> {
         let _timer = crate::metrics::PROMQL_QUERY_METRICS_ELAPSED
             .with_label_values(&[ctx.get_db_string().as_str()])
@@ -93,9 +97,14 @@ impl Instance {
                 table_name: "greptime.information_schema.tables",
             })?;
 
-        let logical_plan =
-            prometheus::metric_name_matchers_to_plan(dataframe, matchers, schema, ctx, limit)
-                .context(PrometheusMetricNamesQueryPlanSnafu)?;
+        let logical_plan = prometheus::metric_name_matchers_to_plan(
+            dataframe,
+            matchers,
+            schema,
+            ctx,
+            Some(prometheus::MAX_METRICS_NUM + 1),
+        )
+        .context(PrometheusMetricNamesQueryPlanSnafu)?;
 
         let results = self
             .query_engine
@@ -124,58 +133,120 @@ impl Instance {
         Ok(results)
     }
 
-    pub(crate) async fn handle_legacy_discovery_metric_names(
+    async fn discovery_table_infos(
         &self,
-        static_targets: Vec<PermissionTableTarget>,
-        matchers: Vec<Matcher>,
-        schema: &str,
-        ctx: &QueryContextRef,
-    ) -> server_error::Result<Vec<String>> {
-        let mut metric_names = self
-            .handle_query_metric_names(matchers, schema, ctx, None)
-            .await
-            .map_err(BoxedError::new)
-            .context(ExecuteQuerySnafu)?;
-
-        let mut targets = static_targets;
-        targets.extend(
-            metric_names.iter().map(|name| {
-                PermissionTableTarget::new(ctx.current_catalog(), schema, name.as_str())
-            }),
-        );
-        let tables = targets
-            .iter()
-            .map(|target| (Some(target.schema.clone()), target.table.clone()))
-            .collect::<Vec<_>>();
-        self.check_server_table_permission(
-            ctx,
-            PermissionReq::Action(PROMQL_QUERY),
-            PermissionTableTargets::resolved(targets),
-        )
-        .await?;
-
-        let engine_context = self
-            .query_engine
-            .engine_context(ctx.clone())
-            .map_err(BoxedError::new)
-            .context(ExecuteQuerySnafu)?;
-        if let Some(table) = query::planner::first_narthex_table(
-            self.query_engine.engine_state(),
-            &engine_context,
-            &tables,
-        )
-        .await
-        .map_err(BoxedError::new)
-        .context(ExecuteQuerySnafu)?
-        {
-            return Err(BoxedError::new(
-                query::promql::error::NarthexTableUnsupportedSnafu { table }.build(),
-            ))
-            .context(ExecuteQuerySnafu);
+        names: &[TableName],
+        static_count: usize,
+    ) -> server_error::Result<Vec<TableInfoRef>> {
+        // A missing or renamed binding must not turn a native aggregate into partial Flat results.
+        let unresolved = || server_error::UnexpectedResultSnafu {
+            reason: "could not resolve the complete set of PromQL discovery tables",
+        };
+        let resolved = self.catalog_manager.table_ids(names).await?;
+        if resolved.len() != names.len() {
+            return unresolved().fail();
         }
+        // A missing named selector reads an empty vector. Once an ID is found,
+        // its metadata and physical binding must resolve just like a discovered ID.
+        let mut ids = Vec::with_capacity(names.len());
+        let mut bound_names = Vec::with_capacity(names.len());
+        for (index, (name, id)) in names.iter().zip(resolved).enumerate() {
+            if let Some(id) = id {
+                ids.push(id);
+                bound_names.push(name);
+            } else if index >= static_count {
+                return unresolved().fail();
+            }
+        }
+        let infos = self
+            .catalog_manager
+            .table_infos_by_ids(&ids)
+            .await?
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .with_context(unresolved)?;
+        if infos.len() != bound_names.len()
+            || infos.iter().zip(bound_names).any(|(info, name)| {
+                info.catalog_name != name.catalog_name
+                    || info.schema_name != name.schema_name
+                    || info.name != name.table_name
+            })
+        {
+            return unresolved().fail();
+        }
+        Ok(infos)
+    }
 
-        metric_names.truncate(prometheus::MAX_METRICS_NUM);
-        Ok(metric_names)
+    pub(super) async fn handle_discovery_narthex_table(
+        &self,
+        static_targets: &[PermissionTableTarget],
+        discovered: &[PermissionTableTarget],
+    ) -> server_error::Result<Option<String>> {
+        let names = static_targets
+            .iter()
+            .chain(discovered)
+            .map(|target| TableName::new(&target.catalog, &target.schema, &target.table))
+            .collect::<Vec<_>>();
+        let mut owners = HashMap::new();
+        let mut narthex = None;
+        for info in self
+            .discovery_table_infos(&names, static_targets.len())
+            .await?
+        {
+            if info.meta.engine != METRIC_ENGINE_NAME {
+                if info
+                    .meta
+                    .options
+                    .extra_options
+                    .get(SST_FORMAT_KEY)
+                    .is_some_and(|format| format.eq_ignore_ascii_case("narthex"))
+                {
+                    narthex = Some(info.name.clone());
+                }
+            } else if info.is_physical_table() {
+                if info.meta.options.is_narthex_physical_table() {
+                    narthex = Some(info.name.clone());
+                }
+            } else {
+                // A logical table's format hint can be stale. Resolve each owner only once.
+                let physical = info
+                    .meta
+                    .options
+                    .extra_options
+                    .get(LOGICAL_TABLE_METADATA_KEY)
+                    .context(server_error::UnexpectedResultSnafu {
+                        reason: "missing physical binding for a discovered metric",
+                    })?;
+                owners
+                    .entry(TableName::new(
+                        &info.catalog_name,
+                        &info.schema_name,
+                        physical,
+                    ))
+                    .or_insert_with(|| info.name.clone());
+            }
+        }
+        if owners.is_empty() {
+            return Ok(narthex);
+        }
+        let (names, metrics): (Vec<_>, Vec<_>) = owners.into_iter().unzip();
+        for (owner, metric) in self
+            .discovery_table_infos(&names, 0)
+            .await?
+            .into_iter()
+            .zip(metrics)
+        {
+            if owner.meta.engine != METRIC_ENGINE_NAME || !owner.is_physical_table() {
+                return server_error::UnexpectedResultSnafu {
+                    reason: "invalid physical binding for a discovered metric",
+                }
+                .fail();
+            }
+            if owner.meta.options.is_narthex_physical_table() {
+                narthex = Some(metric);
+            }
+        }
+        Ok(narthex)
     }
 
     #[tracing::instrument(skip_all)]

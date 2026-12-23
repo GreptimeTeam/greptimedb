@@ -2910,6 +2910,79 @@ pub async fn test_prometheus_native_bare_selector_mixed_fields_and_units(store_t
     instance.guard.remove_all().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_prometheus_default_discovery_empty_operands() {
+    let mut instance = tests_integration::standalone::GreptimeDbStandaloneBuilder::new(
+        "prom_default_discovery_empty_operands",
+    )
+    .with_default_store_type(StorageType::File)
+    .build()
+    .await;
+    let client = prom_client(&instance).await;
+    prom_write(
+        &client,
+        "/v1/prometheus/write?physical_table=flat_phy",
+        vec![prom_series("alpha_total", &[("job", "api")], 2.0, 1000)],
+    )
+    .await;
+    for sql in [
+        "CREATE TABLE ordinary_series (ts TIMESTAMP TIME INDEX, job STRING, val DOUBLE)",
+        "INSERT INTO ordinary_series (ts, job, val) VALUES (1000, 'api', 100)",
+    ] {
+        let res = client
+            .get(&format!("/v1/sql?db=public&sql={}", encode(sql)))
+            .send()
+            .await;
+        assert_eq!(res.status(), StatusCode::OK, "{sql}");
+    }
+    for (query, expected) in [
+        (
+            r#"alpha_total or {__name__=~"no_such_.+"}"#,
+            json!([{"metric":{"__name__":"alpha_total", "job":"api"}, "value":[1.0,"2.0"]}]),
+        ),
+        (
+            r#"absent({__name__=~"no_such_.+"})"#,
+            json!([{"metric":{}, "value":[1.0,"1.0"]}]),
+        ),
+        (r#"missing_metric + {__name__=~"no_such_.+"}"#, json!([])),
+        (r#"missing_metric + {__name__=~"alpha_.+"}"#, json!([])),
+    ] {
+        let path = format!("/v1/prometheus/api/v1/query?query={}&time=1", encode(query));
+        let (status, body) = get(&client, &path).await;
+        assert_eq!(StatusCode::OK, status, "{query}: {body}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!("success", body["status"], "{query}: {body}");
+        assert_eq!(
+            json!({"resultType":"vector", "result":expected}),
+            body["data"],
+            "{query}"
+        );
+    }
+    for (path, expected) in [
+        (
+            format!(
+                "/v1/prometheus/api/v1/query?query={}&time=1",
+                encode(r#"sum({job="api"})"#)
+            ),
+            json!({"resultType": "vector", "result": [{"metric": {}, "value": [1.0, "2.0"]}]}),
+        ),
+        (
+            format!(
+                "/v1/prometheus/api/v1/query_range?query={}&start=1&end=1&step=1s",
+                encode(r#"sum({job="api"})"#)
+            ),
+            json!({"resultType": "matrix", "result": [{"metric": {}, "values": [[1.0, "2.0"]]}]}),
+        ),
+    ] {
+        let (status, body) = get(&client, &path).await;
+        assert_eq!(StatusCode::OK, status, "{path}: {body}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!("success", body["status"], "{path}: {body}");
+        assert_eq!(expected, body["data"], "{path}: {body}");
+    }
+    instance.guard.remove_all().await;
+}
+
 /// Native non-bare expressions with several discovery selectors are evaluated as written and
 /// authorized per discovered table, while operation, static target, legacy and bare-selector
 /// gates remain enforced.
@@ -4207,7 +4280,6 @@ pub async fn test_prom_http_api(store_type: StorageType) {
 
     let res = client
         .post("/v1/prometheus/api/v1/query_range?query=count by(__name__)({__name__=~'demo.*'})&start=1&end=100&step=5")
-        .header("x-greptime-hints", "query.experimental_native_promql=false")
         .header("Content-Type", "application/x-www-form-urlencoded")
         .send()
         .await;
@@ -4220,7 +4292,6 @@ pub async fn test_prom_http_api(store_type: StorageType) {
 
     let res = client
         .post("/v1/prometheus/api/v1/query_range?query=count by(__name__)({__name__=~'demo_metrics'})&start=1&end=100&step=5")
-        .header("x-greptime-hints", "query.experimental_native_promql=false")
         .header("Content-Type", "application/x-www-form-urlencoded")
         .send()
         .await;
@@ -9967,7 +10038,7 @@ pub async fn test_prometheus_labels_series_experimental_narthex(store_type: Stor
     }
     route.take_promql_executions();
 
-    let narthex_error = "Legacy PromQL cannot query Narthex-backed table `nx_metric`; use Native PromQL with experimental_narthex=true";
+    let narthex_error = "Legacy PromQL cannot query Narthex-backed table `nx_metric`; use Native PromQL with experimental_narthex=true. Views over Narthex metrics are not supported";
     let assert_legacy_error = |body: &str, error_type: Option<&str>| {
         let body: Value = serde_json::from_str(body).unwrap();
         assert_eq!(Some("error"), body["status"].as_str(), "{body}");
@@ -10833,6 +10904,40 @@ async fn test_prometheus_name_regex_permission_filtering() {
     ];
     let combined_regex = r#"{__name__=~"^(nx_requests|nx_flat)$"}"#;
     let denied_regex = r#"{__name__=~"^nx_requests$"}"#;
+    // Default discovery must never report a partial sum. Explicit Native non-bare
+    // queries retain their existing scope of readable metrics only.
+    let sum = encode(&format!("sum({combined_regex})")).into_owned();
+    for path in [
+        format!("/v1/prometheus/api/v1/query?query={sum}&time=1"),
+        format!("/v1/prometheus/api/v1/query_range?query={sum}&start=1&end=1&step=1"),
+    ] {
+        let (status, body) = get(&client, &path).await;
+        assert_eq!(StatusCode::FORBIDDEN, status, "{path}: {body}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!("PermissionDenied", body["errorType"], "{body}");
+        assert!(body.get("data").is_none(), "{body}");
+
+        let (status, body) = get(&client, &format!("{path}&experimental_narthex=true")).await;
+        assert_eq!(StatusCode::OK, status, "{path}: {body}");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        let result = &body["data"]["result"];
+        assert_eq!(1, result.as_array().unwrap().len(), "{body}");
+        let sample = if path.contains("query_range") {
+            &result[0]["values"][0]
+        } else {
+            &result[0]["value"]
+        };
+        assert_eq!("2.0", sample[1], "{body}");
+    }
+    // No matching names still require authorization of the other operand.
+    let denied = encode(r#"nx_requests or {__name__=~"no_such_.+"}"#);
+    let (status, body) = get(
+        &client,
+        &format!("/v1/prometheus/api/v1/query?query={denied}&time=1"),
+    )
+    .await;
+    assert_eq!(StatusCode::FORBIDDEN, status, "{body}");
+
     let no_values = json!({"status": "success", "data": []});
 
     for (endpoint, path) in endpoints {
