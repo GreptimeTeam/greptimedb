@@ -47,7 +47,10 @@ pub(crate) use crate::series_index::remote::{
 };
 pub(crate) use crate::series_index::task::{SeriesIndexTaskState, spawn_series_index_tasks};
 
-pub(crate) const MERGE_FAN_IN: usize = 4;
+const DEFAULT_MERGE_FAN_IN: usize = 4;
+// A merge must reduce the file count. Bound the readers opened concurrently by one job,
+// including jobs received from a datanode with a different fan-in setting.
+const MERGE_FAN_IN_RANGE: std::ops::RangeInclusive<usize> = 2..=64;
 
 pub(crate) const MIN_TS_COLUMN: &str = "__series_min_ts";
 pub(crate) const MAX_TS_COLUMN: &str = "__series_max_ts";
