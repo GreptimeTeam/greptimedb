@@ -332,17 +332,32 @@ pub(crate) trait State: Sync + Send + Debug {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use common_event_recorder::{EventTypeFilter, EventTypeFilterRef};
     use common_procedure::{
         ChildSubmissionOutcome, EventContext, EventTrigger, Procedure, ProcedureId, ProcedureState,
         RetryPhase,
     };
+    use common_procedure_test::MockContextProvider;
+    use futures::future::BoxFuture;
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::ddl::test_util::{create_logical_table, create_physical_table};
+    use crate::error;
+    use crate::key::table_info::TableInfoKey;
+    use crate::key::table_route::{TableRouteKey, TableRouteValue};
+    use crate::key::test_utils::new_test_table_info_with_name;
+    use crate::key::{MetadataKey, TableMetadataManager};
+    use crate::kv_backend::memory::MemoryKvBackend;
+    use crate::kv_backend::test_util::MockKvBackendBuilder;
+    use crate::kv_backend::{KvBackend, KvBackendRef};
     use crate::reconciliation::event::RECONCILE_CATALOG_EVENT_TYPE;
-    use crate::test_util::{MockDatanodeManager, new_ddl_context};
+    use crate::reconciliation::reconcile_database::reconcile_logical_tables::ReconcileLogicalTables;
+    use crate::reconciliation::reconcile_database::reconcile_tables::ReconcileTables;
+    use crate::rpc::store::{BatchGetRequest, RangeRequest, RangeResponse};
+    use crate::test_util::{MockDatanodeManager, new_ddl_context, new_ddl_context_with_kv_backend};
 
     struct DatabaseEventHarness {
         procedure_id: ProcedureId,
@@ -381,6 +396,185 @@ mod tests {
                 event_context: None,
             })
         }
+    }
+
+    /// A failed scan step is retried on the same procedure instance; every
+    /// table must still be reconciled.
+    #[tokio::test]
+    async fn reconcile_tables_rescans_after_scan_error() {
+        let memory = Arc::new(MemoryKvBackend::new());
+        let table_metadata_manager = TableMetadataManager::new(memory.clone());
+        for (table_id, name) in [(1024, "t1"), (1025, "t2"), (1026, "t3")] {
+            table_metadata_manager
+                .create_table_metadata(
+                    new_test_table_info_with_name(table_id, name),
+                    TableRouteValue::physical(vec![]),
+                    HashMap::new(),
+                )
+                .await
+                .unwrap();
+        }
+
+        let failed = Arc::new(AtomicBool::new(false));
+        let fail_key = TableRouteKey::new(1025).to_bytes();
+        let kv_backend = MockKvBackendBuilder::default()
+            .range_async_fn(Arc::new(
+                move |req: RangeRequest| -> BoxFuture<'static, error::Result<RangeResponse>> {
+                    let memory = memory.clone();
+                    let fail = req.key == fail_key && !failed.swap(true, Ordering::Relaxed);
+                    Box::pin(async move {
+                        if fail {
+                            return error::ElectionNoLeaderSnafu.fail();
+                        }
+                        memory.range(req).await
+                    })
+                },
+            ))
+            .build()
+            .unwrap();
+        let ddl_context = new_ddl_context_with_kv_backend(
+            Arc::new(MockDatanodeManager::new(())),
+            Arc::new(kv_backend),
+        );
+        let mut procedure = ReconcileDatabaseProcedure::new(
+            Context {
+                node_manager: ddl_context.node_manager,
+                table_metadata_manager: ddl_context.table_metadata_manager,
+                cache_invalidator: ddl_context.cache_invalidator,
+            },
+            "greptime".to_string(),
+            "public".to_string(),
+            false,
+            1,
+            ResolveStrategy::UseLatest,
+            false,
+        );
+        procedure.state = Box::new(ReconcileTables);
+        let procedure_ctx = ProcedureContext {
+            procedure_id: ProcedureId::random(),
+            provider: Arc::new(MockContextProvider::default()),
+            event_context: None,
+        };
+
+        let mut errors = 0;
+        let mut scheduled = vec![];
+        for _ in 0..10 {
+            match procedure.execute(&procedure_ctx).await {
+                Ok(Status::Suspended { .. }) => {
+                    // Stands in for the children finishing.
+                    for meta in procedure
+                        .context
+                        .volatile_ctx
+                        .inflight_subprocedures
+                        .drain(..)
+                    {
+                        let SubprocedureMeta::PhysicalTable(meta) = meta else {
+                            unreachable!()
+                        };
+                        scheduled.push(meta.table_id);
+                    }
+                }
+                Ok(_) => break,
+                Err(e) => {
+                    assert!(e.is_retry_later(), "{e:?}");
+                    errors += 1;
+                }
+            }
+        }
+        assert_eq!(errors, 1);
+        scheduled.sort_unstable();
+        scheduled.dedup();
+        assert_eq!(scheduled, vec![1024, 1025, 1026]);
+    }
+
+    /// Building a logical tables procedure fails after its tables were taken from
+    /// the pending map; the retry must still reconcile them.
+    #[tokio::test]
+    async fn reconcile_logical_tables_rescans_after_build_error() {
+        let memory: KvBackendRef = Arc::new(MemoryKvBackend::new());
+        let setup_context =
+            new_ddl_context_with_kv_backend(Arc::new(MockDatanodeManager::new(())), memory.clone());
+        let physical_table_id = create_physical_table(&setup_context, "phy").await;
+        let mut logical_table_ids = vec![
+            create_logical_table(setup_context.clone(), physical_table_id, "l1").await,
+            create_logical_table(setup_context, physical_table_id, "l2").await,
+        ];
+
+        let failed = Arc::new(AtomicBool::new(false));
+        let fail_key = TableInfoKey::new(physical_table_id).to_bytes();
+        let batch_get_backend = memory.clone();
+        let kv_backend = MockKvBackendBuilder::default()
+            .batch_get_fn(Arc::new(move |req: BatchGetRequest| {
+                futures::executor::block_on(batch_get_backend.batch_get(req))
+            }))
+            .range_async_fn(Arc::new(
+                move |req: RangeRequest| -> BoxFuture<'static, error::Result<RangeResponse>> {
+                    let memory = memory.clone();
+                    let fail = req.key == fail_key && !failed.swap(true, Ordering::Relaxed);
+                    Box::pin(async move {
+                        if fail {
+                            return error::ElectionNoLeaderSnafu.fail();
+                        }
+                        memory.range(req).await
+                    })
+                },
+            ))
+            .build()
+            .unwrap();
+        let ddl_context = new_ddl_context_with_kv_backend(
+            Arc::new(MockDatanodeManager::new(())),
+            Arc::new(kv_backend),
+        );
+        let mut procedure = ReconcileDatabaseProcedure::new(
+            Context {
+                node_manager: ddl_context.node_manager,
+                table_metadata_manager: ddl_context.table_metadata_manager,
+                cache_invalidator: ddl_context.cache_invalidator,
+            },
+            "greptime".to_string(),
+            "public".to_string(),
+            false,
+            1,
+            ResolveStrategy::UseLatest,
+            false,
+        );
+        procedure.state = Box::new(ReconcileLogicalTables);
+        let procedure_ctx = ProcedureContext {
+            procedure_id: ProcedureId::random(),
+            provider: Arc::new(MockContextProvider::default()),
+            event_context: None,
+        };
+
+        let mut errors = 0;
+        let mut scheduled = vec![];
+        for _ in 0..10 {
+            match procedure.execute(&procedure_ctx).await {
+                Ok(Status::Suspended { .. }) => {
+                    // Stands in for the children finishing.
+                    for meta in procedure
+                        .context
+                        .volatile_ctx
+                        .inflight_subprocedures
+                        .drain(..)
+                    {
+                        let SubprocedureMeta::LogicalTable(meta) = meta else {
+                            unreachable!()
+                        };
+                        scheduled.extend(meta.logical_tables.into_iter().map(|(id, _)| id));
+                    }
+                }
+                Ok(_) => break,
+                Err(e) => {
+                    assert!(e.is_retry_later(), "{e:?}");
+                    errors += 1;
+                }
+            }
+        }
+        assert_eq!(errors, 1);
+        scheduled.sort_unstable();
+        scheduled.dedup();
+        logical_table_ids.sort_unstable();
+        assert_eq!(scheduled, logical_table_ids);
     }
 
     #[test]

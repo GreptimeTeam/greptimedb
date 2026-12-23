@@ -47,15 +47,18 @@ impl State for ReconcileDatabases {
             ctx.volatile_ctx.schemas = Some(schemas);
         }
 
-        if let Some(catalog) = ctx
-            .volatile_ctx
-            .schemas
-            .as_mut()
-            .unwrap()
-            .try_next()
-            .await?
-        {
-            return Self::schedule_reconcile_database(ctx, catalog);
+        let next_schema = ctx.volatile_ctx.schemas.as_mut().unwrap().try_next().await;
+        let next_schema = match next_schema {
+            Ok(next_schema) => next_schema,
+            Err(err) => {
+                // The schema stream ends at its first error, so the retry scans again from
+                // the start.
+                ctx.volatile_ctx.schemas = None;
+                return Err(err);
+            }
+        };
+        if let Some(schema) = next_schema {
+            return Self::schedule_reconcile_database(ctx, schema);
         }
 
         Ok((Box::new(ReconcileCatalogEnd), Status::executing(false)))
