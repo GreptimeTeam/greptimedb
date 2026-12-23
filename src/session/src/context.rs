@@ -413,7 +413,7 @@ impl From<QueryContext> for api::v1::QueryContext {
             ..
         }: QueryContext,
     ) -> Self {
-        let explain = explain_options_state.read().unwrap().clone();
+        let explain = *explain_options_state.read().unwrap();
         let mutable_inner = mutable_inner.read().unwrap();
         let mut extensions = extensions;
         extensions.remove(READ_PREFERENCE_EXTENSION_KEY);
@@ -874,12 +874,13 @@ impl QueryContext {
 
     /// Returns a copy of this context with independent explain options.
     ///
-    /// Session data, warnings, schema admission, and request extensions stay shared: only the
-    /// statement's explain options are detached, so a multi-statement request can give each
-    /// statement its own verbosity before planning or deferred execution.
+    /// Session data, warnings, and schema admission stay shared, while request
+    /// extensions are copied with the context. Only the statement's explain options
+    /// are detached, so a multi-statement request can give each statement its own
+    /// verbosity before planning or deferred execution.
     pub fn with_isolated_explain_options(&self) -> Self {
         let mut isolated = self.clone();
-        let options = self.explain_options_state.read().unwrap().clone();
+        let options = *self.explain_options_state.read().unwrap();
         isolated.explain_options_state = Arc::new(RwLock::new(options));
         isolated
     }

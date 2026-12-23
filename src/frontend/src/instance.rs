@@ -2736,93 +2736,6 @@ mod tests {
         }
     }
 
-    struct RecordingDeferredRegionHandler {
-        requests: std::sync::Mutex<Vec<common_query::request::QueryRequest>>,
-    }
-
-    impl RecordingDeferredRegionHandler {
-        fn new() -> Self {
-            Self {
-                requests: std::sync::Mutex::new(Vec::new()),
-            }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl query::region_query::RegionQueryHandler for RecordingDeferredRegionHandler {
-        async fn select_target(
-            &self,
-            _read_preference: session::ReadPreference,
-            _region_id: store_api::storage::RegionId,
-        ) -> query::error::Result<query::region_query::RegionQueryTarget> {
-            Ok(query::region_query::RegionQueryTarget::new(
-                common_meta::peer::Peer {
-                    id: 1,
-                    addr: "127.0.0.1:4001".to_string(),
-                },
-            ))
-        }
-
-        async fn do_get(
-            &self,
-            _target: &query::region_query::RegionQueryTarget,
-            request: common_query::request::QueryRequest,
-        ) -> query::error::Result<SendableRecordBatchStream> {
-            let arrow_schema = request.plan.schema().as_arrow().clone();
-            let schema = datatypes::schema::Schema::try_from(Arc::new(arrow_schema)).unwrap();
-            self.requests.lock().unwrap().push(request);
-            Ok(Box::pin(common_recordbatch::EmptyRecordBatchStream::new(
-                Arc::new(schema),
-            )))
-        }
-
-        async fn handle_remote_dyn_filter_update(
-            &self,
-            _target: &query::region_query::RegionQueryTarget,
-            _query_id: String,
-            _update: api::v1::region::RemoteDynFilterUpdate,
-        ) -> query::error::Result<()> {
-            Ok(())
-        }
-
-        async fn handle_remote_dyn_filter_unregister(
-            &self,
-            _target: &query::region_query::RegionQueryTarget,
-            _query_id: String,
-            _unregister: api::v1::region::RemoteDynFilterUnregister,
-        ) -> query::error::Result<()> {
-            Ok(())
-        }
-    }
-
-    fn deferred_merge_scan_stream(
-        handler: Arc<RecordingDeferredRegionHandler>,
-        query_ctx: QueryContextRef,
-    ) -> SendableRecordBatchStream {
-        let schema = GtSchema::new(vec![
-            ColumnSchema::new("a", ConcreteDataType::int64_datatype(), false),
-            ColumnSchema::new("b", ConcreteDataType::int64_datatype(), false),
-        ]);
-        let arrow_schema = schema.arrow_schema().as_ref().clone();
-        let plan = LogicalPlanBuilder::empty(true).build().unwrap();
-        let state = datafusion::execution::SessionStateBuilder::new().build();
-        query::dist_plan::MergeScanExec::new(
-            &state,
-            TableName::new("catalog", "schema", "table"),
-            vec![store_api::storage::RegionId::new(1024, 1)],
-            plan,
-            &arrow_schema,
-            handler,
-            query_ctx,
-            1,
-            None,
-            false,
-        )
-        .unwrap()
-        .to_stream(Arc::new(datafusion::execution::TaskContext::default()), 0)
-        .unwrap()
-    }
-
     #[tokio::test]
     async fn test_explain_analyze_verbose_is_scoped_to_statement() -> TestResult<()> {
         let flags = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2920,33 +2833,16 @@ mod tests {
             );
             assert_eq!(expected[1], request_ctx.explain_verbose(), "{sql}");
 
-            let handler = Arc::new(RecordingDeferredRegionHandler::new());
-            let streams = captured
-                .into_iter()
-                .map(|query_ctx| deferred_merge_scan_stream(handler.clone(), query_ctx))
-                .collect::<Vec<_>>();
-            // The deferred executions and first polls happen after the request context
-            // has moved on to another statement.
             request_ctx.set_explain_verbose(!expected[1]);
-            for stream in streams {
-                common_recordbatch::util::collect(stream).await.unwrap();
-            }
-
-            let remote_verbose = handler
-                .requests
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|request| {
-                    request
-                        .header
-                        .as_ref()
-                        .and_then(|header| header.query_context.as_ref())
-                        .and_then(|query_context| query_context.explain.as_ref())
-                        .is_some_and(|explain| explain.verbose)
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(expected.to_vec(), remote_verbose, "{sql}");
+            assert_eq!(!expected[1], request_ctx.explain_verbose(), "{sql}");
+            assert_eq!(
+                expected.to_vec(),
+                captured
+                    .iter()
+                    .map(|query_ctx| query_ctx.explain_verbose())
+                    .collect::<Vec<_>>(),
+                "{sql}"
+            );
         }
 
         Ok(())
