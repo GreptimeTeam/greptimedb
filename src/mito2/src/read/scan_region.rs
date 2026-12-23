@@ -430,8 +430,6 @@ impl ScanRegion {
     pub(crate) async fn scanner(self) -> Result<Scanner> {
         if self.use_series_scan() {
             self.series_scan().await.map(Scanner::Series)
-        } else if self.may_split_term_count() {
-            self.term_count_scan().await
         } else if self.use_unordered_scan() {
             // If table is append only and there is no series row selector, we use unordered scan in query.
             // We still use seq scan in compaction.
@@ -452,12 +450,6 @@ impl ScanRegion {
             self.series_scan()
                 .await
                 .map(|scanner| Box::new(scanner) as _)
-        } else if self.may_split_term_count() {
-            Ok(match self.term_count_scan().await? {
-                Scanner::Seq(scanner) => Box::new(scanner),
-                Scanner::Unordered(scanner) => Box::new(scanner),
-                Scanner::Series(scanner) => Box::new(scanner),
-            })
         } else if self.use_unordered_scan() {
             self.unordered_scan()
                 .await
@@ -470,47 +462,20 @@ impl ScanRegion {
     /// Scan sequentially.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
     pub(crate) async fn seq_scan(self) -> Result<SeqScan> {
-        let by_key = self.seq_scan_by_key();
+        let by_key = self.request.read_policy == ScanReadPolicy::BulkOnce
+            && self.request.distribution.is_none();
         let input = self.scan_input().await?;
-        Self::seq_scan_of(input, by_key).await
-    }
-
-    fn seq_scan_by_key(&self) -> bool {
-        self.request.read_policy == ScanReadPolicy::BulkOnce && self.request.distribution.is_none()
-    }
-
-    async fn seq_scan_of(input: ScanInput, by_key: bool) -> Result<SeqScan> {
         if by_key && let Some(order) = KeyOrderedRanges::try_new(&input).await? {
             return Ok(SeqScan::with_key_ordered_ranges(input, order));
         }
         Ok(SeqScan::new(input))
     }
 
-    /// Scans an append-mode region whose row count term postings may answer.
-    /// Only seq scan merges a partial count with scanned rows, so it is used
-    /// only when the postings split the count.
-    async fn term_count_scan(self) -> Result<Scanner> {
-        let by_key = self.seq_scan_by_key();
-        let keep_fixed_columns = self.keep_fixed_columns;
-        let input = self.scan_input().await?;
-        if input.statistics_split.is_some() {
-            Self::seq_scan_of(input, by_key).await.map(Scanner::Seq)
-        } else {
-            Ok(Scanner::Unordered(
-                Self::unordered_scan_of(input, keep_fixed_columns).await,
-            ))
-        }
-    }
-
     /// Unordered scan.
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id()))]
     pub(crate) async fn unordered_scan(self) -> Result<UnorderedScan> {
         let keep_fixed_columns = self.keep_fixed_columns;
-        let input = self.scan_input().await?;
-        Ok(Self::unordered_scan_of(input, keep_fixed_columns).await)
-    }
-
-    async fn unordered_scan_of(mut input: ScanInput, keep_fixed_columns: bool) -> UnorderedScan {
+        let mut input = self.scan_input().await?;
         // The projection mapper only reads the projected columns; nothing else in an
         // unordered scan reads the fixed columns under these conditions.
         input.skip_fixed_columns = !keep_fixed_columns
@@ -524,7 +489,7 @@ impl ScanRegion {
         let ranges = RangeMeta::unordered_scan_ranges(&input).await;
         READ_SST_COUNT.observe(input.num_files() as f64);
         let stream_ctx = StreamContext::with_ranges(input, ranges, query_start);
-        UnorderedScan::new(stream_ctx)
+        Ok(UnorderedScan::new(stream_ctx))
     }
 
     /// Scans by series.
@@ -549,7 +514,7 @@ impl ScanRegion {
     }
 
     /// Returns true if the request is a row count that the term postings of
-    /// an unordered scan's files may answer.
+    /// an append-mode region's files may answer.
     fn may_split_term_count(&self) -> bool {
         self.use_unordered_scan()
             && self.experimental_metadata_aggr
@@ -623,8 +588,9 @@ impl ScanRegion {
                 .fail();
             }
         }
-        // Only SeqScan consumes a split. Other scanners can still use a
-        // full count when every source is covered.
+        // Only SeqScan, and UnorderedScan for term counts, consume a split.
+        // Other scanners can still use a full count when every source is
+        // covered.
         let allow_partial =
             (!self.use_unordered_scan() || self.may_split_term_count()) && !self.use_series_scan();
         let metadata = &self.version.metadata;
@@ -2532,6 +2498,22 @@ pub struct StreamContext {
     pub(crate) query_start: Instant,
 }
 
+/// Properties of the residual scanner of a statistics split: its rows are no
+/// longer the whole result, and it keeps the region identity of `parent`.
+pub(crate) fn residual_properties(
+    residual: ScannerProperties,
+    parent: &ScannerProperties,
+) -> ScannerProperties {
+    let mut properties = residual
+        .with_total_rows_is_exact(false)
+        .with_metadata_aggr_stats(None);
+    properties.set_logical_region(parent.is_logical_region());
+    if let Some(region_id) = parent.query_load_region_id() {
+        properties.set_query_load_region_id(region_id);
+    }
+    properties
+}
+
 impl StreamContext {
     /// See [RegionScanner::time_range_fingerprints].
     ///
@@ -2691,6 +2673,30 @@ impl StreamContext {
             .enumerate()
             .map(|(idx, range_meta)| range_meta.new_partition_range(idx))
             .collect()
+    }
+
+    /// Returns a context that reads the memtables and only the files at
+    /// `remaining_file_indices`, keeping the current grouping of their ranges.
+    pub(crate) fn residual(&self, remaining_file_indices: &[usize]) -> Option<Self> {
+        let input = &self.input;
+        let num_memtables = input.num_memtables();
+        let mut mapping: Vec<_> = (0..num_memtables).map(Some).collect();
+        mapping.resize(num_memtables + input.num_files(), None);
+        let files = remaining_file_indices
+            .iter()
+            .enumerate()
+            .map(|(new, &old)| {
+                mapping[num_memtables + old] = Some(num_memtables + new);
+                input.files[old].clone()
+            })
+            .collect();
+        let residual = input.with_sources(files, input.memtables.clone())?;
+        let ranges = self
+            .ranges
+            .iter()
+            .filter_map(|range| range.remap_sources(&mapping, &residual))
+            .collect();
+        Some(Self::with_ranges(residual, ranges, self.query_start))
     }
 
     /// Formats a region scanner for an EXPLAIN plan.

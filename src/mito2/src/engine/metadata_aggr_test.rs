@@ -4134,6 +4134,9 @@ async fn test_metadata_aggr_scans_sst_without_term_postings() {
     .region_scanner()
     .await
     .unwrap();
+    // A split keeps the unordered scan, which has no limit on the files a
+    // range reads at once.
+    assert_eq!(scanner.name(), "UnorderedScan");
     let (plan, count) = sql_aggregate_on(
         scanner,
         request,
