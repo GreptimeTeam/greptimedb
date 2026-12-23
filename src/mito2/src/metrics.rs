@@ -587,6 +587,13 @@ lazy_static! {
         exponential_buckets(0.001, 4.0, 11).unwrap(),
     )
     .unwrap();
+    /// Number of background dispatches by per-region outstanding depth (including this attempt).
+    pub static ref SERIES_INDEX_REMOTE_DISPATCHES: IntCounterVec = register_int_counter_vec!(
+        "greptime_mito_series_index_remote_dispatches_total",
+        "Series-index remote attempts started by in-flight depth including this attempt",
+        &["depth"],
+    )
+    .unwrap();
     /// Counter of failed Narthex series-index builds and merges.
     pub static ref SERIES_INDEX_FAILURES_TOTAL: IntCounterVec = register_int_counter_vec!(
         "greptime_mito_series_index_failures_total",

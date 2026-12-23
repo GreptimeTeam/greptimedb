@@ -1458,7 +1458,11 @@ quantile(scalar(topk(scalar({__name__=~"limit.*"}), limit_metric)), requests)"#;
                 .unwrap()
                 .remove(0);
         assert!(extract_tables_from_statement_checked(&stmt).is_none());
-        let mut tables = extract_tables_from_statement_partial(&stmt)
+        let (tables, _) = extract_tables_from_statement(&stmt);
+        let StatementTables::NeedsMetricDiscovery(tables) = tables else {
+            panic!("expected partial tables to require metric discovery");
+        };
+        let mut tables = tables
             .into_iter()
             .map(|table| format_raw_object_name(&table))
             .collect_vec();

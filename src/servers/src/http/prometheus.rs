@@ -4162,6 +4162,7 @@ mod tests {
     #[tokio::test]
     async fn instant_query_checks_aggregate_parameter_static_targets() {
         let handler = Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager: MemoryCatalogManager::new(),
             deny_operation: false,
             denied_table: Some("denied"),
@@ -4169,8 +4170,10 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         });
         let state: PrometheusHandlerRef = handler.clone();
         let query_ctx = QueryContext::with(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME);
@@ -4188,7 +4191,7 @@ mod tests {
                     ..Default::default()
                 }),
                 Extension(query_ctx.clone()),
-                Form(InstantQuery::default()),
+                OptionalForm(InstantQuery::default()),
             )
             .await;
             assert_eq!(
@@ -4212,7 +4215,7 @@ mod tests {
                     ..Default::default()
                 }),
                 Extension(query_ctx.clone()),
-                Form(InstantQuery::default()),
+                OptionalForm(InstantQuery::default()),
             )
             .await;
             assert_eq!(None, response.status_code, "{query}: {:?}", response.error);
@@ -4220,6 +4223,7 @@ mod tests {
         assert_eq!(2, handler.queries.lock().unwrap().len());
 
         let target_info_handler = Arc::new(TestPrometheusHandler {
+            fused_series_planner: false,
             catalog_manager: MemoryCatalogManager::new(),
             deny_operation: false,
             denied_table: Some("target_info"),
@@ -4227,8 +4231,10 @@ mod tests {
             label_metric_names: Vec::new(),
             label_lookups: Mutex::new(Vec::new()),
             queries: Mutex::new(Vec::new()),
+            permission_batches: Mutex::new(Vec::new()),
             ordered_outputs: Mutex::new(Vec::new()),
             nocache: Mutex::new(Vec::new()),
+            series_hosts: Vec::new(),
         });
         let target_info_state: PrometheusHandlerRef = target_info_handler.clone();
         for query in [
@@ -4244,7 +4250,7 @@ mod tests {
                     ..Default::default()
                 }),
                 Extension(query_ctx.clone()),
-                Form(InstantQuery::default()),
+                OptionalForm(InstantQuery::default()),
             )
             .await;
             assert_eq!(
@@ -4267,7 +4273,7 @@ mod tests {
                 ..Default::default()
             }),
             Extension(query_ctx),
-            Form(InstantQuery::default()),
+            OptionalForm(InstantQuery::default()),
         )
         .await;
         assert_eq!(None, response.status_code, "{:?}", response.error);
