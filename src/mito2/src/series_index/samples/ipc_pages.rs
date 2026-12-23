@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
+use common_cache::paged::PageFetchStats;
 use datafusion::execution::memory_pool::MemoryReservation;
 use datatypes::arrow::array::{
     Array, ArrayBuilder, ArrayRef, BinaryArray, BinaryBuilder, DictionaryArray, RecordBatch,
@@ -35,13 +36,13 @@ use mito_codec::row_converter::sparse::MAX_SPARSE_KEY_BYTES;
 use snafu::ResultExt;
 use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 
-use crate::cache::columnar::ObjectReader;
+use crate::cache::columnar::PartArea;
 use crate::error::{OpenDalSnafu, Result};
-use crate::metrics::ColumnarReadMetrics;
+use crate::read::scan_util::SamplesReadMetrics;
 use crate::series_index::format::{SamplesBatch, SamplesReadRequest};
 use crate::series_index::identity::ExactSeriesKey;
 use crate::series_index::samples::metadata::{self, Bounds, Group, PageReference};
-use crate::series_index::samples::reader::reserve_scan;
+use crate::series_index::samples::reader::{fetch_cached, reserve_scan};
 use crate::series_index::samples::{
     Manifest, MetricSeriesId, codec, encode_metric_prefix, invalid, require, series_id,
 };
@@ -358,14 +359,71 @@ fn number<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N]> {
 pub(super) const MAX_COALESCED_GROUP: u64 = 256 * 1024;
 
 pub(super) fn record_group_io(
-    metrics: &mut ColumnarReadMetrics,
+    metrics: &mut SamplesReadMetrics,
     reads: u64,
     bytes: usize,
     started: Instant,
 ) {
-    *metrics.bytes.entry("ipc_group_read").or_default() += bytes as u64;
-    *metrics.counts.entry("ipc_group_read").or_default() += reads;
-    metrics.add_elapsed("ipc_group_range_wall", started.elapsed());
+    metrics.ipc_group_read_bytes += bytes as u64;
+    metrics.ipc_group_read += reads;
+    metrics.ipc_group_range_wall += started.elapsed();
+}
+
+/// Records ranges of one group read together. A page can hold the group's `directory` next to its
+/// samples and keys, so everything loaded except the directory counts as payload, whichever
+/// range loaded it.
+fn record_range_io(
+    metrics: &mut SamplesReadMetrics,
+    stats: &[PageFetchStats],
+    directory: &Range<u64>,
+    started: Instant,
+) {
+    let (mut reads, mut bytes) = (0, 0);
+    for stats in stats {
+        let loaded = stats.loaded_bytes();
+        let in_directory = stats
+            .loaded_ranges
+            .iter()
+            .map(|r| {
+                let end = r.end.min(directory.end);
+                end.saturating_sub(r.start.max(directory.start))
+            })
+            .sum::<u64>();
+        reads += u64::from(loaded > 0);
+        bytes += loaded;
+        metrics.payload_reads += u64::from(loaded > in_directory);
+        metrics.fetched_bytes += loaded - in_directory;
+        metrics.payload_cache_hits += stats.cache_hit as u64;
+        metrics.payload_cache_misses += stats.cache_miss as u64;
+    }
+    record_group_io(metrics, reads, bytes as usize, started);
+}
+
+/// Reads one range of a group. Partitions of a scan often share a page, so the page cache serves
+/// the repeats.
+async fn read_range(
+    area: &PartArea,
+    range: Range<u64>,
+    reservation: Option<&MemoryReservation>,
+) -> Result<(Bytes, PageFetchStats)> {
+    if let Some((mut buffers, stats)) =
+        fetch_cached(area, std::slice::from_ref(&range), reservation).await?
+    {
+        let bytes = buffers
+            .pop()
+            .ok_or_else(|| invalid("missing cached IPC range"))?;
+        return Ok((bytes, stats));
+    }
+    let bytes = area
+        .reader
+        .read(range.clone())
+        .await
+        .context(OpenDalSnafu)?;
+    let stats = PageFetchStats {
+        loaded_ranges: vec![range],
+        ..Default::default()
+    };
+    Ok((bytes, stats))
 }
 
 struct ReadChunk {
@@ -396,7 +454,7 @@ impl Decoder {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn read_group(
         &mut self,
-        reader: &ObjectReader,
+        reader: &PartArea,
         group: &Group,
         prefetched: Option<Bytes>,
         request: &SamplesReadRequest,
@@ -405,7 +463,7 @@ impl Decoder {
         schema: SchemaRef,
         disk_schema: SchemaRef,
         page_schema: Option<&SchemaRef>,
-        metrics: &mut ColumnarReadMetrics,
+        metrics: &mut SamplesReadMetrics,
         reservation: Option<&MemoryReservation>,
     ) -> Result<Vec<SamplesBatch>> {
         let directory_started = Instant::now();
@@ -440,6 +498,7 @@ impl Decoder {
                 .checked_sub(start)
                 .is_some_and(|size| size <= MAX_COALESCED_GROUP);
         let whole = whole || prefetched.is_some();
+        let directory_range = reference.offset..end;
         let window_start = if whole { start } else { reference.offset };
         let window_bytes = if prefetched.is_none() {
             (end - window_start) as usize
@@ -448,28 +507,23 @@ impl Decoder {
         };
         reserve_scan(reservation, window_bytes + reference.decoded as usize)?;
         let window = if let Some(bytes) = prefetched {
+            metrics.fetched_bytes += reference.offset - start;
             bytes
         } else {
             let read_started = Instant::now();
-            let window = reader.read(window_start..end).await.context(OpenDalSnafu)?;
-            record_group_io(metrics, 1, window.len(), read_started);
-            if whole {
-                *metrics.counts.entry("payload_reads").or_default() += 1;
-            }
+            let (window, stats) = read_range(reader, window_start..end, reservation).await?;
+            record_range_io(metrics, &[stats], &directory_range, read_started);
             window
         };
         require(
             window.len() as u64 == end - window_start,
             "truncated IPC directory window",
         )?;
-        if whole {
-            *metrics.bytes.entry("fetched").or_default() += reference.offset - start;
-        }
         let directory = window.slice((reference.offset - window_start) as usize..);
         let unpack_started = Instant::now();
         let index = reference.unpack_with_decoder(&directory, &mut self.directory)?;
         let prune_started = Instant::now();
-        metrics.add_elapsed("ipc_directory_unpack", prune_started - unpack_started);
+        metrics.ipc_directory_unpack += prune_started - unpack_started;
         let run_count = u16::from_le_bytes(number(index, 0)?) as usize;
         let chunk_count = u16::from_le_bytes(number(index, 2)?) as usize;
         require(
@@ -529,8 +583,8 @@ impl Decoder {
             u64::from(end_at(&runs[run_count - 1])) == group.rows,
             "invalid IPC group row count",
         )?;
-        metrics.add_elapsed("ipc_directory_prune", prune_started.elapsed());
-        metrics.add_elapsed("columnar_metadata_wall", directory_started.elapsed());
+        metrics.ipc_directory_prune += prune_started.elapsed();
+        metrics.columnar_metadata_wall += directory_started.elapsed();
         if selected.is_empty() {
             return Ok(Vec::new());
         }
@@ -543,18 +597,13 @@ impl Decoder {
         {
             reserve_scan(reservation, (group.key_end - start) as usize)?;
             let started = Instant::now();
-            let bytes = reader
-                .read(start..group.key_end)
-                .await
-                .context(OpenDalSnafu)?;
+            let (bytes, stats) = read_range(reader, start..group.key_end, reservation).await?;
             require(
                 bytes.len() as u64 == group.key_end - start,
                 "truncated IPC payload window",
             )?;
-            record_group_io(metrics, 1, bytes.len(), started);
-            *metrics.bytes.entry("fetched").or_default() += bytes.len() as u64;
-            *metrics.counts.entry("payload_reads").or_default() += 1;
-            metrics.add_elapsed("columnar_payload_fetch_wall", started.elapsed());
+            record_range_io(metrics, &[stats], &directory_range, started);
+            metrics.columnar_payload_fetch_wall += started.elapsed();
             Some(bytes)
         } else {
             None
@@ -665,42 +714,40 @@ impl Decoder {
             let payload = if let Some(bytes) = payload_window {
                 bytes.slice(..len as usize)
             } else if by_id {
-                let payload = reader
-                    .read(group.start..group.payload_end)
-                    .await
-                    .context(OpenDalSnafu)?;
-                *metrics.bytes.entry("fetched").or_default() += payload.len() as u64;
-                *metrics.counts.entry("payload_reads").or_default() += 1;
-                record_group_io(metrics, 1, payload.len(), sample_started);
+                let (payload, stats) =
+                    read_range(reader, group.start..group.payload_end, reservation).await?;
+                record_range_io(metrics, &[stats], &directory_range, sample_started);
                 payload
             } else {
                 // The directory already selected these key bytes. Both reads are required
                 // and charged before either starts, even when a time bound clips all rows.
                 key_range = key_window_range(&chunks);
-                let (payload, keys) = futures::try_join!(
-                    reader.read(group.start..group.payload_end),
-                    reader.read(key_range.clone()),
-                )
-                .context(OpenDalSnafu)?;
+                let ((payload, payload_stats), (keys, key_stats)) = futures::try_join!(
+                    read_range(reader, group.start..group.payload_end, reservation),
+                    read_range(reader, key_range.clone(), reservation),
+                )?;
                 require(
                     keys.len() as u64 == key_range.end - key_range.start,
                     "truncated IPC key window",
                 )?;
                 key_window = keys;
-                let bytes = payload.len() + key_window.len();
-                *metrics.bytes.entry("fetched").or_default() += bytes as u64;
-                *metrics.counts.entry("payload_reads").or_default() += 2;
-                record_group_io(metrics, 2, bytes, sample_started);
+                record_range_io(
+                    metrics,
+                    &[payload_stats, key_stats],
+                    &directory_range,
+                    sample_started,
+                );
                 payload
             };
-            metrics.add_elapsed("columnar_payload_fetch_wall", sample_started.elapsed());
+            metrics.columnar_payload_fetch_wall += sample_started.elapsed();
             let decode_started = Instant::now();
             let batch = decode_batch(payload, disk_schema)?;
-            metrics.add_elapsed("columnar_decode", decode_started.elapsed());
+            metrics.columnar_decode += decode_started.elapsed();
             require(
                 batch.num_rows() as u64 == group.rows,
                 "IPC batch row mismatch",
             )?;
+            metrics.decoded_rows += group.rows;
             Some(batch)
         };
         let time = if request.start.is_some() || request.end.is_some() {
@@ -809,21 +856,21 @@ impl Decoder {
             } else {
                 if range.start < key_range.start || range.end > key_range.end {
                     key_range = key_window_range(&chunks[index..]);
-                    key_window = reader.read(key_range.clone()).await.context(OpenDalSnafu)?;
+                    let stats;
+                    (key_window, stats) =
+                        read_range(reader, key_range.clone(), reservation).await?;
                     require(
                         key_window.len() as u64 == key_range.end - key_range.start,
                         "truncated IPC key window",
                     )?;
-                    *metrics.bytes.entry("fetched").or_default() += key_window.len() as u64;
-                    *metrics.counts.entry("payload_reads").or_default() += 1;
-                    record_group_io(metrics, 1, key_window.len(), key_started);
+                    record_range_io(metrics, &[stats], &directory_range, key_started);
                 }
                 key_window.slice(
                     (range.start - key_range.start) as usize
                         ..(range.end - key_range.start) as usize,
                 )
             };
-            metrics.add_elapsed("columnar_payload_fetch_wall", key_started.elapsed());
+            metrics.columnar_payload_fetch_wall += key_started.elapsed();
             let key_decode_started = Instant::now();
             if self.zstd.is_none() {
                 self.zstd = Some(zstd::bulk::Decompressor::new().map_err(failure)?);
@@ -835,7 +882,7 @@ impl Decoder {
                 .unwrap()
                 .decompress_to_buffer(&stored, &mut raw)
                 .map_err(failure)?;
-            metrics.add_elapsed("columnar_key_page_decode", key_decode_started.elapsed());
+            metrics.columnar_key_page_decode += key_decode_started.elapsed();
             require(
                 raw.len() == decoded,
                 "IPC key chunk decoded length mismatch",
@@ -858,7 +905,7 @@ impl Decoder {
                     .ok_or_else(|| invalid("truncated IPC key"))?;
                 emit_run(*start, run, Some((key, shared.as_ref())))?;
             }
-            metrics.add_elapsed("columnar_ipc_key_and_batch", output_started.elapsed());
+            metrics.columnar_ipc_key_and_batch += output_started.elapsed();
         }
         if !row_indices.is_empty() {
             let started = Instant::now();
@@ -896,11 +943,11 @@ impl Decoder {
             )
             .map_err(failure)?;
             columns.push(Arc::new(dictionary));
-            *metrics.counts.entry("ipc_flat_batches").or_default() += 1;
+            metrics.ipc_flat_batches += 1;
             output.push(SamplesBatch::Page(
                 RecordBatch::try_new(schema, columns).map_err(failure)?,
             ));
-            metrics.add_elapsed("columnar_ipc_key_and_batch", started.elapsed());
+            metrics.columnar_ipc_key_and_batch += started.elapsed();
         }
         Ok(output)
     }
@@ -944,4 +991,33 @@ pub(super) fn flat_page_schema(projected: &Schema) -> SchemaRef {
         false,
     )));
     Arc::new(Schema::new(fields))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_page_hits_count_only_loaded_payload() {
+        // The directory starts in the first page and ends in the second.
+        let directory = 90..110;
+        for (loaded, reads, fetched) in [
+            (&[(0, 100)][..], 1, 90),
+            (&[(100, 200)], 1, 90),
+            (&[(0, 100), (100, 200)], 1, 180),
+            (&[(90, 110)], 0, 0),
+            (&[], 0, 0),
+        ] {
+            let mut metrics = SamplesReadMetrics::default();
+            let stats = PageFetchStats {
+                loaded_ranges: loaded.iter().map(|&(start, end)| start..end).collect(),
+                ..Default::default()
+            };
+            record_range_io(&mut metrics, &[stats], &directory, Instant::now());
+            assert_eq!(
+                (metrics.payload_reads, metrics.fetched_bytes),
+                (reads, fetched)
+            );
+        }
+    }
 }

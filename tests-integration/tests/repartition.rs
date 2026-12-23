@@ -53,7 +53,7 @@ use tests_integration::cluster::partition::{
 };
 use tests_integration::cluster::{GreptimeDbCluster, GreptimeDbClusterBuilder};
 use tests_integration::test_util::{
-    StorageType, get_test_store_config, setup_mysql_server_for_frontend_instance,
+    StorageType, execute_sql, get_test_store_config, setup_mysql_server_for_frontend_instance,
     setup_pg_server_for_frontend_instance,
 };
 use tokio::sync::oneshot;
@@ -406,6 +406,81 @@ fn metric_written_bytes(
             (route.region.id, stats.written_bytes)
         })
         .collect::<BTreeMap<_, _>>()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_parquet_partition_keys_before_first_logical_table() {
+    let (cluster, _home) = repartition_cluster("parquet_partition_keys").await;
+    let instance = cluster.fe_instance();
+
+    for (name, keys, tag) in [
+        ("by_id", "__table_id", ""),
+        (
+            "by_id_tsid",
+            "__table_id, __tsid",
+            ", host STRING NOT NULL PRIMARY KEY",
+        ),
+    ] {
+        let physical = format!("{name}_phy");
+        let create = format!(
+            "CREATE TABLE {physical} (ts TIMESTAMP TIME INDEX, val DOUBLE{tag})
+             ENGINE=metric WITH (physical_metric_table='true')"
+        );
+        execute_sql(instance, &create).await;
+
+        let id = get_table_id(&cluster.metasrv, &physical).await;
+        let manager = cluster.metasrv.table_metadata_manager();
+        let info = manager.table_info_manager().get(id).await.unwrap().unwrap();
+        let schema = &info.table_info.meta.schema;
+        if !tag.is_empty() {
+            assert!(!schema.column_schema_by_name("host").unwrap().is_nullable());
+        }
+        assert!(
+            schema
+                .column_schema_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                .unwrap()
+                .is_skipping_indexed()
+        );
+
+        for sql in [
+            format!(
+                "ALTER TABLE {physical} PARTITION ON COLUMNS ({keys})
+                 (__table_id < 10000, __table_id >= 10000)"
+            ),
+            METRIC_LOGICAL.replace("{t}", name),
+            METRIC_ROWS.replace("{t}", name),
+        ] {
+            execute_sql(instance, &sql).await;
+        }
+
+        assert_partition_expression(instance, &physical, keys).await;
+        let rows = query_output(instance, &format!("SELECT host FROM {name} ORDER BY host")).await;
+        assert_eq!(
+            rows,
+            "+--------+\n| host   |\n+--------+\n| a_host |\n| b_host |\n| n_host |\n| z_host |\n+--------+"
+        );
+    }
+
+    // Logical writes cannot supply __tsid for partition routing yet (#11458).
+    execute_sql(instance, &METRIC_PHYSICAL.replace("{t}", "by_tsid")).await;
+    execute_sql(
+        instance,
+        "ALTER TABLE by_tsid_phy PARTITION ON COLUMNS (__table_id, __tsid) (
+            __table_id < 100,
+            __table_id >= 100 AND __tsid < 500,
+            __table_id >= 100 AND __tsid >= 500
+        )",
+    )
+    .await;
+    let partitions = query_output(instance, &query_partitions_sql("by_tsid_phy")).await;
+    assert!(
+        partitions.contains("__table_id >= 100 AND __tsid < 500"),
+        "{partitions}"
+    );
+    assert!(
+        partitions.contains("__table_id >= 100 AND __tsid >= 500"),
+        "{partitions}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

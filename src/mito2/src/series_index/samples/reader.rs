@@ -19,6 +19,7 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use common_cache::paged::PageFetchStats;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datatypes::arrow::array::{
     Array, ArrayRef, BinaryArray, DictionaryArray, Float64Array, Int64Array,
@@ -40,7 +41,7 @@ use crate::cache::columnar::{
     self as metadata_cache, MetadataCache, MetadataIdentity, MetadataPart, ObjectReader, PartArea,
 };
 use crate::error::{ComputeArrowSnafu, NewRecordBatchSnafu, OpenDalSnafu, Result};
-use crate::metrics::ColumnarReadMetrics;
+use crate::read::scan_util::SamplesReadMetrics;
 use crate::series_index::format::{
     FloatPutBlock, MergeSamples, PutSequence, SampleTimeView, SampleTimestamps, SamplesBatch,
     SamplesFormatReader, SamplesReadRequest,
@@ -307,6 +308,16 @@ impl SamplesReader {
         region_dir: &str,
         cache: Option<MetadataCache>,
     ) -> Result<Self> {
+        Self::open_for_scan(store, handle, region_dir, cache, None).await
+    }
+
+    pub(crate) async fn open_for_scan(
+        store: ObjectStore,
+        handle: FileHandle,
+        region_dir: &str,
+        cache: Option<MetadataCache>,
+        reporter: Option<crate::read::scan_util::PartitionMetrics>,
+    ) -> Result<Self> {
         let file = handle.meta_ref();
         require(file.valid_inventory(), "invalid sample tail inventory")?;
         let samples = samples_meta(&handle)?;
@@ -354,6 +365,7 @@ impl SamplesReader {
                     loader_handle,
                     &loader_prefix,
                     loader_cache.as_ref(),
+                    reporter.as_ref(),
                 )
                 .await?;
                 let _ = loader_parts.set(readers);
@@ -398,6 +410,7 @@ impl SamplesReader {
         handle: FileHandle,
         prefix: &str,
         cache: Option<&MetadataCache>,
+        reporter: Option<&crate::read::scan_util::PartitionMetrics>,
     ) -> Result<(SamplesDescriptor, PartReaders)> {
         let file = handle.meta_ref();
         let samples = samples_meta(&handle)?;
@@ -405,7 +418,8 @@ impl SamplesReader {
         let mut use_file_sequence = true;
         let mut directories = Vec::with_capacity(samples.parts.len());
         let mut readers = Vec::with_capacity(samples.parts.len());
-        let mut metrics = ColumnarReadMetrics::default();
+        let mut reporter = SamplesReadMetrics::for_scan(reporter);
+        let metrics = &mut reporter.data;
         for (index, part) in samples.parts.iter().enumerate() {
             let tail_size = part.tail_size;
             let part_id = u32::try_from(index).map_err(|_| invalid("too many sample parts"))?;
@@ -432,13 +446,13 @@ impl SamplesReader {
                 part.file_size,
             )
             .await?;
-            metrics.add_elapsed("samples_part_reader", started.elapsed());
+            metrics.samples_part_reader += started.elapsed();
             let started = Instant::now();
             let tail = reader
                 .read(start..part.file_size)
                 .await
                 .context(OpenDalSnafu)?;
-            metrics.add_elapsed("samples_part_footer_read", started.elapsed());
+            metrics.samples_part_footer_read += started.elapsed();
             require(
                 tail.len() as u64 == tail_size,
                 "truncated sample metadata tail",
@@ -482,7 +496,7 @@ impl SamplesReader {
             }
             directories.push(directory);
             readers.push(OnceCell::new_with(Some(reader)));
-            metrics.add_elapsed("samples_part_index_decode", started.elapsed());
+            metrics.samples_part_index_decode += started.elapsed();
         }
         let manifest = manifest.ok_or_else(|| invalid("missing sample part tail"))?;
         Ok((
@@ -575,7 +589,8 @@ impl SamplesFormatReader for SamplesReader {
                 let consumer = |name| {
                     request.memory_pool.as_ref().map(|pool| MemoryConsumer::new(name).register(pool))
                 };
-                let mut metrics = ColumnarReadMetrics::default();
+                let mut reporter = SamplesReadMetrics::for_scan(request.metrics.as_ref());
+                let metrics = &mut reporter.data;
                 for part in &manifest.files {
                     let bounds = Bounds { first: part.first, last: part.last, min: part.min_timestamp, max: part.max_timestamp };
                     if !matches(bounds, &request, ids) { continue; }
@@ -584,7 +599,7 @@ impl SamplesFormatReader for SamplesReader {
                         let part_open_started = Instant::now();
                         let result =
                         ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Samples(part.part_id), &store, &path, samples.parts[part.part_id as usize].file_size).await;
-                        metrics.add_elapsed("samples_part_reader", part_open_started.elapsed());
+                        metrics.samples_part_reader += part_open_started.elapsed();
                         result
                     }).await?;
                     let reader = reader.clone().with_refill();
@@ -596,11 +611,12 @@ impl SamplesFormatReader for SamplesReader {
                     } else {
                         let tail_groups = tail_groups.clone();
                         metadata_cache::load(
-                            cache.as_ref(), MetadataIdentity::SamplesDirectory(object),
+                            cache.as_ref(), MetadataIdentity::SamplesDirectory(object.clone()),
                             |groups: &Vec<metadata::Group>| groups.capacity() * std::mem::size_of::<metadata::Group>(),
                             move || async move { tail_groups[descriptor.part_id as usize].all(&descriptor) },
                         ).await?
                     };
+                    let area = PartArea::new(reader.clone(), cache.clone(), object, 0..samples.parts[part.part_id as usize].file_size);
                     // A full sample scan can stream adjacent groups with one bounded read.
                     let read_ahead = complete
                         && projection.iter().any(|&column| column >= 2);
@@ -634,8 +650,8 @@ impl SamplesFormatReader for SamplesReader {
                                     let started = Instant::now();
                                     let bytes = reader.read(start..end).await.context(OpenDalSnafu)?;
                                     require(bytes.len() as u64 == end - start, "truncated IPC group window")?;
-                                    ipc_pages::record_group_io(&mut metrics, 1, bytes.len(), started);
-                                    *metrics.counts.entry("payload_reads").or_default() += 1;
+                                    ipc_pages::record_group_io(metrics, 1, bytes.len(), started);
+                                    metrics.payload_reads += 1;
                                     window = Some(bytes);
                                     window_offset = start;
                                     window_limit = limit;
@@ -651,7 +667,9 @@ impl SamplesFormatReader for SamplesReader {
                             )),
                             None => None,
                         };
-                        for batch in decoder.read_group(&reader, group, prefetched, &request, ids, &projection, projected.clone(), disk_schema.clone(), page_schema.as_ref(), &mut metrics, reservation.as_ref()).await? {
+                        for batch in decoder.read_group(&area, group, prefetched, &request, ids, &projection, projected.clone(), disk_schema.clone(), page_schema.as_ref(), metrics, reservation.as_ref()).await? {
+                            metrics.batches += 1;
+                            metrics.output_rows += batch.num_rows() as u64;
                             yield MergeSamples::Batch(batch);
                         }
                     }
@@ -659,7 +677,8 @@ impl SamplesFormatReader for SamplesReader {
             }));
         }
         Ok(Box::pin(async_stream::try_stream! {
-            let mut metrics = ColumnarReadMetrics::default();
+            let mut reporter = SamplesReadMetrics::for_scan(request.metrics.as_ref());
+            let metrics = &mut reporter.data;
             if empty { return; }
             let ids = request.selection.ids();
             let payload_projection = PayloadProjection::new(&projection, &manifest.schema.fields);
@@ -708,7 +727,7 @@ impl SamplesFormatReader for SamplesReader {
                     |groups: &Vec<metadata::Group>| groups.capacity() * std::mem::size_of::<metadata::Group>(),
                     move || async move { directories[descriptor.part_id as usize].all(&descriptor) },
                 ).await?;
-                metrics.add_elapsed("columnar_metadata_wall", metadata_started.elapsed());
+                metrics.columnar_metadata_wall += metadata_started.elapsed();
                 let selected = (0..groups.len()).filter(|&i| matches(groups[i].root.bounds, &request, ids));
                 let roots = futures::stream::iter(selected).map(|index| {
                     let group = &groups[index];
@@ -726,12 +745,20 @@ impl SamplesFormatReader for SamplesReader {
                     adjacent &= index == next_index;
                     next_index = index + 1;
                     group_id = group_id.checked_add(1).ok_or_else(|| invalid("too many sample groups"))?;
-                    metrics.add_elapsed("columnar_metadata_wall", elapsed);
+                    metrics.columnar_metadata_wall += elapsed;
                     let group = &groups[index];
                     let payload = PartArea::new(reader.clone(), cache.clone(), object.clone(), group.start..group.payload_end);
                     let keys = PartArea::new(reader.clone(), cache.clone(), object.clone(), group.payload_end..group.key_end);
                     let (mut active, children) = match root.as_ref() { Page::Leaf(_) => (Some(root.clone()), Vec::new()), Page::Internal(children) => (None, children.clone()) };
-                    let mut children = children.into_iter(); let mut row_count = 0u64; let mut block_count = 0u64;
+                    let leaves = futures::stream::iter(
+                        (0..children.len()).filter(|&i| matches(children[i].bounds, &request, ids)),
+                    ).map(|i| {
+                        let page = load_metadata_page(cache.as_ref(), reader, object.clone(), &children[i], 1, group.areas(), &manifest);
+                        async move { Ok::<_, crate::error::Error>((i, page.await?)) }
+                    }).buffered(LEAF_READ_AHEAD);
+                    futures::pin_mut!(leaves);
+                    let mut next_leaf = 0;
+                    let mut row_count = 0u64; let mut block_count = 0u64;
                     let mut payload_position = group.start;
                     // Exact keys live in the group's key area, outside every metadata page. Every
                     // block of one series references the same copy, so one load serves them all.
@@ -743,11 +770,15 @@ impl SamplesFormatReader for SamplesReader {
                     let mut frames = GroupKeyReader::default();
                     loop {
                         let page = if let Some(page) = active.take() { page } else {
-                            let Some(child) = children.next() else { break; };
-                            if !matches(child.bounds, &request, ids) { adjacent = false; continue; }
                             let started = Instant::now();
-                            let page = load_metadata_page(cache.as_ref(), reader, object.clone(), &child, 1, group.areas(), &manifest).await?;
-                            metrics.add_elapsed("columnar_metadata_wall", started.elapsed());
+                            let leaf = leaves.try_next().await?;
+                            metrics.columnar_metadata_wall += started.elapsed();
+                            let Some((leaf_index, page)) = leaf else {
+                                adjacent &= next_leaf == children.len();
+                                break;
+                            };
+                            adjacent &= leaf_index == next_leaf;
+                            next_leaf = leaf_index + 1;
                             page
                         };
                         let blocks = match page.as_ref() { Page::Leaf(blocks) => blocks, Page::Internal(_) => Err(unsupported("internal child in sample depth-two tree"))? };
@@ -791,7 +822,7 @@ impl SamplesFormatReader for SamplesReader {
                                     let carried = spanning_key.as_ref().filter(|key|
                                         loaded_key.as_ref().is_some_and(|last| last.group() != group_id)
                                         && key.id() == block.id && key.bytes().len() == block.key.length as usize);
-                                    let key = frames.key(&keys, group, block, carried, keys_reservation.as_ref(), &mut metrics).await?;
+                                    let key = frames.key(&keys, group, block, carried, keys_reservation.as_ref(), metrics).await?;
                                     slot.insert(key);
                                 }
                                 let key = group_keys
@@ -841,19 +872,19 @@ impl SamplesFormatReader for SamplesReader {
                                 if block_index >= prefetched.end {
                                     // Release the previous window before reserving the next one.
                                     drop(std::mem::take(&mut prefetched));
-                                    prefetched = prefetch_blocks(&payload, blocks, block_index, &payload_projection, &request, ids, group.areas(), max_gap, &mut metrics).await?;
+                                    prefetched = prefetch_blocks(&payload, blocks, block_index, &payload_projection, &request, ids, group.areas(), max_gap, metrics).await?;
                                 }
-                                *metrics.counts.entry("blocks").or_default() += 1;
-                                *metrics.counts.entry("decoded_rows").or_default() += u64::from(block.rows);
+                                metrics.blocks += 1;
+                                metrics.decoded_rows += u64::from(block.rows);
                                 let prepared = prefetched.plan(block_index);
-                                read_block(&payload, block, prepared, &manifest, &request, allow_float_put, buffers_consumer.as_ref(), &projection, &payload_projection, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, &mut metrics).await?
+                                read_block(&payload, block, prepared, &manifest, &request, allow_float_put, buffers_consumer.as_ref(), &projection, &payload_projection, projected.clone(), &mut prefetched, &mut scratch, &mut decoder, metrics).await?
                             } else { None };
                             // The block's payload slices are shared with the read-ahead window and
                             // the group cache, so they are dropped before the yield: the block's
                             // reservation is then the only charge alive with the batch.
                             scratch.release();
                             if let Some((batch, _reservation)) = batch {
-                                *metrics.counts.entry("batches").or_default() += 1;
+                                metrics.batches += 1;
                                 let (rows, output) = match batch {
                                     DecodedBlock::Arrow(batch) if by_id => (batch.num_rows(), MergeSamples::Batch(SamplesBatch::Metric { batch, id: block.id })),
                                     DecodedBlock::Arrow(batch) => {
@@ -862,7 +893,7 @@ impl SamplesFormatReader for SamplesReader {
                                     },
                                     DecodedBlock::FloatPut(block) => (block.time.len(), MergeSamples::FloatPut { id: order.id(), block }),
                                 };
-                                *metrics.counts.entry("output_rows").or_default() += rows as u64;
+                                metrics.output_rows += rows as u64;
                                 yield output;
                             }
                             previous = Some(order); adjacent = true;
@@ -960,7 +991,7 @@ impl GroupKeyReader {
         reader: &PartArea,
         group: &metadata::Group,
         pool: Option<&MemoryReservation>,
-        metrics: &mut ColumnarReadMetrics,
+        metrics: &mut SamplesReadMetrics,
     ) -> Result<()> {
         let logical = group.logical_key_end - group.payload_end;
         let count = logical.div_ceil(super::key_pages::PAGE_BYTES as u64);
@@ -996,7 +1027,7 @@ impl GroupKeyReader {
         block: &Block,
         carried: Option<&Arc<ExactSeriesKey>>,
         pool: Option<&MemoryReservation>,
-        metrics: &mut ColumnarReadMetrics,
+        metrics: &mut SamplesReadMetrics,
     ) -> Result<Arc<ExactSeriesKey>> {
         use super::key_pages::PAGE_BYTES;
         block.key.validate(group.keys())?;
@@ -1375,7 +1406,7 @@ async fn read_block(
     prefetched: &mut PrefetchedBlocks,
     scratch: &mut ReadScratch,
     decoder: &mut codec::PayloadDecoder,
-    metrics: &mut ColumnarReadMetrics,
+    metrics: &mut SamplesReadMetrics,
 ) -> Result<Option<(DecodedBlock, Option<MemoryReservation>)>> {
     let boundary = request.start.is_some_and(|start| start > block.min)
         || request.end.is_some_and(|end| end <= block.max);
@@ -1494,12 +1525,12 @@ async fn read_block(
             }
         }
         if selected.is_empty() {
-            metrics.add_elapsed("columnar_decode", decode_started.elapsed());
+            metrics.columnar_decode += decode_started.elapsed();
             return Ok(None);
         }
         times = Some(values);
     }
-    metrics.add_elapsed("columnar_decode", decode_started.elapsed());
+    metrics.columnar_decode += decode_started.elapsed();
     if boundary {
         decoder.release();
         let remaining = columns
@@ -1563,8 +1594,8 @@ async fn read_block(
             let time = times
                 .ok_or_else(|| invalid("missing decoded sample time"))?
                 .slice(selected);
-            *metrics.counts.entry("float_put_blocks").or_default() += 1;
-            metrics.add_elapsed("columnar_decode", decode_started.elapsed());
+            metrics.float_put_blocks += 1;
+            metrics.columnar_decode += decode_started.elapsed();
             return Ok(Some((
                 DecodedBlock::FloatPut(FloatPutBlock {
                     time,
@@ -1728,7 +1759,7 @@ async fn read_block(
         &RecordBatchOptions::new().with_row_count(Some(selected.len())),
     )
     .context(NewRecordBatchSnafu)?;
-    metrics.add_elapsed("columnar_decode", decode_started.elapsed());
+    metrics.columnar_decode += decode_started.elapsed();
     Ok(Some((DecodedBlock::Arrow(batch), reservation)))
 }
 
@@ -1740,7 +1771,7 @@ async fn fetch_columns(
     columns: &[&Column],
     buffers: &mut HashMap<u64, bytes::Bytes>,
     reservation: Option<&MemoryReservation>,
-    metrics: &mut ColumnarReadMetrics,
+    metrics: &mut SamplesReadMetrics,
 ) -> Result<()> {
     let columns: Vec<_> = columns
         .iter()
@@ -1761,66 +1792,72 @@ async fn fetch_columns(
     Ok(())
 }
 
+/// Reads sorted ranges through the page cache, or returns `None` when the cache is off or the
+/// scan has no memory for its aligned pages.
+pub(super) async fn fetch_cached(
+    reader: &PartArea,
+    ranges: &[Range<u64>],
+    reservation: Option<&MemoryReservation>,
+) -> Result<Option<(Vec<bytes::Bytes>, PageFetchStats)>> {
+    let Some(reservation) = reservation else {
+        return reader.cached_ranges(ranges, None).await;
+    };
+    // Charge aligned I/O to the existing key, block, or read-ahead consumer.
+    // The worker keeps this part of the charge if the requesting stream is dropped.
+    let Some(bytes) = reader.sorted_page_fetch_bytes(ranges) else {
+        return Ok(None);
+    };
+    if reservation.try_grow(bytes).is_err() {
+        return Ok(None);
+    }
+    let charge = Arc::new(reservation.split(bytes));
+    let cached = reader.cached_ranges(ranges, Some(charge.clone())).await?;
+    // Retain only the requested bytes under the caller's original reservation.
+    Ok(cached.map(|(buffers, stats)| {
+        let buffers = buffers
+            .iter()
+            .map(|b| bytes::Bytes::copy_from_slice(b))
+            .collect();
+        (buffers, stats)
+    }))
+}
+
 /// Fetches nearby ranges in bounded merged reads.
 async fn fetch_ranges(
     reader: &PartArea,
     ranges: &[Range<u64>],
     max_gap: u64,
     reservation: Option<&MemoryReservation>,
-    metrics: &mut ColumnarReadMetrics,
+    metrics: &mut SamplesReadMetrics,
 ) -> Result<Vec<bytes::Bytes>> {
-    *metrics.counts.entry("column_ranges").or_default() += ranges.len() as u64;
-    *metrics.bytes.entry("requested").or_default() +=
-        ranges.iter().map(|r| r.end - r.start).sum::<u64>();
+    metrics.column_ranges += ranges.len() as u64;
+    metrics.requested_bytes += ranges.iter().map(|r| r.end - r.start).sum::<u64>();
     if ranges.is_empty() {
         return Ok(Vec::new());
     }
 
     // The page cache aligns its own reads. Only the direct path merges ranges here.
     let started = Instant::now();
-    let cached = if let Some(reservation) = reservation {
-        // Charge aligned I/O to the existing key, block, or read-ahead consumer.
-        // The worker keeps this part of the charge if the requesting stream is dropped.
-        if let Some(bytes) = reader.sorted_page_fetch_bytes(ranges)
-            && reservation.try_grow(bytes).is_ok()
-        {
-            let charge = Arc::new(reservation.split(bytes));
-            reader
-                .cached_ranges(ranges, Some(charge.clone()))
-                .await?
-                .map(|(buffers, stats)| {
-                    // Retain only the requested bytes under the caller's original reservation.
-                    let buffers = buffers
-                        .iter()
-                        .map(|b| bytes::Bytes::copy_from_slice(b))
-                        .collect();
-                    (buffers, stats)
-                })
-        } else {
-            None
-        }
-    } else {
-        reader.cached_ranges(ranges, None).await?
-    };
+    let cached = fetch_cached(reader, ranges, reservation).await?;
     if let Some((buffers, stats)) = cached {
-        metrics.add_elapsed("columnar_payload_fetch_wall", started.elapsed());
-        *metrics.counts.entry("payload_cache_misses").or_default() += stats.cache_miss as u64;
-        *metrics.counts.entry("payload_reads").or_default() += u64::from(stats.loaded_bytes > 0);
-        *metrics.counts.entry("payload_cache_hits").or_default() += stats.cache_hit as u64;
-        *metrics.bytes.entry("fetched").or_default() += stats.loaded_bytes;
+        metrics.columnar_payload_fetch_wall += started.elapsed();
+        metrics.payload_cache_misses += stats.cache_miss as u64;
+        metrics.payload_reads += u64::from(stats.loaded_bytes() > 0);
+        metrics.payload_cache_hits += stats.cache_hit as u64;
+        metrics.fetched_bytes += stats.loaded_bytes();
         return Ok(buffers);
     }
 
     // Merging is bounded by [`MAX_READ_BYTES`], and a requested range never exceeds that, so
     // every range lies inside exactly one merged read.
     let merged = merge_read_ranges(ranges, max_gap);
-    *metrics.counts.entry("payload_reads").or_default() += 1;
+    metrics.payload_reads += 1;
     let fetched = reader
         .reader
         .fetch(merged.clone())
         .await
         .context(OpenDalSnafu)?;
-    metrics.add_elapsed("columnar_payload_fetch_wall", started.elapsed());
+    metrics.columnar_payload_fetch_wall += started.elapsed();
     require(
         fetched.len() == merged.len(),
         "sample fetch response count mismatch",
@@ -1832,7 +1869,7 @@ async fn fetch_ranges(
             bytes.len() as u64 == range.end - range.start,
             "sample range length mismatch",
         )?;
-        *metrics.bytes.entry("fetched").or_default() += bytes.len() as u64;
+        metrics.fetched_bytes += bytes.len() as u64;
         while let Some(requested) = ranges.get(index) {
             if requested.start >= range.end {
                 break;
@@ -1853,6 +1890,9 @@ async fn fetch_ranges(
 
 const MAX_READ_GAP: u64 = 4 * 1024;
 const MAX_READ_BYTES: u64 = 256 * 1024;
+
+/// Leaf pages of one group requested before the scan reaches them.
+const LEAF_READ_AHEAD: usize = 8;
 
 /// A full scan can skip a value column between every pair of timestamp blocks.
 /// Full-scan read-ahead shares Parquet's `MERGE_GAP` with the series reader
@@ -2021,7 +2061,7 @@ async fn prefetch_blocks(
     ids: Option<&[MetricSeriesId]>,
     areas: Areas,
     max_gap: u64,
-    metrics: &mut ColumnarReadMetrics,
+    metrics: &mut SamplesReadMetrics,
 ) -> Result<PrefetchedBlocks> {
     const MAX_BLOCKS: usize = 128;
     let mut ranges = Vec::new();

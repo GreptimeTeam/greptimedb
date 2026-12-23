@@ -784,6 +784,9 @@ impl RegionScanner for SeqScan {
     }
 
     fn reset_state(&mut self) {
+        if let Some(preparation) = &mut self.narthex_preparation {
+            *preparation = Arc::default();
+        }
         self.properties.clear_dyn_filters_mask();
         self.stream_ctx.input.predicate.clear_dyn_filters();
         let num_workers = common_stat::get_total_cpu_cores().max(1);
