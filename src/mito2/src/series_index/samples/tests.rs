@@ -2346,10 +2346,11 @@ impl mock::Write for FaultyWriter {
 
 /// The samples have already finished when the series writer closes.
 #[rstest::rstest]
-#[case::success(false)]
-#[case::series_close_error(true)]
+#[case::success(false, true)]
+#[case::series_close_error(true, true)]
+#[case::row_sequences(false, false)]
 #[tokio::test]
-async fn external_narthex_pair(#[case] fail_series: bool) {
+async fn external_narthex_pair(#[case] fail_series: bool, #[case] use_file_sequence: bool) {
     use crate::access_layer;
     use crate::test_util::sst_util::new_flat_source_from_record_batches;
 
@@ -2375,7 +2376,9 @@ async fn external_narthex_pair(#[case] fail_series: bool) {
         &[(1, 1, 0, 1, 1, Some(7)), (1, 2, 1, 1, 1, Some(8))],
         false,
     )]);
-    let result = access_layer::write_narthex_pair(&store, REGION_DIR, metadata, source, true).await;
+    let result =
+        access_layer::write_narthex_pair(&store, REGION_DIR, metadata, source, use_file_sequence)
+            .await;
     let objects: Vec<_> = store
         .list_with(REGION_DIR)
         .recursive(true)
@@ -2384,11 +2387,8 @@ async fn external_narthex_pair(#[case] fail_series: bool) {
         .into_iter()
         .filter(|e| e.metadata().is_file())
         .collect();
-    if fail_series {
-        assert!(
-            result.is_err(),
-            "a failed series close must reject the whole pair"
-        );
+    if fail_series || !use_file_sequence {
+        assert!(result.is_err());
         assert!(
             objects.is_empty(),
             "unpublished parts left behind: {objects:?}"

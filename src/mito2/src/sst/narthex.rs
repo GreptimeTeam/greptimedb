@@ -32,7 +32,7 @@ use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::data_type::DataType as _;
 use futures::TryStreamExt;
 use object_store::{ErrorKind, ObjectStore};
-use snafu::ResultExt;
+use snafu::{ResultExt, ensure};
 use store_api::metadata::{RegionMetadata, RegionMetadataRef};
 use store_api::storage::consts::ReservedColumnId;
 use store_api::storage::{FileId, SequenceNumber};
@@ -41,7 +41,9 @@ use crate::access_layer::{
     AccessLayer, EncodedSstIndexBuildParams, OperationType, SstInfoArray, SstWriteRequest,
 };
 use crate::cache::write_cache::{NarthexUpload, WriteCacheRef};
-use crate::error::{ComputeArrowSnafu, InvalidRecordBatchSnafu, NewRecordBatchSnafu, Result};
+use crate::error::{
+    ComputeArrowSnafu, InvalidRecordBatchSnafu, InvalidRequestSnafu, NewRecordBatchSnafu, Result,
+};
 use crate::metrics::SERIES_INDEX_BUILD_ELAPSED;
 use crate::read::FlatSource;
 use crate::series_index::MetricSeriesId;
@@ -296,7 +298,7 @@ pub async fn write_narthex_samples(
     };
     let (mut files, _) = write_samples_inner(target, metadata, source, options).await?;
     let Some(info) = files.pop() else {
-        return crate::error::InvalidRequestSnafu {
+        return InvalidRequestSnafu {
             region_id,
             reason: "empty Narthex sample file",
         }
@@ -388,7 +390,7 @@ impl NarthexSeriesWriter {
         let Some(bounds) = self.bounds else {
             let region_id = self.inner.file.region_id;
             self.abort().await?;
-            return crate::error::InvalidRequestSnafu {
+            return InvalidRequestSnafu {
                 region_id,
                 reason: "empty Narthex index",
             }
@@ -402,7 +404,7 @@ impl NarthexSeriesWriter {
 /// `region_dir` is the full region path, not the table directory. On success the caller owns
 /// both artifacts and must publish them together.
 ///
-/// `use_file_sequence` must be true, so that every row is read at the destination's admission
+/// `use_file_sequence` must be true, otherwise the call fails before writing anything, so that every row is read at the destination's admission
 /// sequence. Flush and compaction can give all rows of a file its largest sequence, so rows
 /// admitted later with their own lower sequences would lose to older versions.
 pub async fn write_narthex_pair(
@@ -436,11 +438,14 @@ pub async fn write_narthex_pair_with_observer(
     use_file_sequence: bool,
     row_observer: Option<&mut dyn SamplesRowObserver>,
 ) -> Result<(SstInfo, FileMeta)> {
-    debug_assert!(
-        use_file_sequence,
-        "imported Narthex samples must use the admission sequence"
-    );
     let region_id = metadata.region_id;
+    ensure!(
+        use_file_sequence,
+        InvalidRequestSnafu {
+            region_id,
+            reason: "imported Narthex samples must use the admission sequence",
+        }
+    );
     let samples_id = FileId::random();
     let series_id = FileId::random();
     let target = NarthexTarget {
@@ -465,7 +470,7 @@ pub async fn write_narthex_pair_with_observer(
     metrics.observe(start.elapsed());
     match result {
         Ok((mut samples, Some(index))) if samples.len() == 1 => Ok((samples.remove(0), index)),
-        Ok(_) => crate::error::InvalidRequestSnafu {
+        Ok(_) => InvalidRequestSnafu {
             region_id,
             reason: "expected a nonempty Narthex sample/index pair",
         }

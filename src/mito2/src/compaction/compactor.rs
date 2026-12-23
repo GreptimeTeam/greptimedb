@@ -42,7 +42,6 @@ use crate::access_layer::{
     AccessLayer, AccessLayerRef, Metrics, OperationType, SstWriteRequest, WriteType,
 };
 use crate::cache::{CacheManager, CacheManagerRef};
-use crate::compaction::last_non_null::inputs_precede_memtables;
 use crate::compaction::picker::PickerOutput;
 use crate::compaction::reader::{CompactionSstReaderBuilder, spawn_merge};
 use crate::compaction::unit::CompactionUnit;
@@ -95,6 +94,8 @@ pub struct CompactionVersion {
     /// None means no barrier; Some(0) conservatively represents an unknown bound.
     /// Keep only the value so background compaction cannot pin flushed memtables.
     pub(crate) memtable_min_sequence: Option<SequenceNumber>,
+    /// Flushed sequence of the same Version as `ssts`.
+    pub(crate) flushed_sequence: SequenceNumber,
     /// Inferred compaction time window.
     pub(crate) compaction_time_window: Option<Duration>,
 }
@@ -105,13 +106,12 @@ impl From<VersionRef> for CompactionVersion {
             metadata: value.metadata.clone(),
             options: value.options.clone(),
             ssts: value.ssts.clone(),
-            memtable_min_sequence: if value.options.merge_mode() == MergeMode::LastNonNull
-                || value.options.sst_format == Some(FormatType::Narthex)
-            {
+            memtable_min_sequence: if value.options.merge_mode() == MergeMode::LastNonNull {
                 value.memtables.min_sequence()
             } else {
                 None
             },
+            flushed_sequence: value.flushed_sequence,
             compaction_time_window: value.compaction_time_window,
         }
     }
@@ -208,8 +208,8 @@ pub struct CompactionContext {
     existing_index_inputs: Option<Arc<HashSet<RegionFileId>>>,
     /// Narthex samples always rebuild their sidecars from the merged rows.
     narthex: bool,
-    /// See [`CompactionVersion::memtable_min_sequence`].
-    memtable_min_sequence: Option<SequenceNumber>,
+    /// See [`CompactionVersion::flushed_sequence`].
+    flushed_sequence: SequenceNumber,
 }
 
 impl TryFrom<&CompactionRegion> for CompactionContext {
@@ -251,7 +251,7 @@ impl TryFrom<&CompactionRegion> for CompactionContext {
             index_registry: Arc::new(registry),
             existing_index_inputs: None,
             narthex,
-            memtable_min_sequence: region.current_version.memtable_min_sequence,
+            flushed_sequence: region.current_version.flushed_sequence,
         })
     }
 }
@@ -287,6 +287,7 @@ pub(crate) async fn test_compaction_region_in(
             options: RegionOptions::default(),
             ssts: Arc::new(SstVersion::new(metadata)),
             memtable_min_sequence: None,
+            flushed_sequence: 0,
             compaction_time_window: None,
         },
         file_purger: None,
@@ -477,6 +478,7 @@ impl CompactionRegionOpener {
                 // Remote execution uses an already picked output. A manifest-only
                 // opener cannot prove that a new LastNonNull pick is memtable-safe.
                 memtable_min_sequence: Some(0),
+                flushed_sequence: manifest.flushed_sequence,
                 compaction_time_window,
             }
         };
@@ -856,21 +858,22 @@ fn output_sequence_metadata(
 ///
 /// Readers resolve file overrides before merge and dedup, so raising a row's sequence could
 /// promote it above a newer version outside this merge. `filter_deleted` rules that out for
-/// SSTs: none of the others overlap the inputs. Pending memtable rows need their own check,
-/// because an imported SST gets a higher sequence than rows written before the import. SSTs
-/// imported later are read at their admission sequence, which is above every input's.
+/// SSTs: none of the others overlap the inputs. Memtable rows and readable snapshots are at or
+/// above the flushed sequence, so the new one must not exceed it. An imported SST can, until the
+/// next flush. SSTs imported later are read at their admission sequence, which is above every
+/// input's.
 ///
 /// Limited to Narthex, where nearly random row sequences can outweigh the values.
 fn uniform_output_sequence(
     context: &CompactionContext,
     output: &CompactionOutput,
 ) -> Option<SequenceNumber> {
-    (context.narthex
-        && output.filter_deleted
-        && inputs_precede_memtables(&output.inputs, context.memtable_min_sequence))
-    .then(|| known_max_input_sequence(&output.inputs))
-    .flatten()
-    .map(NonZeroU64::get)
+    if !context.narthex || !output.filter_deleted {
+        return None;
+    }
+    known_max_input_sequence(&output.inputs)
+        .map(NonZeroU64::get)
+        .filter(|sequence| *sequence <= context.flushed_sequence)
 }
 
 /// Physical row-sequence proof for one output file of merging `inputs`.
@@ -2275,7 +2278,7 @@ mod tests {
             )),
             existing_index_inputs: None,
             narthex: false,
-            memtable_min_sequence: None,
+            flushed_sequence: 0,
         };
         region
             .access_layer

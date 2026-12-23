@@ -351,6 +351,7 @@ mod tests {
             metadata,
             ssts: Arc::new(ssts),
             memtable_min_sequence: None,
+            flushed_sequence: 0,
             options: RegionOptions {
                 ttl: ttl.map(|t| t.into()),
                 auto_flush_interval: None,

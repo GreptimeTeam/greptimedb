@@ -1061,10 +1061,14 @@ async fn test_narthex_compaction_drops_row_sequences_only_without_overlaps() {
     }
 }
 
-/// An imported SST gets a higher sequence than rows still in the memtable. Merging it with an
-/// older SST must not lift the old rows above those pending ones.
+/// An imported SST gets a higher sequence than the last flush and than rows still in the memtable.
+/// Merging it with an older SST must neither lift the old rows above pending ones nor hide them
+/// from a snapshot taken before the import.
+#[rstest::rstest]
+#[case::pending_rows(true)]
+#[case::flushed(false)]
 #[tokio::test]
-async fn test_narthex_compaction_keeps_pending_rows_above_imported_inputs() {
+async fn test_narthex_compaction_after_import_keeps_row_visibility(#[case] pending: bool) {
     use datatypes::arrow::datatypes::Float64Type;
 
     use crate::manifest::action::RegionEdit;
@@ -1111,7 +1115,15 @@ async fn test_narthex_compaction_keeps_pending_rows_above_imported_inputs() {
     }
     put(target, 1000, 1.0).await;
     flush(&engine, target).await;
-    put(target, 1000, 10.0).await;
+    if pending {
+        put(target, 1000, 10.0).await;
+    }
+    // The import raises the committed sequence only, so this snapshot stays readable.
+    let snapshot = || ScanRequest {
+        snapshot_on_scan: true,
+        memtable_max_sequence: Some(1),
+        ..Default::default()
+    };
 
     let manifest = engine
         .get_region(source)
@@ -1130,32 +1142,38 @@ async fn test_narthex_compaction_keeps_pending_rows_above_imported_inputs() {
         )
         .await
         .unwrap();
+    let values = async |request| {
+        let stream = engine.scan_to_stream(target, request).await.unwrap();
+        let mut values = RecordBatches::try_collect(stream)
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .df_record_batch()
+                    .column_by_name("field_0")
+                    .unwrap()
+                    .as_primitive::<Float64Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        values.sort_by(f64::total_cmp);
+        values
+    };
+    assert_eq!(vec![1.0], values(snapshot()).await);
     compact(&engine, target).await;
 
     let version = engine.get_region(target).unwrap().version();
     let num_files: usize = version.ssts.levels().iter().map(|l| l.files.len()).sum();
     assert_eq!(1, num_files);
-    assert!(!version.memtables.is_empty());
-    let stream = engine
-        .scan_to_stream(target, ScanRequest::default())
-        .await
-        .unwrap();
-    let mut values = RecordBatches::try_collect(stream)
-        .await
-        .unwrap()
-        .iter()
-        .flat_map(|batch| {
-            batch
-                .df_record_batch()
-                .column_by_name("field_0")
-                .unwrap()
-                .as_primitive::<Float64Type>()
-                .values()
-                .to_vec()
-        })
-        .collect::<Vec<_>>();
-    values.sort_by(f64::total_cmp);
-    assert_eq!(vec![1.0, 1.0, 1.0, 10.0], values);
+    assert_eq!(pending, !version.memtables.is_empty());
+    assert_eq!(vec![1.0], values(snapshot()).await);
+    let latest = if pending { 10.0 } else { 1.0 };
+    assert_eq!(
+        vec![1.0, 1.0, 1.0, latest],
+        values(ScanRequest::default()).await
+    );
     engine.stop().await.unwrap();
 }
 
