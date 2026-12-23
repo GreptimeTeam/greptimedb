@@ -2103,17 +2103,30 @@ mod tests {
             "the max-sequence file picks the older window"
         );
 
-        // Both windows merge, and every independent unit of the plan keeps the
-        // older window's authorization.
+        // Both windows merge. Only the unit that can land in the authorized
+        // window keeps the authorization; the later window opens no bypass.
         let units = crate::compaction::unit::CompactionUnit::from_picker(output).unwrap();
         assert!(
             units.len() >= 2,
             "the later window must form its own unit: {} units",
             units.len()
         );
-        assert!(
-            units.iter().all(|unit| unit.cache_window_start == Some(0)),
-            "splitting a plan must not re-derive the window from a unit's inputs"
+        let authorized = units
+            .iter()
+            .filter(|unit| unit.cache_window_start == Some(0))
+            .count();
+        let skipped = units
+            .iter()
+            .filter(|unit| unit.cache_window_start.is_none())
+            .count();
+        assert_eq!(
+            1, authorized,
+            "only the backfilled window may write through"
+        );
+        assert_eq!(
+            units.len() - 1,
+            skipped,
+            "every other window opens no bypass"
         );
     }
 

@@ -48,7 +48,7 @@ use crate::cache::remote_cache::{
 use crate::cache::{CacheManager, CacheManagerRef};
 use crate::compaction::picker::PickerOutput;
 use crate::compaction::reader::{CompactionSstReaderBuilder, spawn_merge};
-use crate::compaction::unit::CompactionUnit;
+use crate::compaction::unit::{CompactionUnit, may_write_into_window};
 use crate::compaction::{CompactionOutput, find_dynamic_options};
 use crate::config::MitoConfig;
 use crate::engine::region_hook::{RegionHookRef, SstFileInfo};
@@ -1324,7 +1324,12 @@ where
                 encode_runtime: EncodeRuntime::Compact,
             };
             let merger = self.merger.clone();
-            let context = context.clone();
+            let mut context = context.clone();
+            // An output whose inputs cannot reach the authorized window opens no
+            // bypass; one that crosses it keeps the authorization.
+            context.cache_window_start = picker_output.cache_window_start.filter(|window| {
+                may_write_into_window(&output.inputs, *window, picker_output.time_window_size)
+            });
             let uncommitted = self.uncommitted.clone();
             let cancellation = self.cancel_token.clone();
             let fut = async move {
