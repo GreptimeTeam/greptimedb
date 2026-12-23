@@ -380,8 +380,6 @@ mod tests {
         raw_series_frame_schema_with_ordering, series_frame_ordering,
     };
     use common_recordbatch::{EmptyRecordBatchStream, SendableRecordBatchStream};
-    use common_time::Timestamp;
-    use common_time::timestamp::TimeUnit;
     use datafusion::common::DFSchema;
     use datafusion::config::ConfigOptions;
     use datafusion::logical_expr::{EmptyRelation, LogicalPlan};
@@ -567,13 +565,10 @@ mod tests {
     }
 
     /// One range of `num_rows` rows.
-    fn range(num_rows: usize, identifier: usize) -> PartitionRange {
+    fn range(num_rows: usize) -> PartitionRange {
         PartitionRange {
-            start: Timestamp::new(identifier as i64 * 10, TimeUnit::Millisecond),
-            end: Timestamp::new(identifier as i64 * 10 + 10, TimeUnit::Millisecond),
             num_rows,
-            identifier,
-            num_rows_unknown: false,
+            ..Default::default()
         }
     }
 
@@ -597,7 +592,7 @@ mod tests {
 
     /// The same fixture scan with its partitions already assigned.
     fn assigned_region_scan(partitions: usize) -> Arc<RegionScanExec> {
-        let scan = region_scan_with(vec![range(64, 0)], 1);
+        let scan = region_scan_with(vec![range(64)], 1);
         let mut ranges = vec![Vec::new(); partitions];
         ranges[0] = scan.get_partition_ranges();
         Arc::new(
@@ -695,7 +690,7 @@ mod tests {
 
     #[test]
     fn adaptive_width_only_changes_unassigned_series_scans() {
-        let ranges = vec![range(64, 0)];
+        let ranges = vec![range(64)];
         let scan = region_scan_with(ranges.clone(), 1);
         let budget = series_scan_partitions(&ranges, 1, 8);
         assert!(budget < 8, "the fixture budget is below the session target");
@@ -705,7 +700,7 @@ mod tests {
         let assigned = assigned_region_scan(2);
         assert_eq!(8, series_scan_width(&assigned, 8, true));
 
-        let mut unknown = range(64, 0);
+        let mut unknown = range(64);
         unknown.num_rows_unknown = true;
         let unknown_scan = region_scan_with(vec![unknown], 1);
         assert_eq!(8, series_scan_width(&unknown_scan, 8, true));
@@ -713,8 +708,8 @@ mod tests {
 
     #[test]
     fn adaptive_fused_width_is_the_widest_budget_and_keeps_assigned_scans() {
-        let small = region_scan_with(vec![range(8, 0)], 1);
-        let wider = region_scan_with(vec![range(64, 0)], 2);
+        let small = region_scan_with(vec![range(8)], 1);
+        let wider = region_scan_with(vec![range(64)], 2);
         let small_budget = series_scan_width(&small, 8, true);
         let wider_budget = series_scan_width(&wider, 8, true);
         assert!(small_budget < wider_budget && wider_budget < 8);
