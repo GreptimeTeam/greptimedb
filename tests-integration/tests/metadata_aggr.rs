@@ -746,6 +746,37 @@ async fn check_fulltext_term_counts(frontend: &Instance) {
         assert_eq!(plan.contains("UnionExec"), selected, "{sql}: {plan}");
     }
 
+    // Shapes whose filter or aggregate the postings cannot answer are not
+    // counted from postings and match the unindexed table. Some return the
+    // same number either way on this data, so the plan is checked too.
+    for query in [
+        "SELECT count(*), min(ts) FROM {t} WHERE matches_term(lower(msg), 'error')",
+        "SELECT count(msg) FROM {t} WHERE matches_term(lower(msg), 'error')",
+        "SELECT count(*) FROM {t} WHERE matches_term(lower(msg), 'error') AND msg LIKE '%disk%'",
+        "SELECT count(*) FROM {t} WHERE matches_term(lower(msg), 'error') OR host = 'a'",
+        "SELECT count(*) FROM (SELECT * FROM {t} WHERE matches_term(lower(msg), 'error') LIMIT 2)",
+        "SELECT count(*) FROM (SELECT host, upper(msg) AS msg FROM {t}) WHERE matches_term(lower(msg), 'error')",
+        "SELECT count(*) FROM (SELECT host AS msg FROM {t}) WHERE matches_term(lower(msg), 'a')",
+    ] {
+        let run = async |table: &str| {
+            let sql = query.replace("{t}", table);
+            // Headers such as `min(ft_count.ts)` name the table.
+            let output = match execute_sql(frontend, &sql).await.data {
+                OutputData::RecordBatches(batches) => batches.pretty_print().unwrap(),
+                OutputData::Stream(stream) => RecordBatches::try_collect(stream)
+                    .await
+                    .unwrap()
+                    .pretty_print()
+                    .unwrap(),
+                OutputData::AffectedRows(rows) => panic!("{sql}: got {rows} affected rows"),
+            };
+            output.replace(table, "{t}")
+        };
+        assert_eq!(run("ft_count").await, run("ft_truth").await, "{query}");
+        let plan = explain_count(frontend, &query.replace("{t}", "ft_count")).await;
+        assert!(!plan.contains("PartialStatAggrExec"), "{query}: {plan}");
+    }
+
     // Postings count overwritten rows, so tables that deduplicate don't count.
     for (table, index) in [
         ("ft_dedup", "FULLTEXT INDEX WITH (backend = 'inverted')"),
@@ -779,6 +810,58 @@ async fn check_fulltext_term_counts(frontend: &Instance) {
     assert_count(frontend, &sql, truth).await;
     let plan = explain_count(frontend, &sql).await;
     assert!(!plan.contains("PartialStatAggrExec"), "{sql}: {plan}");
+
+    // A rebuild indexes a column the SST predates as empty text, but the scan
+    // fills in the default, so those postings must not count.
+    execute_sql(
+        frontend,
+        "CREATE TABLE ft_added (host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, v STRING)
+        ENGINE=mito WITH (append_mode = 'true')",
+    )
+    .await;
+    execute_sql(
+        frontend,
+        "INSERT INTO ft_added VALUES ('a', 1000, 'x'), ('a', 2000, 'y')",
+    )
+    .await;
+    execute_sql(frontend, "ADMIN FLUSH_TABLE('ft_added')").await;
+    for sql in [
+        "ALTER TABLE ft_added ADD COLUMN msg STRING DEFAULT 'error timeout'",
+        "ALTER TABLE ft_added MODIFY COLUMN msg SET FULLTEXT INDEX WITH (backend = 'inverted')",
+        "ADMIN BUILD_INDEX('ft_added')",
+    ] {
+        execute_sql(frontend, sql).await;
+    }
+    let indexed = count_rows(
+        frontend,
+        "SELECT count(*) FROM information_schema.ssts_index_meta
+        WHERE index_type LIKE 'fulltext%' AND table_id = (
+            SELECT table_id FROM information_schema.tables WHERE table_name = 'ft_added'
+        )",
+    )
+    .await;
+    assert!(indexed > 0, "the old SST was not reindexed");
+    assert_count(
+        frontend,
+        "SELECT count(*) FROM ft_added WHERE matches_term(lower(msg), 'error')",
+        2,
+    )
+    .await;
+    // The selection still splits the scan; only the old SST stays residual.
+    let sql =
+        "SELECT host, count(*) FROM ft_added WHERE matches_term(lower(msg), 'error') GROUP BY host";
+    let plan = explain_count(frontend, sql).await;
+    assert!(plan.contains("UnionExec"), "{plan}");
+    let output = execute_sql(frontend, sql).await.data.pretty_print().await;
+    assert_eq!(
+        output,
+        "\
++------+----------+
+| host | count(*) |
++------+----------+
+| a    | 2        |
++------+----------+",
+    );
 }
 
 /// Returns the result of a COUNT without GROUP BY, which must be one non-NULL row.
@@ -1046,9 +1129,9 @@ async fn check_fulltext_term_selection(frontend: &Instance) {
         let plan = explain_count(frontend, &sql).await;
         assert_eq!(plan.contains("UnionExec"), selected, "{sql}: {plan}");
         // The proven scan reads neither the text column nor the term filters.
-        let text_free_scan = plan
-            .lines()
-            .any(|line| line.contains("SeqScan:") && !line.contains("msg"));
+        let text_free_scan = plan.lines().any(|line| {
+            (line.contains("SeqScan:") || line.contains("UnorderedScan:")) && !line.contains("msg")
+        });
         assert_eq!(text_free_scan, selected, "{sql}: {plan}");
     }
 
@@ -1066,7 +1149,9 @@ async fn check_fulltext_term_selection(frontend: &Instance) {
     .await;
     let proven_scans: Vec<_> = plan
         .lines()
-        .filter(|line| line.contains("SeqScan:") && !line.contains("msg"))
+        .filter(|line| {
+            (line.contains("SeqScan:") || line.contains("UnorderedScan:")) && !line.contains("msg")
+        })
         .collect();
     // The proven terms aren't looked up again for pruning.
     assert!(

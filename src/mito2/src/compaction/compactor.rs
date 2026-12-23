@@ -53,7 +53,9 @@ use crate::error::{
     EmptyRegionDirSnafu, InvalidPartitionExprSnafu, ObjectStoreNotFoundSnafu, Result,
 };
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
-use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
+use crate::manifest::manager::{
+    DecodedCheckpointCache, RegionManifestManager, RegionManifestOptions,
+};
 use crate::region::options::{MergeMode, RegionOptions};
 use crate::region::version::VersionRef;
 use crate::region::{ManifestContext, RegionLeaderState, RegionRoleState};
@@ -203,6 +205,8 @@ pub struct CompactionContext {
     index_plan: Arc<IndexBuildPlan>,
     index_registry: Arc<IndexRegistry>,
     existing_index_inputs: Option<Arc<HashSet<RegionFileId>>>,
+    /// Narthex samples always rebuild their sidecars from the merged rows.
+    narthex: bool,
 }
 
 impl TryFrom<&CompactionRegion> for CompactionContext {
@@ -213,12 +217,23 @@ impl TryFrom<&CompactionRegion> for CompactionContext {
             &region.engine_config,
             region.plugins.get::<IndexKindProviderRef>(),
         )?;
-        let index_plan = Arc::new(registry.plan(&PlanContext {
-            metadata: &region.region_metadata,
-            index_options: &region.current_version.options.index_options,
-            build_type: IndexBuildType::Compact,
-            existing_indexes: &[],
-        }));
+        // A samples file carries only extension indexes, so the format-agnostic plan would
+        // both add built-in indexes it cannot store and miss the extension plan entirely.
+        let narthex = region.region_options.sst_format == Some(FormatType::Narthex);
+        let index_plan = Arc::new(if narthex {
+            registry.plan_narthex_sample_indexes(
+                &region.region_metadata,
+                &region.current_version.options.index_options,
+                IndexBuildType::Compact,
+            )
+        } else {
+            registry.plan(&PlanContext {
+                metadata: &region.region_metadata,
+                index_options: &region.current_version.options.index_options,
+                build_type: IndexBuildType::Compact,
+                existing_indexes: &[],
+            })
+        });
         Ok(Self {
             region_id: region.region_id,
             region_options: region.region_options.clone(),
@@ -232,6 +247,7 @@ impl TryFrom<&CompactionRegion> for CompactionContext {
             index_plan,
             index_registry: Arc::new(registry),
             existing_index_inputs: None,
+            narthex,
         })
     }
 }
@@ -295,6 +311,7 @@ pub struct OpenCompactionRegionRequest {
 /// stale intermediate files, so repeating it can delete another job's live files.
 #[derive(Clone)]
 pub struct CompactionRegionOpener {
+    checkpoints: DecodedCheckpointCache,
     file_metadata_interner: FileMetadataInternerRef,
     mito_config: Arc<MitoConfig>,
     object_store_manager: ObjectStoreManagerRef,
@@ -320,6 +337,7 @@ impl CompactionRegionOpener {
             IntermediateManager::init_fs(&mito_config.index.aux_path).await?;
 
         Ok(Self {
+            checkpoints: DecodedCheckpointCache::new(),
             file_metadata_interner: FileMetadataInterner::new(),
             mito_config: Arc::new(mito_config),
             object_store_manager,
@@ -370,16 +388,16 @@ impl CompactionRegionOpener {
                 self.file_metadata_interner.clone(),
             );
 
-            RegionManifestManager::open(region_manifest_options, &Default::default())
-                .await?
-                .with_context(|| EmptyRegionDirSnafu {
-                    region_id: req.region_id,
-                    region_dir: region_dir_from_table_dir(
-                        &req.table_dir,
-                        req.region_id,
-                        req.path_type,
-                    ),
-                })?
+            RegionManifestManager::open_with_cache(
+                region_manifest_options,
+                &Default::default(),
+                Some((&self.checkpoints, &req.region_options.storage)),
+            )
+            .await?
+            .with_context(|| EmptyRegionDirSnafu {
+                region_id: req.region_id,
+                region_dir: region_dir_from_table_dir(&req.table_dir, req.region_id, req.path_type),
+            })?
         };
 
         let manifest = manifest_manager.manifest();
@@ -616,7 +634,7 @@ impl CompactionContext {
         inputs: impl Iterator<Item = &'a FileHandle>,
         cancellation: &CancellationToken,
     ) -> Result<()> {
-        if !self.index_plan.needs_input_reuse() {
+        if !self.index_plan.needs_input_reuse() || self.narthex {
             return Ok(());
         }
         let ids: HashSet<_> = inputs.map(FileHandle::file_id).collect();
@@ -969,7 +987,8 @@ impl DefaultSstMerger {
                 })?
             }
         };
-        let can_merge_inputs = can_reuse_output_inputs(&output, write_opts.max_file_size.is_some())
+        let can_merge_inputs = !context.narthex
+            && can_reuse_output_inputs(&output, write_opts.max_file_size.is_some())
             && output_matches_partition(&output, partition_expr.as_ref())
             && context
                 .existing_index_inputs
@@ -984,7 +1003,7 @@ impl DefaultSstMerger {
             output_rows: None,
             plan: context.index_plan.clone(),
             memory_limit: None,
-            inputs: if context.index_plan.needs_input_reuse() {
+            inputs: if !context.narthex && context.index_plan.needs_input_reuse() {
                 output.inputs.clone().into()
             } else {
                 Arc::from([])
@@ -2235,6 +2254,7 @@ mod tests {
                 Default::default(),
             )),
             existing_index_inputs: None,
+            narthex: false,
         };
         region
             .access_layer

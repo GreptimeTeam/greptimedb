@@ -222,6 +222,11 @@ pub struct IndexOutput {
     /// Configured indexes this SST does not have: JSON paths it does not support,
     /// and whole-column native full-text targets over the native index limits.
     pub json_path_index_skips: Vec<JsonPathIndexSkip>,
+    /// Whether this build created the Puffin object, even if closing it failed.
+    ///
+    /// A caller that publishes no descriptor for a freshly created file must remove the
+    /// object itself: a failed close reports `file_size == 0` although the object exists.
+    pub puffin_created: bool,
 }
 
 impl IndexOutput {
@@ -341,10 +346,8 @@ impl Indexer {
         creator: Box<dyn handler::IndexCreator>,
         memory_limit: Option<usize>,
         label: &'static str,
-        series_updates: bool,
     ) {
         self.creators.push(ActiveIndex {
-            series_updates,
             kinds,
             creator,
             memory_limit,
@@ -369,7 +372,6 @@ impl Indexer {
                 Box::new(creator),
                 None,
                 TYPE_INVERTED_INDEX,
-                false,
             );
         }
         if let Some(creator) = bloom_filter_indexer {
@@ -378,7 +380,6 @@ impl Indexer {
                 Box::new(creator),
                 None,
                 TYPE_BLOOM_FILTER_INDEX,
-                false,
             );
         }
         indexer.prepare_dense_pk_decoder(metadata);
@@ -425,27 +426,6 @@ impl Indexer {
         self.do_update_flat(batch).await;
         self.enforce_memory_limits().await;
         self.flush_mem_metrics();
-    }
-
-    pub(crate) fn requires_series_scan(&self) -> bool {
-        self.creators
-            .iter()
-            .any(|active| active.series_updates && active.creator.requires_row_scan())
-    }
-
-    pub(crate) async fn update_series(&mut self, key: &[u8], count: u64) -> Result<()> {
-        for active in &mut self.creators {
-            if active.series_updates && active.creator.requires_row_scan() {
-                active
-                    .creator
-                    .update_series(key, count)
-                    .context(ExternalSnafu {
-                        context: "update series index",
-                    })?;
-            }
-        }
-        self.enforce_memory_limits().await;
-        Ok(())
     }
 
     /// Finalizes the index creation.
@@ -525,7 +505,6 @@ impl Indexer {
 
 /// One handler's active creator and its shared memory accounting.
 struct ActiveIndex {
-    series_updates: bool,
     kinds: Vec<kind::IndexKind>,
     creator: Box<dyn handler::IndexCreator>,
     memory_limit: Option<usize>,
@@ -693,13 +672,7 @@ impl IndexerBuilderImpl {
                         TYPE_EXTENSION_INDEX
                     };
                     let limit = if builtin { None } else { context.memory_limit };
-                    indexer.push_creator(
-                        planned.kinds().to_vec(),
-                        creator,
-                        limit,
-                        label,
-                        planned.supports_series_updates(),
-                    );
+                    indexer.push_creator(planned.kinds().to_vec(), creator, limit, label);
                     if !builtin {
                         indexer.enforce_memory_limits().await;
                     }
@@ -1209,21 +1182,12 @@ impl IndexBuildTask {
         // path, abort before publishing to keep the old Puffin. The manifest retains its
         // previous skip list, so any newly discovered skips are discarded with this build.
         if !skipped.is_empty()
-            && matches!(self.reason, IndexBuildType::Flush | IndexBuildType::Compact)
+            && let Some(kind) = self.omitted_existing_kind()
         {
-            for kind in [IndexKind::Inverted, IndexKind::Fulltext, IndexKind::Bloom] {
-                if !plan
-                    .planned()
-                    .iter()
-                    .any(|plan| plan.kinds().contains(&kind))
-                    && self.source_has_index(kind)
-                {
-                    return Ok(ControlFlow::Break(self.aborted(&format!(
-                        "Background plan omits existing {}",
-                        kind.as_str()
-                    ))));
-                }
-            }
+            return Ok(ControlFlow::Break(self.aborted(&format!(
+                "Background plan omits existing {}",
+                kind.as_str()
+            ))));
         }
         let mut indexer = self
             .indexer_builder
@@ -1349,6 +1313,20 @@ impl IndexBuildTask {
             );
             return Err(Arc::new(OperateAbortedIndexSnafu.build()));
         }
+        // Like a JSON path skip at plan time, a creator's skip must not retire a
+        // kind the plan omits. The manifest does not record JSON path skips, so
+        // check the creators' list.
+        if !indexer.skipped.is_empty()
+            && let Some(kind) = self.omitted_existing_kind()
+        {
+            warn!(
+                "Preserving previous index generation after a skip, background plan omits existing {}, region_id: {}, file_id: {}",
+                kind.as_str(),
+                self.region_id,
+                self.source.file_meta.file_id
+            );
+            return Err(Arc::new(OperateAbortedIndexSnafu.build()));
+        }
         if indexer
             .discarded()
             .iter()
@@ -1382,6 +1360,23 @@ impl IndexBuildTask {
                 index.column_id == column_id
                     && index.json_path.as_deref() == json_path
                     && index.created_indexes.contains(&index_type)
+            })
+    }
+
+    /// A built-in kind the source has but this background plan does not build.
+    fn omitted_existing_kind(&self) -> Option<IndexKind> {
+        if !matches!(self.reason, IndexBuildType::Flush | IndexBuildType::Compact) {
+            return None;
+        }
+        let plan = self.indexer_builder.plan();
+        [IndexKind::Inverted, IndexKind::Fulltext, IndexKind::Bloom]
+            .into_iter()
+            .find(|kind| {
+                !plan
+                    .planned()
+                    .iter()
+                    .any(|plan| plan.kinds().contains(kind))
+                    && self.source_has_index(*kind)
             })
     }
 
@@ -3142,7 +3137,6 @@ mod tests {
                 Box::new(TestCreator),
                 None,
                 TYPE_INVERTED_INDEX,
-                false,
             );
             for kind in [kind::ExtensionIndexKind::Hll, kind::ExtensionIndexKind::Kll] {
                 indexer.push_creator(
@@ -3150,7 +3144,6 @@ mod tests {
                     Box::new(TestCreator),
                     Some(34),
                     TYPE_EXTENSION_INDEX,
-                    false,
                 );
             }
             let before = INDEX_CREATE_DISCARDED_TOTAL
@@ -4559,6 +4552,24 @@ mod tests {
             task.manifest_ctx.manifest().await.files[&original.file_id].as_ref(),
             &original
         );
+    }
+
+    #[tokio::test]
+    async fn test_background_rebuild_creator_skip_preserves_omitted_index() {
+        let env = SchedulerEnv::new().await;
+        let (mut task, _, _rx) =
+            json_rebuild_task(&env, vec![fulltext_hint("missing")], IndexBuildType::Flush).await;
+        let mut indexer = Indexer::default();
+        assert!(task.check_rebuild_indexer(&indexer).is_ok());
+        // A native fulltext JSON path over the term budget, which the manifest
+        // does not record. The flush plan omits the source's inverted index.
+        indexer.skipped.push((
+            IndexKind::Fulltext,
+            IndexTarget::new_json_path(0, vec!["a".to_string()]).unwrap(),
+        ));
+        assert!(task.check_rebuild_indexer(&indexer).is_err());
+        task.reason = IndexBuildType::Manual;
+        assert!(task.check_rebuild_indexer(&indexer).is_ok());
     }
 
     #[tokio::test]
