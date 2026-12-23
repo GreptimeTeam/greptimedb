@@ -725,12 +725,14 @@ impl DfLogicalPlanner {
         Ok(sql_to_rel.sql_to_expr(sql, schema, &mut PlannerContext::new())?)
     }
 
-    /// Plans a PromQL statement, offering it to the native route when requested or unstated discovery.
+    /// Plans a PromQL statement, offering it to the native route when the resolved query option
+    /// is true, or when the option is unstated with the engine default off and the statement
+    /// discovers metrics or names a Narthex-backed table.
     /// `native_route_allowed` states whether the statement may take the route at all: it is off
     /// only when [`Self::plan_pql_relation`] plans the existing plan whose columns it publishes.
-    /// Everything else the route depends on is read from the query options snapshot the
-    /// statement is planned with, where every option is already resolved as request > session
-    /// `SET` > engine default.
+    /// The query option is resolved from the snapshot the statement is planned with, as request >
+    /// session `SET` > engine default; an unstated query whose engine default is off chooses the
+    /// route from the expression and its backing tables.
     #[tracing::instrument(skip_all)]
     async fn plan_pql(
         &self,

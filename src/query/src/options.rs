@@ -169,10 +169,23 @@ pub struct QueryOptions {
     pub experimental_memory_pool_policy: QueryMemoryPoolPolicy,
     /// Enables the experimental native PromQL execution path for compatible queries.
     ///
-    /// This is the engine-wide default. A session `SET query.experimental_native_promql = true`
-    /// or a per-request `query.experimental_native_promql` option overrides it, in that order, so
-    /// a `true` default routes every query natively and a `false` one still lets one query or one
-    /// session ask for it. Default: `false`.
+    /// The query option `query.experimental_native_promql` can be set per session with `SET` or
+    /// per request, overriding this engine-wide default in that order. When stated, `true` routes
+    /// compatible queries natively and `false` keeps the legacy planner, which rejects named
+    /// Narthex-backed tables. When the query option is unset and this default is `false`, routing
+    /// depends on the statement: discovery selectors and queries naming a Narthex-backed table
+    /// use Native PromQL, while other queries stay on the legacy planner. A `true` engine default
+    /// routes every compatible query natively unless the query option states `false`.
+    ///
+    /// On the Prometheus HTTP instant and range endpoints, a non-bare expression with one
+    /// discovery selector expands into one query per matched metric when the query option is
+    /// explicitly `false`, or when it is unset with this default `false` and every static and
+    /// discovered target is Flat-backed. On that unset route, an expression with several
+    /// discovery selectors, a non-bare expression with a Narthex-backed target, or an empty match
+    /// is evaluated natively as one query instead. A bare selector always expands into one query
+    /// per matched metric, even when Native PromQL is enabled. On those endpoints, each expansion
+    /// accepts at most 1024 metric names and rejects a larger match instead of truncating it.
+    /// Default: `false`.
     pub experimental_native_promql: bool,
     /// Experimental: caches partial aggregation states per time slice, for aggregations
     /// repeated over sliding time windows such as dashboards. A per-request
@@ -583,11 +596,11 @@ impl ExtensionOptions for ScheduledTimeExtension {
 /// [`NATIVE_PROMQL_EXTENSION_KEY`](crate::promql::planner::NATIVE_PROMQL_EXTENSION_KEY) over a
 /// session `SET` of the same option over the engine-wide
 /// [`QueryOptions::experimental_native_promql`] default. Planning and `SHOW` both read it back from
-/// there, so a query that states nothing routes as the engine default says.
+/// there; when the option is unstated and the engine default is off, planning still chooses the
+/// route from the expression and its backing tables.
 ///
-/// What it records is the *request*, not the plan the query got: planning still applies the
-/// conditions that decide whether the route can be taken at all (a statement that allows query
-/// fallback or one planned inside a CTE keeps the existing plan whatever this says), so `SHOW
+/// What it records is the resolved option, not the plan the query got: planning still applies the
+/// conditions that decide whether and how the route can be taken, so `SHOW
 /// query.experimental_native_promql` answers what the query asked for.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct NativePromqlExtension {

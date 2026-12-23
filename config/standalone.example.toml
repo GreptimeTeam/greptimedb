@@ -594,10 +594,28 @@ max_running_procedures = 128
 [query]
 
 ## Enable experimental native PromQL execution for compatible queries.
-## This is the engine-wide default: a session
-## SET query.experimental_native_promql = true or a per-request
-## query.experimental_native_promql option overrides it, in that order.
-## Default: false
+##
+## The query option `query.experimental_native_promql` can be set per session
+## with `SET` or per request, overriding this engine-wide default in that order.
+## When stated, `true` routes compatible queries natively and `false` keeps the
+## legacy planner, which rejects named Narthex-backed tables. When the query
+## option is unset and this default is `false`, routing depends on the
+## statement: discovery selectors and queries naming a Narthex-backed table use
+## Native PromQL, while other queries stay on the legacy planner. A `true`
+## engine default routes every compatible query natively unless the query option
+## states `false`.
+##
+## On the Prometheus HTTP instant and range endpoints, a non-bare expression
+## with one discovery selector expands into one query per matched metric when
+## the query option is explicitly `false`, or when it is unset with this default
+## `false` and every static and discovered target is Flat-backed. On that unset
+## route, an expression with several discovery selectors, a non-bare expression
+## with a Narthex-backed target, or an empty match is evaluated natively as one
+## query instead. A bare selector always expands into one query per matched
+## metric, even when Native PromQL is enabled. On those endpoints, each
+## expansion accepts at most 1024 metric names and rejects a larger match
+## instead of truncating it.
+## Default: `false`
 #+ experimental_native_promql = false
 
 ## Parallelism of the query engine.
