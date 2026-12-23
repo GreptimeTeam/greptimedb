@@ -735,13 +735,14 @@ pub(crate) async fn open_sources(
             let file = &context.input.files[i];
             open_samples(context, file, metrics)
                 .await
-                .map(|reader| (file.file_id(), reader))
+                .map(|reader| (file, reader))
         })
         .buffered(MAX_CONCURRENT_SAMPLE_OPENS);
-    while let Some((file_id, reader)) = opened.try_next().await? {
+    while let Some((file, reader)) = opened.try_next().await? {
         samples.push(PreparedSamplesSource {
             reader: Arc::new(reader),
-            file_id: Some(file_id),
+            file_id: Some(file.file_id()),
+            time_range: Some(file.time_range()),
         });
     }
     let mut seen = BTreeSet::new();
@@ -750,6 +751,7 @@ pub(crate) async fn open_sources(
             if !context.is_mem_range_index(*index) || !seen.insert(index.index) {
                 continue;
             }
+            let time_range = context.input.memtables[index.index].container_time_range();
             for range in context.input.build_mem_ranges(*index) {
                 let encoded = match range.encoded().map(|range| range.data) {
                     Some(crate::memtable::EncodedData::Narthex(part)) => Some(part),
@@ -769,6 +771,7 @@ pub(crate) async fn open_sources(
                 samples.push(PreparedSamplesSource {
                     reader,
                     file_id: None,
+                    time_range,
                 });
             }
         }

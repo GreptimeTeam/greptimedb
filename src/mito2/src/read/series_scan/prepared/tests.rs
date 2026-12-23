@@ -616,7 +616,80 @@ async fn last_row_overlapping_tombstone_disables_block_tail() {
 }
 
 #[tokio::test]
-async fn last_row_memtable_disables_block_tail() {
+async fn last_row_active_memtable_skips_only_covered_sst_series() {
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    for ts in 1000..1032 {
+        write(&engine, &region, 1, ts, Some(ts as f64)).await;
+        write_with_tags(
+            &engine,
+            &region,
+            2,
+            ts,
+            Some(ts as f64 + 1000.0),
+            &["b", "y"],
+        )
+        .await;
+    }
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+    write(&engine, &region, 1, 2000, Some(42.0)).await;
+
+    use datafusion_common::ScalarValue;
+    let cutoff = lit(ScalarValue::TimestampMillisecond(Some(2000), None));
+    let (mut rows, before) = last_row_scan_with_identities(
+        &engine,
+        region.region_id,
+        vec![col("ts").lt(cutoff)],
+        |_| {},
+    )
+    .await;
+    rows.sort_unstable_by_key(|row| row.1);
+    assert_eq!(rows, vec![(10, 1, 1031, 1031.0), (10, 2, 1031, 2031.0)]);
+    assert!(narthex_bytes(&before, "requested") > 0);
+
+    let (_, control) =
+        last_row_scan_with_identities(&engine, region.region_id, Vec::new(), |request| {
+            request.series_row_selector =
+                Some(TimeSeriesRowSelector::LastRow { after_merge: false });
+        })
+        .await;
+    let (mut rows, partial) =
+        last_row_scan_with_identities(&engine, region.region_id, Vec::new(), |_| {}).await;
+    rows.sort_unstable_by_key(|row| row.1);
+    assert_eq!(rows, vec![(10, 1, 2000, 42.0), (10, 2, 1031, 2031.0)]);
+    let blocks = narthex_count(&partial, "blocks");
+    let bytes = narthex_bytes(&partial, "requested");
+    assert!(blocks > 0 && blocks < narthex_count(&control, "blocks"));
+    assert!(bytes > 0 && bytes < narthex_bytes(&control, "requested"));
+
+    write_with_tags(&engine, &region, 2, 2001, Some(43.0), &["b", "y"]).await;
+    let (mut rows, covered) =
+        last_row_scan_with_identities(&engine, region.region_id, Vec::new(), |_| {}).await;
+    rows.sort_unstable_by_key(|row| row.1);
+    assert_eq!(rows, vec![(10, 1, 2000, 42.0), (10, 2, 2001, 43.0)]);
+    assert_eq!(0, narthex_count(&covered, "blocks"));
+    assert_eq!(0, narthex_bytes(&covered, "requested"));
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn last_row_active_memtable_delete_only_keeps_older_put() {
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    for ts in 1000..1032 {
+        write(&engine, &region, 1, ts, Some(ts as f64)).await;
+    }
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+    write(&engine, &region, 1, 2000, None).await;
+    let (rows, reported) =
+        last_row_scan_with_identities(&engine, region.region_id, Vec::new(), |_| {}).await;
+    assert_eq!(rows, vec![(10, 1, 1031, 1031.0)]);
+    assert!(narthex_bytes(&reported, "requested") > 0);
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn last_row_overlapping_memtable_disables_block_tail() {
     let (_env, engine, region) = disjoint_last_row_fixture().await;
     let key = new_sparse_primary_key(&["a", "x"], &region.metadata(), 10, 7);
     write_primary_key(&engine, &region, key.clone(), 3030, None).await;
@@ -953,6 +1026,7 @@ async fn ordinal_range_batches_sample_requests_and_pushes_time_bounds() {
                         requests: requests.clone(),
                     }),
                     file_id: source.file_id,
+                    time_range: source.time_range,
                 })
                 .collect(),
         ),

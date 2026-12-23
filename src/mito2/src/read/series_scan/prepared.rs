@@ -335,6 +335,8 @@ pub(crate) struct PreparedSamplesSource {
     reader: Arc<dyn SamplesFormatReader>,
     // Only SST readers clip the requested time bounds.
     file_id: Option<crate::sst::file::RegionFileId>,
+    // Inclusive bounds on all rows the reader can yield, including later writes.
+    time_range: Option<FileTimeRange>,
 }
 
 /// Index readers carry time bounds and precede memtable readers.
@@ -971,7 +973,7 @@ impl PreparedData {
         scan_range_implies_time_conjuncts(&self.context, &residuals)
     }
 
-    fn last_row_block_tail_eligible(&self) -> bool {
+    fn last_row_source_order(&self) -> Option<Vec<usize>> {
         let input = &self.context.input;
         if !matches!(
             input.series_row_selector,
@@ -983,22 +985,42 @@ impl PreparedData {
             || input.sequence_range.is_some()
             || input.compaction
             || input.has_extension_ranges()
-            || !input.memtables.is_empty()
             || self.sample_partition.is_some()
-            || self.samples.iter().any(|source| source.file_id.is_none())
+            || !self.samples.iter().any(|source| source.file_id.is_some())
         {
-            return false;
+            return None;
         }
         if !self.scan_range_covers_residuals(true) {
-            return false;
+            return None;
         }
-        // Disjoint inclusive source ranges keep every other source from shadowing a block.
+        // Prove disjointness across the entire input, not just the opened subset.
+        // A live memtable's current stats cannot bound writes after preparation.
         let mut ranges: Vec<_> = input.files.iter().map(|file| file.time_range()).collect();
-        if ranges.is_empty() || !ranges.iter().all(|(start, end)| start <= end) {
-            return false;
+        let newest_sst = ranges.iter().map(|range| range.1).max()?;
+        for memtable in &input.memtables {
+            let range = memtable.container_time_range()?;
+            if range.0 <= newest_sst {
+                return None;
+            }
+            ranges.push(range);
         }
-        ranges.sort_unstable_by_key(|range| range.0);
-        ranges.windows(2).all(|pair| pair[0].1 < pair[1].0)
+        ranges.sort_unstable_by_key(|range| std::cmp::Reverse(range.0));
+        if ranges.iter().any(|(start, end)| start > end)
+            || ranges.windows(2).any(|pair| pair[0].0 <= pair[1].1)
+        {
+            return None;
+        }
+
+        if self
+            .samples
+            .iter()
+            .any(|source| source.time_range.is_none())
+        {
+            return None;
+        }
+        let mut order: Vec<_> = (0..self.samples.len()).collect();
+        order.sort_unstable_by_key(|&index| std::cmp::Reverse(self.samples[index].time_range));
+        Some(order)
     }
 
     /// Compiles the scan predicate into the time-only conjuncts replayed on every sample
@@ -1076,7 +1098,12 @@ impl PreparedData {
         // Volatile conjuncts never get here: DataFusion's `PushDownFilter` keeps them in the
         // `Filter` above the scan.
         let (time_filters, filters) = self.compile_predicates()?;
-        let last_row_block_tail = time_filters.is_empty() && self.last_row_block_tail_eligible();
+        let source_order = if time_filters.is_empty() {
+            self.last_row_source_order()
+        } else {
+            None
+        };
+        let last_row_block_tail = source_order.is_some();
         let time_filters = Arc::new(time_filters);
         let stream = async_stream::try_stream! {
             let _reservation = reservation;
@@ -1154,7 +1181,7 @@ impl PreparedData {
                         selection,
                         start,
                         end,
-                        last_row_block_tail: last_row_block_tail && exact_bounds,
+                        last_row_block_tail: last_row_block_tail && time_range_applied,
                         ..Default::default()
                     };
                     let allow_float_put = time_range_applied && direct_columns.is_some();
@@ -1256,33 +1283,14 @@ impl PreparedData {
                     })
                 }
             };
-            let mut cross_order = None;
-            if last_row_block_tail && samples.len() > 1 {
-                let mut file_ranges = HashMap::new();
-                for file in &context.input.files {
-                    file_ranges.insert(file.file_id(), file.time_range());
-                }
-                let mut order = Vec::with_capacity(samples.len());
-                let mut eligible = true;
-                for (index, source) in samples.iter().enumerate() {
-                    let Some(file_id) = source.file_id else {
-                        eligible = false;
-                        break;
-                    };
-                    let Some(range) = file_ranges.get(&file_id) else {
-                        eligible = false;
-                        break;
-                    };
+            let mut cross_order = source_order.filter(|order| order.len() > 1);
+            if cross_order.is_some() {
+                for source in samples.iter() {
                     let (_, _, exact) = sample_bounds(&source.reader.schema(), &context)?;
                     if !exact || source.reader.supports_page_batches() {
-                        eligible = false;
+                        cross_order = None;
                         break;
                     }
-                    order.push((index, *range));
-                }
-                if eligible {
-                    order.sort_unstable_by_key(|(_, range)| std::cmp::Reverse(range.0));
-                    cross_order = Some(order.into_iter().map(|(index, _)| index).collect::<Vec<_>>());
                 }
             }
             let speculative_sources: Option<Vec<RawInputStream>> =
