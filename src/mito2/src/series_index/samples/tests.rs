@@ -3553,6 +3553,39 @@ async fn concurrent_ipc_reads_share_cached_pages() {
         ..Default::default()
     };
     let handle = build(&format, &store, m.clone(), &[batch(&m, &input, false)]).await;
+    let bytes = store.read(&sample_part_path(&handle, 0)).await.unwrap();
+    let [group]: [Group; 1] = part_groups(&bytes.to_bytes()).try_into().unwrap();
+    let metrics = || {
+        PartitionMetrics::new(
+            m.region_id,
+            0,
+            "test",
+            std::time::Instant::now(),
+            true,
+            &Default::default(),
+        )
+    };
+    // Without a time filter, one series reads its whole group in a single window.
+    let whole_group = || {
+        let mut request = full_request();
+        request.selection = select_ids(1, [0]);
+        request
+    };
+    let direct = reader::SamplesReader::open(store.clone(), handle.clone(), REGION_DIR)
+        .await
+        .unwrap();
+    let direct_metrics = metrics();
+    let mut request = whole_group();
+    request.metrics = Some(direct_metrics.clone());
+    let rows = direct.read(request).unwrap().try_collect::<Vec<_>>();
+    assert_eq!(collect_rows(&rows.await.unwrap()), input[..3]);
+    let report = format!("{direct_metrics:?}");
+    let payload = group.root.payload.offset - group.start;
+    assert!(
+        report.contains(&format!("\"fetched\": {payload}")),
+        "{payload} {report}"
+    );
+
     let reads = Arc::new(Mutex::new(Vec::new()));
     let observed = reads.clone();
     let store = store.layer(
@@ -3580,11 +3613,13 @@ async fn concurrent_ipc_reads_share_cached_pages() {
     reads.lock().unwrap().clear();
     let pool = Arc::new(GreedyMemoryPool::new(1024 * 1024));
     for expected_reads in [1, 0] {
+        let round = metrics();
         let partitions = (0..4).map(|partition| {
             let mut request = full_request();
             request.selection = select_ids(1, [partition, partition + 8]);
             request.start = Some(1);
             request.memory_pool = Some(pool.clone());
+            request.metrics = Some(round.clone());
             let rows = reader.read(request).unwrap().try_collect::<Vec<_>>();
             async move { (partition, rows.await.unwrap()) }
         });
@@ -3600,24 +3635,23 @@ async fn concurrent_ipc_reads_share_cached_pages() {
         }
         assert_eq!(expected_reads, reads.lock().unwrap().len());
         reads.lock().unwrap().clear();
+        // The directory read loads the page, so the payload only hits it.
+        let report = format!("{round:?}");
+        assert_eq!(
+            expected_reads == 1,
+            report.contains("\"payload_cache_misses\""),
+            "{report}"
+        );
+        assert!(report.contains("\"payload_cache_hits\""), "{report}");
     }
 
-    // Without a time filter, one series reads its whole group in a single window.
-    let metrics = PartitionMetrics::new(
-        m.region_id,
-        0,
-        "test",
-        std::time::Instant::now(),
-        true,
-        &Default::default(),
-    );
-    let mut request = full_request();
-    request.selection = select_ids(1, [0]);
+    let warm = metrics();
+    let mut request = whole_group();
     request.memory_pool = Some(pool.clone());
-    request.metrics = Some(metrics.clone());
+    request.metrics = Some(warm.clone());
     let rows = reader.read(request).unwrap().try_collect::<Vec<_>>();
     assert_eq!(collect_rows(&rows.await.unwrap()), input[..3]);
-    let report = format!("{metrics:?}");
+    let report = format!("{warm:?}");
     assert!(report.contains("\"payload_cache_hits\""), "{report}");
     for loaded in ["payload_cache_misses", "payload_reads", "fetched"] {
         assert!(!report.contains(&format!("\"{loaded}\"")), "{report}");

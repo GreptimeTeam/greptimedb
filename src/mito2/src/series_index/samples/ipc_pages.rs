@@ -369,15 +369,26 @@ pub(super) fn record_group_io(
     metrics.ipc_group_range_wall += started.elapsed();
 }
 
-/// Records reads of sample and key bytes that started together. Cached bytes are not fetched.
-fn record_payload_io(metrics: &mut SamplesReadMetrics, stats: &[PageFetchStats], started: Instant) {
+/// Records ranges read together and returns how many loaded bytes, and how many bytes. The page
+/// that holds a directory often holds the payload too, so its lookup counts as a payload one.
+fn record_range_io(
+    metrics: &mut SamplesReadMetrics,
+    stats: &[PageFetchStats],
+    started: Instant,
+) -> (u64, u64) {
     let reads = stats.iter().filter(|s| s.loaded_bytes > 0).count() as u64;
     let bytes = stats.iter().map(|s| s.loaded_bytes).sum::<u64>();
     record_group_io(metrics, reads, bytes as usize, started);
-    metrics.payload_reads += reads;
-    metrics.fetched_bytes += bytes;
     metrics.payload_cache_hits += stats.iter().map(|s| s.cache_hit as u64).sum::<u64>();
     metrics.payload_cache_misses += stats.iter().map(|s| s.cache_miss as u64).sum::<u64>();
+    (reads, bytes)
+}
+
+/// Records ranges of sample and key bytes read together. Cached bytes are not fetched.
+fn record_payload_io(metrics: &mut SamplesReadMetrics, stats: &[PageFetchStats], started: Instant) {
+    let (reads, bytes) = record_range_io(metrics, stats, started);
+    metrics.payload_reads += reads;
+    metrics.fetched_bytes += bytes;
 }
 
 /// Reads one range of a group. Partitions of a scan often share a page, so the page cache serves
@@ -488,11 +499,11 @@ impl Decoder {
         } else {
             let read_started = Instant::now();
             let (window, stats) = read_range(reader, window_start..end, reservation).await?;
+            let (reads, bytes) = record_range_io(metrics, &[stats], read_started);
             if whole {
-                record_payload_io(metrics, &[stats], read_started);
-            } else {
-                let loaded = stats.loaded_bytes as usize;
-                record_group_io(metrics, u64::from(loaded > 0), loaded, read_started);
+                metrics.payload_reads += reads;
+                // The window also holds the directory.
+                metrics.fetched_bytes += bytes.min(reference.offset - start);
             }
             window
         };
