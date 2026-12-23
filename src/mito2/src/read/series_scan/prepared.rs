@@ -40,8 +40,8 @@ use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::series::raw::{RawSeriesChunk, SeriesIdentity};
 use datatypes::series::{SeriesLabelBatch, SeriesLabels, SeriesOrdering};
 use datatypes::value::Value;
-use futures::TryStreamExt;
 use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
 #[cfg(test)]
 use mito_codec::row_converter::SparsePrimaryKeyCodec;
 use snafu::{IntoError, ResultExt};
@@ -59,15 +59,19 @@ use tokio::sync::OnceCell;
 use crate::error::{
     ComputeArrowSnafu, Error, InvalidRecordBatchSnafu, NewRecordBatchSnafu, Result,
 };
-use crate::read::BoxedRecordBatchStream;
+use crate::metrics::columnar_timer;
 use crate::read::flat_merge::raw_output::{RawInput, RawInputStream, merge_raw_float};
 use crate::read::range_cache::implied_time_range_from_exprs;
 use crate::read::scan_region::StreamContext;
-use crate::read::scan_util::PartitionMetrics;
+use crate::read::scan_util::{
+    FileScanMetrics, PartitionMetrics, PreparationMetrics, SamplesReadMetrics,
+};
 use crate::read::seq_scan::SeqScan;
 use crate::read::series_scan::{RawScanPreparation, raw};
 use crate::read::stream::ScanBatch;
+use crate::read::{BoxedRecordBatchStream, ScannerMetrics};
 use crate::region::options::MergeMode;
+use crate::series_index::columnar::reader::READ_AHEAD_PERMITS;
 use crate::series_index::format::{
     self, FormatReader, MergeSamples, SampleSelection, SamplesBatch, SamplesFormatReader,
     SamplesReadRequest, SeriesReadRequest, TableIdSelection,
@@ -86,7 +90,7 @@ fn invalid(reason: impl Into<String>) -> Error {
 /// Errors are shared too: a failed execution must not restart discovery in another partition.
 #[derive(Default)]
 pub(crate) struct Preparation {
-    source: OnceCell<std::result::Result<Arc<ColumnarPreparedSource>, Arc<Error>>>,
+    source: OnceCell<std::result::Result<Arc<PreparedData>, Arc<Error>>>,
 }
 
 impl Preparation {
@@ -97,9 +101,8 @@ impl Preparation {
         metrics: PartitionMetrics,
         scan_pool: Arc<dyn MemoryPool>,
     ) -> Result<Arc<ColumnarPreparedSource>> {
-        let result = self
-            .source
-            .get_or_init(|| async {
+        let source = self
+            .acquire(metrics, |metrics| {
                 let raw = RawScanPreparation {
                     schema: Arc::new(datatypes::series::samples::SeriesSchema {
                         fields: Vec::new().into(),
@@ -108,7 +111,7 @@ impl Preparation {
                     fields: Vec::new(),
                     predicates: Vec::new(),
                 };
-                ColumnarPreparedSource::prepare(
+                PreparedData::prepare(
                     context,
                     ranges,
                     RawLabelSource::Explicit,
@@ -116,18 +119,12 @@ impl Preparation {
                     metrics,
                     scan_pool,
                 )
-                .await
-                .map(Arc::new)
-                .map_err(Arc::new)
             })
-            .await;
-        let source = result
-            .as_ref()
-            .map_err(|error| crate::error::ScanSeriesSnafu.into_error(error.clone()))?;
-        if !matches!(source.labels, RawLabelSource::Explicit) {
+            .await?;
+        if !matches!(source.data.labels, RawLabelSource::Explicit) {
             return Err(invalid("cannot change prepared output representation"));
         }
-        Ok(source.clone())
+        Ok(source)
     }
 
     pub(crate) async fn prepare(
@@ -139,31 +136,48 @@ impl Preparation {
         metrics: PartitionMetrics,
         scan_pool: Arc<dyn MemoryPool>,
     ) -> std::result::Result<Arc<dyn PreparedSeriesSource>, BoxedError> {
-        // Per caller, including time awaiting another partition's shared preparation.
-        // This overlaps prepare_wall and must not be added to its component timings.
-        let acquire_timer = crate::metrics::READ_STAGE_ELAPSED
-            .with_label_values(&["columnar_prepare_acquire_wall"])
-            .start_timer();
+        metrics.on_first_poll();
         let expected = labels.clone();
-        let result = self
-            .source
-            .get_or_init(|| async {
-                ColumnarPreparedSource::prepare(context, ranges, labels, raw, metrics, scan_pool)
-                    .await
-                    .map(Arc::new)
-                    .map_err(Arc::new)
+        let source = self
+            .acquire(metrics, |metrics| {
+                PreparedData::prepare(context, ranges, labels, raw, metrics, scan_pool)
             })
-            .await;
-        drop(acquire_timer);
-        let source = result.as_ref().map_err(|error| {
-            BoxedError::new(crate::error::ScanSeriesSnafu.into_error(error.clone()))
-        })?;
-        if !same_labels(&source.labels, &expected) {
+            .await
+            .map_err(BoxedError::new)?;
+        if !same_labels(&source.data.labels, &expected) {
             return Err(BoxedError::new(invalid(
                 "label binding changed after series preparation",
             )));
         }
-        Ok(source.clone())
+        Ok(source)
+    }
+
+    async fn acquire<F>(
+        &self,
+        metrics: PartitionMetrics,
+        prepare: impl FnOnce(PartitionMetrics) -> F,
+    ) -> Result<Arc<ColumnarPreparedSource>>
+    where
+        F: Future<Output = Result<PreparedData>>,
+    {
+        // Acquisition includes waiting for another partition's discovery.
+        let mut acquire = PreparationMetrics::for_scan(Some(&metrics));
+        let _timer = columnar_timer(&mut acquire.data.columnar_prepare_acquire_wall);
+        let data = self
+            .source
+            .get_or_init(|| async {
+                prepare(metrics.clone())
+                    .await
+                    .map(Arc::new)
+                    .map_err(Arc::new)
+            })
+            .await
+            .as_ref()
+            .map_err(|error| crate::error::ScanSeriesSnafu.into_error(error.clone()))?;
+        Ok(Arc::new(ColumnarPreparedSource {
+            data: data.clone(),
+            metrics,
+        }))
     }
 }
 
@@ -198,7 +212,6 @@ fn table_id_selection_from_values(values: &[Value]) -> Option<TableIdSelection> 
     for value in values {
         match value {
             Value::UInt32(table_id) => table_ids.push(*table_id),
-            Value::Null => {}
             _ => return None,
         }
     }
@@ -313,6 +326,13 @@ impl Candidate {
 }
 
 pub(crate) struct ColumnarPreparedSource {
+    data: Arc<PreparedData>,
+    metrics: PartitionMetrics,
+}
+
+/// Discovery results shared by all partitions of one execution.
+#[derive(Clone)]
+struct PreparedData {
     context: Arc<StreamContext>,
     labels: RawLabelSource,
     raw: Arc<RawScanPreparation>,
@@ -323,7 +343,6 @@ pub(crate) struct ColumnarPreparedSource {
     sample_partition: Option<Arc<SamplePartitionFilter>>,
     candidates: Arc<Vec<Candidate>>,
     samples: Arc<Vec<PreparedSamplesSource>>,
-    metrics: PartitionMetrics,
     scan_pool: Arc<dyn MemoryPool>,
     // Readers retain this reservation with the candidate set.
     reservation: Arc<MemoryReservation>,
@@ -331,14 +350,17 @@ pub(crate) struct ColumnarPreparedSource {
 
 pub(crate) struct PreparedSamplesSource {
     reader: Arc<dyn SamplesFormatReader>,
-    // The SST reader clips the requested bounds before yielding rows.
-    clips_time_range: bool,
+    // Only SST readers clip the requested time bounds.
+    file_id: Option<crate::sst::file::RegionFileId>,
 }
+
+/// Series indexes whose first batch is read before discovery reaches them.
+const INDEX_READ_AHEAD: usize = 8;
 
 /// Index readers carry time bounds and precede memtable readers.
 pub(crate) type SeriesDiscovery = VecDeque<(Box<dyn FormatReader>, Option<FileTimeRange>)>;
 
-impl ColumnarPreparedSource {
+impl PreparedData {
     async fn prepare(
         context: Arc<StreamContext>,
         ranges: Vec<PartitionRange>,
@@ -364,22 +386,19 @@ impl ColumnarPreparedSource {
         metrics: PartitionMetrics,
         scan_pool: Arc<dyn MemoryPool>,
     ) -> Result<Self> {
-        let _prepare_timer = crate::metrics::READ_STAGE_ELAPSED
-            .with_label_values(&["columnar_prepare_wall"])
-            .start_timer();
-        let mut preparation_metrics = crate::metrics::ColumnarReadMetrics::default();
-        preparation_metrics.counts.insert("prepare_executions", 1);
+        let mut reporter = PreparationMetrics::for_scan(Some(&metrics));
+        let preparation_metrics = &mut reporter.data;
+        let _timer = columnar_timer(&mut preparation_metrics.columnar_prepare_wall);
+        preparation_metrics.prepare_executions = 1;
         let started = Instant::now();
         let input = &context.input;
         let metadata = input.region_metadata();
-        let (samples, mut series) = narthex::open_sources(&context, &ranges, &scan_pool).await?;
-        preparation_metrics.add_elapsed("columnar_prepare_coverage", started.elapsed());
-        preparation_metrics
-            .counts
-            .insert("prepare_sample_readers", samples.len() as u64);
-        preparation_metrics
-            .counts
-            .insert("prepare_series_indexes", series.len() as u64);
+        let (samples, mut series) =
+            narthex::open_sources(&context, &ranges, Some(&metrics), &scan_pool).await?;
+        let preparation_start = started;
+        preparation_metrics.columnar_prepare_coverage += started.elapsed();
+        preparation_metrics.prepare_sample_readers = samples.len() as u64;
+        preparation_metrics.prepare_series_indexes = series.len() as u64;
         let reservation = MemoryConsumer::new("ColumnarPreparedSource").register(&scan_pool);
         let started = Instant::now();
         let mut raw = raw;
@@ -396,8 +415,7 @@ impl ColumnarPreparedSource {
         } else {
             input.mapper.field_column_start()
         };
-        preparation_metrics.add_elapsed("columnar_prepare_schema", started.elapsed());
-        preparation_metrics.counts.insert("prepare_batch_series", 0);
+        preparation_metrics.columnar_prepare_schema += started.elapsed();
         let direct_labels = !batch_output;
         let conjuncts = predicate_conjuncts(input.predicate_group().predicate());
         let partition = narthex_partition_filter(metadata.partition_expr.as_deref(), None)?;
@@ -435,6 +453,7 @@ impl ColumnarPreparedSource {
             let schema = reader.schema();
             format::validate_series_schema(&schema, metadata)?;
             let (mut request, accepted) = series_read_request(&schema, &conjuncts);
+            request.metrics = Some(metrics.clone());
             let mut projected = required.clone();
             for (expr, pushed) in conjuncts.iter().zip(&accepted) {
                 if !pushed {
@@ -510,14 +529,17 @@ impl ColumnarPreparedSource {
             let elapsed = started.elapsed();
             Ok((tags, filters, reader.read(request)?, elapsed))
         };
-        let mut prefetched = None;
+        let mut read_ahead = VecDeque::new();
         let discovered_id_reservation = reservation.new_empty();
         let mut discovered_ids: Option<Arc<[MetricSeriesId]>> = None;
         let mut first_memtable_reader = true;
         while let Some((reader, index_range)) = series.pop_front() {
+            if index_range.is_some() {
+                preparation_metrics.prepare_index_readers += 1;
+            }
             let started = Instant::now();
             candidates.finish_run(&reservation)?;
-            preparation_metrics.add_elapsed("columnar_prepare_merge", started.elapsed());
+            preparation_metrics.columnar_prepare_merge += started.elapsed();
             if index_range.is_none()
                 && std::mem::take(&mut first_memtable_reader)
                 && !candidates.is_empty()
@@ -536,7 +558,7 @@ impl ColumnarPreparedSource {
                     discovered_ids = Some(candidates.keys());
                 }
             }
-            let (tags, filters, mut batches, elapsed, mut head) = match prefetched.take() {
+            let (tags, filters, mut batches, elapsed, mut head) = match read_ahead.pop_front() {
                 Some(prefetched) => prefetched,
                 None => {
                     let (tags, filters, stream, elapsed) = prepare_reader(
@@ -550,23 +572,32 @@ impl ColumnarPreparedSource {
                     (tags, filters, Some(stream), elapsed, None)
                 }
             };
-            preparation_metrics.add_elapsed("columnar_prepare_compile", elapsed);
-            if index_range.is_some()
-                && let Some((next, next_range @ Some(_))) = series.front()
+            preparation_metrics.columnar_prepare_compile += elapsed;
+            // Index readers precede the memtable readers, which wait for the discovered IDs.
+            for (next, next_range) in series
+                .iter()
+                .take(INDEX_READ_AHEAD)
+                .skip(read_ahead.len())
+                .take_while(|(_, index_range)| index_range.is_some())
             {
+                let Ok(permit) = READ_AHEAD_PERMITS.try_acquire() else {
+                    break;
+                };
                 let (next_tags, next_filters, mut next_batches, elapsed) =
                     prepare_reader(next.as_ref(), *next_range, None)?;
-                // Read one batch ahead while consuming the current index.
+                // Read the first batch ahead while consuming the current index.
                 let task = common_runtime::spawn_query(async move {
                     let batch = next_batches.try_next().await;
                     (batch, next_batches)
                 });
                 let abort = crate::read::stream::AbortOnDrop(task.abort_handle());
-                prefetched = Some((next_tags, next_filters, None, elapsed, Some((task, abort))));
+                let head = Some((task, abort, permit));
+                read_ahead.push_back((next_tags, next_filters, None, elapsed, head));
             }
             loop {
-                let timer = preparation_metrics.timer("columnar_prepare_discovery_wall");
-                let batch = if let Some((task, _abort)) = head.take() {
+                let timer =
+                    columnar_timer(&mut preparation_metrics.columnar_prepare_discovery_wall);
+                let batch = if let Some((task, _abort, _permit)) = head.take() {
                     let (batch, stream) = task.await.context(crate::error::JoinSnafu)?;
                     batches = Some(stream);
                     batch
@@ -581,24 +612,15 @@ impl ColumnarPreparedSource {
                 let Some(mut batch) = batch? else {
                     break;
                 };
-                *preparation_metrics
-                    .counts
-                    .entry("prepare_discovered_rows")
-                    .or_default() += batch.num_rows() as u64;
-                *preparation_metrics
-                    .counts
-                    .entry("prepare_discovery_batches")
-                    .or_default() += 1;
+                preparation_metrics.prepare_discovered_rows += batch.num_rows() as u64;
+                preparation_metrics.prepare_discovery_batches += 1;
                 let started = Instant::now();
                 for filter in &filters {
                     batch = common_recordbatch::filter::batch_filter(&batch, filter)
                         .map_err(|e| invalid(e.to_string()))?;
                 }
-                preparation_metrics.add_elapsed("columnar_prepare_residual", started.elapsed());
-                *preparation_metrics
-                    .counts
-                    .entry("prepare_selected_rows")
-                    .or_default() += batch.num_rows() as u64;
+                preparation_metrics.columnar_prepare_residual += started.elapsed();
+                preparation_metrics.prepare_selected_rows += batch.num_rows() as u64;
                 let started = Instant::now();
                 let mut duplicate_rows = 0_u64;
                 let table = batch
@@ -727,19 +749,10 @@ impl ColumnarPreparedSource {
                     };
                     candidates.push(candidate, &reservation)?;
                 }
-                *preparation_metrics
-                    .counts
-                    .entry("prepare_tag_values")
-                    .or_default() += tag_values;
-                *preparation_metrics
-                    .counts
-                    .entry("prepare_duplicate_rows")
-                    .or_default() += duplicate_rows;
-                *preparation_metrics
-                    .counts
-                    .entry("prepare_batch_series")
-                    .or_default() += batch_series;
-                preparation_metrics.add_elapsed("columnar_prepare_candidates", started.elapsed());
+                preparation_metrics.prepare_tag_values += tag_values;
+                preparation_metrics.prepare_duplicate_rows += duplicate_rows;
+                preparation_metrics.prepare_batch_series += batch_series;
+                preparation_metrics.columnar_prepare_candidates += started.elapsed();
             }
         }
         // Every reader is done, so release the snapshot before the last merges are charged.
@@ -747,17 +760,12 @@ impl ColumnarPreparedSource {
         drop(discovered_id_reservation);
         let started = Instant::now();
         candidates.finish_run(&reservation)?;
-        preparation_metrics
-            .counts
-            .insert("prepare_unsorted_runs", candidates.unsorted_runs());
-        preparation_metrics
-            .counts
-            .insert("prepare_unique_series", candidates.len() as u64);
-        preparation_metrics
-            .counts
-            .insert("prepare_retained_rows", retained_rows as u64);
+        preparation_metrics.prepare_unsorted_runs = candidates.unsorted_runs();
+        preparation_metrics.prepare_unique_series = candidates.len() as u64;
+        preparation_metrics.prepare_retained_rows = retained_rows as u64;
         let candidates = candidates.into_sorted(&reservation)?;
-        preparation_metrics.add_elapsed("columnar_prepare_sort", started.elapsed());
+        preparation_metrics.columnar_prepare_sort += started.elapsed();
+        metrics.record_prepared_discovery(preparation_start.elapsed());
         Ok(Self {
             context,
             labels,
@@ -768,10 +776,25 @@ impl ColumnarPreparedSource {
             sample_partition: sample_partition.map(Arc::new),
             candidates: Arc::new(candidates),
             samples: Arc::new(samples),
-            metrics,
             scan_pool,
             reservation: Arc::new(reservation),
         })
+    }
+}
+
+/// Accumulates SST work across yields and reports it even when a limit stops the stream.
+struct SampleFileReporter {
+    partition: PartitionMetrics,
+    id: crate::sst::file::RegionFileId,
+    data: FileScanMetrics,
+    batches: usize,
+    record_batches: usize,
+}
+
+impl Drop for SampleFileReporter {
+    fn drop(&mut self) {
+        self.partition
+            .report_narthex_file(self.id, &self.data, self.batches, self.record_batches);
     }
 }
 
@@ -782,16 +805,20 @@ enum PreparedOutput {
 
 impl ColumnarPreparedSource {
     pub(crate) fn read_batches(&self, range: Range<usize>) -> Result<BoxedRecordBatchStream> {
-        Ok(Box::pin(self.read_output(range, false)?.and_then(
-            |output| async move {
-                match output {
-                    PreparedOutput::Flat(batch) => Ok(batch),
-                    PreparedOutput::Raw(_) => Err(invalid("expected prepared flat output")),
-                }
-            },
-        )))
+        Ok(Box::pin(
+            self.data
+                .read_output(range, false, self.metrics.clone())?
+                .and_then(|output| async move {
+                    match output {
+                        PreparedOutput::Flat(batch) => Ok(batch),
+                        PreparedOutput::Raw(_) => Err(invalid("expected prepared flat output")),
+                    }
+                }),
+        ))
     }
+}
 
+impl PreparedData {
     fn direct_raw_output(&self) -> bool {
         let input = &self.context.input;
         !matches!(self.labels, RawLabelSource::Explicit)
@@ -875,6 +902,7 @@ impl ColumnarPreparedSource {
         &self,
         range: Range<usize>,
         direct_raw: bool,
+        metrics: PartitionMetrics,
     ) -> Result<BoxStream<'static, Result<PreparedOutput>>> {
         if range.start > range.end || range.end > self.candidates.len() {
             return Err(invalid("series range out of bounds"));
@@ -886,7 +914,6 @@ impl ColumnarPreparedSource {
             .unwrap_or_else(|| context.input.mapper.input_arrow_schema(false));
         let candidates = self.candidates.clone();
         let samples = self.samples.clone();
-        let metrics = self.metrics.clone();
         let reservation = self.reservation.clone();
         let scan_pool = self.scan_pool.clone();
         let field_column_start = self.merge_field_start;
@@ -916,7 +943,8 @@ impl ColumnarPreparedSource {
                 let range = range.clone();
                 let context = context.clone();
                 let reader = source.reader.clone();
-                let clips_time_range = source.clips_time_range;
+                let file_id = source.file_id;
+                let partition = metrics.clone();
                 let sample_schema = sample_schema.clone();
                 let scan_pool = scan_pool.clone();
                 let sample_partition = sample_partition.clone();
@@ -924,11 +952,12 @@ impl ColumnarPreparedSource {
                 let selection = selection.clone();
                 sources.push(Box::pin(async_stream::try_stream! {
                     let reservation = MemoryConsumer::new("ColumnarSamplesRead").register(&scan_pool);
-                    let mut stage_metrics = crate::metrics::ColumnarReadMetrics::default();
+                    let mut reporter = SamplesReadMetrics::for_scan(Some(&partition));
+                    let stage_metrics = &mut reporter.data;
                     let schema = reader.schema();
                     let metadata = context.input.region_metadata();
                     let (start, end, exact_bounds) = sample_bounds(&schema, &context)?;
-                    let time_range_applied = clips_time_range && exact_bounds;
+                    let time_range_applied = file_id.is_some() && exact_bounds;
                     let page_batches = reader.supports_page_batches() && sample_partition.is_none()
                         && sample_schema.fields().iter().all(|field| {
                             metadata.column_by_name(field.name()).is_none_or(|column| column.semantic_type != SemanticType::Tag)
@@ -958,6 +987,7 @@ impl ColumnarPreparedSource {
                         None
                     };
                     let request = SamplesReadRequest {
+                        metrics: Some(partition.clone()),
                         projection,
                         page_batches,
                         memory_pool: Some(scan_pool.clone()),
@@ -967,8 +997,37 @@ impl ColumnarPreparedSource {
                         ..Default::default()
                     };
                     let allow_float_put = time_range_applied && direct_columns.is_some();
+                    let start = Instant::now();
                     let mut batches = reader.read_for_merge(request, allow_float_put)?;
-                    while let Some(samples) = batches.try_next().await? {
+                    let build_reader_cost = start.elapsed();
+                    partition.inc_build_reader_cost(build_reader_cost);
+                    let mut file = file_id.map(|id| SampleFileReporter {
+                        partition: partition.clone(),
+                        id,
+                        data: FileScanMetrics { build_reader_cost, num_ranges: 1, ..Default::default() },
+                        batches: 0,
+                        record_batches: 0,
+                    });
+                    if file.is_none() {
+                        partition.inc_num_mem_ranges(1);
+                    }
+                    loop {
+                        let start = Instant::now();
+                        let next = batches.try_next().await;
+                        if let Some(file) = &mut file {
+                            file.data.scan_cost += start.elapsed();
+                        }
+                        let Some(samples) = next? else { break };
+                        if let Some(file) = &mut file {
+                            file.batches += 1;
+                            file.data.num_rows += match &samples {
+                                MergeSamples::Batch(batch) => {
+                                    file.record_batches += 1;
+                                    batch.num_rows()
+                                }
+                                MergeSamples::FloatPut { block, .. } => block.values.len(),
+                            };
+                        }
                         let samples = match samples {
                             MergeSamples::Batch(batch) => batch,
                             MergeSamples::FloatPut { id, block } => {
@@ -1026,7 +1085,7 @@ impl ColumnarPreparedSource {
                             flat = common_recordbatch::filter::batch_filter(&flat, filter)
                                 .map_err(|error| invalid(error.to_string()))?;
                         }
-                        stage_metrics.add_elapsed("columnar_sample_adapt", started.elapsed());
+                        stage_metrics.columnar_sample_adapt += started.elapsed();
                         if flat.num_rows() == 0 { continue; }
                         let bytes = flat.get_array_memory_size();
                         reservation.try_grow(bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
@@ -1036,8 +1095,10 @@ impl ColumnarPreparedSource {
                 }));
             }
             if direct_raw {
+                let start = Instant::now();
                 let mut merged =
-                    merge_raw_float(sources, context.input.batch_size(), Some(metrics));
+                    merge_raw_float(sources, context.input.batch_size(), Some(metrics.clone()));
+                metrics.inc_build_reader_cost(start.elapsed());
                 while let Some(chunk) = merged.try_next().await? {
                     yield PreparedOutput::Raw(chunk);
                 }
@@ -1046,6 +1107,7 @@ impl ColumnarPreparedSource {
             let sources = sources.into_iter()
                 .map(|stream| Box::pin(stream.and_then(|page| async move { page.into_flat() })) as BoxedRecordBatchStream)
                 .collect();
+            // The merge eagerly polls multiple sources. Each source already times its reader.
             let mut merged = SeqScan::merge_flat_sources(
                 &context, sources, Some(&metrics), false, sample_schema, field_column_start,
             ).await?;
@@ -1075,13 +1137,14 @@ impl ColumnarPreparedSource {
 
 impl PreparedSeriesSource for ColumnarPreparedSource {
     fn num_series(&self) -> usize {
-        self.candidates.len()
+        self.data.candidates.len()
     }
     fn label_source(&self) -> &RawLabelSource {
-        &self.labels
+        &self.data.labels
     }
     fn series_info(&self, ordinal: usize) -> std::result::Result<SeriesInfo, BoxedError> {
         let candidate = self
+            .data
             .candidates
             .get(ordinal)
             .ok_or_else(|| BoxedError::new(invalid("series ordinal out of bounds")))?;
@@ -1094,13 +1157,15 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
         &self,
         range: Range<usize>,
     ) -> std::result::Result<SendableRawSeriesStream, BoxedError> {
-        let direct = self.direct_raw_output();
+        let direct = self.data.direct_raw_output();
         let mut output = self
-            .read_output(range.clone(), direct)
+            .data
+            .read_output(range.clone(), direct, self.metrics.clone())
             .map_err(BoxedError::new)?;
-        let candidates = self.candidates.clone();
-        let reservation = self.reservation.clone();
-        let raw = self.raw.clone();
+        let candidates = self.data.candidates.clone();
+        let reservation = self.data.reservation.clone();
+        let raw = self.data.raw.clone();
+        let convert_cost = self.metrics.convert_cost();
         let chunks = async_stream::try_stream! {
             let _reservation = reservation;
             let mut pending: Option<RawSeriesChunk> = None;
@@ -1138,7 +1203,9 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
                         previous.is_last = previous.identity != identity;
                         yield attach(previous)?;
                     }
+                    let started = Instant::now();
                     pending = Some(raw::chunk(&batch, start, end, identity, &raw.schema, &raw.fields)?);
+                    convert_cost.add_duration(started.elapsed());
                     start = end;
                 }
             }
@@ -1148,10 +1215,14 @@ impl PreparedSeriesSource for ColumnarPreparedSource {
             }
         };
         Ok(raw::from_stream(
-            self.raw.schema.clone(),
-            self.labels.clone(),
+            self.data.raw.schema.clone(),
+            self.data.labels.clone(),
             SeriesOrdering::KeyThenTime,
-            Box::pin(chunks),
+            measure_output(
+                std::future::ready(Ok(Box::pin(chunks))),
+                self.metrics.clone(),
+                |chunk| chunk.time.len(),
+            ),
         ))
     }
 }
@@ -1268,7 +1339,7 @@ pub(crate) async fn compact_samples(
         )?
         .map(|rule| SamplePartitionFilter::try_new(&rule, metadata))
         .transpose()?;
-        let reader = narthex::open_samples(context, file).await?;
+        let reader = narthex::open_samples(context, file, None).await?;
         let input = reader.schema();
         let (start, end, exact) = sample_bounds(&input, context)?;
         let mut batches = reader.read(SamplesReadRequest {
@@ -1702,6 +1773,72 @@ impl SamplePartitionFilter {
     }
 }
 
+/// Flush completed work even when a limit drops the stream before EOF.
+struct OutputMetrics {
+    partition: PartitionMetrics,
+    local: ScannerMetrics,
+    eof: bool,
+}
+
+impl Drop for OutputMetrics {
+    fn drop(&mut self) {
+        self.partition.finish_prepared_output(&self.local, self.eof);
+    }
+}
+
+fn measure_output<T: Send + 'static, E: Send + 'static, S>(
+    open: impl Future<Output = std::result::Result<S, E>> + Send + 'static,
+    partition: PartitionMetrics,
+    rows: fn(&T) -> usize,
+) -> BoxStream<'static, std::result::Result<T, E>>
+where
+    S: futures::Stream<Item = std::result::Result<T, E>> + Send + Unpin + 'static,
+{
+    partition.start_prepared_output();
+    let metrics = OutputMetrics {
+        partition,
+        local: ScannerMetrics::default(),
+        eof: false,
+    };
+    Box::pin(async_stream::stream! {
+        let mut metrics = metrics;
+        metrics.partition.on_first_poll();
+        // Opening a batch reader can wait for another partition's discovery.
+        // The initializer records that work once for both batch and raw scans.
+        let mut stream = match open.await {
+            Ok(stream) => stream,
+            Err(error) => {
+                drop(metrics);
+                yield Err(error);
+                return;
+            }
+        };
+        loop {
+            let item = {
+                let _timer = columnar_timer(&mut metrics.local.scan_cost);
+                stream.next().await
+            };
+            match item {
+                Some(Ok(batch)) => {
+                    metrics.local.num_batches += 1;
+                    metrics.local.num_rows += rows(&batch);
+                    let _timer = columnar_timer(&mut metrics.local.yield_cost);
+                    yield Ok(batch);
+                }
+                Some(Err(error)) => {
+                    drop(metrics);
+                    yield Err(error);
+                    return;
+                }
+                None => {
+                    metrics.eof = true;
+                    return;
+                }
+            }
+        }
+    })
+}
+
 /// Shares narthex discovery across partitions and assigns disjoint exact-series ranges.
 pub(crate) fn scan_batches(
     preparation: Arc<Preparation>,
@@ -1712,14 +1849,17 @@ pub(crate) fn scan_batches(
     metrics: PartitionMetrics,
     scan_pool: Arc<dyn MemoryPool>,
 ) -> crate::read::stream::ScanBatchStream {
-    Box::pin(async_stream::try_stream! {
-        let source = preparation.prepare_batches(context, ranges, metrics, scan_pool).await?;
-        let n = source.candidates.len() as u128;
+    let partition_metrics = metrics.clone();
+    let open = async move {
+        let source = preparation
+            .prepare_batches(context, ranges, metrics, scan_pool)
+            .await?;
+        let n = source.num_series() as u128;
         let start = (n * partition as u128 / partitions as u128) as usize;
         let end = (n * (partition + 1) as u128 / partitions as u128) as usize;
-        let mut stream = source.read_batches(start..end)?;
-        while let Some(batch) = stream.try_next().await? {
-            yield ScanBatch::RecordBatch(batch);
-        }
-    })
+        source.read_batches(start..end)
+    };
+    measure_output(open, partition_metrics, RecordBatch::num_rows)
+        .map_ok(ScanBatch::RecordBatch)
+        .boxed()
 }

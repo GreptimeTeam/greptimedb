@@ -19,32 +19,41 @@ use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
+use async_trait::async_trait;
 use common_telemetry::warn;
-use datatypes::arrow::array::Array;
+use datatypes::arrow::array::{Array, ArrayRef, UInt32Array, UInt64Array};
 #[cfg(test)]
 use datatypes::arrow::array::{BinaryArray, DictionaryArray};
-use datatypes::arrow::compute::{max, min};
+use datatypes::arrow::compute::{cast, max, min};
 #[cfg(test)]
 use datatypes::arrow::datatypes::UInt32Type;
+use datatypes::arrow::datatypes::{Field, Schema};
 use datatypes::arrow::record_batch::RecordBatch;
+use datatypes::data_type::DataType as _;
 use futures::TryStreamExt;
 use object_store::{ErrorKind, ObjectStore};
 use snafu::ResultExt;
 use store_api::metadata::{RegionMetadata, RegionMetadataRef};
+use store_api::storage::consts::ReservedColumnId;
 use store_api::storage::{FileId, SequenceNumber};
 
 use crate::access_layer::{
     AccessLayer, EncodedSstIndexBuildParams, OperationType, SstInfoArray, SstWriteRequest,
 };
 use crate::cache::write_cache::{NarthexUpload, WriteCacheRef};
-use crate::error::{InvalidRecordBatchSnafu, Result};
+use crate::error::{ComputeArrowSnafu, InvalidRecordBatchSnafu, NewRecordBatchSnafu, Result};
 use crate::metrics::SERIES_INDEX_BUILD_ELAPSED;
 use crate::read::FlatSource;
 use crate::series_index::MetricSeriesId;
+use crate::series_index::artifact_writer::PairWriteMetrics;
+use crate::series_index::cache::{
+    SeriesIndexCache, SeriesSelection, SeriesWriteDecision, SeriesWriteFilter, WrittenSeriesDelta,
+};
 use crate::series_index::columnar::reader::ColumnarReader;
 use crate::series_index::columnar::writer::MergeCursor;
 use crate::series_index::columnar::{ColumnarSeriesFormat, invalid, require};
 use crate::series_index::format::FormatWriter;
+use crate::series_index::format::{SampleSelection, SamplesBatch, SamplesReadRequest};
 use crate::series_index::samples::ColumnarSamplesFormat;
 use crate::series_index::samples::bulk::NarthexBulkPart;
 use crate::sst::file::{
@@ -126,7 +135,11 @@ async fn build_sample_indexer(
     builder.build(id, 0, None).await
 }
 
-/// Builds a series index's sidecar from the resident samples before publication.
+/// Builds a samples file's sidecar from the resident encoded blocks before publication.
+///
+/// Only the timestamp column is decoded. Each block states its own series identity, which
+/// supplies the sketch target columns, so the build reads no labels and requires no series
+/// index even when a concurrent write published no series rows for this batch.
 pub(crate) async fn build_part_indexes(
     layer: &AccessLayer,
     params: EncodedSstIndexBuildParams,
@@ -137,50 +150,88 @@ pub(crate) async fn build_part_indexes(
     let metadata = params.metadata.clone();
     let mut indexer = build_sample_indexer(layer, params, inputs, id, IndexBuildType::Flush).await;
     if indexer.requires_row_scan() {
-        for batch in part.read(crate::sst::to_sst_arrow_schema(&metadata)) {
-            match batch {
-                Ok(batch) => indexer.update_flat(&batch).await,
+        let timestamp = metadata.time_index_column();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            &timestamp.column_schema.name,
+            timestamp.column_schema.data_type.as_arrow_type(),
+            false,
+        )]));
+        let selected = part.selected(
+            schema,
+            SamplesReadRequest {
+                selection: SampleSelection::AllIds,
+                ..Default::default()
+            },
+        );
+        for batch in selected {
+            let SamplesBatch::Metric { batch, id: series } = (match batch {
+                Ok(batch) => batch,
                 Err(error) => {
                     indexer.abort().await;
                     return Err(error);
                 }
-            }
+            }) else {
+                indexer.abort().await;
+                return Err(invalid("expected encoded sample identities"));
+            };
+            let sketch = match sketch_batch(&metadata, &batch, series) {
+                Ok(sketch) => sketch,
+                Err(error) => {
+                    indexer.abort().await;
+                    return Err(error);
+                }
+            };
+            indexer.update_flat(&sketch).await;
         }
     }
-    Ok(indexer.finish().await)
+    Ok(finalize_sample_index(layer, id, &mut indexer).await)
 }
 
-/// Only pass series inputs when the entire output can reuse their sketches.
-pub(crate) async fn series_indexer(
-    layer: &AccessLayer,
-    metadata: RegionMetadataRef,
-    index_options: crate::region::options::IndexOptions,
-    mut plan: crate::sst::index::registry::IndexBuildPlan,
-    sources: &[FileHandle],
-    output: RegionFileId,
-) -> Indexer {
-    if sources.is_empty() {
-        plan.retain_series_updates();
+/// Adds the identity columns one encoded sample block stands for to its timestamp column.
+///
+/// Passing the values as columns keeps the sketch on the same encoding path as a parsed
+/// batch; deriving them from the block identity avoids decoding the stored labels.
+fn sketch_batch(
+    metadata: &RegionMetadata,
+    batch: &RecordBatch,
+    id: MetricSeriesId,
+) -> Result<RecordBatch> {
+    let rows = batch.num_rows();
+    let mut fields: Vec<Field> = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.as_ref().clone())
+        .collect();
+    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+    for column in &metadata.column_metadatas {
+        let raw: ArrayRef = if column.column_id == ReservedColumnId::table_id() {
+            Arc::new(UInt32Array::from(vec![id.table_id; rows]))
+        } else if column.column_id == ReservedColumnId::tsid() {
+            Arc::new(UInt64Array::from(vec![id.tsid; rows]))
+        } else {
+            continue;
+        };
+        let data_type = column.column_schema.data_type.as_arrow_type();
+        let array = if raw.data_type() == &data_type {
+            raw
+        } else {
+            cast(&raw, &data_type).context(ComputeArrowSnafu)?
+        };
+        fields.push(Field::new(&column.column_schema.name, data_type, false));
+        columns.push(array);
     }
-    if plan.is_empty() {
-        return Indexer::default();
-    }
-    let inputs = IndexBuildInputs {
-        plan: Arc::new(plan),
-        inputs: Arc::from(sources),
-        input_puffin_manager: layer.build_puffin_manager(),
-        can_merge_inputs: !sources.is_empty(),
-        memory_limit: None,
-        output_rows: None,
-    };
-    let params = EncodedSstIndexBuildParams {
-        metadata,
-        index_options,
-        inverted_index_config: Default::default(),
-        fulltext_index_config: Default::default(),
-        bloom_filter_index_config: Default::default(),
-    };
-    build_sample_indexer(layer, params, inputs, output, IndexBuildType::Compact).await
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).context(NewRecordBatchSnafu)
+}
+
+/// Receives the sample batches a writer accepted, for a caller that owns the sidecar.
+///
+/// The writer applies its own ordering filter before this point, so an observer sees
+/// exactly the rows the file stores.
+#[async_trait]
+pub trait SamplesRowObserver: Send {
+    /// Updates state for one accepted, nonempty batch.
+    async fn observe(&mut self, batch: &RecordBatch) -> Result<()>;
 }
 
 #[derive(Clone, Copy)]
@@ -200,13 +251,81 @@ impl NarthexTarget<'_> {
 }
 
 struct SamplesWriteOptions<'a> {
+    pair_metrics: Option<Arc<PairWriteMetrics>>,
     samples_id: FileId,
     series_id: Option<FileId>,
     index_build: Option<SampleIndexBuild<'a>>,
+    /// Receives every batch the writer accepts, for a caller that builds the index itself.
+    ///
+    /// Set it only when the caller owns the index; this module then builds no sidecar and
+    /// reports no descriptors for the file.
+    row_observer: Option<&'a mut dyn SamplesRowObserver>,
     op_type: OperationType,
     override_sequence: Option<SequenceNumber>,
     use_file_sequence: bool,
     context: SstWriteContext,
+    cache: Option<NarthexSeriesCacheOptions>,
+}
+
+/// Cache wiring of a direct Narthex pair write.
+#[derive(Clone)]
+pub struct NarthexSeriesCacheOptions {
+    /// Cache shared by this write path.
+    pub cache: std::sync::Arc<SeriesIndexCache>,
+    /// Owner key of the target region.
+    pub owner: u64,
+    /// Routing version of the target region.
+    pub version: u64,
+    /// Inclusive range of the source, when the caller already knows it.
+    pub time_range: Option<FileTimeRange>,
+}
+
+impl NarthexSeriesCacheOptions {
+    /// Runs the static gates and acquires the window of `range`.
+    ///
+    /// Returns `None` when the range spans two buckets or the path already holds as many
+    /// buckets as it keeps; the caller then writes every row with its actual range.
+    fn filter(
+        &self,
+        range: FileTimeRange,
+        unit: common_time::timestamp::TimeUnit,
+    ) -> Option<SeriesWriteFilter> {
+        let bounds = self.cache.bucket().single_bucket(range, unit)?;
+        let scope = self
+            .cache
+            .acquire_scope(self.owner, self.version, bounds.id)?;
+        Some(SeriesWriteFilter::new(self.cache.clone(), scope, bounds))
+    }
+
+    /// Selection for a source whose range the caller already knows.
+    ///
+    /// Returns a disabled selection when the range cannot be cached, so the caller can pass
+    /// the result unconditionally.
+    pub(crate) fn selection(&self, unit: common_time::timestamp::TimeUnit) -> SeriesSelection {
+        let Some(range) = self.time_range else {
+            return SeriesSelection::disabled();
+        };
+        self.filter(range, unit)
+            .map_or_else(SeriesSelection::disabled, SeriesSelection::new)
+    }
+}
+
+/// Artifacts and cache rows of one streamed Narthex write.
+#[derive(Default)]
+pub(crate) struct NarthexSamplesOutput {
+    pub(crate) samples: SstInfoArray,
+    pub(crate) series: Option<FileMeta>,
+    pub(crate) delta: Option<WrittenSeriesDelta>,
+}
+
+/// Artifacts and cache rows of a direct Narthex pair write.
+pub struct NarthexPairWriteOutput {
+    /// The sample file the caller owns.
+    pub samples: SstInfo,
+    /// The index that covers it, or `None` when every row was already covered.
+    pub series: Option<FileMeta>,
+    /// Rows to commit after the pair is published.
+    pub delta: Option<WrittenSeriesDelta>,
 }
 
 /// Streams sorted samples into one multipart file using the admission sequence.
@@ -230,15 +349,19 @@ pub async fn write_narthex_samples(
         cache: None,
     };
     let options = SamplesWriteOptions {
+        pair_metrics: None,
         samples_id: FileId::random(),
         series_id: None,
         index_build: None,
+        row_observer: None,
         op_type: OperationType::Flush,
         override_sequence: None,
         use_file_sequence: true,
         context: SstWriteContext::default(),
+        cache: None,
     };
-    let (mut files, _) = write_samples_inner(target, metadata, source, options).await?;
+    let output = write_samples_inner(target, metadata, source, options).await?;
+    let mut files = output.samples;
     let Some(info) = files.pop() else {
         return crate::error::InvalidRequestSnafu {
             region_id,
@@ -353,6 +476,129 @@ pub async fn write_narthex_pair(
     source: FlatSource,
     use_file_sequence: bool,
 ) -> Result<(SstInfo, FileMeta)> {
+    write_narthex_pair_with_observer(store, region_dir, metadata, source, use_file_sequence, None)
+        .await
+}
+
+/// Writes one nonempty, sorted flat source with a caller-owned row observer.
+///
+/// The enterprise bulk Remote Write frontend calls this API directly or via
+/// [`write_narthex_pair`]. The frontend exports `greptime_mito_narthex_pair_stage_seconds`.
+/// Ordinary engine flush and compaction use a different entry point and do not
+/// contribute to this histogram.
+///
+/// `row_observer` receives every batch `SamplesWriter::write_with_index` accepts, so a
+/// caller outside the engine can build an index over exactly the rows the file stores.
+/// This helper builds no samples sidecar, so the returned samples info carries no index
+/// descriptors whether or not an observer is used.
+pub async fn write_narthex_pair_with_observer(
+    store: &ObjectStore,
+    region_dir: &str,
+    metadata: RegionMetadataRef,
+    source: FlatSource,
+    use_file_sequence: bool,
+    row_observer: Option<&mut dyn SamplesRowObserver>,
+) -> Result<(SstInfo, FileMeta)> {
+    let region_id = metadata.region_id;
+    let output = write_narthex_pair_with_observer_and_cache(
+        store,
+        region_dir,
+        metadata,
+        source,
+        use_file_sequence,
+        row_observer,
+        None,
+    )
+    .await?;
+    match output.series {
+        Some(index) => Ok((output.samples, index)),
+        None => crate::error::InvalidRequestSnafu {
+            region_id,
+            reason: "expected a nonempty Narthex sample/index pair",
+        }
+        .fail(),
+    }
+}
+
+/// Writes one pair with a caller-owned row observer and the series index cache.
+///
+/// The observer sees every batch the writer accepts, so a caller outside the engine can describe
+/// exactly the rows the file stores, including a sketch that belongs to the samples file. With
+/// `cache` the series index omits every row a published index already covers, so the result may
+/// carry no index at all; the caller publishes the two together and commits
+/// [`NarthexPairWriteOutput::delta`] only after that edit is applied.
+pub async fn write_narthex_pair_with_observer_and_cache(
+    store: &ObjectStore,
+    region_dir: &str,
+    metadata: RegionMetadataRef,
+    source: FlatSource,
+    use_file_sequence: bool,
+    row_observer: Option<&mut dyn SamplesRowObserver>,
+    cache: Option<NarthexSeriesCacheOptions>,
+) -> Result<NarthexPairWriteOutput> {
+    let region_id = metadata.region_id;
+    let mut output = write_pair(
+        store,
+        region_dir,
+        metadata,
+        source,
+        use_file_sequence,
+        row_observer,
+        cache,
+    )
+    .await?;
+    if output.samples.len() != 1 {
+        return crate::error::InvalidRequestSnafu {
+            region_id,
+            reason: "expected a single Narthex sample file",
+        }
+        .fail();
+    }
+    Ok(NarthexPairWriteOutput {
+        samples: output.samples.remove(0),
+        series: output.series,
+        delta: output.delta,
+    })
+}
+
+/// Writes a sample file and the series index that covers it.
+///
+/// With `cache` the index omits every row that a published index already covers, so the result
+/// may carry no index at all. The sample file is always returned; the caller publishes the two
+/// together and commits [`NarthexPairWriteOutput::delta`] only after that edit is applied.
+///
+/// Dropping the result before publishing leaves the cache untouched: the delta records rows a
+/// file is about to publish and is not applied on its own.
+pub async fn write_narthex_pair_with_cache(
+    store: &ObjectStore,
+    region_dir: &str,
+    metadata: RegionMetadataRef,
+    source: FlatSource,
+    use_file_sequence: bool,
+    cache: Option<NarthexSeriesCacheOptions>,
+) -> Result<NarthexPairWriteOutput> {
+    write_narthex_pair_with_observer_and_cache(
+        store,
+        region_dir,
+        metadata,
+        source,
+        use_file_sequence,
+        None,
+        cache,
+    )
+    .await
+}
+
+/// Writes one pair with an optional caller-owned row observer and an optional cache.
+async fn write_pair(
+    store: &ObjectStore,
+    region_dir: &str,
+    metadata: RegionMetadataRef,
+    source: FlatSource,
+    use_file_sequence: bool,
+    row_observer: Option<&mut dyn SamplesRowObserver>,
+    cache: Option<NarthexSeriesCacheOptions>,
+) -> Result<NarthexSamplesOutput> {
     let region_id = metadata.region_id;
     let samples_id = FileId::random();
     let series_id = FileId::random();
@@ -361,32 +607,45 @@ pub async fn write_narthex_pair(
         region_dir,
         cache: None,
     };
+    let metrics = Arc::new(PairWriteMetrics::default());
     let options = SamplesWriteOptions {
+        pair_metrics: Some(metrics.clone()),
         samples_id,
         series_id: Some(series_id),
         index_build: None,
+        row_observer,
         op_type: OperationType::Flush,
         override_sequence: None,
         use_file_sequence,
         context: SstWriteContext::default(),
+        cache,
     };
-    match write_samples_inner(target, metadata, source, options).await {
-        Ok((mut samples, Some(index))) if samples.len() == 1 => Ok((samples.remove(0), index)),
-        Ok(_) => crate::error::InvalidRequestSnafu {
-            region_id,
-            reason: "expected a nonempty Narthex sample/index pair",
+    let cleanup = async {
+        for dir in [
+            location::narthex_samples_dir(region_dir, samples_id),
+            location::narthex_series_index_dir(region_dir, series_id),
+        ] {
+            if let Err(cleanup) = delete_narthex_dir(store, &dir).await {
+                common_telemetry::warn!(cleanup; "Failed to clean unpublished Narthex directory {dir}");
+            }
         }
-        .fail(),
+    };
+    let start = Instant::now();
+    let result = write_samples_inner(target, metadata, source, options).await;
+    metrics.observe(start.elapsed());
+    match result {
+        Ok(output) if output.samples.len() == 1 => Ok(output),
+        Ok(_) => {
+            cleanup.await;
+            crate::error::InvalidRequestSnafu {
+                region_id,
+                reason: "expected a nonempty Narthex sample/index pair",
+            }
+            .fail()
+        }
         Err(error) => {
             // The samples may already be finalized when the series writer fails.
-            for dir in [
-                location::narthex_samples_dir(region_dir, samples_id),
-                location::narthex_series_index_dir(region_dir, series_id),
-            ] {
-                if let Err(cleanup) = delete_narthex_dir(store, &dir).await {
-                    common_telemetry::warn!(cleanup; "Failed to clean unpublished Narthex directory {dir}");
-                }
-            }
+            cleanup.await;
             Err(error)
         }
     }
@@ -407,17 +666,20 @@ pub(crate) async fn write_samples(
     request: SstWriteRequest,
     context: SstWriteContext,
     build_series: bool,
-) -> Result<(SstInfoArray, Option<FileMeta>)> {
+    cache: Option<NarthexSeriesCacheOptions>,
+) -> Result<NarthexSamplesOutput> {
     let target = NarthexTarget {
         store: layer.object_store(),
         region_dir: &layer.build_region_dir(request.metadata.region_id),
         cache: request.cache_manager.write_cache(),
     };
     let options = SamplesWriteOptions {
+        pair_metrics: None,
         samples_id: FileId::random(),
         series_id: build_series.then(FileId::random),
         op_type: request.op_type,
         override_sequence: request.sequence_override(),
+        row_observer: None,
         index_build: request.index_build_inputs.map(|inputs| SampleIndexBuild {
             layer,
             inputs,
@@ -431,6 +693,7 @@ pub(crate) async fn write_samples(
         }),
         use_file_sequence: false,
         context,
+        cache,
     };
     write_samples_inner(target, request.metadata, request.source, options).await
 }
@@ -440,14 +703,18 @@ async fn write_samples_inner(
     metadata: RegionMetadataRef,
     mut source: FlatSource,
     options: SamplesWriteOptions<'_>,
-) -> Result<(SstInfoArray, Option<FileMeta>)> {
+) -> Result<NarthexSamplesOutput> {
     let SstWriteContext {
         guard,
         cancellation,
+        // Narthex parts are written directly; the bypass hook covers Parquet.
+        #[cfg(feature = "enterprise")]
+            remote_write: _,
     } = options.context;
     if options.op_type == OperationType::Compact {
         source = crate::series_index::samples::writer::coalesce_compaction_batches(source);
     }
+    let cache = options.cache;
     let mut buffered = VecDeque::new();
     let mut exhausted = false;
     let mut sampled_rows = 0usize;
@@ -500,6 +767,22 @@ async fn write_samples_inner(
             cancellation.clone(),
         ));
     }
+    let time_column = metadata.time_index_column().column_schema.name.clone();
+    let selection = match &cache {
+        Some(wiring) => {
+            let unit = metadata.time_index_type().unit();
+            let range = wiring.time_range.or_else(|| {
+                buffered
+                    .front()
+                    .and_then(|batch| batch_time_range(batch, &time_column))
+            });
+            range
+                .and_then(|range| wiring.filter(range, unit))
+                .map_or_else(SeriesSelection::disabled, SeriesSelection::new)
+        }
+        None => SeriesSelection::disabled(),
+    };
+    writer.set_series_selection(selection);
     let mut index = if let Some(series_id) = options.series_id {
         Some(
             SeriesSstWriter::new(
@@ -515,19 +798,31 @@ async fn write_samples_inner(
     } else {
         None
     };
-    let mut series_indexes = match (&index, options.index_build) {
-        (Some(index), Some(build)) => {
+    if let Some(metrics) = &options.pair_metrics {
+        writer.set_pair_metrics(metrics.clone());
+        if let Some(index) = &mut index {
+            index.writer.set_pair_metrics(metrics.clone());
+        }
+    }
+    let (index_layer, mut sample_indexes) = match options.index_build {
+        Some(SampleIndexBuild {
+            layer,
+            params,
+            inputs,
+        }) => (
+            Some(layer),
             build_sample_indexer(
-                build.layer,
-                build.params,
-                build.inputs,
-                index.file.file_id(),
+                layer,
+                params,
+                inputs,
+                RegionFileId::new(region_id, id),
                 options.op_type.into(),
             )
-            .await
-        }
-        _ => Indexer::default(),
+            .await,
+        ),
+        None => (None, Indexer::default()),
     };
+    let mut row_observer = options.row_observer;
     let mut rows = 0;
     let mut lower = i64::MAX;
     let mut upper = i64::MIN;
@@ -553,9 +848,12 @@ async fn write_samples_inner(
                 Some(sequence) => replace_sequence_column(&batch, sequence)?,
                 None => batch,
             };
-            let batch = writer
-                .write_with_index(&batch, index.as_mut().map(|index| index.writer.as_mut()))
-                .await?;
+            let batch = {
+                let _timer = options.pair_metrics.as_ref().map(|m| m.samples());
+                writer
+                    .write_with_index(&batch, index.as_mut().map(|index| index.writer.as_mut()))
+                    .await?
+            };
             if batch.num_rows() == 0 {
                 continue;
             }
@@ -575,28 +873,37 @@ async fn write_samples_inner(
             lower = lower.min(min(&values).unwrap_or(lower));
             upper = upper.max(max(&values).unwrap_or(upper));
             rows += batch.num_rows();
-            series_indexes.update_flat(&batch).await;
+            sample_indexes.update_flat(&batch).await;
+            if let Some(observer) = row_observer.as_deref_mut() {
+                observer.observe(&batch).await?;
+            }
         }
         Ok(())
     }
     .await;
     if let Err(error) = write_result {
-        series_indexes.abort().await;
+        sample_indexes.abort().await;
         if let Some(index) = index {
             let _ = index.writer.abort().await;
         }
         return Err(abort_narthex_write(writer, error).await);
     }
     if rows == 0 {
-        series_indexes.abort().await;
+        sample_indexes.abort().await;
         writer.abort().await?;
         return Ok(Default::default());
     }
     let series = writer.num_series();
-    let (file_size, meta) = match writer.finish().await {
+    let index_rows = writer.index_rows();
+    let selection = writer.take_selection();
+    let finished = {
+        let _timer = options.pair_metrics.as_ref().map(|m| m.samples());
+        writer.finish().await
+    };
+    let (file_size, meta) = match finished {
         Ok(result) => result,
         Err(error) => {
-            series_indexes.abort().await;
+            sample_indexes.abort().await;
             if let Some(index) = index {
                 let _ = index.writer.abort().await;
             }
@@ -608,7 +915,7 @@ async fn write_samples_inner(
         common_time::Timestamp::new(lower, unit),
         common_time::Timestamp::new(upper, unit),
     );
-    let info = SstInfo {
+    let mut info = SstInfo {
         file_id: id,
         time_range,
         file_size,
@@ -621,18 +928,79 @@ async fn write_samples_inner(
         index_metadata: Default::default(),
         format: FileFormat::NarthexSamples(Box::new(meta)),
     };
+    // Register the parts before waiting on the sidecar: an abort during index
+    // finalization must still find the samples write-cache entries to remove. The
+    // cleanup record only needs the part inventory, not the index metadata.
     if let Some(guard) = guard {
         guard.narthex_samples_written(&info);
     }
-    let index = match index {
-        Some(index) => {
-            let mut file = index.finish(time_range).await?;
-            series_indexes.finish().await.apply_to(&mut file)?;
-            Some(file)
+    let selection_role = selection.role();
+    // The samples file owns its sidecar, so the descriptors are published with the data and no
+    // longer depend on the series writer that may accompany this write.
+    if let Some(layer) = index_layer {
+        info.index_metadata =
+            finalize_sample_index(layer, RegionFileId::new(region_id, id), &mut sample_indexes)
+                .await;
+    }
+    let (series_index, delta) = match index {
+        Some(index) if index_rows > 0 => {
+            // A covering row stands for the whole bucket, so the file has to span it too; the
+            // rows written with their actual range still bound the file from both sides.
+            let range = if selection.covers_bucket() {
+                selection
+                    .bounds()
+                    .map_or(time_range, |bounds| bounds.union(time_range))
+            } else {
+                time_range
+            };
+            let file = {
+                let _timer = options.pair_metrics.as_ref().map(|m| m.series());
+                index.finish(range).await?
+            };
+            (Some(file), selection.into_delta())
         }
-        None => None,
+        Some(index) => {
+            // Every row of the file is already covered by a published index.
+            index.writer.abort().await?;
+            (None, None)
+        }
+        None => (None, None),
     };
-    Ok((smallvec::smallvec![info], index))
+    // One terminal action per index file: written, or omitted because a published row covers it.
+    // A file the cache could not admit at all counts as bypassed.
+    if let Some(role) = cache.as_ref().map(|wiring| wiring.cache.role()) {
+        crate::metrics::NARTHEX_SERIES_CACHE_FILES_TOTAL
+            .with_label_values(&[
+                role,
+                match (selection_role, series_index.is_some()) {
+                    (None, _) => "bypass",
+                    (Some(_), true) => "written",
+                    (Some(_), false) => "skipped",
+                },
+            ])
+            .inc();
+    }
+    Ok(NarthexSamplesOutput {
+        samples: smallvec::smallvec![info],
+        series: series_index,
+        delta,
+    })
+}
+
+/// Inclusive timestamp range of one input batch.
+fn batch_time_range(batch: &RecordBatch, column: &str) -> Option<FileTimeRange> {
+    let (values, unit) =
+        crate::series_index::columnar::writer::timestamp_values(batch.column_by_name(column)?)
+            .ok()?;
+    let mut values = values.values().iter();
+    let first = *values.next()?;
+    let (lower, upper) = values.fold((first, first), |(lower, upper), &value| {
+        (lower.min(value), upper.max(value))
+    });
+    Some((
+        common_time::Timestamp::new(lower, unit),
+        common_time::Timestamp::new(upper, unit),
+    ))
 }
 
 /// Open an index and adapt its tags to the region's current schema.
@@ -713,7 +1081,17 @@ impl SeriesSstWriter {
     }
 }
 
+/// Artifacts and cache rows of a direct flush from encoded bulk blocks.
+pub(crate) struct NarthexBulkOutput {
+    pub(crate) series: Option<FileMeta>,
+    pub(crate) delta: Option<WrittenSeriesDelta>,
+}
+
 /// Writes the series index for a direct flush from the encoded sample blocks.
+///
+/// The encoded blocks stay intact for memtable queries and retries; the filter only decides
+/// which rows reach the new index. A block whose rows are all skipped is not copied, and the
+/// file is omitted when nothing has to be written.
 pub(crate) async fn write_bulk_series(
     layer: &AccessLayer,
     cache: Option<&WriteCacheRef>,
@@ -721,7 +1099,110 @@ pub(crate) async fn write_bulk_series(
     part: &crate::series_index::samples::bulk::NarthexBulkPart,
     time_range: FileTimeRange,
     guard: &dyn SstWriteGuard,
-) -> Result<FileMeta> {
+    mut selection: SeriesSelection,
+) -> Result<NarthexBulkOutput> {
+    let series = part.series();
+    if selection.bounds().is_none() {
+        // Nothing decides anything, so the compressed blocks are written as they are. This is the
+        // default path while the cache is disabled.
+        return write_bulk_series_blocks(layer, cache, metadata, part, time_range, guard).await;
+    }
+    let mut decisions = Vec::with_capacity(series.block_count());
+    let (mut any_tight, mut any_cover) = (false, false);
+    let mut all_tight = true;
+    let mut all_cover = true;
+    for block in 0..series.block_count() {
+        let rows = series.block_rows(block)?;
+        let mut decided = Vec::with_capacity(rows.len());
+        let (mut tight, mut cover, mut skip) = (0usize, 0usize, 0usize);
+        for row in &rows {
+            let id = MetricSeriesId {
+                table_id: row.table_id,
+                tsid: row.tsid,
+            };
+            // The block stores bounds already rounded outward, so a row in the last
+            // index granularity of the bucket reports the bucket end itself.
+            let decision = selection.decide_rounded(id, (row.min, row.max));
+            match decision {
+                SeriesWriteDecision::WriteTight => tight += 1,
+                SeriesWriteDecision::WriteCover => cover += 1,
+                SeriesWriteDecision::Skip => skip += 1,
+            }
+            decided.push(decision);
+        }
+        all_tight &= skip == 0 && cover == 0;
+        all_cover &= skip == 0 && tight == 0;
+        any_tight |= tight > 0;
+        any_cover |= cover > 0;
+        decisions.push(decided);
+    }
+    let role = selection.role();
+    if !(any_tight || any_cover) {
+        // Every row is already covered by a published index.
+        if let Some(role) = role {
+            crate::metrics::NARTHEX_SERIES_CACHE_FILES_TOTAL
+                .with_label_values(&[role, "skipped"])
+                .inc();
+        }
+        return Ok(NarthexBulkOutput {
+            series: None,
+            delta: None,
+        });
+    }
+    let mut index = SeriesSstWriter::new(
+        NarthexTarget {
+            store: layer.object_store(),
+            region_dir: &layer.build_region_dir(metadata.region_id),
+            cache,
+        },
+        FileId::random(),
+        metadata,
+        time_range,
+        OperationType::Flush,
+        Some(guard),
+    )
+    .await?;
+    let written = if all_tight {
+        index.writer.append_blocks(series).await
+    } else if all_cover {
+        match selection.bounds() {
+            Some(bounds) => index.writer.append_covered_blocks(series, bounds).await,
+            None => index.writer.append_blocks(series).await,
+        }
+    } else {
+        rebuild_bulk_series(&mut index.writer, series, &decisions, selection.bounds()).await
+    };
+    if let Err(error) = written {
+        return Err(abort_narthex_write(index.writer, error).await);
+    }
+    let range = if selection.covers_bucket() {
+        selection
+            .bounds()
+            .map_or(time_range, |bounds| bounds.union(time_range))
+    } else {
+        time_range
+    };
+    let series_index = index.finish(range).await?;
+    if let Some(role) = role {
+        crate::metrics::NARTHEX_SERIES_CACHE_FILES_TOTAL
+            .with_label_values(&[role, "written"])
+            .inc();
+    }
+    Ok(NarthexBulkOutput {
+        series: Some(series_index),
+        delta: selection.into_delta(),
+    })
+}
+
+/// Writes every block of `part` unchanged, without deciding anything per row.
+async fn write_bulk_series_blocks(
+    layer: &AccessLayer,
+    cache: Option<&WriteCacheRef>,
+    metadata: store_api::metadata::RegionMetadataRef,
+    part: &NarthexBulkPart,
+    time_range: FileTimeRange,
+    guard: &dyn SstWriteGuard,
+) -> Result<NarthexBulkOutput> {
     let mut index = SeriesSstWriter::new(
         NarthexTarget {
             store: layer.object_store(),
@@ -738,7 +1219,48 @@ pub(crate) async fn write_bulk_series(
     if let Err(error) = index.writer.append_blocks(part.series()).await {
         return Err(abort_narthex_write(index.writer, error).await);
     }
-    index.finish(time_range).await
+    let series_index = index.finish(time_range).await?;
+    Ok(NarthexBulkOutput {
+        series: Some(series_index),
+        delta: None,
+    })
+}
+
+/// Rewrites the kept rows of every block through the sparse-key path.
+///
+/// A block keeps its order, so the destination still receives series IDs in ascending order.
+/// Rows that are skipped or that need their labels are rare in steady state: they appear only
+/// when a bucket gains new series.
+async fn rebuild_bulk_series(
+    writer: &mut crate::series_index::columnar::writer::ColumnarWriter,
+    series: &crate::series_index::columnar::writer::EncodedSeries,
+    decisions: &[Vec<SeriesWriteDecision>],
+    bounds: Option<crate::series_index::coverage::BucketBounds>,
+) -> Result<()> {
+    for (block, decided) in decisions.iter().enumerate() {
+        if decided
+            .iter()
+            .all(|decision| *decision == SeriesWriteDecision::Skip)
+        {
+            continue;
+        }
+        let decoded = series.block(block)?;
+        for (row, decision) in decided.iter().enumerate() {
+            let (lower, upper) = match decision {
+                SeriesWriteDecision::Skip => continue,
+                SeriesWriteDecision::WriteTight => decoded.time_range(row),
+                SeriesWriteDecision::WriteCover => match bounds {
+                    Some(bounds) => (bounds.start, bounds.end_inclusive),
+                    None => decoded.time_range(row),
+                },
+            };
+            let key = decoded.sparse_key(row)?;
+            writer
+                .append_key(&key, decoded.counts[row], lower, upper)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 /// Merge existing series indexes without secondary indexes.
@@ -758,7 +1280,6 @@ pub(crate) async fn write_series(
         sources,
         FileId::random(),
         scope.as_ref(),
-        &mut Indexer::default(),
     )
     .await?
     .ok_or_else(|| invalid("empty series output"))
@@ -771,7 +1292,6 @@ pub(crate) async fn merge_series(
     sources: &[FileHandle],
     id: FileId,
     scope: Option<&crate::sst::file::PartitionExprRef>,
-    indexer: &mut Indexer,
 ) -> Result<Option<FileMeta>> {
     require(!sources.is_empty(), "narthex series index requires inputs")?;
     require(
@@ -808,11 +1328,10 @@ pub(crate) async fn merge_series(
             .iter()
             .any(|file| file.meta_ref().partition_expr.as_ref() != Some(*rule))
     });
-    let scan = indexer.requires_series_scan();
     let mut retained: Option<FileTimeRange> = None;
     let write_result: Result<()> = async {
         let open_sources = Instant::now();
-        if filter.is_none() && !scan {
+        if filter.is_none() {
             let schema = &metadata;
             let cursors = futures::future::try_join_all(sources.iter().map(|source| async move {
                 let reader = open_series(layer, cache, source, schema).await?;
@@ -829,7 +1348,7 @@ pub(crate) async fn merge_series(
             return Ok(());
         }
 
-        // Filtering and weighted sketch updates consume ordered index rows.
+        // Rescoping consumes ordered index rows.
         let opened = futures::future::try_join_all(sources.iter().map(|source| {
             let metadata = metadata.clone();
             async move {
@@ -858,9 +1377,6 @@ pub(crate) async fn merge_series(
         let merge_and_write = Instant::now();
         while let Some(Reverse((key, source_index, rows, min, max))) = heads.pop() {
             index.writer.append_key(key.bytes(), rows, min, max).await?;
-            if scan {
-                indexer.update_series(key.bytes(), rows).await?;
-            }
             if filter.is_some() {
                 // Series bounds are rounded out to minutes. The original file
                 // range is a tighter bound at the edges.
@@ -892,27 +1408,29 @@ pub(crate) async fn merge_series(
     Ok(Some(file))
 }
 
-/// Finalizes a series-index sidecar and removes a degraded empty Puffin artifact.
+/// Finalizes a sidecar and removes an artifact that carries no descriptors.
 ///
-/// A legal sketch degradation can finish with no entries while still writing a
-/// Puffin footer. Callers must not publish descriptors for an empty output; the
-/// returned entries are empty so callers skip applying the output.
-pub(crate) async fn finalize_series_index(
+/// A degraded build can finish with no entries while still writing a Puffin footer, and
+/// a failed close leaves an object behind while reporting no size. Publishing
+/// descriptors for either output would advertise statistics that do not exist, so the
+/// artifact is removed and the caller receives an empty output.
+pub(crate) async fn finalize_sample_index(
     layer: &AccessLayer,
     target_file_id: RegionFileId,
     indexer: &mut Indexer,
 ) -> IndexOutput {
     let output = indexer.finish().await;
-    if output.entries.is_empty() && output.file_size > 0 {
+    if output.entries.is_empty() && (output.puffin_created || output.file_size > 0) {
         let region_id = target_file_id.region_id();
         let index_id = RegionIndexId::new(target_file_id, output.version);
         if let Err(error) = layer.delete_index(index_id).await {
             warn!(
                 error;
-                "Failed to delete empty merged series-index sidecar for region {region_id}, file_id {}",
+                "Failed to delete empty index sidecar for region {region_id}, file_id {}",
                 target_file_id.file_id()
             );
         }
+        return IndexOutput::default();
     }
     output
 }
@@ -978,10 +1496,7 @@ mod sidecar_tests {
     use crate::access_layer::AccessLayer;
     use crate::config::MitoConfig;
     use crate::read::Batch;
-    use crate::sst::file::{
-        FileFormat, FileHandle, FileMeta, IndexType, NarthexSeriesIndexMeta, RegionFileId,
-        RegionIndexId,
-    };
+    use crate::sst::file::{RegionFileId, RegionIndexId};
     use crate::sst::index::handler::{
         BuildContext, IndexCreator, IndexKindHandler, IndexKindProvider, PlanContext, PlanEntry,
         PlannedIndex,
@@ -1015,8 +1530,7 @@ mod sidecar_tests {
 
     impl IndexKindHandler for EmptySidecarHandler {
         fn kinds(&self) -> &[IndexKind] {
-            const KINDS: [IndexKind; 1] = [IndexKind::Extension(ExtensionIndexKind::Hll)];
-            &KINDS
+            &[IndexKind::Extension(ExtensionIndexKind::Hll)]
         }
 
         fn validate(&self, _context: &PlanContext<'_>) -> Result<(), BoxedError> {
@@ -1100,19 +1614,305 @@ mod sidecar_tests {
         }
     }
 
-    fn input_meta(region_id: store_api::storage::RegionId) -> FileMeta {
-        FileMeta {
-            region_id,
-            file_id: store_api::storage::FileId::random(),
-            available_indexes: smallvec::smallvec![IndexType::HllIndex],
-            format: FileFormat::NarthexSeriesIndex(Box::new(NarthexSeriesIndexMeta {
-                catalog_tail_size: 1,
-                parts: Default::default(),
-            })),
-            ..Default::default()
+    /// Records the order of the writer's cleanup registration and the sidecar finish.
+    #[derive(Debug, Default)]
+    struct OrderGuard {
+        events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    #[async_trait]
+    impl SstWriteGuard for OrderGuard {
+        async fn before_create(&self, _file_id: RegionFileId) -> Result<()> {
+            self.events.lock().unwrap().push("before_create");
+            Ok(())
+        }
+
+        async fn before_create_narthex(
+            &self,
+            _file_id: RegionFileId,
+            _kind: NarthexFileKind,
+        ) -> Result<()> {
+            self.events.lock().unwrap().push("before_create_narthex");
+            Ok(())
+        }
+
+        fn narthex_samples_written(&self, _info: &SstInfo) {
+            self.events.lock().unwrap().push("parts");
         }
     }
 
+    /// Sketch target of the ordering provider: the `__table_id` identity column.
+    const ORDER_TARGET: store_api::storage::ColumnId =
+        store_api::storage::consts::ReservedColumnId::table_id();
+
+    #[derive(Debug, Clone, Default)]
+    struct OrderProvider {
+        events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    #[derive(Debug)]
+    struct OrderPlan {
+        events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    #[derive(Debug)]
+    struct OrderCreator {
+        events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    impl IndexKindProvider for OrderProvider {
+        fn handlers(&self) -> Vec<Arc<dyn IndexKindHandler>> {
+            vec![Arc::new(self.clone())]
+        }
+    }
+
+    impl IndexKindHandler for OrderProvider {
+        fn kinds(&self) -> &[IndexKind] {
+            &[IndexKind::Extension(ExtensionIndexKind::Hll)]
+        }
+
+        fn validate(&self, _context: &PlanContext<'_>) -> Result<(), BoxedError> {
+            Ok(())
+        }
+
+        fn plan(
+            &self,
+            _context: &PlanContext<'_>,
+        ) -> Result<Option<Arc<dyn PlannedIndex>>, BoxedError> {
+            Ok(Some(Arc::new(OrderPlan {
+                events: Arc::clone(&self.events),
+            })))
+        }
+    }
+
+    #[async_trait]
+    impl PlannedIndex for OrderPlan {
+        fn kinds(&self) -> &[IndexKind] {
+            &[IndexKind::Extension(ExtensionIndexKind::Hll)]
+        }
+
+        fn entries(&self) -> &[PlanEntry] {
+            &[PlanEntry {
+                column_id: ORDER_TARGET,
+                kind: IndexKind::Extension(ExtensionIndexKind::Hll),
+                format_version: 1,
+            }]
+        }
+
+        async fn build(
+            &self,
+            _context: &BuildContext<'_>,
+        ) -> Result<Option<Box<dyn IndexCreator>>, BoxedError> {
+            Ok(Some(Box::new(OrderCreator {
+                events: Arc::clone(&self.events),
+            })))
+        }
+
+        fn is_current(&self, _file: &FileMeta, _context: &PlanContext<'_>) -> bool {
+            false
+        }
+    }
+
+    #[async_trait]
+    impl IndexCreator for OrderCreator {
+        async fn update(&mut self, _batch: &mut Batch) -> Result<(), BoxedError> {
+            Ok(())
+        }
+
+        async fn update_flat(&mut self, _batch: &RecordBatch) -> Result<(), BoxedError> {
+            Ok(())
+        }
+
+        async fn finish(
+            &mut self,
+            writer: &mut crate::sst::index::puffin_manager::SstPuffinWriter,
+        ) -> Result<Vec<CompletedEntry>, BoxedError> {
+            self.events.lock().unwrap().push("finish");
+            writer
+                .put_blob(
+                    "order",
+                    Cursor::new(vec![1u8]),
+                    PutOptions::default(),
+                    HashMap::new(),
+                )
+                .await
+                .map_err(BoxedError::new)?;
+            Ok(vec![CompletedEntry {
+                target: index::target::IndexTarget::ColumnId(ORDER_TARGET),
+                kind: IndexKind::Extension(ExtensionIndexKind::Hll),
+                format_version: 1,
+            }])
+        }
+
+        async fn abort(&mut self) -> Result<(), BoxedError> {
+            Ok(())
+        }
+
+        fn memory_usage(&self) -> usize {
+            0
+        }
+
+        fn requires_row_scan(&self) -> bool {
+            true
+        }
+    }
+
+    /// A Narthex-valid schema: one nullable Float64 field and a sparse identity.
+    fn sparse_sample_metadata() -> Arc<RegionMetadata> {
+        let mut metadata = crate::test_util::sst_util::sst_region_metadata_with_encoding(
+            store_api::codec::PrimaryKeyEncoding::Sparse,
+        );
+        let field = metadata
+            .column_metadatas
+            .iter_mut()
+            .find(|column| column.column_schema.name == "field_0")
+            .unwrap();
+        field.column_schema.data_type = datatypes::prelude::ConcreteDataType::float64_datatype();
+        Arc::new(metadata)
+    }
+
+    fn sparse_sample_batch(table_id: u32, tsid: u64, times: &[i64]) -> RecordBatch {
+        use datatypes::arrow::array::{
+            ArrayRef, BinaryArray, DictionaryArray, Float64Array, StringArray,
+            TimestampMillisecondArray, UInt8Array, UInt32Array, UInt64Array,
+        };
+        use datatypes::arrow::datatypes::UInt32Type;
+        use store_api::storage::consts::{
+            OP_TYPE_COLUMN_NAME, PRIMARY_KEY_COLUMN_NAME, SEQUENCE_COLUMN_NAME,
+        };
+
+        let mut key = Vec::new();
+        mito_codec::row_converter::SparsePrimaryKeyCodec::schemaless()
+            .encode_internal(table_id, tsid, &mut key)
+            .unwrap();
+        let rows = times.len();
+        let keys = DictionaryArray::<UInt32Type>::new(
+            UInt32Array::from(vec![0u32; rows]),
+            Arc::new(BinaryArray::from_iter_values([key])),
+        );
+        RecordBatch::try_from_iter([
+            (PRIMARY_KEY_COLUMN_NAME, Arc::new(keys) as ArrayRef),
+            (
+                SEQUENCE_COLUMN_NAME,
+                Arc::new(UInt64Array::from(vec![0u64; rows])) as ArrayRef,
+            ),
+            (
+                OP_TYPE_COLUMN_NAME,
+                Arc::new(UInt8Array::from(vec![0u8; rows])) as ArrayRef,
+            ),
+            (
+                "tag_0",
+                Arc::new(StringArray::from(vec![Some("a"); rows])) as ArrayRef,
+            ),
+            (
+                "tag_1",
+                Arc::new(StringArray::from(vec![Some("b"); rows])) as ArrayRef,
+            ),
+            (
+                "field_0",
+                Arc::new(Float64Array::from(vec![1.0f64; rows])) as ArrayRef,
+            ),
+            (
+                "ts",
+                Arc::new(TimestampMillisecondArray::from(times.to_vec())) as ArrayRef,
+            ),
+        ])
+        .unwrap()
+    }
+
+    /// An abort during sidecar finalization must still find the samples write-cache
+    /// entries, so the parts are registered before the sidecar is finalized.
+    #[tokio::test]
+    async fn samples_parts_are_registered_before_the_sidecar_finishes() {
+        let env = TestEnv::new().await;
+        let layer = AccessLayer::new(
+            "test/",
+            PathType::Bare,
+            ObjectStore::new(Memory::default()).unwrap(),
+            env.get_puffin_manager(),
+            env.get_intermediate_manager(),
+        );
+        let metadata = sparse_sample_metadata();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let registry = IndexRegistry::from_config(
+            &MitoConfig::default(),
+            Some(Arc::new(OrderProvider {
+                events: Arc::clone(&events),
+            })),
+        )
+        .unwrap();
+        let plan = registry.plan_narthex_sample_indexes(
+            &metadata,
+            &crate::region::options::IndexOptions::default(),
+            IndexBuildType::Flush,
+        );
+        assert!(!plan.is_empty());
+        let batch = sparse_sample_batch(42, 7, &[1000, 2000]);
+        let source = FlatSource::new_iter(batch.schema(), Box::new(std::iter::once(Ok(batch))));
+        let region_id = metadata.region_id;
+        let result = write_samples_inner(
+            NarthexTarget {
+                store: layer.object_store(),
+                region_dir: &layer.build_region_dir(region_id),
+                cache: None,
+            },
+            metadata,
+            source,
+            SamplesWriteOptions {
+                pair_metrics: None,
+                samples_id: store_api::storage::FileId::random(),
+                series_id: None,
+                index_build: Some(SampleIndexBuild {
+                    layer: &layer,
+                    params: EncodedSstIndexBuildParams {
+                        metadata: sparse_sample_metadata(),
+                        index_options: Default::default(),
+                        inverted_index_config: Default::default(),
+                        fulltext_index_config: Default::default(),
+                        bloom_filter_index_config: Default::default(),
+                    },
+                    inputs: IndexBuildInputs {
+                        plan: Arc::new(plan),
+                        inputs: Arc::from([]),
+                        input_puffin_manager: layer.build_puffin_manager(),
+                        can_merge_inputs: false,
+                        memory_limit: None,
+                        output_rows: None,
+                    },
+                }),
+                row_observer: None,
+                op_type: OperationType::Flush,
+                override_sequence: None,
+                use_file_sequence: true,
+                context: SstWriteContext {
+                    guard: Some(Arc::new(OrderGuard {
+                        events: Arc::clone(&events),
+                    })),
+                    cancellation: None,
+                    ..Default::default()
+                },
+                cache: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.samples[0].index_metadata.entries.len(), 1);
+        let events = events.lock().unwrap().clone();
+        let parts = events
+            .iter()
+            .position(|event| *event == "parts")
+            .expect("the guard recorded the samples parts");
+        let finish = events
+            .iter()
+            .position(|event| *event == "finish")
+            .expect("the sidecar creator finished");
+        assert!(
+            parts < finish,
+            "parts must be registered before the sidecar finishes: {events:?}"
+        );
+    }
+
+    /// A samples file whose sidecar has no descriptors must publish nothing.
     #[tokio::test]
     async fn empty_sketch_output_is_degraded_without_publishing_descriptors() {
         let env = TestEnv::new().await;
@@ -1129,39 +1929,43 @@ mod sidecar_tests {
             Some(Arc::new(EmptySidecarProvider)),
         )
         .unwrap();
-        let plan = registry.plan_series_indexes(
+        let plan = registry.plan_narthex_sample_indexes(
             &metadata,
             &crate::region::options::IndexOptions::default(),
-            IndexBuildType::Compact,
+            IndexBuildType::Flush,
         );
         assert!(!plan.is_empty());
-        let mut sources: Vec<_> = (0..4)
-            .map(|_| {
-                FileHandle::new(
-                    input_meta(metadata.region_id),
-                    crate::test_util::new_noop_file_purger(),
-                )
-            })
-            .collect();
-        let output_file_id = store_api::storage::FileId::random();
-        let output_id = RegionFileId::new(metadata.region_id, output_file_id);
-        let mut indexer = series_indexer(
+        let samples_id =
+            RegionFileId::new(metadata.region_id, store_api::storage::FileId::random());
+        let mut indexer = build_sample_indexer(
             &layer,
-            metadata,
-            crate::region::options::IndexOptions::default(),
-            plan,
-            &sources,
-            output_id,
+            EncodedSstIndexBuildParams {
+                metadata,
+                index_options: Default::default(),
+                inverted_index_config: Default::default(),
+                fulltext_index_config: Default::default(),
+                bloom_filter_index_config: Default::default(),
+            },
+            IndexBuildInputs {
+                plan: Arc::new(plan),
+                inputs: Arc::from([]),
+                input_puffin_manager: layer.build_puffin_manager(),
+                can_merge_inputs: false,
+                memory_limit: None,
+                output_rows: None,
+            },
+            samples_id,
+            IndexBuildType::Flush,
         )
         .await;
-        let output = finalize_series_index(&layer, output_id, &mut indexer).await;
+        let output = finalize_sample_index(&layer, samples_id, &mut indexer).await;
         assert!(output.entries.is_empty());
+        assert_eq!(output.file_size, 0);
         let object_path = location::index_file_path(
             layer.table_dir(),
-            RegionIndexId::new(output_id, output.version),
+            RegionIndexId::new(samples_id, 0),
             layer.path_type(),
         );
         assert!(!layer.object_store().exists(&object_path).await.unwrap());
-        sources.clear();
     }
 }

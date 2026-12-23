@@ -446,7 +446,7 @@ impl object_store::layers::mock::Write for LostResponseWriter {
 }
 
 /// A write that fails with an error of its kind without touching the store.
-struct FailedWriter(ErrorKind);
+pub(crate) struct FailedWriter(pub(crate) ErrorKind);
 
 impl object_store::layers::mock::Write for FailedWriter {
     async fn write(&mut self, _: Buffer) -> MockResult<()> {

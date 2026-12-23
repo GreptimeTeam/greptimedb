@@ -205,6 +205,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 region
                     .version_control
                     .truncate(truncate_result.kind.clone(), indexes);
+                // A truncate removes the index files a cached window points at.
+                if let Some(cache) = &self.series_index_cache {
+                    cache.invalidate_owner(crate::series_index::cache::region_owner(region_id));
+                }
             }
             Err(e) => {
                 // Unable to truncate the region.

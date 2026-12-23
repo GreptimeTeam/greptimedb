@@ -54,10 +54,9 @@ pub(crate) trait FormatWriter: Send {
 pub(crate) enum TableIdSelection {
     #[default]
     Unrestricted,
-    Empty,
     Singleton(u32),
     /// Sorted, distinct IDs; at least two.
-    Multiple(Box<[u32]>),
+    Multiple(Arc<[u32]>),
 }
 
 impl TableIdSelection {
@@ -66,9 +65,9 @@ impl TableIdSelection {
         ids.sort_unstable();
         ids.dedup();
         match ids.len() {
-            0 => Self::Empty,
+            0 => Self::Unrestricted,
             1 => Self::Singleton(ids[0]),
-            _ => Self::Multiple(ids.into_boxed_slice()),
+            _ => Self::Multiple(ids.into()),
         }
     }
 
@@ -86,7 +85,6 @@ impl TableIdSelection {
     pub(crate) fn contains(&self, table_id: u32) -> bool {
         match self {
             Self::Unrestricted => true,
-            Self::Empty => false,
             Self::Singleton(id) => *id == table_id,
             Self::Multiple(ids) => ids.binary_search(&table_id).is_ok(),
         }
@@ -96,7 +94,6 @@ impl TableIdSelection {
     pub(crate) fn intersects(&self, first: u32, last: u32) -> bool {
         match self {
             Self::Unrestricted => true,
-            Self::Empty => false,
             Self::Singleton(id) => first <= *id && *id <= last,
             Self::Multiple(ids) => {
                 let index = ids.partition_point(|&id| id < first);
@@ -109,6 +106,7 @@ impl TableIdSelection {
 /// A read has independent traversal state and pins its immutable artifact.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SeriesReadRequest {
+    pub(crate) metrics: Option<crate::read::scan_util::PartitionMetrics>,
     pub(crate) projection: Vec<String>,
     pub(crate) table_ids: TableIdSelection,
     pub(crate) ids: Option<BTreeSet<MetricSeriesId>>,
@@ -131,10 +129,11 @@ pub(crate) trait FormatReader: Send + Sync {
 /// Selection in the stored timestamp unit. No visibility filtering is implicit.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SamplesReadRequest {
+    pub(crate) metrics: Option<crate::read::scan_util::PartitionMetrics>,
     /// Native scans account transient read buffers against their query pool.
     pub(crate) memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     pub(crate) projection: Vec<String>,
-    pub(crate) table_ids: TableIdSelection,
+    pub(crate) table_id: Option<u32>,
     /// Allow the reader to return multiple series with an Arrow identity column.
     pub(crate) page_batches: bool,
     pub(crate) selection: SampleSelection,
@@ -144,7 +143,7 @@ pub(crate) struct SamplesReadRequest {
 
 impl SamplesReadRequest {
     pub(crate) fn includes(&self, id: MetricSeriesId) -> bool {
-        self.table_ids.contains(id.table_id)
+        self.table_id.is_none_or(|table| id.table_id == table)
             && self
                 .selection
                 .ids()

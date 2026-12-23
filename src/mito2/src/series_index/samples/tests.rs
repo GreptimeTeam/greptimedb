@@ -35,7 +35,7 @@ use super::*;
 use crate::series_index::columnar::codec as columnar_codec;
 use crate::series_index::format::{
     FormatWriter, MergeSamples, SampleSelection, SamplesBatch, SamplesFormatReader,
-    SamplesReadRequest, TableIdSelection,
+    SamplesReadRequest,
 };
 use crate::series_index::identity::ExactSeriesKey;
 use crate::sst::file::{
@@ -133,6 +133,123 @@ fn test_narthex_requires_one_value_field() {
         };
         parquet_options.validate_schema(&metadata).unwrap();
     }
+}
+
+/// A row-level rewrite needs the counts, bounds and labels of a decoded block together.
+///
+/// Reading only the identities leaves `counts` empty and `bounds` absent, which panicked the
+/// first filtered bulk flush that had to rebuild a block.
+#[test]
+fn bulk_series_block_exposes_counts_bounds_and_labels() {
+    let metadata = metadata();
+    let keys = vec![
+        new_sparse_primary_key(&["a", "x"], &metadata, 1, 11),
+        new_sparse_primary_key(&["b", "y"], &metadata, 1, 12),
+    ];
+    let times = vec![3_600_000, 3_660_000];
+    let batch = keyed_batch(&metadata, &keys, &times, true);
+    let mut writer = writer::SamplesWriter::memory(metadata.clone(), Default::default()).unwrap();
+    writer.push_memory(&batch).unwrap();
+    let part = writer.finish_memory().unwrap();
+
+    let decoded = part.series().block(0).unwrap();
+    assert_eq!(vec![11, 12], decoded.tsids);
+    assert_eq!(vec![1, 1], decoded.counts);
+    assert_eq!(
+        (
+            common_time::Timestamp::new(3_600_000, common_time::timestamp::TimeUnit::Millisecond),
+            common_time::Timestamp::new(3_600_000, common_time::timestamp::TimeUnit::Millisecond)
+        ),
+        decoded.time_range(0)
+    );
+    assert_eq!(
+        (
+            common_time::Timestamp::new(3_660_000, common_time::timestamp::TimeUnit::Millisecond),
+            common_time::Timestamp::new(3_660_000, common_time::timestamp::TimeUnit::Millisecond)
+        ),
+        decoded.time_range(1)
+    );
+    assert_eq!(keys[0], decoded.sparse_key(0).unwrap());
+    assert_eq!(keys[1], decoded.sparse_key(1).unwrap());
+}
+
+/// A block that mixes a covered series with a new one is rebuilt row by row.
+#[tokio::test]
+async fn bulk_series_rewrites_a_mixed_part() {
+    use crate::access_layer::AccessLayer;
+    use crate::series_index::cache::{
+        SeriesIndexCache, SeriesSelection, SeriesWriteDecision, SeriesWriteFilter,
+    };
+    use crate::sst::file::UncommittedSsts;
+    use crate::test_util::TestEnv;
+    use store_api::region_request::PathType;
+
+    let mut env = TestEnv::new().await;
+    let layer = std::sync::Arc::new(AccessLayer::new(
+        "test",
+        PathType::Bare,
+        env.init_object_store_manager(),
+        env.get_puffin_manager(),
+        env.get_intermediate_manager(),
+    ));
+    let metadata = metadata();
+    let keys = vec![
+        new_sparse_primary_key(&["a", "x"], &metadata, 1, 11),
+        new_sparse_primary_key(&["b", "y"], &metadata, 1, 12),
+    ];
+    let base = 1_000;
+    let batch = keyed_batch(&metadata, &keys, &[base, base], true);
+    let mut writer = writer::SamplesWriter::memory(metadata.clone(), Default::default()).unwrap();
+    writer.push_memory(&batch).unwrap();
+    let part = writer.finish_memory().unwrap();
+    let time_range = (
+        common_time::Timestamp::new(base, common_time::timestamp::TimeUnit::Millisecond),
+        common_time::Timestamp::new(base, common_time::timestamp::TimeUnit::Millisecond),
+    );
+
+    // The first series already covers the bucket, so only the second one is written.
+    let cache = SeriesIndexCache::new(1 << 20, 21_600, "datanode").unwrap();
+    let bounds = cache
+        .bucket()
+        .bounds(0, common_time::timestamp::TimeUnit::Millisecond)
+        .unwrap();
+    let scope = cache.acquire_scope(7, 0, 0).unwrap();
+    let filter = SeriesWriteFilter::new(cache.clone(), scope, bounds);
+    let mut delta = filter.new_delta();
+    filter.record(
+        &mut delta,
+        crate::series_index::MetricSeriesId {
+            table_id: 1,
+            tsid: 11,
+        },
+        SeriesWriteDecision::WriteCover,
+    );
+    cache.commit_written(&delta);
+
+    let guard = UncommittedSsts::new(metadata.region_id, layer.clone(), None);
+    let output = crate::sst::narthex::write_bulk_series(
+        &layer,
+        None,
+        metadata,
+        &part,
+        time_range,
+        &guard,
+        SeriesSelection::new(filter),
+    )
+    .await
+    .unwrap();
+
+    let index = output.series.expect("the new series keeps an index");
+    assert_eq!(1, index.num_series);
+    let delta = output.delta.expect("the new series is recorded");
+    assert!(delta.covered().is_empty());
+    assert_eq!(
+        vec![crate::series_index::MetricSeriesId {
+            table_id: 1,
+            tsid: 12
+        }],
+        delta.tight()
+    );
 }
 
 #[test]
@@ -860,7 +977,7 @@ fn frozen_shuffled_float_byte_planes() {
         .collect::<Vec<_>>();
     let bits = [0x0123_4567_89ab_cdef, 0x7ff8_0000_0000_0042, 1 << 63];
     let mut encoded = vec![42];
-    codec::append_shuffled_float(&bits.map(Some), &mut encoded);
+    codec::append_shuffled_float(&bits.map(f64::from_bits), &mut encoded);
     assert_eq!(encoded[0], 42);
     assert_eq!(encoded[1..], bytes);
     let decoded = codec::decode_shuffled_float(&bytes, bits.len(), 0..bits.len()).unwrap();
@@ -883,11 +1000,15 @@ fn shuffled_float_transpose_preserves_clipped_values_and_tail() {
     let bits: Vec<_> = (1..=267u64)
         .map(|i| 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(i))
         .collect();
-    let mut encoded = Vec::new();
+    let mut encoded = vec![42];
     codec::append_shuffled_float(
-        &bits.iter().copied().map(Some).collect::<Vec<_>>(),
+        &bits.iter().copied().map(f64::from_bits).collect::<Vec<_>>(),
         &mut encoded,
     );
+    assert_eq!(encoded.remove(0), 42);
+    // The decoder shares the encoder's transpose, so check the planes without it.
+    let planes = (0..8).flat_map(|byte| bits.iter().map(move |v| v.to_le_bytes()[byte]));
+    assert!(planes.eq(encoded.iter().copied()));
     for selected in [0..267, 1..129, 4..131, 5..150, 5..37, 9..40, 267..267] {
         let decoded = codec::decode_shuffled_float(&encoded, bits.len(), selected.clone()).unwrap();
         assert!(
@@ -1326,7 +1447,7 @@ async fn equal_timestamps_cross_leaves_and_parts() {
         );
     }
     let mut req = request(&["field_0", TSID_COLUMN]);
-    req.table_ids = TableIdSelection::Singleton(8);
+    req.table_id = Some(8);
     let out = reader
         .read(req)
         .unwrap()
@@ -1335,90 +1456,6 @@ async fn equal_timestamps_cross_leaves_and_parts() {
         .unwrap();
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].column(0).null_count(), 1);
-}
-
-#[rstest::rstest]
-#[case::grouped(false)]
-#[case::ipc(true)]
-#[tokio::test]
-async fn table_id_in_list_skips_unrelated_sample_parts_and_keeps_rows(#[case] ipc_pages: bool) {
-    let store = store();
-    let meta = metadata();
-    let format = ColumnarSamplesFormat {
-        ipc_pages,
-        block_rows: 1,
-        part_bytes: 1,
-        ..Default::default()
-    };
-    let input = vec![
-        (1, 1, 10, 1, 0, Some(1)),
-        (2, 2, 20, 1, 0, Some(2)),
-        (3, 3, 30, 1, 0, Some(3)),
-    ];
-    let handle = build(
-        &format,
-        &store,
-        meta.clone(),
-        &[batch(&meta, &input, false)],
-    )
-    .await;
-    let allowed = TableIdSelection::only([3, 1]);
-    let full = format
-        .reader(store.clone(), handle.clone())
-        .await
-        .unwrap()
-        .read(full_request())
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    let expected: Vec<_> = collect_rows(&full)
-        .into_iter()
-        .filter(|row| row.0 == 1 || row.0 == 3)
-        .collect();
-    let (layer, reads) = recording_layer();
-    let reader = format
-        .reader(store.clone().layer(layer), handle.clone())
-        .await
-        .unwrap();
-    reads.lock().unwrap().clear();
-    let mut request = full_request();
-    request.table_ids = allowed;
-    let rows = reader
-        .read(request)
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    assert_eq!(expected, collect_rows(&rows));
-
-    if !ipc_pages {
-        let manifest = manifest(&store, &handle).await;
-        assert_eq!(3, manifest.files.len());
-        let foreign = manifest
-            .files
-            .iter()
-            .find(|part| part.first.table_id == 2)
-            .unwrap();
-        let foreign_path = sample_part_path(&handle, foreign.part_id);
-        let allowed_paths: Vec<_> = manifest
-            .files
-            .iter()
-            .filter(|part| part.first.table_id != 2)
-            .map(|part| sample_part_path(&handle, part.part_id))
-            .collect();
-        let reads = reads.lock().unwrap();
-        for path in &allowed_paths {
-            assert!(
-                reads.iter().any(|(read, _)| read == path),
-                "allowed part {path} must be read"
-            );
-        }
-        assert!(
-            reads.iter().all(|(path, _)| path != &foreign_path),
-            "unrelated table 2 part must not be read"
-        );
-    }
 }
 /// Wraps one encoded primary key in the canonical exact identity.
 fn exact(meta: &RegionMetadataRef, tags: &[&str; 2], table_id: u32, tsid: u64) -> ExactSeriesKey {
@@ -1773,7 +1810,7 @@ async fn overlaps_selected_sample_reads(#[case] ipc_pages: bool) {
     let (offsets, expected) = if ipc_pages {
         assert_eq!(groups.len(), 1);
         // Select a subset of runs so the reader fetches samples and keys separately.
-        request.table_ids = TableIdSelection::Singleton(1);
+        request.table_id = Some(1);
         ([groups[0].start, groups[0].payload_end], vec![rows[0]])
     } else {
         assert_eq!(groups.len(), 3);
@@ -1816,8 +1853,6 @@ async fn overlaps_selected_sample_reads(#[case] ipc_pages: bool) {
     assert_eq!(collect_rows(&batches), expected);
 }
 
-type ReadLog = Arc<Mutex<Vec<(String, mock::BytesRange)>>>;
-
 struct RecordingRead {
     inner: oio::Reader,
     path: String,
@@ -1835,22 +1870,6 @@ impl mock::Read for RecordingRead {
         self.reads.lock().unwrap().push((self.path.clone(), range));
         self.inner.read(range).await
     }
-}
-
-fn recording_layer() -> (mock::MockLayer, ReadLog) {
-    let reads: ReadLog = Arc::new(Mutex::new(Vec::new()));
-    let observed = reads.clone();
-    let layer = MockLayerBuilder::default()
-        .reader_factory(Arc::new(move |path, _, inner| {
-            Box::new(RecordingRead {
-                inner,
-                path: path.into(),
-                reads: observed.clone(),
-            })
-        }))
-        .build()
-        .unwrap();
-    (layer, reads)
 }
 #[tokio::test]
 async fn legacy_group_pruning_preserves_colliding_keys_and_skips_unselected_ranges() {
@@ -2088,7 +2107,7 @@ async fn selective_reads_pin_the_artifact() {
         .await
         .unwrap();
     let mut req = request(&["field_0"]);
-    req.table_ids = TableIdSelection::Singleton(2);
+    req.table_id = Some(2);
     let stream = reader.read(req).unwrap();
 
     drop(handle);
@@ -3078,7 +3097,7 @@ async fn projected_prefetch_merges_across_values_only_for_full_scans() {
     let mut partial = bounded.clone();
     partial.end = Some(1023);
     let mut table = all.clone();
-    table.table_ids = TableIdSelection::Singleton(1);
+    table.table_id = Some(1);
     let mut selected = all.clone();
     selected.selection = select_ids(1, [0, 3]);
     let first_read_size = async |req, series: usize, points: i64| {
@@ -3635,6 +3654,132 @@ async fn aligned_payload_cache_reuses_gap_bytes_across_readers() {
     let mut request = full_request();
     request.memory_pool = Some(pool.clone());
     assert!(reader.read(request).unwrap().try_next().await.is_err());
+    assert_eq!(0, pool.reserved());
+}
+
+/// Scan partitions select different series from the same small IPC page.
+#[tokio::test]
+async fn concurrent_ipc_reads_share_cached_pages() {
+    use crate::cache::{CacheManager, CacheStrategy};
+    use crate::read::scan_util::PartitionMetrics;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    let store = store();
+    let m = metadata();
+    let input = (0..16)
+        .flat_map(|id| (0..3).map(move |t| (1, id, t, 1, 1, Some(t as u64))))
+        .collect::<Vec<_>>();
+    let format = ColumnarSamplesFormat {
+        ipc_pages: true,
+        ..Default::default()
+    };
+    let handle = build(&format, &store, m.clone(), &[batch(&m, &input, false)]).await;
+    let bytes = store.read(&sample_part_path(&handle, 0)).await.unwrap();
+    let [group]: [Group; 1] = part_groups(&bytes.to_bytes()).try_into().unwrap();
+    let metrics = || {
+        PartitionMetrics::new(
+            m.region_id,
+            0,
+            "test",
+            std::time::Instant::now(),
+            true,
+            &Default::default(),
+        )
+    };
+    // Without a time filter, one series reads its whole group in a single window.
+    let whole_group = || {
+        let mut request = full_request();
+        request.selection = select_ids(1, [0]);
+        request
+    };
+    let direct = reader::SamplesReader::open(store.clone(), handle.clone(), REGION_DIR)
+        .await
+        .unwrap();
+    let direct_metrics = metrics();
+    let mut request = whole_group();
+    request.metrics = Some(direct_metrics.clone());
+    let rows = direct.read(request).unwrap().try_collect::<Vec<_>>();
+    assert_eq!(collect_rows(&rows.await.unwrap()), input[..3]);
+    let report = format!("{direct_metrics:?}");
+    let payload = group.root.payload.offset - group.start;
+    assert!(
+        report.contains(&format!("\"fetched\": {payload}")),
+        "{payload} {report}"
+    );
+
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let store = store.layer(
+        MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |path, _, inner| {
+                Box::new(RecordingRead {
+                    inner,
+                    path: path.into(),
+                    reads: observed.clone(),
+                })
+            }))
+            .build()
+            .unwrap(),
+    );
+    let strategy = CacheStrategy::EnableAll(Arc::new(
+        CacheManager::builder()
+            .page_cache_size(1024 * 1024)
+            .sst_meta_cache_size(1024 * 1024)
+            .build(),
+    ));
+    let reader =
+        reader::SamplesReader::open_cached(store, handle, REGION_DIR, strategy.columnar_metadata())
+            .await
+            .unwrap();
+    reads.lock().unwrap().clear();
+    let pool = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+    for expected_reads in [1, 0] {
+        let round = metrics();
+        let partitions = (0..4).map(|partition| {
+            let mut request = full_request();
+            request.selection = select_ids(1, [partition, partition + 8]);
+            request.start = Some(1);
+            request.memory_pool = Some(pool.clone());
+            request.metrics = Some(round.clone());
+            let rows = reader.read(request).unwrap().try_collect::<Vec<_>>();
+            async move { (partition, rows.await.unwrap()) }
+        });
+        for (partition, rows) in futures::future::join_all(partitions).await {
+            assert_eq!(
+                collect_rows(&rows),
+                input
+                    .iter()
+                    .copied()
+                    .filter(|r| r.1 % 8 == partition && r.1 / 8 < 2 && r.2 >= 1)
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(expected_reads, reads.lock().unwrap().len());
+        reads.lock().unwrap().clear();
+        // One directory read loads the page with every sample, so the payload only hits it.
+        let report = format!("{round:?}");
+        let directory = group.root.payload.end().unwrap() - group.root.payload.offset;
+        let fetched = format!("\"fetched\": {}", bytes.len() as u64 - directory);
+        assert_eq!(expected_reads == 1, report.contains(&fetched), "{report}");
+        assert_eq!(
+            expected_reads == 1,
+            report.contains("\"payload_cache_misses\""),
+            "{report}"
+        );
+        assert!(report.contains("\"payload_cache_hits\""), "{report}");
+    }
+
+    let warm = metrics();
+    let mut request = whole_group();
+    request.memory_pool = Some(pool.clone());
+    request.metrics = Some(warm.clone());
+    let rows = reader.read(request).unwrap().try_collect::<Vec<_>>();
+    assert_eq!(collect_rows(&rows.await.unwrap()), input[..3]);
+    let report = format!("{warm:?}");
+    assert!(report.contains("\"payload_cache_hits\""), "{report}");
+    for loaded in ["payload_cache_misses", "payload_reads", "fetched"] {
+        assert!(!report.contains(&format!("\"{loaded}\"")), "{report}");
+    }
     assert_eq!(0, pool.reserved());
 }
 
