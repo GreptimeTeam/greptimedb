@@ -1869,7 +1869,7 @@ impl PromPlanner {
                 for (input, (scan, _, metric, _, tags, _, split)) in
                     compiled.inputs.iter().zip(prepared.iter())
                 {
-                    let LogicalPlan::TableScan(table) = &*scan else {
+                    let LogicalPlan::TableScan(table) = scan else {
                         continue;
                     };
                     if metric.is_none() {
