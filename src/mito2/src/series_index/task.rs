@@ -887,6 +887,14 @@ impl SeriesIndexTask {
 
     /// Records a background wake on every attempt currently running for the region.
     fn record_background_wake(&mut self, region_id: RegionId, background: MaintenanceTrigger) {
+        // `Refill` only asks for another disjoint group and a manual request is carried by
+        // `pending_manual`; neither describes a wake the region still owes itself.
+        if matches!(
+            background,
+            MaintenanceTrigger::Refill | MaintenanceTrigger::Manual
+        ) {
+            return;
+        }
         let Some(active) = self.active_by_region.get(&region_id) else {
             return;
         };
@@ -4808,6 +4816,82 @@ mod tests {
             "the expired attempt published nothing"
         );
         drop(result_tx);
+        engine.stop().await.unwrap();
+    }
+
+    /// A `Refill` is internal scheduling state: it must not be recorded as the wake an
+    /// attempt owes once it publishes, and a publication without an external wake has to
+    /// fall back to `Flush`.
+    #[tokio::test]
+    async fn test_refill_does_not_become_an_attempt_wake() {
+        let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (result_tx, result_rx) = oneshot::channel();
+        let plugins = remote_plugins(Arc::new(HoldingMerger {
+            jobs: job_tx,
+            result: std::sync::Mutex::new(Some(result_rx)),
+        }));
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine_with_plugins(
+                MitoConfig {
+                    experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                    schedule_compaction_after_edit: false,
+                    ..Default::default()
+                },
+                plugins.clone(),
+            )
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        create_series_region(&engine, region_id, Some(false)).await;
+        let region = engine.get_region(region_id).unwrap();
+        // Seven balanced files: one mergeable group of four, three left without a group.
+        seed_series_indexes(&region, region_id, (0..7).map(|_| (0, 0, 1024))).await;
+        let regions = Arc::new(RegionMap::default());
+        regions.insert_region(region.clone());
+        let resources = series_task_resources(&env, regions, plugins);
+        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
+        drop(state);
+        let mut task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
+
+        task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
+        task.try_schedule_ready(None);
+        let _job = tokio::time::timeout(Duration::from_secs(10), job_rx.recv())
+            .await
+            .expect("the first group is dispatched")
+            .expect("the remote merge job");
+        assert_eq!(task.drivers.len(), 1);
+        let attempt_id = *task
+            .active_by_region
+            .get(&region_id)
+            .unwrap()
+            .first()
+            .unwrap();
+
+        // The refill finds no second disjoint group and must leave the attempt alone.
+        task.try_schedule_ready(None);
+        assert_eq!(task.drivers.len(), 1, "no second group is mergeable");
+        assert_eq!(
+            task.attempts.get(&attempt_id).unwrap().woken_during,
+            None,
+            "a refill is not an external wake"
+        );
+
+        // Publication without an external wake reschedules the default flush pass.
+        task.handle_completion(DriverCompletion {
+            attempt_id,
+            region_id,
+            outcome: AttemptOutcome::Published,
+        });
+        assert_eq!(
+            task.ready_wakes
+                .get(&region_id)
+                .and_then(|wake| wake.background),
+            Some(MaintenanceTrigger::Flush),
+            "publishing without a wake falls back to a flush pass"
+        );
+
+        drop(result_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(10), task.drivers.next()).await;
         engine.stop().await.unwrap();
     }
 }
