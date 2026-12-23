@@ -45,7 +45,7 @@ use store_api::storage::{ColumnId, ColumnStatFlags, MetadataAggrHint, ScanReques
 use crate::cache::CachedSstMeta;
 use crate::read::scan_region::aggr::overlap::{Extent, find_overlaps};
 use crate::read::scan_region::{ScanInput, request_preserves_rows};
-use crate::sst::file::FileHandle;
+use crate::sst::file::{FileHandle, IndexType};
 use crate::sst::parquet::metadata::{
     extract_primary_key_range, extract_time_range, has_deduped_sst_marker, has_only_puts,
 };
@@ -187,7 +187,7 @@ async fn count_term_rows(
         .map(|index| {
             let file = &input.files[index];
             let count = match applier {
-                Some(applier) if file.meta_ref().fulltext_index_available() => {
+                Some(applier) => {
                     let file_id = file.file_id();
                     let count = applier.exact_term_count(
                         file.index_id(),
@@ -205,7 +205,7 @@ async fn count_term_rows(
                     }
                     .boxed()
                 }
-                _ => futures::future::ready(None).boxed(),
+                None => futures::future::ready(None).boxed(),
             };
             count.map(move |count| (index, count))
         })
@@ -512,6 +512,16 @@ impl Classification {
 ///
 /// Returns `None` for scans whose visible rows can differ from the sources'
 /// rows for reasons other than the files themselves.
+/// Native indexes are newer than per-column index records, so a file whose
+/// manifest lists none of the column holds no postings for it.
+fn has_column_fulltext_index(file: &FileHandle, column_id: ColumnId) -> bool {
+    file.meta_ref().indexes.iter().any(|index| {
+        index.column_id == column_id
+            && index.json_path.is_none()
+            && index.created_indexes.contains(&IndexType::FulltextIndex)
+    })
+}
+
 fn classify(
     input: &ScanInput,
     request: &ScanRequest,
@@ -531,6 +541,15 @@ fn classify(
     {
         return None;
     }
+    let term_column = match &filters.terms {
+        Some(terms) => Some(
+            input
+                .region_metadata()
+                .column_by_name(&terms.column)?
+                .column_id,
+        ),
+        None => None,
+    };
     let range = input.time_range.as_ref()?;
 
     let mut intersecting = Vec::new();
@@ -550,8 +569,8 @@ fn classify(
             && input.file_time_bounds_fit(file)
             && (input.region_partition_expr.is_none() || input.should_skip_region_partition(file))
             && filters.covers(file)
-            // Keep footer reads for files that may hold postings.
-            && (filters.terms.is_none() || file.meta_ref().fulltext_index_available());
+            // Keep footer reads for files that may hold postings of the column.
+            && term_column.is_none_or(|column_id| has_column_fulltext_index(file, column_id));
         if !candidate && !allow_partial {
             return None;
         }
@@ -1609,6 +1628,42 @@ mod tests {
         input.append_mode = true;
         assert_eq!(exact_count(&input, &ScanRequest::default()), None);
     }
+    #[test]
+    fn test_term_candidates_need_column_fulltext_index() {
+        use crate::sst::file::ColumnIndexMetadata;
+
+        let with_indexes = |indexes: Vec<ColumnIndexMetadata>| {
+            FileHandle::new(
+                FileMeta {
+                    available_indexes: [IndexType::FulltextIndex].into_iter().collect(),
+                    indexes,
+                    ..Default::default()
+                },
+                new_noop_file_purger(),
+            )
+        };
+        let index = |column_id, json_path: Option<&str>, kind| ColumnIndexMetadata {
+            column_id,
+            json_path: json_path.map(|path| vec![path.to_string()]),
+            created_indexes: [kind].into_iter().collect(),
+            ..Default::default()
+        };
+        for (indexes, expected) in [
+            // Manifests before per-column records.
+            (vec![], false),
+            (vec![index(2, None, IndexType::FulltextIndex)], false),
+            (vec![index(1, Some("a"), IndexType::FulltextIndex)], false),
+            (vec![index(1, None, IndexType::InvertedIndex)], false),
+            (vec![index(1, None, IndexType::FulltextIndex)], true),
+        ] {
+            assert_eq!(
+                has_column_fulltext_index(&with_indexes(indexes.clone()), 1),
+                expected,
+                "{indexes:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_metadata_aggr_classifies_files() {
         for (files, exact_rows, exact, remaining) in [
