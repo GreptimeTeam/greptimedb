@@ -41,7 +41,9 @@ use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
 use store_api::logstore::provider::Provider;
 use store_api::metadata::RegionMetadataRef;
-use store_api::metrics::{REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES};
+use store_api::metrics::{
+    REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES, region_query_load_label,
+};
 use store_api::region_engine::{
     RegionManifestInfo, RegionRole, RegionStatistic, SettableRegionRoleState,
 };
@@ -639,8 +641,12 @@ impl MitoRegion {
         }
     }
 
-    fn remove_region_metrics(&self) {
-        let region_id = self.region_id.as_u64().to_string();
+    /// Remove metrics when the worker stops serving this region ID. An old
+    /// instance may outlive a reopen and must not clear the new counters on drop.
+    pub(crate) fn deactivate_region_metrics(&self) {
+        self.deactivate_region_manifest_size_metric();
+
+        let region_id = region_query_load_label(self.region_id);
         let labels = &[region_id.as_str()];
         let _ = REGION_QUERY_CPU_TIME.remove_label_values(labels);
         let _ = REGION_QUERY_SCANNED_BYTES.remove_label_values(labels);
@@ -1920,12 +1926,6 @@ impl MitoRegion {
     }
 }
 
-impl Drop for MitoRegion {
-    fn drop(&mut self) {
-        self.remove_region_metrics();
-    }
-}
-
 /// Result of publishing rebuilt index metadata to the manifest.
 #[derive(Debug)]
 pub(crate) enum IndexPublication {
@@ -2353,7 +2353,7 @@ impl ManifestContext {
         action_list: RegionMetaActionList,
         is_staging: bool,
     ) -> Result<ManifestVersion> {
-        self.update_manifest_with_state_check(action_list, is_staging, |current_state, region_id| {
+        self.update_manifest_with_state_check(action_list, is_staging, expect_state == RegionLeaderState::Editing, |current_state, region_id| {
             // If expect_state is not downgrading, the current state must be either `expect_state` or downgrading.
             //
             // A downgrading leader rejects user writes but still allows
@@ -2470,8 +2470,13 @@ impl ManifestContext {
         &self,
         action_list: RegionMetaActionList,
     ) -> Result<ManifestVersion> {
-        self.update_manifest_with_state_check(action_list, false, Self::check_compaction_state)
-            .await
+        self.update_manifest_with_state_check(
+            action_list,
+            false,
+            false,
+            Self::check_compaction_state,
+        )
+        .await
     }
 
     /// Checks the proposal against the current manifest under the same write lock as
@@ -3155,9 +3160,20 @@ impl ManifestContext {
         &self,
         action_list: RegionMetaActionList,
         is_staging: bool,
+        direct_edit: bool,
         check_state: impl FnOnce(RegionRoleState, RegionId) -> Result<()>,
     ) -> Result<ManifestVersion> {
+        let timer = |stage: &str| {
+            direct_edit.then(|| {
+                crate::metrics::EDIT_STAGE_ELAPSED
+                    .with_label_values(&[stage])
+                    .start_timer()
+            })
+        };
+        let wait = timer("manifest_lock");
         let manager = self.manifest_manager.write().await;
+        drop(wait);
+        let _commit = timer("manifest_publish");
         let manifest = manager.manifest();
         // Checks state inside the lock. This is to ensure that we won't update the manifest
         // after `set_readonly_gracefully()` is called.

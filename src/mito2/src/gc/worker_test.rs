@@ -930,21 +930,8 @@ async fn test_full_listing_gc_defers_when_manifest_is_uncertain() {
         })
         .await;
     let region_id = RegionId::new(1, 1);
-    engine
-        .handle_request(
-            region_id,
-            RegionRequest::Create(sparse_metric_create_request("narthex")),
-        )
-        .await
-        .unwrap();
-    let region = engine.get_region(region_id).unwrap();
-    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
-    for time in [1000, 2000] {
-        engine
-            .handle_request(region_id, sparse_metric_put(key.clone(), time, Some(1.0)))
-            .await
-            .unwrap();
-    }
+    let EncodedNarthexFlushSetup { region, .. } =
+        prepare_encoded_narthex_flush(&engine, region_id).await;
     let version = region.manifest_ctx.manifest_version().await;
     let file_ref_manifest = FileRefsManifest {
         manifest_version: [(region_id, version)].into(),
@@ -995,17 +982,22 @@ async fn test_full_listing_gc_defers_when_manifest_is_uncertain() {
     // The lost response disarmed cleanup. The shared encoded samples artifact
     // keeps its guard until its owner drops, while the independently built
     // series index releases the registration with the failed attempt.
+    let mut unguarded = 0usize;
     for path in &artifact_paths {
         let file_id = location::parse_narthex_file_id(path).unwrap();
-        assert_eq!(
-            path.ends_with(".samples"),
-            region
-                .manifest_ctx
-                .write_guard_registry
-                .is_registered(file_id),
-            "{path}"
-        );
+        let registered = region
+            .manifest_ctx
+            .write_guard_registry
+            .is_registered(file_id);
+        assert_eq!(path.ends_with(".samples"), registered, "{path}");
+        if !registered {
+            unguarded += 1;
+        }
     }
+    assert!(
+        unguarded > 0,
+        "the failed flush must leave an unguarded Narthex artifact"
+    );
     let errors = GC_ERRORS_TOTAL
         .with_label_values(&["uncertain_manifest"])
         .get();

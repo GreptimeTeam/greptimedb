@@ -238,6 +238,34 @@ impl RegionWriteCtx {
         Ok(())
     }
 
+    /// Adds the writes of `later`, a context of the same region submitted after this one, so that
+    /// they reach the memtable together. Every write keeps its sequences and its waiter. Neither
+    /// context may have failed, as a failure covers all writes of a context.
+    pub(crate) fn absorb(&mut self, later: RegionWriteCtx) {
+        debug_assert!(Arc::ptr_eq(&self.version_control, &later.version_control));
+        debug_assert!(!self.failed && !later.failed);
+        debug_assert_eq!(
+            self.version.metadata.column_metadatas,
+            later.version.metadata.column_metadatas
+        );
+
+        self.has_skip_wal_writes |= later.has_skip_wal_writes;
+        self.max_sequence = self.max_sequence.max(later.max_sequence);
+        // A context without a WAL entry still has the entry id it was created with, which is not
+        // above that of a WAL entry submitted before or after it.
+        self.next_entry_id = self.next_entry_id.max(later.next_entry_id);
+        self.wal_entry.mutations.extend(later.wal_entry.mutations);
+        self.wal_entry
+            .bulk_entries
+            .extend(later.wal_entry.bulk_entries);
+        self.wal_notifiers.extend(later.wal_notifiers);
+        self.memtable_mutations.extend(later.memtable_mutations);
+        self.bulk_parts.extend(later.bulk_parts);
+        self.bulk_notifiers.extend(later.bulk_notifiers);
+        self.put_num += later.put_num;
+        self.delete_num += later.delete_num;
+    }
+
     /// Takes the region's current version, whose mutable memtable receives the writes. Since the
     /// context was created, a memtable may have been frozen and the end of staging may have
     /// changed the partition expression, but never the columns. A context without a WAL entry
@@ -1233,6 +1261,141 @@ mod tests {
         assert_eq!(vc.current().last_entry_id, 7);
     }
 
+    /// A context and one it absorbs, of which either one skips the WAL, keep the sequences, the
+    /// waiters and the WAL's entry id.
+    #[tokio::test]
+    async fn test_absorb_later_context() {
+        for skip_first in [false, true] {
+            let mut builder = VersionControlBuilder::new();
+            builder.set_memtable_builder(Arc::new(TimeSeriesMemtableBuilder::default()));
+            let region_id = builder.region_id();
+            let vc = Arc::new(builder.build());
+            let (mut ctxs, mut waiters) = (Vec::new(), Vec::new());
+            for skip_wal in [skip_first, !skip_first] {
+                let provider = Provider::raft_engine_provider(region_id.as_u64());
+                let mut ctx =
+                    RegionWriteCtx::new(region_id, &vc, provider, None, WriteSource::Request);
+                for (op_type, num_rows) in [(OpType::Put, 3), (OpType::Delete, 1)] {
+                    let (tx, rx) = oneshot::channel();
+                    let rows = Some(sequence_rows(num_rows));
+                    let tx = OptionOutputTx::from(tx);
+                    ctx.push_mutation(op_type as i32, rows, None, tx, None, skip_wal);
+                    waiters.push(rx);
+                }
+                let (tx, rx) = oneshot::channel();
+                let mut part = new_bulk_part();
+                part.fill_missing_columns(&ctx.version.metadata).unwrap();
+                assert!(ctx.push_bulk(OptionOutputTx::from(tx), part, None, skip_wal));
+                waiters.push(rx);
+                ctx.reserve_sequences();
+                if !skip_wal {
+                    ctx.set_next_entry_id(9);
+                }
+                ctxs.push(ctx);
+            }
+            let later = ctxs.pop().unwrap();
+            let mut ctx = ctxs.pop().unwrap();
+            let reason = "lease expired";
+            ctx.fail_waiters(Arc::new(UnexpectedSnafu { reason }.build()));
+            ctx.absorb(later);
+
+            let sequences = |mutations: &mut dyn Iterator<Item = &Mutation>| {
+                mutations.map(|m| m.sequence).collect::<Vec<_>>()
+            };
+            let logged = sequences(&mut ctx.wal_entry.mutations.iter());
+            let skipped = sequences(&mut ctx.memtable_mutations.iter().map(|(m, _)| m));
+            let (first, second) = if skip_first {
+                (skipped, logged)
+            } else {
+                (logged, skipped)
+            };
+            assert_eq!((vec![1, 4], vec![7, 10]), (first, second));
+            assert_eq!(5, ctx.bulk_parts[0].sequence);
+            assert_eq!(11, ctx.bulk_parts[1].sequence);
+
+            ctx.refresh_version();
+            ctx.write_memtables().await;
+            assert_eq!((10, 2), (ctx.put_num, ctx.delete_num));
+            drop(ctx);
+            let current = vc.current();
+            assert_eq!(12, current.committed_sequence);
+            assert_eq!(8, current.last_entry_id);
+            assert_eq!(12, current.version.memtables.num_rows());
+            assert!(current.version.memtables.has_skip_wal_writes());
+            let results = futures::future::join_all(waiters).await;
+            let results: Vec<_> = results.into_iter().map(|r| r.unwrap().ok()).collect();
+            assert_eq!(vec![None, None, None, Some(3), Some(1), Some(2)], results);
+        }
+    }
+
+    /// A context that skips the WAL takes the entry id of a later one that logs only a bulk part.
+    #[tokio::test]
+    async fn test_absorb_logged_bulk_after_skip_wal() {
+        let region = new_last_non_null_region();
+        let mut ctx = new_write_ctx(&region);
+        let _skipped = push_value(&mut ctx, Via::SkipWal, &[0], None);
+        ctx.reserve_sequences();
+        let mut later = new_write_ctx(&region);
+        let _logged = push_value(&mut later, Via::Bulk, &[0], Some(1.0));
+        later.reserve_sequences();
+        later.set_next_entry_id(9);
+
+        ctx.absorb(later);
+        ctx.refresh_version();
+        ctx.write_memtables().await;
+        assert_eq!(2, region.committed_sequence());
+        assert_eq!(8, region.current().last_entry_id);
+    }
+
+    /// A write the memtable refuses fails alone among the writes of absorbed contexts.
+    #[tokio::test]
+    async fn test_absorbed_writes_fail_alone() {
+        let mut builder = VersionControlBuilder::new();
+        builder.set_memtable_builder(Arc::new(TimeSeriesMemtableBuilder::default()));
+        let region_id = builder.region_id();
+        let vc = Arc::new(builder.build());
+        let (mut ctxs, mut waiters) = (Vec::new(), Vec::new());
+        for refuse_put in [true, false] {
+            let provider = Provider::raft_engine_provider(region_id.as_u64());
+            let mut ctx = RegionWriteCtx::new(region_id, &vc, provider, None, WriteSource::Request);
+            let mut rows = sequence_rows(1);
+            if refuse_put {
+                // The tag is a string.
+                rows.rows[0].values[1] = crate::test_util::ts_ms_value(0);
+            }
+            let (tx, rx) = oneshot::channel();
+            let tx = OptionOutputTx::from(tx);
+            ctx.push_mutation(OpType::Put as i32, Some(rows), None, tx, None, false);
+            waiters.push(rx);
+
+            let mut part = new_bulk_part();
+            if !refuse_put {
+                let mut fields = part.batch.schema().fields().to_vec();
+                fields.push(Arc::new(Field::new("tag_0", DataType::Int64, true)));
+                let tag = Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef;
+                let columns = vec![part.batch.column(0).clone(), tag];
+                part.batch =
+                    DfRecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+            } else {
+                part.fill_missing_columns(&ctx.version.metadata).unwrap();
+            }
+            let (tx, rx) = oneshot::channel();
+            assert!(ctx.push_bulk(OptionOutputTx::from(tx), part, None, false));
+            waiters.push(rx);
+            ctx.reserve_sequences();
+            ctxs.push(ctx);
+        }
+        let later = ctxs.pop().unwrap();
+        let mut ctx = ctxs.pop().unwrap();
+        ctx.absorb(later);
+        ctx.write_memtables().await;
+        drop(ctx);
+        let results = futures::future::join_all(waiters).await;
+        let results: Vec<_> = results.into_iter().map(|r| r.unwrap().ok()).collect();
+        assert_eq!(vec![None, Some(2), Some(1), None], results);
+        assert_eq!(6, vc.committed_sequence());
+    }
+
     #[tokio::test]
     async fn test_empty_context_does_not_publish_allocation_floor() {
         let builder = VersionControlBuilder::new();
@@ -1462,6 +1625,34 @@ mod tests {
             for waiter in waiters {
                 assert_eq!(1, waiter.await.unwrap().unwrap());
             }
+        }
+    }
+
+    /// A merge must not combine writes around a missing one of another absorbed context.
+    #[tokio::test]
+    async fn test_absorbed_last_non_null_writes_keep_sequence_order() {
+        for vias in [
+            [Via::Wal, Via::Wal, Via::Wal],
+            [Via::Wal, Via::Bulk, Via::Wal],
+            [Via::Bulk, Via::Wal, Via::Bulk],
+            [Via::Bulk, Via::Bulk, Via::Bulk],
+        ] {
+            let region = new_last_non_null_region();
+            let mut round: Option<RegionWriteCtx> = None;
+            // The last write leaves the field null.
+            for (via, value) in vias.into_iter().zip([Some(1.0), Some(2.0), None]) {
+                let mut ctx = new_write_ctx(&region);
+                let _waiter = push_value(&mut ctx, via, &[0], value);
+                ctx.reserve_sequences();
+                match &mut round {
+                    Some(round) => round.absorb(ctx),
+                    None => round = Some(ctx),
+                }
+            }
+            let mut round = round.unwrap();
+            round.write_memtables().await;
+            assert_eq!([Some(2.0)], merged_values(&round)[..], "{vias:?}");
+            assert_eq!(3, region.committed_sequence());
         }
     }
 
