@@ -4069,8 +4069,33 @@ async fn test_metadata_aggr_scans_sst_without_term_postings() {
         )
         .await;
     };
+    let udf = matches_term_udf();
+    let request = ScanRequest {
+        filters: vec![udf.call(vec![
+            datafusion::functions::string::lower().call(vec![col("field_0")]),
+            lit("error"),
+        ])],
+        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
+        ..Default::default()
+    };
+    let scan_region = |region: &crate::region::MitoRegionRef| {
+        crate::read::scan_region::ScanRegion::new(
+            region.version(),
+            region.access_layer.clone(),
+            request.clone(),
+            crate::cache::CacheStrategy::Disabled,
+        )
+        .with_experimental_metadata_aggr(true)
+    };
+
     put(0, 4).await;
     flush_region(&engine, region_id, None).await;
+    // Without postings to split the count, the scan stays unordered.
+    let region = engine.get_region(region_id).unwrap();
+    assert!(matches!(
+        scan_region(&region).scanner().await.unwrap(),
+        crate::read::scan_region::Scanner::Unordered(_)
+    ));
     engine
         .handle_request(
             region_id,
@@ -4099,15 +4124,6 @@ async fn test_metadata_aggr_scans_sst_without_term_postings() {
             .puffin_metadata_size(1 << 20)
             .build(),
     );
-    let udf = matches_term_udf();
-    let request = ScanRequest {
-        filters: vec![udf.call(vec![
-            datafusion::functions::string::lower().call(vec![col("field_0")]),
-            lit("error"),
-        ])],
-        metadata_aggr_hint: Some(MetadataAggrHint::row_count()),
-        ..Default::default()
-    };
     let scanner = crate::read::scan_region::ScanRegion::new(
         region.version(),
         region.access_layer.clone(),
@@ -4118,6 +4134,9 @@ async fn test_metadata_aggr_scans_sst_without_term_postings() {
     .region_scanner()
     .await
     .unwrap();
+    // A split keeps the unordered scan, which has no limit on the files a
+    // range reads at once.
+    assert_eq!(scanner.name(), "UnorderedScan");
     let (plan, count) = sql_aggregate_on(
         scanner,
         request,

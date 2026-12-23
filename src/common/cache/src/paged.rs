@@ -54,8 +54,8 @@ pub struct PageCacheObserver {
 /// Byte accounting for one successful fetch. Hits are initial lookups, not waiters.
 #[derive(Debug, Default)]
 pub struct PageFetchStats {
-    /// Bytes physically read by this request for missing pages.
-    pub loaded_bytes: u64,
+    /// Pages read by this request, not those it waited for.
+    pub loaded_ranges: Vec<Range<u64>>,
     pub cache_hit: usize,
     pub cache_miss: usize,
     /// Requested intersections already cached; overlapping requests count repeatedly.
@@ -67,6 +67,13 @@ pub struct PageFetchStats {
     pub aligned_bytes: u64,
     /// Union of original request byte ranges, excluding overlaps.
     pub unique_requested_bytes: u64,
+}
+
+impl PageFetchStats {
+    /// Bytes physically read by this request for missing pages.
+    pub fn loaded_bytes(&self) -> u64 {
+        self.loaded_ranges.iter().map(|r| r.end - r.start).sum()
+    }
 }
 
 /// Caches fixed-size byte pages of immutable content identified by `K`.
@@ -215,14 +222,15 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
                 {
                     return Err(invalid_request());
                 }
-                let bytes = buffers.iter().map(|buf| buf.len() as u64).sum();
-                Ok((missing.into_iter().zip(buffers).collect(), bytes))
+                Ok((missing.into_iter().zip(buffers).collect(), spans))
             },
         )
         .await
     }
 
-    async fn fetch_inner<F: Future<Output = Result<(Vec<(u64, Bytes)>, u64), Arc<io::Error>>>>(
+    async fn fetch_inner<
+        F: Future<Output = Result<(Vec<(u64, Bytes)>, Vec<Range<u64>>), Arc<io::Error>>>,
+    >(
         &self,
         file: &K,
         file_size: u64,
@@ -275,9 +283,9 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
             misses: stats.cache_miss,
         });
         if !missing.is_empty() {
-            let (loaded, bytes) = load(layout, missing).await?;
+            let (loaded, ranges) = load(layout, missing).await?;
             pages.extend(loaded);
-            stats.loaded_bytes = bytes;
+            stats.loaded_ranges = ranges;
         }
         let mut output = Vec::with_capacity(ranges.len());
         for range in ranges {
@@ -326,9 +334,9 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
         file_size: u64,
         missing: Vec<u64>,
         reader: &R,
-    ) -> Result<(Vec<(u64, Bytes)>, u64), Arc<io::Error>> {
+    ) -> Result<(Vec<(u64, Bytes)>, Vec<Range<u64>>), Arc<io::Error>> {
         let mut pages = Vec::with_capacity(missing.len());
-        let mut loaded_bytes = 0;
+        let mut loaded = Vec::new();
         let loads = |requests: batch::BatchSender<_, _>| {
             missing.into_iter().map(move |id| {
                 self.load_page((file.clone(), id), layout, file_size, requests.clone())
@@ -337,7 +345,7 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
         batch::load(
             loads,
             |ranges, replies| {
-                loaded_bytes += ranges.iter().map(|r| r.end - r.start).sum::<u64>();
+                loaded.extend_from_slice(&ranges);
                 async move {
                     let result = reader.read_vec(&ranges).await.and_then(|bytes| {
                         if bytes.len() == ranges.len() {
@@ -367,7 +375,7 @@ impl<K: Hash + Eq + Clone + Send + Sync + 'static> PagedCache<K> {
             |page| pages.push(page),
         )
         .await?;
-        Ok((pages, loaded_bytes))
+        Ok((pages, loaded))
     }
 
     async fn load_page(

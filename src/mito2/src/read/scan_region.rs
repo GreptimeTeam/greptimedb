@@ -504,17 +504,22 @@ impl ScanRegion {
         // We use unordered scan when:
         // 1. The region is in append mode.
         // 2. There is no series row selector.
-        // 3. The request is not a row count that term postings can answer:
-        //    only seq scan merges such a partial count with scanned rows.
-        // 4. The required distribution is None or TimeSeriesDistribution::TimeWindowed.
+        // 3. The required distribution is None or TimeSeriesDistribution::TimeWindowed.
         //
         // We still use seq scan in compaction.
         self.version.options.append_mode
             && self.request.series_row_selector.is_none()
-            && !(self.experimental_metadata_aggr
-                && aggr::counts_term_rows(&self.version.metadata, &self.request))
             && (self.request.distribution.is_none()
                 || self.request.distribution == Some(TimeSeriesDistribution::TimeWindowed))
+    }
+
+    /// Returns true if the request is a row count that the term postings of
+    /// an append-mode region's files may answer.
+    fn may_split_term_count(&self) -> bool {
+        self.use_unordered_scan()
+            && self.experimental_metadata_aggr
+            && !self.ignore_fulltext_index
+            && aggr::counts_term_rows(&self.version.metadata, &self.request)
     }
 
     /// Returns true if the region can use series scan for current request.
@@ -583,9 +588,11 @@ impl ScanRegion {
                 .fail();
             }
         }
-        // Only SeqScan consumes a split. Other scanners can still use a
-        // full count when every source is covered.
-        let allow_partial = !self.use_unordered_scan() && !self.use_series_scan();
+        // Only SeqScan, and UnorderedScan for term counts, consume a split.
+        // Other scanners can still use a full count when every source is
+        // covered.
+        let allow_partial =
+            (!self.use_unordered_scan() || self.may_split_term_count()) && !self.use_series_scan();
         let metadata = &self.version.metadata;
         let sst_min_sequence = self.request.sst_min_sequence.and_then(NonZeroU64::new);
         let time_range = self.build_time_range_predicate();
@@ -2155,7 +2162,8 @@ impl ScanInput {
             .with_append_mode(self.append_mode)
             .with_total_rows(rows.unwrap_or(usize::MAX))
             .with_total_rows_is_exact(exact)
-            .with_metadata_aggr_stats(self.metadata_aggr_stats.clone());
+            .with_metadata_aggr_stats(self.metadata_aggr_stats.clone())
+            .with_num_sst_files(self.num_files());
         if let Some(counters) = self.query_stat_counters.clone() {
             properties.set_query_stat_counters(counters);
         }
@@ -2491,6 +2499,22 @@ pub struct StreamContext {
     pub(crate) query_start: Instant,
 }
 
+/// Properties of the residual scanner of a statistics split: its rows are no
+/// longer the whole result, and it keeps the region identity of `parent`.
+pub(crate) fn residual_properties(
+    residual: ScannerProperties,
+    parent: &ScannerProperties,
+) -> ScannerProperties {
+    let mut properties = residual
+        .with_total_rows_is_exact(false)
+        .with_metadata_aggr_stats(None);
+    properties.set_logical_region(parent.is_logical_region());
+    if let Some(region_id) = parent.query_load_region_id() {
+        properties.set_query_load_region_id(region_id);
+    }
+    properties
+}
+
 impl StreamContext {
     /// See [RegionScanner::time_range_fingerprints].
     ///
@@ -2650,6 +2674,30 @@ impl StreamContext {
             .enumerate()
             .map(|(idx, range_meta)| range_meta.new_partition_range(idx))
             .collect()
+    }
+
+    /// Returns a context that reads the memtables and only the files at
+    /// `remaining_file_indices`, keeping the current grouping of their ranges.
+    pub(crate) fn residual(&self, remaining_file_indices: &[usize]) -> Option<Self> {
+        let input = &self.input;
+        let num_memtables = input.num_memtables();
+        let mut mapping: Vec<_> = (0..num_memtables).map(Some).collect();
+        mapping.resize(num_memtables + input.num_files(), None);
+        let files = remaining_file_indices
+            .iter()
+            .enumerate()
+            .map(|(new, &old)| {
+                mapping[num_memtables + old] = Some(num_memtables + new);
+                input.files[old].clone()
+            })
+            .collect();
+        let residual = input.with_sources(files, input.memtables.clone())?;
+        let ranges = self
+            .ranges
+            .iter()
+            .filter_map(|range| range.remap_sources(&mapping, &residual))
+            .collect();
+        Some(Self::with_ranges(residual, ranges, self.query_start))
     }
 
     /// Formats a region scanner for an EXPLAIN plan.
@@ -2881,11 +2929,16 @@ impl StreamContext {
 
         impl fmt::Debug for InputWrapper<'_> {
             fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                if !self.input.files.is_empty() {
-                    write!(f, ", \"files\": ")?;
-                    f.debug_list()
-                        .entries(self.input.files.iter().map(|file| FileWrapper { file }))
-                        .finish()?;
+                for (name, files) in [
+                    ("files", &self.input.files),
+                    ("series_files", &self.input.narthex_series_indexes),
+                ] {
+                    if !files.is_empty() {
+                        write!(f, ", \"{name}\": ")?;
+                        f.debug_list()
+                            .entries(files.iter().map(|file| FileWrapper { file }))
+                            .finish()?;
+                    }
                 }
                 write!(f, ", \"flat_format\": {}", self.input.explain_flat_format)?;
                 #[cfg(feature = "enterprise")]
