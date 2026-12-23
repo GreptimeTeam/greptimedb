@@ -25,7 +25,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Debug};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -227,7 +227,7 @@ impl LocalFileCache {
                     return Ok(None);
                 }
                 let state = Arc::new(ReaderState {
-                    file: Mutex::new(file),
+                    file,
                     size: len,
                     _pin: handle_pin,
                     _cache: inner,
@@ -658,7 +658,7 @@ impl LocalFileWriter {
 
 /// One open generation, shared with the blocking tasks that read it.
 struct ReaderState {
-    file: Mutex<File>,
+    file: File,
     size: u64,
     /// Keeps the generation charged, and its directory locked, while the handle is open.
     _pin: LeasePin,
@@ -666,12 +666,46 @@ struct ReaderState {
 }
 
 impl ReaderState {
+    /// Reads `len` bytes at `start` without moving the file position.
+    ///
+    /// Positional reads keep concurrent tasks independent: none of them waits on a lock that
+    /// another, possibly cancelled, task still holds, so retries cannot pile up readers on the
+    /// blocking pool.
     fn read(&self, start: u64, len: usize) -> Result<Bytes, LocalFileError> {
-        let mut file = lock(&self.file);
-        file.seek(SeekFrom::Start(start)).context(IoSnafu)?;
         let mut buffer = vec![0; len];
-        file.read_exact(&mut buffer).context(IoSnafu)?;
+        let mut filled = 0;
+        while filled < len {
+            let offset = start + filled as u64;
+            match read_at(&self.file, &mut buffer[filled..], offset) {
+                Ok(0) => {
+                    return Err(io_error(io::Error::from(io::ErrorKind::UnexpectedEof)));
+                }
+                Ok(read) => filled += read,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(io_error(error)),
+            }
+        }
         Ok(Bytes::from(buffer))
+    }
+}
+
+/// Reads at an absolute offset, leaving the shared file position untouched.
+#[cfg(unix)]
+fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+    std::os::unix::fs::FileExt::read_at(file, buffer, offset)
+}
+
+/// Reads at an absolute offset, leaving the shared file position untouched.
+#[cfg(windows)]
+fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_read(file, buffer, offset)
+}
+
+/// Reports an I/O failure detected here.
+fn io_error(source: io::Error) -> LocalFileError {
+    LocalFileError::Io {
+        error: source,
+        location: Location::new(file!(), line!(), column!()),
     }
 }
 
@@ -1680,6 +1714,52 @@ mod tests {
             .flat_map(|(_, data)| data.to_vec())
             .collect();
         assert_eq!(joined, source);
+    }
+
+    #[tokio::test]
+    async fn concurrent_reads_share_one_descriptor() {
+        let dir = create_temp_dir("local-file-cache-concurrent-read");
+        let cache = open_cache(dir.path(), 4 * 1024 * 1024).await;
+        let object = key(1, 24);
+        let source: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+        write_file(&cache, object, &source).await.unwrap();
+        let reader = cache.open(object).await.unwrap().unwrap();
+
+        // Positional reads let two tasks read the same descriptor at once.
+        let state = reader.state.clone();
+        let (left, right) = (state.clone(), state.clone());
+        let (first, second) = tokio::join!(
+            common_runtime::global_runtime().spawn_blocking(move || left.read(0, 4096)),
+            common_runtime::global_runtime().spawn_blocking(move || right.read(4096, 4096)),
+        );
+
+        assert_eq!(first.unwrap().unwrap().as_ref(), &source[..4096]);
+        assert_eq!(second.unwrap().unwrap().as_ref(), &source[4096..]);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_read_leaves_the_reader_usable() {
+        let dir = create_temp_dir("local-file-cache-cancelled-read");
+        let cache = open_cache(dir.path(), 4 * 1024 * 1024).await;
+        let object = key(1, 25);
+        let source: Vec<u8> = (0..(READ_CHUNK_BYTES + 32))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        write_file(&cache, object, &source).await.unwrap();
+        let mut reader = cache.open(object).await.unwrap().unwrap();
+
+        // A read that the caller stops waiting for holds no lock a retry must queue behind.
+        for _ in 0..16 {
+            let _ = timeout(Duration::ZERO, reader.read_range(0..4)).await;
+        }
+        assert_eq!(
+            reader
+                .read_range(0..source.len() as u64)
+                .await
+                .unwrap()
+                .as_ref(),
+            &source[..]
+        );
     }
 
     #[tokio::test]
