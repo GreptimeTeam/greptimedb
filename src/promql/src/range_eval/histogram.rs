@@ -212,11 +212,12 @@ pub(super) fn evaluate(
         }
         Rate | Increase if floats.is_none() && histograms.len() == 1 => {
             let (first_ts, first) = &histograms[0];
-            let range_start = eval_ts - range_ms;
+            let range_start = i128::from(eval_ts) - i128::from(range_ms);
             if first.start_timestamp.is_some_and(|start| {
                 start != 0
                     && start.checked_add(offset_ms).is_some_and(|shifted_start| {
-                        range_start < shifted_start && shifted_start < *first_ts
+                        let shifted_start = i128::from(shifted_start);
+                        range_start < shifted_start && shifted_start < i128::from(*first_ts)
                     })
             }) {
                 record_histogram_flavor_warning(collector, function, histograms);
@@ -237,13 +238,15 @@ pub(super) fn evaluate(
             let is_counter = function != Delta;
             record_histogram_flavor_warning(collector, function, histograms);
             record_histogram_pair_annotations(collector, function, histograms);
-            let range_start = eval_ts - range_ms;
+            let range_start = i128::from(eval_ts) - i128::from(range_ms);
             let synthetic_zero = is_counter
                 .then_some(first.start_timestamp)
                 .flatten()
                 .and_then(|start| start.checked_add(offset_ms).map(|shifted| (start, shifted)))
                 .filter(|(start, shifted)| {
-                    *start != 0 && range_start < *shifted && *shifted < *first_ts
+                    *start != 0
+                        && range_start < i128::from(*shifted)
+                        && i128::from(*shifted) < i128::from(*first_ts)
                 })
                 .map(|(_, shifted)| shifted);
             let Some(mut result) = histogram_rate(histograms, is_counter, offset_ms)? else {
