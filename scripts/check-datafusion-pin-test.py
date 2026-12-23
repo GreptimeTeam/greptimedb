@@ -32,297 +32,150 @@ REV = "cc5534492d5408831395609cdafb6520c7d514b7"
 OTHER_REV = "1a30dcbfc215923ed8de0e80d8d9dbe1fc7917b6"
 FORK = "https://github.com/GreptimeTeam/datafusion"
 FORK_GIT = f"{FORK}.git"
+PATCH = "[patch.crates-io]\ndatafusion = "
+TOPIC_PIN = f'{{ git = "{FORK_GIT}", branch = "topic" }}'
 
 
-def write_manifest(root: Path, source: str) -> Path:
-    path = root / "Cargo.toml"
-    path.write_text(textwrap.dedent(source).lstrip(), encoding="utf-8")
-    return path
+def run_cli(source, fetch="ahead", env=None):
+    with tempfile.TemporaryDirectory() as temp_dir:
+        path = Path(temp_dir) / "Cargo.toml"
+        path.write_text(textwrap.dedent(source).lstrip(), encoding="utf-8")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        environ = {"DATAFUSION_ALLOWED_BRANCHES": "", "DATAFUSION_REPO": "", "GITHUB_TOKEN": ""}
+        environ.update(env or {})
+        with mock.patch.dict(os.environ, environ):
+            if callable(fetch):
+                patcher = mock.patch.object(checker, "fetch_compare_status", side_effect=fetch)
+            else:
+                patcher = mock.patch.object(checker, "fetch_compare_status", return_value=fetch)
+            with patcher as mocked, mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
+                code = checker.main([str(path)])
+        return code, stdout.getvalue(), stderr.getvalue(), mocked
 
 
-def clean_env():
-    return mock.patch.dict(
-        os.environ,
-        {
-            "DATAFUSION_ALLOWED_BRANCHES": "",
-            "DATAFUSION_REPO": "",
-            "GITHUB_TOKEN": "",
-        },
-    )
+PIN_ERROR_CASES = [
+    ("missing-rev", PATCH + f'{{ git = "{FORK_GIT}" }}', "patch.crates-io.datafusion: missing `rev`"),
+    ("short-rev", PATCH + f'{{ git = "{FORK_GIT}", rev = "{REV[:12]}" }}', "patch.crates-io.datafusion: `rev` must be a full 40-character commit hash"),
+    ("branch-only", PATCH + TOPIC_PIN, "patch.crates-io.datafusion: `branch` pins are not allowed"),
+    ("branch-https-port", PATCH + '{ git = "https://github.com:443/GreptimeTeam/datafusion.git", branch = "topic" }', "patch.crates-io.datafusion: `branch` pins are not allowed"),
+    ("branch-ssh", PATCH + '{ git = "ssh://git@github.com/GreptimeTeam/datafusion.git", branch = "topic" }', "patch.crates-io.datafusion: `branch` pins are not allowed"),
+    ("branch-dot-segment", PATCH + '{ git = "https://github.com/GreptimeTeam/./datafusion.git", branch = "topic" }', "patch.crates-io.datafusion: `branch` pins are not allowed"),
+    ("branch-trailing-space", PATCH + '{ git = "https://github.com/GreptimeTeam/datafusion.git ", branch = "topic" }', "patch.crates-io.datafusion: `branch` pins are not allowed"),
+    ("tag", PATCH + f'{{ git = "{FORK_GIT}", rev = "{REV}", tag = "v1" }}', "patch.crates-io.datafusion: `tag` pins are not allowed"),
+    ("mixed-revisions", PATCH + f'{{ git = "{FORK_GIT}", rev = "{REV}" }}\ndatafusion-common = {{ git = "{FORK}", rev = "{OTHER_REV}" }}', "2 different revisions are pinned"),
+]
+for table in ("dependencies", "dev-dependencies", "build-dependencies", "dev_dependencies", "build_dependencies"):
+    PIN_ERROR_CASES.append((f"table-{table}", f"[{table}]\ndatafusion = {TOPIC_PIN}", f"{table}.datafusion: `branch` pins are not allowed"))
+PIN_ERROR_CASES += [
+    ("workspace-dependencies", f"[workspace.dependencies]\ndatafusion = {TOPIC_PIN}", "workspace.dependencies.datafusion: `branch` pins are not allowed"),
+    ("target-dependencies", f"[target.'cfg(unix)'.dependencies]\ndatafusion = {TOPIC_PIN}", "target.cfg(unix).dependencies.datafusion: `branch` pins are not allowed"),
+    ("patch-table", f'[patch.crates-io.datafusion]\ngit = "{FORK_GIT}"\nbranch = "topic"', "patch.crates-io.datafusion: `branch` pins are not allowed"),
+    ("replace-table", f'[replace]\n"datafusion:55.1.0" = {TOPIC_PIN}', "replace.datafusion:55.1.0: `branch` pins are not allowed"),
+]
+
+VALID_CASES = [
+    ("inline-patch", PATCH + f'{{ git = "{FORK_GIT}", rev = "{REV}" }}', "PASS", True),
+    ("multiline-patch", f'[patch.crates-io.datafusion]\ngit = "{FORK}"\nrev = "{REV}"', "PASS", True),
+    ("metadata-ignored", f'[workspace.metadata.example]\ndatafusion = {{ git = "{FORK_GIT}" }}', "nothing to check", False),
+    ("metadata-with-pin", PATCH + f'{{ git = "{FORK}", rev = "{REV}" }}\n[workspace.metadata.example]\ndatafusion = {TOPIC_PIN}', "PASS", True),
+    ("no-fork", f'[patch.crates-io]\nsubstrait = {{ git = "https://github.com/GreptimeTeam/substrait-rs.git", rev = "{OTHER_REV}" }}', "nothing to check", False),
+]
 
 
-class ExtractAndValidateTest(unittest.TestCase):
-    def test_extracts_inline_table_with_and_without_dot_git(self):
-        manifest = checker.tomllib.loads(
-            textwrap.dedent(
-                f"""
-                [patch.crates-io]
-                datafusion = {{ git = "{FORK_GIT}", rev = "{REV}" }}
-                datafusion-common = {{ git = "{FORK}", rev = "{REV}" }}
-                """
-            ).lstrip()
-        )
+class PinTest(unittest.TestCase):
+    def test_invalid_pins_fail_with_diagnostics_and_no_network(self):
+        for label, source, expected in PIN_ERROR_CASES:
+            with self.subTest(label=label):
+                code, _, err, fetch = run_cli(source)
+                self.assertEqual(code, 1)
+                self.assertIn(expected, err)
+                fetch.assert_not_called()
 
-        pins = checker.extract_fork_pins(manifest, "GreptimeTeam/datafusion")
-
-        self.assertEqual(len(pins), 2)
-        self.assertEqual({pin.git for pin in pins}, {FORK, FORK_GIT})
-        self.assertEqual(checker.validate_pins(pins), REV)
-
-    def test_multiline_table_is_parsed(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            path = write_manifest(
-                Path(temp_dir),
-                f"""
-                [patch.crates-io.datafusion]
-                git = "{FORK_GIT}"
-                rev = "{REV}"
-                """,
-            )
-            with clean_env():
-                with mock.patch.object(
-                    checker, "fetch_compare_status", return_value="ahead"
-                ):
-                    with mock.patch("sys.stdout", io.StringIO()):
-                        self.assertEqual(checker.main([str(path)]), 0)
-
-    def test_no_fork_manifest_skips_without_network(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            path = write_manifest(
-                Path(temp_dir),
-                f"""
-                [patch.crates-io]
-                datafusion = {{ git = "https://github.com/apache/datafusion.git", rev = "{REV}" }}
-                substrait = {{ git = "https://github.com/GreptimeTeam/substrait-rs.git", rev = "{OTHER_REV}" }}
-                """,
-            )
-            stdout = io.StringIO()
-            with clean_env():
-                with mock.patch.object(checker, "fetch_compare_status") as fetch:
-                    with mock.patch("sys.stdout", stdout):
-                        code = checker.main([str(path)])
-            self.assertEqual(code, 0)
-            fetch.assert_not_called()
-            self.assertIn("nothing to check", stdout.getvalue())
-
-
-class InvalidPinTest(unittest.TestCase):
-    def assert_main_fails(self, source):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            path = write_manifest(Path(temp_dir), source)
-            stderr = io.StringIO()
-            with clean_env():
-                with mock.patch.object(checker, "fetch_compare_status") as fetch:
-                    with mock.patch("sys.stdout", io.StringIO()):
-                        with mock.patch("sys.stderr", stderr):
-                            code = checker.main([str(path)])
-            fetch.assert_not_called()
-            self.assertEqual(code, 1)
-            return stderr.getvalue()
-
-    def test_missing_rev_fails(self):
-        message = self.assert_main_fails(
-            f"""
-            [patch.crates-io]
-            datafusion = {{ git = "{FORK_GIT}" }}
-            """
-        )
-        self.assertIn("missing `rev`", message)
-
-    def test_short_rev_fails(self):
-        message = self.assert_main_fails(
-            f"""
-            [patch.crates-io]
-            datafusion = {{ git = "{FORK_GIT}", rev = "{REV[:12]}" }}
-            """
-        )
-        self.assertIn("40-character", message)
-
-    def test_branch_only_pin_fails(self):
-        message = self.assert_main_fails(
-            f"""
-            [patch.crates-io]
-            datafusion = {{ git = "{FORK_GIT}", branch = "some-branch" }}
-            """
-        )
-        self.assertIn("`branch` pins are not allowed", message)
-
-    def test_tag_pin_fails(self):
-        message = self.assert_main_fails(
-            f"""
-            [patch.crates-io]
-            datafusion = {{ git = "{FORK_GIT}", rev = "{REV}", tag = "v55.1.0" }}
-            """
-        )
-        self.assertIn("`tag` pins are not allowed", message)
-
-    def test_mixed_revisions_fail(self):
-        message = self.assert_main_fails(
-            f"""
-            [patch.crates-io]
-            datafusion = {{ git = "{FORK_GIT}", rev = "{REV}" }}
-            datafusion-common = {{ git = "{FORK}", rev = "{OTHER_REV}" }}
-            """
-        )
-        self.assertIn("different revisions", message)
-        self.assertIn(REV, message)
-        self.assertIn(OTHER_REV, message)
+    def test_valid_and_skipped_manifests(self):
+        for label, source, output, fetched in VALID_CASES:
+            with self.subTest(label=label):
+                code, out, err, fetch = run_cli(source)
+                self.assertEqual(code, 0)
+                self.assertIn(output, out + err)
+                if fetched:
+                    fetch.assert_called_once_with("GreptimeTeam/datafusion", REV, checker.DEFAULT_ALLOWED_BRANCHES)
+                else:
+                    fetch.assert_not_called()
 
 
 class StatusTest(unittest.TestCase):
-    def test_accepts_ahead_and_identical(self):
-        for status in ("ahead", "identical"):
-            reports = []
-            matched = checker.find_matching_branch(
-                REV,
-                "GreptimeTeam/datafusion",
-                ("allowed",),
-                lambda repo, rev, branch, status=status: status,
-                report=reports.append,
-            )
-            self.assertEqual(matched, "allowed")
-            self.assertIn(f"PASS: {REV} is on allowed", reports)
+    MANIFEST = PATCH + f'{{ git = "{FORK_GIT}", rev = "{REV}" }}'
 
-    def test_rejects_behind_diverged_and_unknown_statuses(self):
-        for status in ("behind", "diverged", "unexpected", "error:request-failed"):
-            matched = checker.find_matching_branch(
-                REV,
-                "GreptimeTeam/datafusion",
-                ("allowed",),
-                lambda repo, rev, branch, status=status: status,
-                report=lambda line: None,
-            )
-            self.assertIsNone(matched)
-
-    def test_fetch_error_fails_closed(self):
-        def failing_fetch(repo, rev, branch):
+    def test_statuses(self):
+        def fail(repo, rev, branch):
             raise checker.CompareError("boom")
 
-        reports = []
-        matched = checker.find_matching_branch(
-            REV,
-            "GreptimeTeam/datafusion",
-            ("allowed",),
-            failing_fetch,
-            report=reports.append,
-        )
-        self.assertIsNone(matched)
-        self.assertTrue(any("error:boom" in line for line in reports))
+        cases = [
+            ("ahead", "ahead", 0, "PASS"),
+            ("identical", "identical", 0, "PASS"),
+            ("behind", "behind", 1, "does not contain"),
+            ("diverged", "diverged", 1, "have diverged"),
+            ("unknown", "mystery", 1, "mystery"),
+            ("error", fail, 1, "error:boom"),
+        ]
+        for label, fetch, expected, message in cases:
+            with self.subTest(label=label):
+                code, out, err, _ = run_cli(self.MANIFEST, fetch=fetch)
+                self.assertEqual(code, expected)
+                self.assertIn(message, out + err)
+                if expected:
+                    self.assertIn("not on any of", err)
 
-    def test_falls_through_to_later_allowed_branch(self):
-        statuses = iter(["diverged", "ahead"])
-        matched = checker.find_matching_branch(
-            REV,
-            "GreptimeTeam/datafusion",
-            ("first", "second"),
-            lambda repo, rev, branch: next(statuses),
-            report=lambda line: None,
-        )
-        self.assertEqual(matched, "second")
+    def test_retries_later_allowed_branch(self):
+        calls = []
 
-    def test_compare_path_keeps_pin_before_branch(self):
-        self.assertEqual(
-            checker.compare_api_path("GreptimeTeam/datafusion", REV, "allowed-branch"),
-            f"repos/GreptimeTeam/datafusion/compare/{REV}...allowed-branch",
-        )
+        def fetch(repo, rev, branch):
+            calls.append(branch)
+            return "diverged" if branch == "first" else "ahead"
+
+        code, out, _, _ = run_cli(self.MANIFEST, fetch=fetch, env={"DATAFUSION_ALLOWED_BRANCHES": "first, second"})
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, ["first", "second"])
+        self.assertIn("PASS", out)
 
 
-class FetchTest(unittest.TestCase):
-    def test_token_fetch_uses_compare_api_url(self):
+class TransportTest(unittest.TestCase):
+    def test_token_fetch_uses_compare_api(self):
         response = io.BytesIO(json.dumps({"status": "ahead"}).encode())
-        with mock.patch.object(
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "secret"}), mock.patch.object(
             checker.urllib.request, "urlopen", return_value=response
-        ) as urlopen:
-            status = checker.fetch_with_token(
-                "GreptimeTeam/datafusion", REV, "allowed", "secret"
-            )
+        ) as urlopen, mock.patch.object(checker.shutil, "which", return_value=None):
+            status = checker.fetch_compare_status("GreptimeTeam/datafusion", REV, "allowed")
         self.assertEqual(status, "ahead")
         request = urlopen.call_args.args[0]
         self.assertEqual(
             request.full_url,
-            f"https://api.github.com/repos/GreptimeTeam/datafusion/compare/"
-            f"{REV}...allowed",
+            f"https://api.github.com/repos/GreptimeTeam/datafusion/compare/{REV}...allowed",
         )
         self.assertEqual(request.get_header("Authorization"), "Bearer secret")
 
-    def test_local_fetch_uses_gh_when_token_is_absent(self):
-        completed = mock.Mock(
-            returncode=0, stdout=json.dumps({"status": "identical"}), stderr=""
-        )
-        with clean_env():
-            with mock.patch.object(checker.shutil, "which", return_value="/usr/bin/gh"):
-                with mock.patch.object(
-                    checker.subprocess, "run", return_value=completed
-                ) as run:
-                    status = checker.fetch_compare_status(
-                        "GreptimeTeam/datafusion", REV, "allowed"
-                    )
+    def test_gh_fetch_without_token(self):
+        completed = mock.Mock(returncode=0, stdout=json.dumps({"status": "identical"}), stderr="")
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": ""}), mock.patch.object(
+            checker.shutil, "which", return_value="/usr/bin/gh"
+        ), mock.patch.object(checker.subprocess, "run", return_value=completed) as run:
+            status = checker.fetch_compare_status("GreptimeTeam/datafusion", REV, "allowed")
         self.assertEqual(status, "identical")
         self.assertEqual(
             run.call_args.args[0],
-            [
-                "/usr/bin/gh",
-                "api",
-                f"repos/GreptimeTeam/datafusion/compare/{REV}...allowed",
-            ],
+            ["/usr/bin/gh", "api", f"repos/GreptimeTeam/datafusion/compare/{REV}...allowed"],
         )
 
-    def test_missing_token_and_gh_fails_closed(self):
-        with clean_env():
-            with mock.patch.object(checker.shutil, "which", return_value=None):
-                with self.assertRaises(checker.CompareError):
-                    checker.fetch_compare_status(
-                        "GreptimeTeam/datafusion", REV, "allowed"
-                    )
-
-    def test_compare_response_without_status_fails_closed(self):
-        for body in ('{"message": "Not Found"}', "not json", "{}"):
+    def test_missing_transport_and_bad_response_fail_closed(self):
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": ""}), mock.patch.object(
+            checker.shutil, "which", return_value=None
+        ):
             with self.assertRaises(checker.CompareError):
-                checker.parse_compare_status(body)
-
-
-class MainTest(unittest.TestCase):
-    def test_passes_when_default_branch_contains_pin(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            path = write_manifest(
-                Path(temp_dir),
-                f"""
-                [patch.crates-io]
-                datafusion = {{ git = "{FORK_GIT}", rev = "{REV}" }}
-                """,
-            )
-            stdout = io.StringIO()
-            with clean_env():
-                with mock.patch.object(
-                    checker, "fetch_compare_status", return_value="ahead"
-                ) as fetch:
-                    with mock.patch("sys.stdout", stdout):
-                        code = checker.main([str(path)])
-            self.assertEqual(code, 0)
-            fetch.assert_called_once_with(
-                "GreptimeTeam/datafusion", REV, checker.DEFAULT_ALLOWED_BRANCHES
-            )
-            self.assertIn("PASS", stdout.getvalue())
-
-    def test_fails_closed_when_branch_diverged(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            path = write_manifest(
-                Path(temp_dir),
-                f"""
-                [patch.crates-io]
-                datafusion = {{ git = "{FORK_GIT}", rev = "{REV}" }}
-                """,
-            )
-            stderr = io.StringIO()
-            with clean_env():
-                with mock.patch.object(
-                    checker, "fetch_compare_status", return_value="diverged"
-                ):
-                    with mock.patch("sys.stdout", io.StringIO()):
-                        with mock.patch("sys.stderr", stderr):
-                            code = checker.main([str(path)])
-            self.assertEqual(code, 1)
-            self.assertIn("not on any of", stderr.getvalue())
+                checker.fetch_compare_status("GreptimeTeam/datafusion", REV, "allowed")
+        for body in ('{"message": "Not Found"}', "not json", "{}"):
+            with self.subTest(body=body):
+                with self.assertRaises(checker.CompareError):
+                    checker.parse_compare_status(body)
 
 
 if __name__ == "__main__":

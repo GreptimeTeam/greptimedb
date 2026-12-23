@@ -14,8 +14,8 @@
 
 """Verify DataFusion fork pins point at a full commit on an allowed branch.
 
-Usage:
-    python3 scripts/check-datafusion-pin.py [Cargo.toml]
+Usage: python3 scripts/check-datafusion-pin.py [Cargo.toml]
+Requires Python 3.11+ (tomllib).
 
 Environment:
     DATAFUSION_ALLOWED_BRANCHES  comma/space separated allowed branch names
@@ -26,6 +26,7 @@ Environment:
 
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -34,12 +35,15 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import NamedTuple
 
 DEFAULT_REPO = "GreptimeTeam/datafusion"
 DEFAULT_ALLOWED_BRANCHES = "greptimedb-55.1-thin-fork"
 FULL_REV = re.compile(r"[0-9a-fA-F]{40}")
 PASS_STATUSES = frozenset({"ahead", "identical"})
+DEPENDENCY_SECTIONS = (
+    "dependencies", "dev-dependencies", "build-dependencies",
+    "dev_dependencies", "build_dependencies",
+)
 
 
 class PinError(ValueError):
@@ -50,70 +54,77 @@ class CompareError(RuntimeError):
     pass
 
 
-class ForkPin(NamedTuple):
-    location: str
-    git: str
-    rev: object = None
-    branch: object = None
-    tag: object = None
+def is_fork_url(url, repo):
+    try:
+        parsed = urllib.parse.urlsplit(url.strip())
+    except ValueError:
+        return False
+    hostname = (parsed.hostname or "").lower()
+    path = posixpath.normpath(urllib.parse.unquote(parsed.path)).lower()
+    if path.endswith(".git"):
+        path = path[: -len(".git")]
+    return hostname == "github.com" and path == f"/{repo}".lower()
 
 
-def normalize_git_url(url):
-    normalized = url.strip().rstrip("/")
-    if normalized.endswith(".git"):
-        normalized = normalized[: -len(".git")]
-    return normalized.lower()
+def dependency_tables(manifest):
+    for section in DEPENDENCY_SECTIONS:
+        entries = manifest.get(section)
+        if isinstance(entries, dict):
+            yield section, entries
+
+    workspace = manifest.get("workspace")
+    if isinstance(workspace, dict):
+        entries = workspace.get("dependencies")
+        if isinstance(entries, dict):
+            yield "workspace.dependencies", entries
+
+    targets = manifest.get("target")
+    if isinstance(targets, dict):
+        for target_name, target_table in targets.items():
+            if not isinstance(target_table, dict):
+                continue
+            for section in DEPENDENCY_SECTIONS:
+                entries = target_table.get(section)
+                if isinstance(entries, dict):
+                    yield f"target.{target_name}.{section}", entries
+
+    patches = manifest.get("patch")
+    if isinstance(patches, dict):
+        for source, entries in patches.items():
+            if isinstance(entries, dict):
+                yield f"patch.{source}", entries
+
+    replace = manifest.get("replace")
+    if isinstance(replace, dict):
+        yield "replace", replace
 
 
-def iter_tables(value, path=()):
-    if isinstance(value, dict):
-        yield path, value
-        for key, child in value.items():
-            yield from iter_tables(child, path + (str(key),))
-    elif isinstance(value, list):
-        for index, child in enumerate(value):
-            yield from iter_tables(child, path + (str(index),))
-
-
-def extract_fork_pins(manifest, repo):
-    expected = normalize_git_url(f"https://github.com/{repo}")
-    pins = []
-    for path, table in iter_tables(manifest):
-        git = table.get("git")
-        if isinstance(git, str) and normalize_git_url(git) == expected:
-            pins.append(
-                ForkPin(
-                    location=".".join(path) or "<root>",
-                    git=git,
-                    rev=table.get("rev"),
-                    branch=table.get("branch"),
-                    tag=table.get("tag"),
-                )
-            )
-    return pins
-
-
-def validate_pins(pins):
+def check_fork_pins(manifest, repo):
     errors = []
     revisions = set()
-    for pin in pins:
-        if pin.branch is not None:
-            errors.append(
-                f"{pin.location}: `branch` pins are not allowed; pin a full commit `rev`"
-            )
-        if pin.tag is not None:
-            errors.append(
-                f"{pin.location}: `tag` pins are not allowed; pin a full commit `rev`"
-            )
-        if pin.rev is None:
-            errors.append(f"{pin.location}: missing `rev`")
-        elif not isinstance(pin.rev, str) or not FULL_REV.fullmatch(pin.rev):
-            errors.append(
-                f"{pin.location}: `rev` must be a full 40-character commit hash, "
-                f"got {pin.rev!r}"
-            )
-        else:
-            revisions.add(pin.rev.lower())
+    found = False
+    for table, entries in dependency_tables(manifest):
+        for name, spec in entries.items():
+            if not isinstance(spec, dict):
+                continue
+            git = spec.get("git")
+            if not isinstance(git, str) or not is_fork_url(git, repo):
+                continue
+            found = True
+            location = f"{table}.{name}"
+            if spec.get("branch") is not None:
+                errors.append(f"{location}: `branch` pins are not allowed; pin a full commit `rev`")
+            if spec.get("tag") is not None:
+                errors.append(f"{location}: `tag` pins are not allowed; pin a full commit `rev`")
+            rev = spec.get("rev")
+            if rev is None:
+                errors.append(f"{location}: missing `rev`")
+            elif not isinstance(rev, str) or not FULL_REV.fullmatch(rev):
+                errors.append(f"{location}: `rev` must be a full 40-character commit hash, got {rev!r}")
+            else:
+                revisions.add(rev.lower())
+    if not found:
+        return None
     if errors:
         raise PinError("\n".join(errors))
     if len(revisions) != 1:
@@ -145,13 +156,10 @@ def parse_compare_status(body):
         data = json.loads(body)
     except json.JSONDecodeError as error:
         raise CompareError(f"invalid compare response: {error}") from error
-    if isinstance(data, dict):
-        status = data.get("status")
-        if isinstance(status, str) and status:
-            return status
-        message = data.get("message", "no status in response")
-    else:
-        message = "no status in response"
+    status = data.get("status") if isinstance(data, dict) else None
+    if isinstance(status, str) and status:
+        return status
+    message = data.get("message", "no status in response") if isinstance(data, dict) else "no status in response"
     raise CompareError(f"error:{message}")
 
 
@@ -179,10 +187,7 @@ def fetch_with_gh(repo, rev, branch, executable):
     path = compare_api_path(repo, rev, branch)
     try:
         completed = subprocess.run(
-            [executable, "api", path],
-            capture_output=True,
-            text=True,
-            check=False,
+            [executable, "api", path], capture_output=True, text=True, check=False
         )
     except OSError as error:
         raise CompareError(f"gh api failed: {error}") from error
@@ -202,24 +207,22 @@ def fetch_compare_status(repo, rev, branch):
     raise CompareError("set GITHUB_TOKEN or install gh")
 
 
-def find_matching_branch(rev, repo, branches, fetch_status, report=print):
+def find_matching_branch(rev, repo, branches):
     for branch in branches:
-        report(f"Checking {rev} against {repo}@{branch}")
+        print(f"Checking {rev} against {repo}@{branch}")
         try:
-            status = fetch_status(repo, rev, branch)
+            status = fetch_compare_status(repo, rev, branch)
         except CompareError as error:
             status = f"error:{error}"
         if status in PASS_STATUSES:
-            report(f"PASS: {rev} is on {branch}")
+            print(f"PASS: {rev} is on {branch}")
             return branch
         if status == "behind":
-            report(
-                f"  {branch} does not contain {rev} yet (branch is behind the pin)"
-            )
+            print(f"  {branch} does not contain {rev} yet (branch is behind the pin)")
         elif status == "diverged":
-            report(f"  {branch} and {rev} have diverged")
+            print(f"  {branch} and {rev} have diverged")
         else:
-            report(f"  {status}")
+            print(f"  {status}")
     return None
 
 
@@ -227,9 +230,6 @@ def main(argv=None):
     args = sys.argv[1:] if argv is None else list(argv)
     cargo_toml = args[0] if args else "Cargo.toml"
     repo = os.environ.get("DATAFUSION_REPO", "").strip() or DEFAULT_REPO
-    if not os.path.isfile(cargo_toml):
-        print(f"ERROR: {cargo_toml} not found", file=sys.stderr)
-        return 1
     try:
         branches = parse_allowed_branches(os.environ.get("DATAFUSION_ALLOWED_BRANCHES"))
         with open(cargo_toml, "rb") as manifest_file:
@@ -238,33 +238,23 @@ def main(argv=None):
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
 
-    pins = extract_fork_pins(manifest, repo)
-    if not pins:
-        print(f"No {repo} pins found in {cargo_toml}; nothing to check.")
-        return 0
     try:
-        rev = validate_pins(pins)
+        rev = check_fork_pins(manifest, repo)
     except PinError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
+    if rev is None:
+        print(f"No {repo} pins found in {cargo_toml}; nothing to check.")
+        return 0
 
     print(f"DataFusion pin: {rev}")
     print(f"Allowed branches: {', '.join(branches)}")
-    if find_matching_branch(rev, repo, branches, fetch_compare_status) is not None:
+    if find_matching_branch(rev, repo, branches) is not None:
         return 0
 
-    print(
-        f"ERROR: DataFusion pin {rev} is not on any of: {', '.join(branches)}",
-        file=sys.stderr,
-    )
-    print(
-        "Pin a commit that is merged into one of those branches. A pin to an",
-        file=sys.stderr,
-    )
-    print(
-        "unmerged PR branch head silently drops its content on the next bump.",
-        file=sys.stderr,
-    )
+    print(f"ERROR: DataFusion pin {rev} is not on any of: {', '.join(branches)}", file=sys.stderr)
+    print("Pin a commit that is merged into one of those branches. A pin to an", file=sys.stderr)
+    print("unmerged PR branch head silently drops its content on the next bump.", file=sys.stderr)
     return 1
 
 
