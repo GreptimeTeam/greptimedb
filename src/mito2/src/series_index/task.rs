@@ -1207,6 +1207,14 @@ impl SeriesIndexTask {
                 self.planned.remove(&region_id);
             }
             if !reserved.is_empty() && !parallel {
+                // The wake waits with the active group instead of being dropped: the last
+                // completion of that group requeues it, so a retry blocked by its own
+                // siblings still runs without spinning on dispatch permits.
+                if let Some(active) = self.active_by_region.get_mut(&region_id) {
+                    active.defer(&region, wake);
+                } else {
+                    self.enqueue_wake(region_id, wake);
+                }
                 continue;
             }
             let local_execution = !parallel && is_local_execution(&self.resources, &selected);
@@ -5100,8 +5108,25 @@ mod tests {
             "the skipped wake is queued once as a retry"
         );
 
-        // An exclusive candidate cannot run next to its siblings, so the retry waits for
-        // the last of them to finish while the wake stays queued.
+        // An exclusive candidate cannot run next to its siblings. The pass keeps the retry
+        // with the active group instead of dropping it, so it runs once they are gone.
+        task.try_schedule_ready(None);
+        assert!(
+            task.drivers.is_empty(),
+            "the exclusive retry cannot run next to its sibling"
+        );
+        assert!(
+            !task.ready_wakes.contains_key(&region_id),
+            "the retry leaves the ready queue instead of spinning on permits"
+        );
+        assert_eq!(
+            task.active_by_region[&region_id]
+                .deferred
+                .as_ref()
+                .map(|deferred| deferred.wake.replayed),
+            Some(true),
+            "the retry waits with the group that blocked it"
+        );
         task.handle_completion(DriverCompletion {
             attempt_id: 42,
             region_id,
