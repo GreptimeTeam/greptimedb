@@ -15,6 +15,7 @@
 //! Worker-owned background maintenance for series indexes.
 
 use std::any::Any;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 #[cfg(test)]
@@ -309,7 +310,6 @@ pub(crate) fn spawn_series_index_tasks(
             attempts: HashMap::new(),
             active_by_region: HashMap::new(),
             pending_manual: HashMap::new(),
-            deferred_wakes: HashMap::new(),
             drivers: FuturesUnordered::new(),
             dispatch_semaphore,
             waits_for_local_slot: false,
@@ -344,7 +344,7 @@ struct AttemptRecord {
     rank: Option<MergeRank>,
     state: CancellableTaskState,
     manual: Option<oneshot::Sender<Result<()>>>,
-    origin: Weak<MitoRegion>,
+    /// A real background pass still owed after a publication or a skip.
     woken_during: Option<MaintenanceTrigger>,
 }
 
@@ -353,59 +353,94 @@ struct FailedMerge {
     rank: MergeRank,
 }
 
-struct PendingManual {
+/// All waiters in a queue belong to the same region instance.
+struct ManualQueue {
     origin: Weak<MitoRegion>,
-    sender: oneshot::Sender<Result<()>>,
+    senders: VecDeque<oneshot::Sender<Result<()>>>,
 }
 
-/// A wake held while an attempt of a replaced instance runs.
+/// Active input reservations belong to one instance. A cancelled driver keeps its
+/// own AttemptRecord until it replies, but no longer owns a reservation or a wake.
+struct ActiveAttempts {
+    origin: Weak<MitoRegion>,
+    ids: Vec<u64>,
+    /// A replacement waits only for publishers already past the cancellation point.
+    deferred: Option<DeferredWake>,
+}
+
+impl ActiveAttempts {
+    fn belongs_to(&self, region: &MitoRegionRef) -> bool {
+        self.origin.as_ptr() == Arc::as_ptr(region)
+    }
+
+    fn retain_committing(&mut self, attempts: &HashMap<u64, AttemptRecord>) {
+        // Ask every sibling, even if the first one is committing. A missing record
+        // leaves its input reservation unknown, so keep it blocking dispatch.
+        self.ids.retain(|id| {
+            attempts.get(id).is_none_or(|record| {
+                record.state.request_cancel() == RequestCancelResult::TooLateToCancel
+            })
+        });
+    }
+
+    fn defer(&mut self, region: &MitoRegionRef, wake: ReadyWake) {
+        if let Some(deferred) = &mut self.deferred
+            && deferred.origin.as_ptr() == Arc::as_ptr(region)
+        {
+            deferred.wake.merge(wake);
+        } else {
+            self.deferred = Some(DeferredWake {
+                origin: Arc::downgrade(region),
+                wake,
+            });
+        }
+    }
+}
+
 struct DeferredWake {
     origin: Weak<MitoRegion>,
     wake: ReadyWake,
 }
 
-/// Maintenance work queued for one region.
-///
-/// A manual request and a background trigger are tracked apart, so removing a request
-/// that belongs to a replaced region cannot drop a wake for the current one.
-#[derive(Clone, Copy, Default)]
+/// A manual request has priority, but does not consume a concurrent background wake.
+#[derive(Clone, Copy)]
 struct ReadyWake {
     background: Option<MaintenanceTrigger>,
     manual: bool,
 }
 
 impl ReadyWake {
-    fn add(&mut self, trigger: MaintenanceTrigger) {
-        if trigger == MaintenanceTrigger::Manual {
-            self.manual = true;
-        } else if self.background.is_none_or(|current| trigger > current) {
-            self.background = Some(trigger);
-        }
-    }
-
-    /// Folds another wake into this one, keeping both parts at their highest priority.
-    fn merge(&mut self, other: ReadyWake) {
-        if other.manual {
-            self.add(MaintenanceTrigger::Manual);
-        }
-        if let Some(background) = other.background {
-            self.add(background);
-        }
-    }
-
     fn from_trigger(trigger: MaintenanceTrigger) -> Self {
-        let mut wake = Self::default();
-        wake.add(trigger);
-        wake
+        let manual = trigger == MaintenanceTrigger::Manual;
+        Self {
+            manual,
+            background: (!manual).then_some(trigger),
+        }
     }
-}
 
-/// Wake state a scheduling pass carries into the attempt it starts.
-struct AttemptWake {
-    /// The manual request this attempt answers.
-    manual: Option<oneshot::Sender<Result<()>>>,
-    /// Background wake no running attempt recorded; a manual pass owes it when it ends.
-    woken_during: Option<MaintenanceTrigger>,
+    fn merge(&mut self, other: Self) {
+        self.manual |= other.manual;
+        self.background = self.background.max(other.background);
+    }
+
+    fn trigger(self) -> Option<MaintenanceTrigger> {
+        if self.manual {
+            Some(MaintenanceTrigger::Manual)
+        } else {
+            self.background
+        }
+    }
+
+    /// A refill only looks for disjoint inputs alongside a running attempt. It
+    /// never starts a new batch or requests another pass after completion.
+    fn follow_up(self) -> Option<MaintenanceTrigger> {
+        self.background.filter(|trigger| {
+            matches!(
+                trigger,
+                MaintenanceTrigger::Flush | MaintenanceTrigger::Periodic
+            )
+        })
+    }
 }
 
 struct SeriesIndexTask {
@@ -418,13 +453,9 @@ struct SeriesIndexTask {
     ready: VecDeque<RegionId>,
     ready_wakes: HashMap<RegionId, ReadyWake>,
     attempts: HashMap<u64, AttemptRecord>,
-    active_by_region: HashMap<RegionId, Vec<u64>>,
-    /// Manual requests waiting for this region's in-flight attempt, in arrival order.
-    /// Each entry gets its own pass, as the inline maintenance loop gave each one.
-    pending_manual: HashMap<RegionId, VecDeque<PendingManual>>,
-    /// Wakes for a region instance whose attempt belongs to an older instance that
-    /// cannot be cancelled yet. Released when that older attempt completes.
-    deferred_wakes: HashMap<RegionId, DeferredWake>,
+    active_by_region: HashMap<RegionId, ActiveAttempts>,
+    /// Manual callers get their own passes in arrival order.
+    pending_manual: HashMap<RegionId, ManualQueue>,
     drivers: FuturesUnordered<JoinHandle<DriverCompletion>>,
     dispatch_semaphore: Arc<Semaphore>,
     /// Whether the ready queue waits for this worker's only local execution slot.
@@ -603,16 +634,6 @@ fn pick_group(
         owners: inputs.iter().map(|(_, file)| file.region_id()).collect(),
     };
     Some((offset, group))
-}
-
-/// What a scheduling pass may do with a region that already has attempts.
-enum Reservation {
-    /// New work may start; these inputs are already taken by running attempts.
-    Ready(HashSet<FileId>),
-    /// Attempts of the current instance hold the region; the wake is recorded on them.
-    Busy,
-    /// An attempt of a replaced instance cannot be cancelled yet; the wake waits for it.
-    Replaced,
 }
 
 struct SelectedMerge {
@@ -866,100 +887,59 @@ impl SeriesIndexTask {
         }
     }
 
-    // Retire an old instance only after every outstanding publisher has either
-    // accepted cancellation or finished committing. Its late callbacks carry
-    // distinct attempt IDs and cannot release the new instance's reservations.
-    fn reserved_inputs(
-        &mut self,
-        region: &MitoRegionRef,
-        trigger: MaintenanceTrigger,
-    ) -> Reservation {
+    /// Resolve instance ownership before handing off the wake. Return the inputs to
+    /// exclude if selection may proceed, or None if the wake has been handled.
+    fn route_wake(&mut self, region: &MitoRegionRef, wake: ReadyWake) -> Option<HashSet<FileId>> {
         let id = region.region_id;
-        let Some(active) = self.active_by_region.get(&id).cloned() else {
-            // A refill can outlive the last attempt while waiting for a node permit.
-            return if trigger == MaintenanceTrigger::Refill {
-                Reservation::Busy
-            } else {
-                Reservation::Ready(HashSet::new())
-            };
+        let follow_up = wake.follow_up();
+        let can_start_batch = wake.manual || follow_up.is_some();
+        let Some(active) = self.active_by_region.get_mut(&id) else {
+            return can_start_batch.then(HashSet::new);
         };
-        let origin = Arc::downgrade(region);
-        // A missing record leaves its reservations unknown. Treat the Region as busy.
-        let Some(first) = active
-            .first()
-            .and_then(|attempt_id| self.attempts.get(attempt_id))
-        else {
-            return Reservation::Busy;
-        };
-        let same = first.origin.ptr_eq(&origin);
-        let mut blocked = trigger == MaintenanceTrigger::Manual
-            || self.pending_manual.contains_key(&id)
-            || active.len() >= self.max_remote_merges;
-        let mut reserved = HashSet::new();
-        let mut replaceable = true;
-        for attempt_id in &active {
-            let Some(record) = self.attempts.get_mut(attempt_id) else {
-                return Reservation::Busy;
-            };
-            // A manual request is carried by `pending_manual`. Recording it here would
-            // hide the background wake that arrived in the same queue entry, because a
-            // manual trigger outranks it.
-            if !matches!(
-                trigger,
-                MaintenanceTrigger::Refill | MaintenanceTrigger::Manual
-            ) {
-                record.woken_during = record.woken_during.max(Some(trigger));
+        if active.ids.is_empty() {
+            return None;
+        }
+        if !active.belongs_to(region) {
+            if !can_start_batch {
+                return None;
             }
-            if !same {
-                replaceable &= matches!(
-                    record.state.request_cancel(),
-                    RequestCancelResult::CancelIssued | RequestCancelResult::AlreadyCancelling
-                );
-            } else if let Some(inputs) = &record.parallel_inputs {
-                if !blocked {
-                    reserved.extend(inputs.iter().copied());
-                }
-            } else {
-                blocked = true;
+            self.planned.remove(&id);
+            active.retain_committing(&self.attempts);
+            if !active.ids.is_empty() {
+                active.defer(region, wake);
+                return None;
+            }
+            self.active_by_region.remove(&id);
+            return Some(HashSet::new());
+        }
+
+        // Every current sibling must remember the wake, even if an exclusive pass
+        // or a queued manual request prevents another parallel dispatch.
+        let parallel =
+            !self.pending_manual.contains_key(&id) && active.ids.len() < self.max_remote_merges;
+        let mut reserved = parallel.then(HashSet::new);
+        for attempt_id in &active.ids {
+            let record = self.attempts.get_mut(attempt_id)?;
+            record.woken_during = record.woken_during.max(follow_up);
+            match (&mut reserved, &record.parallel_inputs) {
+                (Some(files), Some(inputs)) => files.extend(inputs.iter().copied()),
+                _ => reserved = None,
             }
         }
-        if !same {
-            if replaceable {
-                // Every attempt of the replaced instance accepted the cancellation, so the
-                // current instance may start.
-                self.planned.remove(&id);
-                self.active_by_region.remove(&id);
-                return Reservation::Ready(HashSet::new());
-            }
-            // An attempt that already started committing keeps the wake until it finishes.
-            return Reservation::Replaced;
-        }
-        if blocked {
-            Reservation::Busy
-        } else {
-            Reservation::Ready(reserved)
-        }
+        reserved
     }
 
     fn enqueue_ready(&mut self, region_id: RegionId, trigger: MaintenanceTrigger) {
-        use std::collections::hash_map::Entry;
-
-        match self.ready_wakes.entry(region_id) {
-            Entry::Occupied(mut entry) => entry.get_mut().add(trigger),
-            Entry::Vacant(entry) => {
-                entry.insert(ReadyWake::from_trigger(trigger));
-                self.ready.push_back(region_id);
-            }
-        }
+        self.enqueue_wake(region_id, ReadyWake::from_trigger(trigger));
     }
 
-    /// Queues both parts of a wake that was held while an older attempt ran.
     fn enqueue_wake(&mut self, region_id: RegionId, wake: ReadyWake) {
-        if wake.manual {
-            self.enqueue_ready(region_id, MaintenanceTrigger::Manual);
-        }
-        if let Some(background) = wake.background {
-            self.enqueue_ready(region_id, background);
+        match self.ready_wakes.entry(region_id) {
+            Entry::Occupied(mut entry) => entry.get_mut().merge(wake),
+            Entry::Vacant(entry) => {
+                entry.insert(wake);
+                self.ready.push_back(region_id);
+            }
         }
     }
 
@@ -967,34 +947,6 @@ impl SeriesIndexTask {
     fn requeue(&mut self, region_id: RegionId, wake: ReadyWake) {
         self.ready.push_front(region_id);
         self.ready_wakes.insert(region_id, wake);
-    }
-
-    /// Records a background wake on every attempt currently running for the region.
-    ///
-    /// Returns the wake when no running attempt records it, so a manual pass can carry it
-    /// into the attempt it starts instead of losing it while the slot is busy.
-    fn record_background_wake(
-        &mut self,
-        region_id: RegionId,
-        background: MaintenanceTrigger,
-    ) -> Option<MaintenanceTrigger> {
-        // `Refill` only asks for another disjoint group and a manual request is carried by
-        // `pending_manual`; neither describes a wake the region still owes itself.
-        let background = match background {
-            MaintenanceTrigger::Refill | MaintenanceTrigger::Manual => return None,
-            background => background,
-        };
-        let Some(active) = self.active_by_region.get(&region_id) else {
-            return Some(background);
-        };
-        let mut recorded = false;
-        for attempt_id in active.clone() {
-            if let Some(record) = self.attempts.get_mut(&attempt_id) {
-                record.woken_during = record.woken_during.max(Some(background));
-                recorded = true;
-            }
-        }
-        (!recorded).then_some(background)
     }
 
     /// Whether the event loop can await a node-wide dispatch permit for the ready queue.
@@ -1036,45 +988,30 @@ impl SeriesIndexTask {
             let Some(region_id) = self.ready.pop_front() else {
                 break;
             };
-            let Some(wake) = self.ready_wakes.remove(&region_id) else {
+            let Some(mut wake) = self.ready_wakes.remove(&region_id) else {
                 continue;
             };
             let Some(region) = self.resources.regions.get_region(region_id) else {
                 self.failed_merge.remove(&region_id);
                 self.planned.remove(&region_id);
-                self.deferred_wakes.remove(&region_id);
+                if let Some(active) = self.active_by_region.get_mut(&region_id) {
+                    active.deferred = None;
+                }
                 self.prune_stale_pending_manual(region_id, None);
                 continue;
             };
             self.prune_stale_pending_manual(region_id, Some(&region));
-            // Manual work comes from the queue, so a request pruned above leaves the
-            // background trigger that arrived alongside it intact.
-            let trigger = if wake.manual && self.pending_manual.contains_key(&region_id) {
-                MaintenanceTrigger::Manual
-            } else if let Some(background) = wake.background {
-                background
-            } else {
+            // Pruning the last caller leaves any coalesced background wake intact.
+            wake.manual &= self.pending_manual.contains_key(&region_id);
+            let Some(trigger) = wake.trigger() else {
                 continue;
             };
             // A manual request is explicit, so it runs even after a failed attempt.
-            if trigger != MaintenanceTrigger::Manual && self.is_suppressed(&region) {
+            if !wake.manual && self.is_suppressed(&region) {
                 continue;
             }
-            // The background part must not be lost when a manual request wins the queue
-            // entry: the running attempts owe it, or the attempt this pass starts does.
-            let unowed = wake
-                .background
-                .and_then(|background| self.record_background_wake(region_id, background));
-            let reserved = match self.reserved_inputs(&region, trigger) {
-                Reservation::Ready(reserved) => reserved,
-                // Attempts of this instance hold the region; the wake rides on them.
-                Reservation::Busy => continue,
-                // An attempt of the replaced instance cannot be cancelled any more. Its
-                // completion queues the whole wake again.
-                Reservation::Replaced => {
-                    self.defer_wake(region_id, &region, wake);
-                    continue;
-                }
+            let Some(reserved) = self.route_wake(&region, wake) else {
+                continue;
             };
             let eligible = {
                 let version = region.version();
@@ -1128,7 +1065,10 @@ impl SeriesIndexTask {
                 .selection_calls
                 .fetch_add(1, Ordering::Relaxed);
             let after = self.failed_merge_rank(&region);
-            let active = self.active_by_region.get(&region_id).map_or(0, Vec::len);
+            let active = self
+                .active_by_region
+                .get(&region_id)
+                .map_or(0, |active| active.ids.len());
             let selected = match select_merge(
                 &region,
                 trigger,
@@ -1186,22 +1126,12 @@ impl SeriesIndexTask {
             } else {
                 None
             };
-            let manual = self.next_pending_manual(region_id);
-            // A background pass is its own wake; only a manual pass owes the wake that no
-            // running attempt recorded.
-            let woken_during = match trigger {
-                MaintenanceTrigger::Manual => unowed,
-                _ => None,
-            };
             self.spawn_attempt(
                 region,
                 selected,
                 dispatch_permit,
                 local_permit,
-                AttemptWake {
-                    manual,
-                    woken_during,
-                },
+                wake,
                 parallel,
             );
             if parallel {
@@ -1231,7 +1161,7 @@ impl SeriesIndexTask {
         selected: SelectedMerge,
         dispatch_permit: OwnedSemaphorePermit,
         local_permit: Option<OwnedSemaphorePermit>,
-        wake: AttemptWake,
+        wake: ReadyWake,
         parallel: bool,
     ) {
         let SelectedMerge {
@@ -1262,7 +1192,15 @@ impl SeriesIndexTask {
             local_permit,
             state: task_state.clone(),
         };
-        self.attempts.insert(
+        // Manual passes are exclusive: the new attempt owns the entire follow-up.
+        // A background pass consumes its own trigger instead.
+        let (manual, woken_during) = if wake.manual {
+            (self.next_pending_manual(region_id), wake.follow_up())
+        } else {
+            (None, None)
+        };
+        self.track_attempt(
+            &region,
             attempt_id,
             AttemptRecord {
                 parallel_inputs: parallel.then(|| {
@@ -1274,15 +1212,10 @@ impl SeriesIndexTask {
                 }),
                 rank,
                 state: task_state,
-                manual: wake.manual,
-                origin: Arc::downgrade(&region),
-                woken_during: wake.woken_during,
+                manual,
+                woken_during,
             },
         );
-        self.active_by_region
-            .entry(region_id)
-            .or_default()
-            .push(attempt_id);
         // Selection may have been blocked by an exclusive candidate. Only
         // consume the rotation cursor once its replacement actually starts.
         self.failed_merge.remove(&region_id);
@@ -1314,18 +1247,22 @@ impl SeriesIndexTask {
             );
             return;
         }
-        // A manual request waits for the region's in-flight attempt and then runs its
-        // own pass. Maintenance used to run inline, so a caller never saw a busy region.
-        self.prune_stale_pending_manual(region_id, Some(&region));
+        self.queue_manual(&region, sender);
+        self.try_schedule_ready(None);
+    }
+
+    fn queue_manual(&mut self, region: &MitoRegionRef, sender: oneshot::Sender<Result<()>>) {
+        let region_id = region.region_id;
+        self.prune_stale_pending_manual(region_id, Some(region));
         self.pending_manual
             .entry(region_id)
-            .or_default()
-            .push_back(PendingManual {
-                origin: Arc::downgrade(&region),
-                sender,
-            });
+            .or_insert_with(|| ManualQueue {
+                origin: Arc::downgrade(region),
+                senders: VecDeque::new(),
+            })
+            .senders
+            .push_back(sender);
         self.enqueue_ready(region_id, MaintenanceTrigger::Manual);
-        self.try_schedule_ready(None);
     }
 
     /// Removes and answers every manual request queued for `region_id`.
@@ -1333,12 +1270,12 @@ impl SeriesIndexTask {
         let Some(requests) = self.pending_manual.remove(&region_id) else {
             return;
         };
-        let mut requests = requests.into_iter();
+        let mut requests = requests.senders.into_iter();
         let Some(first) = requests.next() else {
             return;
         };
         if requests.len() == 0 {
-            let _ = first.sender.send(Err(error));
+            let _ = first.send(Err(error));
             return;
         }
         // Several requests waited for the same failure. Report it to each of them
@@ -1347,43 +1284,30 @@ impl SeriesIndexTask {
         // returning the original error; this wrapper is only paid when the failure is
         // actually shared.
         let shared = std::sync::Arc::new(error);
-        let _ = first.sender.send(Err(shared_manual_failure(&shared)));
-        for request in requests {
-            let _ = request.sender.send(Err(shared_manual_failure(&shared)));
+        let _ = first.send(Err(shared_manual_failure(&shared)));
+        for sender in requests {
+            let _ = sender.send(Err(shared_manual_failure(&shared)));
         }
     }
 
     /// Answers every manual request queued for `region_id` with success.
     fn complete_pending_manual(&mut self, region_id: RegionId) {
         if let Some(requests) = self.pending_manual.remove(&region_id) {
-            for request in requests {
-                let _ = request.sender.send(Ok(()));
+            for sender in requests.senders {
+                let _ = sender.send(Ok(()));
             }
         }
     }
 
-    /// Fails queued requests that do not belong to `current` and keeps the rest.
+    /// Only an instance change needs to visit every waiter.
     fn prune_stale_pending_manual(&mut self, region_id: RegionId, current: Option<&MitoRegionRef>) {
-        let Some(requests) = self.pending_manual.remove(&region_id) else {
+        let Entry::Occupied(queue) = self.pending_manual.entry(region_id) else {
             return;
         };
-        let mut retained = VecDeque::new();
-        let mut stale = Vec::new();
-        for request in requests {
-            let same = request
-                .origin
-                .upgrade()
-                .is_some_and(|origin| current.is_some_and(|current| Arc::ptr_eq(&origin, current)));
-            if same {
-                retained.push_back(request);
-            } else {
-                stale.push(request);
-            }
+        if current.is_some_and(|region| queue.get().origin.as_ptr() == Arc::as_ptr(region)) {
+            return;
         }
-        if !retained.is_empty() {
-            self.pending_manual.insert(region_id, retained);
-        }
-        for request in stale {
+        for sender in queue.remove().senders {
             let error = match current {
                 Some(_) => InvalidRequestSnafu {
                     region_id,
@@ -1392,49 +1316,65 @@ impl SeriesIndexTask {
                 .build(),
                 None => RegionNotFoundSnafu { region_id }.build(),
             };
-            let _ = request.sender.send(Err(error));
+            let _ = sender.send(Err(error));
         }
-    }
-
-    fn defer_wake(&mut self, region_id: RegionId, region: &MitoRegionRef, wake: ReadyWake) {
-        use std::collections::hash_map::Entry;
-
-        let origin = Arc::downgrade(region);
-        match self.deferred_wakes.entry(region_id) {
-            Entry::Occupied(mut entry) => {
-                if Weak::ptr_eq(&entry.get().origin, &origin) {
-                    entry.get_mut().wake.merge(wake);
-                } else {
-                    entry.insert(DeferredWake { origin, wake });
-                }
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(DeferredWake { origin, wake });
-            }
-        }
-    }
-
-    fn take_deferred_wake(
-        &mut self,
-        region_id: RegionId,
-        current: &MitoRegionRef,
-    ) -> Option<ReadyWake> {
-        let deferred = self.deferred_wakes.remove(&region_id)?;
-        deferred
-            .origin
-            .upgrade()
-            .filter(|origin| Arc::ptr_eq(origin, current))
-            .map(|_| deferred.wake)
     }
 
     /// Takes the oldest queued manual request for the attempt about to start.
     fn next_pending_manual(&mut self, region_id: RegionId) -> Option<oneshot::Sender<Result<()>>> {
         let queue = self.pending_manual.get_mut(&region_id)?;
-        let sender = queue.pop_front().map(|request| request.sender);
-        if queue.is_empty() {
+        let sender = queue.senders.pop_front();
+        if queue.senders.is_empty() {
             self.pending_manual.remove(&region_id);
         }
         sender
+    }
+
+    fn track_attempt(&mut self, region: &MitoRegionRef, attempt_id: u64, record: AttemptRecord) {
+        let active = self
+            .active_by_region
+            .entry(region.region_id)
+            .or_insert_with(|| ActiveAttempts {
+                origin: Arc::downgrade(region),
+                ids: Vec::new(),
+                deferred: None,
+            });
+        debug_assert!(active.belongs_to(region));
+        active.ids.push(attempt_id);
+        self.attempts.insert(attempt_id, record);
+    }
+
+    /// Only the last blocking commit can resume a replacement's wake. A detached
+    /// driver's late reply must not touch the new group's reservations or waiters.
+    fn release_attempt(&mut self, region_id: RegionId, attempt_id: u64) -> Option<MitoRegionRef> {
+        let Entry::Occupied(mut entry) = self.active_by_region.entry(region_id) else {
+            return None;
+        };
+        let active = entry.get_mut();
+        let index = active.ids.iter().position(|id| *id == attempt_id)?;
+        active.ids.swap_remove(index);
+        let current = self.resources.regions.get_region(region_id);
+        let same_instance = current
+            .as_ref()
+            .is_some_and(|region| active.belongs_to(region));
+        let deferred = if active.ids.is_empty() {
+            entry.remove().deferred
+        } else {
+            None
+        };
+        if self.resources.state.is_running() {
+            self.prune_stale_pending_manual(region_id, current.as_ref());
+            if let (Some(deferred), Some(region)) = (deferred, current.as_ref())
+                && deferred.origin.as_ptr() == Arc::as_ptr(region)
+            {
+                self.enqueue_wake(region_id, deferred.wake);
+            }
+        }
+        if !same_instance {
+            self.planned.remove(&region_id);
+            return None;
+        }
+        current
     }
 
     fn handle_completion(&mut self, completion: DriverCompletion) {
@@ -1446,66 +1386,19 @@ impl SeriesIndexTask {
         let Some(record) = self.attempts.remove(&attempt_id) else {
             return;
         };
-        let is_active = self
-            .active_by_region
-            .get_mut(&region_id)
-            .is_some_and(|active| {
-                let before = active.len();
-                active.retain(|id| *id != attempt_id);
-                before != active.len()
-            });
-        if self
-            .active_by_region
-            .get(&region_id)
-            .is_some_and(Vec::is_empty)
-        {
-            self.active_by_region.remove(&region_id);
-        }
+        let current = self.release_attempt(region_id, attempt_id);
         let kind = outcome.kind();
-        let current_region = self.resources.regions.get_region(region_id);
-        let current_same = {
-            let origin = record.origin.upgrade();
-            current_region
-                .as_ref()
-                .zip(origin)
-                .is_some_and(|(current, origin)| Arc::ptr_eq(current, &origin))
-        };
-        if is_active && !current_same {
-            self.planned.remove(&region_id);
-        }
-        let mut result = outcome.into_result();
-        if self.resources.state.is_running() {
-            self.prune_stale_pending_manual(region_id, current_region.as_ref());
-            if let Some(current) = current_region.as_ref() {
-                if let Some(wake) = self.take_deferred_wake(region_id, current) {
-                    self.enqueue_wake(region_id, wake);
-                }
-            } else {
-                self.deferred_wakes.remove(&region_id);
-            }
-        }
-        if result.is_ok() && record.manual.is_some() && current_same {
-            let origin = record.origin.upgrade();
-            let validation = match origin {
-                Some(origin) => self.validate_manual_region(&origin),
-                None => InvalidRequestSnafu {
-                    region_id,
-                    reason: "region was replaced during series-index maintenance",
-                }
-                .fail(),
-            };
-            if let Err(error) = validation {
-                result = Err(error);
-            }
-        }
-        let stale_publish = matches!(kind, OutcomeKind::Published) && !current_same;
-        if stale_publish && result.is_ok() {
-            result = Err(InvalidRequestSnafu {
+        let result = match (outcome.into_result(), current.as_ref()) {
+            (Ok(()), None) => InvalidRequestSnafu {
                 region_id,
                 reason: "region was replaced before the published result was notified",
             }
-            .build());
-        }
+            .fail(),
+            (Ok(()), Some(region)) if record.manual.is_some() => {
+                self.validate_manual_region(region)
+            }
+            (result, _) => result,
+        };
         if let Some(sender) = record.manual {
             let _ = sender.send(result);
         } else if let Err(error) = &result {
@@ -1521,26 +1414,15 @@ impl SeriesIndexTask {
                 }
             }
         }
-        if is_active
-            && !current_same
-            && record.woken_during.is_some()
-            && self.resources.state.is_running()
-        {
-            self.resources.state.wake(region_id);
-        }
-        if !is_active || stale_publish {
-            // A newer attempt owns the region; its completion carries these requests.
-            if self.pending_manual.contains_key(&region_id) && self.resources.state.is_running() {
-                self.enqueue_ready(region_id, MaintenanceTrigger::Manual);
-            }
+        let Some(region) = current else {
             return;
-        }
+        };
         match kind {
             OutcomeKind::Published => {
                 // A sibling's publication permits progress but does not repair
                 // the failed group or cancel a periodic repair request.
                 if self.failed_merge.get(&region_id).is_some_and(|failed| {
-                    failed.origin.ptr_eq(&record.origin)
+                    failed.origin.as_ptr() == Arc::as_ptr(&region)
                         && Some(&failed.rank) == record.rank.as_ref()
                 }) {
                     self.failed_merge.remove(&region_id);
@@ -1553,36 +1435,28 @@ impl SeriesIndexTask {
             }
             OutcomeKind::Failed => {
                 self.planned.remove(&region_id);
-                if current_same {
-                    let origin = record.origin.clone();
-                    // Parallel failures may arrive in reverse picker order.
-                    if let Some(rank) = record.rank
-                        && self.failed_merge.get(&region_id).is_none_or(|failed| {
-                            !failed.origin.ptr_eq(&origin) || rank > failed.rank
-                        })
-                    {
-                        self.failed_merge.insert(
-                            region_id,
-                            FailedMerge {
-                                origin: origin.clone(),
-                                rank,
-                            },
-                        );
-                    }
-                    self.suppressed.insert(region_id, origin);
+                let origin = Arc::downgrade(&region);
+                // Parallel failures may arrive in reverse picker order.
+                if let Some(rank) = record.rank
+                    && self
+                        .failed_merge
+                        .get(&region_id)
+                        .is_none_or(|failed| !failed.origin.ptr_eq(&origin) || rank > failed.rank)
+                {
+                    self.failed_merge.insert(
+                        region_id,
+                        FailedMerge {
+                            origin: origin.clone(),
+                            rank,
+                        },
+                    );
                 }
+                self.suppressed.insert(region_id, origin);
             }
             OutcomeKind::Skipped => {
-                let suppressed = current_same
-                    && self
-                        .resources
-                        .regions
-                        .get_region(region_id)
-                        .is_some_and(|region| self.is_suppressed(&region));
-                if current_same
-                    && !suppressed
+                if let Some(wake) = record.woken_during
                     && self.resources.state.is_running()
-                    && let Some(wake) = record.woken_during
+                    && !self.is_suppressed(&region)
                 {
                     self.enqueue_ready(region_id, wake);
                 }
@@ -1771,11 +1645,9 @@ impl SeriesIndexTask {
                 let _ = sender.send(WorkerStoppedSnafu { id: worker_id }.fail());
             }
         }
-        for (_, requests) in self.pending_manual.drain() {
-            for request in requests {
-                let _ = request
-                    .sender
-                    .send(WorkerStoppedSnafu { id: worker_id }.fail());
+        for (_, queue) in self.pending_manual.drain() {
+            for sender in queue.senders {
+                let _ = sender.send(WorkerStoppedSnafu { id: worker_id }.fail());
             }
         }
         while let Some(joined) = self.drivers.next().await {
@@ -2454,7 +2326,6 @@ mod tests {
             attempts: HashMap::new(),
             active_by_region: HashMap::new(),
             pending_manual: HashMap::new(),
-            deferred_wakes: HashMap::new(),
             drivers: FuturesUnordered::new(),
             dispatch_semaphore: Arc::new(Semaphore::new(1)),
             waits_for_local_slot: false,
@@ -2869,18 +2740,14 @@ mod tests {
             total_bytes: id as u128,
             file_ids: (0..task.merge_fan_in).map(|_| FileId::random()).collect(),
         };
-        task.active_by_region
-            .entry(region.region_id)
-            .or_default()
-            .push(id);
-        task.attempts.insert(
+        task.track_attempt(
+            region,
             id,
             AttemptRecord {
                 parallel_inputs: Some(rank.file_ids.to_vec()),
                 rank: Some(rank.clone()),
                 state: CancellableTaskState::new(),
                 manual: None,
-                origin: Arc::downgrade(region),
                 woken_during: None,
             },
         );
@@ -2895,11 +2762,9 @@ mod tests {
         let region = engine.get_region(id).unwrap();
         track_parallel_attempt(&mut task, &region, 1);
         for active in [vec![], vec![2], vec![1, 2]] {
-            task.active_by_region.insert(id, active);
-            assert!(matches!(
-                task.reserved_inputs(&region, MaintenanceTrigger::Flush),
-                Reservation::Busy
-            ));
+            task.active_by_region.get_mut(&id).unwrap().ids = active;
+            let wake = ReadyWake::from_trigger(MaintenanceTrigger::Flush);
+            assert!(task.route_wake(&region, wake).is_none());
         }
         engine.stop().await.unwrap();
     }
@@ -4628,182 +4493,78 @@ mod tests {
         engine.stop().await.unwrap();
     }
 
-    /// A manual request that lands on a running attempt must not swallow the
-    /// background wake queued with it.
     #[tokio::test]
     async fn test_active_attempt_records_the_background_wake_of_a_manual_request() {
         let mut env = TestEnv::new().await;
-        let engine = env
-            .create_engine(MitoConfig {
-                schedule_compaction_after_edit: false,
-                ..Default::default()
-            })
-            .await;
+        let (engine, mut task, _) = remote_task_with_one_group(&mut env, Plugins::new()).await;
         let region_id = RegionId::new(1024, 0);
-        let region = create_mergeable_series_region(&engine, region_id).await;
-        let regions = Arc::new(RegionMap::default());
-        regions.insert_region(region.clone());
-        let resources = series_task_resources(&env, regions, Plugins::new());
-        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
-        drop(state);
-        let mut task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
-
-        let attempt_id = 11;
-        task.active_by_region
-            .entry(region_id)
-            .or_default()
-            .push(attempt_id);
-        task.attempts.insert(
-            attempt_id,
-            AttemptRecord {
-                parallel_inputs: Some(Vec::new()),
-                rank: None,
-                state: CancellableTaskState::new(),
-                manual: None,
-                origin: Arc::downgrade(&region),
-                woken_during: None,
-            },
-        );
-        let (sender, _receiver) = oneshot::channel();
-        task.pending_manual
-            .entry(region_id)
-            .or_default()
-            .push_back(PendingManual {
-                origin: Arc::downgrade(&region),
-                sender,
-            });
-
-        task.enqueue_ready(region_id, MaintenanceTrigger::Manual);
+        let region = engine.get_region(region_id).unwrap();
+        track_parallel_attempt(&mut task, &region, 11);
+        track_parallel_attempt(&mut task, &region, 12);
+        let (sender, _waiter) = oneshot::channel();
         task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
+        task.handle_manual(region, sender);
+        task.enqueue_ready(region_id, MaintenanceTrigger::Flush);
         task.try_schedule_ready(None);
 
-        assert_eq!(
-            task.attempts.get(&attempt_id).unwrap().woken_during,
-            Some(MaintenanceTrigger::Periodic),
-            "the background wake must survive the manual request it arrived with"
-        );
-        assert!(
-            task.pending_manual.contains_key(&region_id),
-            "the manual request stays queued for its own pass"
-        );
+        for id in [11, 12] {
+            assert_eq!(
+                task.attempts[&id].woken_during,
+                Some(MaintenanceTrigger::Periodic)
+            );
+        }
+        assert!(task.pending_manual.contains_key(&region_id));
         assert!(task.drivers.is_empty());
-        assert!(task.deferred_wakes.is_empty());
         engine.stop().await.unwrap();
     }
 
-    /// A wake held while an older region instance still runs keeps both parts and
-    /// releases both once that attempt finishes.
-    #[tokio::test]
-    async fn test_deferred_wake_keeps_the_background_trigger() {
-        let mut env = TestEnv::new().await;
-        let engine = env
-            .create_engine(MitoConfig {
-                schedule_compaction_after_edit: false,
-                ..Default::default()
-            })
-            .await;
+    async fn task_with_replaced_region(
+        env: &mut TestEnv,
+    ) -> (MitoEngine, SeriesIndexTask, MitoRegionRef, MitoRegionRef) {
+        let (engine, task, options) = remote_task_with_one_group(env, Plugins::new()).await;
         let region_id = RegionId::new(1024, 0);
-        let create = sparse_metric_create_request("narthex");
-        let options = create.options.clone();
-        engine
-            .handle_request(region_id, RegionRequest::Create(create))
-            .await
-            .unwrap();
         let old_region = engine.get_region(region_id).unwrap();
         let table_dir = old_region.access_layer.table_dir().to_string();
         crate::test_util::reopen_region(&engine, region_id, table_dir, true, options).await;
         let region = engine.get_region(region_id).unwrap();
         assert!(!Arc::ptr_eq(&old_region, &region));
-        seed_merge_group(&region).await;
+        task.resources.regions.remove_region(region_id);
+        task.resources.regions.insert_region(region.clone());
+        (engine, task, old_region, region)
+    }
 
-        let regions = Arc::new(RegionMap::default());
-        regions.insert_region(region.clone());
-        let resources = series_task_resources(&env, regions, Plugins::new());
-        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
-        drop(state);
-        let mut task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
-
-        let attempt_id = 21;
-        task.active_by_region
-            .entry(region_id)
-            .or_default()
-            .push(attempt_id);
-        let attempt_state = CancellableTaskState::new();
-        assert!(attempt_state.mark_commit_started());
-        task.attempts.insert(
-            attempt_id,
-            AttemptRecord {
-                parallel_inputs: None,
-                rank: None,
-                state: attempt_state,
-                manual: None,
-                origin: Arc::downgrade(&old_region),
-                woken_during: None,
-            },
-        );
-        let (sender, _receiver) = oneshot::channel();
-        task.pending_manual
-            .entry(region_id)
-            .or_default()
-            .push_back(PendingManual {
-                origin: Arc::downgrade(&region),
-                sender,
-            });
-
-        task.enqueue_ready(region_id, MaintenanceTrigger::Manual);
+    #[tokio::test]
+    async fn test_deferred_wake_waits_for_the_last_commit() {
+        let mut env = TestEnv::new().await;
+        let (engine, mut task, old_region, region) = task_with_replaced_region(&mut env).await;
+        let region_id = region.region_id;
+        for id in [21, 22] {
+            track_parallel_attempt(&mut task, &old_region, id);
+            assert!(task.attempts[&id].state.mark_commit_started());
+        }
+        let (sender, _waiter) = oneshot::channel();
+        task.handle_manual(region, sender);
         task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
         task.try_schedule_ready(None);
-
-        let deferred = task
-            .deferred_wakes
-            .get(&region_id)
-            .expect("the wake waits for the older attempt");
-        assert!(deferred.wake.manual);
-        assert_eq!(
-            deferred.wake.background,
-            Some(MaintenanceTrigger::Periodic),
-            "the deferred wake keeps the background trigger"
-        );
-
         task.handle_completion(DriverCompletion {
-            attempt_id,
+            attempt_id: 21,
+            region_id,
+            outcome: AttemptOutcome::Published,
+        });
+        task.collect_pending();
+        assert!(
+            task.ready.is_empty(),
+            "the second commit still blocks dispatch"
+        );
+        task.handle_completion(DriverCompletion {
+            attempt_id: 22,
             region_id,
             outcome: AttemptOutcome::Skipped(RegionBusySnafu { region_id }.build()),
         });
-        let wake = task
-            .ready_wakes
-            .get(&region_id)
-            .expect("both parts are queued again");
+        assert_eq!(task.ready.len(), 1);
+        let wake = &task.ready_wakes[&region_id];
         assert!(wake.manual);
         assert_eq!(wake.background, Some(MaintenanceTrigger::Periodic));
-        assert!(task.deferred_wakes.is_empty());
-
-        // The manual pass that starts now must carry the periodic wake, or a skipped
-        // attempt would drop the stale-scope repair the wake was parked for.
-        task.try_schedule_ready(None);
-        let attempt_id = *task
-            .active_by_region
-            .get(&region_id)
-            .and_then(|active| active.first())
-            .expect("the manual pass starts");
-        let record = task.attempts.get(&attempt_id).unwrap();
-        assert!(
-            record.manual.is_some(),
-            "the queued request owns this attempt"
-        );
-        assert_eq!(record.woken_during, Some(MaintenanceTrigger::Periodic));
-        task.handle_completion(DriverCompletion {
-            attempt_id,
-            region_id,
-            outcome: AttemptOutcome::Skipped(RegionBusySnafu { region_id }.build()),
-        });
-        assert_eq!(
-            task.ready_wakes
-                .get(&region_id)
-                .and_then(|wake| wake.background),
-            Some(MaintenanceTrigger::Periodic),
-            "a skipped manual pass still owes the periodic repair"
-        );
         engine.stop().await.unwrap();
     }
 
@@ -4829,16 +4590,8 @@ mod tests {
         let mut task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
 
         let (sender, _receiver) = oneshot::channel();
-        task.pending_manual
-            .entry(region_id)
-            .or_default()
-            .push_back(PendingManual {
-                origin: Arc::downgrade(&region),
-                sender,
-            });
         task.enqueue_ready(region_id, MaintenanceTrigger::Refill);
-        task.enqueue_ready(region_id, MaintenanceTrigger::Manual);
-        task.try_schedule_ready(None);
+        task.handle_manual(region, sender);
 
         let record = task
             .attempts
@@ -4855,42 +4608,10 @@ mod tests {
     #[tokio::test]
     async fn test_manual_wake_keeps_background_trigger() {
         let mut env = TestEnv::new().await;
-        let engine = env
-            .create_engine(MitoConfig {
-                experimental_series_index_maintenance_interval: Duration::from_secs(3600),
-                schedule_compaction_after_edit: false,
-                ..Default::default()
-            })
-            .await;
-        let region_id = RegionId::new(1024, 0);
-        let create = sparse_metric_create_request("narthex");
-        let options = create.options.clone();
-        engine
-            .handle_request(region_id, RegionRequest::Create(create))
-            .await
-            .unwrap();
-        let old_region = engine.get_region(region_id).unwrap();
-        let table_dir = old_region.access_layer.table_dir().to_string();
-        crate::test_util::reopen_region(&engine, region_id, table_dir, true, options).await;
-        let region = engine.get_region(region_id).unwrap();
-        seed_merge_group(&region).await;
-
-        let regions = Arc::new(RegionMap::default());
-        regions.insert_region(region.clone());
-        let resources = series_task_resources(&env, regions, Plugins::new());
-        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
-        drop(state);
-        let mut task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
-
+        let (engine, mut task, old_region, region) = task_with_replaced_region(&mut env).await;
+        let region_id = region.region_id;
         let (stale_tx, stale_rx) = oneshot::channel();
-        task.pending_manual
-            .entry(region_id)
-            .or_default()
-            .push_back(PendingManual {
-                origin: Arc::downgrade(&old_region),
-                sender: stale_tx,
-            });
-        task.enqueue_ready(region_id, MaintenanceTrigger::Manual);
+        task.queue_manual(&old_region, stale_tx);
         task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
         task.try_schedule_ready(None);
 
@@ -4913,6 +4634,50 @@ mod tests {
             "the dispatched attempt is the background pass, not the pruned request"
         );
         let _ = tokio::time::timeout(Duration::from_secs(10), task.drivers.next()).await;
+        engine.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_manual_queue_rejects_old_waiters_and_serves_new_waiters_in_order() {
+        let mut env = TestEnv::new().await;
+        let (engine, mut task, old_region, region) = task_with_replaced_region(&mut env).await;
+        let region_id = region.region_id;
+        let mut stale = [(); 2].map(|_| {
+            let (sender, waiter) = oneshot::channel();
+            task.queue_manual(&old_region, sender);
+            waiter
+        });
+        let [mut first, mut second] = [(); 2].map(|_| {
+            let (sender, waiter) = oneshot::channel();
+            task.queue_manual(&region, sender);
+            waiter
+        });
+        for waiter in &mut stale {
+            assert!(matches!(
+                waiter.try_recv().unwrap(),
+                Err(Error::InvalidRequest { .. })
+            ));
+        }
+
+        task.try_schedule_ready(None);
+        let mut completion = task.drivers.next().await.unwrap().unwrap();
+        completion.outcome = AttemptOutcome::Skipped(RegionBusySnafu { region_id }.build());
+        task.handle_completion(completion);
+        assert!(matches!(
+            first.try_recv().unwrap(),
+            Err(Error::RegionBusy { .. })
+        ));
+        assert!(matches!(
+            second.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        task.try_schedule_ready(None);
+        let mut completion = task.drivers.next().await.unwrap().unwrap();
+        completion.outcome = AttemptOutcome::Published;
+        task.handle_completion(completion);
+        second.try_recv().unwrap().unwrap();
+        assert!(!task.pending_manual.contains_key(&region_id));
         engine.stop().await.unwrap();
     }
 
@@ -4939,14 +4704,7 @@ mod tests {
         let mut task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
 
         let (sender, waiter) = oneshot::channel();
-        task.pending_manual
-            .entry(region_id)
-            .or_default()
-            .push_back(PendingManual {
-                origin: Arc::downgrade(&region),
-                sender,
-            });
-        task.enqueue_ready(region_id, MaintenanceTrigger::Manual);
+        task.queue_manual(&region, sender);
         task.try_schedule_ready(None);
 
         assert!(matches!(
@@ -4990,13 +4748,7 @@ mod tests {
         let mut waiters = Vec::new();
         for _ in 0..2 {
             let (sender, waiter) = oneshot::channel();
-            task.pending_manual
-                .entry(region_id)
-                .or_default()
-                .push_back(PendingManual {
-                    origin: Arc::downgrade(&region),
-                    sender,
-                });
+            task.queue_manual(&region, sender);
             waiters.push(waiter);
         }
         task.fail_pending_manual(region_id, original);
@@ -5174,12 +4926,7 @@ mod tests {
             .expect("the remote merge job");
         assert_eq!(job.merge_input.inputs.len(), 6);
         assert_eq!(task.drivers.len(), 1);
-        let attempt_id = *task
-            .active_by_region
-            .get(&region_id)
-            .unwrap()
-            .first()
-            .unwrap();
+        let attempt_id = task.active_by_region[&region_id].ids[0];
 
         // The refill finds no second disjoint group and must leave the attempt alone.
         task.try_schedule_ready(None);
@@ -5311,163 +5058,114 @@ mod tests {
         engine.stop().await.unwrap();
     }
 
-    /// A replaced instance whose attempts can still be cancelled gives way to the current
-    /// instance instead of postponing its wake.
     #[tokio::test]
     async fn test_cancellable_replaced_instance_runs_the_current_instance() {
         let mut env = TestEnv::new().await;
-        let engine = env
-            .create_engine(MitoConfig {
-                schedule_compaction_after_edit: false,
-                ..Default::default()
-            })
-            .await;
-        let region_id = RegionId::new(1024, 0);
-        let create = sparse_metric_create_request("narthex");
-        let options = create.options.clone();
-        engine
-            .handle_request(region_id, RegionRequest::Create(create))
-            .await
-            .unwrap();
-        let old_region = engine.get_region(region_id).unwrap();
-        let table_dir = old_region.access_layer.table_dir().to_string();
-        crate::test_util::reopen_region(&engine, region_id, table_dir, true, options).await;
-        let region = engine.get_region(region_id).unwrap();
-        assert!(!Arc::ptr_eq(&old_region, &region));
-        seed_merge_group(&region).await;
-
-        let regions = Arc::new(RegionMap::default());
-        regions.insert_region(region.clone());
-        let resources = series_task_resources(&env, regions, Plugins::new());
-        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
-        drop(state);
-        let mut task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
-
-        let attempt_id = 31;
-        let old_state = CancellableTaskState::new();
-        task.active_by_region
-            .entry(region_id)
-            .or_default()
-            .push(attempt_id);
-        task.attempts.insert(
-            attempt_id,
-            AttemptRecord {
-                parallel_inputs: None,
-                rank: None,
-                state: old_state.clone(),
-                manual: None,
-                origin: Arc::downgrade(&old_region),
-                woken_during: None,
-            },
+        let (engine, mut task, old_region, region) = task_with_replaced_region(&mut env).await;
+        let region_id = region.region_id;
+        track_parallel_attempt(&mut task, &old_region, 31);
+        // The worker can request cancellation before the scheduler sees the replacement.
+        assert_eq!(
+            task.attempts[&31].state.request_cancel(),
+            RequestCancelResult::CancelIssued
         );
-
+        task.enqueue_ready(region_id, MaintenanceTrigger::Refill);
+        task.try_schedule_ready(None);
+        assert!(
+            task.drivers.is_empty(),
+            "an old refill cannot start a fresh batch"
+        );
         task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
         task.try_schedule_ready(None);
 
-        assert!(
-            old_state.is_cancelled(),
-            "an attempt of the replaced instance that can still be cancelled is cancelled"
-        );
-        assert!(
-            task.deferred_wakes.is_empty(),
-            "the current instance does not wait for a cancellable attempt"
-        );
-        assert_eq!(
-            task.drivers.len(),
-            1,
-            "the current instance starts its own pass"
-        );
-        let _ = tokio::time::timeout(Duration::from_secs(10), task.drivers.next()).await;
+        assert!(task.attempts[&31].state.is_cancelled());
+        assert_eq!(task.attempts[&31].woken_during, None);
+        assert_eq!(task.drivers.len(), 1);
+        assert!(task.active_by_region[&region_id].belongs_to(&region));
+        task.drivers.next().await.unwrap().unwrap();
         engine.stop().await.unwrap();
     }
 
-    /// One replaced attempt that already started committing keeps the whole wake, and the
-    /// cancellable siblings are still cancelled.
+    /// The commit is the only blocker, regardless of when a cancelled sibling
+    /// replies relative to the replacement's manual pass.
+    #[rstest::rstest]
+    #[case::commit_first_then_skip(true, OutcomeKind::Skipped)]
+    #[case::commit_first_then_publish(true, OutcomeKind::Published)]
+    #[case::cancel_first_then_skip(false, OutcomeKind::Skipped)]
+    #[case::cancel_first_then_fail(false, OutcomeKind::Failed)]
     #[tokio::test]
-    async fn test_uncancellable_replaced_instance_defers_the_whole_wake() {
+    async fn test_replaced_instance_preserves_manual_and_periodic_wakes(
+        #[case] commit_first: bool,
+        #[case] outcome: OutcomeKind,
+    ) {
         let mut env = TestEnv::new().await;
-        let engine = env
-            .create_engine(MitoConfig {
-                schedule_compaction_after_edit: false,
-                ..Default::default()
-            })
-            .await;
-        let region_id = RegionId::new(1024, 0);
-        let create = sparse_metric_create_request("narthex");
-        let options = create.options.clone();
-        engine
-            .handle_request(region_id, RegionRequest::Create(create))
-            .await
-            .unwrap();
-        let old_region = engine.get_region(region_id).unwrap();
-        let table_dir = old_region.access_layer.table_dir().to_string();
-        crate::test_util::reopen_region(&engine, region_id, table_dir, true, options).await;
-        let region = engine.get_region(region_id).unwrap();
-        assert!(!Arc::ptr_eq(&old_region, &region));
-
-        let regions = Arc::new(RegionMap::default());
-        regions.insert_region(region.clone());
-        let resources = series_task_resources(&env, regions, Plugins::new());
-        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
-        drop(state);
-        let mut task = test_series_index_task(resources, receiver, Duration::from_secs(3600));
-
-        let cancellable_id = 41;
-        let committing_id = 42;
-        let cancellable_state = CancellableTaskState::new();
-        let committing_state = CancellableTaskState::new();
-        assert!(committing_state.mark_commit_started());
-        for (attempt_id, attempt_state) in [
-            (cancellable_id, cancellable_state.clone()),
-            (committing_id, committing_state.clone()),
-        ] {
-            task.active_by_region
-                .entry(region_id)
-                .or_default()
-                .push(attempt_id);
-            task.attempts.insert(
-                attempt_id,
-                AttemptRecord {
-                    parallel_inputs: None,
-                    rank: None,
-                    state: attempt_state,
-                    manual: None,
-                    origin: Arc::downgrade(&old_region),
-                    woken_during: None,
-                },
-            );
-        }
-        let (sender, _receiver) = oneshot::channel();
-        task.pending_manual
-            .entry(region_id)
-            .or_default()
-            .push_back(PendingManual {
-                origin: Arc::downgrade(&region),
-                sender,
-            });
-
-        task.enqueue_ready(region_id, MaintenanceTrigger::Manual);
+        let (engine, mut task, old_region, region) = task_with_replaced_region(&mut env).await;
+        let region_id = region.region_id;
+        let committing = 41;
+        let cancelled = 42;
+        track_parallel_attempt(&mut task, &old_region, committing);
+        track_parallel_attempt(&mut task, &old_region, cancelled);
+        assert!(task.attempts[&committing].state.mark_commit_started());
+        let (sender, mut waiter) = oneshot::channel();
         task.enqueue_ready(region_id, MaintenanceTrigger::Periodic);
-        task.try_schedule_ready(None);
+        task.handle_manual(region, sender);
 
-        assert!(
-            cancellable_state.is_cancelled(),
-            "the cancellable sibling is cancelled"
-        );
-        assert!(
-            !committing_state.is_cancelled(),
-            "an attempt that started committing is not cancelled"
-        );
-        let deferred = task
-            .deferred_wakes
-            .get(&region_id)
-            .expect("the wake waits for the committing attempt");
-        assert!(deferred.wake.manual);
-        assert_eq!(deferred.wake.background, Some(MaintenanceTrigger::Periodic));
-        assert!(
-            task.drivers.is_empty(),
-            "the current instance waits for the committing attempt"
-        );
+        assert!(task.attempts[&cancelled].state.is_cancelled());
+        assert!(!task.attempts[&committing].state.is_cancelled());
+        assert!(task.drivers.is_empty());
+        let cancelled_completion = || DriverCompletion {
+            attempt_id: cancelled,
+            region_id,
+            outcome: AttemptOutcome::Skipped(CompactionCancelledSnafu.build()),
+        };
+        if !commit_first {
+            task.handle_completion(cancelled_completion());
+            assert!(task.ready.is_empty(), "the commit still blocks dispatch");
+        }
+        task.handle_completion(DriverCompletion {
+            attempt_id: committing,
+            region_id,
+            outcome: AttemptOutcome::Published,
+        });
+        task.collect_pending();
+        task.try_schedule_ready(None);
+        assert_eq!(task.drivers.len(), 1);
+        let manual_id = task.active_by_region[&region_id].ids[0];
+        if commit_first {
+            task.handle_completion(cancelled_completion());
+            task.collect_pending();
+            assert!(task.ready.is_empty());
+            assert_eq!(task.active_by_region[&region_id].ids, [manual_id]);
+        }
+
+        // Drive the completion independently of I/O on the synthetic input files.
+        let mut completion = task.drivers.next().await.unwrap().unwrap();
+        assert_eq!(completion.attempt_id, manual_id);
+        completion.outcome = match outcome {
+            OutcomeKind::Published => AttemptOutcome::Published,
+            OutcomeKind::Skipped => AttemptOutcome::Skipped(RegionBusySnafu { region_id }.build()),
+            OutcomeKind::Failed => {
+                AttemptOutcome::Failed(SeriesIndexMergeExpiredSnafu { region_id }.build())
+            }
+        };
+        task.handle_completion(completion);
+        let result = waiter.try_recv().unwrap();
+        match outcome {
+            OutcomeKind::Published => result.unwrap(),
+            OutcomeKind::Skipped => assert!(matches!(result, Err(Error::RegionBusy { .. }))),
+            OutcomeKind::Failed => {
+                assert!(matches!(result, Err(Error::SeriesIndexMergeExpired { .. })))
+            }
+        }
+        if outcome == OutcomeKind::Failed {
+            assert!(task.suppressed.contains_key(&region_id));
+            assert!(task.ready.is_empty());
+        } else {
+            assert_eq!(task.ready.len(), 1);
+            let wake = &task.ready_wakes[&region_id];
+            assert!(!wake.manual);
+            assert_eq!(wake.background, Some(MaintenanceTrigger::Periodic));
+        }
         engine.stop().await.unwrap();
     }
 }
