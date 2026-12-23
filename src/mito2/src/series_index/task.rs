@@ -1010,15 +1010,17 @@ impl SeriesIndexTask {
     }
 
     /// Secures node-wide admission for a region parked on this worker's local slot.
-    fn reserve_dispatch(&mut self, permit: &mut Option<OwnedSemaphorePermit>) {
+    ///
+    /// A manual caller is waiting, and when the slot belongs to a driver of this worker
+    /// that driver reports its completion, which resumes both resources. Otherwise parked
+    /// work must not take the last permit from work that can already run: an externally
+    /// held slot never reports, so the queued work would wait for nothing.
+    fn reserve_dispatch(&mut self, permit: &mut Option<OwnedSemaphorePermit>, manual: bool) {
         if self.reserved_dispatch.is_some() {
             return;
         }
-        // Leave admission to the work queued behind the parked region: on a node with a
-        // single permit, holding it here would stall that work until the slot frees, and
-        // parked work is served first on the next pass anyway.
         let free = self.dispatch_semaphore.available_permits() + usize::from(permit.is_some());
-        if !self.ready.is_empty() && free <= 1 {
+        if !manual && !self.ready.is_empty() && free <= 1 && self.drivers.is_empty() {
             return;
         }
         self.reserved_dispatch = permit
@@ -1029,11 +1031,15 @@ impl SeriesIndexTask {
     /// Whether a background wake provably has nothing to select.
     ///
     /// A flush that leads to fewer than one group returns no selection and would reserve
-    /// node-wide admission for nothing while it waits for the slot. A periodic pass still
-    /// runs because it also repairs a stale partition scope.
+    /// node-wide admission for nothing while it waits for the slot. A periodic pass also
+    /// repairs a stale partition scope, so only an empty inventory is a guaranteed no-op.
     fn wake_selects_nothing(&self, region: &MitoRegionRef, trigger: MaintenanceTrigger) -> bool {
-        trigger == MaintenanceTrigger::Flush
-            && region.version().ssts.series_indexes().len() < self.merge_fan_in
+        let files = region.version().ssts.series_indexes().len();
+        match trigger {
+            MaintenanceTrigger::Flush => files < self.merge_fan_in,
+            MaintenanceTrigger::Periodic => files == 0,
+            _ => false,
+        }
     }
 
     /// Whether the event loop awaits this worker's only local execution slot.
@@ -1152,7 +1158,7 @@ impl SeriesIndexTask {
                 && self.resources.local_semaphore.available_permits() == 0
                 && self.runs_only_locally(&region)
             {
-                self.reserve_dispatch(&mut permit);
+                self.reserve_dispatch(&mut permit, wake.manual);
                 parked.push((region_id, wake));
                 continue;
             }
@@ -1231,7 +1237,7 @@ impl SeriesIndexTask {
                             // dispatch permit still bounds the attempts in flight. The driver
                             // holding the slot reports its completion, which resumes the queue.
                             permit = Some(dispatch_permit);
-                            self.reserve_dispatch(&mut permit);
+                            self.reserve_dispatch(&mut permit, wake.manual);
                             // The selection consumed a planned group; re-plan on the next pass.
                             self.planned.remove(&region_id);
                             parked.push((region_id, wake));
@@ -4401,6 +4407,78 @@ mod tests {
             .await
             .expect("the task stops")
             .unwrap();
+        engine.stop().await.unwrap();
+    }
+
+    /// A background wake that cannot select anything must not take admission from work
+    /// that can already run, whether it is a short inventory or an empty periodic sweep.
+    #[tokio::test]
+    async fn test_empty_region_does_not_take_admission_from_queued_work() {
+        let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let plugins = remote_plugins(Arc::new(BlockingMerger {
+            jobs: job_tx,
+            release: release.clone(),
+        }));
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine_with_plugins(
+                MitoConfig {
+                    experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                    schedule_compaction_after_edit: false,
+                    ..Default::default()
+                },
+                plugins.clone(),
+            )
+            .await;
+        let empty_id = RegionId::new(1024, 0);
+        let empty_region = create_local_only_series_region(&engine, empty_id).await;
+        let remote_id = RegionId::new(1024, 1);
+        create_series_region(&engine, remote_id, Some(false)).await;
+        let remote_region = engine.get_region(remote_id).unwrap();
+        seed_merge_group(&remote_region).await;
+
+        let regions = Arc::new(RegionMap::default());
+        regions.insert_region(empty_region);
+        regions.insert_region(remote_region);
+        let resources = series_task_resources(&env, regions, plugins);
+        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
+        drop(state);
+        let dispatch = Arc::new(Semaphore::new(2));
+        let mut task = test_series_index_task_with_dispatch(
+            resources.clone(),
+            receiver,
+            Duration::from_secs(3600),
+            dispatch.clone(),
+        );
+
+        let busy = resources
+            .local_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        task.enqueue_ready(empty_id, MaintenanceTrigger::Periodic);
+        task.enqueue_ready(remote_id, MaintenanceTrigger::Periodic);
+        task.try_schedule_ready(None);
+        assert!(
+            task.reserved_dispatch.is_none(),
+            "a region with no series index has nothing to wait for"
+        );
+        assert_eq!(
+            task.drivers.len(),
+            1,
+            "the remote region keeps the permit the empty region would have held"
+        );
+        let _job = tokio::time::timeout(Duration::from_secs(10), job_rx.recv())
+            .await
+            .expect("the remote region is dispatched")
+            .expect("the remote merge job");
+        drop(busy);
+        release.add_permits(4);
+        while !task.drivers.is_empty() {
+            let _ = tokio::time::timeout(Duration::from_secs(10), task.drivers.next()).await;
+        }
         engine.stop().await.unwrap();
     }
 
