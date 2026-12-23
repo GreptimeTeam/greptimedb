@@ -369,26 +369,34 @@ pub(super) fn record_group_io(
     metrics.ipc_group_range_wall += started.elapsed();
 }
 
-/// Records ranges read together and returns how many loaded bytes, and how many bytes. The page
-/// that holds a directory often holds the payload too, so its lookup counts as a payload one.
+/// Records ranges of one group read together. A page can hold the group's `directory` next to its
+/// samples and keys, so everything loaded except the directory counts as payload, whichever
+/// range loaded it.
 fn record_range_io(
     metrics: &mut SamplesReadMetrics,
     stats: &[PageFetchStats],
+    directory: &Range<u64>,
     started: Instant,
-) -> (u64, u64) {
-    let reads = stats.iter().filter(|s| s.loaded_bytes > 0).count() as u64;
-    let bytes = stats.iter().map(|s| s.loaded_bytes).sum::<u64>();
+) {
+    let (mut reads, mut bytes) = (0, 0);
+    for stats in stats {
+        let loaded = stats.loaded_bytes();
+        let in_directory = stats
+            .loaded_ranges
+            .iter()
+            .map(|r| {
+                let end = r.end.min(directory.end);
+                end.saturating_sub(r.start.max(directory.start))
+            })
+            .sum::<u64>();
+        reads += u64::from(loaded > 0);
+        bytes += loaded;
+        metrics.payload_reads += u64::from(loaded > in_directory);
+        metrics.fetched_bytes += loaded - in_directory;
+        metrics.payload_cache_hits += stats.cache_hit as u64;
+        metrics.payload_cache_misses += stats.cache_miss as u64;
+    }
     record_group_io(metrics, reads, bytes as usize, started);
-    metrics.payload_cache_hits += stats.iter().map(|s| s.cache_hit as u64).sum::<u64>();
-    metrics.payload_cache_misses += stats.iter().map(|s| s.cache_miss as u64).sum::<u64>();
-    (reads, bytes)
-}
-
-/// Records ranges of sample and key bytes read together. Cached bytes are not fetched.
-fn record_payload_io(metrics: &mut SamplesReadMetrics, stats: &[PageFetchStats], started: Instant) {
-    let (reads, bytes) = record_range_io(metrics, stats, started);
-    metrics.payload_reads += reads;
-    metrics.fetched_bytes += bytes;
 }
 
 /// Reads one range of a group. Partitions of a scan often share a page, so the page cache serves
@@ -406,9 +414,13 @@ async fn read_range(
             .ok_or_else(|| invalid("missing cached IPC range"))?;
         return Ok((bytes, stats));
     }
-    let bytes = area.reader.read(range).await.context(OpenDalSnafu)?;
+    let bytes = area
+        .reader
+        .read(range.clone())
+        .await
+        .context(OpenDalSnafu)?;
     let stats = PageFetchStats {
-        loaded_bytes: bytes.len() as u64,
+        loaded_ranges: vec![range],
         ..Default::default()
     };
     Ok((bytes, stats))
@@ -486,6 +498,7 @@ impl Decoder {
                 .checked_sub(start)
                 .is_some_and(|size| size <= MAX_COALESCED_GROUP);
         let whole = whole || prefetched.is_some();
+        let directory_range = reference.offset..end;
         let window_start = if whole { start } else { reference.offset };
         let window_bytes = if prefetched.is_none() {
             (end - window_start) as usize
@@ -499,12 +512,7 @@ impl Decoder {
         } else {
             let read_started = Instant::now();
             let (window, stats) = read_range(reader, window_start..end, reservation).await?;
-            let (reads, bytes) = record_range_io(metrics, &[stats], read_started);
-            if whole {
-                metrics.payload_reads += reads;
-                // The window also holds the directory.
-                metrics.fetched_bytes += bytes.min(reference.offset - start);
-            }
+            record_range_io(metrics, &[stats], &directory_range, read_started);
             window
         };
         require(
@@ -594,7 +602,7 @@ impl Decoder {
                 bytes.len() as u64 == group.key_end - start,
                 "truncated IPC payload window",
             )?;
-            record_payload_io(metrics, &[stats], started);
+            record_range_io(metrics, &[stats], &directory_range, started);
             metrics.columnar_payload_fetch_wall += started.elapsed();
             Some(bytes)
         } else {
@@ -708,7 +716,7 @@ impl Decoder {
             } else if by_id {
                 let (payload, stats) =
                     read_range(reader, group.start..group.payload_end, reservation).await?;
-                record_payload_io(metrics, &[stats], sample_started);
+                record_range_io(metrics, &[stats], &directory_range, sample_started);
                 payload
             } else {
                 // The directory already selected these key bytes. Both reads are required
@@ -723,7 +731,12 @@ impl Decoder {
                     "truncated IPC key window",
                 )?;
                 key_window = keys;
-                record_payload_io(metrics, &[payload_stats, key_stats], sample_started);
+                record_range_io(
+                    metrics,
+                    &[payload_stats, key_stats],
+                    &directory_range,
+                    sample_started,
+                );
                 payload
             };
             metrics.columnar_payload_fetch_wall += sample_started.elapsed();
@@ -850,7 +863,7 @@ impl Decoder {
                         key_window.len() as u64 == key_range.end - key_range.start,
                         "truncated IPC key window",
                     )?;
-                    record_payload_io(metrics, &[stats], key_started);
+                    record_range_io(metrics, &[stats], &directory_range, key_started);
                 }
                 key_window.slice(
                     (range.start - key_range.start) as usize
@@ -978,4 +991,33 @@ pub(super) fn flat_page_schema(projected: &Schema) -> SchemaRef {
         false,
     )));
     Arc::new(Schema::new(fields))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_page_hits_count_only_loaded_payload() {
+        // The directory starts in the first page and ends in the second.
+        let directory = 90..110;
+        for (loaded, reads, fetched) in [
+            (vec![0..100], 1, 90),
+            (vec![100..200], 1, 90),
+            (vec![0..100, 100..200], 1, 180),
+            (vec![90..110], 0, 0),
+            (vec![], 0, 0),
+        ] {
+            let mut metrics = SamplesReadMetrics::default();
+            let stats = PageFetchStats {
+                loaded_ranges: loaded,
+                ..Default::default()
+            };
+            record_range_io(&mut metrics, &[stats], &directory, Instant::now());
+            assert_eq!(
+                (metrics.payload_reads, metrics.fetched_bytes),
+                (reads, fetched)
+            );
+        }
+    }
 }

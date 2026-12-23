@@ -152,8 +152,8 @@ async fn pooled_pages_share_one_batch_while_first_caller_is_paused() {
         .unwrap();
     let (original, first_stats) = first.await.unwrap();
     assert_eq!(other, original);
-    assert_eq!(stats.loaded_bytes, 0);
-    assert_eq!(first_stats.loaded_bytes, 8);
+    assert_eq!(stats.loaded_bytes(), 0);
+    assert_eq!(first_stats.loaded_ranges, [0..4, 4..8]);
     assert_eq!(*reader.batches.lock().unwrap(), vec![vec![0..4, 4..8]]);
 }
 
@@ -180,9 +180,10 @@ async fn closed_pool_reads_only_missing_pages_without_caching() {
         ]
     );
     assert_eq!(
-        (stats.cache_hit, stats.cache_miss, stats.loaded_bytes),
+        (stats.cache_hit, stats.cache_miss, stats.loaded_bytes()),
         (1, 1, 4)
     );
+    assert_eq!(stats.loaded_ranges, [4..8]);
     assert_eq!(reader.count(), 2);
     assert!(!cache.contains(&1, 1).await);
 }

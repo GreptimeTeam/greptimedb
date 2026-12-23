@@ -3635,8 +3635,11 @@ async fn concurrent_ipc_reads_share_cached_pages() {
         }
         assert_eq!(expected_reads, reads.lock().unwrap().len());
         reads.lock().unwrap().clear();
-        // The directory read loads the page, so the payload only hits it.
+        // One directory read loads the page with every sample, so the payload only hits it.
         let report = format!("{round:?}");
+        let directory = group.root.payload.end().unwrap() - group.root.payload.offset;
+        let fetched = format!("\"fetched\": {}", bytes.len() as u64 - directory);
+        assert_eq!(expected_reads == 1, report.contains(&fetched), "{report}");
         assert_eq!(
             expected_reads == 1,
             report.contains("\"payload_cache_misses\""),

@@ -1221,8 +1221,8 @@ async fn decode_column_chunk(
     {
         (
             bytes.pop().unwrap(),
-            u64::from(stats.loaded_bytes > 0),
-            stats.loaded_bytes,
+            u64::from(stats.loaded_bytes() > 0),
+            stats.loaded_bytes(),
         )
     } else {
         let bytes = area.reader.read(range).await.context(OpenDalSnafu)?;
@@ -1387,8 +1387,8 @@ async fn prefetch_projection(
     let (payloads, read_count, fetched) = match area.cached_ranges(&ranges, None).await? {
         Some((payloads, stats)) => (
             payloads,
-            u64::from(stats.loaded_bytes > 0),
-            stats.loaded_bytes,
+            u64::from(stats.loaded_bytes() > 0),
+            stats.loaded_bytes(),
         ),
         None => {
             let payloads = area.reader.fetch(ranges).await.context(OpenDalSnafu)?;

@@ -1830,9 +1830,9 @@ async fn fetch_ranges(
     if let Some((buffers, stats)) = cached {
         metrics.columnar_payload_fetch_wall += started.elapsed();
         metrics.payload_cache_misses += stats.cache_miss as u64;
-        metrics.payload_reads += u64::from(stats.loaded_bytes > 0);
+        metrics.payload_reads += u64::from(stats.loaded_bytes() > 0);
         metrics.payload_cache_hits += stats.cache_hit as u64;
-        metrics.fetched_bytes += stats.loaded_bytes;
+        metrics.fetched_bytes += stats.loaded_bytes();
         return Ok(buffers);
     }
 
