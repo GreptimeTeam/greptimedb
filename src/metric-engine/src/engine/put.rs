@@ -15,7 +15,6 @@
 use std::collections::HashMap;
 
 use api::helper::ColumnDataTypeWrapper;
-use api::v1::value::ValueData;
 use api::v1::{
     ColumnSchema, PrimaryKeyEncoding as PrimaryKeyEncodingProto, Row, Rows, SemanticType, Value,
     WriteHint,
@@ -687,14 +686,6 @@ impl MetricEngineInner {
                     ),
                 }
             );
-            // The frontend supplies the IDs. Mito checks the encoding once per dictionary key.
-            ensure!(
-                !encoded || matches!(row.values[0].value_data, Some(ValueData::BinaryValue(_))),
-                InvalidRequestSnafu {
-                    region_id: logical_region_id,
-                    reason: "expected a non-null binary __primary_key",
-                }
-            );
         }
 
         let logical_columns = self
@@ -867,6 +858,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
+    use api::v1::value::ValueData;
     use api::v1::{ColumnDataType, ColumnSchema as PbColumnSchema};
     use common_error::ext::ErrorExt;
     use common_error::status_code::StatusCode;
