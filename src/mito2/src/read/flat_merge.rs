@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use async_stream::try_stream;
 use common_telemetry::debug;
 use datatypes::arrow::array::{Array, ArrayRef, AsArray, BinaryBuilder, UInt32Array, UInt64Array};
-use datatypes::arrow::buffer::Buffer;
+
 use datatypes::arrow::compute::interleave;
 use datatypes::arrow::datatypes::{ArrowNativeType, BinaryType, DataType, SchemaRef, Utf8Type};
 use datatypes::arrow::error::ArrowError;
@@ -570,8 +570,8 @@ enum SortKeys {
         indices: PrimaryKeyArray,
         values: BinaryArray,
     },
-    /// A dense samples block already supplies its exact key separately.
-    Uniform(Buffer),
+    /// One order-preserving sparse prefix for the entire typed block.
+    Uniform([u8; 22]),
 }
 
 impl SortKeys {
@@ -593,7 +593,7 @@ impl SortKeys {
         }
     }
 
-    fn run(&self, row: usize, end: usize) -> (Buffer, usize) {
+    fn run(&self, row: usize, end: usize) -> (&[u8], usize) {
         match self {
             Self::Dictionary { indices, values } => {
                 let key_index = indices.keys().value(row);
@@ -603,12 +603,9 @@ impl SortKeys {
                         .take_while(|&&index| index == key_index)
                         .count();
                 let range = self.byte_range(row);
-                (
-                    values.values().slice_with_length(range.start, range.len()),
-                    end,
-                )
+                (&values.value_data()[range], end)
             }
-            Self::Uniform(key) => (key.clone(), end),
+            Self::Uniform(key) => (key, end),
         }
     }
 }

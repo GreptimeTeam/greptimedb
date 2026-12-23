@@ -27,7 +27,6 @@ use crate::heartbeat::handler::{HandlerContext, InstructionHandler};
 
 pub struct FlushRegionsHandler;
 
-#[async_trait::async_trait]
 impl InstructionHandler for FlushRegionsHandler {
     type Instruction = FlushRegions;
 

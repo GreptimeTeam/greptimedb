@@ -37,15 +37,17 @@ use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use operator::insert::{Inserter, admit_row_insert_batches, admit_write};
 use otel_arrow_rust::proto::opentelemetry::collector::metrics::v1::ExportMetricsServiceRequest;
 use pipeline::{GreptimePipelineParams, PipelineWay};
-use servers::error::{self, AuthSnafu, Result as ServerResult};
-use servers::http::prom_store::PHYSICAL_TABLE_PARAM;
-use servers::interceptor::{OpenTelemetryProtocolInterceptor, OpenTelemetryProtocolInterceptorRef};
-use servers::otlp;
-use servers::otlp::trace::span::TraceSpanGroup;
-use servers::query_handler::{
+use servers_api::error::{self, AuthSnafu, Result as ServerResult};
+use servers_api::http::prom_store::PHYSICAL_TABLE_PARAM;
+use servers_api::interceptor::{
+    OpenTelemetryProtocolInterceptor, OpenTelemetryProtocolInterceptorRef,
+};
+use servers_api::otlp;
+use servers_api::otlp::trace::span::TraceSpanGroup;
+use servers_api::query_handler::{
     MetricsIngestOutcome, OpenTelemetryProtocolHandler, PipelineHandlerRef, TraceIngestOutcome,
 };
-use servers::request_memory_limiter::ServerMemoryLimiter;
+use servers_api::request_memory_limiter::ServerMemoryLimiter;
 use session::context::QueryContextRef;
 use session::protocol_ctx::OtlpMetricCtx;
 use session::write_progress::WriteProgress;
@@ -109,7 +111,7 @@ impl OpenTelemetryProtocolHandler for Instance {
 
         let interceptor_ref = self
             .plugins
-            .get::<OpenTelemetryProtocolInterceptorRef<servers::error::Error>>();
+            .get::<OpenTelemetryProtocolInterceptorRef<servers_api::error::Error>>();
         interceptor_ref.pre_execute(ctx.clone())?;
         let ctx = Arc::new(ctx.fork());
 
@@ -180,7 +182,7 @@ impl OpenTelemetryProtocolHandler for Instance {
                 .physical_tables
                 .contains_key(exemplar.metric.as_ref())
         });
-        servers::metrics::EXEMPLARS_DROPPED_TOTAL
+        servers_api::metrics::EXEMPLARS_DROPPED_TOTAL
             .with_label_values(&["otlp"])
             .inc_by((before - exemplars.len()) as u64);
         if !exemplars.is_empty() {
@@ -200,7 +202,7 @@ impl OpenTelemetryProtocolHandler for Instance {
             && let Some((limiter, held_bytes)) = memory_limiter
         {
             let bytes =
-                servers::exemplar::estimated_row_bytes(std::iter::once(exemplars.as_slice()))
+                servers_api::exemplar::estimated_row_bytes(std::iter::once(exemplars.as_slice()))
                     .and_then(|bytes| u64::try_from(bytes).ok())
                     .ok_or_else(|| {
                         error::MemoryLimitExceededSnafu.into_error(
@@ -235,7 +237,7 @@ impl OpenTelemetryProtocolHandler for Instance {
             ctx
         };
         let exemplar_rows = exemplars.len();
-        let exemplars = servers::exemplar::ExemplarBatch::try_new(exemplars)?;
+        let exemplars = servers_api::exemplar::ExemplarBatch::try_new(exemplars)?;
         let total_rows = rows.checked_add(exemplar_rows).ok_or_else(|| {
             error::InvalidOtlpMetricInputSnafu {
                 reason: "combined metric and exemplar row count overflow",
@@ -402,7 +404,7 @@ impl OpenTelemetryProtocolHandler for Instance {
 
         let interceptor_ref = self
             .plugins
-            .get::<OpenTelemetryProtocolInterceptorRef<servers::error::Error>>();
+            .get::<OpenTelemetryProtocolInterceptorRef<servers_api::error::Error>>();
         interceptor_ref.pre_execute(ctx.clone())?;
         let ctx = Arc::new(ctx.fork());
 
@@ -440,7 +442,7 @@ impl OpenTelemetryProtocolHandler for Instance {
 
         let interceptor_ref = self
             .plugins
-            .get::<OpenTelemetryProtocolInterceptorRef<servers::error::Error>>();
+            .get::<OpenTelemetryProtocolInterceptorRef<servers_api::error::Error>>();
         interceptor_ref.pre_execute(ctx.clone())?;
         let ctx = Arc::new(ctx.fork());
 

@@ -625,7 +625,7 @@ fn assert_chunk(
     values: &[Option<f64>],
     last: bool,
 ) {
-    assert_eq!(actual.primary_key.as_slice(), key);
+    assert_eq!(actual.identity.primary_key().unwrap().as_slice(), key);
     assert_eq!(
         (0..actual.time.len())
             .map(|i| actual.time.timestamp(i).unwrap())
@@ -1119,7 +1119,10 @@ async fn the_declared_description_is_retained_and_no_binding_is_invented() {
     });
     let mut out = unpack_raw_series(source, None).unwrap();
     let decoded = out.next().await.unwrap().unwrap();
-    assert_eq!(decoded.primary_key.as_slice(), b"encoded-complete-key");
+    assert_eq!(
+        decoded.identity.primary_key().unwrap().as_slice(),
+        b"encoded-complete-key"
+    );
     assert!(decoded.metric.is_none());
     assert_eq!(
         out.label_decode_spec(),
@@ -2432,7 +2435,7 @@ async fn pack_emits_oversized_legal_rows_whole() {
         .unwrap();
         assert_eq!(chunks.len(), 1);
         let chunk = &chunks[0];
-        assert_eq!(chunk.primary_key.as_slice(), key);
+        assert_eq!(chunk.identity.primary_key().unwrap().as_slice(), key);
         assert!(chunk.is_last);
         assert_eq!(chunk.time.len(), SAMPLES);
         assert_eq!(chunk.time.timestamp(0), Some(0));
@@ -2582,7 +2585,10 @@ async fn multirow_ipc_roundtrip_preserves_cross_chunk_variable_segments() {
     ];
     for (expected, last) in rows {
         let chunk = decoded.next().await.unwrap().unwrap();
-        assert_eq!(chunk.primary_key.as_slice(), b"series-key");
+        assert_eq!(
+            chunk.identity.primary_key().unwrap().as_slice(),
+            b"series-key"
+        );
         assert_eq!(chunk.is_last, last);
         assert_metric(&chunk, None);
         assert_eq!(chunk.time.len(), expected.len());
@@ -4040,7 +4046,10 @@ async fn unpack_round_trips_a_key_frame_and_rejects_one_without_a_description() 
     let (source, _, _) = df_source(vec![batch.clone()], declared.clone());
     let mut decoded = unpack_raw_series(source, Some(schema())).unwrap();
     let chunk = decoded.next().await.unwrap().unwrap();
-    assert_eq!(chunk.primary_key.as_slice(), b"encoded-complete-key");
+    assert_eq!(
+        chunk.identity.primary_key().unwrap().as_slice(),
+        b"encoded-complete-key"
+    );
 
     // A frame that omits the description is not decodable from the schema alone. The producer
     // cannot write one, so the entry is dropped from the frame it did write: the reader is what has
@@ -4225,7 +4234,10 @@ async fn unpack_pack_unpack_preserves_the_description_and_the_ordering() {
     assert_eq!(again.label_decode_spec(), Some(&description));
     assert_eq!(again.ordering(), SeriesOrdering::KeyThenTime);
     let chunk = again.next().await.unwrap().unwrap();
-    assert_eq!(chunk.primary_key.as_slice(), b"encoded-complete-key");
+    assert_eq!(
+        chunk.identity.primary_key().unwrap().as_slice(),
+        b"encoded-complete-key"
+    );
     assert!(chunk.metric.is_none(), "key chunks stay undecoded");
     assert!(again.next().await.is_none());
 }

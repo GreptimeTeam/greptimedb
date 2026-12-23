@@ -22,7 +22,7 @@ num_cpus.workspace = true
 rskafka.workspace = true
 rustls = { workspace = true, default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
 rustls-native-certs = "0.7"
-rustls-pemfile = "2.1"
+rustls-pemfile.workspace = true
 serde.workspace = true
 serde_with.workspace = true
 snafu.workspace = true

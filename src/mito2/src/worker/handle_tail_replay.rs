@@ -64,11 +64,10 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         state: CancellableTaskState,
     ) -> TailReplayTask<S> {
         TailReplayTask {
-            sst_writer: self.tail_replay_limits.new_sst_writer(
-                &region,
-                self.config.clone(),
-                self.cache_manager.clone(),
-            ),
+            sst_writer: self
+                .tail_replay_limits
+                .new_sst_writer(&region, self.config.clone(), self.cache_manager.clone())
+                .with_index_provider(self.plugins.get()),
             region,
             node_id: self.file_ref_manager.node_id(),
             wal: self.wal.clone(),

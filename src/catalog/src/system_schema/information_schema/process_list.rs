@@ -14,6 +14,9 @@
 
 use std::sync::Arc;
 
+pub use catalog_api::information_schema::process_list::{
+    CATALOG, CLIENT, ELAPSED_TIME, FRONTEND, ID, QUERY, SCHEMAS, START_TIMESTAMP,
+};
 use common_catalog::consts::INFORMATION_SCHEMA_PROCESS_LIST_TABLE_ID;
 use common_error::ext::BoxedError;
 use common_frontend::DisplayProcessId;
@@ -38,16 +41,6 @@ use crate::information_schema::Predicates;
 use crate::process_manager::ProcessManagerRef;
 use crate::system_schema::SystemTable;
 use crate::system_schema::information_schema::{InformationSchemaTableScope, InformationTable};
-
-/// Column names of `information_schema.process_list`
-pub const ID: &str = "id";
-pub const CATALOG: &str = "catalog";
-pub const SCHEMAS: &str = "schemas";
-pub const QUERY: &str = "query";
-pub const CLIENT: &str = "client";
-pub const FRONTEND: &str = "frontend";
-pub const START_TIMESTAMP: &str = "start_timestamp";
-pub const ELAPSED_TIME: &str = "elapsed_time";
 
 /// `information_schema.process_list` table implementation that tracks running
 /// queries in current cluster.

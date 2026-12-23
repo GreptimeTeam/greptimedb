@@ -19,7 +19,7 @@ use snafu::{ResultExt, ensure};
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::Token;
 
-use crate::ast::ObjectNamePartExt;
+use crate::ast::Ident;
 use crate::error::{
     self, InvalidDatabaseNameSnafu, InvalidFlowNameSnafu, InvalidTableNameSnafu, Result,
 };
@@ -246,7 +246,7 @@ impl ParserContext<'_> {
         Ok(Statement::ShowCreateView(ShowCreateView { view_name }))
     }
 
-    fn parse_show_table_name(&mut self) -> Result<String> {
+    fn parse_show_table_name(&mut self) -> Result<Ident> {
         self.parser.next_token();
         let table_name = self
             .parse_object_name()
@@ -263,10 +263,15 @@ impl ParserContext<'_> {
         );
 
         // Safety: already checked above
-        Ok(Self::canonicalize_object_name(table_name)?.0[0].to_string_unquoted())
+        Ok(Self::canonicalize_object_name(table_name)?
+            .0
+            .swap_remove(0)
+            .as_ident()
+            .cloned()
+            .unwrap())
     }
 
-    fn parse_db_name(&mut self) -> Result<Option<String>> {
+    fn parse_db_name(&mut self) -> Result<Option<Ident>> {
         self.parser.next_token();
         let db_name = self
             .parse_object_name()
@@ -284,7 +289,12 @@ impl ParserContext<'_> {
 
         // Safety: already checked above
         Ok(Some(
-            Self::canonicalize_object_name(db_name)?.0[0].to_string_unquoted(),
+            Self::canonicalize_object_name(db_name)?
+                .0
+                .swap_remove(0)
+                .as_ident()
+                .cloned()
+                .unwrap(),
         ))
     }
 
@@ -937,7 +947,7 @@ mod tests {
                              full,
                              ..
 
-                         }) if table == "test" && database.is_none() && !full));
+                         }) if table.value == "test" && database.is_none() && !full));
 
         let sql = "SHOW FULL COLUMNS from test from public";
         let result =
@@ -950,7 +960,7 @@ mod tests {
                              database: Some(database),
                              full,
                              ..
-                         }) if table == "test" && database == "public" && *full));
+                         }) if table.value == "test" && database.value == "public" && *full));
 
         let sql = "SHOW COLUMNS from test like 'disk%'";
         let result =
@@ -962,7 +972,7 @@ mod tests {
                              table,
                              kind: ShowKind::Like(ident),
                              ..
-                         }) if table == "test" && ident.to_string() == "'disk%'"));
+                         }) if table.value == "test" && ident.to_string() == "'disk%'"));
 
         let sql = "SHOW COLUMNS from test where Field = 'disk'";
         let result =
@@ -974,7 +984,7 @@ mod tests {
                              table,
                              kind: ShowKind::Where(expr),
                              ..
-                         }) if table == "test" && expr.to_string() == "Field = 'disk'"));
+                         }) if table.value == "test" && expr.to_string() == "Field = 'disk'"));
     }
 
     #[test]
@@ -999,7 +1009,7 @@ mod tests {
                              database,
                              ..
 
-                         }) if table == "test" && database.is_none()));
+                         }) if table.value == "test" && database.is_none()));
 
         let sql = "SHOW INDEX from test from public";
         let result =
@@ -1011,7 +1021,7 @@ mod tests {
                              table,
                              database: Some(database),
                              ..
-                         }) if table == "test" && database == "public"));
+                         }) if table.value == "test" && database.value == "public"));
 
         // SHOW INDEX deosn't support like
         let sql = "SHOW INDEX from test like 'disk%'";
@@ -1033,7 +1043,7 @@ mod tests {
                              table,
                              kind: ShowKind::Where(expr),
                              ..
-                         }) if table == "test" && expr.to_string() == "Field = 'disk'"));
+                         }) if table.value == "test" && expr.to_string() == "Field = 'disk'"));
     }
 
     #[test]
@@ -1058,7 +1068,7 @@ mod tests {
                              database,
                              ..
 
-                         }) if table == "test" && database.is_none()));
+                         }) if table.value == "test" && database.is_none()));
 
         let sql = "SHOW REGION from test from public";
         let result =
@@ -1070,7 +1080,7 @@ mod tests {
                              table,
                              database: Some(database),
                              ..
-                         }) if table == "test" && database == "public"));
+                         }) if table.value == "test" && database.value == "public"));
 
         // SHOW REGION deosn't support like
         let sql = "SHOW REGION from test like 'disk%'";
@@ -1092,7 +1102,7 @@ mod tests {
                              table,
                              kind: ShowKind::Where(expr),
                              ..
-                         }) if table == "test" && expr.to_string() == "Field = 'disk'"));
+                         }) if table.value == "test" && expr.to_string() == "Field = 'disk'"));
     }
 
     #[test]
@@ -1185,6 +1195,43 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[test]
+    fn test_show_roundtrips_quoted_names() {
+        let roundtrip = |sql: &str, dialect: &dyn sqlparser::dialect::Dialect| {
+            let stmt = ParserContext::create_with_dialect(sql, dialect, ParseOptions::default())
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(sql, stmt.to_string());
+        };
+        for sql in [
+            "SHOW COLUMNS IN t IN d",
+            r#"SHOW FULL COLUMNS IN "Tbl" IN "Db""#,
+            r#"SHOW INDEX IN "Tbl" IN "Db""#,
+            r#"SHOW REGION IN "Tbl" IN "Db""#,
+            r#"SHOW TABLES IN "Db""#,
+            r#"SHOW FULL TABLES IN "Db""#,
+            r#"SHOW TABLE STATUS IN "Db""#,
+            r#"SHOW FLOWS IN "Db""#,
+            r#"SHOW VIEWS IN "Db""#,
+        ] {
+            roundtrip(sql, &GreptimeDbDialect {});
+        }
+        for sql in [
+            "SHOW COLUMNS IN `Tbl`",
+            "SHOW FULL COLUMNS IN `Tbl` IN `Db`",
+            "SHOW INDEX IN `Tbl` IN `Db`",
+            "SHOW REGION IN `Tbl` IN `Db`",
+            "SHOW TABLES IN `Db`",
+            "SHOW FULL TABLES IN `Db`",
+            "SHOW TABLE STATUS IN `Db`",
+            "SHOW FLOWS IN `Db`",
+            "SHOW VIEWS IN `Db`",
+        ] {
+            roundtrip(sql, &sqlparser::dialect::MySqlDialect {});
+        }
+    }
+
     fn parse_show_table_status(sql: &str) -> ShowTableStatus {
         let result =
             ParserContext::create_with_dialect(sql, &GreptimeDbDialect {}, ParseOptions::default());
@@ -1206,7 +1253,7 @@ mod tests {
 
         let sql = "SHOW TABLE STATUS IN test";
         let stmt = parse_show_table_status(sql);
-        assert_eq!("test", stmt.database.as_ref().unwrap());
+        assert_eq!("test", stmt.database.as_ref().unwrap().value);
         assert_eq!(sql, stmt.to_string());
 
         let sql = "SHOW TABLE STATUS LIKE '%monitor'";
@@ -1217,7 +1264,7 @@ mod tests {
 
         let sql = "SHOW TABLE STATUS IN test WHERE Name = 'monitor'";
         let stmt = parse_show_table_status(sql);
-        assert_eq!("test", stmt.database.as_ref().unwrap());
+        assert_eq!("test", stmt.database.as_ref().unwrap().value);
         assert!(matches!(stmt.kind, ShowKind::Where(_)));
         assert_eq!(sql, stmt.to_string());
     }
@@ -1266,7 +1313,7 @@ mod tests {
             stmts[0],
             Statement::ShowViews(ShowViews {
                 kind: ShowKind::All,
-                database: Some("d1".to_string()),
+                database: Some(Ident::new("d1")),
             })
         );
         assert_eq!(sql, stmts[0].to_string());
@@ -1300,7 +1347,7 @@ mod tests {
             stmts[0],
             Statement::ShowFlows(ShowFlows {
                 kind: ShowKind::All,
-                database: Some("d1".to_string()),
+                database: Some(Ident::new("d1")),
             })
         );
         assert_eq!(sql, stmts[0].to_string());

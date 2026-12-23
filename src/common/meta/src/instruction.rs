@@ -1031,6 +1031,9 @@ pub struct RemapManifest {
     /// routes are published.
     #[serde(default)]
     pub validate_only: bool,
+    /// Use `RemapStagingBlob` only when all staging peers advertised support.
+    #[serde(default, skip_serializing_if = "store_api::is_false")]
+    pub use_remap_staging_blob: bool,
 }
 
 impl Display for RemapManifest {
@@ -1299,11 +1302,17 @@ pub struct EnterStagingRegionReply {
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
 pub struct EnterStagingRegionsReply {
     pub replies: Vec<EnterStagingRegionReply>,
+    /// Older datanodes can only apply a standalone manifest per target.
+    #[serde(default, skip_serializing_if = "store_api::is_false")]
+    pub supports_remap_staging_blob: bool,
 }
 
 impl EnterStagingRegionsReply {
     pub fn new(replies: Vec<EnterStagingRegionReply>) -> Self {
-        Self { replies }
+        Self {
+            replies,
+            supports_remap_staging_blob: true,
+        }
     }
 }
 
@@ -1597,6 +1606,32 @@ mod tests {
     }
 
     #[test]
+    fn test_remap_staging_blob_wire_compatibility() {
+        let legacy = concat!(
+            r#"{"type":"enter_staging_regions","replies":["#,
+            r#"{"region_id":4398046511105,"ready":true,"exists":true,"error":null}]}"#,
+        );
+        let reply: InstructionReply = serde_json::from_str(legacy).unwrap();
+        assert_eq!(serde_json::to_string(&reply).unwrap(), legacy);
+        let InstructionReply::EnterStagingRegions(reply) = reply else {
+            panic!("expected staging reply");
+        };
+        assert!(!reply.supports_remap_staging_blob);
+
+        let legacy = concat!(
+            r#"{"RemapManifest":{"region_id":4398046511105,"input_regions":[4398046511105],"#,
+            r#""region_mapping":{"4398046511105":[4398046511105,4398046511106]},"#,
+            r#""new_partition_exprs":{},"validate_only":false}}"#,
+        );
+        let remap: Instruction = serde_json::from_str(legacy).unwrap();
+        assert_eq!(serde_json::to_string(&remap).unwrap(), legacy);
+        let Instruction::RemapManifest(remap) = remap else {
+            panic!("expected remap request");
+        };
+        assert!(!remap.use_remap_staging_blob);
+    }
+
+    #[test]
     fn test_remap_manifest_wire_accepts_a_metasrv_without_validate_only() {
         // A metasrv that predates the pre-publication check sends no `validate_only` key. A new
         // datanode has to read that as an ordinary remap - the old behaviour - so a mixed
@@ -1612,6 +1647,7 @@ mod tests {
                 "col(x) >= 0 AND col(x) < 100".to_string(),
             )]),
             validate_only: true,
+            use_remap_staging_blob: false,
         }))
         .unwrap();
         wire["RemapManifest"]
@@ -1635,6 +1671,7 @@ mod tests {
             region_mapping: HashMap::from([(region_id, vec![new_region_id])]),
             new_partition_exprs: HashMap::new(),
             validate_only: true,
+            use_remap_staging_blob: false,
         }))
         .unwrap();
         assert_eq!(

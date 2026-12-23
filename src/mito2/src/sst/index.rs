@@ -84,8 +84,8 @@ use crate::request::{
 };
 use crate::schedule::scheduler::{Job, SchedulerRef};
 use crate::sst::file::{
-    ColumnIndexMetadata, FileHandle, IndexType, IndexTypes, JsonPathIndexSkip, RegionFileId,
-    RegionIndexId,
+    ColumnIndexMetadata, FileHandle, FileMeta, IndexType, IndexTypes, JsonPathIndexSkip,
+    RegionFileId, RegionIndexId,
 };
 use crate::sst::file_purger::FilePurgerRef;
 #[cfg(feature = "testing")]
@@ -219,9 +219,23 @@ pub struct IndexOutput {
     pub entries: Vec<CompletedEntry>,
     /// Configured JSON path indexes unsupported by this SST during rebuild.
     pub json_path_index_skips: Vec<JsonPathIndexSkip>,
+    /// Whether this build created the Puffin object, even if closing it failed.
+    ///
+    /// A caller that publishes no descriptor for a freshly created file must remove the
+    /// object itself: a failed close reports `file_size == 0` although the object exists.
+    pub puffin_created: bool,
 }
 
 impl IndexOutput {
+    /// Records the immutable sidecar produced for a newly created file.
+    pub fn apply_to(&self, file: &mut FileMeta) -> Result<()> {
+        file.indexes = self.build_indexes()?;
+        file.available_indexes = self.build_available_indexes();
+        file.index_version = self.version;
+        file.index_file_size = self.file_size;
+        Ok(())
+    }
+
     pub fn build_available_indexes(&self) -> IndexTypes {
         let mut kinds = SmallVec::<[kind::IndexKind; 6]>::new();
         for entry in &self.entries {
@@ -1436,7 +1450,7 @@ impl IndexBuildTask {
         self.notify_worker(BackgroundNotify::IndexBuildRetry(BuildIndexRequest {
             region_id: self.region_id,
             build_type: self.reason.clone(),
-            file_metas: vec![self.source.file_meta.clone()],
+            file_metas: vec![self.source.file_meta.clone().into()],
             result_senders: self.result_senders.clone(),
         }))
         .await;
@@ -2006,7 +2020,7 @@ mod tests {
             .update_manifest(
                 RegionLeaderState::Writable,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
-                    files_to_add: vec![file_meta.clone()],
+                    files_to_add: vec![file_meta.clone().into()],
                     files_to_remove: Vec::new(),
                     timestamp_ms: None,
                     flushed_sequence: None,

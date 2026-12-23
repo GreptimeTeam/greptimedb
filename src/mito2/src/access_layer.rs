@@ -46,7 +46,7 @@ use crate::metrics::{COMPACTION_STAGE_ELAPSED, FLUSH_ELAPSED, TAIL_REPLAY_ELAPSE
 use crate::read::FlatSource;
 use crate::region::options::IndexOptions;
 use crate::series_index::samples::bulk::NarthexBulkPart;
-use crate::sst::file::{FileHandle, FileMeta, RegionFileId, RegionIndexId, UncommittedSsts};
+use crate::sst::file::{FileHandle, FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::index::build::IndexBuildInputs;
 use crate::sst::index::intermediate::IntermediateManager;
 use crate::sst::index::puffin_manager::{PuffinManagerFactory, SstPuffinManager};
@@ -57,6 +57,11 @@ use crate::sst::parquet::reader::ParquetReaderBuilder;
 use crate::sst::parquet::writer::{ParquetWriter, SstWriteContext};
 use crate::sst::parquet::{SstInfo, WriteOptions};
 use crate::sst::{DEFAULT_WRITE_CONCURRENCY, FormatType};
+
+pub use crate::sst::narthex::{
+    NarthexSeriesWriter, SamplesRowObserver, write_narthex_pair, write_narthex_pair_with_observer,
+    write_narthex_samples,
+};
 
 pub type AccessLayerRef = Arc<AccessLayer>;
 /// SST write results.
@@ -252,11 +257,7 @@ impl AccessLayer {
 
     /// Deletes the directory of an exclusively owned or fenced artifact.
     pub(crate) async fn delete_narthex_dir(&self, dir: &str) -> Result<()> {
-        match self.object_store.delete_with(dir).recursive(true).await {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error).context(OpenDalSnafu),
-        }
+        crate::sst::narthex::delete_narthex_dir(&self.object_store, dir).await
     }
 
     /// Deletes `parts`, the objects one GC pass listed and judged, and then the
@@ -435,50 +436,14 @@ impl AccessLayer {
         source: FlatSource,
         use_file_sequence: bool,
     ) -> Result<(SstInfo, FileMeta)> {
-        let region_id = metadata.region_id;
-        let request = SstWriteRequest {
+        write_narthex_pair(
+            self.object_store(),
+            &self.build_region_dir(metadata.region_id),
             metadata,
             source,
-            op_type: OperationType::Flush,
-            sst_write_format: FormatType::Narthex,
-            max_sequence: None,
-            preserve_row_sequence: false,
-            cache_manager: Default::default(),
-            index_build_inputs: None,
-            index_options: Default::default(),
-            index_config: Default::default(),
-            inverted_index_config: Default::default(),
-            fulltext_index_config: Default::default(),
-            bloom_filter_index_config: Default::default(),
-        };
-        let files = Arc::new(UncommittedSsts::new(region_id, self.clone(), None));
-        let result = crate::sst::narthex::write_samples(
-            self,
-            request,
-            None,
-            Some(files.clone()),
-            None,
-            true,
             use_file_sequence,
         )
         .await
-        .and_then(|(mut samples, index)| {
-            if samples.len() == 1
-                && let Some(pair) = samples.pop().zip(index)
-            {
-                return Ok(pair);
-            }
-            crate::error::InvalidRequestSnafu {
-                region_id,
-                reason: "expected a nonempty Narthex sample/index pair",
-            }
-            .fail()
-        });
-        if result.is_err() {
-            // Samples may already be finalized when the series writer fails.
-            files.cleanup().await;
-        }
-        result
     }
 
     /// Writes SSTs with explicit ownership and cooperative cancellation.
@@ -506,20 +471,12 @@ impl AccessLayer {
             provider.can_merge_inputs &= write_opts.max_file_size.is_none();
         }
         let context = context.unwrap_or_default();
-        let override_sequence = request.sequence_override();
         if request.sst_write_format == FormatType::Narthex {
-            return crate::sst::narthex::write_samples(
-                self,
-                request,
-                override_sequence,
-                context.guard,
-                context.cancellation,
-                false,
-                false,
-            )
-            .await
-            .map(|(samples, _)| samples);
+            return crate::sst::narthex::write_samples(self, request, context, false)
+                .await
+                .map(|(samples, _)| samples);
         }
+        let override_sequence = request.sequence_override();
         let guard = context.guard.clone();
         let cancellation = context.cancellation.clone();
         let op_type = request.op_type;

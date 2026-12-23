@@ -17,22 +17,16 @@ use std::sync::Arc;
 use common_config::KvBackendConfig;
 use common_error::ext::BoxedError;
 use common_meta::kv_backend::{ClosableKvBackendRef, KvBackendRef};
-use common_telemetry::{debug, info};
 use log_store::raft_engine::RaftEngineBackend;
-use snafu::{ResultExt, ensure};
-use url::Url;
+use snafu::ResultExt;
 
-use crate::error::{InvalidUrlSchemeSnafu, OpenMetadataKvBackendSnafu, ParseUrlSnafu, Result};
+use crate::error::{OpenMetadataKvBackendSnafu, Result};
 
 /// Opens the metadata kvbackend, which the caller has to close on shutdown.
 pub fn open_metadata_kvbackend(
     dir: String,
     config: KvBackendConfig,
 ) -> Result<ClosableKvBackendRef> {
-    info!(
-        "Creating metadata kvbackend with dir: {}, config: {:?}",
-        dir, config
-    );
     let kv_backend = RaftEngineBackend::try_open_with_cfg(dir, &config)
         .map_err(BoxedError::new)
         .context(OpenMetadataKvBackendSnafu)?;
@@ -45,32 +39,25 @@ pub fn build_metadata_kvbackend(dir: String, config: KvBackendConfig) -> Result<
     open_metadata_kvbackend(dir, config).map(|kv_backend| kv_backend as KvBackendRef)
 }
 
-/// Builds the metadata kvbackend from a list of URLs.
+/// Builds the metadata kvbackend from a RaftEngine URL.
 pub fn build_metadata_kv_from_url(url: &str) -> Result<KvBackendRef> {
-    debug!("Building metadata kvbackend from url: {}", url);
-    let url = Url::parse(url).context(ParseUrlSnafu { url })?;
-    ensure!(
-        url.scheme() == "raftengine",
-        InvalidUrlSchemeSnafu {
-            scheme: url.scheme(),
-        }
-    );
-
-    let path = normalize_raftengine_path(url.path());
-    build_metadata_kvbackend(path, Default::default())
+    Ok(Arc::new(RaftEngineBackend::try_open_from_url(url)?))
 }
 
-fn normalize_raftengine_path(path: &str) -> String {
-    if cfg!(windows) {
-        let mut path = path.replace('\\', "/");
-        if let Some(stripped) = path.strip_prefix('/') {
-            let bytes = stripped.as_bytes();
-            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-                path = stripped.to_string();
-            }
-        }
-        path
-    } else {
-        path.to_string()
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::Error;
+
+    #[test]
+    fn test_metadata_url_errors() {
+        assert!(matches!(
+            build_metadata_kv_from_url("not a URL"),
+            Err(Error::ParseUrl { url, .. }) if url == "not a URL"
+        ));
+        assert!(matches!(
+            build_metadata_kv_from_url("http://localhost/metadata"),
+            Err(Error::InvalidUrlScheme { scheme }) if scheme == "http"
+        ));
     }
 }

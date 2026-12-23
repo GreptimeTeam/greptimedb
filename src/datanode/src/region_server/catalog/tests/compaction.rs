@@ -28,7 +28,7 @@ use mito2::engine::listener::EventListener;
 use mito2::test_util::{
     CreateRequestBuilder, TestEnv, build_rows_for_key, flush_region, put_rows, rows_schema,
 };
-use servers::grpc::region_server::RegionServerHandler;
+use servers_api::grpc::region_server::RegionServerHandler;
 use store_api::compaction_task::CompactionTaskEntry;
 use store_api::region_engine::RegionEngine;
 use store_api::region_request::{RegionCompactRequest, RegionRequest};

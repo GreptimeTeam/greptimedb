@@ -14,6 +14,8 @@
 
 //! Utilities for testing.
 
+use std::sync::Arc;
+
 use api::v1::value::ValueData;
 use api::v1::{ColumnDataType, ColumnSchema as PbColumnSchema, Row, SemanticType, Value};
 use common_meta::ddl::utils::parse_column_metadatas;
@@ -26,6 +28,7 @@ use mito2::engine::MitoEngine;
 use mito2::test_util::TestEnv as MitoTestEnv;
 use object_store::ObjectStore;
 use object_store::util::join_dir;
+use store_api::logstore::LogStore;
 use store_api::metadata::ColumnMetadata;
 use store_api::metric_engine_consts::{
     ALTER_PHYSICAL_EXTENSION_KEY, LOGICAL_TABLE_METADATA_KEY, METRIC_ENGINE_NAME,
@@ -141,6 +144,16 @@ impl TestEnv {
             .reopen_engine(self.mito.clone(), mito_config)
             .await;
         self.metric = MetricEngine::try_new(self.mito.clone(), config).unwrap();
+    }
+
+    /// Replaces both engines with ones running over `log_store`, keeping the data home.
+    pub async fn reopen_engine_on_log_store<S: LogStore>(&mut self, log_store: Arc<S>) {
+        let mito_config = self.mito.mito_config().clone();
+        self.mito = self
+            .mito_env
+            .create_engine_with_log_store(mito_config, log_store)
+            .await;
+        self.metric = MetricEngine::try_new(self.mito.clone(), EngineConfig::default()).unwrap();
     }
 
     /// Creates a new follower engine with the same config as the leader engine.

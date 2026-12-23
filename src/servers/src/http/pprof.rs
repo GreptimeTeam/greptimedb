@@ -23,9 +23,8 @@ pub mod handler {
     use common_pprof::Profiling;
     use common_telemetry::info;
     use serde::{Deserialize, Serialize};
+    use servers_api::error::{DumpPprofSnafu, Result};
     use snafu::ResultExt;
-
-    use crate::error::{DumpPprofSnafu, Result};
 
     /// Output format.
     #[derive(Debug, Serialize, Deserialize)]

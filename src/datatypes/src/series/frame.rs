@@ -124,7 +124,8 @@ const AGGREGATE_COMPONENTS: &str = "greptime.series.aggregate.components";
 ///
 /// Frame schemas carry an explicit `contiguous` default; streaming producers may replace it with
 /// their stronger guarantee.
-const RESERVED_KEYS: [&str; 9] = [
+const RESERVED_KEYS: [&str; 10] = [
+    IDENTITY,
     LAYOUT,
     CONTENT,
     LABELS,
@@ -668,6 +669,7 @@ impl SeriesFrameDeclaration {
             .get(LABELS)
             .and_then(|text| FrameLabelMode::parse(text))
             .ok_or_else(|| err(format!("frame declares no known {LABELS} value")))?;
+        require_identity(schema, content, labels)?;
         // Time mode is read as the content's own text: a frame whose time column is addressed the
         // other way contradicts itself, and there is no third time mode to fall back to.
         if schema.metadata().get(TIME).map(String::as_str) != Some(content.time_text()) {
@@ -869,6 +871,16 @@ pub struct SeriesFrameBuilder {
 }
 
 impl SeriesFrameBuilder {
+    /// Set the identity layout before appending the first raw chunk.
+    pub fn with_identity(mut self, encoding: SeriesIdentityEncoding) -> Result<Self> {
+        if !self.rows.is_empty() {
+            return invalid_series("cannot change identity with buffered rows");
+        }
+        self.frame_schema = encoding.declare(self.frame_schema);
+        require_identity(&self.frame_schema, self.shape.content, self.shape.labels)?;
+        Ok(self)
+    }
+
     /// Default maximum rows in one packed batch when no explicit bound is needed.
     pub const DEFAULT_MAX_ROWS: usize = 256;
     /// Default maximum estimated encoded bytes in one packed batch when no explicit bound is
@@ -1072,13 +1084,16 @@ impl SeriesFrameCursor {
         chunk: RawSeriesChunk,
     ) -> Result<Self> {
         let RawSeriesChunk {
-            primary_key,
+            identity,
             metric,
             time,
             fields,
             is_last,
         } = chunk;
-        let chunk = RawSeriesChunk::try_new(schema, primary_key, metric, time, fields, is_last)?;
+        let chunk = RawSeriesChunk::try_new(schema, identity, metric, time, fields, is_last)?;
+        if mode == FrameLabelMode::Key && chunk.identity.primary_key().is_none() {
+            return invalid_series("metric identity requires explicit labels");
+        }
         match (mode, &chunk.metric) {
             (FrameLabelMode::Key, None) | (FrameLabelMode::Explicit, Some(_)) => {}
             _ => return invalid_series("raw chunk label mode does not match frame mode"),
@@ -1239,6 +1254,12 @@ impl SeriesFrameCursor {
     /// buffered rows are emitted.
     pub fn append_to(&mut self, builder: &mut SeriesFrameBuilder) -> Result<Option<RecordBatch>> {
         builder.matches(&self.schema, self.shape)?;
+        if let ChunkWalk::Raw(walk) = &self.walk
+            && SeriesIdentityEncoding::of(&walk.chunk.identity)
+                != SeriesIdentityEncoding::from_schema(&builder.frame_schema)
+        {
+            return invalid_series("raw identity differs from frame declaration");
+        }
         loop {
             let row = match self.pending.take() {
                 Some(row) => row,
@@ -1336,7 +1357,7 @@ impl RawWalk {
             samples.push(part.slice(offsets[index], take)?);
         }
         let mut row = FrameRow {
-            key: Some(chunk.primary_key.clone()),
+            key: Some(encode_identity(&chunk.identity)),
             metric: chunk.metric.clone(),
             is_last: chunk.is_last && *pos + take == chunk.time.len(),
             time: RowTime::Timestamps(time_axis.slice(*pos, take)),
@@ -1520,6 +1541,7 @@ pub fn pack_raw_series_chunk(
         SeriesFrameBuilder::DEFAULT_MAX_ROWS,
         SeriesFrameBuilder::DEFAULT_MAX_BYTES,
     )?;
+    builder = builder.with_identity(SeriesIdentityEncoding::of(&chunk.identity))?;
     let mut cursor = SeriesFrameCursor::try_new_raw(schema, mode, chunk.clone())?;
     let mut batches = Vec::new();
     while let Some(batch) = cursor.append_to(&mut builder)? {
@@ -2876,6 +2898,7 @@ impl SeriesFrameDecoder {
         }
         self.validate_batch(batch)?;
         let cols = batch.columns();
+        let encoding = SeriesIdentityEncoding::from_schema(batch.schema_ref());
         let keys = down::<BinaryArray>(&cols[0], "read_key")?;
         let lasts = down::<BooleanArray>(&cols[1], "is_last")?;
         let time_struct = down::<StructArray>(&cols[2], "time")?;
@@ -2928,7 +2951,7 @@ impl SeriesFrameDecoder {
             let fields = SeriesFields::try_from_vec(row.samples)?;
             out.push(RawSeriesChunk::try_new(
                 &self.schema,
-                row.key,
+                decode_identity(row.key, encoding)?,
                 row.metric,
                 time,
                 fields,
@@ -3032,6 +3055,7 @@ impl SeriesFrameDecoder {
     /// Checks the reserved metadata, declaration text, and field layout of one frame batch.
     fn validate_batch(&self, batch: &RecordBatch) -> Result<()> {
         let actual = batch.schema();
+        require_identity(&actual, self.shape.content, self.shape.labels)?;
         validate_ordering(actual.as_ref(), self.shape.content)?;
         for key in [LAYOUT, CONTENT, LABELS, TIME, GRID, LABEL_DECODE] {
             if actual.metadata().get(key) != self.expected.metadata().get(key) {
@@ -3060,6 +3084,102 @@ pub fn unpack_raw_series_frame(
     batch: &RecordBatch,
 ) -> Result<Vec<RawSeriesChunk>> {
     SeriesFrameDecoder::try_new(schema, mode, decode)?.decode_raw(batch)
+}
+
+const IDENTITY: &str = "greptime.series.identity";
+
+/// Identity layout is independent of how the frame binds labels. Legacy frames
+/// omit this metadata and always carry the original storage key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SeriesIdentityEncoding {
+    #[default]
+    PrimaryKey,
+    MetricId,
+}
+
+impl SeriesIdentityEncoding {
+    pub fn of(identity: &crate::series::raw::SeriesIdentity) -> Self {
+        if identity.primary_key().is_some() {
+            Self::PrimaryKey
+        } else {
+            Self::MetricId
+        }
+    }
+
+    /// Reads a validated frame declaration.
+    pub fn from_schema(schema: &Schema) -> Self {
+        if schema
+            .metadata()
+            .get(IDENTITY)
+            .is_some_and(|s| s == "metric_id")
+        {
+            Self::MetricId
+        } else {
+            Self::PrimaryKey
+        }
+    }
+
+    /// Preserve the legacy schema for ordinary storage keys. Older readers
+    /// reject unknown reserved metadata before interpreting metric IDs.
+    pub fn declare(self, mut schema: SchemaRef) -> SchemaRef {
+        if self == Self::MetricId {
+            Arc::make_mut(&mut schema)
+                .metadata
+                .insert(IDENTITY.into(), "metric_id".into());
+        }
+        schema
+    }
+}
+
+fn require_identity(
+    schema: &Schema,
+    content: FrameContent,
+    labels: FrameLabelMode,
+) -> Result<SeriesIdentityEncoding> {
+    match schema.metadata().get(IDENTITY).map(String::as_str) {
+        None => Ok(SeriesIdentityEncoding::PrimaryKey),
+        Some("primary_key") if content == FrameContent::Raw => {
+            Ok(SeriesIdentityEncoding::PrimaryKey)
+        }
+        Some("metric_id") if content == FrameContent::Raw && labels == FrameLabelMode::Explicit => {
+            Ok(SeriesIdentityEncoding::MetricId)
+        }
+        _ => invalid_series("invalid series identity declaration"),
+    }
+}
+
+fn encode_identity(identity: &crate::series::raw::SeriesIdentity) -> Buffer {
+    use crate::series::raw::SeriesIdentity;
+    match identity {
+        SeriesIdentity::PrimaryKey(key) => key.clone(),
+        SeriesIdentity::Metric(id) => Buffer::from(
+            [
+                id.table_id.to_be_bytes().as_slice(),
+                id.tsid.to_be_bytes().as_slice(),
+            ]
+            .concat(),
+        ),
+    }
+}
+
+fn decode_identity(
+    key: Buffer,
+    encoding: SeriesIdentityEncoding,
+) -> Result<crate::series::raw::SeriesIdentity> {
+    use crate::series::raw::{MetricSeriesId, SeriesIdentity};
+    if encoding == SeriesIdentityEncoding::PrimaryKey {
+        return Ok(SeriesIdentity::PrimaryKey(key));
+    }
+    let Some((table, tsid)) = key.split_first_chunk::<4>() else {
+        return invalid_series("missing metric table ID");
+    };
+    let tsid = tsid
+        .try_into()
+        .map_err(|_| err("invalid metric TSID length"))?;
+    Ok(SeriesIdentity::Metric(MetricSeriesId {
+        table_id: u32::from_be_bytes(*table),
+        tsid: u64::from_be_bytes(tsid),
+    }))
 }
 
 fn binary_slice(array: &BinaryArray, row: usize) -> Result<Buffer> {

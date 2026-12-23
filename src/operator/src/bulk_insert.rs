@@ -42,7 +42,8 @@ use crate::error::Result;
 use crate::insert::Inserter;
 use crate::req_convert::TablePartitioner;
 use crate::req_convert::insert;
-use crate::write_dispatcher::{WriteAttempt, WriteAttribution};
+use crate::write_dispatcher::WriteAttempt;
+use crate::write_request::WriteAttribution;
 use crate::{error, metrics};
 
 impl Inserter {

@@ -102,8 +102,8 @@ pub struct RegionStat {
     pub region_manifest: RegionManifestInfo,
     /// The total bytes written of the region since region opened.
     pub written_bytes: u64,
-    /// Total ingested Parquet bytes since the region opened.
-    /// Counts committed flush output and newly ingested region-local Parquet files.
+    /// Total ingested data-file bytes since the region opened.
+    /// Counts committed flush output and newly ingested region-local Parquet and Narthex sample files.
     ///
     /// Excludes index files, compaction output, and generic file attachments such as repartition. Resets on region reopen.
     /// Accepts the legacy `flushed_parquet_bytes` key; upgrade metasrv before datanodes.

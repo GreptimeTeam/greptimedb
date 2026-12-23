@@ -501,6 +501,7 @@ pub fn sort_instant(
             go_sort::sort_by(&mut keyed, |(a, _), (b, _)| {
                 b.is_nan() || if descending { b < a } else { b > a }
             });
+            order_equal_runs(&mut keyed);
             Ok(keyed.into_iter().map(|(_, item)| item).collect())
         }
         SortOrder::ByLabel(labels) | SortOrder::ByLabelDesc(labels) => {
@@ -525,6 +526,23 @@ pub fn sort_instant(
             });
             Ok(series)
         }
+    }
+}
+
+/// Orders each run of equal values by the full label set: both zero signs form one run, and NaNs
+/// form one too, ordered descending by label in both sort directions. Prometheus leaves a tie to
+/// the storage order; the label order keeps the result from changing with the order its series
+/// arrived in.
+fn order_equal_runs(keyed: &mut [(f64, Series)]) {
+    for run in keyed.chunk_by_mut(|(a, _), (b, _)| (a.is_nan() && b.is_nan()) || a == b) {
+        let descending = run[0].0.is_nan();
+        run.sort_unstable_by(|(_, a), (_, b)| {
+            if descending {
+                compare_labels(&b.metric, &a.metric)
+            } else {
+                compare_labels(&a.metric, &b.metric)
+            }
+        });
     }
 }
 
@@ -659,7 +677,22 @@ fn labels_with_name(metric: &SeriesLabels) -> Vec<(Arc<str>, Arc<str>)> {
 
 /// Prometheus `labels.Compare`: label pairs in name order, then the shorter set first.
 fn compare_labels(a: &SeriesLabels, b: &SeriesLabels) -> Ordering {
-    labels_with_name(a).cmp(&labels_with_name(b))
+    labels_in_name_order(a).cmp(labels_in_name_order(b))
+}
+
+/// `SeriesLabels::tags` is sorted by name and excludes `__name__`.
+fn labels_in_name_order(metric: &SeriesLabels) -> impl Iterator<Item = (&str, &str)> {
+    let tags = metric.tags();
+    let at = tags.partition_point(|tag| tag.name.as_ref() < "__name__");
+    tags[..at]
+        .iter()
+        .map(|tag| (tag.name.as_ref(), tag.value.as_ref()))
+        .chain(metric.name().map(|name| ("__name__", name)))
+        .chain(
+            tags[at..]
+                .iter()
+                .map(|tag| (tag.name.as_ref(), tag.value.as_ref())),
+        )
 }
 
 /// `github.com/facette/natsort.Compare`, which `sort_by_label` uses: digit runs compare as

@@ -15,7 +15,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use common_error::ext::{ErrorExt, RetryHint, retry_hint_from_io_error};
+use common_error::ext::{BoxedError, ErrorExt, RetryHint, retry_hint_from_io_error};
 use common_error::status_code::StatusCode;
 use common_macro::stack_trace_debug;
 use common_runtime::error::Error as RuntimeError;
@@ -24,6 +24,44 @@ use object_store::error::retry_hint_from_opendal_error;
 use serde_json::error::Error as JsonError;
 use snafu::{Location, Snafu};
 use store_api::storage::RegionId;
+
+/// Errors opening a metadata backend from a RaftEngine URL.
+#[derive(Snafu)]
+#[snafu(visibility(pub(crate)))]
+#[stack_trace_debug]
+pub enum OpenMetadataError {
+    #[snafu(display("Failed to open metadata kvbackend"))]
+    OpenMetadataKvBackend {
+        #[snafu(implicit)]
+        location: Location,
+        source: BoxedError,
+    },
+
+    #[snafu(display("Failed to parse url: {}", url))]
+    ParseUrl {
+        url: String,
+        #[snafu(implicit)]
+        location: Location,
+        #[snafu(source)]
+        error: url::ParseError,
+    },
+
+    #[snafu(display("Invalid url scheme: {}", scheme))]
+    InvalidUrlScheme { scheme: String },
+}
+
+impl ErrorExt for OpenMetadataError {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn status_code(&self) -> StatusCode {
+        match self {
+            Self::OpenMetadataKvBackend { source, .. } => source.status_code(),
+            Self::ParseUrl { .. } | Self::InvalidUrlScheme { .. } => StatusCode::InvalidArguments,
+        }
+    }
+}
 
 #[derive(Snafu)]
 #[snafu(visibility(pub))]

@@ -702,7 +702,7 @@ async fn replace_sst_rows(
         .edit_region(
             region_id,
             RegionEdit {
-                files_to_add: vec![replacement],
+                files_to_add: vec![replacement.into()],
                 files_to_remove: vec![file.meta_ref().clone()],
                 ..Default::default()
             },
@@ -816,7 +816,7 @@ async fn test_metadata_aggr_external_reimport_revokes_trust_on_indexed_sst(
         .edit_region(
             region_id,
             RegionEdit {
-                files_to_add: vec![file.clone()],
+                files_to_add: vec![file.clone().into()],
                 ..Default::default()
             },
         )
@@ -1057,7 +1057,7 @@ async fn test_filtered_append_count_checks_imported_row_count() {
         .edit_region(
             region_id,
             RegionEdit {
-                files_to_add: vec![imported],
+                files_to_add: vec![imported.into()],
                 files_to_remove: vec![original],
                 ..Default::default()
             },
@@ -1221,7 +1221,7 @@ async fn test_metadata_aggr_replacement_with_stale_bounds_falls_back(
         .edit_region(
             region_id,
             RegionEdit {
-                files_to_add: vec![replacement],
+                files_to_add: vec![replacement.into()],
                 files_to_remove: if keep_second_file {
                     vec![]
                 } else {
@@ -2814,7 +2814,7 @@ async fn test_memtable_concurrent_write_and_partition_visibility() {
             .edit_region(
                 region_id,
                 RegionEdit {
-                    files_to_add: vec![imported],
+                    files_to_add: vec![imported.into()],
                     files_to_remove: vec![existing_file],
                     ..Default::default()
                 },
@@ -3113,7 +3113,7 @@ async fn test_legacy_sst_zero_num_rows_contract() {
         .edit_region(
             region_id,
             RegionEdit {
-                files_to_add: vec![legacy_file],
+                files_to_add: vec![legacy_file.into()],
                 files_to_remove: vec![old_handle.meta_ref().clone()],
                 ..Default::default()
             },

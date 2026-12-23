@@ -96,7 +96,7 @@ pub enum Error {
     StartServer {
         #[snafu(implicit)]
         location: Location,
-        source: servers::error::Error,
+        source: servers_api::error::Error,
     },
 
     #[snafu(display("Failed to parse address {}", addr))]
@@ -159,7 +159,7 @@ pub enum Error {
         #[snafu(implicit)]
         location: Location,
         #[snafu(source)]
-        source: servers::error::Error,
+        source: servers_api::error::Error,
     },
 
     #[snafu(display("Failed to shutdown instance"))]

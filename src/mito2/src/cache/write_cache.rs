@@ -31,6 +31,7 @@ use crate::access_layer::{
 };
 use crate::cache::file_cache::{FileCache, FileCacheRef, FileType, IndexKey, IndexValue};
 use crate::cache::manifest_cache::ManifestCache;
+use crate::cache::preload::EditPreloadScheduler;
 use crate::error::{self, Result};
 use crate::metrics::UPLOAD_BYTES_TOTAL;
 use crate::region::opener::RegionLoadCacheTask;
@@ -68,19 +69,43 @@ pub struct WriteCache {
     /// Intermediate manager for index.
     intermediate_manager: IntermediateManager,
     /// Sender for region load cache tasks.
-    edit_slots: Arc<tokio::sync::Semaphore>,
     task_sender: UnboundedSender<RegionLoadCacheTask>,
     /// Optional cache for manifest files.
     manifest_cache: Option<ManifestCache>,
     /// Optional wrapper for remote stores used by uploads.
     upload_store_wrapper: Option<WriteCacheUploadStoreWrapperRef>,
+    /// Limits and schedules the preloads of files added by edits. `None` disables them.
+    edit_preload: Option<EditPreloadScheduler>,
 }
 
 pub type WriteCacheRef = Arc<WriteCache>;
 
 impl WriteCache {
-    pub(crate) fn reserve_edit_preload(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.edit_slots.clone().try_acquire_owned().ok()
+    /// Returns the edit preload scheduler when edit preloads are enabled.
+    pub(crate) fn edit_preload_scheduler(&self) -> Option<&EditPreloadScheduler> {
+        self.edit_preload.as_ref()
+    }
+
+    /// Stops the edit preload workers, drops queued preloads and waits for in-flight downloads
+    /// to observe cancellation.
+    pub(crate) async fn stop_edit_preload(&self) {
+        if let Some(scheduler) = &self.edit_preload {
+            scheduler.stop_and_wait().await;
+        }
+    }
+
+    /// Replaces the edit preload scheduler. A zero concurrency disables edit preloads.
+    pub(crate) fn with_edit_preload(
+        mut self,
+        concurrency: usize,
+        max_bandwidth: ReadableSize,
+    ) -> Self {
+        if let Some(scheduler) = self.edit_preload.take() {
+            scheduler.stop();
+        }
+        self.edit_preload =
+            EditPreloadScheduler::new(concurrency, max_bandwidth, self.file_cache.clone());
+        self
     }
 
     /// Create the cache with a `local_store` to cache files and a
@@ -111,10 +136,10 @@ impl WriteCache {
             file_cache,
             puffin_manager_factory,
             intermediate_manager,
-            edit_slots: Arc::new(tokio::sync::Semaphore::new(16)),
             task_sender,
             manifest_cache,
             upload_store_wrapper: None,
+            edit_preload: None,
         })
     }
 
@@ -447,19 +472,6 @@ impl WriteCache {
         self.file_cache.remove(index_key).await
     }
 
-    /// Downloads a file into the write cache and reports whether it fit and was downloaded.
-    pub(crate) async fn download(
-        &self,
-        index_key: IndexKey,
-        remote_path: &str,
-        remote_store: &ObjectStore,
-        file_size: u64,
-    ) -> Result<bool> {
-        self.file_cache
-            .download(index_key, remote_path, remote_store, file_size)
-            .await
-    }
-
     pub(crate) const NARTHEX_STAGE: &'static str = "cache/staging/narthex/";
 
     /// Staging is distinct from authoritative paths even if both stores share an FS root.
@@ -750,6 +762,7 @@ mod tests {
     use super::*;
     use crate::access_layer::{OperationType, WriteType};
     use crate::cache::file_cache::IndexValue;
+    use crate::cache::preload::EditPreloadPermit;
     use crate::cache::test_util::{assert_parquet_metadata_equal, new_fs_store};
     use crate::cache::{CacheManager, CacheStrategy};
     use crate::error::InvalidBatchSnafu;
@@ -761,6 +774,21 @@ mod tests {
         WriteChunkRecorder, new_flat_source_from_record_batches, new_record_batch_by_range,
         sst_file_handle_with_file_id, sst_region_metadata,
     };
+
+    /// Downloads through the edit preload path, which the tests below exercise without limits.
+    async fn download_if_absent(
+        write_cache: &WriteCache,
+        key: IndexKey,
+        remote_path: &str,
+        remote_store: &ObjectStore,
+        file_size: u64,
+    ) -> Result<bool> {
+        let permit = EditPreloadPermit::unthrottled_for_test();
+        write_cache
+            .file_cache()
+            .download_preload(key, remote_path, remote_store, file_size, Some(&permit))
+            .await
+    }
 
     struct CancellingUploadWriter {
         inner: object_store::layers::mock::oio::Writer,
@@ -1522,11 +1550,10 @@ mod tests {
             .put(key, IndexValue { file_size: 1 })
             .await;
 
-        let downloaded = write_cache
-            .file_cache()
-            .download_if_absent(key, "missing/path.parquet", &remote_store, 1)
-            .await
-            .unwrap();
+        let downloaded =
+            download_if_absent(&write_cache, key, "missing/path.parquet", &remote_store, 1)
+                .await
+                .unwrap();
 
         assert!(!downloaded);
     }
@@ -1552,11 +1579,15 @@ mod tests {
             .await
             .unwrap();
 
-        let downloaded = write_cache
-            .file_cache()
-            .download_if_absent(key, &remote_path, &remote_store, remote_data.len() as u64)
-            .await
-            .unwrap();
+        let downloaded = download_if_absent(
+            &write_cache,
+            key,
+            &remote_path,
+            &remote_store,
+            remote_data.len() as u64,
+        )
+        .await
+        .unwrap();
 
         assert!(downloaded);
         assert!(write_cache.file_cache().contains_key(&key));

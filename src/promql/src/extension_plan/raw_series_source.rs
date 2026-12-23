@@ -26,7 +26,6 @@
 //! scan partition is re-labelled independently, keeping its place in the partition layout and
 //! each series contiguous within its scan partition.
 
-use std::any::Any;
 use std::fmt::{self, Formatter};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -330,6 +329,7 @@ impl UserDefinedLogicalNodeCore for RawSeriesSource {
 /// one the scan states, because the node fixed its schema at plan time and cannot repeat the scan's
 /// promise.
 struct DeclaredSeries {
+    identity: datatypes::series::frame::SeriesIdentityEncoding,
     /// The chunks this node hands over in process.
     chunks: SendableSeriesStream,
     /// The raw schema every chunk of that stream is bound to.
@@ -362,6 +362,9 @@ impl Stream for DeclaredSeries {
 }
 
 impl RawSeriesStream for DeclaredSeries {
+    fn identity_encoding(&self) -> datatypes::series::frame::SeriesIdentityEncoding {
+        self.identity
+    }
     fn schema(&self) -> &Arc<SeriesSchema> {
         &self.schema
     }
@@ -474,7 +477,9 @@ fn pass_through_frame(
     // after it was decoded and re-encoded.
     let canonical =
         frame_schema_with(series_schema, FrameLabelMode::Explicit, None, ordering).ok()?;
-    (*canonical == **child).then(|| Arc::clone(child))
+    (*datatypes::series::frame::SeriesIdentityEncoding::from_schema(child).declare(canonical)
+        == **child)
+        .then(|| Arc::clone(child))
 }
 
 impl RawSeriesSourceExec {
@@ -501,7 +506,9 @@ impl RawSeriesSourceExec {
             )),
             Some(Arc::clone(&series_schema)),
         )?;
-        let published_frame = frame_schema(&fields)?;
+        let published_frame =
+            datatypes::series::frame::SeriesIdentityEncoding::from_schema(&input.schema())
+                .declare(frame_schema(&fields)?);
         // That preflight is all this node validates before it runs; a child that already writes
         // this node's frame then needs nothing but a re-declaration per batch.
         let pass_through = pass_through_frame(&input, &input.schema(), &series_schema);
@@ -650,6 +657,9 @@ impl ExecutionPlan for RawSeriesSourceExec {
         // time driver, so the packer may hold a partially filled batch across a pending period.
         pack_raw_series_with(
             Box::pin(DeclaredSeries {
+                identity: datatypes::series::frame::SeriesIdentityEncoding::from_schema(
+                    &self.frame_schema,
+                ),
                 chunks: self.execute_series(partition, context)?,
                 schema: Arc::clone(&self.series_schema),
             }),
@@ -659,10 +669,6 @@ impl ExecutionPlan for RawSeriesSourceExec {
 }
 
 impl SeriesExecutionPlan for RawSeriesSourceExec {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     /// Hands over validated raw chunks with complete labels. Frame inputs use the same label
     /// materialization after decoding.
     fn execute_series(
@@ -1160,7 +1166,7 @@ pub(crate) mod tests {
     }
 
     /// The dense key bytes of `{host=host}`.
-    fn key_of(host: &str) -> Buffer {
+    pub(crate) fn key_of(host: &str) -> Buffer {
         let mut bytes = Vec::new();
         DensePrimaryKeyCodec::with_fields(vec![(
             1,
@@ -1616,7 +1622,7 @@ pub(crate) mod tests {
         assert_eq!(vec![expected], published);
     }
 
-    /// A child that is not a raw frame is refused while the plan is built, as it always was.
+    /// A child that is not a raw frame is refused while the plan is built.
     #[test]
     fn a_non_raw_child_is_refused_before_the_plan_runs() {
         let evaluated = Arc::new(SeriesSchema {

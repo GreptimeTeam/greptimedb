@@ -24,7 +24,6 @@ use common_error::ext::BoxedError;
 use common_meta::ddl::create_flow::{
     FLOW_EXPERIMENTAL_ENABLE_INCREMENTAL_READ_KEY,
     FLOW_EXPERIMENTAL_ENABLE_INCREMENTAL_READ_SEQUENCE_RANGE, FLOW_MAX_MEMORY_OPTION_KEY, FlowType,
-    NATIVE_PROMQL_OPTION_KEY,
 };
 use common_meta::key::TableMetadataManagerRef;
 use common_meta::key::flow::FlowMetadataManagerRef;
@@ -638,7 +637,7 @@ impl BatchingEngine {
                 reason: "Query context is None".to_string(),
             }
         })?;
-        let query_ctx = Arc::new(query_ctx);
+        let mut query_ctx = Arc::new(query_ctx);
         let is_tql = is_tql(query_ctx.sql_dialect(), &sql)
             .map_err(BoxedError::new)
             .context(CreateFlowSnafu { sql: &sql })?;
@@ -702,17 +701,15 @@ impl BatchingEngine {
 
         let (tx, rx) = oneshot::channel();
 
-        // The route this flow plans on is the one chosen when it was created, persisted in
-        // `flow_options`; a later session's query options cannot change what an existing flow
-        // writes. A flow created before that key existed - one made by an older frontend during a
-        // rolling upgrade, or left from an earlier build - is read from the sink it already has
-        // (the same `__name__` marker the write path uses), so an older native-shaped sink keeps
-        // planning the way it was created. A failed lookup is reported rather than read as
-        // "legacy": guessing would either fail a native-shaped sink on its columns or silently
-        // create a legacy sink for a flow that asked for the other route.
-        let pinned_native = match flow_options.get(NATIVE_PROMQL_OPTION_KEY) {
-            Some(value) => value.eq_ignore_ascii_case("true"),
-            None => self
+        // A TQL flow created before its route was recorded carries no extension; fall back to the
+        // sink it already has so a native-shaped sink keeps planning the way it was created. A
+        // failed lookup is reported rather than read as "legacy", and a SQL flow is left alone.
+        if is_tql
+            && query_ctx
+                .extension(query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY)
+                .is_none()
+        {
+            let has_native_sink = self
                 .catalog_manager
                 .table(
                     &sink_table_name[0],
@@ -727,14 +724,13 @@ impl BatchingEngine {
                     sink.schema()
                         .column_schema_by_name(METRIC_NAME_COLUMN)
                         .is_some()
-                }),
-        };
-        let mut flow_ctx = query_ctx.as_ref().clone();
-        flow_ctx.set_extension(
-            query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY,
-            if pinned_native { "true" } else { "false" },
-        );
-        let query_ctx = Arc::new(flow_ctx);
+                });
+            if has_native_sink {
+                let mut flow_ctx = query_ctx.as_ref().clone();
+                flow_ctx.set_extension(query::promql::planner::NATIVE_PROMQL_EXTENSION_KEY, "true");
+                query_ctx = Arc::new(flow_ctx);
+            }
+        }
 
         let plan =
             sql_to_df_plan_for_flow(query_ctx.clone(), self.query_engine.clone(), &sql, true)

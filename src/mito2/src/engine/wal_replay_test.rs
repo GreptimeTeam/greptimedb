@@ -122,7 +122,7 @@ async fn test_sparse_put_rejects_invalid_decimal_types() -> WhateverResult<()> {
         (
             json_of_decimal,
             None,
-            "Type Decimal(10, 2) can't be held by a native JSON type",
+            "Type Decimal(10, 2) at $ can't be held by a native JSON type",
         ),
     ] {
         let Err(error) = engine

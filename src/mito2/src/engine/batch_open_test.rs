@@ -13,25 +13,43 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::future::ready;
+use std::sync::Arc;
+use std::time::Duration;
 
-use api::v1::Rows;
-use common_error::ext::ErrorExt;
+use api::v1::{Mutation, OpType, Rows, WalEntry};
+use common_error::ext::{ErrorExt, RetryHint};
 use common_error::status_code::StatusCode;
 use common_recordbatch::RecordBatches;
 use common_wal::options::{KafkaWalOptions, WAL_OPTIONS_KEY, WalOptions};
+use futures::{StreamExt, stream};
+use log_store::noop::log_store::NoopLogStore;
+use object_store::ErrorKind;
+use prost::Message;
 use rstest::rstest;
 use rstest_reuse::apply;
+use snafu::ResultExt;
+use store_api::logstore::entry::{Entry, NaiveEntry};
+use store_api::logstore::provider::Provider;
 use store_api::region_engine::RegionEngine;
-use store_api::region_request::{PathType, RegionOpenRequest, RegionRequest};
+use store_api::region_request::{
+    PathType, RegionCatchupRequest, RegionCloseRequest, RegionOpenRequest, RegionRequest,
+};
 use store_api::storage::{RegionId, ScanRequest};
+use tokio::sync::{Notify, Semaphore};
 
 use super::MitoEngine;
 use crate::config::MitoConfig;
+use crate::engine::object_store_wal_test::count_rows;
+use crate::error::{self, Result};
 use crate::test_util::{
     CreateRequestBuilder, LogStoreFactory, TestEnv, build_rows, kafka_log_store_factory,
     multiple_log_store_factories, prepare_test_for_kafka_log_store, put_rows,
     raft_engine_log_store_factory, rows_schema,
 };
+use crate::wal::EntryId;
+use crate::wal::entry_distributor::WalSource;
+use crate::wal::raw_entry_reader::{EntryStream, RawEntryReader};
 
 #[apply(multiple_log_store_factories)]
 async fn test_batch_open(factory: Option<LogStoreFactory>) {
@@ -233,4 +251,239 @@ async fn test_batch_open_err_with_format(factory: Option<LogStoreFactory>, flat_
             StatusCode::RegionNotFound
         );
     }
+}
+
+/// How the stream of a [TopicReader] ends once it yielded its entries.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ReadEnd {
+    Complete,
+    Error,
+    Panic,
+}
+
+/// Reads a topic that holds `entries`.
+struct TopicReader {
+    entries: Vec<Entry>,
+    end: ReadEnd,
+}
+
+impl RawEntryReader for TopicReader {
+    fn read(&self, _provider: &Provider, _start_id: EntryId) -> Result<EntryStream<'static>> {
+        let end = self.end;
+        let tail = stream::iter((end != ReadEnd::Complete).then_some(())).map(move |_| match end {
+            ReadEnd::Error => {
+                let error = object_store::Error::new(ErrorKind::Unexpected, "broken topic");
+                Err(error.set_temporary()).context(error::OpenDalSnafu)
+            }
+            _ => panic!("broken topic"),
+        });
+        let entries = stream::iter(self.entries.clone().into_iter().map(Ok));
+        Ok(entries.chain(tail).boxed())
+    }
+}
+
+/// Opens, or catches up, two regions that share a topic whose reading ends as `end` says after
+/// one of the two entries of each region.
+#[rstest]
+#[case::open_error(false, ReadEnd::Error)]
+#[case::open_panic(false, ReadEnd::Panic)]
+#[case::catchup_error(true, ReadEnd::Error)]
+#[case::catchup_panic(true, ReadEnd::Panic)]
+#[tokio::test]
+async fn test_early_end_of_topic_fails_its_regions(#[case] catchup: bool, #[case] end: ReadEnd) {
+    common_telemetry::init_default_ut_logging();
+    let mut env = TestEnv::with_prefix("early-end-of-topic").await;
+    // Each region has a worker of its own.
+    let config = MitoConfig {
+        num_workers: 2,
+        ..Default::default()
+    };
+    let engine = env
+        .create_engine_with_log_store(config, Arc::new(NoopLogStore))
+        .await;
+    let topic = "topic".to_string();
+    let region_ids = [RegionId::new(1, 1), RegionId::new(1, 2)];
+    let mut open_requests = Vec::new();
+    let mut entries = Vec::new();
+    for region_id in region_ids {
+        let request = CreateRequestBuilder::new()
+            .table_dir(&format!("test/{region_id}"))
+            .kafka_topic(Some(topic.clone()))
+            .build();
+        let schema = rows_schema(&request);
+        open_requests.push((
+            region_id,
+            RegionOpenRequest {
+                engine: String::new(),
+                table_dir: request.table_dir.clone(),
+                options: request.options.clone(),
+                skip_wal_replay: catchup,
+                path_type: PathType::Bare,
+                checkpoint: None,
+                requirements: Default::default(),
+            },
+        ));
+        engine
+            .handle_request(region_id, RegionRequest::Create(request))
+            .await
+            .unwrap();
+        engine
+            .handle_request(
+                region_id,
+                RegionRequest::Close(RegionCloseRequest::default()),
+            )
+            .await
+            .unwrap();
+        for entry_id in 1..=2 {
+            let mutation = Mutation {
+                op_type: OpType::Put as i32,
+                sequence: entry_id,
+                rows: Some(Rows {
+                    schema: schema.clone(),
+                    rows: build_rows(entry_id as usize, entry_id as usize + 1),
+                }),
+                write_hint: None,
+            };
+            entries.push(Entry::Naive(NaiveEntry {
+                provider: Provider::kafka_provider(topic.clone()),
+                region_id,
+                entry_id,
+                data: WalEntry {
+                    mutations: vec![mutation],
+                    bulk_entries: vec![],
+                }
+                .encode_to_vec(),
+            }));
+        }
+    }
+    entries.sort_by_key(|entry| entry.entry_id());
+
+    let read_topic = |entries: &[Entry], end| {
+        let entries = entries.to_vec();
+        let reader = TopicReader { entries, end };
+        *engine.inner.wal_raw_entry_reader.write().unwrap() = Some(Arc::new(reader));
+    };
+    let replay = || async {
+        if !catchup {
+            return engine
+                .handle_batch_open_requests(2, open_requests.clone())
+                .await;
+        }
+        let requests = region_ids.map(|id| (id, RegionCatchupRequest::default()));
+        engine
+            .handle_batch_catchup_requests(2, requests.to_vec())
+            .await
+    };
+    if catchup {
+        engine
+            .handle_batch_open_requests(2, open_requests.clone())
+            .await
+            .unwrap();
+    }
+
+    read_topic(&entries[..2], end);
+    let results = replay().await;
+    for region_id in region_ids {
+        assert_eq!(catchup, engine.is_region_exists(region_id));
+    }
+    let results = results.unwrap();
+    assert_eq!(2, results.len());
+    for (_, result) in results {
+        let error = result.unwrap_err();
+        let (cause, hint) = match end {
+            ReadEnd::Error => ("broken topic", RetryHint::Retryable),
+            _ => ("WAL distribution stopped", RetryHint::NonRetryable),
+        };
+        assert!(format!("{error:?}").contains(cause), "{error:?}");
+        assert_eq!(hint, error.retry_hint());
+    }
+
+    read_topic(&entries, ReadEnd::Complete);
+    for (_, result) in replay().await.unwrap() {
+        result.unwrap();
+    }
+    for region_id in region_ids {
+        assert_eq!(2, count_rows(&engine, region_id).await);
+    }
+
+    // A worker that refuses the request of one region does not fail the other.
+    let [refused, healthy] = region_ids;
+    if !catchup {
+        let close = RegionRequest::Close(RegionCloseRequest::default());
+        engine.handle_request(healthy, close).await.unwrap();
+    }
+    engine.inner.workers.refuse_requests(refused);
+    let mut results: HashMap<_, _> = replay().await.unwrap().into_iter().collect();
+    let error = results.remove(&refused).unwrap().unwrap_err();
+    let error = error.as_any().downcast_ref::<error::Error>();
+    assert!(matches!(error, Some(error::Error::WorkerStopped { .. })));
+    results.remove(&healthy).unwrap().unwrap();
+    assert!(results.is_empty());
+    assert_eq!(2, count_rows(&engine, healthy).await);
+}
+
+/// Reads a topic without entries that ends once the semaphore has a permit.
+struct HeldTopicReader {
+    entered: Arc<Notify>,
+    release: Arc<Semaphore>,
+}
+
+impl RawEntryReader for HeldTopicReader {
+    fn read(&self, _provider: &Provider, _start_id: EntryId) -> Result<EntryStream<'static>> {
+        let (entered, release) = (self.entered.clone(), self.release.clone());
+        let end = async move {
+            entered.notify_one();
+            let _permit = release.acquire().await.unwrap();
+        };
+        Ok(stream::once(end).filter_map(|_| ready(None)).boxed())
+    }
+}
+
+/// The regions of a topic hold a permit until the read of the topic ends.
+#[tokio::test]
+async fn test_topic_replay_holds_its_permit() {
+    let mut env = TestEnv::with_prefix("topic-replay-permit").await;
+    let engine = env
+        .create_engine_with_log_store(MitoConfig::default(), Arc::new(NoopLogStore))
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let topic = "topic".to_string();
+    let request = CreateRequestBuilder::new()
+        .kafka_topic(Some(topic.clone()))
+        .build();
+    let open = RegionOpenRequest {
+        engine: String::new(),
+        table_dir: request.table_dir.clone(),
+        options: request.options.clone(),
+        skip_wal_replay: false,
+        path_type: PathType::Bare,
+        checkpoint: None,
+        requirements: Default::default(),
+    };
+    let close = RegionRequest::Close(RegionCloseRequest::default());
+    for request in [RegionRequest::Create(request), close] {
+        engine.handle_request(region_id, request).await.unwrap();
+    }
+
+    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Semaphore::new(0)));
+    *engine.inner.wal_raw_entry_reader.write().unwrap() = Some(Arc::new(HeldTopicReader {
+        entered: entered.clone(),
+        release: release.clone(),
+    }));
+    let permits = Arc::new(Semaphore::new(1));
+    let replay = engine.inner.open_regions_together(
+        WalSource::Shared(Provider::kafka_provider(topic)),
+        vec![(region_id, open)],
+        permits.clone(),
+    );
+    let check = async {
+        entered.notified().await;
+        assert_eq!(0, permits.available_permits());
+        release.add_permits(1);
+    };
+    let replay = async { tokio::join!(replay, check).0 };
+    let responses = tokio::time::timeout(Duration::from_secs(10), replay).await;
+    responses.unwrap().unwrap().remove(0).1.unwrap();
+    assert!(engine.is_region_exists(region_id));
+    assert_eq!(1, permits.available_permits());
 }

@@ -27,13 +27,13 @@ use futures::StreamExt;
 use opensrv_mysql::{
     AsyncMysqlIntermediary, IntermediaryOptions, plain_run_with_options, secure_run_with_options,
 };
+use servers_api::error::{Error, Result, TlsRequiredSnafu};
 use snafu::ensure;
 use tokio;
 use tokio::io::BufWriter;
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::ServerConfig;
 
-use crate::error::{Error, Result, TlsRequiredSnafu};
 use crate::mysql::handler::MysqlInstanceShim;
 use crate::query_handler::sql::ServerSqlQueryHandlerRef;
 use crate::server::{AbortableStream, BaseTcpServer, Server};

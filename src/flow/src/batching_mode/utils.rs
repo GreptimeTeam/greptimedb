@@ -1034,10 +1034,10 @@ pub async fn sql_to_df_plan(
 /// Plans `sql` for a flow, publishing the columns of the route the flow was created with.
 ///
 /// The route travels on the query context as `query.experimental_native_promql`, pinned when the
-/// flow was created and persisted with it (`NATIVE_PROMQL_OPTION_KEY`). A flow created on the
-/// native route publishes the native plan's own columns - the expression-named value and
-/// `__name__` - because its sink was created from exactly those columns; a flow created on the
-/// existing route projects onto the established columns, which is what its sink holds.
+/// flow was created and persisted with it. A flow created on the native route publishes the
+/// native plan's own columns - the expression-named value and `__name__` - because its sink was
+/// created from exactly those columns; a flow created on the existing route projects onto the
+/// established columns, which is what its sink holds.
 pub async fn sql_to_df_plan_for_flow(
     query_ctx: QueryContextRef,
     engine: QueryEngineRef,

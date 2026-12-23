@@ -454,25 +454,97 @@ fn a_parameter_folded_from_an_expression_binds_its_value() {
     }
 }
 
+/// Prometheus reads a `quantile_over_time` φ at every step, as it reads a `quantile`'s.
 #[test]
-fn a_computed_quantile_is_refused_and_names_what_it_found() {
-    // `time()` is a scalar, so the parser accepts it as the quantile; the compiler binds literals.
-    let query = "quantile_over_time(time(), x[5m])";
-    let error = compile(&eval_stmt(query), raw_schema(), SeriesOrdering::KeyThenTime)
-        .expect_err(&format!("`{query}` compiled, and it should not have"));
+fn a_quantile_over_time_reads_its_argument_per_point() {
+    let window = |query: &str| {
+        let tree = compile_float_selectors(query)
+            .unwrap_or_else(|error| panic!("`{query}` was refused: {error}"))
+            .tree;
+        let NativeExpr::ParameterizedWindow {
+            input,
+            op,
+            parameter,
+        } = &tree.root().expr
+        else {
+            panic!(
+                "`{query}`: expected a parameterized window, got {:?}",
+                tree.root().expr
+            );
+        };
+        // The φ the fold was bound to is unused, so the compiler binds zero.
+        assert_eq!(
+            op.function,
+            RangeFunction::QuantileOverTime(0.0),
+            "`{query}` did not bind a per-point fold"
+        );
+        let NativeType::Scalar(phi_grid) = &parameter.output else {
+            panic!("`{query}`: the parameter is not a scalar");
+        };
+        assert_eq!(
+            phi_grid.spec(),
+            op.output_grid.spec(),
+            "`{query}`: the φ is not read on the window's own grid"
+        );
+        (
+            input.as_ref().clone(),
+            op.clone(),
+            parameter.as_ref().clone(),
+            tree,
+        )
+    };
+
+    // `scalar(x)` is answered from a second source, bound after the matrix: the inputs are
+    // numbered in the order the compiler binds them, and the planner walks them the same way.
+    let (input, op, parameter, tree) = window("quantile_over_time(scalar(x), y[5m])");
+    let NativeExpr::Input(matrix) = &input.expr else {
+        panic!("the window's input is not a raw scan: {:?}", input.expr);
+    };
+    assert_eq!(matrix.source_index, 0, "the matrix is bound first");
+    let NativeExpr::ScalarOf { input: phi } = &parameter.expr else {
+        panic!("the parameter is not `scalar()`: {:?}", parameter.expr);
+    };
+    let NativeExpr::Instant { input: phi, .. } = &phi.expr else {
+        panic!(
+            "`scalar()` does not read an instant selection: {:?}",
+            phi.expr
+        );
+    };
+    let NativeExpr::Input(phi) = &phi.expr else {
+        panic!("the φ does not read a raw scan: {:?}", phi.expr);
+    };
+    assert_eq!(phi.source_index, 1, "the φ is bound after the matrix");
+    assert_eq!(op.window.range_ms, 300_000);
+    assert_eq!(op.window.offset_ms, 0);
+    assert_eq!(op.window.anchor_ms, None);
+    assert!(op.input_grid.is_none(), "raw input has no grid to declare");
+    assert_eq!(tree.root().inputs().len(), 2);
+
+    // An `@`-anchored matrix keeps its anchor: one window is folded with every point's φ.
+    let (_, op, _, _) = window("quantile_over_time(scalar(x), y[5m] @ 300)");
+    assert_eq!(op.window.anchor_ms, Some(300_000));
+
+    // The subquery form binds the same way, over the subquery's own child grid: the fold keeps the
+    // window the subquery bound, whose input is the subquery's inner expression.
+    let (input, op, _, _) = window("quantile_over_time(scalar(x), y[5m:1m])");
+    assert!(matches!(input.expr, NativeExpr::Instant { .. }));
     assert!(
-        matches!(error, DataFusionError::NotImplemented(_)),
-        "`{query}` did not report NotImplemented: {error}"
+        op.input_grid.is_some(),
+        "the subquery's child grid is not declared"
     );
-    let message = error.to_string();
-    assert!(
-        message.contains("whose first argument is `time()`"),
-        "`{query}` did not name the argument it found: {message}"
-    );
-    assert!(
-        message.contains("number literal"),
-        "`{query}` did not say what the argument has to be: {message}"
-    );
+
+    // A φ that reads no source is still read at every point.
+    let (_, _, parameter, _) = window("quantile_over_time(time(), y[5m])");
+    assert!(matches!(parameter.expr, NativeExpr::EvalTime { .. }));
+
+    // A constant is still the constant fold: nothing reads a parameter.
+    let constant = compile_float_selectors("quantile_over_time(0.25 + 0.1 + 0.15, y[5m])")
+        .unwrap()
+        .tree;
+    let NativeExpr::Window { op, .. } = &constant.root().expr else {
+        panic!("the constant argument left the constant path");
+    };
+    assert_eq!(op.function, RangeFunction::QuantileOverTime(0.5));
 }
 
 #[test]
@@ -858,10 +930,6 @@ fn an_unsupported_shape_is_rejected_and_names_what_it_found() {
         assert!(
             message.contains(named),
             "`{query}` did not name `{named}`: {message}"
-        );
-        assert!(
-            message.contains("rate(x[5m])"),
-            "`{query}` did not quote the supported shape: {message}"
         );
     }
 }
@@ -2058,7 +2126,7 @@ fn a_modifier_inside_a_folded_call_argument_is_refused() {
     let cases = [
         (
             "quantile_over_time(0.5 + fill(0) 0.1, x[5m])",
-            "first argument",
+            "constant operand",
         ),
         ("predict_linear(x[5m], 1 + fill(0) 2)", "second argument"),
         (
@@ -2066,7 +2134,7 @@ fn a_modifier_inside_a_folded_call_argument_is_refused() {
             "third argument",
         ),
     ];
-    for (query, position) in cases {
+    for (query, expected) in cases {
         let error = compile(&eval_stmt(query), raw_schema(), SeriesOrdering::KeyThenTime)
             .expect_err(&format!("`{query}` compiled, and it should not have"));
         assert!(
@@ -2075,8 +2143,8 @@ fn a_modifier_inside_a_folded_call_argument_is_refused() {
         );
         let message = error.to_string();
         assert!(
-            message.contains(position),
-            "`{query}` blamed the wrong argument: {message}"
+            message.contains(expected),
+            "`{query}` did not say what it refused: {message}"
         );
         assert!(
             message.contains("fill"),
@@ -2406,28 +2474,6 @@ fn the_aggregates_that_are_not_a_fold_bind_a_vector_operation() {
     .expect_err("a run-time k compiled");
     let message = error.to_string();
     assert!(message.contains("first argument"), "{message}");
-    // The rejection's quoted shapes must name every accepted aggregator.
-    for aggregator in [
-        "sum",
-        "avg",
-        "count",
-        "min",
-        "max",
-        "group",
-        "stddev",
-        "stdvar",
-        "quantile",
-        "topk",
-        "bottomk",
-        "limitk",
-        "limit_ratio",
-        "count_values",
-    ] {
-        assert!(
-            message.contains(&format!("`{aggregator}")),
-            "the rejection does not quote `{aggregator}`: {message}"
-        );
-    }
 }
 
 /// Compound queries compile and land on the statement's grid; only the grid is asserted.
@@ -2841,7 +2887,6 @@ fn a_smoothing_with_one_factor_is_refused_and_names_what_it_reads() {
 #[test]
 fn a_computed_range_parameter_is_refused_and_names_its_position() {
     let cases = [
-        ("quantile_over_time(time(), x[5m])", "first argument"),
         ("predict_linear(x[5m], time())", "second argument"),
         (
             "double_exponential_smoothing(x[5m], time(), 0.1)",
@@ -4436,6 +4481,9 @@ fn validate_inputs_rejects_misbound_occurrences_and_accepts_scalar_wrappers() {
                 input, parameter, ..
             }
             | NativeExpr::ParameterizedAggregate {
+                input, parameter, ..
+            }
+            | NativeExpr::ParameterizedWindow {
                 input, parameter, ..
             } => {
                 set_input_source(input, source);

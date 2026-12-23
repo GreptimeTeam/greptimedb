@@ -15,7 +15,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use api::v1::region::RegionRequest;
 use arrow::array::{Float64Array, StringArray, TimestampMillisecondArray};
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema, TimeUnit};
 use arrow::record_batch::RecordBatch;
@@ -32,7 +31,6 @@ use servers::batcher::logical_table::{
     PhysicalFlushCatalogProvider, PhysicalFlushPartitionProvider, PhysicalFlushWriteDispatcher,
     PhysicalTableMetadata, RecordBatchWithTsIdx, TableBatch, flush_batch_physical,
 };
-use servers::error;
 use table::test_util::table_info::test_table_info;
 use tokio::runtime::Runtime;
 
@@ -103,10 +101,6 @@ struct BenchWriteDispatcher;
 
 #[async_trait]
 impl PhysicalFlushWriteDispatcher for BenchWriteDispatcher {
-    async fn dispatch(&self, _requests: Vec<RegionRequest>) -> error::Result<usize> {
-        unreachable!()
-    }
-
     async fn dispatch_tracked(
         &self,
         requests: Vec<TrackedWrite>,

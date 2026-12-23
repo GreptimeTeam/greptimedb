@@ -219,9 +219,7 @@ impl ObjbenchCommand {
         let profiler_guard = if self.pprof_file.is_some() {
             println!("{} Starting profiling...", "⚡".yellow());
             Some(
-                pprof::ProfilerGuardBuilder::default()
-                    .frequency(99)
-                    .blocklist(&["libc", "libgcc", "pthread", "vdso"])
+                crate::datanode::tool_util::profiler_guard_builder()
                     .build()
                     .map_err(|e| {
                         error::IllegalConfigSnafu {

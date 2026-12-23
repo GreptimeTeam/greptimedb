@@ -23,8 +23,6 @@ use datafusion_expr::expr::ScalarFunction;
 use datafusion_expr::{Expr, LogicalPlan};
 use datafusion_optimizer::analyzer::AnalyzerRule;
 
-use crate::plan::ExtractExpr;
-
 /// TranscribeAtatRule is an analyzer rule that transcribes `@@` operator
 /// to `matches_term` function.
 ///
@@ -59,7 +57,7 @@ impl TranscribeAtatRule {
     fn do_analyze(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
         let mut rewriter = TranscribeAtatRewriter::default();
         let new_expr = plan
-            .expressions_consider_join()
+            .expressions()
             .into_iter()
             .map(|e| e.rewrite(&mut rewriter).map(|x| x.data))
             .collect::<Result<Vec<_>>>()?;
