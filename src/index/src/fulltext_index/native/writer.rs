@@ -270,15 +270,17 @@ impl NativeIndexWriter {
                 if tokens.len() >= 1 << 31 {
                     return Err(too_large("too many tokens in a row"));
                 }
-                let mut order: Vec<u32> = (0..tokens.len() as u32).collect();
+                let mut order: Vec<u32> = (0..tokens.len() as u32)
+                    .filter(|&i| is_indexed_term(tokens[i as usize]))
+                    .collect();
+                let occurrences = order.len();
                 order.sort_unstable_by_key(|&i| tokens[i as usize]);
                 order.dedup_by_key(|i| tokens[*i as usize]);
                 order
                     .iter()
-                    .filter(|&&i| is_indexed_term(tokens[i as usize]))
                     .map(|&i| tokens[i as usize].len() + per_token)
                     .sum::<usize>()
-                    + (tokens.len() - order.len()) * POSITION_RESERVE_BYTES
+                    + (occurrences - order.len()) * POSITION_RESERVE_BYTES
             } else {
                 tokens.sort_unstable();
                 tokens.dedup();

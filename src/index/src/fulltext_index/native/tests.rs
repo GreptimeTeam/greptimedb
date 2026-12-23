@@ -161,6 +161,19 @@ async fn row_budget_counts_positions() {
     let reader = NativeIndexReader::open(&blob, 1).await.unwrap();
     assert_eq!(reader.phrase("c b").await.unwrap().unwrap().len(), 1);
     assert!(reader.phrase("b b").await.unwrap().unwrap().is_empty());
+    // Repeats of an unindexed token add no positions.
+    let mut writer = NativeIndexWriter::with_positions(false, 8192);
+    let long = "x".repeat(MAX_TERM_BYTES + 1);
+    writer
+        .push(&format!(
+            "{}{}",
+            "a ".repeat(27),
+            format!("{long} ").repeat(500)
+        ))
+        .unwrap();
+    let blob = writer.finish().unwrap();
+    let reader = NativeIndexReader::open(&blob, 1).await.unwrap();
+    assert_eq!(reader.find("a").await.unwrap().len(), 1);
 }
 
 #[tokio::test]
