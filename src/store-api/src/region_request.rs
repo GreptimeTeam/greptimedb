@@ -2317,16 +2317,6 @@ pub struct EnterStagingRequest {
     pub requirements: RegionRequirements,
 }
 
-impl EnterStagingRequest {
-    /// Builds an enter-staging request with a partition expression directive.
-    pub fn with_partition_expr(partition_expr: String) -> Self {
-        Self {
-            partition_directive: StagingPartitionDirective::UpdatePartitionExpr(partition_expr),
-            requirements: RegionRequirements::empty(),
-        }
-    }
-}
-
 /// This request is used as part of the region repartition.
 ///
 /// After a region has entered staging mode with a new partition expression

@@ -263,6 +263,9 @@ async fn test_staging_state_validation_patterns() {
     );
 }
 
+// `cargo nextest run --workspace` compiles this test out: the dev-dependencies of `datanode` and
+// `tests-integration` enable `test-shared-fs-region-migration`, which accepts file storage.
+// Run it with `cargo nextest run -p mito2`.
 #[tokio::test]
 #[cfg(not(feature = "test-shared-fs-region-migration"))]
 async fn test_enter_staging_rejects_file_storage_when_object_storage_required() {
