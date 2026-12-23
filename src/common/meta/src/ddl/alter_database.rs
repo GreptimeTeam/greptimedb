@@ -19,7 +19,7 @@ use common_procedure::{
 };
 use common_telemetry::tracing::info;
 use serde::{Deserialize, Serialize};
-use snafu::{ResultExt, ensure};
+use snafu::{OptionExt, ResultExt, ensure};
 use store_api::mito_engine_options::{TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_TRIGGER_FILE_NUM};
 use strum::AsRefStr;
 
@@ -27,7 +27,7 @@ use crate::cache_invalidator::Context;
 use crate::ddl::DdlContext;
 use crate::ddl::event::database::{ALTER_DATABASE_EVENT_TYPE, DatabaseDdlEvent};
 use crate::ddl::utils::map_to_procedure_error;
-use crate::error::{Result, SchemaNotFoundSnafu};
+use crate::error::{InvalidProtoMsgSnafu, Result, SchemaNotFoundSnafu};
 use crate::instruction::CacheIdent;
 use crate::key::DeserializedValueWithBytes;
 use crate::key::schema_name::{SchemaName, SchemaNameKey, SchemaNameValue};
@@ -240,7 +240,11 @@ impl AlterDatabaseData {
     pub fn new(task: AlterDatabaseTask) -> Result<Self> {
         Ok(Self {
             state: AlterDatabaseState::Prepare,
-            kind: AlterDatabaseKind::try_from(task.alter_expr.kind.unwrap())?,
+            kind: AlterDatabaseKind::try_from(task.alter_expr.kind.context(
+                InvalidProtoMsgSnafu {
+                    err_msg: "missing alter database kind",
+                },
+            )?)?,
             catalog_name: task.alter_expr.catalog_name,
             schema_name: task.alter_expr.schema_name,
             schema_value: None,
@@ -264,12 +268,28 @@ mod tests {
         TWCS_ACTIVE_WINDOW_TRIGGER_FILE_NUM, TWCS_TRIGGER_FILE_NUM,
     };
 
-    use crate::ddl::alter_database::build_new_schema_value;
+    use api::v1::AlterDatabaseExpr;
+
+    use crate::ddl::alter_database::{AlterDatabaseData, build_new_schema_value};
+    use crate::error::Error;
     use crate::key::schema_name::SchemaNameValue;
     use crate::rpc::ddl::{
-        AlterDatabaseKind, SetDatabaseOption, SetDatabaseOptions, UnsetDatabaseOption,
-        UnsetDatabaseOptions,
+        AlterDatabaseKind, AlterDatabaseTask, SetDatabaseOption, SetDatabaseOptions,
+        UnsetDatabaseOption, UnsetDatabaseOptions,
     };
+
+    #[test]
+    fn test_alter_database_task_without_kind_is_rejected() {
+        let task = AlterDatabaseTask {
+            alter_expr: AlterDatabaseExpr {
+                catalog_name: "greptime".to_string(),
+                schema_name: "public".to_string(),
+                kind: None,
+            },
+        };
+        let err = AlterDatabaseData::new(task).unwrap_err();
+        assert!(matches!(err, Error::InvalidProtoMsg { .. }), "{err:?}");
+    }
 
     #[test]
     fn test_build_new_schema_value() {
