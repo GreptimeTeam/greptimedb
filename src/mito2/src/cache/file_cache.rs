@@ -17,11 +17,13 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use common_base::readable_size::ReadableSize;
+use common_cache::metrics::CacheSizeRegistration;
 use common_runtime::Runtime;
 use common_telemetry::{debug, error, info, warn};
 use futures::io::{AsyncRead, AsyncWrite};
@@ -37,9 +39,7 @@ use store_api::storage::{FileId, RegionId};
 use tokio::sync::mpsc::{Sender, UnboundedReceiver};
 
 use crate::access_layer::TempFileCleaner;
-use crate::cache::cache_size::{
-    disk_cache_bytes_per_unit, disk_cache_metric_bytes, disk_cache_weight,
-};
+use crate::cache::cache_size::{disk_cache_bytes_per_unit, disk_cache_weight};
 use crate::cache::local::LocalLedger;
 use crate::cache::preload::{EditPreloadPermit, PACED_PRELOAD_CHUNK};
 use crate::cache::{
@@ -119,10 +119,23 @@ struct DownloadRequest<'a> {
     pace: Option<&'a EditPreloadPermit>,
 }
 
-#[derive(Debug)]
 struct FileCacheIndex {
     cache: Cache<IndexKey, IndexValue>,
     bytes_per_unit: u64,
+    /// Bytes the entries of this index hold, reported while the instance is alive.
+    bytes: Arc<AtomicU64>,
+    /// Withdraws this instance's contribution when it is dropped.
+    _metric: CacheSizeRegistration,
+}
+
+impl std::fmt::Debug for FileCacheIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileCacheIndex")
+            .field("entries", &self.cache.entry_count())
+            .field("bytes", &self.bytes.load(Ordering::Relaxed))
+            .field("bytes_per_unit", &self.bytes_per_unit)
+            .finish()
+    }
 }
 
 impl FileCacheIndex {
@@ -144,20 +157,15 @@ impl FileCacheIndex {
         store: &ObjectStore,
         ledger: Option<&LocalLedger>,
     ) {
-        CACHE_BYTES
-            .with_label_values(&[key.file_type.metric_label()])
-            .add(disk_cache_metric_bytes(value.file_size));
         // Moka skips insertion and notification when its capacity is zero.
         if self.cache.policy().max_capacity() == Some(0) {
-            CACHE_BYTES
-                .with_label_values(&[key.file_type.metric_label()])
-                .sub(disk_cache_metric_bytes(value.file_size));
             delete_cached_file(store, key, value, ledger).await;
         } else {
             // Charge the disk before the index can evict this file while inserting it.
             if let Some(ledger) = ledger {
                 value.generation = ledger.occupied(key, value.file_size);
             }
+            self.bytes.fetch_add(value.file_size, Ordering::Relaxed);
             self.cache.insert(key, value).await;
         }
     }
@@ -477,8 +485,20 @@ impl FileCache {
             ReadableSize(puffin_capacity)
         );
 
-        let parquet_index = Self::build_cache(local_store.clone(), parquet_capacity, ttl, None);
-        let puffin_index = Self::build_cache(local_store.clone(), puffin_capacity, ttl, None);
+        let parquet_index = Self::build_cache(
+            local_store.clone(),
+            parquet_capacity,
+            ttl,
+            None,
+            FileType::Parquet.metric_label(),
+        );
+        let puffin_index = Self::build_cache(
+            local_store.clone(),
+            puffin_capacity,
+            ttl,
+            None,
+            FileType::Puffin(0).metric_label(),
+        );
 
         // Create inner cache shared with background worker
         let inner = Arc::new(FileCacheInner {
@@ -555,8 +575,15 @@ impl FileCache {
             capacity.as_bytes(),
             ttl,
             Some(ledger.clone()),
+            FileType::Parquet.metric_label(),
         );
-        let puffin_index = Self::build_cache(local_store.clone(), 0, ttl, Some(ledger.clone()));
+        let puffin_index = Self::build_cache(
+            local_store.clone(),
+            0,
+            ttl,
+            Some(ledger.clone()),
+            FileType::Puffin(0).metric_label(),
+        );
         info!(
             "Initializing a data-only file cache with capacity {}",
             capacity
@@ -580,8 +607,17 @@ impl FileCache {
         capacity: u64,
         ttl: Option<Duration>,
         ledger: Option<Arc<LocalLedger>>,
+        label: &str,
     ) -> FileCacheIndex {
         let bytes_per_unit = disk_cache_bytes_per_unit(capacity);
+        // The gauge is sampled from this instance, so dropping the cache withdraws its bytes
+        // instead of leaving them behind for the next instance on the same directory.
+        let bytes = Arc::new(AtomicU64::new(0));
+        let metric = CACHE_BYTES.bind(&[label]).register({
+            let sampled = bytes.clone();
+            move || sampled.load(Ordering::Relaxed)
+        });
+        let listener_bytes = bytes.clone();
         let mut builder = Cache::builder()
             .eviction_policy(EvictionPolicy::lru())
             .weigher(move |_: &IndexKey, value: &IndexValue| {
@@ -591,11 +627,14 @@ impl FileCache {
             .async_eviction_listener(move |key, value, cause| {
                 let store = local_store.clone();
                 let ledger = ledger.clone();
+                let bytes = listener_bytes.clone();
                 async move {
-                    // The entry left the index in every case, so its bytes leave the gauge here.
-                    CACHE_BYTES
-                        .with_label_values(&[key.file_type.metric_label()])
-                        .sub(disk_cache_metric_bytes(value.file_size));
+                    // The entry left the index in every case, so its bytes leave the count here.
+                    bytes
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                            Some(held.saturating_sub(value.file_size))
+                        })
+                        .ok();
                     if cause == RemovalCause::Replaced {
                         return;
                     }
@@ -616,6 +655,8 @@ impl FileCache {
         FileCacheIndex {
             cache: builder.build(),
             bytes_per_unit,
+            bytes,
+            _metric: metric,
         }
     }
 
@@ -646,6 +687,15 @@ impl FileCache {
             .policy()
             .max_capacity()
             .is_some_and(|capacity| capacity > 0)
+    }
+
+    /// Bytes this instance reports through the size metric.
+    #[cfg(test)]
+    pub(crate) fn metric_bytes(&self) -> u64 {
+        self.inner
+            .parquet_index
+            .bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Processes pending evictions, including expired entries.
@@ -1874,6 +1924,46 @@ mod tests {
         assert_eq!(total_capacity, parquet_capacity + puffin_capacity);
         assert_eq!(ReadableSize::gb(4).as_bytes(), parquet_capacity);
         assert_eq!(ReadableSize::gb(1).as_bytes(), puffin_capacity);
+    }
+
+    #[tokio::test]
+    async fn test_metric_bytes_follow_the_instance_index() {
+        let dir = create_temp_dir("");
+        let store = new_fs_store(dir.path().to_str().unwrap());
+        let cache = FileCache::new(store.clone(), ReadableSize::mb(10), None, None, false);
+        let key = IndexKey::new(RegionId::new(2000, 0), FileId::random(), FileType::Parquet);
+        store
+            .write(&cache.cache_file_path(key), b"hello".as_slice())
+            .await
+            .unwrap();
+
+        assert_eq!(cache.metric_bytes(), 0);
+        cache.put(key, IndexValue::new(5)).await;
+        assert_eq!(cache.metric_bytes(), 5);
+
+        // Removing the entry takes its bytes out of this instance's contribution.
+        cache.remove(key).await;
+        assert_eq!(cache.metric_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_metric_bytes_are_per_instance() {
+        let dir = create_temp_dir("");
+        let store = new_fs_store(dir.path().to_str().unwrap());
+        let key = IndexKey::new(RegionId::new(2000, 0), FileId::random(), FileType::Parquet);
+        let path = crate::cache::file_cache::cache_file_path(FILE_DIR, key);
+        store.write(&path, b"hello".as_slice()).await.unwrap();
+
+        // A second instance over the same directory reports its own bytes instead of adding the
+        // first instance's contribution again.
+        let first = FileCache::new(store.clone(), ReadableSize::mb(10), None, None, false);
+        first.recover_files().await.unwrap();
+        assert_eq!(first.metric_bytes(), 5);
+        let second = FileCache::new(store.clone(), ReadableSize::mb(10), None, None, false);
+        second.recover_files().await.unwrap();
+        assert_eq!(second.metric_bytes(), 5);
+        drop(first);
+        assert_eq!(second.metric_bytes(), 5);
     }
 
     #[test]
