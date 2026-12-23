@@ -1896,8 +1896,8 @@ async fn test_compaction_unit_commit_and_apply_can_interleave(#[case] scenario: 
     assert_eq!(expected, test_region.scan(&engine).await.timestamps);
 }
 
-/// Real-engine regression for the tombstone resurrection chain described in
-/// https://greptime.feishu.cn/wiki/L2WYwIM40iG9tckowrnctyw8nQc.
+/// Real-engine regression for #9205: after a tag is added, compaction compares
+/// primary key ranges across schema versions and must not resurrect a deleted row.
 /// No synthetic file sizes, PK ranges, or manually selected compaction inputs.
 #[rstest::rstest]
 #[tokio::test]
