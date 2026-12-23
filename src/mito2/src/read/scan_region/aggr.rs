@@ -121,6 +121,11 @@ async fn prepare_with_cold_footer_budget(
     }
     let check_keys = classification.key_filter || check_overlap;
     let time_id = input.region_metadata().time_index_column().column_id;
+    let term_column = classification
+        .terms
+        .as_ref()
+        .and_then(|terms| input.region_metadata().column_by_name(&terms.column))
+        .map(|column| column.column_id);
     let mut proven = vec![false; classification.exact.len()];
     let mut cold_candidates = Vec::new();
     for (pos, &index) in classification.exact.iter().enumerate() {
@@ -130,8 +135,15 @@ async fn prepare_with_cold_footer_budget(
             .load_sst_meta_from_memory(file.file_id(), PageIndexPolicy::Skip)
             .await
         {
-            proven[pos] =
-                verify_candidate_sst(file, &sst, time_id, check_keys, input.append_mode).ok()?;
+            proven[pos] = verify_candidate_sst(
+                file,
+                &sst,
+                time_id,
+                check_keys,
+                input.append_mode,
+                term_column,
+            )
+            .ok()?;
         } else if cold_candidates.len() < max_cold_footer_reads {
             cold_candidates.push((pos, file.clone()));
         } else if !allow_partial || (check_overlap && !input.can_manifest_prune_file(file)) {
@@ -143,7 +155,7 @@ async fn prepare_with_cold_footer_budget(
     if !cold_candidates.is_empty() {
         let fetched: Vec<(usize, bool)> = futures::stream::iter(cold_candidates)
             .map(|(pos, file)| {
-                let future = file_evidence(input, file, check_keys);
+                let future = file_evidence(input, file, check_keys, term_column);
                 async move { future.await.map(|ok| (pos, ok)) }
             })
             .buffered(input.max_concurrent_scan_files.max(1))
@@ -417,21 +429,30 @@ fn verify_candidate_sst(
     time_id: ColumnId,
     check_keys: bool,
     append_mode: bool,
+    term_column: Option<ColumnId>,
 ) -> Result<bool, ()> {
     if !bounds_match(file, sst, time_id, check_keys) {
         return Err(());
     }
-    Ok(footer_proves_visible_rows(
-        &sst.parquet_metadata(),
-        file.num_rows(),
-        append_mode,
-    ))
+    Ok(
+        footer_proves_visible_rows(&sst.parquet_metadata(), file.num_rows(), append_mode)
+            && term_column.is_none_or(|column_id| sst_has_string_column(sst, column_id)),
+    )
+}
+
+/// A rebuild indexes a column the SST predates as empty text, while the scan
+/// fills in the column's default, so such postings cannot count the rows.
+fn sst_has_string_column(sst: &CachedSstMeta, column_id: ColumnId) -> bool {
+    sst.region_metadata()
+        .column_by_id(column_id)
+        .is_some_and(|column| column.column_schema.data_type.is_string())
 }
 
 fn file_evidence(
     input: &ScanInput,
     file: FileHandle,
     check_keys: bool,
+    term_column: Option<ColumnId>,
 ) -> BoxFuture<'static, Result<bool, ()>> {
     let time_id = input.region_metadata().time_index_column().column_id;
     let append_mode = input.append_mode;
@@ -446,7 +467,7 @@ fn file_evidence(
                 file.file_id()
             );
         })?;
-        verify_candidate_sst(&file, &sst, time_id, check_keys, append_mode)
+        verify_candidate_sst(&file, &sst, time_id, check_keys, append_mode, term_column)
     }
     .boxed()
 }
@@ -502,16 +523,6 @@ impl Classification {
     }
 }
 
-/// A file is an exact candidate if all of the following hold:
-/// - The query time range covers it and every other static filter holds for
-///   all of its rows (see [`AggrFilters`]).
-/// - Its manifest row count is known.
-/// - In a deduplicating region, no other file or memtable may hold a row with
-///   the same primary key and timestamp. A multi-row file needs a trusted
-///   dedup marker. The footer must still prove uniqueness and all-Put rows.
-///
-/// Returns `None` for scans whose visible rows can differ from the sources'
-/// rows for reasons other than the files themselves.
 /// Native indexes are newer than per-column index records, so a file whose
 /// manifest lists none of the column, or a Bloom index for it, holds no
 /// postings for it.
@@ -525,6 +536,16 @@ fn has_column_fulltext_index(file: &FileHandle, column_id: ColumnId) -> bool {
     })
 }
 
+/// A file is an exact candidate if all of the following hold:
+/// - The query time range covers it and every other static filter holds for
+///   all of its rows (see [`AggrFilters`]).
+/// - Its manifest row count is known.
+/// - In a deduplicating region, no other file or memtable may hold a row with
+///   the same primary key and timestamp. A multi-row file needs a trusted
+///   dedup marker. The footer must still prove uniqueness and all-Put rows.
+///
+/// Returns `None` for scans whose visible rows can differ from the sources'
+/// rows for reasons other than the files themselves.
 fn classify(
     input: &ScanInput,
     request: &ScanRequest,
@@ -852,6 +873,7 @@ fn term_leaf(expr: &Expr) -> Option<TermLeaf<'_>> {
         && lower.name() == "lower"
         && !column.name.is_empty()
         && !term.is_empty()
+        && index::fulltext_index::native::is_indexed_term(term)
         && term
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))

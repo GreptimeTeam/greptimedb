@@ -752,6 +752,43 @@ async fn check_fulltext_term_counts(frontend: &Instance) {
     assert_count(frontend, &sql, truth).await;
     let plan = explain_count(frontend, &sql).await;
     assert!(!plan.contains("PartialStatAggrExec"), "{sql}: {plan}");
+
+    // A rebuild indexes a column the SST predates as empty text, but the scan
+    // fills in the default, so those postings must not count.
+    execute_sql(
+        frontend,
+        "CREATE TABLE ft_added (host STRING PRIMARY KEY, ts TIMESTAMP TIME INDEX, v STRING)
+        ENGINE=mito WITH (append_mode = 'true')",
+    )
+    .await;
+    execute_sql(
+        frontend,
+        "INSERT INTO ft_added VALUES ('a', 1000, 'x'), ('a', 2000, 'y')",
+    )
+    .await;
+    execute_sql(frontend, "ADMIN FLUSH_TABLE('ft_added')").await;
+    for sql in [
+        "ALTER TABLE ft_added ADD COLUMN msg STRING DEFAULT 'error timeout'",
+        "ALTER TABLE ft_added MODIFY COLUMN msg SET FULLTEXT INDEX WITH (backend = 'inverted')",
+        "ADMIN BUILD_INDEX('ft_added')",
+    ] {
+        execute_sql(frontend, sql).await;
+    }
+    let indexed = count_rows(
+        frontend,
+        "SELECT count(*) FROM information_schema.ssts_index_meta
+        WHERE index_type LIKE 'fulltext%' AND table_id = (
+            SELECT table_id FROM information_schema.tables WHERE table_name = 'ft_added'
+        )",
+    )
+    .await;
+    assert!(indexed > 0, "the old SST was not reindexed");
+    assert_count(
+        frontend,
+        "SELECT count(*) FROM ft_added WHERE matches_term(lower(msg), 'error')",
+        2,
+    )
+    .await;
 }
 
 /// Returns the result of a COUNT without GROUP BY, which must be one non-NULL row.
