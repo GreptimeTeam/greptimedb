@@ -73,6 +73,8 @@ mod projection_test;
 #[cfg(test)]
 mod prune_test;
 pub mod region_hook;
+#[cfg(all(test, feature = "enterprise"))]
+mod remote_cache_test;
 #[cfg(test)]
 mod row_selector_test;
 #[cfg(test)]

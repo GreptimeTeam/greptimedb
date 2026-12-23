@@ -38,7 +38,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 
-use crate::cache::write_cache::WriteCacheRef;
+use crate::cache::columnar::NarthexCache;
 use crate::compaction::find_dynamic_options;
 use crate::compaction::format_panic_reason;
 use crate::error::{
@@ -229,7 +229,7 @@ impl SeriesIndexTaskState {
 
 struct SeriesTaskResources {
     worker_id: u32,
-    write_cache: Option<WriteCacheRef>,
+    merge_cache: Option<NarthexCache>,
     regions: RegionMapRef,
     schema_metadata_manager: SchemaMetadataManagerRef,
     state: Arc<SeriesIndexTaskState>,
@@ -246,7 +246,7 @@ struct SeriesTaskResources {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_series_index_tasks(
     worker_id: u32,
-    write_cache: Option<WriteCacheRef>,
+    merge_cache: Option<NarthexCache>,
     regions: RegionMapRef,
     schema_metadata_manager: SchemaMetadataManagerRef,
     state: Arc<SeriesIndexTaskState>,
@@ -260,7 +260,7 @@ pub(crate) fn spawn_series_index_tasks(
 ) -> JoinHandle<()> {
     let resources = Arc::new(SeriesTaskResources {
         worker_id,
-        write_cache,
+        merge_cache,
         regions,
         schema_metadata_manager,
         state,
@@ -1662,7 +1662,7 @@ async fn merge_local_series(
     let id = RegionFileId::new(region_id, FileId::random());
     let result = narthex::merge_series(
         layer,
-        resources.write_cache.as_ref(),
+        resources.merge_cache.as_ref(),
         attempt.metadata.clone(),
         &attempt.inputs,
         id.file_id(),
@@ -2286,7 +2286,7 @@ mod tests {
         regions.insert_region(region.clone());
         let resources = Arc::new(SeriesTaskResources {
             worker_id: 0,
-            write_cache: None,
+            merge_cache: None,
             regions,
             schema_metadata_manager: env.get_schema_metadata_manager(),
             state: state.clone(),
@@ -2391,7 +2391,7 @@ mod tests {
         regions.insert_region(old_region);
         let resources = Arc::new(SeriesTaskResources {
             worker_id: 0,
-            write_cache: None,
+            merge_cache: None,
             regions,
             schema_metadata_manager: env.get_schema_metadata_manager(),
             state,
@@ -2698,7 +2698,7 @@ mod tests {
 
         let resources = Arc::new(SeriesTaskResources {
             worker_id: 0,
-            write_cache: None,
+            merge_cache: None,
             regions,
             schema_metadata_manager,
             state: Arc::new(state),
@@ -2733,7 +2733,7 @@ mod tests {
         let state = Arc::new(state);
         let resources = Arc::new(SeriesTaskResources {
             worker_id: 0,
-            write_cache: None,
+            merge_cache: None,
             regions: Arc::new(RegionMap::default()),
             schema_metadata_manager,
             state: state.clone(),

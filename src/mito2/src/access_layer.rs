@@ -473,6 +473,8 @@ impl AccessLayer {
             provider.can_merge_inputs &= write_opts.max_file_size.is_none();
         }
         let context = context.unwrap_or_default();
+        #[cfg(feature = "enterprise")]
+        let remote_write = context.remote_write.clone();
         if request.sst_write_format == FormatType::Narthex {
             return crate::sst::narthex::write_samples(self, request, context, false, None)
                 .await
@@ -537,6 +539,8 @@ impl AccessLayer {
             .with_write_concurrency(crate::sst::DEFAULT_WRITE_CONCURRENCY)
             .with_write_guard(guard)
             .with_cancellation(cancellation);
+            #[cfg(feature = "enterprise")]
+            let writer = writer.with_remote_write(remote_write);
             let mut writer = writer;
             match request.sst_write_format {
                 FormatType::PrimaryKey => {
@@ -1377,6 +1381,7 @@ mod tests {
                 SstWriteContext {
                     guard: Some(Arc::new(uncommitted.clone())),
                     cancellation: Some(cancellation),
+                    ..Default::default()
                 },
             )
             .await;

@@ -123,6 +123,7 @@ fn picker_output_with_files(
     expired_ssts: Vec<FileHandle>,
 ) -> PickerOutput {
     PickerOutput {
+        cache_window_start: None,
         outputs: vec![CompactionOutput {
             output_level: 1,
             inputs: output_files,

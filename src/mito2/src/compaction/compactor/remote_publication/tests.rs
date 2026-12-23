@@ -93,6 +93,7 @@ fn submission(
         })
         .collect();
     let unit = CompactionUnit {
+        cache_window_start: None,
         inputs,
         outputs,
         time_window_size: WINDOW,
