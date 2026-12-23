@@ -52,9 +52,7 @@ use store_api::region_engine::{
     PartitionRange, PreparedSeriesSource, RawLabelSource, SendableRawSeriesStream, SeriesInfo,
 };
 use store_api::storage::SequenceRange;
-use store_api::storage::consts::{
-    PRIMARY_KEY_COLUMN_NAME, ReservedColumnId, SEQUENCE_COLUMN_NAME,
-};
+use store_api::storage::consts::{PRIMARY_KEY_COLUMN_NAME, ReservedColumnId, SEQUENCE_COLUMN_NAME};
 use table::predicate::Predicate;
 use tokio::sync::OnceCell;
 
@@ -297,6 +295,19 @@ struct Candidate {
     key: MetricSeriesId,
     tags: HashMap<u32, Option<String>>,
     metric: Option<SeriesLabels>,
+}
+
+/// IPC run ends are cumulative u16 row offsets, including the final page row count.
+/// Bound even repeated plain Utf8 values, not just the distinct dictionary entries.
+fn page_tags_fit(candidates: &[Candidate]) -> bool {
+    const MAX_TAG_BYTES: usize = i32::MAX as usize / u16::MAX as usize;
+    candidates.iter().all(|candidate| {
+        candidate
+            .tags
+            .values()
+            .flatten()
+            .all(|tag| tag.len() <= MAX_TAG_BYTES)
+    })
 }
 
 impl Candidate {
@@ -910,6 +921,11 @@ impl PreparedData {
                 * std::mem::size_of::<MetricSeriesId>();
             reservation.try_grow(selection_bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
             let selection = SampleSelection::from_sorted_ids(sample_candidates.iter().map(|candidate| candidate.key));
+            let metadata = context.input.region_metadata();
+            let allow_pages = sample_partition.is_none()
+                && (sample_schema.fields().iter().all(|field| {
+                    metadata.column_by_name(field.name()).is_none_or(|column| column.semantic_type != SemanticType::Tag)
+                }) || (explicit_labels && page_tags_fit(sample_candidates)));
             let mut sources = Vec::<RawInputStream>::new();
             for source in samples.iter() {
                 let candidates = candidates.clone();
@@ -928,15 +944,9 @@ impl PreparedData {
                     let mut reporter = SamplesReadMetrics::for_scan(Some(&partition));
                     let stage_metrics = &mut reporter.data;
                     let schema = reader.schema();
-                    let metadata = context.input.region_metadata();
                     let (start, end, exact_bounds) = sample_bounds(&schema, &context)?;
                     let time_range_applied = file_id.is_some() && exact_bounds;
-                    let page_batches = reader.supports_page_batches()
-                        && sample_partition.is_none()
-                        && (explicit_labels
-                            || sample_schema.fields().iter().all(|field| {
-                                metadata.column_by_name(field.name()).is_none_or(|column| column.semantic_type != SemanticType::Tag)
-                            }));
+                    let page_batches = allow_pages && reader.supports_page_batches();
                     let mut projection = sample_projection(&schema, &context);
                     if page_batches {
                         projection.retain(|name| sample_schema.index_of(name).is_ok());
@@ -1398,11 +1408,7 @@ fn page_to_flat(
                 field.data_type(),
             )?
         } else if let Some(array) = batch.column_by_name(field.name()) {
-            if array.data_type() == field.data_type() {
-                array.clone()
-            } else {
-                cast(array, field.data_type()).context(ComputeArrowSnafu)?
-            }
+            array.clone()
         } else if field.is_nullable() {
             datatypes::arrow::array::new_null_array(field.data_type(), batch.num_rows())
         } else {

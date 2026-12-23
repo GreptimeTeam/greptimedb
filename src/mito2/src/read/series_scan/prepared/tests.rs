@@ -2103,6 +2103,19 @@ async fn narthex_samples_require_a_readable_series_index(#[case] stream_failure:
     engine.stop().await.unwrap();
 }
 
+#[test]
+fn page_tags_fit_at_utf8_offset_boundary() {
+    let mut candidates = [tsid_candidate(1), tsid_candidate(2)];
+    candidates[0].tags.insert(1, None);
+    // 32 KiB per row fits even at the largest representable IPC row count.
+    candidates[1].tags.insert(1, Some("é".repeat(16 * 1024)));
+    assert!(page_tags_fit(&candidates));
+    candidates[1]
+        .tags
+        .insert(2, Some("a".repeat(32 * 1024 + 1)));
+    assert!(!page_tags_fit(&candidates));
+}
+
 #[tokio::test]
 async fn explicit_ipc_pages_keep_label_rows() {
     use futures::StreamExt;
@@ -2135,12 +2148,14 @@ async fn explicit_ipc_pages_keep_label_rows() {
         ) -> Result<futures::stream::BoxStream<'static, Result<MergeSamples>>> {
             let count = self.count.clone();
             Ok(Box::pin(
-                self.inner.read_for_merge(request, allow_float_put)?.map(move |item| {
-                    if matches!(&item, Ok(MergeSamples::Batch(SamplesBatch::Page(_)))) {
-                        *count.lock().unwrap() += 1;
-                    }
-                    item
-                }),
+                self.inner
+                    .read_for_merge(request, allow_float_put)?
+                    .map(move |item| {
+                        if matches!(&item, Ok(MergeSamples::Batch(SamplesBatch::Page(_)))) {
+                            *count.lock().unwrap() += 1;
+                        }
+                        item
+                    }),
             ))
         }
     }
@@ -2172,7 +2187,12 @@ async fn explicit_ipc_pages_keep_label_rows() {
         .collect::<Vec<_>>();
     let source = scan
         .prepared
-        .prepare_batches(scan.stream_ctx.clone(), ranges, prepare_metrics, ctx.memory_pool.clone())
+        .prepare_batches(
+            scan.stream_ctx.clone(),
+            ranges,
+            prepare_metrics,
+            ctx.memory_pool.clone(),
+        )
         .await
         .unwrap();
     let count = Arc::new(Mutex::new(0));
@@ -2210,7 +2230,10 @@ async fn explicit_ipc_pages_keep_label_rows() {
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
-    assert!(*count.lock().unwrap() > 0, "explicit batches must read an IPC page");
+    assert!(
+        *count.lock().unwrap() > 0,
+        "explicit batches must read an IPC page"
+    );
     let schema = batches.first().expect("rows").schema();
     assert_eq!(
         schema.field_with_name("tag_1").unwrap().data_type(),
@@ -2251,8 +2274,22 @@ async fn explicit_ipc_pages_keep_label_rows() {
     }
     assert_eq!(
         vec![
-            (1, 1000, 1.0, Some("a".to_string()), false, Some("".to_string())),
-            (1, 2000, 2.0, Some("a".to_string()), false, Some("".to_string())),
+            (
+                1,
+                1000,
+                1.0,
+                Some("a".to_string()),
+                false,
+                Some("".to_string())
+            ),
+            (
+                1,
+                2000,
+                2.0,
+                Some("a".to_string()),
+                false,
+                Some("".to_string())
+            ),
             (2, 1000, 3.0, Some("a".to_string()), true, None),
             (2, 2000, 4.0, Some("a".to_string()), true, None),
         ],
