@@ -1892,7 +1892,7 @@ async fn filtered_label_reads_share_dictionary_buffers() {
         store,
         handle,
         &region_dir(),
-        strategy.columnar_metadata(),
+        strategy.narthex_cache(),
     )
     .await
     .unwrap();
