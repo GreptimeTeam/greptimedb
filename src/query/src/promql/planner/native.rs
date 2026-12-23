@@ -35,7 +35,7 @@ use common_query::native_histogram::native_histogram_value_type;
 use common_query::series_frame::raw_series_frame_schema_with_ordering;
 use common_telemetry::debug;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, TimeUnit as ArrowTimeUnit};
-use datafusion::common::{Column, DFSchema, DFSchemaRef, TableReference};
+use datafusion::common::{Column, DFSchema, DFSchemaRef};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::UserDefinedLogicalNode;
 use datafusion::logical_expr::{
@@ -55,7 +55,7 @@ use promql::extension_plan::{
     matching_operands_drop_key,
 };
 use promql::native::plan::{
-    AggregateStage, BoundInput, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
+    BoundInput, InstantValue, NativeExpr, NativeNode, NativeTree, NativeType,
     binary_output_field_kind, fused_output_tags, native_tree_supported, pointwise_input,
     uniform_field_kind,
 };
@@ -525,10 +525,12 @@ impl PromPlanner {
 
     async fn routes_keep_series_in_one_region(
         &self,
-        scan: &datafusion::logical_expr::TableScan,
+        scan: &LogicalPlan,
         query_engine_state: &QueryEngineState,
     ) -> Result<bool> {
-        let Some(partition_rule_manager) = query_engine_state.partition_rule_manager() else {
+        let (LogicalPlan::TableScan(scan), Some(partition_rule_manager)) =
+            (scan, query_engine_state.partition_rule_manager())
+        else {
             return Ok(false);
         };
         let table = self.table_from_source(&scan.source)?;
@@ -542,58 +544,24 @@ impl PromPlanner {
 
     /// The bare, metric-bound scans behind a discovered selector's sources, structurally.
     ///
-    /// A discovered selector prepares one source per metric and unions them. Splitting the fold by
-    /// source lets each region fold only the series it owns and ship aggregate state, which the
-    /// frontend concatenates for one `Final`. The split is admitted only when the tree reads raw
-    /// samples and every source is a bare scan of the same physical table, without merging label
-    /// sets; preparation already holds every discovered source to the compiled prefix's field
-    /// list and tick unit, and a label-set merge (a named physical table) keeps the original
-    /// route. Whether those per-metric `Partial` aggregates run on the regions is a placement
-    /// decision taken from the collected whole-series route of that table, not here.
-    fn discovered_split_inputs(plan: &LogicalPlan, tree: &NativeTree) -> Option<Vec<SplitInput>> {
-        let leaves = tree.root().inputs();
-        let [leaf] = leaves.as_slice() else {
-            return None;
-        };
-        if !leaf
-            .output
-            .samples()
-            .is_some_and(|schema| schema.eval_grid.is_none())
-        {
-            return None;
-        }
-        let (sources, single): (&[Arc<LogicalPlan>], Option<&LogicalPlan>) = match plan {
-            LogicalPlan::Union(union) => (union.inputs.as_slice(), None),
-            single => (&[], Some(single)),
-        };
-        let mut physical: Option<&TableReference> = None;
-        let mut inputs = Vec::with_capacity(sources.len() + usize::from(single.is_some()));
-        for source in sources.iter().map(Arc::as_ref).chain(single) {
-            let LogicalPlan::Extension(extension) = source else {
-                return None;
-            };
-            let source = extension.node.as_any().downcast_ref::<RawSeriesSource>()?;
-            if source.merges_label_sets() {
-                return None;
-            }
-            let source_inputs = source.inputs();
-            let [scan] = source_inputs.as_slice() else {
-                return None;
-            };
-            let scan = *scan;
-            let LogicalPlan::TableScan(table_scan) = scan else {
-                return None;
-            };
-            if *physical.get_or_insert(&table_scan.table_name) != &table_scan.table_name {
-                return None;
-            }
-            inputs.push(SplitInput {
-                input: scan.clone(),
-                tags: source.tags().to_vec(),
-                metric: Some(Arc::from(source.metric_name())),
-            });
-        }
-        (!inputs.is_empty()).then_some(inputs)
+    /// A discovered selector prepares one source per metric and unions them. Both splitting the
+    /// fold by source and placing a pointwise prefix read these per-metric scans. Extraction
+    /// requires every source to be a bare scan of the same physical table without merging label
+    /// sets; preparation already holds every discovered source to the compiled prefix's field list
+    /// and tick unit, and a label-set merge (a named physical table) keeps the original route.
+    /// Whether those per-metric `Partial` aggregates run on the regions is a placement decision
+    /// taken from the collected whole-series route of that table, not here.
+    fn discovered_source_inputs(plan: &LogicalPlan) -> Option<Vec<SplitInput>> {
+        segment::discovered_raw_sources(plan).map(|sources| {
+            sources
+                .into_iter()
+                .map(|source| SplitInput {
+                    input: source.scan,
+                    tags: source.tags,
+                    metric: Some(source.metric),
+                })
+                .collect()
+        })
     }
 
     /// The unit of the time index `scan` reads.
@@ -1901,90 +1869,93 @@ impl PromPlanner {
         };
         let split_candidate = matches!(&split, Some(Ok(Some(_))));
         let any_split_series = prepared.iter().any(|input| input.6);
-        // A discovered selector's per-metric sources are each a bare scan, so a splittable fold
-        // splits per source. The inputs are structural; which regions run their `Partial` is the
-        // placement decision taken below with every other placement.
         let discovered = if split_candidate
             && spans_regions
             && statement_kind == Some(FieldKind::Float)
             && !any_split_series
         {
-            Self::discovered_split_inputs(&prepared[0].0, &tree)
+            Self::discovered_source_inputs(&prepared[0].0)
         } else {
             None
         };
-        // A split aggregate's `Partial` stage is placed by folding its own tree, so the fold sees
-        // `AggregateStage::Partial` and decides from the prefix's ownership proof. A `Partial`
-        // cannot reconcile a series split across regions, so the routes must prove none is.
-        let placement_tree = match &split {
-            Some(Ok(Some((partial, _))))
-                if single_bare_scan || (discovered.is_some() && native_tree_supported(&tree)) =>
-            {
-                partial
-            }
-            _ => &tree,
-        };
+        // A splittable aggregate over one bare scan, or over a discovered selector's per-metric
+        // bare scans of one physical table, can run its `Partial` on the regions and ship aggregate
+        // state instead of raw samples to the `Final` above them. A `Partial` cannot reconcile a
+        // series split across regions, so the routes must prove none is. Histogram inputs stay
+        // above: the infos a `Partial` records on skipped histogram samples go to the collector of
+        // the process that runs it.
+        let partial_candidate = (single_bare_scan || discovered.is_some())
+            && native_tree_supported(&tree)
+            && statement_kind != Some(FieldKind::Histogram)
+            && required_placement
+            && split_candidate;
+        let partial_input = discovered
+            .as_ref()
+            .and_then(|inputs| inputs.first())
+            .map_or(&prepared[0].0, |input| &input.input);
+        let partial_on_regions = partial_candidate
+            && self
+                .routes_keep_series_in_one_region(partial_input, query_engine_state)
+                .await?;
         // The compiler assigns a distinct source index to each selector occurrence. Fetch the
-        // routing fact once per table, before folding the tree from those occurrences. A split
-        // aggregate's `Partial` folds the source its prefix reads: a single bare scan, or a
-        // discovered selector's per-metric sources over one physical table.
-        // Histogram inputs stay above: the infos a `Partial` records on skipped histogram samples
-        // go to the collector of the process that runs it.
-        let placement = if spans_regions && statement_kind == Some(FieldKind::Float) {
-            let placing_partial = matches!(
-                &placement_tree.root().expr,
-                NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial
-            );
-            let mut routes = vec![SelectorRoute::default(); prepared.len()];
-            let mut tables = HashMap::new();
-            for (input, (scan, _, metric, _, tags, _, split)) in
-                compiled.inputs.iter().zip(&prepared)
-            {
-                let partial_here = placing_partial && input.source_index == 0;
-                let table = match scan {
-                    LogicalPlan::TableScan(table)
-                        if (!*split && metric.is_some()) || partial_here =>
-                    {
-                        table
+        // routing fact once per table, before folding the tree from those occurrences.
+        let placement =
+            if spans_regions && !partial_candidate && statement_kind == Some(FieldKind::Float) {
+                let mut routes = vec![SelectorRoute::default(); prepared.len()];
+                let mut tables = HashMap::new();
+                for (input, (scan, _, metric, _, tags, _, split)) in
+                    compiled.inputs.iter().zip(&prepared)
+                {
+                    if *split {
+                        continue;
                     }
-                    _ if partial_here => match discovered.as_ref().and_then(|d| d.first()) {
-                        Some(SplitInput {
-                            input: LogicalPlan::TableScan(table),
-                            ..
-                        }) => table,
-                        _ => continue,
-                    },
-                    _ => continue,
-                };
-                let proved = if let Some(proved) = tables.get(&table.table_name) {
-                    *proved
+                    let (table_name, bare_scan) = match scan {
+                        LogicalPlan::TableScan(table) if metric.is_some() => {
+                            (table.table_name.clone(), scan.clone())
+                        }
+                        _ => {
+                            let Some(sources) = Self::discovered_source_inputs(scan) else {
+                                continue;
+                            };
+                            let Some(source) = sources.first() else {
+                                continue;
+                            };
+                            let LogicalPlan::TableScan(table) = &source.input else {
+                                continue;
+                            };
+                            (table.table_name.clone(), source.input.clone())
+                        }
+                    };
+                    let proved = if let Some(proved) = tables.get(&table_name) {
+                        *proved
+                    } else {
+                        let proved = self
+                            .routes_keep_series_in_one_region(&bare_scan, query_engine_state)
+                            .await?;
+                        tables.insert(table_name, proved);
+                        proved
+                    };
+                    routes[input.source_index] = SelectorRoute {
+                        whole_series: proved,
+                        keys_survive_metadata_drop: keys_survive_metadata_drop(
+                            // A discovered source names its metric separately; that synthetic
+                            // name is not one of its stored key tags.
+                            tags.iter()
+                                .map(String::as_str)
+                                .filter(|tag| *tag != METRIC_NAME),
+                        ),
+                    };
+                }
+                let candidates = single_bare_scan && subquery_root.is_none();
+                if routes.iter().any(|route| route.whole_series) {
+                    regional_placement(&tree, &routes, &runtime_source_tags, candidates)
+                        .context(DataFusionPlanningSnafu)?
                 } else {
-                    let proved = self
-                        .routes_keep_series_in_one_region(table, query_engine_state)
-                        .await?;
-                    tables.insert(table.table_name.clone(), proved);
-                    proved
-                };
-                routes[input.source_index] = SelectorRoute {
-                    whole_series: proved,
-                    keys_survive_metadata_drop: keys_survive_metadata_drop(
-                        tags.iter().map(String::as_str),
-                    ),
-                };
-            }
-            let candidates = single_bare_scan && subquery_root.is_none();
-            if routes.iter().any(|route| route.whole_series) {
-                regional_placement(placement_tree, &routes, &runtime_source_tags, candidates)
-                    .context(DataFusionPlanningSnafu)?
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
-        let partial_on_regions = placement
-            .as_ref()
-            .is_some_and(RegionalPlacement::partial_on_regions);
+            };
         let window_on_regions = single_bare_scan
             && !required_placement
             && placement.as_ref().is_some_and(RegionalPlacement::at_root);
@@ -2101,11 +2072,6 @@ impl PromPlanner {
                 if format == FusedOutputFormat::SeriesFrame && frame_metadata.is_none() {
                     return Ok(declined("frame_operand_needs_an_evaluated_layout"));
                 }
-                // A discovered selector's per-metric sources are each a bare scan, so the fold
-                // splits per source: one metric-bound `Partial` runs on each source's regions when
-                // the collected route proves that table, and the frontend concatenates their
-                // states for one `Final`. An unknown route keeps the split folding the composed
-                // source above the regions.
                 let inputs = match discovered {
                     Some(inputs) if partial_on_regions => inputs,
                     _ => {
@@ -2894,7 +2860,7 @@ fn plan_split_aggregate(
     partial: NativeTree,
     final_tree: NativeTree,
     binding: FusedSeriesBinding,
-    mut inputs: Vec<SplitInput>,
+    inputs: Vec<SplitInput>,
     value_schema: DFSchemaRef,
     format: FusedOutputFormat,
 ) -> Result<FusedSeries> {
@@ -2941,12 +2907,8 @@ fn plan_split_aggregate(
             node: Arc::new(node),
         }))
     };
-    let last = inputs.pop();
     for input in inputs {
         partials.push(produce(partial.clone(), input)?);
-    }
-    if let Some(input) = last {
-        partials.push(produce(partial, input)?);
     }
     let state_input = if partials.len() == 1 {
         partials.remove(0)
