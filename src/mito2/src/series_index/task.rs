@@ -321,6 +321,7 @@ pub(crate) fn spawn_series_index_tasks(
             waits_for_local_slot: false,
             parked_on_local_slot: false,
             reserved_dispatch: None,
+            local_waiter: None,
             next_attempt_id: 1,
             receiver,
             interval,
@@ -417,6 +418,28 @@ struct DeferredWake {
     wake: ReadyWake,
 }
 
+/// A task that waits for this worker's only local execution slot on behalf of the scheduler.
+///
+/// The event loop cannot wait for it directly: every unrelated event would recreate the
+/// acquire future and lose the position in the semaphore's queue, and Tokio documents that
+/// a cancelled `acquire_owned` does not keep its place.
+struct LocalSlotWaiter {
+    permits: mpsc::Receiver<OwnedSemaphorePermit>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for LocalSlotWaiter {
+    fn drop(&mut self) {
+        // Waiting for a slot that no parked work needs any more.
+        self.task.abort();
+    }
+}
+
+/// Receives the slot the pinned waiter obtained, if one is armed.
+async fn recv_local_slot(waiter: &mut Option<LocalSlotWaiter>) -> Option<OwnedSemaphorePermit> {
+    waiter.as_mut()?.permits.recv().await
+}
+
 /// A manual request has priority, but does not consume a concurrent background wake.
 #[derive(Clone, Copy)]
 struct ReadyWake {
@@ -510,6 +533,8 @@ struct SeriesIndexTask {
     /// Dispatch admission is secured before the slot is awaited, so the local slot is never
     /// held while waiting for a permit that a waiting fallback driver already occupies.
     reserved_dispatch: Option<OwnedSemaphorePermit>,
+    /// The pinned wait for this worker's local execution slot, armed for parked work.
+    local_waiter: Option<LocalSlotWaiter>,
     next_attempt_id: u64,
     receiver: Receiver<SeriesIndexCommand>,
     interval: Duration,
@@ -881,20 +906,20 @@ impl SeriesIndexTask {
             }
             let drivers_branch = !self.drivers.is_empty();
             let permit_branch = self.awaits_dispatch_permit();
-            let local_branch = self.awaits_local_slot();
+            let local_branch = self.local_waiter.is_some();
             enum Event {
                 Command(Option<SeriesIndexCommand>),
                 Driver(Option<std::result::Result<DriverCompletion, JoinError>>),
                 Periodic,
                 Permit(std::result::Result<OwnedSemaphorePermit, tokio::sync::AcquireError>),
-                LocalSlot(std::result::Result<OwnedSemaphorePermit, tokio::sync::AcquireError>),
+                LocalSlot(Option<OwnedSemaphorePermit>),
             }
             let event = tokio::select! {
                 biased;
                 command = self.receiver.recv() => Event::Command(command),
                 joined = self.drivers.next(), if drivers_branch => Event::Driver(joined),
                 _ = tokio::time::sleep_until(fallback) => Event::Periodic,
-                permit = self.resources.local_semaphore.clone().acquire_owned(), if local_branch => Event::LocalSlot(permit),
+                granted = recv_local_slot(&mut self.local_waiter), if local_branch => Event::LocalSlot(granted),
                 permit = self.dispatch_semaphore.clone().acquire_owned(), if permit_branch => Event::Permit(permit),
             };
             match event {
@@ -914,14 +939,15 @@ impl SeriesIndexTask {
                 }
                 Event::Permit(Ok(permit)) => self.try_schedule_ready(Some(permit)),
                 Event::Permit(Err(_)) => {}
-                Event::LocalSlot(Ok(slot)) => {
+                Event::LocalSlot(Some(slot)) => {
                     // The slot is released by whichever driver held it, including one that
                     // already started publishing and no longer needs it, so parked work no
                     // longer waits for that driver's completion.
+                    self.local_waiter = None;
                     let permit = self.reserved_dispatch.take();
                     self.schedule_ready(permit, Some(slot));
                 }
-                Event::LocalSlot(Err(_)) => {}
+                Event::LocalSlot(None) => self.local_waiter = None,
             }
         }
         self.shutdown().await;
@@ -1049,14 +1075,29 @@ impl SeriesIndexTask {
         }
     }
 
-    /// Whether the event loop awaits this worker's only local execution slot.
-    ///
-    /// Waiting here, instead of letting a driver report its completion, is what turns a
-    /// released slot into an event. The await also joins the queue that the drivers which
-    /// fell back to local execution are already in, so parked work cannot be starved by a
-    /// steady stream of fallbacks.
+    /// Whether a pinned wait for this worker's only local execution slot is armed.
+    #[cfg(test)]
     fn awaits_local_slot(&self) -> bool {
-        self.parked_on_local_slot && self.reserved_dispatch.is_some()
+        self.local_waiter.is_some()
+    }
+
+    /// Arms the pinned wait for this worker's local execution slot.
+    ///
+    /// One waiter serves every parked region: it joins the same semaphore queue as the
+    /// drivers that fell back to local execution, so a released slot is both an event and a
+    /// fair turn, and unrelated events cannot cost parked work its place.
+    fn arm_local_waiter(&mut self) {
+        if self.local_waiter.is_some() || self.reserved_dispatch.is_none() {
+            return;
+        }
+        let (sender, permits) = mpsc::channel(1);
+        let semaphore = self.resources.local_semaphore.clone();
+        let task = common_runtime::spawn_compact(async move {
+            if let Ok(permit) = semaphore.acquire_owned().await {
+                let _ = sender.send(permit).await;
+            }
+        });
+        self.local_waiter = Some(LocalSlotWaiter { permits, task });
     }
 
     /// Whether a remote executor can run a series-index merge outside this worker.
@@ -1287,6 +1328,11 @@ impl SeriesIndexTask {
             self.requeue(region_id, wake);
         }
         self.waits_for_local_slot = parked_local_work;
+        if self.parked_on_local_slot {
+            self.arm_local_waiter();
+        } else {
+            self.local_waiter = None;
+        }
     }
 
     fn spawn_attempt(
@@ -2474,6 +2520,7 @@ mod tests {
             waits_for_local_slot: false,
             parked_on_local_slot: false,
             reserved_dispatch: None,
+            local_waiter: None,
             next_attempt_id: 1,
             receiver,
             interval,
@@ -5727,6 +5774,82 @@ mod tests {
     /// A queue that still holds remote work must keep watching the node-wide dispatch
     /// permit: releasing a permit elsewhere has to start the waiting remote region, even
     /// while this worker's local slot stays busy.
+    /// The pinned slot wait keeps its place in the semaphore queue: a driver that asked for
+    /// the slot first is served first, and the parked request runs immediately after it.
+    #[tokio::test]
+    async fn test_pinned_slot_wait_keeps_its_place_in_the_queue() {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        let region = create_mergeable_series_region(&engine, region_id).await;
+        let regions = Arc::new(RegionMap::default());
+        regions.insert_region(region.clone());
+        let resources = series_task_resources(&env, regions, Plugins::new());
+        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
+        let state = Arc::new(state);
+        let mut task = test_series_index_task_with_dispatch(
+            resources.clone(),
+            receiver,
+            Duration::from_secs(3600),
+            Arc::new(Semaphore::new(2)),
+        );
+
+        let busy = resources
+            .local_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        // A driver that asked for the slot before the scheduler parks anything.
+        let (granted_tx, granted_rx) = oneshot::channel();
+        let (hand_over_tx, hand_over_rx) = oneshot::channel();
+        let fallback_semaphore = resources.local_semaphore.clone();
+        let fallback = tokio::spawn(async move {
+            let permit = fallback_semaphore.acquire_owned().await.unwrap();
+            let _ = granted_tx.send(());
+            let _ = hand_over_rx.await;
+            drop(permit);
+        });
+
+        let (sender, mut reply) = oneshot::channel();
+        task.queue_manual(&region, sender);
+        task.try_schedule_ready(None);
+        assert!(
+            task.awaits_local_slot(),
+            "the manual request pins a wait behind the queued driver"
+        );
+        let handle = tokio::spawn(task.run());
+        tokio::task::yield_now().await;
+        drop(busy);
+
+        granted_rx
+            .await
+            .expect("the driver that asked first takes the released slot");
+        assert!(
+            reply.try_recv().is_err(),
+            "the parked request must not jump the queue"
+        );
+        hand_over_tx.send(()).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(10), reply)
+            .await
+            .expect("the parked request runs once the slot is handed over")
+            .unwrap();
+        assert!(result.is_err(), "the synthetic merge failure is reported");
+        fallback.await.unwrap();
+        state.stop();
+        tokio::time::timeout(Duration::from_secs(10), handle)
+            .await
+            .expect("the task stops")
+            .unwrap();
+        engine.stop().await.unwrap();
+    }
+
     #[tokio::test]
     async fn test_mixed_queue_keeps_watching_the_dispatch_permit() {
         let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel();
