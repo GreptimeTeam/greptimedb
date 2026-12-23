@@ -35,7 +35,7 @@ use snafu::ResultExt;
 use tokio::sync::Semaphore;
 
 use crate::cache::columnar::{
-    self as metadata_cache, MetadataCache, MetadataIdentity, MetadataPart, ObjectReader, PartArea,
+    self as metadata_cache, MetadataIdentity, NarthexCache, NarthexPartKey, ObjectReader, PartArea,
 };
 use crate::error::{JoinSnafu, NewRecordBatchSnafu, OpenDalSnafu, RecordBatchSnafu, Result};
 use crate::metrics::columnar_timer;
@@ -60,7 +60,7 @@ pub(crate) struct ColumnarReader {
     prefix: String,
     manifest: Arc<Catalog>,
     schema: SchemaRef,
-    cache: Option<MetadataCache>,
+    cache: Option<NarthexCache>,
     handle: FileHandle,
 }
 impl ColumnarReader {
@@ -100,7 +100,7 @@ impl ColumnarReader {
         store: ObjectStore,
         handle: FileHandle,
         region_dir: &str,
-        cache: Option<MetadataCache>,
+        cache: Option<NarthexCache>,
     ) -> Result<Self> {
         let identity = MetadataIdentity::SeriesCatalog(handle.meta_ref().file_id);
         let prefix = location::narthex_series_index_dir(region_dir, handle.meta_ref().file_id);
@@ -188,7 +188,7 @@ impl ColumnarReader {
         store: ObjectStore,
         handle: FileHandle,
         region_dir: &str,
-        cache: Option<&MetadataCache>,
+        cache: Option<&NarthexCache>,
     ) -> Result<Self> {
         let file = handle.meta_ref();
         let FileFormat::NarthexSeriesIndex(index) = &file.format else {
@@ -566,12 +566,10 @@ impl ColumnarReader {
         })
     }
 
-    /// A merge consumes every chunk of every part, and a part's chunks are physically
-    /// contiguous in `PartArea::bounds`, so this reads whole windows of that area instead
-    /// of one range per chunk: per-chunk reads cost one round trip each, a window costs one
-    /// per window. Fetches are left to the object reader, which may merge a small part's
-    /// framing ranges with its payload, so this bounds the window reads, not every read of
-    /// the part.
+    /// Reads consecutive chunks in windows within each part's [`PartArea::bounds`].
+    /// Local merges reuse resident pages and batch misses within each window.
+    /// A cold window is one contiguous range. The object reader can split it
+    /// into several requests or read a small part's payload with its framing.
     pub(crate) fn read_merge_blocks(
         &self,
         file_range: FileTimeRange,
@@ -688,7 +686,7 @@ impl ColumnarReader {
         let time_bounds = manifest.time_bounds.is_some();
         let path = location::narthex_part_path(&self.prefix, part.part_id as usize, "series");
         let size = part.file_size;
-        let object = MetadataPart {
+        let object = NarthexPartKey {
             samples_location: None,
             generation: manifest.generation,
             part_id: part.part_id,
@@ -749,7 +747,7 @@ impl ColumnarReader {
 async fn read_nonfinal_trailer(
     reader: ObjectReader,
     size: u64,
-    part: MetadataPart,
+    part: NarthexPartKey,
     time_bounds: bool,
 ) -> Result<Trailer> {
     let trailer_start = size
@@ -785,7 +783,7 @@ async fn read_nonfinal_trailer(
 
 struct OpenedPart {
     reader: ObjectReader,
-    object: MetadataPart,
+    object: NarthexPartKey,
     area: PartArea,
     root: Arc<Page>,
 }
@@ -980,9 +978,9 @@ fn matches_statistics(block: &Block, filters: &[SimpleFilterEvaluator]) -> bool 
 
 /// Reuses validated immutable metadata; traversal remains local to each stream.
 async fn load_metadata_page(
-    cache: Option<&MetadataCache>,
+    cache: Option<&NarthexCache>,
     reader: &ObjectReader,
-    part: MetadataPart,
+    part: NarthexPartKey,
     reference: &PageReference,
     depth: u32,
     payload_end: u64,
@@ -1056,12 +1054,22 @@ impl Decoded {
         size_of::<Self>() + data
     }
 
-    fn value_bytes(&self, index: usize) -> usize {
+    fn max_value_bytes(&self) -> usize {
         match self {
             Self::Integers(_) => 8,
             Self::Table(_) => 4,
             Self::Null(_) => 5,
-            Self::Strings(dict) => dict.value_len(dict.codes[index]).unwrap_or(0) + 5,
+            Self::Strings(dict) => dict.max_value_len().saturating_add(5),
+        }
+    }
+
+    fn value_bytes(&self, index: usize) -> usize {
+        match self {
+            Self::Strings(dict) => dict
+                .value_len(dict.codes[index])
+                .unwrap_or(0)
+                .saturating_add(5),
+            _ => self.max_value_bytes(),
         }
     }
 
@@ -1167,19 +1175,26 @@ impl PayloadWindow {
         let length = (range.end - from).max(MERGE_READ_WINDOW);
         let window = from..(from + length).min(self.end);
         let timer = columnar_timer(&mut metrics.columnar_series_fetch_wall);
-        let fetched = self
-            .area
-            .reader
-            .read(window.clone())
-            .await
-            .context(OpenDalSnafu)?;
+        // A single oversized chunk can span arbitrarily many pages. Keep its
+        // original contiguous read instead of staging a second copy in pages.
+        let (fetched, loaded) = if length > MERGE_READ_WINDOW {
+            let bytes = self
+                .area
+                .reader
+                .read(window.clone())
+                .await
+                .context(OpenDalSnafu)?;
+            (bytes, length)
+        } else {
+            self.area.read_payload(window.clone()).await?
+        };
         drop(timer);
         require(
             fetched.len() as u64 == window.end - window.start,
             "series payload window length mismatch",
         )?;
-        metrics.series_payload_reads += 1;
-        metrics.series_payload_fetched_bytes += fetched.len() as u64;
+        metrics.series_payload_reads += u64::from(loaded > 0);
+        metrics.series_payload_fetched_bytes += loaded;
         // A fetch that ends with the chunk cannot serve the next one. Hand its bytes to
         // the decoder without keeping them: the format allows a chunk far larger than the
         // window, and the next chunk starts where this one ends.
@@ -1267,22 +1282,9 @@ async fn decode_column_chunk(
 ) -> Result<Decoded> {
     let timer = columnar_timer(&mut metrics.columnar_series_fetch_wall);
     let range = column.payload.offset..column.payload.end()?;
-    let (bytes, reads, fetched) = if let Some((mut bytes, stats)) = area
-        .cached_ranges(std::slice::from_ref(&range), None)
-        .await?
-    {
-        (
-            bytes.pop().unwrap(),
-            u64::from(stats.loaded_bytes() > 0),
-            stats.loaded_bytes(),
-        )
-    } else {
-        let bytes = area.reader.read(range).await.context(OpenDalSnafu)?;
-        let fetched = bytes.len() as u64;
-        (bytes, 1, fetched)
-    };
+    let (bytes, fetched) = area.read_payload(range).await?;
     drop(timer);
-    metrics.series_column_reads += reads;
+    metrics.series_column_reads += u64::from(fetched > 0);
     metrics.series_payload_fetched_bytes += fetched;
     let timer = columnar_timer(&mut metrics.columnar_series_decode);
     let decoded = decode_column_bytes(column, rows, first, last, &bytes);
@@ -1684,17 +1686,24 @@ impl ProjectedBlock {
             return Ok(None);
         }
         let start = self.position;
-        let mut bytes = 0usize;
-        while self.position < self.selected.len() {
-            let index = self.selected[self.position];
-            let row_bytes = self.columns.iter().fold(0usize, |sum, column| {
-                sum.saturating_add(column.value_bytes(index))
-            });
-            if self.position > start && bytes.saturating_add(row_bytes) > TARGET_BYTES {
-                break;
+        let max_row_bytes = self.columns.iter().fold(0usize, |sum, column| {
+            sum.saturating_add(column.max_value_bytes())
+        });
+        if (self.selected.len() - start).saturating_mul(max_row_bytes) <= TARGET_BYTES {
+            self.position = self.selected.len();
+        } else {
+            let mut bytes = 0usize;
+            while self.position < self.selected.len() {
+                let index = self.selected[self.position];
+                let row_bytes = self.columns.iter().fold(0usize, |sum, column| {
+                    sum.saturating_add(column.value_bytes(index))
+                });
+                if self.position > start && bytes.saturating_add(row_bytes) > TARGET_BYTES {
+                    break;
+                }
+                bytes = bytes.saturating_add(row_bytes);
+                self.position += 1;
             }
-            bytes = bytes.saturating_add(row_bytes);
-            self.position += 1;
         }
         let selected = &self.selected[start..self.position];
         let arrays = self

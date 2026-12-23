@@ -41,7 +41,7 @@ use crate::engine::basic_test::build_bulk_insert_request;
 use crate::engine::listener::NotifyRegionChangeResultListener;
 use crate::engine::object_store_wal_test;
 use crate::engine::object_store_wal_test::CANDIDATE_LEASE_ID;
-use crate::region::{MitoRegionRef, RegionLeaderState, RegionRoleState};
+use crate::region::{LeaderState, MitoRegionRef, RegionState};
 use crate::region_write_ctx::test_hooks::arm_bulk_install_barrier;
 use crate::request::WorkerRequest;
 use crate::test_util::{
@@ -304,7 +304,7 @@ async fn test_downgrading_waits_for_checkpoint_and_stops_new_checkpoints() {
         .await
         .expect("downgrade did not start waiting for the checkpoint");
     assert_eq!(
-        RegionRoleState::Leader(RegionLeaderState::Downgrading),
+        RegionState::Leader(LeaderState::DOWNGRADING),
         region.state()
     );
     assert!(
@@ -442,7 +442,7 @@ async fn test_direct_follower_waits_for_pending_checkpoint() {
     tokio::time::timeout(Duration::from_secs(5), wait_started)
         .await
         .expect("follower transition did not start waiting for the checkpoint");
-    assert_eq!(RegionRoleState::Follower, region.state());
+    assert_eq!(RegionState::Follower, region.state());
     assert!(
         !set_follower.is_finished(),
         "follower transition returned before checkpoint cleanup finished"
@@ -481,7 +481,7 @@ async fn test_direct_follower_waits_for_pending_checkpoint() {
         );
         concurrent_requests.push(request);
     }
-    assert_eq!(RegionRoleState::Follower, region.state());
+    assert_eq!(RegionState::Follower, region.state());
 
     blocker.release();
     assert_success_response(&set_follower.await.unwrap().unwrap(), 1);
@@ -552,7 +552,7 @@ async fn test_retried_downgrade_waits_after_first_request_is_cancelled() {
         .await
         .expect("first downgrade did not start waiting for the checkpoint");
     assert_eq!(
-        RegionRoleState::Leader(RegionLeaderState::Downgrading),
+        RegionState::Leader(LeaderState::DOWNGRADING),
         region.state()
     );
     assert!(
@@ -566,7 +566,7 @@ async fn test_retried_downgrade_waits_after_first_request_is_cancelled() {
     first_downgrade.abort();
     assert!(first_downgrade.await.unwrap_err().is_cancelled());
     assert_eq!(
-        RegionRoleState::Leader(RegionLeaderState::Downgrading),
+        RegionState::Leader(LeaderState::DOWNGRADING),
         region.state()
     );
 
@@ -1209,7 +1209,7 @@ async fn test_set_follower_gracefully_covers_inflight_bulk_write() {
         _ = tokio::time::sleep(WAIT) => panic!("bulk write never reached the install barrier"),
     };
     let reported = finish_role_change(manifest_guard, role_change).await;
-    assert_eq!(RegionRoleState::Follower, region.state());
+    assert_eq!(RegionState::Follower, region.state());
 
     barrier.release();
     let result = write_result(early, write).await;
@@ -1260,7 +1260,7 @@ async fn test_set_follower_gracefully_covers_inflight_row_write() {
         _ = tokio::time::sleep(WAIT) => panic!("put never reached the WAL"),
     };
     let reported = finish_role_change(manifest_guard, role_change).await;
-    assert_eq!(RegionRoleState::Follower, region.state());
+    assert_eq!(RegionState::Follower, region.state());
 
     store.release_creates();
     let result = write_result(early, write).await;
@@ -1347,7 +1347,7 @@ fn add_nullable_field1() -> RegionAlterRequest {
     }
 }
 
-async fn wait_for_state(region: &MitoRegionRef, state: RegionRoleState) {
+async fn wait_for_state(region: &MitoRegionRef, state: RegionState) {
     tokio::time::timeout(WAIT, async {
         while region.state() != state {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1415,11 +1415,7 @@ async fn create_region_and_start_alter(
             .unwrap();
     });
     let region = engine.get_region(region_id).unwrap();
-    wait_for_state(
-        &region,
-        RegionRoleState::Leader(RegionLeaderState::Altering),
-    )
-    .await;
+    wait_for_state(&region, RegionState::Leader(LeaderState::ALTERING)).await;
     alter
 }
 
@@ -1586,7 +1582,7 @@ async fn test_downgrade_during_alter_keeps_acknowledged_writes_with_local_wal() 
     );
 }
 
-const WRITABLE: RegionRoleState = RegionRoleState::Leader(RegionLeaderState::Writable);
+const WRITABLE: RegionState = RegionState::Leader(LeaderState::NORMAL);
 
 async fn create_leader_region(prefix: &str) -> (TestEnv, MitoEngine, MitoRegionRef, Rows) {
     let mut env = TestEnv::with_prefix(prefix).await;
@@ -1695,7 +1691,7 @@ async fn test_abandoned_downgrade_is_checked_under_the_manifest_lock() {
     let state = SettableRegionRoleState::Follower;
     let applied = region.set_role_state_gracefully(state, async {}, abandoned);
     assert!(!applied.await.unwrap());
-    let downgrading = RegionRoleState::Leader(RegionLeaderState::Downgrading);
+    let downgrading = RegionState::Leader(LeaderState::DOWNGRADING);
     assert_eq!((Some(true), downgrading), (under_lock, region.state()));
     // The dropped change keeps the pickup's fence, which a lease sent after the pickup lifts.
     assert!(!apply_leader_lease(&engine, region_id, before_pickup));
@@ -1709,7 +1705,7 @@ async fn test_abandoned_change_to_leader_is_applied() {
     let (_env, engine, region, _) = create_leader_region("abandoned-leader").await;
     let region_id = region.region_id;
     submit_abandoned(&engine, region_id, SettableRegionRoleState::StagingLeader).await;
-    wait_for_state(&region, RegionRoleState::Leader(RegionLeaderState::Staging)).await;
+    wait_for_state(&region, RegionState::Leader(LeaderState::STAGING)).await;
     submit_abandoned(&engine, region_id, SettableRegionRoleState::Leader).await;
     wait_for_state(&region, WRITABLE).await;
 }

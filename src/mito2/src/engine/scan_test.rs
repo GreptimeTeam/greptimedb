@@ -859,7 +859,7 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
         region.access_layer.object_store().clone(),
         file.clone(),
         &region_dir,
-        crate::cache::columnar::MetadataCache::maintenance(engine.cache_manager().write_cache()),
+        crate::cache::columnar::NarthexCache::maintenance(engine.cache_manager().write_cache()),
     )
     .await;
     let error = result
@@ -5671,12 +5671,12 @@ async fn check_bulk_once_scan_leaves_range_and_page_caches_untouched(
         assert!(!matches!(scanner, Scanner::Unordered(_)));
         let stream = scanner.scan().await.unwrap();
         let batches = RecordBatches::try_collect(stream).await.unwrap();
-        let pages = cache.parquet_page_cache().unwrap();
+        let pages = cache.sst_page_cache().unwrap();
         (
             batches.pretty_print().unwrap(),
             cache.range_result_cache().unwrap().generation(),
             pages
-                .known_file_size(file_id, std::slice::from_ref(&first_page))
+                .known_parquet_file_size(file_id, std::slice::from_ref(&first_page))
                 .await
                 .is_some(),
         )

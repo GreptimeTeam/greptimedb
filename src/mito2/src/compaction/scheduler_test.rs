@@ -45,7 +45,7 @@ use crate::config::MitoConfig;
 use crate::error::InvalidSchedulerStateSnafu;
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::metrics::COMPACTION_MEMORY_REJECTED;
-use crate::region::{ManifestContext, RegionLeaderState, RegionRoleState};
+use crate::region::{LeaderState, ManifestContext, RegionState};
 use crate::request::{BackgroundNotify, CompactionUnitNotification, OutputTx, WorkerRequest};
 use crate::schedule::CancellableTaskState;
 use crate::schedule::scheduler::{Job, Scheduler};
@@ -128,6 +128,7 @@ fn picker_output_with_files(
             output_level: 1,
             inputs: output_files,
             filter_deleted: false,
+            flushed_sequence: 0,
             output_time_range: None,
         }],
         expired_ssts,
@@ -1514,7 +1515,7 @@ mod remote_units {
             ..Default::default()
         }));
         manifest
-            .update_manifest(RegionLeaderState::Writable, seed, false)
+            .update_committed(LeaderState::NORMAL, seed)
             .await
             .unwrap();
         let (reply, mut parent) = oneshot::channel();
@@ -2879,10 +2880,10 @@ async fn test_scheduler_env_submits_compactions_to_injected_executor() {
 }
 
 #[rstest::rstest]
-#[case::staging(RegionLeaderState::Staging)]
-#[case::ending_staging(RegionLeaderState::EndingStaging)]
+#[case::staging(LeaderState::STAGING)]
+#[case::ending_staging(LeaderState::ENDING_STAGING)]
 #[tokio::test]
-async fn test_compaction_bypass_in_staging_mode(#[case] state: RegionLeaderState) {
+async fn test_compaction_bypass_in_staging_mode(#[case] state: LeaderState) {
     let env = SchedulerEnv::new().await;
     let (tx, _rx) = mpsc::channel(4);
     let mut scheduler = env.mock_compaction_scheduler(tx);
@@ -2914,7 +2915,7 @@ async fn test_compaction_bypass_in_staging_mode(#[case] state: RegionLeaderState
         .unwrap();
         Arc::new(ManifestContext::new(
             manager,
-            RegionRoleState::Leader(state),
+            RegionState::Leader(state),
             None,
             Default::default(),
         ))
@@ -4122,6 +4123,7 @@ async fn test_compaction_tasks_partial_memory_admission() {
         output_level: 1,
         inputs,
         filter_deleted: false,
+        flushed_sequence: 0,
         output_time_range: Some(TimestampRange::from((
             std::ops::Bound::Included(Timestamp::new_millisecond(start)),
             std::ops::Bound::Excluded(Timestamp::new_millisecond(end)),

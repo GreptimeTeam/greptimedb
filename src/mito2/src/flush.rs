@@ -62,7 +62,7 @@ use crate::read::flat_dedup::{FlatDedupIterator, FlatLastNonNull, FlatLastRow};
 use crate::read::flat_merge::FlatMergeIterator;
 use crate::region::options::{IndexOptions, MergeMode, RegionOptions};
 use crate::region::version::{VersionControlData, VersionControlRef, VersionRef};
-use crate::region::{ManifestContextRef, MitoRegion, RegionLeaderState, parse_partition_expr};
+use crate::region::{ManifestContextRef, MitoRegion, parse_partition_expr};
 use crate::request::{
     BackgroundNotify, DdlRequest, FlushFailed, FlushFinished, OnFailure, OptionOutputTx, OutputTx,
     SenderBulkRequest, SenderDdlRequest, SenderWriteRequest, WorkerRequest, WorkerRequestWithTime,
@@ -565,14 +565,9 @@ impl RegionFlushTask {
         }
         self.listener.on_flush_commit_begin(self.region_id).await;
 
-        let expected_state = if matches!(self.reason, FlushReason::Downgrading) {
-            RegionLeaderState::Downgrading
-        } else {
-            RegionLeaderState::Writable
-        };
         let manifest_version = match self
             .manifest_ctx
-            .update_manifest(expected_state, action_list, false)
+            .update_manifest_for_flush(self.reason, action_list)
             .await
         {
             Ok(manifest_version) => {
@@ -1448,6 +1443,7 @@ impl MemtableSstWriter {
             preserve_row_sequence,
             dedup_marker_trusted,
             row_sequence_provenance,
+            copied_row_sequence: None,
             format: sst_info.format.clone(),
         })
     }

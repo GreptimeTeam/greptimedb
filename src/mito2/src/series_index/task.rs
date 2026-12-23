@@ -38,7 +38,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::Instant;
 
-use crate::cache::write_cache::WriteCacheRef;
+use crate::cache::columnar::NarthexCache;
 use crate::compaction::find_dynamic_options;
 use crate::compaction::format_panic_reason;
 use crate::error::{
@@ -49,8 +49,7 @@ use crate::manifest::action::RegionEdit;
 use crate::metrics::SERIES_INDEX_FAILURES_TOTAL;
 use crate::region::options::RegionOptions;
 use crate::region::{
-    MitoRegion, MitoRegionRef, RegionLeaderState, RegionMapRef, RegionRoleState,
-    SeriesIndexPublishFailure,
+    LeaderState, MitoRegion, MitoRegionRef, RegionMapRef, RegionState, SeriesIndexPublishFailure,
 };
 use crate::request::{
     BackgroundNotify, RegionEditOutcome, RegionEditResult, Waiters, WorkerRequest,
@@ -230,7 +229,7 @@ impl SeriesIndexTaskState {
 
 struct SeriesTaskResources {
     worker_id: u32,
-    write_cache: Option<WriteCacheRef>,
+    merge_cache: Option<NarthexCache>,
     regions: RegionMapRef,
     schema_metadata_manager: SchemaMetadataManagerRef,
     state: Arc<SeriesIndexTaskState>,
@@ -247,7 +246,7 @@ struct SeriesTaskResources {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_series_index_tasks(
     worker_id: u32,
-    write_cache: Option<WriteCacheRef>,
+    merge_cache: Option<NarthexCache>,
     regions: RegionMapRef,
     schema_metadata_manager: SchemaMetadataManagerRef,
     state: Arc<SeriesIndexTaskState>,
@@ -261,7 +260,7 @@ pub(crate) fn spawn_series_index_tasks(
 ) -> JoinHandle<()> {
     let resources = Arc::new(SeriesTaskResources {
         worker_id,
-        write_cache,
+        merge_cache,
         regions,
         schema_metadata_manager,
         state,
@@ -829,7 +828,7 @@ impl SeriesIndexTask {
                         Ok(()) => RegionStateSnafu {
                             region_id,
                             state: region.state(),
-                            expect: RegionRoleState::Leader(RegionLeaderState::Writable),
+                            expect: RegionState::Leader(LeaderState::NORMAL),
                         }
                         .build(),
                         Err(error) => error,
@@ -1663,7 +1662,7 @@ async fn merge_local_series(
     let id = RegionFileId::new(region_id, FileId::random());
     let result = narthex::merge_series(
         layer,
-        resources.write_cache.as_ref(),
+        resources.merge_cache.as_ref(),
         attempt.metadata.clone(),
         &attempt.inputs,
         id.file_id(),
@@ -1819,10 +1818,9 @@ async fn publish_series_index_edit(
             .map(|()| RegionEditOutcome::Written)
             .map_err(Arc::new),
         waiters: Waiters::one(tx),
-        is_staging: false,
         preload_sst_cache: false,
         published_at: None,
-        update_region_state: false,
+        editing: None,
     });
     worker
         .send(WorkerRequestWithTime::new(WorkerRequest::Background {
@@ -1870,7 +1868,7 @@ fn ensure_live_attempt(resources: &SeriesTaskResources, attempt: &MergeAttempt) 
         RegionStateSnafu {
             region_id,
             state: current.state(),
-            expect: RegionRoleState::Leader(RegionLeaderState::Writable),
+            expect: RegionState::Leader(LeaderState::NORMAL),
         }
     );
     let version = current.version();
@@ -1942,7 +1940,7 @@ mod tests {
     use crate::config::MitoConfig;
     use crate::engine::MitoEngine;
     use crate::manifest::action::{RegionMetaAction, RegionMetaActionList};
-    use crate::region::{RegionLeaderState, RegionMap};
+    use crate::region::{LeaderState, RegionMap};
     use crate::sst::file::FileMeta;
     use crate::test_util::sst_util::new_sparse_primary_key;
     use crate::test_util::{
@@ -2274,10 +2272,9 @@ mod tests {
         };
         region
             .manifest_ctx
-            .update_manifest(
-                RegionLeaderState::Writable,
+            .update_committed(
+                LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
-                false,
             )
             .await
             .unwrap();
@@ -2289,7 +2286,7 @@ mod tests {
         regions.insert_region(region.clone());
         let resources = Arc::new(SeriesTaskResources {
             worker_id: 0,
-            write_cache: None,
+            merge_cache: None,
             regions,
             schema_metadata_manager: env.get_schema_metadata_manager(),
             state: state.clone(),
@@ -2382,10 +2379,9 @@ mod tests {
         };
         old_region
             .manifest_ctx
-            .update_manifest(
-                RegionLeaderState::Writable,
+            .update_committed(
+                LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
-                false,
             )
             .await
             .unwrap();
@@ -2397,7 +2393,7 @@ mod tests {
         regions.insert_region(old_region);
         let resources = Arc::new(SeriesTaskResources {
             worker_id: 0,
-            write_cache: None,
+            merge_cache: None,
             regions,
             schema_metadata_manager: env.get_schema_metadata_manager(),
             state,
@@ -2677,10 +2673,9 @@ mod tests {
         };
         region
             .manifest_ctx
-            .update_manifest(
-                RegionLeaderState::Writable,
+            .update_committed(
+                LeaderState::NORMAL,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(edit.clone())),
-                false,
             )
             .await
             .unwrap();
@@ -2705,7 +2700,7 @@ mod tests {
 
         let resources = Arc::new(SeriesTaskResources {
             worker_id: 0,
-            write_cache: None,
+            merge_cache: None,
             regions,
             schema_metadata_manager,
             state: Arc::new(state),
@@ -2740,7 +2735,7 @@ mod tests {
         let state = Arc::new(state);
         let resources = Arc::new(SeriesTaskResources {
             worker_id: 0,
-            write_cache: None,
+            merge_cache: None,
             regions: Arc::new(RegionMap::default()),
             schema_metadata_manager,
             state: state.clone(),
