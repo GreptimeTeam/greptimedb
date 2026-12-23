@@ -1950,30 +1950,42 @@ mod tests {
             ),
             region_route(0, Some(hash_dim.gt_eq(Value::Int32(1_073_741_824)))),
         ];
-        let (planner, _logical, physical, _table_name) =
-            planner_and_source_for_routes_with_partition_cache(
-                &["host"],
-                vec![2, 3],
-                TableRouteValue::physical(routes),
-                None,
-                None,
-            )
-            .await;
-        let plan = LogicalPlanBuilder::scan_with_filters("physical", physical, None, vec![])
-            .unwrap()
-            .filter(df_col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(lit(table_id)))
-            .unwrap()
-            .build()
-            .unwrap();
+        let fresh_route = TableRouteValue::physical(routes.clone());
+        let repartitioned_route = fresh_route.update(routes).unwrap();
+        // A logical write sent while the table was unpartitioned carries a `None`
+        // partition version and can arrive at region 0 after the first repartition,
+        // so a route past version 0 must keep region 0.
+        for (table_route, repartitioned) in [(fresh_route, false), (repartitioned_route, true)] {
+            let (planner, _logical, physical, _table_name) =
+                planner_and_source_for_routes_with_partition_cache(
+                    &["host"],
+                    vec![2, 3],
+                    table_route,
+                    None,
+                    None,
+                )
+                .await;
+            let plan = LogicalPlanBuilder::scan_with_filters("physical", physical, None, vec![])
+                .unwrap()
+                .filter(df_col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).eq(lit(table_id)))
+                .unwrap()
+                .build()
+                .unwrap();
 
-        let (regions, _) = planner
-            .get_regions_for_benchmark(
-                &TableName::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "physical"),
-                &plan,
-            )
-            .await
-            .unwrap();
-        assert_eq!(regions, [RegionId::new(PHYSICAL_TABLE_ID, 12)]);
+            let (regions, _) = planner
+                .get_regions_for_benchmark(
+                    &TableName::new(DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, "physical"),
+                    &plan,
+                )
+                .await
+                .unwrap();
+            if repartitioned {
+                assert!(regions.contains(&RegionId::new(PHYSICAL_TABLE_ID, 0)));
+                assert!(regions.contains(&RegionId::new(PHYSICAL_TABLE_ID, 12)));
+            } else {
+                assert_eq!(regions, [RegionId::new(PHYSICAL_TABLE_ID, 12)]);
+            }
+        }
     }
 
     #[tokio::test]
