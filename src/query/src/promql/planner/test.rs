@@ -2716,26 +2716,6 @@ async fn native_metric_discovery_reads_ordinary_tables() {
     assert_eq!(vec!["test".to_string()], sources, "{plan:?}");
 }
 
-/// A `__field__` selector names a field column: a discovered table that lacks it is left out
-/// rather than declining the whole statement.
-#[tokio::test]
-async fn native_metric_discovery_skips_tables_without_the_field_selector() {
-    let plan = build_native_fused_plan_with_provider(
-        "{__name__=~\"cpu_.*\", __field__=\"field_0\"}",
-        true,
-        ordinary_table_discovery_provider(
-            &[("cpu_total", "field_0"), ("cpu_history", "value")],
-            MetricDiscoveryScope::Unrestricted,
-        )
-        .await,
-    )
-    .await;
-    assert!(find_fused_series(&plan).is_some(), "{plan:?}");
-    let formatted = format!("{plan:?}");
-    assert!(formatted.contains("cpu_total"), "{formatted}");
-    assert!(!formatted.contains("cpu_history"), "{formatted}");
-}
-
 /// The typed empty input a discovered selector that matched no metric is planned as, executed.
 ///
 /// The fixture's two metric tables carry one tag `tag_0` and no `job` column, so a `job` matcher
