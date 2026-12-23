@@ -40,47 +40,64 @@ pub struct IntersectionFstApplier {
 }
 
 #[derive(Debug)]
-struct DfaFstAutomaton(DFA<Vec<u32>>);
+struct DfaFstAutomaton {
+    dfa: DFA<Vec<u32>>,
+    start: StateID,
+    matches_empty: bool,
+}
+
+impl DfaFstAutomaton {
+    fn new(dfa: DFA<Vec<u32>>) -> Self {
+        let config = Config::new().anchored(Anchored::No);
+        let start = dfa.start_state(&config).unwrap();
+        let matches_empty = dfa.is_match_state(dfa.next_eoi_state(start));
+        Self {
+            dfa,
+            start,
+            matches_empty,
+        }
+    }
+}
 
 impl fst::Automaton for DfaFstAutomaton {
     type State = StateID;
 
     #[inline]
     fn start(&self) -> Self::State {
-        let config = Config::new().anchored(Anchored::No);
-        self.0.start_state(&config).unwrap()
+        self.start
     }
 
     #[inline]
     fn is_match(&self, state: &Self::State) -> bool {
-        self.0.is_match_state(*state)
+        // fst checks the empty key at the start state without calling accept_eof.
+        self.dfa.is_match_state(*state) || (self.matches_empty && *state == self.start)
     }
 
     #[inline]
     fn can_match(&self, state: &Self::State) -> bool {
-        !self.0.is_dead_state(*state)
+        !self.dfa.is_dead_state(*state)
     }
 
     #[inline]
     fn accept_eof(&self, state: &StateID) -> Option<StateID> {
-        if self.0.is_match_state(*state) {
+        if self.dfa.is_match_state(*state) {
             return Some(*state);
         }
-        Some(self.0.next_eoi_state(*state))
+        Some(self.dfa.next_eoi_state(*state))
     }
 
     #[inline]
     fn accept(&self, state: &Self::State, byte: u8) -> Self::State {
-        if self.0.is_match_state(*state) {
+        if self.dfa.is_match_state(*state) {
             return *state;
         }
-        self.0.next_state(*state, byte)
+        self.dfa.next_state(*state, byte)
     }
 }
 
 impl IntersectionFstApplier {
     fn new(ranges: Vec<Range>, dfas: Vec<DFA<Vec<u32>>>) -> Self {
-        let dfas = dfas.into_iter().map(DfaFstAutomaton).collect();
+        let dfas = dfas.into_iter().map(DfaFstAutomaton::new).collect();
         Self { ranges, dfas }
     }
 }
@@ -134,9 +151,9 @@ impl FstApplier for IntersectionFstApplier {
                 .map_or(0, |bound| bound.value.capacity());
         }
 
-        size += self.dfas.capacity() * size_of::<DFA<Vec<u32>>>();
-        for dfa in &self.dfas {
-            size += dfa.0.memory_usage();
+        size += self.dfas.capacity() * size_of::<DfaFstAutomaton>();
+        for automaton in &self.dfas {
+            size += automaton.dfa.memory_usage();
         }
         size
     }
@@ -344,6 +361,33 @@ mod tests {
     }
 
     #[test]
+    fn test_regex_matches_empty_keys_and_prefixes() {
+        let entries = [("", 1), ("a", 2), ("aa", 3), ("ab", 4), ("北京", 5)];
+        let fst = FstMap::from_iter(entries).unwrap();
+
+        for pattern in [
+            "",
+            "^$",
+            ".*",
+            "^a*$",
+            "^a$",
+            "a",
+            "^(北京)?$",
+            ".+",
+            r"(?-u:\b)",
+        ] {
+            let regex = regex::Regex::new(pattern).unwrap();
+            let expected: Vec<_> = entries
+                .iter()
+                .filter(|(key, _)| regex.is_match(key))
+                .map(|(_, value)| *value)
+                .collect();
+            let applier = create_applier_from_pattern(pattern).unwrap();
+            assert_eq!(applier.apply(&fst), expected, "{pattern}");
+        }
+    }
+
+    #[test]
     fn test_intersection_fst_applier_with_composite_predicates() {
         let test_fst = FstMap::from_iter([("aa", 1), ("bb", 2), ("cc", 3)]).unwrap();
 
@@ -437,7 +481,7 @@ mod tests {
         );
         assert_eq!(
             applier.memory_usage(),
-            size_of::<Range>() + 4 + size_of::<DFA<Vec<u32>>>() + 320
+            size_of::<Range>() + 4 + size_of::<DfaFstAutomaton>() + 320
         );
     }
 }

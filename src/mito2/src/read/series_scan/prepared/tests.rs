@@ -75,8 +75,15 @@ async fn indexed_fixture(merge_mode: &str) -> (TestEnv, MitoEngine, MitoRegionRe
     (env, engine, region)
 }
 
+#[rstest::rstest]
+#[case::samples(false, false)]
+#[case::series_indexes(true, true)]
+#[case::index_waits_for_samples(true, false)]
 #[tokio::test]
-async fn cold_sample_opens_overlap_and_preserve_file_order() {
+async fn cold_opens_overlap_and_preserve_file_order(
+    #[case] first_is_index: bool,
+    #[case] second_is_index: bool,
+) {
     use object_store::layers::mock;
     use tokio::sync::Semaphore;
 
@@ -122,9 +129,20 @@ async fn cold_sample_opens_overlap_and_preserve_file_order() {
         (0..region.metadata().column_metadatas.len()).collect(),
     );
     input.files.sort_by_key(|file| file.time_range().0);
-    assert_eq!(input.files.len(), 2);
-    let first = input.files[0].meta_ref().file_id.to_string();
-    let second = input.files[1].meta_ref().file_id.to_string();
+    input
+        .narthex_series_indexes
+        .sort_by_key(|file| file.time_range().0);
+    let file_id = |is_index: bool, i: usize| {
+        let files = if is_index {
+            &input.narthex_series_indexes
+        } else {
+            &input.files
+        };
+        assert_eq!(files.len(), 2);
+        files[i].meta_ref().file_id.to_string()
+    };
+    let first = file_id(first_is_index, 0);
+    let second = file_id(second_is_index, 1);
     let second_done = Arc::new(Semaphore::new(0));
     let layer = mock::MockLayerBuilder::default()
         .reader_factory(Arc::new(move |path, _, inner| {
@@ -152,7 +170,7 @@ async fn cold_sample_opens_overlap_and_preserve_file_order() {
     let pool: Arc<dyn MemoryPool> =
         Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
     // Serial opens deadlock on the first tail. Unordered opens return the second TSID first.
-    let (sources, _) = tokio::time::timeout(
+    let (sources, series) = tokio::time::timeout(
         Duration::from_secs(10),
         narthex::open_sources(&context, &context.partition_ranges(), None, &pool),
     )
@@ -175,6 +193,9 @@ async fn cold_sample_opens_overlap_and_preserve_file_order() {
         ids.push(id.tsid);
     }
     assert_eq!(ids, [1, 2]);
+    let ranges = series.iter().map(|(_, range)| *range).collect::<Vec<_>>();
+    assert_eq!(ranges.len(), 2);
+    assert!(ranges.is_sorted());
 }
 
 async fn parquet_fixture() -> (TestEnv, MitoEngine, MitoRegionRef) {
@@ -2562,6 +2583,8 @@ async fn authoritative_compaction_and_raw_reads_use_last_non_null() {
         .flat_map(|level| level.files.values().cloned())
         .collect();
     let mut source = crate::compaction::CompactionSstReaderBuilder {
+        #[cfg(feature = "enterprise")]
+        remote_read: None,
         metadata: region.metadata(),
         sst_layer: region.access_layer.clone(),
         cache: engine.cache_manager(),
@@ -2726,7 +2749,7 @@ async fn authoritative_copy_preserves_source_order(#[case] delete: bool) {
             .unwrap()
             .version_control
             .committed_sequence(),
-        0
+        2
     );
     for reopen in [false, true] {
         if reopen {

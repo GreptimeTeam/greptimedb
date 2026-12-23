@@ -29,6 +29,7 @@ mod tests;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use common_query::native_histogram::NativeHistogramQuantileInfo;
 use common_query::promql_annotations::PromqlAnnotationCollector;
 use datafusion::error::{DataFusionError, Result};
 use datatypes::series::SeriesLabels;
@@ -246,14 +247,24 @@ pub(crate) fn evaluate_histograms_with_annotations(
                         None
                     }
                     (None, true) => None,
-                    (Some(h), true) => Some(match function {
-                        HistogramFunction::Quantile(q) => {
-                            native::quantile(q, &h, &mut native_buckets)?
+                    (Some(h), true) => {
+                        let (estimate, info) = match function {
+                            HistogramFunction::Quantile(q) => {
+                                let (estimate, info) =
+                                    native::quantile(q, &h, &mut native_buckets)?;
+                                (estimate, info.map(quantile_nan_info_message))
+                            }
+                            HistogramFunction::Fraction { lower, upper } => {
+                                let (estimate, excluded) =
+                                    native::fraction(lower, upper, &h, &mut native_buckets)?;
+                                (estimate, excluded.then(fraction_nan_info_message))
+                            }
+                        };
+                        if let (Some(collector), Some(info)) = (collector, info) {
+                            collector.record_info(info);
                         }
-                        HistogramFunction::Fraction { lower, upper } => {
-                            native::fraction(lower, upper, &h, &mut native_buckets)?
-                        }
-                    }),
+                        Some(estimate)
+                    }
                     (None, false) => Some(match function {
                         HistogramFunction::Quantile(q) => {
                             classic::bucket_quantile(q, &mut classic_buckets)
@@ -270,6 +281,23 @@ pub(crate) fn evaluate_histograms_with_annotations(
         output.extend(builder.finish(group.metric)?);
     }
     merge_same_labelset(schema, output)
+}
+
+/// The info recorded for a quantile's NaN-observation note.
+pub(crate) fn quantile_nan_info_message(info: NativeHistogramQuantileInfo) -> &'static str {
+    match info {
+        NativeHistogramQuantileInfo::NaNSkew => {
+            "input to histogram_quantile has NaN observations, result is skewed higher"
+        }
+        NativeHistogramQuantileInfo::NaNResult => {
+            "input to histogram_quantile has NaN observations, result is NaN"
+        }
+    }
+}
+
+/// The info recorded when a fraction excludes NaN observations.
+pub(crate) fn fraction_nan_info_message() -> &'static str {
+    "input to histogram_fraction has NaN observations, which are excluded from all fractions"
 }
 
 /// The series of one label set (`le` aside): classic buckets, and the series of exactly that
