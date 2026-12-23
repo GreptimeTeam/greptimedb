@@ -170,7 +170,10 @@ fn sliced_axes_and_chunks_keep_shared_buffers_and_values_alive() {
     drop(time_owner);
     drop(float_owner);
     drop(second_owner);
-    assert_eq!(chunk.primary_key.as_slice(), &[0xA1, 0xB2, 0xC3, 0xD4]);
+    assert_eq!(
+        chunk.identity.primary_key().unwrap().as_slice(),
+        &[0xA1, 0xB2, 0xC3, 0xD4]
+    );
     assert_eq!(
         (0..4)
             .map(|i| chunk.time.timestamp(i).unwrap())
@@ -261,11 +264,17 @@ fn raw_chunks_preserve_native_unmaterialized_and_explicit_metrics() {
         false,
     )
     .unwrap();
-    assert_eq!(native.primary_key.as_slice(), &[0, 0x12, 0x34, 0x56]);
+    assert_eq!(
+        native.identity.primary_key().unwrap().as_slice(),
+        &[0, 0x12, 0x34, 0x56]
+    );
     assert!(native.metric.is_none());
-    assert!(tagless.primary_key.is_empty());
+    assert!(tagless.identity.primary_key().unwrap().is_empty());
     assert!(tagless.metric.is_none());
-    assert_eq!(explicit.primary_key.as_slice(), &[0, 0xAB, 0xCD, 0xEF]);
+    assert_eq!(
+        explicit.identity.primary_key().unwrap().as_slice(),
+        &[0, 0xAB, 0xCD, 0xEF]
+    );
     assert_eq!(explicit.metric.as_ref().unwrap().name(), Some("cpu"));
     assert_eq!(
         explicit.metric.as_ref().unwrap().get("host"),

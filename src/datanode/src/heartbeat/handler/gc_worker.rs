@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use common_meta::instruction::{GcRegions, GcRegionsReply, InstructionReply, PackedGcRegions};
 use common_meta::key::table_info::TableInfoManager;
 use common_meta::key::table_route::TableRouteManager;
-use common_telemetry::{debug, warn};
+use common_telemetry::{debug, info};
 use mito2::access_layer::{AccessLayer, AccessLayerRef};
 use mito2::engine::MitoEngine;
 use mito2::gc::LocalGcWorker;
@@ -38,6 +38,57 @@ use crate::heartbeat::handler::{HandlerContext, InstructionHandler};
 pub struct GcRegionsHandler;
 pub struct PackedGcRegionsHandler;
 
+/// Shared by regular and packed GC instructions on this datanode.
+#[derive(Clone, Default)]
+pub struct GcRegionTracker(Arc<Mutex<HashSet<RegionId>>>);
+
+struct GcReservation<'a> {
+    tracker: &'a GcRegionTracker,
+    ids: Vec<RegionId>,
+}
+
+impl Drop for GcReservation<'_> {
+    fn drop(&mut self) {
+        let mut running = self
+            .tracker
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for id in &self.ids {
+            running.remove(id);
+        }
+    }
+}
+
+impl GcRegionTracker {
+    // Reserve the intersection-free subset before the first await. Release each
+    // table independently, including on error or cancellation.
+    fn reserve(
+        &self,
+        ids: Vec<RegionId>,
+        report: &mut GcReport,
+    ) -> HashMap<u32, GcReservation<'_>> {
+        let mut tables = HashMap::new();
+        let distinct: HashSet<_> = ids.into_iter().collect();
+        let mut running = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        for id in distinct {
+            if running.insert(id) {
+                tables
+                    .entry(id.table_id())
+                    .or_insert_with(|| GcReservation {
+                        tracker: self,
+                        ids: Vec::new(),
+                    })
+                    .ids
+                    .push(id);
+            } else {
+                report.need_retry_regions.insert(id);
+            }
+        }
+        tables
+    }
+}
+
 impl InstructionHandler for GcRegionsHandler {
     type Instruction = GcRegions;
 
@@ -46,106 +97,56 @@ impl InstructionHandler for GcRegionsHandler {
         ctx: &HandlerContext,
         gc_regions: Self::Instruction,
     ) -> Option<InstructionReply> {
-        let region_ids = gc_regions.regions.clone();
-        debug!("Received gc regions instruction: {:?}", region_ids);
+        let result = Self::run_gc(ctx, gc_regions)
+            .instrument(common_telemetry::tracing::info_span!("gc_worker_run"))
+            .await
+            .map_err(|err| common_meta::instruction::InstructionError::from_error(&err));
+        Some(InstructionReply::GcRegions(GcRegionsReply { result }))
+    }
+}
 
-        if region_ids.is_empty() {
-            return Some(InstructionReply::GcRegions(GcRegionsReply {
-                result: Ok(GcReport::default()),
-            }));
+impl GcRegionsHandler {
+    async fn run_gc(ctx: &HandlerContext, gc_regions: GcRegions) -> Result<GcReport> {
+        debug!("Received gc regions instruction: {:?}", gc_regions.regions);
+        let mut report = GcReport::default();
+        let reservations = ctx.gc_tasks.reserve(gc_regions.regions, &mut report);
+        if !report.need_retry_regions.is_empty() {
+            info!(
+                "Skipping GC for already running regions: {:?}",
+                report.need_retry_regions
+            );
         }
-
-        // Always use the smallest region id on datanode as the target region id for task tracker
-        let mut sorted_region_ids = gc_regions.regions.clone();
-        sorted_region_ids.sort_by_key(|r| r.region_number());
-        let target_region_id = sorted_region_ids[0];
-
-        // Group regions by table_id
-        let mut table_to_regions: HashMap<u32, Vec<RegionId>> = HashMap::new();
-        for rid in region_ids {
-            table_to_regions
-                .entry(rid.table_id())
-                .or_default()
-                .push(rid);
-        }
-
-        let file_refs_manifest = gc_regions.file_refs_manifest;
-        let full_file_listing = gc_regions.full_file_listing;
-
-        let ctx_clone = ctx.clone();
-        let register_result = ctx
-            .gc_tasks
-            .try_register(
-                target_region_id,
-                Box::pin(
-                    async move {
-                        let mut reports = Vec::with_capacity(table_to_regions.len());
-                        for (table_id, regions) in table_to_regions {
-                            debug!(
-                                "Starting gc worker for table {}, regions: {:?}",
-                                table_id, regions
-                            );
-                            let (gc_worker, dropped_metric_regions) =
-                                GcRegionsHandler::create_gc_worker(
-                                    &ctx_clone,
-                                    table_id,
-                                    regions,
-                                    &file_refs_manifest,
-                                    full_file_listing,
-                                )
-                                .await?;
-
-                            let report = gc_worker.run().await.context(GcMitoEngineSnafu {
-                                region_id: target_region_id,
-                            })?;
-                            if let Some(dropped) = dropped_metric_regions {
-                                remove_metadata_region_dirs(
-                                    &dropped.object_store,
-                                    &dropped.table_dir,
-                                    &dropped.region_ids,
-                                )
-                                .await?;
-                            }
-                            debug!(
-                                "Gc worker for table {} finished, report: {:?}",
-                                table_id, report
-                            );
-                            reports.push(report);
-                        }
-
-                        // Merge reports
-                        let mut merged_report = GcReport::default();
-                        for report in reports {
-                            merged_report.merge(report);
-                        }
-
-                        Ok(merged_report)
-                    }
-                    .instrument(common_telemetry::tracing::info_span!("gc_worker_run")),
-                ),
+        for (table_id, reservation) in reservations {
+            debug!(
+                "Starting gc worker for table {}, regions: {:?}",
+                table_id, reservation.ids
+            );
+            let (gc_worker, dropped_metric_regions) = Self::create_gc_worker(
+                ctx,
+                table_id,
+                &reservation.ids,
+                &gc_regions.file_refs_manifest,
+                gc_regions.full_file_listing,
             )
-            .await;
-
-        if register_result.is_busy() {
-            warn!("Another gc task is running for the region: {target_region_id}");
-            return Some(InstructionReply::GcRegions(GcRegionsReply {
-                result: Err(
-                    common_meta::instruction::InstructionError::legacy_internal_retryable(format!(
-                        "Another gc task is running for the region: {target_region_id}"
-                    )),
-                ),
-            }));
+            .await?;
+            let done = gc_worker.run().await.context(GcMitoEngineSnafu {
+                region_id: reservation.ids[0],
+            })?;
+            if let Some(dropped) = dropped_metric_regions {
+                remove_metadata_region_dirs(
+                    &dropped.object_store,
+                    &dropped.table_dir,
+                    &dropped.region_ids,
+                )
+                .await?;
+            }
+            debug!(
+                "Gc worker for table {} finished, report: {:?}",
+                table_id, done
+            );
+            report.merge(done);
         }
-        let mut watcher = register_result.into_watcher();
-        let result = ctx.gc_tasks.wait_until_finish(&mut watcher).await;
-        match result {
-            Ok(report) => Some(InstructionReply::GcRegions(GcRegionsReply {
-                result: Ok(report),
-            })),
-            Err(err) => Some(InstructionReply::GcRegions(GcRegionsReply {
-                result: Err(common_meta::instruction::InstructionError::from_error(&err)),
-            })),
-        }
+        Ok(report)
     }
 }
 
@@ -184,7 +185,7 @@ impl GcRegionsHandler {
     async fn create_gc_worker(
         ctx: &HandlerContext,
         table_id: u32,
-        region_ids: Vec<RegionId>,
+        region_ids: &[RegionId],
         file_ref_manifest: &FileRefsManifest,
         full_file_listing: bool,
     ) -> Result<(LocalGcWorker, Option<DroppedMetricRegions>)> {
@@ -198,7 +199,7 @@ impl GcRegionsHandler {
             })?;
 
         let (access_layer, mito_regions) =
-            Self::get_access_layer(ctx, &mito_engine, table_id, &region_ids).await?;
+            Self::get_access_layer(ctx, &mito_engine, table_id, region_ids).await?;
 
         let dropped_metric_regions =
             dropped_metric_region_ids(access_layer.path_type(), &mito_regions).map(|region_ids| {
@@ -464,6 +465,60 @@ mod tests {
     use object_store::services::Fs;
 
     use super::*;
+
+    #[test]
+    fn test_gc_reserves_regions_individually() {
+        let tracker = GcRegionTracker::default();
+        let other = tracker.clone();
+        let [a, b, c] = [1, 2, 4].map(|n| RegionId::new(1024, n));
+        let d = RegionId::new(1025, 4);
+        let mut first = GcReport::default();
+        let mut permits = tracker.reserve(vec![a, c, c, d], &mut first);
+        assert!(first.need_retry_regions.is_empty());
+        assert_eq!(permits[&1024].ids.len(), 2);
+        assert_eq!(permits[&1025].ids, vec![d]);
+        let mut second = GcReport::default();
+        let next = other.reserve(vec![b, c], &mut second);
+        assert_eq!(next[&1024].ids, vec![b]);
+        assert_eq!(second.need_retry_regions, HashSet::from([c]));
+        let mut busy = GcReport::default();
+        assert!(tracker.reserve(vec![a, b, c, d], &mut busy).is_empty());
+        assert_eq!(busy.need_retry_regions, HashSet::from([a, b, c, d]));
+        permits.remove(&1024);
+        let mut retry = GcReport::default();
+        let partial = tracker.reserve(vec![a, b, c, d], &mut retry);
+        assert_eq!(partial[&1024].ids.len(), 2);
+        assert_eq!(retry.need_retry_regions, HashSet::from([b, d]));
+    }
+
+    #[tokio::test]
+    async fn test_gc_releases_on_failure_and_cancel() {
+        let tracker = GcRegionTracker::default();
+        let id = RegionId::new(1024, 4);
+        let run = |wait: bool| async move {
+            if wait {
+                std::future::pending::<()>().await;
+            }
+            Err::<(), _>("worker failed")
+        };
+        {
+            let _guard = tracker.reserve(vec![id], &mut GcReport::default());
+            assert!(run(false).await.is_err());
+        }
+        let mut job = Box::pin(async {
+            let guard = tracker.reserve(vec![id], &mut GcReport::default());
+            assert_eq!(guard.len(), 1);
+            run(true).await
+        });
+        assert!(futures::poll!(&mut job).is_pending());
+        assert!(
+            tracker
+                .reserve(vec![id], &mut GcReport::default())
+                .is_empty()
+        );
+        drop(job);
+        assert_eq!(tracker.reserve(vec![id], &mut GcReport::default()).len(), 1);
+    }
 
     #[test]
     fn test_dropped_metric_region_ids_skips_open_regions_and_other_engines() {

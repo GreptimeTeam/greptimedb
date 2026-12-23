@@ -12,12 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use bytes::{Buf, Bytes};
 use common_telemetry::debug;
-use object_store::{ObjectStore, Writer, util};
+use object_store::{Buffer, ObjectStore, Writer, util};
 use snafu::ResultExt;
 
 use crate::error::{OpenDalSnafu, Result};
-use crate::manifest::storage::utils::{CHUNK_SIZE, read_manifest_object, write_and_put_cache};
+use crate::manifest::storage::utils::{CHUNK_SIZE, read_manifest_object, write_manifest_object};
 
 /// A simple blob storage for arbitrary binary data in the staging directory.
 ///
@@ -72,21 +73,23 @@ impl StagingBlobStorage {
             .context(OpenDalSnafu)
     }
 
-    /// Put the bytes to the blob storage.
-    pub async fn put(&self, path: &str, bytes: Vec<u8>) -> Result<()> {
+    /// Writes a staging blob.
+    pub async fn put(&self, path: &str, bytes: impl Into<Buffer>) -> Result<()> {
         let path = format!("{}{}", self.path, path);
+        let bytes = bytes.into();
         common_telemetry::debug!(
             "Putting blob to staging blob storage, path: {}, root: {}, bytes: {}",
             path,
             self.object_store.info().root(),
             bytes.len()
         );
-        write_and_put_cache(&self.object_store, None, &path, bytes).await?;
-        Ok(())
+        write_manifest_object(&self.object_store, &path, bytes, false)
+            .await
+            .context(OpenDalSnafu)
     }
 
-    /// Get the bytes from the blob storage.
-    pub async fn get(&self, path: &str) -> Result<Vec<u8>> {
+    /// Reads a contiguous blob for slice-based manifest decoding.
+    pub async fn get(&self, path: &str) -> Result<Bytes> {
         let path = format!("{}{}", self.path, path);
         common_telemetry::debug!(
             "Reading blob from staging blob storage, path: {}, root: {}",
@@ -97,8 +100,24 @@ impl StagingBlobStorage {
             .await
             .context(OpenDalSnafu)?;
 
-        Ok(bytes.to_vec())
+        Ok(into_contiguous_bytes(bytes))
     }
+}
+
+fn into_contiguous_bytes(buffer: Buffer) -> Bytes {
+    let len = buffer.len();
+    if buffer.chunk().len() == len {
+        return buffer.to_bytes();
+    }
+
+    // OpenDAL's iterator retains every part in an Arc<[Bytes]>. Collect only the
+    // handles first so the Arc drops and each part can be freed as we copy it.
+    let parts: Vec<_> = buffer.collect();
+    let mut bytes = Vec::with_capacity(len);
+    for part in parts {
+        bytes.extend_from_slice(&part);
+    }
+    bytes.into()
 }
 
 /// Storage for the staging directory used during repartition operations.
@@ -171,13 +190,17 @@ impl StagingStorage {
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use bytes::Bytes;
     use common_test_util::temp_dir::create_temp_dir;
     use futures::TryStreamExt;
     use object_store::layers::mock::{MockLayerBuilder, ObservedWriter, WriterObservations, oio};
     use object_store::services::Fs;
-    use object_store::{ErrorKind, ObjectStore};
+    use object_store::{Buffer, ErrorKind, ObjectStore};
 
-    use super::{StagingBlobStorage, StagingStorage, staging_blob_path, staging_manifest_path};
+    use super::{
+        StagingBlobStorage, StagingStorage, into_contiguous_bytes, staging_blob_path,
+        staging_manifest_path,
+    };
 
     // A test-only per-write limit, not a storage provider's default limit.
     const WRITE_LIMIT: usize = 64 * 1024 * 1024;
@@ -204,6 +227,17 @@ mod tests {
         async fn abort(&mut self) -> object_store::Result<()> {
             self.inner.abort().await
         }
+    }
+
+    #[test]
+    fn test_into_contiguous_bytes() {
+        let bytes = Bytes::from_static(b"manifest");
+        let buffer = Buffer::from(bytes.clone());
+        assert_eq!(into_contiguous_bytes(buffer).as_ptr(), bytes.as_ptr());
+
+        let buffer = Buffer::from(vec![bytes, Bytes::from_static(b"-tail")]);
+        assert_eq!(into_contiguous_bytes(buffer.slice(2..11)), "nifest-ta");
+        assert!(into_contiguous_bytes(Buffer::new()).is_empty());
     }
 
     #[tokio::test]

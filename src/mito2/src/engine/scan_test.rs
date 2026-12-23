@@ -61,10 +61,11 @@ use store_api::region_request::{
 };
 use store_api::storage::consts::PRIMARY_KEY_COLUMN_NAME;
 use store_api::storage::{
-    FileId, RegionId, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector,
+    FileId, RegionId, ScanReadPolicy, ScanRequest, TimeSeriesDistribution, TimeSeriesRowSelector,
 };
 use table::table::scan::RegionScanExec;
 
+use crate::cache::CacheStrategy;
 use crate::config::MitoConfig;
 use crate::error::Error;
 use crate::manifest::action::RegionEdit;
@@ -357,7 +358,7 @@ async fn test_narthex_series_index_survives_added_label() -> WhateverResult<()> 
             }),
         )
         .await?;
-    let new = new_sparse_primary_key(&["new", "west"], &region.metadata(), 42, 7);
+    let new = new_sparse_primary_key(&["new", "west"], &region.metadata(), 42, 8);
     engine
         .handle_request(id, test_util::sparse_metric_put(new, 2000, Some(2.0)))
         .await?;
@@ -548,6 +549,194 @@ async fn check_sparse_upsert_after_adding_nullable_tag(format: &str) -> Whatever
     Ok(())
 }
 
+/// The series index cache only omits a row a published index already covers.
+///
+/// The first flush writes the actual sample range, the second widens that row to the whole
+/// coverage bucket, and the third writes no index at all because the published one covers it.
+/// Every row stays visible, which is the invariant the cache exists to preserve.
+#[tokio::test]
+async fn test_narthex_series_cache_skips_covered_rows() -> WhateverResult<()> {
+    let mut env = TestEnv::new().await;
+    // The cache is off by default, so a case that exercises it turns it on.
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_series_index_cache_size: ReadableSize::mb(128),
+            ..Default::default()
+        })
+        .await;
+    let id = RegionId::new(1024, 0);
+    let mut create = sparse_metric_create_request("narthex");
+    // A window is cached only while TTL reclamation cannot reach it.
+    create.options.insert("ttl".into(), "1d".into());
+    engine
+        .handle_request(id, RegionRequest::Create(create))
+        .await?;
+    let region = engine.find_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    // Start of the current hour keeps every sample in one coverage bucket.
+    let now = common_time::util::current_time_millis();
+    let base = now.div_euclid(3_600_000) * 3_600_000;
+    for offset in [1_000, 2_000, 3_000] {
+        engine
+            .handle_request(
+                id,
+                test_util::sparse_metric_put(key.clone(), base + offset, Some(1.0)),
+            )
+            .await?;
+        test_util::flush_region(&engine, id, None).await;
+    }
+
+    let version = region.version();
+    // Every flush wrote samples; only the first two wrote an index.
+    assert_eq!(version.ssts.levels()[0].files.len(), 3);
+    assert_eq!(version.ssts.series_indexes().len(), 2);
+    let bucket = base.div_euclid(6 * 3_600_000) * 6 * 3_600_000;
+    let covered = version
+        .ssts
+        .series_indexes()
+        .values()
+        .find(|file| file.meta_ref().num_series == 1 && file.time_range().0.value() == bucket)
+        .expect("the second flush covers the whole bucket");
+    assert_eq!(
+        covered.time_range().1,
+        Timestamp::new_millisecond(bucket + 6 * 3_600_000 - 1)
+    );
+
+    let rows = RecordBatches::try_collect(engine.scan_to_stream(id, ScanRequest::default()).await?)
+        .await?;
+    assert_eq!(3, rows.iter().map(|b| b.num_rows()).sum::<usize>());
+    engine.stop().await?;
+    Ok(())
+}
+
+/// A sample in the last index granularity of a bucket still covers the whole bucket.
+///
+/// The index stores bounds at 60 s granularity, so such a sample stores the bucket end as its
+/// upper bound. Treating that bound as "outside the bucket" would leave every series that ends
+/// near a bucket boundary on tight rows forever.
+#[tokio::test]
+async fn test_narthex_series_cache_covers_the_end_of_a_bucket() -> WhateverResult<()> {
+    let mut env = TestEnv::new().await;
+    // The cache is off by default, so a case that exercises it turns it on.
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_series_index_cache_size: ReadableSize::mb(128),
+            ..Default::default()
+        })
+        .await;
+    let id = RegionId::new(1024, 0);
+    let mut create = sparse_metric_create_request("narthex");
+    create.options.insert("ttl".into(), "1d".into());
+    engine
+        .handle_request(id, RegionRequest::Create(create))
+        .await?;
+    let region = engine.find_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+    let now = common_time::util::current_time_millis();
+    let bucket = now.div_euclid(6 * 3_600_000) * 6 * 3_600_000;
+    let last = bucket + 6 * 3_600_000 - 1;
+    for ts in [last - 2, last - 1, last] {
+        engine
+            .handle_request(id, test_util::sparse_metric_put(key.clone(), ts, Some(1.0)))
+            .await?;
+        test_util::flush_region(&engine, id, None).await;
+    }
+
+    let version = region.version();
+    assert_eq!(version.ssts.levels()[0].files.len(), 3);
+    assert_eq!(version.ssts.series_indexes().len(), 2);
+    let covered = version
+        .ssts
+        .series_indexes()
+        .values()
+        .find(|file| file.time_range().0.value() == bucket)
+        .expect("the second flush covers the whole bucket");
+    assert_eq!(
+        covered.time_range().1,
+        Timestamp::new_millisecond(bucket + 6 * 3_600_000 - 1)
+    );
+
+    let rows = RecordBatches::try_collect(engine.scan_to_stream(id, ScanRequest::default()).await?)
+        .await?;
+    assert_eq!(3, rows.iter().map(|b| b.num_rows()).sum::<usize>());
+    engine.stop().await?;
+    Ok(())
+}
+
+/// A covering row stands for the whole bucket, so a narrow query still finds a later write.
+///
+/// The second flush widens the series row from its own sample range to the bucket, and the third
+/// only writes samples. Reading `[05:00, 05:02)` of the same bucket after a restart therefore
+/// succeeds only while the persisted row, not just the file, spans the bucket: with a full-range
+/// scan the reader would skip the per-series pruning that this asserts.
+#[tokio::test]
+async fn test_narthex_covering_row_serves_a_narrow_query_after_reopen() -> WhateverResult<()> {
+    let mut env = TestEnv::new().await;
+    // The cache is off by default, so a case that exercises it turns it on.
+    let engine = env
+        .create_engine(MitoConfig {
+            experimental_series_index_cache_size: ReadableSize::mb(128),
+            ..Default::default()
+        })
+        .await;
+    let id = RegionId::new(1024, 0);
+    let mut request = sparse_metric_create_request("narthex");
+    let table_dir = request.table_dir.clone();
+    // A window is cached only while TTL reclamation cannot reach it.
+    request.options.insert("ttl".into(), "1d".into());
+    engine
+        .handle_request(id, RegionRequest::Create(request))
+        .await?;
+    let region = engine.find_region(id).unwrap();
+    let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
+
+    let now = common_time::util::current_time_millis();
+    let base = now.div_euclid(6 * 3_600_000) * 6 * 3_600_000;
+    let narrow = base + 5 * 3_600_000;
+    for (offset, value) in [
+        (60_000, 1.0),
+        (3_660_000, 2.0),
+        (5 * 3_600_000 + 1_000, 3.0),
+    ] {
+        engine
+            .handle_request(
+                id,
+                test_util::sparse_metric_put(key.clone(), base + offset, Some(value)),
+            )
+            .await?;
+        test_util::flush_region(&engine, id, None).await;
+    }
+
+    let version = region.version();
+    assert_eq!(version.ssts.levels()[0].files.len(), 3);
+    assert_eq!(version.ssts.series_indexes().len(), 2);
+
+    reopen_region(&engine, id, table_dir, true, HashMap::new()).await;
+    let batches = RecordBatches::try_collect(
+        engine
+            .scan_to_stream(
+                id,
+                ScanRequest {
+                    filters: vec![
+                        col("ts").gt_eq(lit(ScalarValue::TimestampMillisecond(Some(narrow), None))),
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await?,
+    )
+    .await?;
+    assert_eq!(
+        1,
+        batches.iter().map(|batch| batch.num_rows()).sum::<usize>()
+    );
+    let output = batches.pretty_print()?;
+    assert!(output.contains("api"), "{output}");
+    assert!(output.contains("3.0"), "{output}");
+    engine.stop().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
     let mut env = TestEnv::new().await;
@@ -670,7 +859,7 @@ async fn test_narthex_index_counts_rows_across_flushes() -> WhateverResult<()> {
         region.access_layer.object_store().clone(),
         file.clone(),
         &region_dir,
-        crate::cache::columnar::MetadataCache::maintenance(engine.cache_manager().write_cache()),
+        crate::cache::columnar::NarthexCache::maintenance(engine.cache_manager().write_cache()),
     )
     .await;
     let error = result
@@ -712,16 +901,24 @@ async fn test_narthex_sample_compaction_preserves_series_files() -> WhateverResu
         .handle_request(id, RegionRequest::Create(request))
         .await?;
     let region = engine.get_region(id).unwrap();
+    // The first IPC page assigns TSID 7 dictionary index 1. The next assigns it 0.
+    // Compaction must keep TSID 6 and resolve the duplicate by sequence for TSID 7.
+    let other = new_sparse_primary_key(&["web"], &region.metadata(), 42, 6);
     let key = new_sparse_primary_key(&["api"], &region.metadata(), 42, 7);
-    for value in [1.0, 2.0] {
-        engine
-            .handle_request(
-                id,
-                test_util::sparse_metric_put(key.clone(), 1000, Some(value)),
-            )
-            .await?;
-        test_util::flush_region(&engine, id, None).await;
-    }
+    let RegionRequest::Put(mut first) = test_util::sparse_metric_put(other, 1000, Some(3.0)) else {
+        unreachable!()
+    };
+    let RegionRequest::Put(second) = test_util::sparse_metric_put(key.clone(), 1000, Some(1.0))
+    else {
+        unreachable!()
+    };
+    first.rows.rows.extend(second.rows.rows);
+    engine.handle_request(id, RegionRequest::Put(first)).await?;
+    test_util::flush_region(&engine, id, None).await;
+    engine
+        .handle_request(id, test_util::sparse_metric_put(key, 1000, Some(2.0)))
+        .await?;
+    test_util::flush_region(&engine, id, None).await;
     let snapshot = region.version();
     assert_eq!(snapshot.ssts.series_indexes().len(), 2);
     crate::engine::compaction_test::compact(&engine, id).await;
@@ -742,9 +939,17 @@ async fn test_narthex_sample_compaction_preserves_series_files() -> WhateverResu
             .await?;
     assert_eq!(
         batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
-        1
+        2
     );
-    assert!(batches.pretty_print()?.contains("2.0"));
+    let output = batches.pretty_print()?;
+    for (label, value) in [("api", "2.0"), ("web", "3.0")] {
+        assert!(
+            output
+                .lines()
+                .any(|line| line.contains(label) && line.contains(value)),
+            "{output}"
+        );
+    }
     engine.stop().await?;
     Ok(())
 }
@@ -5414,6 +5619,79 @@ async fn test_range_cache_key_separates_sequence_ranges() {
 }
 
 #[tokio::test]
+async fn test_bulk_once_scan_leaves_range_and_page_caches_untouched() {
+    for distribution in [None, Some(TimeSeriesDistribution::PerSeries)] {
+        check_bulk_once_scan_leaves_range_and_page_caches_untouched(distribution).await;
+    }
+}
+
+async fn check_bulk_once_scan_leaves_range_and_page_caches_untouched(
+    distribution: Option<TimeSeriesDistribution>,
+) {
+    let mut env = TestEnv::new().await;
+    let engine = env
+        .create_engine(MitoConfig {
+            default_flat_format: true,
+            range_result_cache_size: ReadableSize::mb(64),
+            page_cache_size: ReadableSize::mb(64),
+            ..Default::default()
+        })
+        .await;
+    let region_id = RegionId::new(1, 1);
+    let request = CreateRequestBuilder::new().build();
+    let schema = test_util::rows_schema(&request);
+    engine
+        .handle_request(region_id, RegionRequest::Create(request))
+        .await
+        .unwrap();
+    let rows = test_util::build_rows(0, 6);
+    test_util::put_rows(&engine, region_id, Rows { schema, rows }).await;
+    test_util::flush_region(&engine, region_id, None).await;
+    let cache = CacheStrategy::EnableAll(engine.cache_manager());
+    let version = engine.get_region(region_id).unwrap().version();
+    let file_id = version.ssts.levels()[0]
+        .files
+        .values()
+        .next()
+        .unwrap()
+        .file_id();
+    // The first page holds the first column chunk, which every scan here reads.
+    let first_page = 4..5;
+
+    // Returns the rows, how many scans and results the range cache has seen so far,
+    // and whether the page cache holds the first page of the file.
+    let scan = async |read_policy| {
+        let request = ScanRequest {
+            filters: vec![col("tag_0").gt_eq(lit("2"))],
+            read_policy,
+            distribution,
+            ..Default::default()
+        };
+        let scanner = engine.scanner(region_id, request).await.unwrap();
+        assert!(!matches!(scanner, Scanner::Unordered(_)));
+        let stream = scanner.scan().await.unwrap();
+        let batches = RecordBatches::try_collect(stream).await.unwrap();
+        let pages = cache.sst_page_cache().unwrap();
+        (
+            batches.pretty_print().unwrap(),
+            cache.range_result_cache().unwrap().generation(),
+            pages
+                .known_parquet_file_size(file_id, std::slice::from_ref(&first_page))
+                .await
+                .is_some(),
+        )
+    };
+
+    let (bulk_rows, generation, cached) = scan(ScanReadPolicy::BulkOnce).await;
+    assert_eq!(0, generation);
+    assert!(!cached);
+    let (rows, generation, cached) = scan(ScanReadPolicy::Default).await;
+    assert!(generation > 0);
+    assert!(cached);
+    assert_eq!(rows, bulk_rows);
+}
+
+#[tokio::test]
 async fn test_single_source_ranges_preserve_batches() {
     for (file_count, row_group_size) in [(1, 64), (1, 16), (2, 16)] {
         let mut env = TestEnv::new().await;
@@ -5839,7 +6117,7 @@ async fn test_mito_handle_query_raw_series_candidate_projection_and_mvcc() {
         while let Some(chunk) = stream.try_next().await.unwrap() {
             assert!(chunk.metric.is_none());
             assert!(
-                !closed_keys.contains(chunk.primary_key.as_slice()),
+                !closed_keys.contains(chunk.identity.primary_key().unwrap().as_slice()),
                 "no chunk may follow a key's is_last chunk"
             );
             let times = chunk.time.as_buffer();
@@ -5855,7 +6133,7 @@ async fn test_mito_handle_query_raw_series_candidate_projection_and_mvcc() {
                     SampleRef::Missing => None,
                     _ => panic!("f0 type"),
                 };
-                let key = chunk.primary_key.to_vec();
+                let key = chunk.identity.primary_key().unwrap().to_vec();
                 if let Some(previous) = previous_times.insert(key.clone(), *time) {
                     assert!(
                         previous < *time,
@@ -5863,10 +6141,10 @@ async fn test_mito_handle_query_raw_series_candidate_projection_and_mvcc() {
                     );
                 }
                 if chunk.is_last {
-                    closed_keys.insert(chunk.primary_key.to_vec());
+                    closed_keys.insert(chunk.identity.primary_key().unwrap().to_vec());
                 }
                 raw.push((
-                    chunk.primary_key.clone(),
+                    chunk.identity.primary_key().unwrap().clone(),
                     *time,
                     f1,
                     f0,
@@ -6062,7 +6340,7 @@ async fn test_mito_handle_query_raw_series_candidate_projection_and_mvcc() {
     let mut native_visible = native
         .drain(..)
         .flat_map(|chunk| {
-            let key = chunk.primary_key.to_vec();
+            let key = chunk.identity.primary_key().unwrap().to_vec();
             // The frame binding is the raw primary key, so decode it back to the fixture tag to
             // keep the raw rows comparable with the legacy path.
             let tag = if key == expected_keys[0] {
@@ -6386,7 +6664,10 @@ async fn test_raw_partition_out_of_range_keeps_scanner_usable() {
             let SampleRef::Float(value) = chunk.fields.get(0).unwrap().sample(index) else {
                 panic!("raw fields are converted to float samples");
             };
-            actual.insert((chunk.primary_key.to_vec(), *time), value);
+            actual.insert(
+                (chunk.identity.primary_key().unwrap().to_vec(), *time),
+                value,
+            );
         }
     }
     assert_eq!(
@@ -6585,7 +6866,9 @@ fn decode_declared_labels(
                 chunk.metric.is_none(),
                 "a key-encoded chunk leaves its labels undecoded"
             );
-            decoder.decode(chunk.primary_key.as_slice()).unwrap()
+            decoder
+                .decode(chunk.identity.primary_key().unwrap().as_slice())
+                .unwrap()
         })
         .collect()
 }

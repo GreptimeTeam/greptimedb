@@ -14,12 +14,13 @@
 
 //! Lazy range reads with per-stream traversal and dictionary predicate evaluation.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use common_time::Timestamp;
+use datafusion_common::ScalarValue;
 use datatypes::arrow::array::{
     Array, ArrayRef, BooleanArray, StringArray, UInt32Array, UInt64Array,
 };
@@ -31,16 +32,19 @@ use futures::stream::BoxStream;
 use mito_codec::row_converter::{SparseOffsetsCache, SparsePrimaryKeyCodec};
 use object_store::ObjectStore;
 use snafu::ResultExt;
+use tokio::sync::Semaphore;
 
 use crate::cache::columnar::{
-    self as metadata_cache, MetadataCache, MetadataIdentity, MetadataPart, ObjectReader, PartArea,
+    self as metadata_cache, MetadataIdentity, NarthexCache, NarthexPartKey, ObjectReader, PartArea,
 };
-use crate::error::{NewRecordBatchSnafu, OpenDalSnafu, RecordBatchSnafu, Result};
-use crate::metrics::ColumnarReadMetrics;
+use crate::error::{JoinSnafu, NewRecordBatchSnafu, OpenDalSnafu, RecordBatchSnafu, Result};
+use crate::metrics::columnar_timer;
+use crate::read::scan_util::SeriesReadMetrics;
+use crate::read::stream::AbortOnDrop;
 use crate::series_index::columnar::codec::{self, Dictionary};
 use crate::series_index::columnar::metadata::{self, Block, Column, Page, PageReference, Trailer};
 use crate::series_index::columnar::{
-    Catalog, Tag, TimeBounds, VERSION, catalog, invalid, require, unsupported,
+    Catalog, Part, Tag, TimeBounds, VERSION, catalog, invalid, require, unsupported,
 };
 use crate::series_index::format::{self, FormatReader, SeriesReadRequest};
 use crate::series_index::identity::ExactSeriesKey;
@@ -50,12 +54,13 @@ use crate::series_index::{
 use crate::sst::file::{FileFormat, FileHandle, FileTimeRange};
 use crate::sst::location;
 
+#[derive(Clone)]
 pub(crate) struct ColumnarReader {
     store: ObjectStore,
     prefix: String,
     manifest: Arc<Catalog>,
     schema: SchemaRef,
-    cache: Option<MetadataCache>,
+    cache: Option<NarthexCache>,
     handle: FileHandle,
 }
 impl ColumnarReader {
@@ -95,7 +100,7 @@ impl ColumnarReader {
         store: ObjectStore,
         handle: FileHandle,
         region_dir: &str,
-        cache: Option<MetadataCache>,
+        cache: Option<NarthexCache>,
     ) -> Result<Self> {
         let identity = MetadataIdentity::SeriesCatalog(handle.meta_ref().file_id);
         let prefix = location::narthex_series_index_dir(region_dir, handle.meta_ref().file_id);
@@ -183,7 +188,7 @@ impl ColumnarReader {
         store: ObjectStore,
         handle: FileHandle,
         region_dir: &str,
-        cache: Option<&MetadataCache>,
+        cache: Option<&NarthexCache>,
     ) -> Result<Self> {
         let file = handle.meta_ref();
         let FileFormat::NarthexSeriesIndex(index) = &file.format else {
@@ -215,17 +220,16 @@ impl ColumnarReader {
             size,
         )
         .await?;
-        let version = metadata::validate_header(
-            &object
-                .read(0..metadata::HEADER_SIZE)
-                .await
-                .context(OpenDalSnafu)?,
-        )?;
-        let tail = if index.catalog_tail_size <= catalog::IO_CHUNK {
-            Some((start, object.read(start..size).await.context(OpenDalSnafu)?))
-        } else {
-            None
-        };
+        let (header, tail) = futures::try_join!(object.read(0..metadata::HEADER_SIZE), async {
+            if index.catalog_tail_size <= catalog::IO_CHUNK {
+                object.read(start..size).await.map(Some)
+            } else {
+                Ok(None)
+            }
+        })
+        .context(OpenDalSnafu)?;
+        let version = metadata::validate_header(&header)?;
+        let tail = tail.map(|tail| (start, tail));
         let reader = catalog::CatalogReader {
             reader: &object,
             tail,
@@ -359,25 +363,57 @@ impl FormatReader for ColumnarReader {
                     )
                 });
         let request = Arc::new(request);
-        let mut pages = self.leaf_pages(request.clone());
+        let mut pages = self.leaf_pages(LeafRead::Query(request.clone()));
         Ok(Box::pin(async_stream::try_stream! {
-            let mut metrics = ColumnarReadMetrics::default();
+            let mut reporter = SeriesReadMetrics::for_scan(request.metrics.as_ref());
+            let metrics = &mut reporter.data;
             while let Some((area, page)) = pages.try_next().await? {
-                for block in page.blocks()? {
+                let mut selected = Vec::new();
+                for (i, block) in page.blocks()?.iter().enumerate() {
                     if !matches_range(block.first_id(), block.last_id(), &request)
                         || !matches_statistics(block, &request.filters)
                     {
                         continue;
                     }
-                    *metrics.counts.entry("series_blocks_read").or_default() += 1;
-                    *metrics.counts.entry("series_rows_examined").or_default() += u64::from(block.rows);
-                    if let Some(mut output) = read_block(&area, block, &request, time_range, projected.clone(), &mut metrics).await? {
+                    selected.push(i);
+                }
+                let mut selected = selected.into_iter();
+                let mut blocks = VecDeque::new();
+                loop {
+                    while blocks.len() < BLOCK_READ_AHEAD {
+                        // The next block is always read. Those after it need a permit.
+                        let permit = if blocks.is_empty() {
+                            None
+                        } else {
+                            match READ_AHEAD_PERMITS.try_acquire() {
+                                Ok(permit) => Some(permit),
+                                Err(_) => break,
+                            }
+                        };
+                        let Some(i) = selected.next() else { break; };
+                        let (area, page) = (area.clone(), page.clone());
+                        let (request, projected) = (request.clone(), projected.clone());
+                        // A block load can hold a cache initializer that other queries wait on.
+                        // It runs in a task so that a paused stream cannot stall them.
+                        let task = common_runtime::spawn_query(async move {
+                            let mut reporter = SeriesReadMetrics::for_scan(request.metrics.as_ref());
+                            let metrics = &mut reporter.data;
+                            let block = &page.blocks()?[i];
+                            metrics.series_blocks_read += 1;
+                            metrics.series_rows_examined += u64::from(block.rows);
+                            read_block(&area, block, &request, time_range, projected, metrics).await
+                        });
+                        let abort = AbortOnDrop(task.abort_handle());
+                        blocks.push_back((task, abort, permit));
+                    }
+                    let Some((task, _abort, _permit)) = blocks.pop_front() else { break; };
+                    if let Some(mut output) = task.await.context(JoinSnafu)?? {
                         loop {
                             let started = Instant::now();
                             let batch = output.next_batch()?;
-                            metrics.add_elapsed("columnar_series_materialize", started.elapsed());
+                            metrics.columnar_series_materialize += started.elapsed();
                             let Some(batch) = batch else { break; };
-                            *metrics.counts.entry("series_rows_output").or_default() += batch.num_rows() as u64;
+                            metrics.series_rows_output += batch.num_rows() as u64;
                             yield batch;
                         }
                     }
@@ -427,9 +463,7 @@ impl MergeBlock {
                             return Arc::new(StringArray::new_null(rows));
                         };
                         Arc::new(StringArray::from_iter(
-                            dict.codes
-                                .iter()
-                                .map(|&code| dict.values[code as usize].as_deref()),
+                            dict.codes.iter().map(|&code| dict.value(code)),
                         ))
                     }
                 }
@@ -443,10 +477,34 @@ impl MergeBlock {
         .context(NewRecordBatchSnafu)
     }
 
+    /// Re-encodes the sparse key of one row, exactly as the sample file stores it.
+    pub(crate) fn sparse_key(&self, row: usize) -> Result<Vec<u8>> {
+        let codec = SparsePrimaryKeyCodec::schemaless();
+        let mut key = Vec::new();
+        codec
+            .encode_internal(self.table_id, self.tsids[row], &mut key)
+            .map_err(|error| invalid(error.to_string()))?;
+        codec
+            .encode_to_vec(
+                self.labels(row)
+                    .map(|(id, value)| (id, ValueRef::String(value))),
+                &mut key,
+            )
+            .map_err(|error| invalid(error.to_string()))?;
+        Ok(key)
+    }
+
+    /// Byte lengths of `labels(row)`.
+    pub(crate) fn label_lens(&self, row: usize) -> impl Iterator<Item = usize> {
+        self.tags
+            .iter()
+            .filter_map(move |(_, dict)| dict.value_len(dict.codes[row]))
+    }
+
     /// The sparse key omits nulls but includes empty strings.
     pub(crate) fn labels(&self, row: usize) -> impl Iterator<Item = (u32, &str)> {
         self.tags.iter().filter_map(move |(tag, dict)| {
-            let label = dict.values[dict.codes[row] as usize].as_deref()?;
+            let label = dict.label(row)?;
             Some((tag.column_id, label))
         })
     }
@@ -508,20 +566,19 @@ impl ColumnarReader {
         })
     }
 
-    /// A merge consumes every chunk of every part, and a part's chunks are physically
-    /// contiguous in `PartArea::bounds`, so this reads whole windows of that area instead
-    /// of one range per chunk: per-chunk reads cost one round trip each, a window costs one
-    /// per window. Fetches are left to the object reader, which may merge a small part's
-    /// framing ranges with its payload, so this bounds the window reads, not every read of
-    /// the part.
+    /// Reads consecutive chunks in windows within each part's [`PartArea::bounds`].
+    /// Local merges reuse resident pages and batch misses within each window.
+    /// A cold window is one contiguous range. The object reader can split it
+    /// into several requests or read a small part's payload with its framing.
     pub(crate) fn read_merge_blocks(
         &self,
         file_range: FileTimeRange,
     ) -> BoxStream<'static, Result<MergeBlock>> {
-        let mut pages = self.leaf_pages(Default::default());
+        let mut pages = self.leaf_pages(LeafRead::Merge);
         let manifest = self.manifest.clone();
         Box::pin(async_stream::try_stream! {
-            let mut metrics = ColumnarReadMetrics::default();
+            let mut reporter = SeriesReadMetrics::for_scan(None);
+            let metrics = &mut reporter.data;
             // The area arrives with the stream, so the window is created on the first page
             // and replaced when the traversal moves to the next part.
             let mut window: Option<PayloadWindow> = None;
@@ -542,21 +599,21 @@ impl ColumnarReader {
                     for column in &block.columns {
                         match column.name.as_ref() {
                             TSID_COLUMN => {
-                                tsids = Some(window.integers(column, block, &mut metrics).await?)
+                                tsids = Some(window.integers(column, block, metrics).await?)
                             }
                             ROW_COUNT_COLUMN => {
-                                counts = Some(window.integers(column, block, &mut metrics).await?)
+                                counts = Some(window.integers(column, block, metrics).await?)
                             }
                             MIN_TS_COLUMN => {
-                                mins = Some(window.integers(column, block, &mut metrics).await?)
+                                mins = Some(window.integers(column, block, metrics).await?)
                             }
                             MAX_TS_COLUMN => {
-                                maxs = Some(window.integers(column, block, &mut metrics).await?)
+                                maxs = Some(window.integers(column, block, metrics).await?)
                             }
                             _ => {
                                 let Some(ordinal) = column.ordinal else { continue };
                                 let tag = &manifest.tags[ordinal as usize];
-                                let decoded = window.decode(column, block, &mut metrics).await?;
+                                let decoded = window.decode(column, block, metrics).await?;
                                 let Decoded::Strings(dictionary) = decoded else {
                                     Err(invalid("expected a series tag dictionary"))?
                                 };
@@ -589,94 +646,296 @@ impl ColumnarReader {
         })
     }
 
-    /// Traverse pinned, validated metadata pages in SST order for both readers.
-    fn leaf_pages(
-        &self,
-        request: Arc<SeriesReadRequest>,
-    ) -> BoxStream<'static, Result<(PartArea, Arc<Page>)>> {
-        let cache = self.cache.clone();
-        let manifest = self.manifest.clone();
-        let time_bounds = manifest.time_bounds.is_some();
-        let store = self.store.clone();
-        let handle = self.handle.clone();
-        let prefix = self.prefix.clone();
+    /// Traverses validated metadata pages in SST order for queries and merges.
+    fn leaf_pages(&self, read: LeafRead) -> BoxStream<'static, Result<(PartArea, Arc<Page>)>> {
+        let reader = self.clone();
         Box::pin(async_stream::try_stream! {
-            let mut metrics = ColumnarReadMetrics::default();
-            // Resolve this handle's location even when the descriptor was cached from another store.
-            for part in &manifest.files {
-                if part.num_series == 0 || !matches_range(part.first, part.last, &request) { continue; }
-                *metrics.counts.entry("series_parts").or_default() += 1;
-                let timer = metrics.timer("columnar_series_metadata_wall");
-                let path = location::narthex_part_path(&prefix, part.part_id as usize, "series");
-                let size = part.file_size;
-                let object = MetadataPart { samples_location: None, generation: manifest.generation, part_id: part.part_id };
-                let reader = ObjectReader::open(cache.as_ref(), Some(&handle), crate::cache::file_cache::FileType::Series(part.part_id), &store, &path, size).await?;
-                let framing_reader = reader.clone();
-                let object_generation = manifest.generation;
-                let part_id = part.part_id;
-                let trailer = if manifest.final_trailer.part_id == part.part_id {
-                    Arc::new(manifest.final_trailer)
-                } else { metadata_cache::load(cache.as_ref(), MetadataIdentity::SeriesTrailer(object.clone()), |_| std::mem::size_of::<Trailer>(), move || async move {
-                    let trailer_start = size.checked_sub(metadata::TRAILER_SIZE)
-                        .filter(|&start| start >= metadata::HEADER_SIZE)
-                        .ok_or_else(|| invalid("series part is too small for its header and trailer"))?;
-                    let framing = framing_reader.fetch(vec![0..metadata::HEADER_SIZE, trailer_start..size]).await.context(OpenDalSnafu)?;
-                    require(
-                        framing.len() == 2
-                            && framing[0].len() as u64 == metadata::HEADER_SIZE
-                            && framing[1].len() as u64 == metadata::TRAILER_SIZE,
-                        "series framing length mismatch",
-                    )?;
-                    let version = metadata::validate_header(&framing[0])?;
-                    require(time_bounds == (version == VERSION), "series part version mismatch")?;
-                    let trailer = Trailer::decode(&framing[1], size)?;
-                    require(trailer.generation == object_generation && trailer.part_id == part_id
-                        && trailer.mapping_size == 0 && trailer.metadata_size == 0 && trailer.depth > 0,
-                        "series nonfinal trailer does not match inventory")?;
-                    Ok(trailer)
-                }).await? };
-                require(trailer.file_length == size && (trailer.root.first, trailer.root.last) == (part.first, part.last),
-                    "series part/root bounds mismatch")?;
-                let area = PartArea::new(reader.clone(), cache.clone(), object.clone(), metadata::HEADER_SIZE..trailer.payload_end);
-                let root = load_metadata_page(cache.as_ref(), &reader, object.clone(), &trailer.root, trailer.depth, trailer.payload_end, &manifest).await?;
-                drop(timer);
-                let (mut active, children) = match root.as_ref() {
-                    Page::Leaf(_) => (Some(root.clone()), Vec::new()),
-                    Page::Internal(children) => (None, children.clone()),
-                };
-                let mut child_iter = children.into_iter();
-                let mut observed_rows = 0u64;
-                let mut previous_payload_end = metadata::HEADER_SIZE;
-                loop {
-                    let page = if let Some(page) = active.take() { page } else {
-                        let Some(child) = child_iter.next() else { break; };
-                        if !matches_range(child.first, child.last, &request) { continue; }
-                        let timer = metrics.timer("columnar_series_metadata_wall");
-                        let page = load_metadata_page(cache.as_ref(), &reader, object.clone(), &child, 1, trailer.payload_end, &manifest).await?;
-                        drop(timer);
-                        page
-                    };
-                    for block in page.blocks()? {
-                        *metrics.counts.entry("series_blocks_considered").or_default() += 1;
-                        observed_rows = observed_rows.checked_add(u64::from(block.rows)).ok_or_else(|| invalid("series part row count overflow"))?;
-                        for column in &block.columns {
-                            column.payload.validate(previous_payload_end, trailer.payload_end, false)?;
-                            previous_payload_end = column.payload.end()?;
-                        }
-                    }
-                    yield (area.clone(), page);
+            let mut reporter = SeriesReadMetrics::for_scan(match &read {
+                LeafRead::Query(request) => request.metrics.as_ref(),
+                LeafRead::Merge => None,
+            });
+            let metrics = &mut reporter.data;
+            for part in &reader.manifest.files {
+                if part.num_series == 0 || !read.includes(part) {
+                    continue;
                 }
-                if request.ids.is_none() && request.table_id.is_none() {
-                    require(observed_rows == part.num_series, "series part row count mismatch")?;
+                metrics.series_parts += 1;
+                let timer = columnar_timer(&mut metrics.columnar_series_metadata_wall);
+                let opened = reader.open_part(part).await?;
+                drop(timer);
+                let mut pages = read.cursor(&opened.root);
+                let mut validator = LeafValidator::new(opened.area.bounds().end);
+                while let Some(page) = pages.next(&reader, &opened, metrics).await? {
+                    validator.validate(&page, metrics)?;
+                    yield (opened.area.clone(), page);
+                }
+                if read.covers_all_rows() {
+                    require(
+                        validator.observed_rows == part.num_series,
+                        "series part row count mismatch",
+                    )?;
                 }
             }
         })
     }
+
+    /// Resolves this handle's location even if the catalog was cached from another store.
+    async fn open_part(&self, part: &Part) -> Result<OpenedPart> {
+        let cache = &self.cache;
+        let manifest = &self.manifest;
+        let time_bounds = manifest.time_bounds.is_some();
+        let path = location::narthex_part_path(&self.prefix, part.part_id as usize, "series");
+        let size = part.file_size;
+        let object = NarthexPartKey {
+            samples_location: None,
+            generation: manifest.generation,
+            part_id: part.part_id,
+        };
+        let reader = ObjectReader::open(
+            cache.as_ref(),
+            Some(&self.handle),
+            crate::cache::file_cache::FileType::Series(part.part_id),
+            &self.store,
+            &path,
+            size,
+        )
+        .await?;
+        let trailer = if manifest.final_trailer.part_id == part.part_id {
+            Arc::new(manifest.final_trailer)
+        } else {
+            let framing_reader = reader.clone();
+            let metadata_part = object.clone();
+            metadata_cache::load(
+                cache.as_ref(),
+                MetadataIdentity::SeriesTrailer(object.clone()),
+                |_| std::mem::size_of::<Trailer>(),
+                move || read_nonfinal_trailer(framing_reader, size, metadata_part, time_bounds),
+            )
+            .await?
+        };
+        require(
+            trailer.file_length == size
+                && (trailer.root.first, trailer.root.last) == (part.first, part.last),
+            "series part/root bounds mismatch",
+        )?;
+        let area = PartArea::new(
+            reader.clone(),
+            cache.clone(),
+            object.clone(),
+            metadata::HEADER_SIZE..trailer.payload_end,
+        );
+        let root = load_metadata_page(
+            cache.as_ref(),
+            &reader,
+            object.clone(),
+            &trailer.root,
+            trailer.depth,
+            trailer.payload_end,
+            manifest,
+        )
+        .await?;
+
+        Ok(OpenedPart {
+            reader,
+            object,
+            area,
+            root,
+        })
+    }
+}
+
+async fn read_nonfinal_trailer(
+    reader: ObjectReader,
+    size: u64,
+    part: NarthexPartKey,
+    time_bounds: bool,
+) -> Result<Trailer> {
+    let trailer_start = size
+        .checked_sub(metadata::TRAILER_SIZE)
+        .filter(|&start| start >= metadata::HEADER_SIZE)
+        .ok_or_else(|| invalid("series part is too small for its header and trailer"))?;
+    let framing = reader
+        .fetch(vec![0..metadata::HEADER_SIZE, trailer_start..size])
+        .await
+        .context(OpenDalSnafu)?;
+    require(
+        framing.len() == 2
+            && framing[0].len() as u64 == metadata::HEADER_SIZE
+            && framing[1].len() as u64 == metadata::TRAILER_SIZE,
+        "series framing length mismatch",
+    )?;
+    let version = metadata::validate_header(&framing[0])?;
+    require(
+        time_bounds == (version == VERSION),
+        "series part version mismatch",
+    )?;
+    let trailer = Trailer::decode(&framing[1], size)?;
+    require(
+        trailer.generation == part.generation
+            && trailer.part_id == part.part_id
+            && trailer.mapping_size == 0
+            && trailer.metadata_size == 0
+            && trailer.depth > 0,
+        "series nonfinal trailer does not match inventory",
+    )?;
+    Ok(trailer)
+}
+
+struct OpenedPart {
+    reader: ObjectReader,
+    object: NarthexPartKey,
+    area: PartArea,
+    root: Arc<Page>,
+}
+
+/// Tracks row counts and column ordering across the leaves visited in one part.
+struct LeafValidator {
+    observed_rows: u64,
+    previous_payload_end: u64,
+    payload_end: u64,
+}
+
+impl LeafValidator {
+    fn new(payload_end: u64) -> Self {
+        Self {
+            observed_rows: 0,
+            previous_payload_end: metadata::HEADER_SIZE,
+            payload_end,
+        }
+    }
+
+    fn validate(&mut self, page: &Page, metrics: &mut SeriesReadMetrics) -> Result<()> {
+        for block in page.blocks()? {
+            metrics.series_blocks_considered += 1;
+            self.observed_rows = self
+                .observed_rows
+                .checked_add(u64::from(block.rows))
+                .ok_or_else(|| invalid("series part row count overflow"))?;
+            for column in &block.columns {
+                column
+                    .payload
+                    .validate(self.previous_payload_end, self.payload_end, false)?;
+                self.previous_payload_end = column.payload.end()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+enum LeafRead {
+    Query(Arc<SeriesReadRequest>),
+    Merge,
+}
+
+impl LeafRead {
+    fn includes(&self, part: &Part) -> bool {
+        match self {
+            Self::Query(request) => matches_range(part.first, part.last, request),
+            Self::Merge => true,
+        }
+    }
+
+    fn covers_all_rows(&self) -> bool {
+        match self {
+            Self::Query(request) => request.ids.is_none() && request.table_ids.is_unrestricted(),
+            Self::Merge => true,
+        }
+    }
+
+    fn cursor<'a>(&'a self, root: &'a Arc<Page>) -> LeafCursor<'a> {
+        let Page::Internal(children) = root.as_ref() else {
+            return LeafCursor::Root(Some(root.clone()));
+        };
+        match self {
+            Self::Query(request) => LeafCursor::Query {
+                request,
+                children: children.iter(),
+            },
+            Self::Merge => LeafCursor::Merge {
+                children,
+                pages: Default::default(),
+            },
+        }
+    }
+}
+
+/// Queries skip leaves outside the requested range. Merges consume every leaf in order.
+enum LeafCursor<'a> {
+    Root(Option<Arc<Page>>),
+    Query {
+        request: &'a SeriesReadRequest,
+        children: std::slice::Iter<'a, PageReference>,
+    },
+    Merge {
+        children: &'a [PageReference],
+        pages: std::vec::IntoIter<bytes::Bytes>,
+    },
+}
+
+impl LeafCursor<'_> {
+    async fn next(
+        &mut self,
+        reader: &ColumnarReader,
+        part: &OpenedPart,
+        metrics: &mut SeriesReadMetrics,
+    ) -> Result<Option<Arc<Page>>> {
+        let payload_end = part.area.bounds().end;
+        match self {
+            Self::Root(page) => Ok(page.take()),
+            Self::Query { request, children } => {
+                let Some(child) =
+                    children.find(|child| matches_range(child.first, child.last, request))
+                else {
+                    return Ok(None);
+                };
+                let _timer = columnar_timer(&mut metrics.columnar_series_metadata_wall);
+                load_metadata_page(
+                    reader.cache.as_ref(),
+                    &part.reader,
+                    part.object.clone(),
+                    child,
+                    1,
+                    payload_end,
+                    &reader.manifest,
+                )
+                .await
+                .map(Some)
+            }
+            Self::Merge { children, pages } => {
+                let Some((child, rest)) = children.split_first() else {
+                    return Ok(None);
+                };
+                let _timer = columnar_timer(&mut metrics.columnar_series_metadata_wall);
+                check_metadata_encoding(child)?;
+                if pages.len() == 0 {
+                    *pages = fetch_leaf_pages(&part.reader, children).await?.into_iter();
+                }
+                let page = pages
+                    .next()
+                    .ok_or_else(|| invalid("missing series metadata leaf"))?;
+                *children = rest;
+                decode_metadata_page(child, &page, 1, payload_end, &reader.manifest)
+                    .map(Arc::new)
+                    .map(Some)
+            }
+        }
+    }
+}
+
+async fn fetch_leaf_pages(
+    reader: &ObjectReader,
+    children: &[PageReference],
+) -> Result<Vec<bytes::Bytes>> {
+    let ranges = children
+        .iter()
+        .map(|child| Ok(child.payload.offset..child.payload.end()?))
+        .collect::<Result<Vec<_>>>()?;
+    reader.fetch(ranges).await.context(OpenDalSnafu)
 }
 
 fn matches_range(first: MetricSeriesId, last: MetricSeriesId, request: &SeriesReadRequest) -> bool {
     let (mut first, mut last) = (first, last);
-    if let Some(table) = request.table_id {
+    if let Some(table) = request.table_ids.as_singleton() {
         first = first.max(MetricSeriesId {
             table_id: table,
             tsid: 0,
@@ -688,6 +947,9 @@ fn matches_range(first: MetricSeriesId, last: MetricSeriesId, request: &SeriesRe
         if first > last {
             return false;
         }
+    }
+    if !request.table_ids.intersects(first.table_id, last.table_id) {
+        return false;
     }
     request
         .ids
@@ -716,9 +978,9 @@ fn matches_statistics(block: &Block, filters: &[SimpleFilterEvaluator]) -> bool 
 
 /// Reuses validated immutable metadata; traversal remains local to each stream.
 async fn load_metadata_page(
-    cache: Option<&MetadataCache>,
+    cache: Option<&NarthexCache>,
     reader: &ObjectReader,
-    part: MetadataPart,
+    part: NarthexPartKey,
     reference: &PageReference,
     depth: u32,
     payload_end: u64,
@@ -736,67 +998,78 @@ async fn load_metadata_page(
         },
         Page::retained_size,
         move || async move {
-            if reference.payload.encoding != 1 {
-                return Err(unsupported(format!(
-                    "series metadata encoding {}",
-                    reference.payload.encoding
-                )));
-            }
+            check_metadata_encoding(&reference)?;
             let bytes = reader
                 .read(reference.payload.offset..reference.payload.end()?)
                 .await
                 .context(OpenDalSnafu)?;
-            let decoded = reference.payload.unpack(&bytes)?;
-            Page::decode(
-                &decoded,
-                &reference,
-                depth,
-                payload_end,
-                &catalog.tags,
-                catalog.time_bounds.is_some(),
-            )
+            decode_metadata_page(&reference, &bytes, depth, payload_end, &catalog)
         },
     )
     .await
+}
+
+fn check_metadata_encoding(reference: &PageReference) -> Result<()> {
+    if reference.payload.encoding != 1 {
+        return Err(unsupported(format!(
+            "series metadata encoding {}",
+            reference.payload.encoding
+        )));
+    }
+    Ok(())
+}
+
+fn decode_metadata_page(
+    reference: &PageReference,
+    bytes: &[u8],
+    depth: u32,
+    payload_end: u64,
+    catalog: &Catalog,
+) -> Result<Page> {
+    let decoded = reference.payload.unpack(bytes)?;
+    Page::decode(
+        &decoded,
+        reference,
+        depth,
+        payload_end,
+        &catalog.tags,
+        catalog.time_bounds.is_some(),
+    )
 }
 
 #[derive(Debug)]
 pub(crate) enum Decoded {
     Integers(Vec<u64>),
     Strings(Dictionary),
-    Table(u32, usize),
+    Table(u32),
     Null(usize),
 }
 impl Decoded {
     pub(crate) fn retained_size(&self) -> usize {
         let data = match self {
             Self::Integers(values) => values.capacity() * size_of::<u64>(),
-            Self::Strings(dictionary) => {
-                dictionary.codes.capacity() * size_of::<u32>()
-                    + dictionary.values.capacity() * size_of::<Option<String>>()
-                    + dictionary
-                        .values
-                        .iter()
-                        .flatten()
-                        .map(String::capacity)
-                        .sum::<usize>()
-            }
+            Self::Strings(dictionary) => dictionary.retained_size(),
             Self::Table(..) | Self::Null(_) => 0,
         };
         size_of::<Self>() + data
     }
 
-    fn value_bytes(&self, index: usize) -> usize {
+    fn max_value_bytes(&self) -> usize {
         match self {
             Self::Integers(_) => 8,
-            Self::Table(_, _) => 4,
+            Self::Table(_) => 4,
             Self::Null(_) => 5,
-            Self::Strings(dict) => {
-                dict.values[dict.codes[index] as usize]
-                    .as_ref()
-                    .map_or(0, String::len)
-                    + 5
-            }
+            Self::Strings(dict) => dict.max_value_len().saturating_add(5),
+        }
+    }
+
+    fn value_bytes(&self, index: usize) -> usize {
+        match self {
+            Self::Strings(dict) => dict
+                .value_len(dict.codes[index])
+                .unwrap_or(0)
+                .saturating_add(5),
+            _ => self.max_value_bytes(),
         }
     }
 
@@ -806,30 +1079,35 @@ impl Decoded {
                 selected.iter().map(|&i| values[i]),
             )),
             Self::Strings(dict) => Arc::new(StringArray::from_iter(
-                selected
-                    .iter()
-                    .map(|&i| dict.values[dict.codes[i] as usize].as_deref()),
+                selected.iter().map(|&i| dict.label(i)),
             )),
-            Self::Table(value, _) => Arc::new(UInt32Array::from(vec![*value; selected.len()])),
+            Self::Table(value) => Arc::new(UInt32Array::from(vec![*value; selected.len()])),
             Self::Null(_) => Arc::new(StringArray::from(vec![None::<&str>; selected.len()])),
         }
     }
     fn filter(&self, filter: &SimpleFilterEvaluator, selected: &mut Vec<usize>) -> Result<()> {
-        if let Self::Strings(dict) = self {
-            let values: ArrayRef = Arc::new(StringArray::from_iter(
-                dict.values.iter().map(|v| v.as_deref()),
-            ));
-            let mask = filter.evaluate_array(&values).context(RecordBatchSnafu)?;
-            selected.retain(|&i| mask.value(dict.codes[i] as usize));
-        } else {
-            let length = match self {
-                Self::Integers(v) => v.len(),
-                Self::Null(n) | Self::Table(_, n) => *n,
-                Self::Strings(_) => 0,
-            };
-            let values = self.array(&(0..length).collect::<Vec<_>>());
-            let mask = filter.evaluate_array(&values).context(RecordBatchSnafu)?;
-            selected.retain(|&i| mask.value(i));
+        match self {
+            Self::Table(id) => {
+                let value = ScalarValue::UInt32(Some(*id));
+                if !filter.evaluate_scalar(&value).context(RecordBatchSnafu)? {
+                    selected.clear();
+                }
+            }
+            Self::Strings(dict) => {
+                let values: ArrayRef = Arc::new(StringArray::from_iter(dict.values()));
+                let mask = filter.evaluate_array(&values).context(RecordBatchSnafu)?;
+                selected.retain(|&i| mask.value(dict.codes[i] as usize));
+            }
+            _ => {
+                let length = match self {
+                    Self::Integers(v) => v.len(),
+                    Self::Null(n) => *n,
+                    Self::Table(..) | Self::Strings(_) => 0,
+                };
+                let values = self.array(&(0..length).collect::<Vec<_>>());
+                let mask = filter.evaluate_array(&values).context(RecordBatchSnafu)?;
+                selected.retain(|&i| mask.value(i));
+            }
         }
         Ok(())
     }
@@ -874,7 +1152,7 @@ impl PayloadWindow {
     async fn chunk(
         &mut self,
         column: &Column,
-        metrics: &mut ColumnarReadMetrics,
+        metrics: &mut SeriesReadMetrics,
     ) -> Result<bytes::Bytes> {
         let range = column.payload.offset..column.payload.end()?;
         if range.start >= self.buffered.start && range.end <= self.buffered.end {
@@ -896,20 +1174,27 @@ impl PayloadWindow {
         // that a chunk larger than the window is covered whole.
         let length = (range.end - from).max(MERGE_READ_WINDOW);
         let window = from..(from + length).min(self.end);
-        let timer = metrics.timer("columnar_series_fetch_wall");
-        let fetched = self
-            .area
-            .reader
-            .read(window.clone())
-            .await
-            .context(OpenDalSnafu)?;
+        let timer = columnar_timer(&mut metrics.columnar_series_fetch_wall);
+        // A single oversized chunk can span arbitrarily many pages. Keep its
+        // original contiguous read instead of staging a second copy in pages.
+        let (fetched, loaded) = if length > MERGE_READ_WINDOW {
+            let bytes = self
+                .area
+                .reader
+                .read(window.clone())
+                .await
+                .context(OpenDalSnafu)?;
+            (bytes, length)
+        } else {
+            self.area.read_payload(window.clone()).await?
+        };
         drop(timer);
         require(
             fetched.len() as u64 == window.end - window.start,
             "series payload window length mismatch",
         )?;
-        *metrics.counts.entry("series_payload_reads").or_default() += 1;
-        *metrics.bytes.entry("series_payload_fetched").or_default() += fetched.len() as u64;
+        metrics.series_payload_reads += u64::from(loaded > 0);
+        metrics.series_payload_fetched_bytes += loaded;
         // A fetch that ends with the chunk cannot serve the next one. Hand its bytes to
         // the decoder without keeping them: the format allows a chunk far larger than the
         // window, and the next chunk starts where this one ends.
@@ -939,11 +1224,11 @@ impl PayloadWindow {
         &mut self,
         column: &Column,
         block: &Block,
-        metrics: &mut ColumnarReadMetrics,
+        metrics: &mut SeriesReadMetrics,
     ) -> Result<Decoded> {
         let bytes = self.chunk(column, metrics).await?;
-        *metrics.counts.entry("series_columns_served").or_default() += 1;
-        let timer = metrics.timer("columnar_series_decode");
+        metrics.series_columns_served += 1;
+        let timer = columnar_timer(&mut metrics.columnar_series_decode);
         let decoded =
             decode_column_bytes(column, block.rows as usize, block.first, block.last, &bytes);
         drop(timer);
@@ -954,7 +1239,7 @@ impl PayloadWindow {
         &mut self,
         column: &Column,
         block: &Block,
-        metrics: &mut ColumnarReadMetrics,
+        metrics: &mut SeriesReadMetrics,
     ) -> Result<Vec<u64>> {
         match self.decode(column, block, metrics).await? {
             Decoded::Integers(values) => Ok(values),
@@ -974,7 +1259,7 @@ async fn load_column_chunk(
     area: &PartArea,
     column: &Column,
     block: &Block,
-    metrics: &mut ColumnarReadMetrics,
+    metrics: &mut SeriesReadMetrics,
 ) -> Result<Decoded> {
     decode_column_chunk(
         area,
@@ -993,34 +1278,21 @@ async fn decode_column_chunk(
     rows: usize,
     first: u64,
     last: u64,
-    metrics: &mut ColumnarReadMetrics,
+    metrics: &mut SeriesReadMetrics,
 ) -> Result<Decoded> {
-    let timer = metrics.timer("columnar_series_fetch_wall");
+    let timer = columnar_timer(&mut metrics.columnar_series_fetch_wall);
     let range = column.payload.offset..column.payload.end()?;
-    let (bytes, reads, fetched) = if let Some((mut bytes, stats)) = area
-        .cached_ranges(std::slice::from_ref(&range), None)
-        .await?
-    {
-        (
-            bytes.pop().unwrap(),
-            u64::from(stats.loaded_bytes > 0),
-            stats.loaded_bytes,
-        )
-    } else {
-        let bytes = area.reader.read(range).await.context(OpenDalSnafu)?;
-        let fetched = bytes.len() as u64;
-        (bytes, 1, fetched)
-    };
+    let (bytes, fetched) = area.read_payload(range).await?;
     drop(timer);
-    *metrics.counts.entry("series_column_reads").or_default() += reads;
-    *metrics.bytes.entry("series_payload_fetched").or_default() += fetched;
-    let timer = metrics.timer("columnar_series_decode");
+    metrics.series_column_reads += u64::from(fetched > 0);
+    metrics.series_payload_fetched_bytes += fetched;
+    let timer = columnar_timer(&mut metrics.columnar_series_decode);
     let decoded = decode_column_bytes(column, rows, first, last, &bytes);
     drop(timer);
     decoded
 }
 
-fn decode_column_bytes(
+pub(super) fn decode_column_bytes(
     column: &Column,
     rows: usize,
     first: u64,
@@ -1057,24 +1329,34 @@ fn decode_column_bytes(
         Ok(Decoded::Integers(values))
     } else {
         let dictionary = codec::decode_dictionary(&bytes, rows)?;
+        // Blocks whose metadata would overflow a page omit bounds for every tag.
+        let mut referenced = column
+            .bounds
+            .as_ref()
+            .map(|_| vec![false; dictionary.len()]);
+        let mut nulls = 0;
+        for &code in &dictionary.codes {
+            nulls += usize::from(code == 0);
+            if let Some(referenced) = &mut referenced {
+                referenced[code as usize] = true;
+            }
+        }
         require(
-            dictionary.codes.iter().filter(|&&code| code == 0).count()
-                == column.null_count as usize,
+            nulls == column.null_count as usize,
             "series dictionary null count mismatch",
         )?;
-        if let Some((lower, upper)) = &column.bounds {
-            let min = dictionary
-                .codes
-                .iter()
-                .filter_map(|&code| dictionary.values[code as usize].as_ref())
-                .min();
-            let max = dictionary
-                .codes
-                .iter()
-                .filter_map(|&code| dictionary.values[code as usize].as_ref())
-                .max();
+        if let (Some((lower, upper)), Some(referenced)) = (&column.bounds, &referenced) {
+            // Bounds cover referenced values only, so compare each distinct value once.
+            let mut present = (1..dictionary.len() as u32)
+                .filter(|&code| referenced[code as usize])
+                .filter_map(|code| dictionary.value(code));
+            let bounds = present.next().map(|first| {
+                present.fold((first, first), |(min, max), value| {
+                    (min.min(value), max.max(value))
+                })
+            });
             require(
-                Some((lower, upper)) == min.zip(max),
+                Some((lower.as_str(), upper.as_str())) == bounds,
                 "series dictionary bounds mismatch",
             )?;
         }
@@ -1086,10 +1368,10 @@ async fn get_column(
     area: &PartArea,
     block: &Block,
     name: &str,
-    metrics: &mut ColumnarReadMetrics,
+    metrics: &mut SeriesReadMetrics,
 ) -> Result<Decoded> {
     if name == TABLE_ID_COLUMN {
-        return Ok(Decoded::Table(block.table_id, block.rows as usize));
+        return Ok(Decoded::Table(block.table_id));
     }
     match block.columns.iter().find(|c| c.name.as_ref() == name) {
         Some(column) => load_column_chunk(area, column, block, metrics).await,
@@ -1103,7 +1385,7 @@ async fn get_query_column(
     area: &PartArea,
     block: &Block,
     name: &str,
-    metrics: &mut ColumnarReadMetrics,
+    metrics: &mut SeriesReadMetrics,
 ) -> Result<Arc<Decoded>> {
     if let Some(column) = block
         .columns
@@ -1122,6 +1404,12 @@ async fn get_query_column(
     get_column(area, block, name, metrics).await.map(Arc::new)
 }
 
+/// Blocks of one leaf page whose columns are read before the query consumes them.
+const BLOCK_READ_AHEAD: usize = 4;
+/// Bounds the tasks and decoded blocks that all queries of the process hold ahead of consumption.
+/// A read that gets no permit waits until it is needed.
+pub(crate) static READ_AHEAD_PERMITS: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(common_stat::get_total_cpu_cores().clamp(1, 64) * 4));
 const SERIES_PROJECTION_CHUNKS: usize = 64;
 const SERIES_PROJECTION_BYTES: u64 = 512 * 1024;
 
@@ -1132,7 +1420,7 @@ async fn prefetch_projection(
     block: &Block,
     projection: &[&str],
     decoded: &mut DecodedProjection,
-    metrics: &mut ColumnarReadMetrics,
+    metrics: &mut SeriesReadMetrics,
 ) -> Result<()> {
     let mut columns = Vec::new();
     let mut ranges = Vec::new();
@@ -1155,12 +1443,12 @@ async fn prefetch_projection(
     if columns.len() <= 1 {
         return Ok(());
     }
-    let timer = metrics.timer("columnar_series_fetch_wall");
+    let timer = columnar_timer(&mut metrics.columnar_series_fetch_wall);
     let (payloads, read_count, fetched) = match area.cached_ranges(&ranges, None).await? {
         Some((payloads, stats)) => (
             payloads,
-            u64::from(stats.loaded_bytes > 0),
-            stats.loaded_bytes,
+            u64::from(stats.loaded_bytes() > 0),
+            stats.loaded_bytes(),
         ),
         None => {
             let payloads = area.reader.fetch(ranges).await.context(OpenDalSnafu)?;
@@ -1173,13 +1461,10 @@ async fn prefetch_projection(
         payloads.len() == columns.len(),
         "series projection range count mismatch",
     )?;
-    *metrics.counts.entry("series_column_reads").or_default() += read_count;
-    *metrics.bytes.entry("series_payload_fetched").or_default() += fetched;
-    *metrics
-        .counts
-        .entry("series_projection_columns")
-        .or_default() += columns.len() as u64;
-    let timer = metrics.timer("columnar_series_decode");
+    metrics.series_column_reads += read_count;
+    metrics.series_payload_fetched_bytes += fetched;
+    metrics.series_projection_columns += columns.len() as u64;
+    let timer = columnar_timer(&mut metrics.columnar_series_decode);
     for (column, payload) in columns.into_iter().zip(payloads) {
         let decoded_column = decode_column_bytes(
             column,
@@ -1201,7 +1486,7 @@ async fn cached_block_projection(
     block: &Block,
     projection: &[String],
     decoded: &mut DecodedProjection,
-    metrics: &mut ColumnarReadMetrics,
+    metrics: &mut SeriesReadMetrics,
 ) -> Result<bool> {
     // Discovery projects the TSID and all tags, leaving row counts to their
     // own cache entry. This fixed set is independent of the caller's filters.
@@ -1276,7 +1561,7 @@ async fn read_block(
     request: &SeriesReadRequest,
     time_range: Option<(TimeBounds, Option<i64>, Option<i64>)>,
     schema: SchemaRef,
-    metrics: &mut ColumnarReadMetrics,
+    metrics: &mut SeriesReadMetrics,
 ) -> Result<Option<ProjectedBlock>> {
     let mut decoded = HashMap::new();
     let mut selected: Vec<_> = (0..block.rows as usize).collect();
@@ -1316,7 +1601,7 @@ async fn read_block(
             }
             let name = filter.column_name();
             if !decoded.contains_key(name) {
-                *metrics.counts.entry("series_filter_columns").or_default() += 1;
+                metrics.series_filter_columns += 1;
                 decoded.insert(
                     block.column_name(name),
                     get_query_column(area, block, name, metrics).await?,
@@ -1327,7 +1612,7 @@ async fn read_block(
                 .get(name)
                 .ok_or_else(|| invalid("missing decoded filter column"))?
                 .filter(filter, &mut selected)?;
-            metrics.add_elapsed("columnar_series_filter", started.elapsed());
+            metrics.columnar_series_filter += started.elapsed();
         }
         if let Some((cache, key)) = prefilter {
             let mut mask = datatypes::arrow::array::BooleanBufferBuilder::new(block.rows as usize);
@@ -1353,23 +1638,19 @@ async fn read_block(
             start.is_none_or(|s| bounds.value(max[i] as i64) >= s)
                 && end.is_none_or(|e| bounds.value(min[i] as i64) < e)
         });
-        *metrics.counts.entry("series_time_pruned").or_default() +=
-            (before - selected.len()) as u64;
+        metrics.series_time_pruned += (before - selected.len()) as u64;
     }
     if selected.is_empty() {
         return Ok(None);
     }
     let used =
         cached_block_projection(area, block, &request.projection, &mut decoded, metrics).await?;
-    *metrics.counts.entry("series_block_projection").or_default() += u64::from(used);
+    metrics.series_block_projection += u64::from(used);
     let mut columns = Vec::with_capacity(request.projection.len());
     for name in &request.projection {
         let name = name.as_str();
         if !decoded.contains_key(name) {
-            *metrics
-                .counts
-                .entry("series_projection_columns")
-                .or_default() += 1;
+            metrics.series_projection_columns += 1;
             decoded.insert(
                 block.column_name(name),
                 get_query_column(area, block, name, metrics).await?,
@@ -1405,17 +1686,24 @@ impl ProjectedBlock {
             return Ok(None);
         }
         let start = self.position;
-        let mut bytes = 0usize;
-        while self.position < self.selected.len() {
-            let index = self.selected[self.position];
-            let row_bytes = self.columns.iter().fold(0usize, |sum, column| {
-                sum.saturating_add(column.value_bytes(index))
-            });
-            if self.position > start && bytes.saturating_add(row_bytes) > TARGET_BYTES {
-                break;
+        let max_row_bytes = self.columns.iter().fold(0usize, |sum, column| {
+            sum.saturating_add(column.max_value_bytes())
+        });
+        if (self.selected.len() - start).saturating_mul(max_row_bytes) <= TARGET_BYTES {
+            self.position = self.selected.len();
+        } else {
+            let mut bytes = 0usize;
+            while self.position < self.selected.len() {
+                let index = self.selected[self.position];
+                let row_bytes = self.columns.iter().fold(0usize, |sum, column| {
+                    sum.saturating_add(column.value_bytes(index))
+                });
+                if self.position > start && bytes.saturating_add(row_bytes) > TARGET_BYTES {
+                    break;
+                }
+                bytes = bytes.saturating_add(row_bytes);
+                self.position += 1;
             }
-            bytes = bytes.saturating_add(row_bytes);
-            self.position += 1;
         }
         let selected = &self.selected[start..self.position];
         let arrays = self
@@ -1431,5 +1719,297 @@ impl ProjectedBlock {
             )
             .context(NewRecordBatchSnafu)?,
         ))
+    }
+}
+
+/// One bulk series row without its labels: enough to decide whether to write it.
+pub(crate) struct BulkSeriesRow {
+    /// Logical table of the block.
+    pub(crate) table_id: u32,
+    /// Series identity inside the block's table.
+    pub(crate) tsid: u64,
+    /// Stored lower bound of the series.
+    pub(crate) min: Timestamp,
+    /// Stored upper bound of the series.
+    pub(crate) max: Timestamp,
+}
+
+impl super::writer::EncodedSeries {
+    /// Decodes one block's identities, counts and bounds, leaving labels compressed.
+    pub(crate) fn block_rows(&self, index: usize) -> Result<Vec<BulkSeriesRow>> {
+        let (block, chunks) = self
+            .blocks
+            .get(index)
+            .ok_or_else(|| invalid("missing bulk series block"))?;
+        let rows = block.rows as usize;
+        let mut tsids = None;
+        let mut mins = None;
+        let mut maxs = None;
+        for (column, bytes) in block.columns.iter().zip(chunks) {
+            if column.ordinal.is_some() {
+                continue;
+            }
+            let slot = match column.name.as_ref() {
+                TSID_COLUMN => &mut tsids,
+                MIN_TS_COLUMN => &mut mins,
+                MAX_TS_COLUMN => &mut maxs,
+                _ => continue,
+            };
+            let Decoded::Integers(values) =
+                decode_column_bytes(column, rows, block.first, block.last, bytes)?
+            else {
+                return Err(invalid("invalid bulk series column"));
+            };
+            *slot = Some(values);
+        }
+        let (Some(tsids), Some(mins), Some(maxs)) = (tsids, mins, maxs) else {
+            return Err(invalid("incomplete bulk series block"));
+        };
+        let unit = self.bounds.unit;
+        let mut out = Vec::with_capacity(rows);
+        for row in 0..rows {
+            out.push(BulkSeriesRow {
+                table_id: block.table_id,
+                tsid: tsids[row],
+                min: Timestamp::new(self.bounds.value(mins[row] as i64), unit),
+                max: Timestamp::new(self.bounds.value(maxs[row] as i64), unit),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Decodes one block with its counts, per-series bounds and label dictionaries.
+    ///
+    /// A row-level rewrite needs all four together: the labels to rebuild the sparse key, the
+    /// counts and bounds to write the row it replaces, and the identities to order it.
+    pub(crate) fn block(&self, index: usize) -> Result<MergeBlock> {
+        let (block, chunks) = self
+            .blocks
+            .get(index)
+            .ok_or_else(|| invalid("missing bulk series block"))?;
+        require(
+            block.columns.len() == chunks.len(),
+            "bulk series column and payload counts differ",
+        )?;
+        let rows = block.rows as usize;
+        let mut tsids = None;
+        let mut counts = None;
+        let mut mins = None;
+        let mut maxs = None;
+        let mut tags = Vec::new();
+        for (column, bytes) in block.columns.iter().zip(chunks) {
+            let name = column.name.as_ref();
+            let integer = matches!(
+                name,
+                TSID_COLUMN | ROW_COUNT_COLUMN | MIN_TS_COLUMN | MAX_TS_COLUMN
+            );
+            if !integer && column.ordinal.is_none() {
+                continue;
+            }
+            match decode_column_bytes(column, rows, block.first, block.last, bytes)? {
+                Decoded::Integers(values) => {
+                    require(
+                        values.len() == rows,
+                        "bulk series integer column length mismatch",
+                    )?;
+                    let slot = match name {
+                        TSID_COLUMN => &mut tsids,
+                        ROW_COUNT_COLUMN => &mut counts,
+                        MIN_TS_COLUMN => &mut mins,
+                        MAX_TS_COLUMN => &mut maxs,
+                        _ => return Err(invalid("unexpected bulk series integer column")),
+                    };
+                    *slot = Some(values);
+                }
+                Decoded::Strings(dict) => {
+                    require(
+                        dict.codes.len() == rows,
+                        "bulk series tag column length mismatch",
+                    )?;
+                    let ordinal = column
+                        .ordinal
+                        .ok_or_else(|| invalid("missing bulk tag ordinal"))?;
+                    let (column_id, name) = &self.tags[ordinal as usize];
+                    tags.push((
+                        Tag {
+                            column_id: *column_id,
+                            name: name.clone(),
+                        },
+                        dict,
+                    ));
+                }
+                _ => return Err(invalid("invalid bulk series column")),
+            }
+        }
+        let (Some(tsids), Some(counts), Some(mins), Some(maxs)) = (tsids, counts, mins, maxs)
+        else {
+            return Err(invalid("incomplete bulk series block"));
+        };
+        let unit = self.bounds.unit;
+        // The columns hold the bit patterns of `i64` timestamps, so they are compared as signed
+        // values: an unsigned minimum over negative timestamps would invert the range.
+        let file_range = (
+            Timestamp::new(
+                self.bounds.value(
+                    mins.iter()
+                        .map(|value| *value as i64)
+                        .min()
+                        .ok_or_else(|| invalid("empty bulk series block"))?,
+                ),
+                unit,
+            ),
+            Timestamp::new(
+                self.bounds.value(
+                    maxs.iter()
+                        .map(|value| *value as i64)
+                        .max()
+                        .unwrap_or_default(),
+                ),
+                unit,
+            ),
+        );
+        tags.sort_unstable_by(|a, b| a.0.name.cmp(&b.0.name));
+        Ok(MergeBlock {
+            table_id: block.table_id,
+            tsids,
+            counts,
+            tags,
+            bounds: Some((self.bounds, mins, maxs)),
+            file_range,
+        })
+    }
+
+    /// Decode the same compressed columns as an SST, without object-store I/O.
+    pub(crate) fn read_memory(
+        &self,
+        schema: &SchemaRef,
+        request: &SeriesReadRequest,
+    ) -> impl Iterator<Item = Result<RecordBatch>> {
+        self.blocks.iter().filter_map(move |(block, chunks)| {
+            let id = |tsid| MetricSeriesId {
+                table_id: block.table_id,
+                tsid,
+            };
+            if !matches_range(id(block.first), id(block.last), request) {
+                return None;
+            }
+            Some((|| {
+                let mut decoded = HashMap::new();
+                let mut load = |name: &str| -> Result<Arc<Decoded>> {
+                    if let Some(column) = decoded.get(name) {
+                        return Ok(Arc::clone(column));
+                    }
+                    let value = if name == TABLE_ID_COLUMN {
+                        Decoded::Table(block.table_id)
+                    } else if let Some((column, bytes)) = block
+                        .columns
+                        .iter()
+                        .zip(chunks)
+                        .find(|(c, _)| c.name.as_ref() == name)
+                    {
+                        decode_column_bytes(
+                            column,
+                            block.rows as usize,
+                            block.first,
+                            block.last,
+                            bytes,
+                        )?
+                    } else {
+                        Decoded::Null(block.rows as usize)
+                    };
+                    let value = Arc::new(value);
+                    decoded.insert(name.to_string(), value.clone());
+                    Ok(value)
+                };
+                let tsids = load(TSID_COLUMN)?;
+                let Decoded::Integers(tsids) = tsids.as_ref() else {
+                    return Err(invalid("missing bulk TSIDs"));
+                };
+                let mut selected = (0..tsids.len())
+                    .filter(|&i| {
+                        let key = id(tsids[i]);
+                        request.ids.as_ref().is_none_or(|ids| ids.contains(&key))
+                            && request
+                                .discovered_ids
+                                .as_ref()
+                                .is_none_or(|ids| ids.binary_search(&key).is_err())
+                    })
+                    .collect::<Vec<_>>();
+                for filter in &request.filters {
+                    load(filter.column_name())?.filter(filter, &mut selected)?;
+                }
+                let columns = request
+                    .projection
+                    .iter()
+                    .map(|name| Ok(load(name)?.array(&selected)))
+                    .collect::<Result<Vec<_>>>()?;
+                RecordBatch::try_new(schema.clone(), columns).context(NewRecordBatchSnafu)
+            })())
+        })
+    }
+
+    /// Only the generic bulk iterator needs a label-bearing sparse dictionary.
+    /// Keep one decoded block across consecutive sample reads.
+    pub(crate) fn raw_key(
+        &self,
+        id: MetricSeriesId,
+        cache: &mut Option<MergeBlock>,
+    ) -> Result<Vec<u8>> {
+        if cache.as_ref().is_none_or(|b| {
+            b.table_id != id.table_id || b.tsids.last().is_none_or(|last| *last < id.tsid)
+        }) {
+            let pos = self
+                .blocks
+                .partition_point(|(b, _)| (b.table_id, b.last) < (id.table_id, id.tsid));
+            let (block, chunks) = self
+                .blocks
+                .get(pos)
+                .ok_or_else(|| invalid("missing bulk series block"))?;
+            require(block.table_id == id.table_id, "missing bulk table")?;
+            let mut decoded = MergeBlock {
+                table_id: block.table_id,
+                ..Default::default()
+            };
+            for (column, bytes) in block.columns.iter().zip(chunks) {
+                if column.ordinal.is_none() && column.name.as_ref() != TSID_COLUMN {
+                    continue;
+                }
+                match decode_column_bytes(
+                    column,
+                    block.rows as usize,
+                    block.first,
+                    block.last,
+                    bytes,
+                )? {
+                    Decoded::Integers(tsids) => decoded.tsids = tsids,
+                    Decoded::Strings(dict) => {
+                        let ordinal = column
+                            .ordinal
+                            .ok_or_else(|| invalid("missing bulk tag ordinal"))?;
+                        let (column_id, name) = &self.tags[ordinal as usize];
+                        decoded.tags.push((
+                            Tag {
+                                column_id: *column_id,
+                                name: name.clone(),
+                            },
+                            dict,
+                        ));
+                    }
+                    _ => return Err(invalid("invalid bulk series column")),
+                }
+            }
+            decoded
+                .tags
+                .sort_unstable_by(|a, b| a.0.name.cmp(&b.0.name));
+            *cache = Some(decoded);
+        }
+        let decoded = cache
+            .as_ref()
+            .ok_or_else(|| invalid("missing bulk series"))?;
+        let row = decoded
+            .tsids
+            .binary_search(&id.tsid)
+            .map_err(|_| invalid("missing bulk TSID"))?;
+        decoded.sparse_key(row)
     }
 }

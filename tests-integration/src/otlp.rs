@@ -641,6 +641,89 @@ mod test {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_trace_v0_v1_reject_only_spans_with_overflowing_timestamps()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let standalone = GreptimeDbStandaloneBuilder::new("trace_v0_v1_timestamp_overflow")
+            .build()
+            .await;
+        let instance = standalone.fe_instance();
+        let request: ExportTraceServiceRequest = serde_json::from_value(json!({
+            "resourceSpans": [{
+                "resource": {"attributes": [
+                    {"key": "service.name", "value": {"stringValue": "svc"}}
+                ]},
+                "scopeSpans": [{"spans": [{
+                    "traceId": "c05d7a4ec8e1f231f02ed6e8da8655b4",
+                    "spanId": "9630f2916e2f7909", "name": "op", "kind": 2,
+                    "startTimeUnixNano": "1736480942444376000",
+                    "endTimeUnixNano": "1736480942444499000"
+                }]}]
+            }]
+        }))?;
+
+        for (v1, table) in [(false, "trace_v0_overflow"), (true, "trace_v1_overflow")] {
+            let pipeline = || {
+                if v1 {
+                    PipelineWay::OtlpTraceDirectV1
+                } else {
+                    PipelineWay::OtlpTraceDirectV0
+                }
+            };
+            let mut context = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
+            context.set_extension(common_catalog::consts::TRACE_TABLE_NAME_SESSION_KEY, table);
+            context.set_extension(table::requests::TRACE_TABLE_PARTITIONS_HINT_KEY, "1");
+            let ctx = Arc::new(context);
+            // The bad span sits in the second 512-span chunk, after the first committed.
+            let mut mixed = request.clone();
+            let spans = &mut mixed.resource_spans[0].scope_spans[0].spans;
+            spans.resize(514, spans[0].clone());
+            for (index, span) in spans.iter_mut().enumerate() {
+                span.span_id = (index as u64).to_be_bytes().to_vec();
+            }
+            spans[512].end_time_unix_nano = u64::MAX;
+            let result = instance
+                .traces(
+                    instance.clone(),
+                    mixed,
+                    pipeline(),
+                    GreptimePipelineParams::default(),
+                    table.to_string(),
+                    ctx.clone(),
+                )
+                .await?;
+            assert_eq!((result.accepted_spans, result.rejected_spans), (513, 1));
+            assert!(
+                result
+                    .error_message
+                    .as_deref()
+                    .is_some_and(|s| s.contains("Timestamp overflow")),
+                "{result:?}"
+            );
+            assert_trace_v2_query(
+                instance,
+                &format!("SELECT COUNT(*) = 513 FROM {table}"),
+                ctx.clone(),
+            )
+            .await?;
+
+            let mut invalid = request.clone();
+            invalid.resource_spans[0].scope_spans[0].spans[0].start_time_unix_nano = u64::MAX;
+            let result = instance
+                .traces(
+                    instance.clone(),
+                    invalid,
+                    pipeline(),
+                    GreptimePipelineParams::default(),
+                    table.to_string(),
+                    ctx.clone(),
+                )
+                .await?;
+            assert_eq!((result.accepted_spans, result.rejected_spans), (0, 1));
+        }
+        Ok(())
+    }
+
     async fn test_trace_v2(instance: &Arc<Instance>) -> Result<(), Box<dyn std::error::Error>> {
         let mut context = QueryContext::with(DEFAULT_CATALOG_NAME, "public");
         context.set_extension(
@@ -4814,6 +4897,206 @@ WITH(
                 ..Default::default()
             }],
         }
+    }
+
+    fn nested_dimensions_gauge_request(
+        name: &str,
+        points: &[(&str, f64)],
+    ) -> ExportMetricsServiceRequest {
+        let kvlist = |entries: Vec<KeyValue>| KeyValue {
+            key: "Dimensions".into(),
+            value: Some(AnyValue {
+                value: Some(Val::KvlistValue(
+                    otel_arrow_rust::proto::opentelemetry::common::v1::KeyValueList {
+                        values: entries,
+                    },
+                )),
+            }),
+        };
+        metric_request(vec![Metric {
+            name: name.into(),
+            data: Some(metric::Data::Gauge(Gauge {
+                data_points: points
+                    .iter()
+                    .map(|&(instance_id, value)| NumberDataPoint {
+                        attributes: vec![
+                            keyvalue("Namespace", "AWS/EC2"),
+                            kvlist(vec![
+                                keyvalue("InstanceId", instance_id),
+                                keyvalue("InstanceType", "m5.large"),
+                            ]),
+                        ],
+                        // Same timestamp for every data point.
+                        time_unix_nano: 2_000_000,
+                        value: Some(Value::AsDouble(value)),
+                        ..Default::default()
+                    })
+                    .collect(),
+            })),
+            ..Default::default()
+        }])
+    }
+
+    async fn query_pretty(instance: &Arc<Instance>, sql: &str, ctx: Arc<QueryContext>) -> String {
+        let mut output = instance.do_query(sql, ctx).await;
+        let OutputData::Stream(stream) = output.remove(0).unwrap().data else {
+            panic!("expected stream: {sql}")
+        };
+        RecordBatches::try_collect(stream)
+            .await
+            .unwrap()
+            .pretty_print()
+            .unwrap()
+    }
+
+    /// Nested `Dimensions` attributes must survive the full OTLP metrics
+    /// ingestion path with the metric engine enabled, so two data points at the
+    /// same timestamp that differ only by a nested `InstanceId` stay distinct
+    /// series. With auto-DDL disabled, a nested label whose physical Tag column
+    /// is missing must be rejected instead of written.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_otlp_nested_attributes_metric_engine_integration() {
+        let standalone =
+            GreptimeDbStandaloneBuilder::new("test_otlp_nested_attributes_metric_engine")
+                .build()
+                .await;
+        let instance = standalone.fe_instance();
+        let db = "otlp_nested";
+        let mut ctx = QueryContext::with(DEFAULT_CATALOG_NAME, db);
+        ctx.set_protocol_ctx(ProtocolCtx::OtlpMetric(OtlpMetricCtx {
+            with_metric_engine: true,
+            ..Default::default()
+        }));
+        let ctx = Arc::new(ctx);
+        instance
+            .do_query(&format!("CREATE DATABASE IF NOT EXISTS {db}"), ctx.clone())
+            .await
+            .remove(0)
+            .unwrap();
+
+        let outcome = instance
+            .metrics(
+                nested_dimensions_gauge_request(
+                    "nested.cpu",
+                    &[("i-123456", 1.0), ("i-654321", 2.0)],
+                ),
+                ctx.clone(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (outcome.accepted_data_points, outcome.rejected_data_points),
+            (2, 0),
+            "{outcome:?}"
+        );
+
+        let rendered = query_pretty(
+            instance,
+            "SELECT \"Dimensions_InstanceId\", \"Dimensions_InstanceType\", \"Namespace\", greptime_value \
+             FROM nested_cpu ORDER BY \"Dimensions_InstanceId\"",
+            ctx.clone(),
+        )
+        .await;
+        assert_eq!(
+            rendered,
+            "\
++-----------------------+-------------------------+-----------+----------------+
+| Dimensions_InstanceId | Dimensions_InstanceType | Namespace | greptime_value |
++-----------------------+-------------------------+-----------+----------------+
+| i-123456              | m5.large                | AWS/EC2   | 1.0            |
+| i-654321              | m5.large                | AWS/EC2   | 2.0            |
++-----------------------+-------------------------+-----------+----------------+",
+            "{rendered}"
+        );
+        let rendered = query_pretty(
+            instance,
+            "SELECT COUNT(*) AS n FROM information_schema.columns \
+             WHERE table_schema = 'otlp_nested' AND table_name = 'greptime_physical_table' \
+             AND column_name = 'Dimensions_InstanceId'",
+            ctx.clone(),
+        )
+        .await;
+        assert!(rendered.contains("| 1 |"), "{rendered}");
+
+        // Reuses the physical table whose nested Tag column
+        // (`Dimensions_InstanceId`) was created above. With auto-DDL disabled
+        // (`auto_create_table=false`), creating a new logical metric table
+        // (`nested.fixed`) is rejected. Distinct from the case below, which
+        // tests a missing physical Tag column on an existing logical table.
+        let mut fixed = (*ctx).clone();
+        fixed.set_extension("auto_create_table", "false");
+        let outcome = instance
+            .metrics(
+                nested_dimensions_gauge_request("nested.fixed", &[("i-1", 3.0)]),
+                Arc::new(fixed.clone()),
+                None,
+            )
+            .await;
+        let message = match outcome {
+            Ok(outcome) => {
+                assert_eq!(outcome.accepted_data_points, 0, "{outcome:?}");
+                assert!(outcome.rejected_data_points >= 1, "{outcome:?}");
+                outcome.error_message.unwrap_or_default()
+            }
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            message.contains("missing table `nested_fixed`")
+                && message.contains("`auto_create_table` hint is disabled"),
+            "unexpected rejection message: {message}"
+        );
+        assert!(
+            !message.contains("missing physical column"),
+            "nested.fixed should fail on logical-table creation, not a missing physical Tag: {message}"
+        );
+        let rendered = query_pretty(
+            instance,
+            "SELECT COUNT(*) AS n FROM information_schema.tables \
+             WHERE table_schema = 'otlp_nested' AND table_name = 'nested_fixed'",
+            ctx.clone(),
+        )
+        .await;
+        assert!(rendered.contains("| 0 |"), "{rendered}");
+
+        // Auto-DDL disabled on an existing logical table whose physical table
+        // already has `Namespace` but lacks the flattened nested Tag column
+        // `Dimensions_InstanceId`. Without `Namespace` on both tables this
+        // would also fail on main (nested attributes were dropped).
+        for sql in [
+            "CREATE TABLE nested_physical (greptime_timestamp TIMESTAMP(3) TIME INDEX, greptime_value DOUBLE, \"Namespace\" STRING PRIMARY KEY) ENGINE=metric WITH ('physical_metric_table'='true')",
+            "CREATE TABLE nested_existing (greptime_timestamp TIMESTAMP(3) TIME INDEX, greptime_value DOUBLE, \"Namespace\" STRING PRIMARY KEY) ENGINE=metric WITH ('on_physical_table'='nested_physical','otlp_metric_compat'='prom')",
+        ] {
+            instance.do_query(sql, ctx.clone()).await.remove(0).unwrap();
+        }
+        let outcome = instance
+            .metrics(
+                nested_dimensions_gauge_request("nested.existing", &[("i-2", 4.0)]),
+                Arc::new(fixed),
+                None,
+            )
+            .await;
+        let message = match outcome {
+            Ok(outcome) => {
+                assert_eq!(outcome.accepted_data_points, 0, "{outcome:?}");
+                assert!(outcome.rejected_data_points >= 1, "{outcome:?}");
+                outcome.error_message.unwrap_or_default()
+            }
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            message.contains("missing physical column")
+                && message.contains("Dimensions_InstanceId")
+                && message.contains("auto-DDL is disabled"),
+            "unexpected rejection message: {message}"
+        );
+        let rendered = query_pretty(
+            instance,
+            "SELECT COUNT(*) AS n FROM nested_existing",
+            ctx.clone(),
+        )
+        .await;
+        assert!(rendered.contains("| 0 |"), "{rendered}");
     }
 
     fn keyvalue(key: &str, value: &str) -> KeyValue {

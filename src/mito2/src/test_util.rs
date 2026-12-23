@@ -446,7 +446,7 @@ impl object_store::layers::mock::Write for LostResponseWriter {
 }
 
 /// A write that fails with an error of its kind without touching the store.
-struct FailedWriter(ErrorKind);
+pub(crate) struct FailedWriter(pub(crate) ErrorKind);
 
 impl object_store::layers::mock::Write for FailedWriter {
     async fn write(&mut self, _: Buffer) -> MockResult<()> {
@@ -1689,6 +1689,34 @@ pub(crate) fn build_series_index_request() -> RegionRequest {
             Default::default(),
         )),
     })
+}
+
+/// Waits for the background series-index maintenance to accept a reconciliation request.
+pub(crate) async fn reconcile_series_indexes(engine: &MitoEngine, region_id: RegionId) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match engine
+            .handle_request(region_id, build_series_index_request())
+            .await
+        {
+            Ok(_) => return,
+            Err(error) => {
+                let inner = error.into_inner();
+                if matches!(
+                    inner.as_any().downcast_ref::<crate::error::Error>(),
+                    Some(crate::error::Error::RegionBusy { .. })
+                ) {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "series-index maintenance remained busy for region {region_id}"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    continue;
+                }
+                panic!("series-index reconciliation failed: {inner}");
+            }
+        }
+    }
 }
 
 /// Builds an encoded sparse metric put, including an explicitly nullable field.

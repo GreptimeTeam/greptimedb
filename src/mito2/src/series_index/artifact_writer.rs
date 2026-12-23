@@ -14,8 +14,11 @@
 
 //! Owned outputs shared by immutable columnar artifacts.
 
-use bytes::Bytes;
-use object_store::{ObjectStore, Writer};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use object_store::{Buffer, ObjectStore, Writer};
 use snafu::{IntoError, ResultExt};
 
 use crate::cache::file_cache::FileType;
@@ -53,9 +56,11 @@ pub(super) struct Outputs {
     pub(super) paths: Vec<String>,
     pub(super) committed: bool,
     pub(crate) upload: Option<NarthexUpload>,
+    pub(super) metrics: Option<Arc<PairWriteMetrics>>,
 }
 impl Outputs {
     pub(super) async fn open(&mut self, path: String) -> Result<()> {
+        let _timer = self.metrics.as_ref().map(|m| StageTimer::new(&m.open));
         require(self.active.is_none(), "artifact output already open")?;
         let path = if self.upload.is_some() {
             WriteCache::narthex_stage(&path)
@@ -84,17 +89,19 @@ impl Outputs {
         );
         Ok(())
     }
-    pub(super) async fn write(&mut self, bytes: Vec<u8>) -> Result<()> {
+    pub(super) async fn write(&mut self, bytes: Buffer) -> Result<()> {
+        let _timer = self.metrics.as_ref().map(|m| StageTimer::new(&m.write));
         self.active
             .as_mut()
             .and_then(|f| f.writer.as_mut())
             .ok_or_else(|| invalid("artifact output is not open"))?
-            .write(Bytes::from(bytes))
+            .write(bytes)
             .await
             .context(OpenDalSnafu)?;
         Ok(())
     }
     pub(super) async fn close(&mut self, kind: FileType) -> Result<()> {
+        let _timer = self.metrics.as_ref().map(|m| StageTimer::new(&m.close));
         let file = self
             .active
             .as_mut()
@@ -173,6 +180,7 @@ impl Drop for Outputs {
                 paths: std::mem::take(&mut self.paths),
                 committed: true,
                 upload: self.upload.take(),
+                metrics: None,
             };
             common_runtime::spawn_compact(async move {
                 if let Err(error) = owned.cleanup().await {
@@ -183,9 +191,188 @@ impl Drop for Outputs {
     }
 }
 
+/// Inclusive wall times for a single FE sample/index pair. Sample appends
+/// include nested series appends. Both writers include output I/O, so the
+/// stage durations must not be added together to obtain the total.
+#[derive(Default)]
+pub(crate) struct PairWriteMetrics {
+    samples: AtomicU64,
+    series: AtomicU64,
+    open: AtomicU64,
+    write: AtomicU64,
+    close: AtomicU64,
+}
+
+impl PairWriteMetrics {
+    pub(crate) fn samples(&self) -> StageTimer<'_> {
+        StageTimer::new(&self.samples)
+    }
+
+    pub(crate) fn series(&self) -> StageTimer<'_> {
+        StageTimer::new(&self.series)
+    }
+
+    pub(crate) fn observe(&self, total: Duration) {
+        use crate::metrics::NARTHEX_PAIR_STAGE_SECONDS;
+
+        for (stage, nanos) in [
+            ("samples", &self.samples),
+            ("series", &self.series),
+            ("open", &self.open),
+            ("write", &self.write),
+            ("close", &self.close),
+        ] {
+            let elapsed = Duration::from_nanos(nanos.load(Ordering::Relaxed));
+            NARTHEX_PAIR_STAGE_SECONDS
+                .with_label_values(&[stage])
+                .observe(elapsed.as_secs_f64());
+        }
+        NARTHEX_PAIR_STAGE_SECONDS
+            .with_label_values(&["total"])
+            .observe(total.as_secs_f64());
+    }
+}
+
+pub(crate) struct StageTimer<'a> {
+    nanos: &'a AtomicU64,
+    start: Instant,
+}
+
+impl<'a> StageTimer<'a> {
+    fn new(nanos: &'a AtomicU64) -> Self {
+        Self {
+            nanos,
+            start: Instant::now(),
+        }
+    }
+}
+
+impl Drop for StageTimer<'_> {
+    fn drop(&mut self) {
+        self.nanos
+            .fetch_add(self.start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+
     use super::*;
+
+    #[tokio::test]
+    async fn segmented_payload_crosses_chunk_boundary_in_order() {
+        let store = ObjectStore::new(object_store::services::Memory::default()).unwrap();
+        let mut outputs = Outputs {
+            store: store.clone(),
+            active: None,
+            paths: Vec::new(),
+            committed: false,
+            upload: None,
+            metrics: None,
+        };
+        let chunk = DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize;
+        outputs.open("series".to_string()).await.unwrap();
+        outputs.write(vec![1].into()).await.unwrap();
+        let columns = vec![
+            Bytes::from(vec![2; chunk - 2]),
+            Bytes::from_static(&[3, 4]),
+            Bytes::from_static(&[5, 6]),
+        ];
+        outputs.write(Buffer::from(columns)).await.unwrap();
+        outputs.write(vec![7].into()).await.unwrap();
+        outputs.close(FileType::Series(0)).await.unwrap();
+        outputs.commit().await;
+
+        let bytes = store.read("series").await.unwrap().to_vec();
+        assert_eq!(bytes[0], 1);
+        assert!(bytes[1..chunk - 1].iter().all(|&b| b == 2));
+        assert_eq!(&bytes[chunk - 1..], &[3, 4, 5, 6, 7]);
+    }
+
+    #[tokio::test]
+    async fn pair_times_follow_the_writer_across_tasks() {
+        let first = Arc::new(PairWriteMetrics::default());
+        let other = PairWriteMetrics::default();
+        let mut outputs = Outputs {
+            store: ObjectStore::new(object_store::services::Memory::default()).unwrap(),
+            active: None,
+            paths: Vec::new(),
+            committed: false,
+            upload: None,
+            metrics: Some(first.clone()),
+        };
+        let _other_timer = other.samples();
+        tokio::spawn(async move {
+            outputs.open("series".into()).await.unwrap();
+            outputs.write(vec![1].into()).await.unwrap();
+            outputs.close(FileType::Series(0)).await.unwrap();
+            outputs.commit().await;
+        })
+        .await
+        .unwrap();
+        assert!(first.open.load(Ordering::Relaxed) > 0);
+        assert!(first.write.load(Ordering::Relaxed) > 0);
+        assert!(first.close.load(Ordering::Relaxed) > 0);
+        assert_eq!(first.samples.load(Ordering::Relaxed), 0);
+        assert_eq!(other.write.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn samples_include_nested_series_time() {
+        let pair = PairWriteMetrics::default();
+        {
+            let _samples = pair.samples();
+            let _series = pair.series();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let series = pair.series.load(Ordering::Relaxed);
+        assert!(series > 0);
+        assert!(pair.samples.load(Ordering::Relaxed) >= series);
+    }
+
+    #[tokio::test]
+    async fn failed_output_is_charged_before_propagating_the_error() {
+        use crate::test_util::FailedWriter;
+        use object_store::layers::mock::MockLayerBuilder;
+
+        let layer = MockLayerBuilder::default()
+            .writer_factory(Arc::new(|_, _, _| {
+                Box::new(FailedWriter(object_store::ErrorKind::Unexpected))
+            }))
+            .build()
+            .unwrap();
+        let store = ObjectStore::new(object_store::services::Memory::default())
+            .unwrap()
+            .layer(layer);
+        for fail_write in [true, false] {
+            let metrics = Arc::new(PairWriteMetrics::default());
+            let mut outputs = Outputs {
+                store: store.clone(),
+                active: None,
+                paths: Vec::new(),
+                committed: false,
+                upload: None,
+                metrics: Some(metrics.clone()),
+            };
+            outputs.open(format!("series-{fail_write}")).await.unwrap();
+            let result = if fail_write {
+                outputs
+                    .write(vec![0; DEFAULT_WRITE_BUFFER_SIZE.as_bytes() as usize + 1].into())
+                    .await
+            } else {
+                outputs.close(FileType::Series(0)).await
+            };
+            assert!(result.is_err());
+            let counter = if fail_write {
+                &metrics.write
+            } else {
+                &metrics.close
+            };
+            assert!(counter.load(Ordering::Relaxed) > 0);
+            outputs.cleanup().await.unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn test_abort_removes_narthex_directory() {
@@ -204,9 +391,10 @@ mod tests {
             paths: Vec::new(),
             committed: false,
             upload: None,
+            metrics: None,
         };
         outputs.open(format!("{dir}part-0.series")).await.unwrap();
-        outputs.write(vec![1, 2, 3]).await.unwrap();
+        outputs.write(vec![1, 2, 3].into()).await.unwrap();
         outputs.close(FileType::Series(0)).await.unwrap();
         assert!(root.path().join(&dir).is_dir());
         outputs.cleanup().await.unwrap();

@@ -64,9 +64,9 @@ use crate::manifest::action::{PendingTail, RegionEdit, TruncateKind};
 use crate::memtable::MemtableId;
 use crate::memtable::bulk::part::BulkPart;
 use crate::metrics::COMPACTION_ELAPSED_TOTAL;
-use crate::region::MitoRegionRef;
 use crate::region::catchup::TakeoverPrepared;
 use crate::region::options::RegionOptions;
+use crate::region::{LeaderState, MitoRegionRef};
 use crate::sst::file::{FileMeta, FileMetaRef};
 use crate::sst::index::{IndexBuildType, ResultMpscSender};
 use crate::wal::EntryId;
@@ -1180,6 +1180,7 @@ impl WorkerRequest {
             region_mapping,
             new_partition_exprs,
             validate_only,
+            use_remap_staging_blob,
         }: store_api::region_engine::RemapManifestsRequest,
     ) -> Result<(WorkerRequest, Receiver<Result<HashMap<RegionId, String>>>)> {
         let (sender, receiver) = oneshot::channel();
@@ -1201,6 +1202,7 @@ impl WorkerRequest {
             region_mapping,
             new_partition_exprs,
             validate_only,
+            use_remap_staging_blob,
             sender,
         };
 
@@ -1302,7 +1304,7 @@ pub(crate) enum BackgroundNotify {
     RegionEdit(RegionEditResult),
     /// Enter staging result.
     EnterStaging(EnterStagingResult),
-    /// The region left [RegionLeaderState::EndingStaging](crate::region::RegionLeaderState::EndingStaging),
+    /// The region left [LeaderState::ENDING_STAGING](crate::region::LeaderState::ENDING_STAGING),
     /// so writes stalled meanwhile can be handled. The sender is notified once they are.
     StagingEnded(oneshot::Sender<()>),
     /// Copy region result.
@@ -1424,6 +1426,8 @@ pub(crate) struct FlushFinished {
     pub(crate) _timer: HistogramTimer,
     /// Region edit to apply.
     pub(crate) edit: RegionEdit,
+    /// Rows the published series indexes claim, applied after the edit is visible.
+    pub(crate) deltas: Vec<Arc<crate::series_index::cache::WrittenSeriesDelta>>,
     /// Memtables to remove.
     pub(crate) memtables_to_remove: SmallVec<[MemtableId; 2]>,
 }
@@ -1652,6 +1656,7 @@ pub(crate) enum RegionEditKind {
 /// Request to edit a region directly.
 #[derive(Debug)]
 pub(crate) struct RegionEditRequest {
+    pub(crate) stage_started: Instant,
     pub(crate) region_id: RegionId,
     pub(crate) kind: RegionEditKind,
     pub(crate) edit: RegionEdit,
@@ -1675,6 +1680,7 @@ impl RegionEditRequest {
             region_id,
             edit,
             preload_sst_cache,
+            stage_started: Instant::now(),
             kind: RegionEditKind::Import { external: true },
             waiters: Waiters::one(waiter),
             staging_partition_expr: None,
@@ -1698,6 +1704,8 @@ pub(crate) enum RegionEditOutcome {
 /// Notifies the region of the result of editing its manifest.
 #[derive(Debug)]
 pub(crate) struct RegionEditResult {
+    /// End of the direct edit task, before notifying the worker.
+    pub(crate) published_at: Option<Instant>,
     /// Region id.
     pub(crate) region_id: RegionId,
     /// Prevents a delayed completion from mutating a reopened region with the same id.
@@ -1708,12 +1716,11 @@ pub(crate) struct RegionEditResult {
     pub(crate) edit: RegionEdit,
     /// Result from the manifest manager.
     pub(crate) result: std::result::Result<RegionEditOutcome, Arc<Error>>,
-    /// Whether to preload Narthex SST files after applying the edit.
+    /// Whether to preload files added by the edit into the write cache after applying it.
     pub(crate) preload_sst_cache: bool,
-    /// Whether region state need to be set to Writable after handling this request.
-    pub(crate) update_region_state: bool,
-    /// The region is in staging mode before handling this request.
-    pub(crate) is_staging: bool,
+    /// State acquired by the worker. Series-index publication runs without
+    /// acquiring an edit and must not finish another operation or drain its writes.
+    pub(crate) editing: Option<LeaderState>,
 }
 
 #[derive(Debug)]
@@ -1783,6 +1790,7 @@ pub(crate) struct RemapManifestsRequest {
     pub(crate) new_partition_exprs: HashMap<RegionId, PartitionExpr>,
     /// Only verify the ownership rule of [`Self::region_id`] instead of remapping.
     pub(crate) validate_only: bool,
+    pub(crate) use_remap_staging_blob: bool,
     /// Sender for the result of the remap operation.
     ///
     /// The result is a map from region IDs to their corresponding staging manifest paths.

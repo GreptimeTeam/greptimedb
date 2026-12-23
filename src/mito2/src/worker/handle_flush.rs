@@ -303,6 +303,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
                 engine_config,
                 self.cache_manager.clone(),
                 self.flush_semaphore.clone(),
+                self.series_index_cache.clone(),
+                Some(self.schema_metadata_manager.clone()),
             )
             .with_index_provider(self.plugins.get()),
             durability_barrier: self
@@ -395,7 +397,7 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             return;
         }
 
-        // `update_topic_latest_entry_id` updates `topic_latest_entry_id` when memtables are empty.
+        // `update_topic_latest_entry_id` also updates `topic_latest_entry_id` when memtables are empty.
         // But the flush is skipped if memtables are empty. Thus should update the `topic_latest_entry_id`
         // when handling flush request instead of in `schedule_flush` or `flush_finished`.
         self.update_topic_latest_entry_id(&region);
@@ -474,8 +476,8 @@ impl<S: LogStore> RegionWorkerLoop<S> {
             self.update_topic_latest_entry_id(region);
             // A staging region, whose rows must stay in the WAL until staging ends, or a region
             // that awaits its Leader lease, which it needs to commit a flush, pins its topic's
-            // prune point while it has rows: the update above only keeps the id fresh while the
-            // memtable is empty.
+            // prune point while it has rows in the WAL: the update above only keeps the id fresh
+            // while a replay of the region needs no WAL entry.
             if region.defers_background_flush() {
                 continue;
             }
@@ -530,6 +532,12 @@ impl<S: LogStore> RegionWorkerLoop<S> {
 
         self.apply_published_edit(&region, request.edit.clone(), &request.memtables_to_remove)
             .await;
+        if let Some(cache) = &self.series_index_cache {
+            // Only now may the rows admit a skip: the edit above made the index visible.
+            for delta in &request.deltas {
+                cache.commit_written(delta);
+            }
+        }
 
         // The flush has committed its manifest. Count its data files, before
         // WAL cleanup (which can fail after the commit).
@@ -654,13 +662,20 @@ impl<S: LogStore> RegionWorkerLoop<S> {
         self.listener.on_flush_success(region_id);
     }
 
-    /// Updates the latest entry id since flush of the region.
+    /// Updates the latest entry id since flush of the region, unless a replay needs its WAL entries.
     /// **This is only used for remote WAL pruning.**
     pub(crate) fn update_topic_latest_entry_id(&mut self, region: &MitoRegionRef) {
-        // The WAL's latest entry may be a write in flight.
+        let can_advance = || {
+            // Rows written without the WAL don't advance the last entry id, so they hold back no
+            // entry. The flushed entry id can exceed it after a follower installed a newer manifest.
+            let current = region.version_control.current();
+            current.version.memtables.is_empty()
+                || current.last_entry_id <= current.version.flushed_entry_id
+        };
+        // The WAL's latest entry may be a write in flight, which the last entry id doesn't cover.
         if region.provider.is_remote_wal()
             && region.region_stats.inflight_write_bytes() == 0
-            && region.version().memtables.is_empty()
+            && can_advance()
         {
             let latest_offset = self
                 .wal

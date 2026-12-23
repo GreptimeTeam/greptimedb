@@ -160,12 +160,6 @@ pub trait PlannedIndex: Send + Sync + Debug {
         false
     }
 
-    /// Whether the creator can rebuild from sparse keys weighted by sample count.
-    /// Time-windowed sketches need individual timestamps and must leave this disabled.
-    fn supports_series_updates(&self) -> bool {
-        false
-    }
-
     /// Optional hard ceiling; built-in creators use their existing spill budgets.
     fn memory_limit(&self) -> Option<usize> {
         None
@@ -188,17 +182,6 @@ pub trait IndexCreator: Send {
     /// Borrows array data; cloning shared array handles is allowed.
     async fn update_flat(&mut self, batch: &RecordBatch) -> Result<(), BoxedError>;
 
-    /// Observe a retained sparse key with its original multiplicity. A key can
-    /// occur in several inputs. Only plans supporting series updates receive these.
-    fn update_series(&mut self, _key: &[u8], _count: u64) -> Result<(), BoxedError> {
-        Err(BoxedError::new(
-            crate::error::UnsupportedOperationSnafu {
-                err_msg: "index creator cannot consume series rows",
-            }
-            .build(),
-        ))
-    }
-
     /// Writes completed entries. Publication waits for the engine to close Puffin.
     /// The creator is dropped afterward, including on error, without calling its
     /// `abort` method; implementations must finalize their own temporary resources.
@@ -215,6 +198,11 @@ pub trait IndexCreator: Send {
 
     /// Targets needed when preparing the shared dense primary-key decoder.
     fn indexed_targets(&self) -> Vec<IndexTarget> {
+        Vec::new()
+    }
+
+    /// Targets this creator dropped for the file; the output holds no index for them.
+    fn skipped_targets(&self) -> Vec<IndexTarget> {
         Vec::new()
     }
 

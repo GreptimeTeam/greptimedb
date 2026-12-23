@@ -73,8 +73,12 @@ mod projection_test;
 #[cfg(test)]
 mod prune_test;
 pub mod region_hook;
+#[cfg(all(test, feature = "enterprise"))]
+mod remote_cache_test;
 #[cfg(test)]
 mod row_selector_test;
+#[cfg(test)]
+mod scan_bounds_test;
 #[cfg(test)]
 mod scan_corrupt;
 #[cfg(test)]
@@ -137,6 +141,7 @@ use region_hook::RegionHookRef;
 use snafu::{OptionExt, ResultExt, ensure};
 use store_api::ManifestVersion;
 use store_api::codec::PrimaryKeyEncoding;
+use store_api::compaction_progress::{self as compaction_progress, CompactionProgressEntry};
 use store_api::compaction_task::{self, CompactionTaskEntry};
 use store_api::logstore::provider::{KafkaProvider, Provider};
 use store_api::logstore::{EntryId, LogStore, ObjectStoreWalIoPermit};
@@ -146,9 +151,10 @@ use store_api::metric_engine_consts::{
 };
 use store_api::region_engine::{
     BatchPutResponse, BatchResponses, MitoCopyRegionFromRequest, MitoCopyRegionFromResponse,
-    RegionEngine, RegionManifestInfo, RegionRole, RegionScannerRef, RegionStatistic,
-    RemapManifestsRequest, RemapManifestsResponse, SetRegionRoleStateResponse,
-    SettableRegionRoleState, SyncRegionFromRequest, SyncRegionFromResponse,
+    RegionEngine, RegionManifestInfo, RegionRole, RegionScanBoundsOutcome, RegionScanBoundsRequest,
+    RegionScannerRef, RegionStatistic, RemapManifestsRequest, RemapManifestsResponse,
+    SetRegionRoleStateResponse, SettableRegionRoleState, SyncRegionFromRequest,
+    SyncRegionFromResponse,
 };
 use store_api::region_info::RegionInfoEntry;
 use store_api::region_request::{
@@ -185,12 +191,14 @@ use crate::read::stream::ScanBatchStream;
 use crate::region::catchup::{TakeoverPrepared, takeover_source};
 use crate::region::opener::{PartitionExprFetcherRef, sanitize_open_request_options};
 use crate::region::options::{RegionOptions, parse_wal_options};
-use crate::region::{MitoRegion, MitoRegionRef, RegionMetadataLoader, RegionRoleState};
+use crate::region::{MitoRegion, MitoRegionRef, RegionMetadataLoader, RegionState};
 use crate::request::{RegionEditKind, RegionEditRequest, WorkerRequest};
 use crate::sst::FormatType;
-use crate::sst::file::{FileMeta, RegionFileId, RegionIndexId};
+use crate::sst::file::{FileFormat, FileMeta, RegionFileId, RegionIndexId};
 use crate::sst::file_ref::FileReferenceManagerRef;
+use crate::sst::index::handler::IndexKindProviderRef;
 use crate::sst::index::intermediate::IntermediateManager;
+use crate::sst::index::kind::{ExtensionIndexKind, IndexKind};
 use crate::sst::index::puffin_manager::PuffinManagerFactory;
 use crate::sst::index::sketch_reader::SketchReadHandlerRef;
 use crate::sst::location::region_dir_from_table_dir;
@@ -262,6 +270,7 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
         // so the engine (and thus the GC worker) can fire `on_region_gc`.
         let region_hook = self.plugins.get::<RegionHookRef>();
         let sketch_read_handler = self.plugins.get::<SketchReadHandlerRef>();
+        let index_provider = self.plugins.get::<IndexKindProviderRef>();
         let workers = WorkerGroup::start(
             self.data_home,
             config.clone(),
@@ -299,6 +308,7 @@ impl<'a, S: LogStore> MitoEngineBuilder<'a, S> {
             scan_memory_tracker,
             region_hook,
             sketch_read_handler,
+            index_provider,
             heartbeat_request: Arc::new(Notify::new()),
             #[cfg(feature = "enterprise")]
             extension_range_provider_factory: None,
@@ -336,7 +346,6 @@ impl MitoEngine {
             );
         Ok(MitoIndexSnapshot::new(
             version.metadata.clone(),
-            version.options.sst_format.unwrap_or_default(),
             version.ssts.clone(),
             manager,
         ))
@@ -369,6 +378,16 @@ impl MitoEngine {
 
     pub fn mito_config(&self) -> &MitoConfig {
         &self.inner.config
+    }
+
+    /// Returns whether the configured writer provides this extension index.
+    pub fn supports_extension_index(&self, kind: ExtensionIndexKind) -> bool {
+        self.inner.index_provider.as_ref().is_some_and(|provider| {
+            provider
+                .handlers()
+                .iter()
+                .any(|handler| handler.kinds().contains(&IndexKind::Extension(kind)))
+        })
     }
 
     pub fn cache_manager(&self) -> CacheManagerRef {
@@ -740,6 +759,123 @@ impl MitoEngine {
             .await
     }
 
+    /// Publishes region-local Narthex samples and, unless a published index already covers
+    /// them, the series index that describes them.
+    ///
+    /// A missing index is accepted only while the current version holds a series index whose
+    /// time range overlaps the samples; the worker rejects the edit otherwise. Pass the
+    /// partition expression version the rows were routed with.
+    pub async fn ingest_narthex_samples(
+        &self,
+        region_id: RegionId,
+        samples: FileMeta,
+        series_index: Option<FileMeta>,
+        partition_expr_version: u64,
+    ) -> Result<()> {
+        let Some(index) = series_index else {
+            let invalid = |reason: String| InvalidRequestSnafu { region_id, reason };
+            ensure!(
+                samples.region_id == region_id,
+                invalid(format!(
+                    "File {} belongs to region {}",
+                    samples.file_id, samples.region_id
+                ))
+            );
+            ensure!(
+                matches!(samples.format, FileFormat::NarthexSamples(_)),
+                invalid(format!(
+                    "File {} is not a Narthex samples file",
+                    samples.file_id
+                ))
+            );
+            ensure!(
+                samples.time_range.0 <= samples.time_range.1,
+                invalid(format!(
+                    "File {} has reversed time range {:?}",
+                    samples.file_id, samples.time_range
+                ))
+            );
+            let edit = RegionEdit {
+                files_to_add: vec![samples.into()],
+                ..Default::default()
+            };
+            return self
+                .ingest_edit(region_id, edit, partition_expr_version)
+                .await;
+        };
+        // A pair carries the same pairing rules as a group: the index must be an index, its range
+        // must contain the samples, and no file id may repeat.
+        self.ingest_narthex_group(region_id, vec![samples], index, partition_expr_version)
+            .await
+    }
+
+    /// Atomically ingests sample files under a single series index.
+    /// The index time range must contain every sample range and may be wider.
+    /// The caller supplies exact index coverage and retries with the same file IDs.
+    /// As with paired ingestion, the worker skips visible samples by ID. If all
+    /// samples are visible or the list is empty, the index is left unchanged.
+    /// A stale partition expression version has the same error and retry hint as [Self::ingest_ssts].
+    pub async fn ingest_narthex_group(
+        &self,
+        region_id: RegionId,
+        samples: Vec<FileMeta>,
+        index: FileMeta,
+        partition_expr_version: u64,
+    ) -> Result<()> {
+        let invalid = |reason: String| InvalidRequestSnafu { region_id, reason };
+        ensure!(
+            matches!(index.format, FileFormat::NarthexSeriesIndex(_)),
+            invalid(format!(
+                "File {} is not a Narthex series index",
+                index.file_id
+            ))
+        );
+
+        let mut ids = HashSet::with_capacity(samples.len() + 1);
+        for file in std::iter::once(&index).chain(&samples) {
+            let id = file.file_id;
+            ensure!(
+                file.region_id == region_id,
+                invalid(format!("File {id} belongs to region {}", file.region_id))
+            );
+            ensure!(
+                ids.insert(id),
+                invalid(format!("Duplicate file ID {id} in Narthex group"))
+            );
+            ensure!(
+                file.time_range.0 <= file.time_range.1,
+                invalid(format!(
+                    "File {id} has reversed time range {:?}",
+                    file.time_range
+                ))
+            );
+        }
+        for sample in &samples {
+            ensure!(
+                matches!(sample.format, FileFormat::NarthexSamples(_)),
+                invalid(format!(
+                    "File {} is not a Narthex sample file",
+                    sample.file_id
+                ))
+            );
+            ensure!(
+                index.time_range.0 <= sample.time_range.0
+                    && sample.time_range.1 <= index.time_range.1,
+                invalid(format!(
+                    "Sample file {} range {:?} falls outside index {} range {:?}",
+                    sample.file_id, sample.time_range, index.file_id, index.time_range
+                ))
+            );
+        }
+        let edit = RegionEdit {
+            files_to_add: samples.into_iter().map(Into::into).collect(),
+            series_indexes_to_add: vec![index.into()],
+            ..Default::default()
+        };
+        self.ingest_edit(region_id, edit, partition_expr_version)
+            .await
+    }
+
     async fn ingest_edit(
         &self,
         region_id: RegionId,
@@ -1092,6 +1228,80 @@ impl MitoEngine {
         Ok(entries)
     }
 
+    /// Lazily emits bounded batches of layout progress.
+    ///
+    /// The scan starts at execution time and walks the live regions through weak
+    /// references, so a slow or cancelled query never pins a closed instance.
+    /// Nodes and regions are pruned before their files are grouped into windows,
+    /// and a batch is yielded as soon as it is full.
+    pub fn scan_compaction_progress(
+        &self,
+        filters: &[Expr],
+        batch_size: usize,
+    ) -> futures::stream::BoxStream<'static, Result<Vec<CompactionProgressEntry>>> {
+        let engine = self.clone();
+        let filters = MetadataFilter::new(filters);
+        Box::pin(async_stream::stream! {
+            let node_id = engine.inner.workers.file_ref_manager().node_id();
+            if !filters.matches(|column| match column {
+                compaction_progress::NODE_ID => Some(ScalarValue::UInt64(node_id)),
+                _ => None,
+            }) {
+                return;
+            }
+            let batch_size = batch_size.max(1);
+            let mut batch = Vec::with_capacity(batch_size);
+            let schema_metadata_manager = engine.inner.workers.schema_metadata_manager().clone();
+            for region in engine.inner.workers.region_weak_refs() {
+                let Some(region) = region.upgrade() else {
+                    continue;
+                };
+                // A replaced instance can outlive its registration, but only the
+                // registered one reports the current layout.
+                match engine.inner.workers.get_region(region.region_id) {
+                    Some(current) if Arc::ptr_eq(&current, &region) => {}
+                    _ => continue,
+                }
+                if !filters.matches(|column| match column {
+                    compaction_progress::REGION_ID => {
+                        Some(ScalarValue::UInt64(Some(region.region_id.as_u64())))
+                    }
+                    compaction_progress::TABLE_ID => {
+                        Some(ScalarValue::UInt32(Some(region.region_id.table_id())))
+                    }
+                    _ => None,
+                }) {
+                    continue;
+                }
+                let entries = match region
+                    .compaction_progress_entries(node_id, &schema_metadata_manager)
+                    .await
+                {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        yield Err(error);
+                        return;
+                    }
+                };
+                for entry in entries {
+                    if !entry.matches(&filters) {
+                        continue;
+                    }
+                    batch.push(entry);
+                    if batch.len() == batch_size {
+                        yield Ok(std::mem::replace(
+                            &mut batch,
+                            Vec::with_capacity(batch_size),
+                        ));
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                yield Ok(batch);
+            }
+        })
+    }
+
     /// Lists region info entries of all regions in the engine.
     pub async fn all_region_infos(&self) -> Vec<RegionInfoEntry> {
         let node_id = self.inner.workers.file_ref_manager().node_id();
@@ -1187,6 +1397,7 @@ struct EngineInner {
     /// to fire [`RegionHook::on_region_gc`].
     region_hook: Option<RegionHookRef>,
     sketch_read_handler: Option<SketchReadHandlerRef>,
+    index_provider: Option<IndexKindProviderRef>,
     /// Asks the heartbeat task of the node to send a heartbeat now, see
     /// [MitoEngine::heartbeat_request].
     heartbeat_request: Arc<Notify>,
@@ -1783,6 +1994,32 @@ impl EngineInner {
         Ok(scan_region)
     }
 
+    async fn scan_bounds(
+        &self,
+        region_id: RegionId,
+        request: &RegionScanBoundsRequest,
+    ) -> RegionScanBoundsOutcome {
+        let Some(region) = self.workers.get_region(region_id) else {
+            return RegionScanBoundsOutcome::default();
+        };
+        #[cfg(feature = "enterprise")]
+        let has_extension_range_provider = self.extension_range_provider_factory.is_some();
+        #[cfg(not(feature = "enterprise"))]
+        let has_extension_range_provider = false;
+        let version_data = region.version_control.current();
+        if version_data.is_dropped {
+            return RegionScanBoundsOutcome::default();
+        }
+        let cache_strategy = CacheStrategy::EnableAll(self.workers.cache_manager());
+        crate::read::scan_region::bounds::scan_version_bounds(
+            &version_data.version,
+            &cache_strategy,
+            has_extension_range_provider,
+            request,
+        )
+        .await
+    }
+
     #[cfg(feature = "enterprise")]
     fn maybe_fill_extension_range_provider(
         &self,
@@ -1823,9 +2060,9 @@ impl EngineInner {
     fn notify_if_can_no_longer_replay(
         &self,
         region: &MitoRegionRef,
-        previous: Option<RegionRoleState>,
+        previous: Option<RegionState>,
     ) {
-        if previous.is_some_and(RegionRoleState::can_replay_tails) {
+        if previous.is_some_and(RegionState::can_replay_tails) {
             self.workers.notify_cannot_replay(region);
         }
     }
@@ -1853,7 +2090,7 @@ impl EngineInner {
     /// an edit of the region. Only a change that replaced a state that cannot replay tails (a
     /// staging, downgrading or follower region) sends it, so the Leader lease a writable leader
     /// receives with every heartbeat, which changes no state, sends none.
-    fn notify_if_became_writable(&self, region: &MitoRegionRef, replaced: Option<RegionRoleState>) {
+    fn notify_if_became_writable(&self, region: &MitoRegionRef, replaced: Option<RegionState>) {
         if replaced.is_some_and(|state| !state.can_replay_tails()) && region.can_replay_tails() {
             self.workers.notify_writable(region);
         }
@@ -2154,6 +2391,14 @@ impl RegionEngine for MitoEngine {
             .map_err(BoxedError::new)
     }
 
+    async fn scan_bounds(
+        &self,
+        region_id: RegionId,
+        request: &RegionScanBoundsRequest,
+    ) -> Result<RegionScanBoundsOutcome, BoxedError> {
+        Ok(self.inner.scan_bounds(region_id, request).await)
+    }
+
     fn query_memory_tracker(&self) -> Option<QueryMemoryTracker> {
         (self.inner.config.scan_memory_mode == ScanMemoryMode::Extended)
             .then(|| self.inner.scan_memory_tracker.clone())
@@ -2439,6 +2684,7 @@ impl MitoEngine {
                 scan_memory_tracker,
                 region_hook: None,
                 sketch_read_handler: None,
+                index_provider: None,
                 heartbeat_request: Arc::new(Notify::new()),
                 #[cfg(feature = "enterprise")]
                 extension_range_provider_factory: None,

@@ -36,6 +36,7 @@ use store_api::storage::FileId;
 use crate::cache::manifest_cache::ManifestCache;
 use crate::error::{Error, Result};
 use crate::manifest::action::{RegionEdit, RegionMetaAction, RegionMetaActionList};
+use crate::manifest::manager::ManifestTarget;
 use crate::manifest::manager::{RegionManifestManager, RegionManifestOptions};
 use crate::manifest::storage::{
     LAST_CHECKPOINT_FILE, ManifestObjectStore, checkpoint_file, delta_file, gen_path,
@@ -96,7 +97,7 @@ async fn open_manager(options: RegionManifestOptions) -> RegionManifestManager {
 
 async fn commit(manager: &mut RegionManifestManager) -> Result<ManifestVersion> {
     manager
-        .update_with_verification(nop_action(), false, true, || false)
+        .update_with_verification(nop_action(), ManifestTarget::Committed, true, || false)
         .await
 }
 
@@ -178,7 +179,9 @@ async fn test_ordinary_commit_writes_once_without_listing(#[case] conditional: b
     writes.store(0, Ordering::Relaxed);
 
     manager
-        .update_with_verification(nop_action(), false, true, || !conditional)
+        .update_with_verification(nop_action(), ManifestTarget::Committed, true, || {
+            !conditional
+        })
         .await
         .unwrap();
 
@@ -209,7 +212,7 @@ async fn test_list_error_during_verification_conflicts(
     let mut manager = create_manager(options(&store, CompressionType::Gzip, 1, true)).await;
 
     let error = manager
-        .update_with_verification(nop_action(), false, true, || true)
+        .update_with_verification(nop_action(), ManifestTarget::Committed, true, || true)
         .await
         .unwrap_err();
 
@@ -239,17 +242,17 @@ async fn test_compression_settings_share_one_name() {
     let mut compressed = conditional_store(&store, CompressionType::Gzip);
     let data = vec![b'a'; 1024];
 
-    stored.save(1, &data).await.unwrap();
+    stored.save(1, data.as_slice()).await.unwrap();
     let stored_object = store.read(&delta_key(1)).await.unwrap().to_vec();
     assert!(stored_object.len() > data.len());
 
     // A retry by a writer with the other setting succeeds and leaves the object alone.
-    compressed.save(1, &data).await.unwrap();
+    compressed.save(1, data.as_slice()).await.unwrap();
     let retried_object = store.read(&delta_key(1)).await.unwrap().to_vec();
     assert_eq!(stored_object, retried_object);
     assert_eq!(stored_object.len() as u64, compressed.total_manifest_size());
 
-    compressed.save(2, &data).await.unwrap();
+    compressed.save(2, data.as_slice()).await.unwrap();
     assert!(store.read(&delta_key(2)).await.unwrap().len() < data.len());
     assert_eq!(
         vec![(1, data.clone()), (2, data)],
@@ -280,7 +283,7 @@ async fn test_existing_delta_conflicts(#[case] undecodable: bool, #[case] unread
     };
 
     let error = conditional_store(&writer_store, CompressionType::Gzip)
-        .save(1, b"mine")
+        .save(1, b"mine".as_slice())
         .await
         .unwrap_err();
 
@@ -318,7 +321,7 @@ async fn test_stale_checkpoint_pointer_does_not_hide_newer_edits() {
         manager.wait_for_pending_checkpoint().await;
     }
     manager
-        .update_with_verification(nop_action(), false, false, || false)
+        .update_with_verification(nop_action(), ManifestTarget::Committed, false, || false)
         .await
         .unwrap();
     store.write(&pointer, stale_pointer).await.unwrap();
@@ -367,7 +370,12 @@ async fn test_recovery_with_a_legacy_gap(
     let mut manager = create_manager(legacy.clone()).await;
     for allow_checkpoint in [checkpoint, false, false, false] {
         manager
-            .update_with_verification(nop_action(), false, allow_checkpoint, || false)
+            .update_with_verification(
+                nop_action(),
+                ManifestTarget::Committed,
+                allow_checkpoint,
+                || false,
+            )
             .await
             .unwrap();
         manager.wait_for_pending_checkpoint().await;
@@ -622,6 +630,41 @@ async fn test_staged_edit_shares_decoded_file_metadata() {
         &index,
         &applied.series_indexes_to_add[0]
     ));
+}
+
+#[tokio::test]
+async fn test_uncompressed_staged_retry_preserves_delta_bytes() {
+    let (_dir, store) = temp_store();
+    let faults = DeltaFaults::default();
+    let store = store.layer(faults.layer());
+    let mut manager =
+        create_manager(options(&store, CompressionType::Uncompressed, 0, false)).await;
+    let imported = FileId::random();
+    let actions = import(imported);
+    let expected = actions.encode().unwrap();
+    manager.update(actions, true).await.unwrap();
+
+    faults.lose_next_response();
+    let error = manager.commit_staged(|| false).await.unwrap_err();
+    assert!(error.may_have_persisted_manifest_update());
+    let landed = store.read(&delta_file(1)).await.unwrap().to_vec();
+    assert_eq!(expected, landed);
+
+    // A refused retry cannot rule out the earlier write. The staged content stays sealed.
+    faults.reject_next_write();
+    let error = manager.commit_staged(|| false).await.unwrap_err();
+    assert!(!error.may_have_persisted_manifest_update());
+    assert!(matches!(
+        manager.update(import(FileId::random()), true).await,
+        Err(Error::EndStagingPending { .. })
+    ));
+
+    let (version, _) = manager.commit_staged(|| false).await.unwrap();
+    assert_eq!(
+        landed,
+        store.read(&delta_file(version)).await.unwrap().to_vec()
+    );
+    assert!(manager.manifest().files.contains_key(&imported));
 }
 
 #[tokio::test]
