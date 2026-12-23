@@ -30,7 +30,7 @@ use common_telemetry::warn;
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, TimeUnit as ArrowTimeUnit};
 use datafusion::common::{DFSchema, DFSchemaRef, TableReference};
 use datafusion::error::DataFusionError;
-use datafusion::logical_expr::{Extension, LogicalPlan, Union, UserDefinedLogicalNodeCore};
+use datafusion::logical_expr::{Extension, LogicalPlan, Union};
 use datatypes::data_type::DataType as _;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::{FrameLabelMode, SeriesFrameDeclaration};
