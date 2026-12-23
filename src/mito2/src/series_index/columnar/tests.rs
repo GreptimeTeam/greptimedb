@@ -1805,6 +1805,19 @@ async fn paused_stream_does_not_stall_other_readers() {
     )
     .await
     .unwrap();
+    // Without a permit, only the block in use is read.
+    let budget = &super::reader::READ_AHEAD_PERMITS;
+    let permits = budget
+        .acquire_many(budget.available_permits() as u32)
+        .await
+        .unwrap();
+    let mut limited = reader.read(request(&[TSID_COLUMN])).unwrap();
+    assert_eq!(1, limited.try_next().await.unwrap().unwrap().num_rows());
+    tokio::time::timeout(Duration::from_millis(100), waiting.notified())
+        .await
+        .expect_err("a block must not be read ahead without a permit");
+    drop((limited, permits));
+
     let mut paused = reader.read(request(&[TSID_COLUMN])).unwrap();
     assert_eq!(1, paused.try_next().await.unwrap().unwrap().num_rows());
     tokio::time::timeout(Duration::from_secs(5), waiting.notified())

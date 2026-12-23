@@ -71,6 +71,7 @@ use crate::read::series_scan::{RawScanPreparation, raw};
 use crate::read::stream::ScanBatch;
 use crate::read::{BoxedRecordBatchStream, ScannerMetrics};
 use crate::region::options::MergeMode;
+use crate::series_index::columnar::reader::READ_AHEAD_PERMITS;
 use crate::series_index::format::{
     self, FormatReader, MergeSamples, SampleSelection, SamplesBatch, SamplesFormatReader,
     SamplesReadRequest, SeriesReadRequest,
@@ -561,6 +562,9 @@ impl PreparedData {
                 .skip(read_ahead.len())
                 .take_while(|(_, index_range)| index_range.is_some())
             {
+                let Ok(permit) = READ_AHEAD_PERMITS.try_acquire() else {
+                    break;
+                };
                 let (next_tags, next_filters, mut next_batches, elapsed) =
                     prepare_reader(next.as_ref(), *next_range, None)?;
                 // Read the first batch ahead while consuming the current index.
@@ -569,12 +573,13 @@ impl PreparedData {
                     (batch, next_batches)
                 });
                 let abort = crate::read::stream::AbortOnDrop(task.abort_handle());
-                read_ahead.push_back((next_tags, next_filters, None, elapsed, Some((task, abort))));
+                let head = Some((task, abort, permit));
+                read_ahead.push_back((next_tags, next_filters, None, elapsed, head));
             }
             loop {
                 let timer =
                     columnar_timer(&mut preparation_metrics.columnar_prepare_discovery_wall);
-                let batch = if let Some((task, _abort)) = head.take() {
+                let batch = if let Some((task, _abort, _permit)) = head.take() {
                     let (batch, stream) = task.await.context(crate::error::JoinSnafu)?;
                     batches = Some(stream);
                     batch

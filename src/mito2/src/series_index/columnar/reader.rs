@@ -14,8 +14,8 @@
 
 //! Lazy range reads with per-stream traversal and dictionary predicate evaluation.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use common_recordbatch::filter::SimpleFilterEvaluator;
@@ -27,11 +27,12 @@ use datatypes::arrow::array::{
 use datatypes::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datatypes::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datatypes::value::{Value, ValueRef};
+use futures::TryStreamExt;
 use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
 use mito_codec::row_converter::{SparseOffsetsCache, SparsePrimaryKeyCodec};
 use object_store::ObjectStore;
 use snafu::ResultExt;
+use tokio::sync::Semaphore;
 
 use crate::cache::columnar::{
     self as metadata_cache, MetadataCache, MetadataIdentity, MetadataPart, ObjectReader, PartArea,
@@ -376,8 +377,20 @@ impl FormatReader for ColumnarReader {
                     }
                     selected.push(i);
                 }
-                let mut blocks = futures::stream::iter(selected)
-                    .map(|i| {
+                let mut selected = selected.into_iter();
+                let mut blocks = VecDeque::new();
+                loop {
+                    while blocks.len() < BLOCK_READ_AHEAD {
+                        // The next block is always read. Those after it need a permit.
+                        let permit = if blocks.is_empty() {
+                            None
+                        } else {
+                            match READ_AHEAD_PERMITS.try_acquire() {
+                                Ok(permit) => Some(permit),
+                                Err(_) => break,
+                            }
+                        };
+                        let Some(i) = selected.next() else { break; };
                         let (area, page) = (area.clone(), page.clone());
                         let (request, projected) = (request.clone(), projected.clone());
                         // A block load can hold a cache initializer that other queries wait on.
@@ -391,14 +404,10 @@ impl FormatReader for ColumnarReader {
                             read_block(&area, block, &request, time_range, projected, metrics).await
                         });
                         let abort = AbortOnDrop(task.abort_handle());
-                        async move {
-                            let _abort = abort;
-                            task.await.context(JoinSnafu)?
-                        }
-                    })
-                    .buffered(BLOCK_READ_AHEAD);
-                while let Some(output) = blocks.try_next().await? {
-                    if let Some(mut output) = output {
+                        blocks.push_back((task, abort, permit));
+                    }
+                    let Some((task, _abort, _permit)) = blocks.pop_front() else { break; };
+                    if let Some(mut output) = task.await.context(JoinSnafu)?? {
                         loop {
                             let started = Instant::now();
                             let batch = output.next_batch()?;
@@ -1375,6 +1384,11 @@ async fn get_query_column(
 
 /// Blocks of one leaf page whose columns are read before the query consumes them.
 const BLOCK_READ_AHEAD: usize = 4;
+/// Bounds the tasks and decoded blocks that all queries of the process hold ahead of consumption.
+/// A read that gets no permit waits until it is needed.
+/// The cap keeps the memory held by decoded blocks from growing with the core count.
+pub(crate) static READ_AHEAD_PERMITS: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(common_stat::get_total_cpu_cores().clamp(1, 16) * 4));
 const SERIES_PROJECTION_CHUNKS: usize = 64;
 const SERIES_PROJECTION_BYTES: u64 = 512 * 1024;
 
