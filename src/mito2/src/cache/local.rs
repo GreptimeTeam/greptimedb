@@ -1348,7 +1348,7 @@ pub enum LocalFileError {
         location: Location,
     },
 
-    #[snafu(display("Failed to open the local object store"))]
+    #[snafu(display("Failed to initialize the local file cache"))]
     Store {
         #[snafu(source)]
         source: EngineError,
