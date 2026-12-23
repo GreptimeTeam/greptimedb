@@ -2554,6 +2554,40 @@ async fn native_metric_discovery_shares_one_scan_for_physical_metrics() {
     );
 }
 
+/// A discovered selector applies the same field selection and refusal as a named one.
+#[tokio::test]
+async fn native_metric_discovery_applies_field_selection_to_each_metric() {
+    for (field_matcher, refusal) in [
+        (
+            r#"__field__="nonexistent""#,
+            "field_selector_names_a_column_the_table_lacks",
+        ),
+        (
+            r#"__field__="field_0", __field__!="field_0""#,
+            "selector_reads_no_field",
+        ),
+    ] {
+        let query = format!(r#"{{__name__=~"alpha_total|beta_total", {field_matcher}}}"#);
+        let provider = metric_discovery_provider(&["alpha_total", "beta_total"]).await;
+        assert_eq!(
+            refusal,
+            native_decline_reason(&query, provider).await,
+            "`{query}`"
+        );
+    }
+    let plan = build_native_fused_plan_with_provider(
+        r#"{__name__=~"alpha_total|beta_total", __field__="field_0"}"#,
+        true,
+        metric_discovery_provider(&["alpha_total", "beta_total"]).await,
+    )
+    .await;
+    assert_eq!(
+        Some(vec!["field_0"]),
+        scan_projected_field_names(&plan),
+        "{plan}"
+    );
+}
+
 #[tokio::test]
 async fn native_metric_discovery_refuses_incompatible_selected_field_layouts() {
     let (mut specs, tags) = metric_discovery_specs(&["alpha_total", "beta_total"]);
@@ -3109,6 +3143,132 @@ async fn native_named_selector_over_a_missing_table_plans_as_an_empty_input() {
     );
 }
 
+/// A named selector whose label is absent from its table and whose matcher rejects the empty
+/// string reads no rows, so it is planned as the typed empty input instead of scanning.
+#[tokio::test]
+async fn native_named_selector_with_an_absent_label_that_rejects_empty_skips_the_scan() {
+    // `(query, reads a table)`.
+    for (query, reads_a_table) in [
+        (r#"some_metric{absent=~".+"}"#, false),
+        (r#"some_metric{absent!=""}"#, false),
+        (r#"some_metric{absent!~".*"}"#, false),
+        // Case-sensitive label lookup keeps `Tag_0` absent.
+        (r#"some_metric{Tag_0=~".+"}"#, false),
+        // Every `or` alternative rules the table out.
+        (r#"some_metric{absent=~".+" or other=~".+"}"#, false),
+        // A special label is resolved before the check, so its table is still read.
+        (r#"some_metric{__field__="field_0"}"#, true),
+        // A matcher that matches the empty string, or a label the table carries, keeps the scan.
+        (r#"some_metric{absent=""}"#, true),
+        (r#"some_metric{absent!="x"}"#, true),
+        (r#"some_metric{absent=~".*"}"#, true),
+        (r#"some_metric{absent!~".+"}"#, true),
+        (r#"some_metric{tag_0=~".+"}"#, true),
+        // One satisfiable `or` alternative keeps the branch.
+        (r#"some_metric{absent=~".+" or tag_0=~".+"}"#, true),
+    ] {
+        let plan =
+            build_native_fused_plan_with_provider(query, true, native_two_tag_provider().await)
+                .await;
+        assert!(
+            find_fused_series(&plan).is_some(),
+            "`{query}` did not take the native route: {plan:?}"
+        );
+        let display = plan.display_indent().to_string();
+        if reads_a_table {
+            assert!(
+                display.contains("TableScan"),
+                "`{query}` must scan: {display}"
+            );
+        } else {
+            assert!(
+                contains_typed_empty_input(&plan),
+                "`{query}` has no typed empty input: {plan:?}"
+            );
+            assert!(
+                !display.contains("TableScan"),
+                "`{query}` scans a table it cannot match: {display}"
+            );
+        }
+    }
+
+    // `absent` still reports its row per grid point and `count` still reports none.
+    let state = build_query_engine_state();
+    let absent = r#"absent(some_metric{absent=~".+"})"#;
+    let plan =
+        build_native_fused_plan_with_provider(absent, true, native_two_tag_provider().await).await;
+    let (_, batches) = execute(plan, &state).await;
+    let points = 100_000 / 5 + 1;
+    assert_eq!(points, batch_rows(&batches), "{batches:?}");
+    assert_eq!(
+        vec![1.0; points],
+        numeric_values(&batches, &parser::parse(absent).unwrap().to_string()),
+        "{batches:?}"
+    );
+    let plan = build_native_fused_plan_with_provider(
+        r#"count(some_metric{absent=~".+"})"#,
+        true,
+        native_two_tag_provider().await,
+    )
+    .await;
+    let (_, batches) = execute(plan, &state).await;
+    assert_eq!(0, batch_rows(&batches), "{batches:?}");
+
+    // The skipped selector stays its own input, so a set operator keeps its sibling's scan.
+    let plan = build_native_fused_plan_with_provider(
+        r#"some_metric{absent=~".+"} or other_metric"#,
+        true,
+        native_two_table_provider(vec![]).await,
+    )
+    .await;
+    assert!(contains_typed_empty_input(&plan), "{plan:?}");
+    let scans = table_scans(&plan);
+    let scanned_tables = scans
+        .iter()
+        .map(|scan| scan.table_name.table())
+        .collect::<Vec<_>>();
+    assert_eq!(vec!["other_metric"], scanned_tables, "{plan:?}");
+
+    // A label another logical metric shares the physical table with is still absent from its own
+    // table, while the metric that carries it keeps its scan.
+    for (query, reads_a_table) in [
+        (r#"alpha_total{no_such_label=~".+"}"#, true),
+        (r#"beta_total{no_such_label=~".+"}"#, false),
+    ] {
+        let provider = build_test_table_provider_with_tsid_tag_names(
+            &[
+                (
+                    (DEFAULT_SCHEMA_NAME.to_string(), "alpha_total".to_string()),
+                    2,
+                    1,
+                ),
+                (
+                    (DEFAULT_SCHEMA_NAME.to_string(), "beta_total".to_string()),
+                    1,
+                    1,
+                ),
+            ],
+            &[
+                vec!["tag_0".to_string(), "no_such_label".to_string()],
+                vec!["tag_0".to_string()],
+            ],
+            None,
+        )
+        .await;
+        let plan = build_native_fused_plan_with_provider(query, true, provider).await;
+        assert!(
+            find_fused_series(&plan).is_some(),
+            "`{query}` did not take the native route: {plan:?}"
+        );
+        let display = plan.display_indent().to_string();
+        assert_eq!(
+            reads_a_table,
+            display.contains("TableScan"),
+            "`{query}`: {display}"
+        );
+    }
+}
+
 /// The same statements plan natively when the engine plans distributed statements.
 ///
 /// Such a planner reads every input above the regions, so each occurrence is source-backed and the
@@ -3492,6 +3652,110 @@ async fn native_zero_match_takes_the_layout_of_its_set_operand() {
         .collect::<Vec<_>>();
     let expression = parser::parse(query).unwrap().to_string();
     assert_eq!(vec![expression.as_str()], values, "{output:?}");
+}
+
+/// A skipped selector keeps the field layout of its own table rather than borrowing a sibling's.
+///
+/// `narrow_total` carries one field and `wide_total` two. Laying the typed empty out from
+/// `wide_total` would give `absent` two value columns instead of the one its table selects.
+#[tokio::test]
+async fn native_skipped_selector_keeps_its_table_layout() {
+    let table_provider = build_test_table_provider_with_tsid_tag_names(
+        &[
+            (
+                (DEFAULT_SCHEMA_NAME.to_string(), "wide_total".to_string()),
+                1,
+                2,
+            ),
+            (
+                (DEFAULT_SCHEMA_NAME.to_string(), "narrow_total".to_string()),
+                1,
+                1,
+            ),
+        ],
+        &[vec!["tag_0".to_string()], vec!["tag_0".to_string()]],
+        None,
+    )
+    .await;
+    let query = r#"absent(narrow_total{missing!=""}) + on() wide_total"#;
+    let plan = build_native_fused_plan_with_provider(query, true, table_provider).await;
+    assert!(find_fused_series(&plan).is_some(), "{plan:?}");
+    let values = plan
+        .schema()
+        .fields()
+        .iter()
+        .filter(|field| field.data_type() == &ArrowDataType::Float64)
+        .map(|field| field.name().as_str())
+        .collect::<Vec<_>>();
+    let expression = parser::parse(query).unwrap().to_string();
+    assert_eq!(vec![expression.as_str()], values, "{plan:?}");
+}
+
+/// A skipped selector lays out the time column under its table's name before a live sibling's.
+///
+/// `lhs` carries the time index `ts`, `rhs` `event_ts`, and both carry the same fields. The typed
+/// empty `lhs{missing!=""}` is the first input with a known layout, so the answer publishes `ts`
+/// while only `rhs` scans. Without the skipping matcher both inputs scan and the answer still
+/// publishes `ts`.
+#[tokio::test]
+async fn native_skipped_selector_keeps_its_time_name_before_a_live_scan() {
+    async fn table_provider() -> DfTableSourceProvider {
+        build_test_table_provider_with_tsid_tag_fields_and_field_order_and_times(
+            &[
+                ((DEFAULT_SCHEMA_NAME.to_string(), "lhs".to_string()), 1, 1),
+                ((DEFAULT_SCHEMA_NAME.to_string(), "rhs".to_string()), 1, 1),
+            ],
+            &[vec!["tag_0".to_string()], vec!["tag_0".to_string()]],
+            None,
+            &["ts".to_string(), "event_ts".to_string()],
+        )
+        .await
+    }
+    let time_column = |plan: &LogicalPlan| {
+        plan.schema()
+            .fields()
+            .iter()
+            .filter(|field| matches!(field.data_type(), ArrowDataType::Timestamp(_, _)))
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>()
+    };
+    let query = r#"lhs{missing!=""} or rhs"#;
+    let plan = build_native_fused_plan_with_provider(query, true, table_provider().await).await;
+    assert!(find_fused_series(&plan).is_some(), "{plan:?}");
+    assert_eq!(vec!["ts"], time_column(&plan), "{plan:?}");
+    let scans = table_scans(&plan);
+    assert_eq!(1, scans.len(), "{plan:?}");
+    let filters = scans[0]
+        .filters
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    assert!(
+        filters.iter().any(|filter| filter.contains("event_ts")),
+        "the live scan binds its own time index: {plan:?}"
+    );
+
+    let query = "lhs or rhs";
+    let plan = build_native_fused_plan_with_provider(query, true, table_provider().await).await;
+    assert!(find_fused_series(&plan).is_some(), "{plan:?}");
+    assert_eq!(vec!["ts"], time_column(&plan), "{plan:?}");
+    let scans = table_scans(&plan);
+    assert_eq!(2, scans.len(), "{plan:?}");
+    let filters = scans
+        .iter()
+        .flat_map(|scan| scan.filters.iter())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    assert!(
+        filters.iter().any(|filter| filter.contains("event_ts")),
+        "{plan:?}"
+    );
+    assert!(
+        filters
+            .iter()
+            .any(|filter| !filter.contains("event_ts") && filter.contains("ts")),
+        "{plan:?}"
+    );
 }
 
 /// Plans `query` with the native fused-series route on or off.
@@ -6665,55 +6929,13 @@ async fn native_fused_binary_keeps_independent_scan_occurrences() {
             })
             .collect::<Vec<_>>();
         assert_eq!(scans[0].table_name, scans[1].table_name, "{query}");
-        fn sources(node: &promql::native::plan::NativeNode, out: &mut Vec<usize>) {
-            match &node.expr {
-                NativeExpr::Input(input) => out.push(input.source_index),
-                NativeExpr::Instant { input, .. }
-                | NativeExpr::Window { input, .. }
-                | NativeExpr::Merge { input }
-                | NativeExpr::Map { input, .. }
-                | NativeExpr::Timestamp { input } => sources(input, out),
-                NativeExpr::Binary { left, right, .. }
-                | NativeExpr::Set { left, right, .. }
-                | NativeExpr::Info {
-                    base: left,
-                    info: right,
-                    ..
-                } => {
-                    sources(left, out);
-                    sources(right, out);
-                }
-                NativeExpr::ParameterizedTopK {
-                    input, parameter, ..
-                }
-                | NativeExpr::ParameterizedAggregate {
-                    input, parameter, ..
-                }
-                | NativeExpr::ParameterizedWindow {
-                    input, parameter, ..
-                } => {
-                    sources(input, out);
-                    sources(parameter, out);
-                }
-                NativeExpr::ParameterizedHistogram {
-                    input, parameters, ..
-                } => {
-                    sources(input, out);
-                    for parameter in parameters {
-                        sources(parameter, out);
-                    }
-                }
-                NativeExpr::ScalarOf { input } => sources(input, out),
-                NativeExpr::Scalar(_)
-                | NativeExpr::EvalTime { .. }
-                | NativeExpr::VectorOf { .. }
-                | NativeExpr::ParameterizedMap { .. }
-                | NativeExpr::Aggregate { .. }
-                | NativeExpr::Vector { .. } => {}
-            }
-        }
-        let mut source_indices = Vec::new();
-        sources(fused.tree().root(), &mut source_indices);
+        let source_indices = fused
+            .tree()
+            .root()
+            .inputs()
+            .iter()
+            .map(|input| input.source_index)
+            .collect::<Vec<_>>();
         assert_eq!(vec![0, 1], source_indices, "{query}");
         assert!(matches!(
             fused.tree().root().expr,

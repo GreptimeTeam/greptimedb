@@ -15,7 +15,12 @@
 use std::sync::{Arc, Weak};
 
 use arrow_schema::SchemaRef as ArrowSchemaRef;
-use common_catalog::consts::INFORMATION_SCHEMA_STATISTICS_TABLE_ID;
+pub use catalog_api::information_schema::statistics::{
+    CARDINALITY, COLLATION, COLUMN_NAME, COMMENT, EXPRESSION, GREPTIME_INDEX_TYPE, INDEX_COMMENT,
+    INDEX_NAME, INDEX_SCHEMA, INDEX_TYPE, IS_VISIBLE, NON_UNIQUE, NULLABLE, PACKED, SEQ_IN_INDEX,
+    SUB_PART, TABLE_CATALOG, TABLE_NAME, TABLE_SCHEMA,
+};
+use common_catalog::consts::{INFORMATION_SCHEMA_NAME, INFORMATION_SCHEMA_STATISTICS_TABLE_ID};
 use common_error::ext::BoxedError;
 use common_recordbatch::adapter::RecordBatchStreamAdapter;
 use common_recordbatch::{RecordBatch, SendableRecordBatchStream};
@@ -28,10 +33,11 @@ use datatypes::schema::{ColumnSchema, FulltextBackend, Schema, SchemaRef};
 use datatypes::value::Value;
 use datatypes::vectors::{Int64VectorBuilder, StringVectorBuilder};
 use futures::TryStreamExt;
+use session::context::QueryContextRef;
 use snafu::{OptionExt, ResultExt};
 use store_api::sst_entry::{
     PUFFIN_INDEX_TYPE_BLOOM_FILTER, PUFFIN_INDEX_TYPE_FULLTEXT_BLOOM,
-    PUFFIN_INDEX_TYPE_FULLTEXT_TANTIVY, PUFFIN_INDEX_TYPE_INVERTED,
+    PUFFIN_INDEX_TYPE_FULLTEXT_NATIVE, PUFFIN_INDEX_TYPE_INVERTED,
 };
 use store_api::storage::{ScanRequest, TableId};
 
@@ -48,26 +54,7 @@ use crate::system_schema::information_schema::{
     InformationSchemaTableScope, InformationTable, Predicates, STATISTICS,
     primary_key_encoding_index_type,
 };
-
-pub const TABLE_CATALOG: &str = "table_catalog";
-pub const TABLE_SCHEMA: &str = "table_schema";
-pub const TABLE_NAME: &str = "table_name";
-pub const NON_UNIQUE: &str = "non_unique";
-pub const INDEX_SCHEMA: &str = "index_schema";
-pub const INDEX_NAME: &str = "index_name";
-pub const SEQ_IN_INDEX: &str = "seq_in_index";
-pub const COLUMN_NAME: &str = "column_name";
-pub const COLLATION: &str = "collation";
-pub const CARDINALITY: &str = "cardinality";
-pub const SUB_PART: &str = "sub_part";
-pub const PACKED: &str = "packed";
-pub const NULLABLE: &str = "nullable";
-pub const INDEX_TYPE: &str = "index_type";
-pub const COMMENT: &str = "comment";
-pub const INDEX_COMMENT: &str = "index_comment";
-pub const IS_VISIBLE: &str = "is_visible";
-pub const EXPRESSION: &str = "expression";
-pub const GREPTIME_INDEX_TYPE: &str = "greptime_index_type";
+use crate::system_schema::visibility::{MetadataObject, RowVisibility};
 
 const INIT_CAPACITY: usize = 42;
 const MYSQL_DEFAULT_CATALOG: &str = "def";
@@ -88,14 +75,20 @@ pub(super) struct InformationSchemaStatistics {
     schema: SchemaRef,
     catalog_name: String,
     catalog_manager: Weak<dyn CatalogManager>,
+    query_ctx: Option<QueryContextRef>,
 }
 
 impl InformationSchemaStatistics {
-    pub(super) fn new(catalog_name: String, catalog_manager: Weak<dyn CatalogManager>) -> Self {
+    pub(super) fn with_query_ctx(
+        catalog_name: String,
+        catalog_manager: Weak<dyn CatalogManager>,
+        query_ctx: Option<QueryContextRef>,
+    ) -> Self {
         Self {
             schema: Self::schema(),
             catalog_name,
             catalog_manager,
+            query_ctx,
         }
     }
 
@@ -132,6 +125,7 @@ impl InformationSchemaStatistics {
             self.schema.clone(),
             self.catalog_name.clone(),
             self.catalog_manager.clone(),
+            self.query_ctx.clone(),
         )
     }
 }
@@ -180,6 +174,7 @@ struct InformationSchemaStatisticsBuilder {
     schema: SchemaRef,
     catalog_name: String,
     catalog_manager: Weak<dyn CatalogManager>,
+    query_ctx: Option<QueryContextRef>,
 
     table_catalogs: StringVectorBuilder,
     table_schemas: StringVectorBuilder,
@@ -207,11 +202,13 @@ impl InformationSchemaStatisticsBuilder {
         schema: SchemaRef,
         catalog_name: String,
         catalog_manager: Weak<dyn CatalogManager>,
+        query_ctx: Option<QueryContextRef>,
     ) -> Self {
         Self {
             schema,
             catalog_name,
             catalog_manager,
+            query_ctx,
             table_catalogs: StringVectorBuilder::with_capacity(INIT_CAPACITY),
             table_schemas: StringVectorBuilder::with_capacity(INIT_CAPACITY),
             table_names: StringVectorBuilder::with_capacity(INIT_CAPACITY),
@@ -240,6 +237,12 @@ impl InformationSchemaStatisticsBuilder {
             .catalog_manager
             .upgrade()
             .context(UpgradeWeakCatalogManagerRefSnafu)?;
+        let visibility = RowVisibility::for_scan(
+            catalog_manager.as_ref(),
+            self.query_ctx.as_ref(),
+            &catalog_name,
+            INFORMATION_SCHEMA_NAME,
+        )?;
         let predicates = Predicates::from_scan_request(&request);
 
         for schema_name in catalog_manager.schema_names(&catalog_name, None).await? {
@@ -247,6 +250,13 @@ impl InformationSchemaStatisticsBuilder {
 
             while let Some(table) = stream.try_next().await? {
                 let table_info = table.table_info();
+                if !visibility.is_visible(MetadataObject::table(
+                    &catalog_name,
+                    &schema_name,
+                    &table_info,
+                ))? {
+                    continue;
+                }
                 let table_name = &table_info.name;
                 let keys = &table_info.meta.primary_key_indices;
                 let schema = table.schema();
@@ -303,7 +313,7 @@ impl InformationSchemaStatisticsBuilder {
                     {
                         let greptime_index_type = match options.backend {
                             FulltextBackend::Bloom => PUFFIN_INDEX_TYPE_FULLTEXT_BLOOM,
-                            FulltextBackend::Tantivy => PUFFIN_INDEX_TYPE_FULLTEXT_TANTIVY,
+                            FulltextBackend::Tantivy => PUFFIN_INDEX_TYPE_FULLTEXT_NATIVE,
                         };
                         let index_name =
                             column_index_name(CONSTRAINT_NAME_FULLTEXT_INDEX, &column.name);

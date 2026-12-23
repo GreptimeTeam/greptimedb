@@ -775,7 +775,11 @@ impl DisplayAs for RawSeriesSourceExec {
             "RawSeriesSourceExec: metric={}, fields={}",
             self.metric_name,
             self.series_schema.fields.len()
-        )
+        )?;
+        if self.restores_bound_names() {
+            write!(f, ", bindings={}", self.bindings.0.len())?;
+        }
+        Ok(())
     }
 }
 
@@ -923,6 +927,7 @@ pub(crate) mod tests {
     use datafusion::datasource::source::DataSourceExec;
     use datafusion::logical_expr::EmptyRelation;
     use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+    use datafusion::physical_plan::displayable;
     use datafusion::physical_plan::execution_plan::{
         ChildrenPropertiesMode, ReplaceChildrenOptions,
     };
@@ -1140,6 +1145,37 @@ pub(crate) mod tests {
                 .to_string()
                 .contains("names no bound logical table id 9999"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn fmt_as_reports_the_binding_count_of_a_name_restoring_source() {
+        let ordinary = raw_source(per_series_scan(1));
+        assert_eq!(
+            displayable(ordinary.as_ref())
+                .indent(false)
+                .to_string()
+                .lines()
+                .next(),
+            Some("RawSeriesSourceExec: metric=cpu, fields=1")
+        );
+
+        let shared = RawSeriesSource::try_new_with_bindings(
+            vec![(1025, Arc::from("cpu_a")), (1026, Arc::from("cpu_b"))],
+            vec!["host".to_string()],
+            declared_fields(),
+            LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: false,
+                schema: Arc::new(DFSchema::empty()),
+            }),
+        )
+        .expect("the source binds two metrics")
+        .to_per_series_execution_plan(per_series_scan(1))
+        .expect("the child is a raw frame of these fields");
+        let text = displayable(shared.as_ref()).indent(false).to_string();
+        assert!(
+            text.starts_with("RawSeriesSourceExec: metric=cpu_a, fields=1, bindings=2"),
+            "{text}"
         );
     }
 

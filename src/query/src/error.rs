@@ -52,7 +52,7 @@ pub enum Error {
 
     #[snafu(display("General catalog error"))]
     Catalog {
-        source: catalog::error::Error,
+        source: catalog_api::error::Error,
         #[snafu(implicit)]
         location: Location,
     },

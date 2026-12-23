@@ -18,8 +18,8 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use catalog::CatalogManagerRef;
-use catalog::information_schema::InformationExtensionRef;
+use catalog_api::CatalogManagerRef;
+use catalog_api::information_schema::InformationExtensionRef;
 use common_base::Plugins;
 use common_function::aggrs::aggr_wrapper::fix_order::FixStateUdafOrderingAnalyzer;
 use common_function::function_factory::ScalarFunctionFactory;
@@ -59,7 +59,7 @@ use crate::QueryEngineContext;
 use crate::dist_plan::{
     DistExtensionPlanner, DistPlannerAnalyzer, DistPlannerOptions, DynFilterRegistryManager,
     MergeSortExtensionPlanner, RemoteDynFilterReceiverExtensionPlanner,
-    RemoteDynFilterRegistryLease,
+    RemoteDynFilterRegistryLease, build_join_scan_bounds_query_scope,
 };
 use crate::error::InvalidQueryContextExtensionSnafu;
 use crate::metrics::{QUERY_MEMORY_POOL_REJECTED_TOTAL, QUERY_MEMORY_POOL_USAGE_BYTES};
@@ -660,6 +660,11 @@ impl QueryEngineState {
         self.function_state.procedure_service_handler.as_ref()
     }
 
+    /// Returns the catalog table-function binder installed on this engine, if any.
+    pub fn table_function_binder(&self) -> Option<super::TableFunctionBinderRef> {
+        self.plugins.get()
+    }
+
     pub(crate) fn disallow_cross_catalog_query(&self) -> bool {
         self.plugins
             .map::<QueryOptions, _, _>(|x| x.disallow_cross_catalog_query)
@@ -730,6 +735,16 @@ impl QueryPlanner for DfQueryPlanner {
         logical_plan: &DfLogicalPlan,
         session: &dyn Session,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        if let Some(session_state) = session.as_any().downcast_ref::<SessionState>()
+            && let Some(scope) = build_join_scan_bounds_query_scope(logical_plan, session_state)
+        {
+            let mut scoped_state = session_state.clone();
+            scoped_state.config_mut().set_extension(scope);
+            return self
+                .physical_planner
+                .create_physical_plan(logical_plan, &scoped_state)
+                .await;
+        }
         self.physical_planner
             .create_physical_plan(logical_plan, session)
             .await
@@ -789,9 +804,7 @@ fn register_pg_catalog_compat(ctx: &SessionContext) {
 
 fn inspect_query_extension(catalog_manager: &CatalogManagerRef) -> Option<InformationExtensionRef> {
     catalog_manager
-        .as_any()
-        .downcast_ref::<catalog::kvbackend::KvBackendCatalogManager>()
-        .map(|catalog| catalog.information_extension())
+        .information_extension()
         .filter(|extension| extension.supports_inspect_query_plan())
 }
 
@@ -1456,6 +1469,11 @@ mod tests {
             metadata_aggr_aggregate(metadata_aggr_scan(), AggregateMode::Partial, count_udaf());
         let mut config = session.config().options().as_ref().clone();
         config.execution.target_partitions = 2;
+        config
+            .extensions
+            .insert(crate::optimizer::parallelize_scan::ParallelizeScanOptions {
+                min_rows_per_scan_partition: 1,
+            });
         let rule = PartialStatAggrRule::new(
             common_function::aggrs::aggr_wrapper::classify_builtin_stat_aggr,
         );

@@ -14,6 +14,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use common_time::timestamp::TimeUnit;
+
 use crate::batch_size::estimate_batch_size;
 use crate::compaction::CompactionOutput;
 use crate::compaction::picker::PickerOutput;
@@ -35,6 +37,43 @@ pub(crate) struct CompactionUnit {
     pub(crate) time_window_size: i64,
     /// Maximum physical output SST size in bytes.
     pub(crate) max_file_size: Option<usize>,
+    /// Window this unit may write through, in seconds, carried for the remote
+    /// scheduler. The picker's window applies only to a unit whose inputs can
+    /// land inside it; a unit in another window carries `None`. Executing the
+    /// unit locally does not authorize it.
+    pub(crate) cache_window_start: Option<i64>,
+}
+
+/// Returns whether an output merged from `inputs` can land in `window_start`.
+///
+/// An output's timestamps stay within its inputs' time range, so a unit whose
+/// inputs all precede the window, or all start after it, cannot publish there
+/// and needs no bypass. A unit that crosses the window keeps the authorization;
+/// the writer's finish check remains the guard for it.
+pub(crate) fn may_write_into_window(
+    inputs: &[FileHandle],
+    window_start: i64,
+    time_window_size: i64,
+) -> bool {
+    if time_window_size <= 0 {
+        return false;
+    }
+    let window_end = window_start.saturating_add(time_window_size);
+    let mut earliest: Option<i64> = None;
+    let mut latest: Option<i64> = None;
+    for (start, end) in inputs.iter().map(FileHandle::time_range) {
+        if let Some(start) = start.convert_to(TimeUnit::Second) {
+            earliest = Some(earliest.map_or(start.value(), |value| value.min(start.value())));
+        }
+        if let Some(end) = end.convert_to(TimeUnit::Second) {
+            latest = Some(latest.map_or(end.value(), |value| value.max(end.value())));
+        }
+    }
+    match (earliest, latest) {
+        (Some(earliest), Some(latest)) => latest >= window_start && earliest < window_end,
+        // Unknown bounds keep the authorization instead of dropping it.
+        _ => true,
+    }
 }
 
 impl CompactionUnit {
@@ -49,6 +88,7 @@ impl CompactionUnit {
             expired_ssts,
             time_window_size,
             max_file_size,
+            cache_window_start,
         } = output;
         let mut parents: Vec<_> = (0..outputs.len()).collect();
         let mut owners = HashMap::new();
@@ -89,6 +129,8 @@ impl CompactionUnit {
                 outputs: Vec::new(),
                 time_window_size,
                 max_file_size,
+                // Nothing is written, so nothing is shared.
+                cache_window_start: None,
             });
         }
         for outputs in groups.into_values().rev() {
@@ -102,11 +144,15 @@ impl CompactionUnit {
             if inputs.is_empty() {
                 continue;
             }
+            // Only a unit that can land in the authorized window opens a bypass.
+            let cache_window_start = cache_window_start
+                .filter(|window| may_write_into_window(&inputs, *window, time_window_size));
             units.push(Self {
                 inputs,
                 outputs,
                 time_window_size,
                 max_file_size,
+                cache_window_start,
             });
         }
         Some(units)
@@ -296,6 +342,7 @@ mod tests {
         // A dictionary-encoded file decodes to more than its uncompressed size; a file written
         // before the decoded size was recorded reports 0 for it.
         let units = CompactionUnit::from_picker(PickerOutput {
+            cache_window_start: None,
             outputs: vec![output(vec![file(1 << 20, 128 << 20), file(4 << 20, 0)])],
             ..Default::default()
         })
@@ -304,6 +351,51 @@ mod tests {
             (128 << 20) + (4 << 20),
             units[0].estimated_memory_bytes(1, false)
         );
+    }
+
+    #[test]
+    fn test_compaction_unit_authorizes_only_units_in_the_active_window() {
+        // The picker's window is the 60s bucket starting at 0, and these inputs
+        // end at 100ms, so their output lands inside it.
+        let file = || new_file_handle(FileId::random(), 0, 100, 0);
+        let plan = |cache_window_start| PickerOutput {
+            cache_window_start,
+            outputs: vec![output(vec![file()]), output(vec![file()])],
+            expired_ssts: vec![file()],
+            time_window_size: 60,
+            max_file_size: None,
+        };
+
+        let units = CompactionUnit::from_picker(plan(Some(0))).unwrap();
+        // Expiration writes nothing, so it never authorizes a bypass.
+        assert_eq!(units[0].cache_window_start, None);
+        assert_eq!(units[1].cache_window_start, Some(0));
+        assert_eq!(units[2].cache_window_start, Some(0));
+
+        // The same inputs cannot publish into a later window, so no unit opens a
+        // bypass for it.
+        let units = CompactionUnit::from_picker(plan(Some(120))).unwrap();
+        assert!(
+            units.iter().all(|unit| unit.cache_window_start.is_none()),
+            "a unit outside the authorized window must not write through"
+        );
+    }
+
+    #[test]
+    fn test_may_write_into_window_keeps_crossing_units() {
+        // Inside the window.
+        let inside = [new_file_handle(FileId::random(), 1_000, 30_000, 0)];
+        assert!(may_write_into_window(&inside, 0, 60));
+        // Entirely before and entirely after the window.
+        let before = [new_file_handle(FileId::random(), 0, 59_000, 0)];
+        assert!(!may_write_into_window(&before, 120, 60));
+        let after = [new_file_handle(FileId::random(), 120_000, 179_000, 0)];
+        assert!(!may_write_into_window(&after, 0, 60));
+        // Crossing the window start keeps the authorization for the finish check.
+        let crossing = [new_file_handle(FileId::random(), 30_000, 130_000, 0)];
+        assert!(may_write_into_window(&crossing, 60, 60));
+        // An unusable width authorizes nothing.
+        assert!(!may_write_into_window(&inside, 0, 0));
     }
 
     /// Builds an L1 output that preserves deletion markers for grouping tests.
@@ -324,6 +416,7 @@ mod tests {
             })
             .collect();
         let units = CompactionUnit::from_picker(PickerOutput {
+            cache_window_start: None,
             outputs: vec![
                 output(vec![files[0].clone()]),
                 output(vec![files[2].clone()]),
@@ -351,6 +444,7 @@ mod tests {
             .map(|_| new_file_handle(FileId::random(), 0, 100, 0))
             .collect();
         let units = CompactionUnit::from_picker(PickerOutput {
+            cache_window_start: None,
             outputs: [0, 1, 1, 2, 0]
                 .into_iter()
                 .map(|index| output(vec![files[index].clone()]))
@@ -380,6 +474,7 @@ mod tests {
             .map(|_| new_file_handle(FileId::random(), 0, 100, 0))
             .collect();
         let units = CompactionUnit::from_picker(PickerOutput {
+            cache_window_start: None,
             outputs: vec![
                 output(vec![files[0].clone()]),
                 output(vec![files[1].clone()]),
@@ -413,6 +508,7 @@ mod tests {
         };
         let unit = |outputs: Vec<CompactionOutput>| {
             let mut units = CompactionUnit::from_picker(PickerOutput {
+                cache_window_start: None,
                 outputs,
                 ..Default::default()
             })
@@ -484,6 +580,7 @@ mod tests {
         let file = new_file_handle(FileId::random(), 0, 100, 0);
         assert!(
             CompactionUnit::from_picker(PickerOutput {
+                cache_window_start: None,
                 outputs: vec![output(vec![file.clone()])],
                 expired_ssts: vec![file.clone()],
                 ..Default::default()
@@ -491,6 +588,7 @@ mod tests {
             .is_none()
         );
         let units = CompactionUnit::from_picker(PickerOutput {
+            cache_window_start: None,
             expired_ssts: vec![file.clone(), file],
             ..Default::default()
         })

@@ -20,7 +20,7 @@ use std::collections::HashSet;
 
 use common_telemetry::debug;
 use datafusion_common::Result as DfResult;
-use datafusion_expr::utils::{conjunction, split_conjunction};
+use datafusion_expr::utils::{expr_to_columns, split_conjunction};
 use datafusion_expr::{Expr, LogicalPlan, Operator};
 use datatypes::value::Value;
 use partition::expr::{Operand, PartitionExpr, RestrictedOp};
@@ -34,62 +34,28 @@ impl PredicateExtractor {
         plan: &LogicalPlan,
         partition_columns: &[String],
     ) -> DfResult<Vec<PartitionExpr>> {
-        let (mut filter_exprs, pushed_filters) = Self::scan_filters(plan);
-        // The pruner treats separate expressions as alternatives. TableScan filters are conjunctive.
-        let pushed = conjunction(pushed_filters.iter().cloned());
-        filter_exprs.extend(pushed.as_ref());
-
-        if filter_exprs.is_empty() {
+        let (filter_exprs, pushed_filters) = Self::scan_filters(plan);
+        if filter_exprs.is_empty() && pushed_filters.is_empty() {
             return Ok(Vec::new());
         }
 
-        // Convert each DataFusion filter expression to PartitionExpr
-        let mut partition_exprs = Vec::with_capacity(filter_exprs.len());
+        // The pruner treats separate expressions as alternatives. TableScan filters are conjunctive.
+        let mut partition_exprs = Vec::with_capacity(filter_exprs.len() + 1);
         let partition_set: HashSet<String> = partition_columns.iter().cloned().collect();
 
         for filter_expr in filter_exprs {
-            let partition_expr = match DataFusionExprConverter::convert(filter_expr) {
-                Ok(expr) => Some(expr),
-                Err(err) => {
-                    debug!(
-                        "Failed to convert filter expression to PartitionExpr: {}, trying conjuncts",
-                        err
-                    );
-                    split_conjunction(filter_expr)
-                        .into_iter()
-                        .filter_map(|conjunct| match DataFusionExprConverter::convert(conjunct) {
-                            Ok(expr) => Some(expr),
-                            Err(err) => {
-                                debug!(
-                                    "Failed to convert filter conjunct to PartitionExpr: {}, skipping",
-                                    err
-                                );
-                                None
-                            }
-                        })
-                        // Keep salvaged conjuncts in one AND expression, not as alternatives.
-                        .reduce(PartitionExpr::and)
-                }
-            };
-            let Some(partition_expr) = partition_expr else {
-                continue;
-            };
-
-            // Check expression for safe partition pruning
-            match ExpressionChecker::check_expression_for_pruning(&partition_expr, &partition_set) {
-                ExpressionCheckResult::UseAsIs(expr) => {
-                    partition_exprs.push(expr);
-                }
-                ExpressionCheckResult::UsePartial(exprs) => {
-                    partition_exprs.extend(exprs);
-                }
-                ExpressionCheckResult::Drop => {
-                    debug!(
-                        "Dropping mixed expression for correctness: {}",
-                        partition_expr
-                    );
-                }
-            }
+            Self::append_filter_constraints(
+                split_conjunction(filter_expr),
+                &partition_set,
+                &mut partition_exprs,
+            );
+        }
+        if !pushed_filters.is_empty() {
+            Self::append_filter_constraints(
+                pushed_filters.iter().flat_map(split_conjunction),
+                &partition_set,
+                &mut partition_exprs,
+            );
         }
 
         debug!(
@@ -99,6 +65,56 @@ impl PredicateExtractor {
         );
 
         Ok(partition_exprs)
+    }
+
+    fn append_filter_constraints<'a>(
+        conjuncts: impl IntoIterator<Item = &'a Expr>,
+        partition_columns: &HashSet<String>,
+        partition_exprs: &mut Vec<PartitionExpr>,
+    ) {
+        let mut constraints = Vec::new();
+        for conjunct in conjuncts {
+            if !Self::references_partition_column(conjunct, partition_columns) {
+                debug!("Skipping filter conjunct that references no partition column");
+                continue;
+            }
+            match DataFusionExprConverter::convert(conjunct) {
+                Ok(expr) => constraints.push(expr),
+                Err(err) => {
+                    debug!(
+                        "Failed to convert filter conjunct to PartitionExpr: {}, skipping",
+                        err
+                    );
+                }
+            }
+        }
+
+        // Keep conjuncts in one AND expression, not as alternatives.
+        let Some(partition_expr) = constraints.into_iter().reduce(PartitionExpr::and) else {
+            return;
+        };
+
+        match ExpressionChecker::check_expression_for_pruning(&partition_expr, partition_columns) {
+            ExpressionCheckResult::UseAsIs(expr) => partition_exprs.push(expr),
+            ExpressionCheckResult::UsePartial(exprs) => partition_exprs.extend(exprs),
+            ExpressionCheckResult::Drop => {
+                debug!(
+                    "Dropping mixed expression for correctness: {}",
+                    partition_expr
+                );
+            }
+        }
+    }
+
+    /// Whether converting `expr` can contribute a partition constraint.
+    fn references_partition_column(expr: &Expr, partition_columns: &HashSet<String>) -> bool {
+        let mut columns = HashSet::new();
+        if expr_to_columns(expr, &mut columns).is_err() {
+            return true;
+        }
+        columns
+            .iter()
+            .any(|column| partition_columns.contains(&column.name))
     }
 
     /// Extracts literal equalities that every matching row of a single scan must satisfy.
@@ -310,7 +326,7 @@ impl DataFusionExprConverter {
                 };
 
                 // Convert each value in the list to an equality/inequality expression
-                let mut expressions = Vec::new();
+                let mut expressions = Vec::with_capacity(inlist_expr.list.len());
                 for value_expr in &inlist_expr.list {
                     let value_operand = Self::convert_to_operand(value_expr)?;
                     expressions.push(PartitionExpr::new(
@@ -320,18 +336,19 @@ impl DataFusionExprConverter {
                     ));
                 }
 
-                // Chain expressions with OR/AND
+                // Chain expressions with OR/AND. The leaves are already canonical, so build the
+                // chain directly and canonicalize once instead of re-walking it on every append.
                 let mut expr_iter = expressions.into_iter();
                 let mut result = expr_iter.next().unwrap();
                 for expr in expr_iter {
-                    result = PartitionExpr::new(
-                        Operand::Expr(result),
-                        connector_op.clone(),
-                        Operand::Expr(expr),
-                    );
+                    result = PartitionExpr {
+                        lhs: Box::new(Operand::Expr(result)),
+                        op: connector_op.clone(),
+                        rhs: Box::new(Operand::Expr(expr)),
+                    };
                 }
 
-                Ok(result)
+                Ok(result.canonicalize())
             }
             Expr::Between(between_expr) => {
                 // Convert col BETWEEN low AND high to col >= low AND col <= high
@@ -825,6 +842,79 @@ mod tests {
                 vec!["user_id"],
             ),
         ]);
+    }
+
+    #[test]
+    fn test_skips_filter_conjuncts_without_partition_columns() {
+        let large_in_list: Vec<Expr> = (0..1024).map(|i| lit(i as i64)).collect();
+        let cases = vec![
+            FilterTestCase::new(
+                "non_partition_inlist",
+                col("value").in_list(large_in_list.clone(), false),
+                vec![],
+                vec!["user_id"],
+            ),
+            FilterTestCase::new(
+                "partition_bound_with_non_partition_inlist",
+                col("user_id")
+                    .eq(lit(100i64))
+                    .and(col("value").in_list(large_in_list, false)),
+                vec![PartitionExpr::new(
+                    Operand::Column("user_id".to_string()),
+                    RestrictedOp::Eq,
+                    Operand::Value(Value::Int64(100)),
+                )],
+                vec!["user_id"],
+            ),
+            FilterTestCase::new(
+                "partition_inlist_still_expands",
+                col("user_id").in_list(vec![lit(1i64), lit(2i64)], false),
+                vec![PartitionExpr::new(
+                    Operand::Expr(PartitionExpr::new(
+                        Operand::Column("user_id".to_string()),
+                        RestrictedOp::Eq,
+                        Operand::Value(Value::Int64(1)),
+                    )),
+                    RestrictedOp::Or,
+                    Operand::Expr(PartitionExpr::new(
+                        Operand::Column("user_id".to_string()),
+                        RestrictedOp::Eq,
+                        Operand::Value(Value::Int64(2)),
+                    )),
+                )],
+                vec!["user_id"],
+            ),
+        ];
+        check_partition_expressions(cases);
+    }
+
+    #[test]
+    fn test_skips_table_scan_inlist_without_partition_column() {
+        let table_scan = create_test_table_scan();
+        let LogicalPlan::TableScan(scan) = table_scan else {
+            panic!("expected test table scan");
+        };
+        let ids: Vec<Expr> = (0..1024).map(|i| lit(i as i64)).collect();
+        let plan = LogicalPlan::TableScan(datafusion_expr::logical_plan::TableScan {
+            filters: vec![
+                col("value").in_list(ids, false),
+                col("user_id").eq(lit(7i64)),
+            ],
+            ..scan
+        });
+
+        let partition_exprs =
+            PredicateExtractor::extract_partition_expressions(&plan, &["user_id".to_string()])
+                .unwrap();
+
+        assert_eq!(
+            partition_exprs,
+            vec![PartitionExpr::new(
+                Operand::Column("user_id".to_string()),
+                RestrictedOp::Eq,
+                Operand::Value(Value::Int64(7)),
+            )]
+        );
     }
 
     #[test]
@@ -1367,18 +1457,19 @@ mod tests {
                     .gt_eq(lit(100i64))
                     .and(col("value").eq(lit(200i64)))
                     .and(col("timestamp").lt(lit(1000i64))),
-                vec![
-                    PartitionExpr::new(
+                vec![PartitionExpr::new(
+                    Operand::Expr(PartitionExpr::new(
                         Operand::Column("user_id".to_string()),
                         RestrictedOp::GtEq,
                         Operand::Value(Value::Int64(100)),
-                    ),
-                    PartitionExpr::new(
+                    )),
+                    RestrictedOp::And,
+                    Operand::Expr(PartitionExpr::new(
                         Operand::Column("timestamp".to_string()),
                         RestrictedOp::Lt,
                         Operand::Value(Value::Int64(1000)),
-                    ),
-                ],
+                    )),
+                )],
                 vec!["user_id", "timestamp"], // Both partition columns
             ),
             // Pure partition expression - should be kept as-is
