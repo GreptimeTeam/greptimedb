@@ -84,7 +84,9 @@ pub(crate) struct SamplesReadRequest {
     pub(crate) start: Option<i64>,
     pub(crate) end: Option<i64>,
     /// Qualified LastRow scans on strictly disjoint immutable sources may keep only
-    /// each block's last two rows before decoding its Float64 values.
+    /// each block's last two rows before decoding its Float64 values. In by-ID leaves,
+    /// a same-series multi-block run may also skip earlier selected block payloads when
+    /// the last selected block proves a strict Put tail.
     pub(crate) last_row_block_tail: bool,
 }
 
