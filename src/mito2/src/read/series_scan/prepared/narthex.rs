@@ -527,7 +527,7 @@ impl MetadataTagPlan {
                     input.access_layer.object_store().clone(),
                     file.clone(),
                     &input.access_layer.build_region_dir(file.region_id()),
-                    input.cache_strategy.columnar_metadata(),
+                    input.cache_strategy.narthex_cache(),
                 )
                 .await?;
                 reader.adapt_tags(input.region_metadata())?;
@@ -783,7 +783,7 @@ async fn open_series_index(
         input.access_layer.object_store().clone(),
         file.clone(),
         &input.access_layer.build_region_dir(file.region_id()),
-        input.cache_strategy.columnar_metadata(),
+        input.cache_strategy.narthex_cache(),
     )
     .await?;
     reader.adapt_tags(input.region_metadata())?;
@@ -802,7 +802,7 @@ pub(super) async fn open_samples(
             .input
             .access_layer
             .build_region_dir(file.region_id()),
-        context.input.cache_strategy.columnar_metadata(),
+        context.input.cache_strategy.narthex_cache(),
         metrics.cloned(),
     )
     .await?;

@@ -1384,7 +1384,7 @@ async fn preload_narthex_descriptor(
     region_dir: &str,
     local_store: Option<&object_store::ObjectStore>,
 ) -> Result<bool> {
-    let Some(context) = crate::cache::columnar::MetadataCache::preload(manager) else {
+    let Some(context) = crate::cache::columnar::NarthexCache::preload(manager) else {
         return Ok(false);
     };
     let series = matches!(&file.meta_ref().format, FileFormat::NarthexSeriesIndex(_));
