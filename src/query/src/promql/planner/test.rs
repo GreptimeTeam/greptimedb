@@ -20,12 +20,17 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use store_api::metric_engine_consts::PHYSICAL_TABLE_METADATA_KEY;
 
-use catalog::RegisterTableRequest;
 use catalog::memory::{MemoryCatalogManager, new_memory_catalog_manager};
+use catalog::{CatalogManagerRef, RegisterTableRequest};
 use common_base::Plugins;
 use common_catalog::consts::{
     DEFAULT_CATALOG_NAME, DEFAULT_SCHEMA_NAME, FILE_ENGINE, METRIC_ENGINE, MITO_ENGINE,
 };
+use common_meta::cache::new_table_route_cache;
+use common_meta::key::TableMetadataManager;
+use common_meta::key::table_route::TableRouteValue;
+use common_meta::kv_backend::memory::MemoryKvBackend;
+use common_meta::rpc::router::{Region, RegionRoute};
 use common_query::native_histogram::{
     CUSTOM_BUCKETS_SCHEMA, CounterResetHint, NativeHistogram, build_histogram_array,
 };
@@ -33,6 +38,7 @@ use common_query::prelude::{greptime_native_histogram, greptime_timestamp, grept
 use common_query::prometheus::PROMETHEUS_STALE_NAN_BITS;
 use common_query::test_util::DummyDecoder;
 use common_recordbatch::RecordBatch as GreptimeRecordBatch;
+use common_time::Timestamp;
 use datafusion::arrow::array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, StringArray,
     TimestampMillisecondArray,
@@ -49,6 +55,11 @@ use datatypes::prelude::ConcreteDataType;
 use datatypes::schema::{ColumnSchema, Schema, is_metric_name_field};
 use datatypes::series::SeriesOrdering;
 use datatypes::series::frame::{FrameContent, SeriesFrameDeclaration};
+use datatypes::value::Value;
+use moka::future::CacheBuilder;
+use partition::cache::new_partition_info_cache;
+use partition::expr::{Operand, PartitionExpr, RestrictedOp, col as partition_col};
+use partition::manager::PartitionRuleManager;
 use promql::extension_plan::FieldKind;
 use promql::extension_plan::{
     FrameRedeclare, FusedSeries, HistogramFold, InputLocality, RawSeriesSource, input_locality,
@@ -57,17 +68,20 @@ use promql::native::plan::{
     AggregateKind, AggregateStage, BoundVectorOp, Grouping, NativeExpr, NativeNode, NativeType,
     ParameterizedOp, unifies_its_own_contributions,
 };
+use promql::raw_time::RawTimeUnit;
 use promql::vector_match::{Cardinality, FillValues, MatchingLabels};
 use promql_parser::label::{Labels, METRIC_NAME};
 use promql_parser::parser;
-use session::context::{MetricDiscoveryScope, QueryContext};
+use session::context::{MetricDiscoveryScope, QueryContext, QueryContextRef};
+use store_api::storage::RegionId;
 use substrait::{DFLogicalSubstraitConvertor, SubstraitPlan};
 use table::Table;
-use table::metadata::{FilterPushDownType, TableInfoBuilder, TableMetaBuilder};
+use table::metadata::{FilterPushDownType, TableInfo, TableInfoBuilder, TableMetaBuilder};
 use table::test_util::{EmptyTable, MemTable as GreptimeMemTable};
 
 use super::*;
 use crate::QueryEngineContext;
+use crate::dist_plan::MergeScanLogicalPlan;
 use crate::options::QueryOptions;
 use crate::parser::QueryLanguageParser;
 use crate::query_engine::DefaultSerializer;
@@ -1002,16 +1016,16 @@ async fn build_test_table_provider_with_tsid_tag_fields_and_field_order_and_time
     logical_field_order: Option<&[usize]>,
     logical_times: &[String],
 ) -> DfTableSourceProvider {
-    build_test_table_provider_with_tsid_tag_names_and_physical_tables_and_times(
+    build_test_table_provider_with_tsid_tag_fields_and_ctx(
         table_specs,
         tag_names,
         logical_field_order,
-        PhysicalTableLayout::Shared {
-            tags_nullable: true,
-        },
         logical_times,
+        vec![],
+        QueryContext::arc(),
     )
     .await
+    .0
 }
 
 async fn build_test_table_provider_with_tsid_tag_names_and_physical_tables(
@@ -1027,6 +1041,31 @@ async fn build_test_table_provider_with_tsid_tag_names_and_physical_tables(
         logical_field_order,
         layout,
         &logical_times,
+        vec![],
+        QueryContext::arc(),
+    )
+    .await
+    .0
+}
+
+async fn build_test_table_provider_with_tsid_tag_fields_and_ctx(
+    table_specs: &[((String, String), usize, usize)],
+    tag_names: &[Vec<String>],
+    logical_field_order: Option<&[usize]>,
+    logical_times: &[String],
+    physical_partition_key_indices: Vec<usize>,
+    base_ctx: QueryContextRef,
+) -> (DfTableSourceProvider, CatalogManagerRef, TableInfo) {
+    build_test_table_provider_with_tsid_tag_names_and_physical_tables_and_times(
+        table_specs,
+        tag_names,
+        logical_field_order,
+        PhysicalTableLayout::Shared {
+            tags_nullable: true,
+        },
+        logical_times,
+        physical_partition_key_indices,
+        base_ctx,
     )
     .await
 }
@@ -1037,7 +1076,9 @@ async fn build_test_table_provider_with_tsid_tag_names_and_physical_tables_and_t
     logical_field_order: Option<&[usize]>,
     layout: PhysicalTableLayout,
     logical_times: &[String],
-) -> DfTableSourceProvider {
+    physical_partition_key_indices: Vec<usize>,
+    base_ctx: QueryContextRef,
+) -> (DfTableSourceProvider, CatalogManagerRef, TableInfo) {
     let catalog_list = MemoryCatalogManager::with_default_setup();
 
     let physical_table_name = "phy";
@@ -1071,6 +1112,7 @@ async fn build_test_table_provider_with_tsid_tag_names_and_physical_tables_and_t
     };
 
     // Register a metric engine physical table with internal columns.
+    let physical_table_info;
     {
         let mut columns = vec![
             ColumnSchema::new(
@@ -1124,6 +1166,7 @@ async fn build_test_table_provider_with_tsid_tag_names_and_physical_tables_and_t
             .schema(schema)
             .options(options)
             .primary_key_indices(primary_key_indices)
+            .partition_key_indices(physical_partition_key_indices)
             .value_indices(
                 (2 + physical_tag_names.len()
                     ..2 + physical_tag_names.len()
@@ -1142,6 +1185,7 @@ async fn build_test_table_provider_with_tsid_tag_names_and_physical_tables_and_t
             .meta(table_meta)
             .build()
             .unwrap();
+        physical_table_info = table_info.clone();
         let physical_tables = match layout {
             PhysicalTableLayout::PerLogical => logical_physical_names
                 .iter()
@@ -1246,7 +1290,7 @@ async fn build_test_table_provider_with_tsid_tag_names_and_physical_tables_and_t
     // The scope is what discovery consults before it reads anything, and its default declines, so
     // a fixture that wants discovery to run has to say so.
     let query_ctx = {
-        let mut ctx = (*QueryContext::arc()).clone();
+        let mut ctx = (*base_ctx).clone();
         ctx.set_metric_discovery_scope(SCOPE.with(|scope| {
             scope
                 .borrow()
@@ -1255,7 +1299,10 @@ async fn build_test_table_provider_with_tsid_tag_names_and_physical_tables_and_t
         }));
         Arc::new(ctx)
     };
-    DfTableSourceProvider::new(catalog_list, false, query_ctx, DummyDecoder::arc(), false)
+    let catalog: CatalogManagerRef = catalog_list.clone();
+    let provider =
+        DfTableSourceProvider::new(catalog_list, false, query_ctx, DummyDecoder::arc(), false);
+    (provider, catalog, physical_table_info)
 }
 
 thread_local! {
@@ -1279,6 +1326,32 @@ fn metric_discovery_specs(names: &[&str]) -> (Vec<TableSpec>, Vec<Vec<String>>) 
 async fn metric_discovery_provider(names: &[&str]) -> DfTableSourceProvider {
     let (specs, tags) = metric_discovery_specs(names);
     build_test_table_provider_with_tsid_tag_names(&specs, &tags, None).await
+}
+
+/// The metric discovery fixture with its catalog and physical table exposed, so a test can give
+/// the distributed planner a route for the table the discovered scans read.
+async fn metric_discovery_provider_with_catalog(
+    names: &[&str],
+    tag: &str,
+) -> (DfTableSourceProvider, CatalogManagerRef, TableInfo) {
+    let specs = names
+        .iter()
+        .map(|name| ((DEFAULT_SCHEMA_NAME.to_string(), (*name).to_string()), 1, 1))
+        .collect::<Vec<_>>();
+    let tags = names
+        .iter()
+        .map(|_| vec![tag.to_string()])
+        .collect::<Vec<_>>();
+    let times = vec!["timestamp".to_string(); specs.len()];
+    build_test_table_provider_with_tsid_tag_fields_and_ctx(
+        &specs,
+        &tags,
+        None,
+        &times,
+        vec![],
+        QueryContext::arc(),
+    )
+    .await
 }
 
 /// `MAX_DISCOVERED_SCANS + 2` metric tables: `metric_0000` carries `field_1`, every other table
@@ -2823,8 +2896,26 @@ async fn native_metric_discovery_limit_refuses_independent_scans() {
 async fn distinctly_named_value_fields_provider(
     tables: &[(&str, &[&str])],
 ) -> DfTableSourceProvider {
+    let tables = tables
+        .iter()
+        .map(|(name, fields)| {
+            (
+                *name,
+                *fields,
+                ConcreteDataType::timestamp_millisecond_datatype(),
+            )
+        })
+        .collect::<Vec<_>>();
+    value_fields_provider_with_units(&tables).await
+}
+
+/// [`distinctly_named_value_fields_provider`] with the unit each pair of tables stores its time
+/// index in.
+async fn value_fields_provider_with_units(
+    tables: &[(&str, &[&str], ConcreteDataType)],
+) -> DfTableSourceProvider {
     let catalog_list = MemoryCatalogManager::with_default_setup();
-    for (index, (name, fields)) in tables.iter().enumerate() {
+    for (index, (name, fields, time_index)) in tables.iter().enumerate() {
         let physical = format!("{name}_phy");
         let physical_table_id = 512 + index as u32;
         let table_id = 1024 + index as u32;
@@ -2841,12 +2932,7 @@ async fn distinctly_named_value_fields_provider(
                     false,
                 ),
                 ColumnSchema::new("host", ConcreteDataType::string_datatype(), false),
-                ColumnSchema::new(
-                    "timestamp",
-                    ConcreteDataType::timestamp_millisecond_datatype(),
-                    false,
-                )
-                .with_time_index(true),
+                ColumnSchema::new("timestamp", time_index.clone(), false).with_time_index(true),
             ];
             for field in fields.iter() {
                 columns.push(ColumnSchema::new(
@@ -2890,12 +2976,7 @@ async fn distinctly_named_value_fields_provider(
         {
             let mut columns = vec![
                 ColumnSchema::new("host", ConcreteDataType::string_datatype(), false),
-                ColumnSchema::new(
-                    "timestamp",
-                    ConcreteDataType::timestamp_millisecond_datatype(),
-                    false,
-                )
-                .with_time_index(true),
+                ColumnSchema::new("timestamp", time_index.clone(), false).with_time_index(true),
             ];
             for field in fields.iter() {
                 columns.push(ColumnSchema::new(
@@ -3043,7 +3124,7 @@ async fn native_metric_discovery_redeclares_the_value_field_two_tables_name_diff
         .as_any()
         .downcast_ref::<FrameRedeclare>()
         .unwrap_or_else(|| panic!("the second metric has no re-declaration: {display}"));
-    assert_eq!(redeclare.field(), "temperature", "{display}");
+    assert_eq!("temperature", redeclare.field(), "{display}");
     let [LogicalPlan::Extension(source)] = redeclare.inputs().as_slice() else {
         panic!("the re-declaration does not sit on one source: {display}");
     };
@@ -3716,6 +3797,287 @@ async fn native_metric_discovery_reads_no_table_for_a_field_selection_no_field_p
             "`{query}` answered rows over a selection that reads no table: {batches:?}"
         );
     }
+}
+
+/// `plan` counted by merge scan and by frame re-declaration. A re-declaration must be answered by
+/// a merge scan: one shipped inside a merge scan would be a re-declaration a region runs.
+fn merge_scans_and_redeclarations(plan: &LogicalPlan) -> (usize, usize) {
+    fn walk(plan: &LogicalPlan, merges: &mut usize, redeclarations: &mut usize) {
+        if let LogicalPlan::Extension(extension) = plan {
+            if extension.node.as_any().is::<MergeScanLogicalPlan>() {
+                *merges += 1;
+                return;
+            }
+            if extension.node.as_any().is::<FrameRedeclare>() {
+                *redeclarations += 1;
+                // A re-declaration is answered by a merge scan, never carried into one.
+                let inputs = plan.inputs();
+                let [input] = inputs.as_slice() else {
+                    panic!("a re-declaration has one input: {plan:?}");
+                };
+                assert!(
+                    matches!(input, LogicalPlan::Extension(extension)
+                        if extension.node.as_any().is::<MergeScanLogicalPlan>()),
+                    "the re-declaration was shipped to a region: {plan:?}"
+                );
+            }
+        }
+        for input in plan.inputs() {
+            walk(input, merges, redeclarations);
+        }
+    }
+    let (mut merges, mut redeclarations) = (0, 0);
+    walk(plan, &mut merges, &mut redeclarations);
+    (merges, redeclarations)
+}
+
+/// The metrics the merge scans of `plan` read in their own region, through the source itself.
+fn remote_source_metrics(plan: &LogicalPlan) -> Vec<String> {
+    fn collect(plan: &LogicalPlan, out: &mut Vec<String>) {
+        if let LogicalPlan::Extension(extension) = plan
+            && let Some(merge) = extension
+                .node
+                .as_any()
+                .downcast_ref::<MergeScanLogicalPlan>()
+        {
+            let LogicalPlan::Extension(remote) = merge.input() else {
+                panic!("a merge scan reads one plan: {plan:?}");
+            };
+            let source = remote
+                .node
+                .as_any()
+                .downcast_ref::<RawSeriesSource>()
+                .unwrap_or_else(|| panic!("the region reads a source: {plan:?}"));
+            out.push(source.metric_name().to_string());
+            return;
+        }
+        for input in plan.inputs() {
+            collect(input, out);
+        }
+    }
+    let mut sources = Vec::new();
+    collect(plan, &mut sources);
+    sources.sort();
+    sources
+}
+
+/// The two discovered metrics whose tables store their time index in different units: `sensor_a`
+/// in milliseconds and `sensor_b` in microseconds, under the same value field name, so only the
+/// unit differs.
+async fn mixed_time_unit_discovery_plan() -> LogicalPlan {
+    build_native_fused_plan_with_provider(
+        r#"{__name__=~"sensor_a|sensor_b", host="h"}"#,
+        true,
+        value_fields_provider_with_units(&[
+            (
+                "sensor_a",
+                &["value"],
+                ConcreteDataType::timestamp_millisecond_datatype(),
+            ),
+            (
+                "sensor_b",
+                &["value"],
+                ConcreteDataType::timestamp_microsecond_datatype(),
+            ),
+        ])
+        .await,
+    )
+    .await
+}
+
+/// A discovered union hands the node above it one unit, so the planner states the finest one the
+/// discovered tables use and widens the coarser source into it above its own scan.
+#[tokio::test]
+async fn native_metric_discovery_widens_the_coarser_source_to_the_finest_time_unit() {
+    let plan = mixed_time_unit_discovery_plan().await;
+    let display = plan.display_indent().to_string();
+    assert_eq!(None, take_reported_decline(), "{display}");
+    let fused = find_fused_series(&plan).unwrap_or_else(|| panic!("no fused node: {display}"));
+    // The node above the union reads the finest unit, which is what its sources publish.
+    for input in fused.tree().root().inputs() {
+        assert_eq!(RawTimeUnit::Microsecond, input.time_unit, "{display}");
+    }
+
+    let union = discovered_union(&plan).unwrap_or_else(|| panic!("no union in {display}"));
+    assert_eq!(2, union.inputs.len(), "{display}");
+    // The value field keeps its name; only the unit is widened.
+    assert_eq!(
+        vec!["value".to_string()],
+        frame_value_fields(&union.inputs[0]),
+        "{display}"
+    );
+    let LogicalPlan::Extension(extension) = union.inputs[0].as_ref() else {
+        panic!("the millisecond source is not re-declared: {display}");
+    };
+    let redeclare = extension
+        .node
+        .as_any()
+        .downcast_ref::<FrameRedeclare>()
+        .unwrap_or_else(|| panic!("the millisecond source carries no re-declaration: {display}"));
+    assert_eq!(
+        "value",
+        redeclare.field(),
+        "the widening keeps the shared field name: {display}"
+    );
+    assert_eq!(
+        Some((RawTimeUnit::Millisecond, RawTimeUnit::Microsecond)),
+        redeclare.time_unit(),
+        "{display}"
+    );
+    let [LogicalPlan::Extension(source)] = redeclare.inputs().as_slice() else {
+        panic!("the widening does not sit on one source: {display}");
+    };
+    assert!(
+        source.node.as_any().is::<RawSeriesSource>(),
+        "the widening does not sit on the source: {display}"
+    );
+    // The finest source keeps its own ticks: nothing is inserted above it.
+    assert!(
+        matches!(union.inputs[1].as_ref(), LogicalPlan::Extension(extension)
+            if extension.node.as_any().is::<RawSeriesSource>()),
+        "the microsecond source needs no conversion: {display}"
+    );
+    assert!(
+        display.contains("time_unit=millisecond->microsecond"),
+        "{display}"
+    );
+}
+
+/// A source that both names its one field differently and stores a coarser time unit re-declares
+/// and widens in one node above its scan.
+#[tokio::test]
+async fn native_metric_discovery_renames_and_widens_one_field_together() {
+    let plan = build_native_fused_plan_with_provider(
+        r#"{__name__=~"sensor_a|sensor_b", host="h"}"#,
+        true,
+        value_fields_provider_with_units(&[
+            (
+                "sensor_a",
+                &["value"],
+                ConcreteDataType::timestamp_microsecond_datatype(),
+            ),
+            (
+                "sensor_b",
+                &["temperature"],
+                ConcreteDataType::timestamp_millisecond_datatype(),
+            ),
+        ])
+        .await,
+    )
+    .await;
+    let display = plan.display_indent().to_string();
+    assert_eq!(None, take_reported_decline(), "{display}");
+    let fused = find_fused_series(&plan).unwrap_or_else(|| panic!("no fused node: {display}"));
+    for input in fused.tree().root().inputs() {
+        assert_eq!(RawTimeUnit::Microsecond, input.time_unit, "{display}");
+    }
+
+    let union = discovered_union(&plan).unwrap_or_else(|| panic!("no union in {display}"));
+    assert_eq!(2, union.inputs.len(), "{display}");
+    assert_eq!(
+        vec!["value".to_string()],
+        frame_value_fields(&union.inputs[0]),
+        "{display}"
+    );
+    assert_eq!(
+        vec!["value".to_string()],
+        frame_value_fields(&union.inputs[1]),
+        "{display}"
+    );
+    let LogicalPlan::Extension(extension) = union.inputs[1].as_ref() else {
+        panic!("the millisecond source is not re-declared: {display}");
+    };
+    let redeclare = extension
+        .node
+        .as_any()
+        .downcast_ref::<FrameRedeclare>()
+        .unwrap_or_else(|| panic!("the millisecond source carries no re-declaration: {display}"));
+    assert_eq!("value", redeclare.field(), "{display}");
+    assert_eq!(
+        Some((RawTimeUnit::Millisecond, RawTimeUnit::Microsecond)),
+        redeclare.time_unit(),
+        "{display}"
+    );
+    let [LogicalPlan::Extension(source)] = redeclare.inputs().as_slice() else {
+        panic!("the rename and widening do not sit on one source: {display}");
+    };
+    assert!(
+        source.node.as_any().is::<RawSeriesSource>(),
+        "the rename and widening do not sit on the source: {display}"
+    );
+    assert!(display.contains("fields=[value]"), "{display}");
+    assert!(
+        display.contains("time_unit=millisecond->microsecond"),
+        "{display}"
+    );
+}
+
+/// Each source's scan is bounded in the unit its own table stores, before the union reads one.
+#[tokio::test]
+async fn native_metric_discovery_bounds_each_source_in_its_own_unit() {
+    let plan = mixed_time_unit_discovery_plan().await;
+    let display = plan.display_indent().to_string();
+    assert_eq!(None, take_reported_decline(), "{display}");
+    let bounds = table_scans(&plan)
+        .into_iter()
+        .map(|scan| {
+            (
+                scan.table_name.table().to_string(),
+                scan.filters
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" AND "),
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    assert_eq!(2, bounds.len(), "{display}");
+    assert!(
+        bounds["sensor_a_phy"].contains(
+            "timestamp > TimestampMillisecond(-1000, None) \
+             AND timestamp <= TimestampMillisecond(100000000, None)",
+        ),
+        "{bounds:?}\n{display}"
+    );
+    assert!(
+        bounds["sensor_b_phy"].contains(
+            "timestamp > TimestampMicrosecond(-1000000, None) \
+             AND timestamp <= TimestampMicrosecond(100000000000, None)",
+        ),
+        "{bounds:?}\n{display}"
+    );
+}
+
+/// The widening stays on the frontend, beside the value-field re-declaration: the distributed
+/// planner ships the source alone to its region, so a region converts no ticks and needs no other
+/// source's unit.
+#[tokio::test]
+async fn native_metric_discovery_keeps_the_time_unit_widening_on_the_frontend() {
+    let plan = mixed_time_unit_discovery_plan().await;
+    let state = build_dist_query_engine_state();
+    let config = state.session_state().config_options().clone();
+    let analyzed = state
+        .session_state()
+        .analyzer()
+        .rules
+        .iter()
+        .find(|rule| rule.name() == "DistPlannerAnalyzer")
+        .expect("the distributed planner is an analyzer rule of this state")
+        .analyze(plan, &config)
+        .unwrap();
+    let display = analyzed.display_indent().to_string();
+
+    let (merges, redeclarations) = merge_scans_and_redeclarations(&analyzed);
+    assert_eq!(2, merges, "one merge scan per discovered metric: {display}");
+    assert_eq!(
+        1, redeclarations,
+        "only the coarser metric is widened: {display}"
+    );
+    assert_eq!(
+        vec!["sensor_a".to_string(), "sensor_b".to_string()],
+        remote_source_metrics(&analyzed),
+        "{display}"
+    );
 }
 
 /// The typed empty input a discovered selector that matched no metric is planned as, executed.
@@ -21686,4 +22048,578 @@ async fn native_scalar_broadcast_of_a_match_stays_in_its_segment() {
         "`{query}` broadcasts a scalar over the match in the segment that matches: {}",
         plan.display_indent()
     );
+}
+
+/// The distributed frontend state with a one-region route for the fixture's physical table, so the
+/// planner's whole-series ownership proof can be made.
+async fn dist_query_engine_state_with_single_region(
+    catalog_manager: CatalogManagerRef,
+    physical_table: TableInfo,
+) -> QueryEngineState {
+    let route = RegionRoute {
+        region: Region {
+            id: RegionId::new(physical_table.table_id(), 1),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    dist_query_engine_state_with_routes(catalog_manager, physical_table, vec![route]).await
+}
+
+/// The distributed frontend state with one region per partition expression on the fixture's
+/// physical table, so the ownership proof reads the route expressions and physical metadata.
+async fn dist_query_engine_state_with_partitioned_regions(
+    catalog_manager: CatalogManagerRef,
+    physical_table: TableInfo,
+    partition_expressions: Vec<PartitionExpr>,
+) -> QueryEngineState {
+    let routes = partition_expressions
+        .into_iter()
+        .enumerate()
+        .map(|(index, expression)| RegionRoute {
+            region: Region {
+                id: RegionId::new(physical_table.table_id(), index as u32 + 1),
+                partition_expr: expression.as_json_str().unwrap(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .collect();
+    dist_query_engine_state_with_routes(catalog_manager, physical_table, routes).await
+}
+
+async fn dist_query_engine_state_with_routes(
+    catalog_manager: CatalogManagerRef,
+    physical_table: TableInfo,
+    routes: Vec<RegionRoute>,
+) -> QueryEngineState {
+    let backend = Arc::new(MemoryKvBackend::default());
+    let metadata_manager = TableMetadataManager::new(backend.clone());
+    metadata_manager
+        .create_table_metadata(
+            physical_table.clone(),
+            TableRouteValue::physical(routes),
+            HashMap::new(),
+        )
+        .await
+        .unwrap();
+    let table_route_cache = Arc::new(new_table_route_cache(
+        "native_discovered_split_routes".to_string(),
+        CacheBuilder::new(16).build(),
+        backend.clone(),
+    ));
+    let partition_info_cache = Arc::new(new_partition_info_cache(
+        "native_discovered_split_partitions".to_string(),
+        CacheBuilder::new(16).build(),
+        table_route_cache.clone(),
+    ));
+    let partition_rule_manager = Arc::new(PartitionRuleManager::new(
+        backend,
+        table_route_cache,
+        partition_info_cache,
+    ));
+    QueryEngineState::new(
+        catalog_manager,
+        Some(partition_rule_manager),
+        None,
+        None,
+        None,
+        None,
+        true,
+        Plugins::default(),
+        QueryOptions::default(),
+    )
+}
+
+/// A fold over a discovered selector splits per discovered metric: each metric-bound `Partial`
+/// runs on the regions of its own bare scan, the frontend concatenates their state frames without
+/// deduplicating them, and one `Final` folds the groups. The state `Union` stays above the regions;
+/// a regex discovering one metric feeds the `Final` from its one `Partial` without a `Union`.
+#[tokio::test]
+async fn native_discovered_selector_aggregate_runs_a_partial_per_metric_on_the_regions() {
+    for (query, grouped, single_metric) in [
+        (r#"sum({__name__=~"alpha_total|beta_total"})"#, false, false),
+        (
+            r#"sum by (job) ({__name__=~"alpha_total|beta_total"})"#,
+            true,
+            false,
+        ),
+        (r#"sum({__name__=~"alpha_total"})"#, false, true),
+        (r#"sum(abs({__name__=~"alpha_total"}))"#, false, true),
+        (r#"sum(rate({__name__=~"alpha_total"}[5m]))"#, false, true),
+        (r#"sum(2 * {__name__=~"alpha_total"})"#, false, true),
+        (r#"sum(timestamp({__name__=~"alpha_total"}))"#, false, true),
+        (
+            r#"sum(label_replace({__name__=~"alpha_total"}, "__unit__", "seconds", "job", "(.*)"))"#,
+            false,
+            true,
+        ),
+        (
+            r#"sum(label_replace({__name__=~"alpha_total|beta_total"}, "__unit__", "seconds", "job", "(.*)"))"#,
+            false,
+            false,
+        ),
+    ] {
+        let (provider, catalog_manager, physical_table) =
+            metric_discovery_provider_with_catalog(&["alpha_total", "beta_total"], "job").await;
+        let state =
+            dist_query_engine_state_with_single_region(catalog_manager, physical_table).await;
+        let plan = PromPlanner::stmt_to_plan_with_annotations(
+            provider,
+            &build_eval_stmt(query),
+            &state,
+            None,
+            true,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("`{query}` plans natively: {error}"));
+        let display = plan.display_indent().to_string();
+        let expression = parser::parse(query).unwrap().to_string();
+        let mut expected = vec!["timestamp".to_string(), expression];
+        if grouped {
+            expected.push("job".to_string());
+        }
+        expected.push(METRIC_NAME.to_string());
+        assert_eq!(
+            expected,
+            plan.schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().clone())
+                .collect::<Vec<_>>(),
+            "`{query}` declares the whole statement layout: {display}"
+        );
+        let final_node = find_final_split(&plan)
+            .unwrap_or_else(|| panic!("`{query}` must split into Partial and Final: {display}"));
+        let partial_nodes: Vec<&FusedSeries> = if single_metric {
+            let [child] = final_node.children() else {
+                panic!("`{query}`: a single discovered metric keeps no state union: {display}");
+            };
+            assert!(
+                !matches!(child, LogicalPlan::Union(_)),
+                "`{query}`: a single discovered metric keeps no state union: {display}"
+            );
+            assert_eq!(
+                2,
+                fused_stages(&plan).len(),
+                "`{query}`: one Partial and one Final: {display}"
+            );
+            let LogicalPlan::Extension(extension) = child else {
+                panic!("`{query}`: a state producer is a fused node: {display}");
+            };
+            let partial = extension
+                .node
+                .as_any()
+                .downcast_ref::<FusedSeries>()
+                .unwrap_or_else(|| {
+                    panic!("`{query}`: the state producer is not a fused node: {display}")
+                });
+            vec![partial]
+        } else {
+            let [LogicalPlan::Union(union)] = final_node.children() else {
+                panic!("`{query}`: the states are concatenated above the regions: {display}");
+            };
+            assert_eq!(
+                2,
+                union.inputs.len(),
+                "`{query}`: one state per discovered metric: {display}"
+            );
+            union
+                .inputs
+                .iter()
+                .map(|child| {
+                    let LogicalPlan::Extension(extension) = child.as_ref() else {
+                        panic!("`{query}`: a state producer is a fused node: {display}");
+                    };
+                    extension
+                        .node
+                        .as_any()
+                        .downcast_ref::<FusedSeries>()
+                        .unwrap_or_else(|| {
+                            panic!("`{query}`: the state producer is not a fused node: {display}")
+                        })
+                })
+                .collect()
+        };
+        let mut metrics = Vec::new();
+        let mut labels = Vec::new();
+        for partial in partial_nodes {
+            assert!(
+                matches!(&partial.tree().root().expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial),
+                "`{query}`: the producer exports Partial state: {display}"
+            );
+            metrics.push(
+                partial
+                    .binding()
+                    .metric_name
+                    .as_deref()
+                    .map(|metric| metric.to_string()),
+            );
+            let [LogicalPlan::TableScan(scan)] = partial.children() else {
+                panic!("`{query}`: the producer reads its bare scan: {display}");
+            };
+            assert_eq!("phy", scan.table_name.table(), "`{query}`: {display}");
+            labels = partial.binding().tags.clone();
+        }
+        assert_eq!(
+            if single_metric {
+                vec![Some("alpha_total".to_string())]
+            } else {
+                vec![
+                    Some("alpha_total".to_string()),
+                    Some("beta_total".to_string()),
+                ]
+            },
+            metrics,
+            "`{query}`: each producer names the metric it reads: {display}"
+        );
+        assert!(
+            labels.iter().any(|tag| tag == METRIC_NAME),
+            "`{query}`: the frames keep the name until the fold: {display}"
+        );
+        assert!(
+            labels.iter().any(|tag| tag == "job"),
+            "`{query}`: the frames keep the labels until the fold: {display}"
+        );
+
+        let config = state.session_state().config_options().clone();
+        let analyzed = state
+            .session_state()
+            .analyzer()
+            .rules
+            .iter()
+            .find(|rule| rule.name() == "DistPlannerAnalyzer")
+            .expect("the distributed planner is a rule of this state")
+            .analyze(plan, &config)
+            .unwrap();
+        let analyzed_display = analyzed.display_indent().to_string();
+        let final_analyzed = find_final_split(&analyzed).unwrap_or_else(|| {
+            panic!("`{query}`: the final split survives the analyzer: {analyzed_display}")
+        });
+        let region_children: Vec<&LogicalPlan> = if single_metric {
+            let [child] = final_analyzed.children() else {
+                panic!(
+                    "`{query}`: a single discovered metric keeps no state union: {analyzed_display}"
+                );
+            };
+            assert!(
+                !matches!(child, LogicalPlan::Union(_)),
+                "`{query}`: a single discovered metric keeps no state union: {analyzed_display}"
+            );
+            vec![child]
+        } else {
+            let [LogicalPlan::Union(state_union)] = final_analyzed.children() else {
+                panic!("`{query}`: the state union stays on the frontend: {analyzed_display}");
+            };
+            state_union
+                .inputs
+                .iter()
+                .map(|child| child.as_ref())
+                .collect()
+        };
+        for child in region_children {
+            let LogicalPlan::Extension(extension) = child else {
+                panic!("`{query}`: a region producer is a merge scan: {analyzed_display}");
+            };
+            let merge_scan = extension
+                .node
+                .as_any()
+                .downcast_ref::<crate::dist_plan::MergeScanLogicalPlan>()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "`{query}`: each partial runs in its metric's regions: {analyzed_display}"
+                    )
+                });
+            assert!(
+                !matches!(merge_scan.input(), LogicalPlan::Union(_))
+                    && !merge_scan
+                        .input()
+                        .inputs()
+                        .iter()
+                        .any(|input| matches!(input, LogicalPlan::Union(_))),
+                "`{query}`: no state union crosses into a region: {analyzed_display}"
+            );
+            let partial = find_fused_series(merge_scan.input()).unwrap_or_else(|| {
+                panic!("`{query}`: the region runs the partial producer: {analyzed_display}")
+            });
+            assert!(
+                matches!(&partial.tree().root().expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial),
+                "`{query}`: the region runs the Partial stage: {analyzed_display}"
+            );
+        }
+    }
+}
+
+/// The whole-series route proof covers physical partition columns that are not tags: a tag one
+/// discovered metric lacks (read as NULL) and the hidden `__table_id`, `__tsid` keys. Each
+/// metric-bound `Partial` still runs on the regions and reads its own bare scan.
+#[tokio::test]
+async fn native_discovered_selector_split_runs_on_regions_over_untagged_partition_keys() {
+    let query = r#"sum({__name__=~"alpha_total|beta_total"})"#;
+    let specs = vec![
+        (
+            (DEFAULT_SCHEMA_NAME.to_string(), "alpha_total".to_string()),
+            1,
+            1,
+        ),
+        (
+            (DEFAULT_SCHEMA_NAME.to_string(), "beta_total".to_string()),
+            1,
+            1,
+        ),
+    ];
+    let times = vec!["timestamp".to_string(); 2];
+    for (partition, tag_names, partition_keys, expressions) in [
+        (
+            "a missing tag reads NULL",
+            vec![
+                vec!["job".to_string()],
+                vec!["job".to_string(), "site".to_string()],
+            ],
+            vec![3usize],
+            vec![
+                partition_col("site").lt(Value::String("m".into())),
+                partition_col("site").gt_eq(Value::String("m".into())),
+            ],
+        ),
+        (
+            "the hidden __table_id, __tsid keys",
+            vec![vec!["job".to_string()], vec!["job".to_string()]],
+            vec![0usize, 1],
+            vec![
+                partition_col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                    .lt(Value::UInt32(1024))
+                    .and(partition_col(DATA_SCHEMA_TSID_COLUMN_NAME).lt(Value::UInt64(2))),
+                PartitionExpr::new(
+                    Operand::Expr(
+                        partition_col(DATA_SCHEMA_TABLE_ID_COLUMN_NAME).gt_eq(Value::UInt32(1024)),
+                    ),
+                    RestrictedOp::Or,
+                    Operand::Expr(
+                        partition_col(DATA_SCHEMA_TSID_COLUMN_NAME).gt_eq(Value::UInt64(2)),
+                    ),
+                ),
+            ],
+        ),
+    ] {
+        let (provider, catalog_manager, physical_table) =
+            build_test_table_provider_with_tsid_tag_fields_and_ctx(
+                &specs,
+                &tag_names,
+                None,
+                &times,
+                partition_keys,
+                QueryContext::arc(),
+            )
+            .await;
+        let state = dist_query_engine_state_with_partitioned_regions(
+            catalog_manager,
+            physical_table,
+            expressions,
+        )
+        .await;
+        let plan = PromPlanner::stmt_to_plan_with_annotations(
+            provider,
+            &build_eval_stmt(query),
+            &state,
+            None,
+            true,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{partition}: `{query}` plans natively: {error}"));
+        let display = plan.display_indent().to_string();
+        let final_node = find_final_split(&plan)
+            .unwrap_or_else(|| panic!("{partition}: `{query}` splits: {display}"));
+        let [LogicalPlan::Union(union)] = final_node.children() else {
+            panic!("{partition}: one Partial state per metric stays above the merge: {display}");
+        };
+        assert_eq!(
+            2,
+            union.inputs.len(),
+            "{partition}: one state per discovered metric: {display}"
+        );
+        let mut metrics = Vec::new();
+        for child in &union.inputs {
+            let LogicalPlan::Extension(extension) = child.as_ref() else {
+                panic!("{partition}: a state producer is a fused node: {display}");
+            };
+            let partial = extension
+                .node
+                .as_any()
+                .downcast_ref::<FusedSeries>()
+                .unwrap_or_else(|| {
+                    panic!("{partition}: the state producer is a fused node: {display}")
+                });
+            assert!(
+                matches!(&partial.tree().root().expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial),
+                "{partition}: the region runs the Partial stage: {display}"
+            );
+            let [LogicalPlan::TableScan(scan)] = partial.children() else {
+                panic!("{partition}: the Partial reads its bare scan: {display}");
+            };
+            assert_eq!("phy", scan.table_name.table(), "{partition}: {display}");
+            metrics.push(
+                partial
+                    .binding()
+                    .metric_name
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+        }
+        metrics.sort();
+        assert_eq!(
+            vec!["alpha_total".to_string(), "beta_total".to_string()],
+            metrics,
+            "{partition}: each producer names its metric: {display}"
+        );
+    }
+}
+
+/// Time and non-key partitions may split a series, so the frontend Partial must read the
+/// shared raw source with both metric names restored.
+#[tokio::test]
+async fn native_discovered_selector_split_keeps_original_route_for_split_series_routes() {
+    let query = r#"sum({__name__=~"alpha_total|beta_total"})"#;
+    let specs = vec![
+        (
+            (DEFAULT_SCHEMA_NAME.to_string(), "alpha_total".to_string()),
+            1,
+            1,
+        ),
+        (
+            (DEFAULT_SCHEMA_NAME.to_string(), "beta_total".to_string()),
+            1,
+            1,
+        ),
+    ];
+    let tag_names = vec![vec!["job".to_string()], vec!["job".to_string()]];
+    let times = vec!["timestamp".to_string(); 2];
+    for (partition, partition_keys, expressions) in [
+        (
+            "time index",
+            vec![3usize],
+            vec![
+                partition_col("timestamp")
+                    .lt(Value::Timestamp(Timestamp::new_millisecond(150_000))),
+                partition_col("timestamp")
+                    .gt_eq(Value::Timestamp(Timestamp::new_millisecond(150_000))),
+            ],
+        ),
+        (
+            "non-key value column",
+            vec![4usize],
+            vec![
+                partition_col("field_0").lt(Value::Float64(0.0.into())),
+                partition_col("field_0").gt_eq(Value::Float64(0.0.into())),
+            ],
+        ),
+    ] {
+        let (provider, catalog_manager, physical_table) =
+            build_test_table_provider_with_tsid_tag_fields_and_ctx(
+                &specs,
+                &tag_names,
+                None,
+                &times,
+                partition_keys,
+                QueryContext::arc(),
+            )
+            .await;
+        let state = dist_query_engine_state_with_partitioned_regions(
+            catalog_manager,
+            physical_table,
+            expressions,
+        )
+        .await;
+        let plan = PromPlanner::stmt_to_plan_with_annotations(
+            provider,
+            &build_eval_stmt(query),
+            &state,
+            None,
+            true,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{partition}: `{query}` plans natively: {error}"));
+        let display = plan.display_indent().to_string();
+        let final_node = find_final_split(&plan)
+            .unwrap_or_else(|| panic!("{partition}: `{query}` splits: {display}"));
+        assert!(
+            matches!(&final_node.tree().root().expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Final),
+            "{partition}: `{query}` folds the Partial state: {display}"
+        );
+        let partial = partial_below(final_node).unwrap_or_else(|| {
+            panic!("{partition}: `{query}` keeps a frontend Partial: {display}")
+        });
+        assert!(
+            matches!(&partial.tree().root().expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial),
+            "{partition}: `{query}` exports Partial state: {display}"
+        );
+        let [LogicalPlan::Extension(extension)] = partial.children() else {
+            panic!("{partition}: `{query}` must fold one shared raw source: {display}");
+        };
+        let source = extension
+            .node
+            .as_any()
+            .downcast_ref::<RawSeriesSource>()
+            .unwrap();
+        assert_eq!(
+            source.bindings(),
+            &[
+                (1024, Arc::from("alpha_total")),
+                (1025, Arc::from("beta_total"))
+            ],
+            "{partition}: `{query}` restores both metric names before folding: {display}"
+        );
+    }
+}
+
+/// Without a route proof, the frontend Partial folds a single shared raw source rather than
+/// binding a regional Partial to a bare scan.
+#[tokio::test]
+async fn native_discovered_selector_aggregate_keeps_the_original_route_without_ownership() {
+    for query in [
+        r#"sum({__name__=~"alpha_total|beta_total"})"#,
+        r#"sum by (job) ({__name__=~"alpha_total|beta_total"})"#,
+    ] {
+        let (provider, _, _) =
+            metric_discovery_provider_with_catalog(&["alpha_total", "beta_total"], "job").await;
+        let plan = PromPlanner::stmt_to_plan_with_annotations(
+            provider,
+            &build_eval_stmt(query),
+            &build_dist_query_engine_state(),
+            None,
+            true,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("`{query}` plans natively: {error}"));
+        let display = plan.display_indent().to_string();
+        let final_node = find_final_split(&plan)
+            .unwrap_or_else(|| panic!("`{query}` must split into Partial and Final: {display}"));
+        assert!(
+            matches!(&final_node.tree().root().expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Final),
+            "`{query}` folds the Partial state: {display}"
+        );
+        let partial = partial_below(final_node)
+            .unwrap_or_else(|| panic!("`{query}` keeps a frontend Partial: {display}"));
+        assert!(
+            matches!(&partial.tree().root().expr, NativeExpr::Aggregate { op, .. } if op.stage == AggregateStage::Partial),
+            "`{query}` exports Partial state: {display}"
+        );
+        let [LogicalPlan::Extension(extension)] = partial.children() else {
+            panic!("`{query}` must fold one shared raw source: {display}");
+        };
+        let source = extension
+            .node
+            .as_any()
+            .downcast_ref::<RawSeriesSource>()
+            .unwrap();
+        assert_eq!(
+            source.bindings(),
+            &[
+                (1024, Arc::from("alpha_total")),
+                (1025, Arc::from("beta_total"))
+            ],
+            "`{query}` restores both metric names before folding: {display}"
+        );
+    }
 }

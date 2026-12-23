@@ -420,6 +420,11 @@ pub struct FileMeta {
     /// read guarantee rather than a statement about the encoded bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row_sequence_provenance: Option<RowSequenceProvenance>,
+    /// Sequence that every row of a copied Narthex file had in the source region, if it was
+    /// not the encoded one. It only orders row versions: unlike [`Self::sequence`], it says
+    /// nothing about when this region admitted the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_row_sequence: Option<NonZeroU64>,
     /// Physical encoding, omitted for legacy Parquet files.
     #[serde(default, skip_serializing_if = "FileFormat::is_parquet")]
     pub format: FileFormat,
@@ -506,6 +511,9 @@ impl Debug for FileMeta {
         }
         if let Some(provenance) = &self.row_sequence_provenance {
             debug_struct.field("row_sequence_provenance", provenance);
+        }
+        if let Some(sequence) = &self.copied_row_sequence {
+            debug_struct.field("copied_row_sequence", sequence);
         }
         if self.primary_key_min.is_some() || self.primary_key_max.is_some() {
             debug_struct

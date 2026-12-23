@@ -293,13 +293,15 @@ pub(crate) struct SamplesReader {
 impl SamplesReader {
     /// A foreign file belongs to a different sequence domain. A local file's sequence is
     /// normally only an upper bound; substitute it only when the producer opted in.
+    /// A copied file has no sequence of its own and keeps the one it was read at.
     pub(crate) fn sequence_override(&self, target: RegionId) -> Option<SequenceNumber> {
         let file = self.handle.meta_ref();
-        if file.region_id != target || (!file.preserve_row_sequence && self.use_file_sequence) {
-            file.sequence.map(|seq| seq.get())
-        } else {
-            None
-        }
+        let admitted =
+            file.region_id != target || (!file.preserve_row_sequence && self.use_file_sequence);
+        file.sequence
+            .filter(|_| admitted)
+            .or(file.copied_row_sequence)
+            .map(|seq| seq.get())
     }
 
     pub(crate) async fn open_cached(

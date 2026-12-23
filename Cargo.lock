@@ -13916,7 +13916,6 @@ dependencies = [
  "datafusion-expr",
  "datafusion-pg-catalog",
  "datatypes",
- "derive_builder 0.20.2",
  "either",
  "futures",
  "futures-util",
