@@ -1050,11 +1050,31 @@ pub struct DiscoveredRawSource {
     pub tags: Vec<String>,
 }
 
-/// Extracts the inputs and bindings behind `plan` when it is one [`RawSeriesSource`] or the
+/// A discovered raw source borrowed from its plan to check its table and scan and route it.
+#[derive(Clone, Copy)]
+pub struct DiscoveredRawSourceRef<'a> {
+    /// The bare scan the source reads.
+    pub input: &'a LogicalPlan,
+    /// The metric the source binds its series to.
+    pub metric: &'a str,
+    pub tags: &'a [String],
+}
+
+impl From<DiscoveredRawSourceRef<'_>> for DiscoveredRawSource {
+    fn from(source: DiscoveredRawSourceRef<'_>) -> Self {
+        Self {
+            input: source.input.clone(),
+            metric: Some(Arc::from(source.metric)),
+            tags: source.tags.to_vec(),
+        }
+    }
+}
+
+/// Borrows the scans and bindings behind `plan` when it is one [`RawSeriesSource`] or the
 /// `Union` of them, all reading one physical table without merging label sets. Only direct
 /// [`RawSeriesSource`] nodes are accepted - a frame redeclaration is not accepted as one - and
 /// their layouts are not compared here.
-pub fn discovered_raw_sources(plan: &LogicalPlan) -> Option<Vec<DiscoveredRawSource>> {
+pub fn discovered_raw_sources(plan: &LogicalPlan) -> Option<Vec<DiscoveredRawSourceRef<'_>>> {
     let (sources, single): (&[Arc<LogicalPlan>], Option<&LogicalPlan>) = match plan {
         LogicalPlan::Union(union) => (union.inputs.as_slice(), None),
         single => (&[], Some(single)),
@@ -1080,10 +1100,10 @@ pub fn discovered_raw_sources(plan: &LogicalPlan) -> Option<Vec<DiscoveredRawSou
         if *table.get_or_insert(&table_scan.table_name) != &table_scan.table_name {
             return None;
         }
-        scans.push(DiscoveredRawSource {
-            input: scan.clone(),
-            metric: Some(Arc::from(source.metric_name())),
-            tags: source.tags().to_vec(),
+        scans.push(DiscoveredRawSourceRef {
+            input: scan,
+            metric: source.metric_name(),
+            tags: source.tags(),
         });
     }
     Some(scans)
@@ -1303,6 +1323,7 @@ impl RegionalPlacement {
             let publish_grid = fused_publish_grid(local.root(), grid);
             let mut plans = Vec::with_capacity(sources.len());
             for source in sources {
+                let source = DiscoveredRawSource::from(source);
                 let binding = FusedSeriesBinding {
                     grid: Arc::clone(&publish_grid),
                     time_index: time_index.clone(),

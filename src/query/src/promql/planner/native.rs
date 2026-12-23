@@ -1873,91 +1873,98 @@ impl PromPlanner {
         };
         let split_candidate = matches!(&split, Ok(Some(_)));
         let has_split_series = prepared.iter().any(|input| input.6);
-        let discovered =
-            if split_candidate && spans_regions && statement_kind == Some(FieldKind::Float) {
-                segment::discovered_raw_sources(&prepared[0].0)
-            } else {
-                None
-            };
         // A splittable aggregate over one bare scan, or over a discovered selector's per-metric
         // bare scans of one physical table, can run its `Partial` on the regions and ship aggregate
         // state instead of raw samples to the `Final` above them. A `Partial` cannot reconcile a
         // series split across regions, so the routes must prove none is. Histogram inputs stay
         // above too: the infos a `Partial` records on skipped histogram samples go to the
         // collector of the process that runs it.
-        let partial_candidate = (single_bare_scan || discovered.is_some())
-            && native_tree_supported(&tree)
-            && statement_kind != Some(FieldKind::Histogram)
-            && required_placement
-            && split_candidate;
-        let partial_input = discovered
-            .as_ref()
-            .and_then(|inputs| inputs.first())
-            .map_or(&prepared[0].0, |input| &input.input);
-        let partial_on_regions = if partial_candidate {
-            self.routes_keep_series_in_one_region(partial_input, query_engine_state)
-                .await?
-        } else {
-            false
+        let (partial_candidate, partial_on_regions, split_discovered) = {
+            let discovered =
+                if split_candidate && spans_regions && statement_kind == Some(FieldKind::Float) {
+                    segment::discovered_raw_sources(&prepared[0].0)
+                } else {
+                    None
+                };
+            let partial_candidate = (single_bare_scan || discovered.is_some())
+                && native_tree_supported(&tree)
+                && statement_kind != Some(FieldKind::Histogram)
+                && required_placement
+                && split_candidate;
+            let partial_input = discovered
+                .as_ref()
+                .and_then(|inputs| inputs.first())
+                .map_or(&prepared[0].0, |input| input.input);
+            let partial_on_regions = if partial_candidate {
+                self.routes_keep_series_in_one_region(partial_input, query_engine_state)
+                    .await?
+            } else {
+                false
+            };
+            (
+                partial_candidate,
+                partial_on_regions,
+                partial_on_regions && discovered.is_some(),
+            )
         };
         // The compiler assigns a distinct source index to each selector occurrence. Fetch
         // the routing fact once per table, before folding the tree from those occurrences.
-        let placement =
-            if spans_regions && !partial_candidate && statement_kind == Some(FieldKind::Float) {
-                let mut routes = vec![SelectorRoute::default(); prepared.len()];
-                let mut tables = HashMap::new();
-                for (input, (scan, _, metric, _, tags, _, split)) in
-                    compiled.inputs.iter().zip(prepared.iter())
-                {
-                    let (table_name, bare_scan) = match scan {
-                        LogicalPlan::TableScan(table) if metric.is_some() => {
-                            (table.table_name.clone(), scan.clone())
-                        }
-                        _ => {
-                            let Some(sources) = segment::discovered_raw_sources(scan) else {
-                                continue;
-                            };
-                            let Some(source) = sources.first() else {
-                                continue;
-                            };
-                            let LogicalPlan::TableScan(table) = &source.input else {
-                                continue;
-                            };
-                            (table.table_name.clone(), source.input.clone())
-                        }
-                    };
-                    let proved = if let Some(proved) = tables.get(&table_name) {
-                        *proved
-                    } else {
-                        let proved = self
-                            .routes_keep_series_in_one_region(&bare_scan, query_engine_state)
-                            .await?;
-                        tables.insert(table_name, proved);
-                        proved
-                    };
-                    if !*split || proved {
-                        routes[input.source_index] = SelectorRoute {
-                            whole_series: proved,
-                            keys_survive_metadata_drop: keys_survive_metadata_drop(
-                                // A discovered source names its metric separately; that synthetic
-                                // name is not one of its stored key tags.
-                                tags.iter()
-                                    .map(String::as_str)
-                                    .filter(|tag| *tag != METRIC_NAME),
-                            ),
+        let placement = if spans_regions
+            && !partial_candidate
+            && statement_kind == Some(FieldKind::Float)
+        {
+            let mut routes = vec![SelectorRoute::default(); prepared.len()];
+            let mut tables = HashMap::new();
+            for (input, (scan, _, metric, _, tags, _, split)) in
+                compiled.inputs.iter().zip(prepared.iter())
+            {
+                let (table_name, bare_scan) = match scan {
+                    LogicalPlan::TableScan(table) if metric.is_some() => (&table.table_name, scan),
+                    _ => {
+                        let Some(sources) = segment::discovered_raw_sources(scan) else {
+                            continue;
                         };
+                        let Some(source) = sources.first() else {
+                            continue;
+                        };
+                        let LogicalPlan::TableScan(table) = source.input else {
+                            continue;
+                        };
+                        (&table.table_name, source.input)
                     }
-                }
-                let candidates = single_bare_scan && subquery_root.is_none();
-                if routes.iter().any(|route| route.whole_series) {
-                    regional_placement(&tree, &routes, &runtime_source_tags, candidates)
-                        .context(DataFusionPlanningSnafu)?
+                };
+                let proved = if let Some(proved) = tables.get(table_name) {
+                    *proved
                 } else {
-                    None
+                    let proved = self
+                        .routes_keep_series_in_one_region(bare_scan, query_engine_state)
+                        .await?;
+                    tables.insert(table_name.clone(), proved);
+                    proved
+                };
+                if !*split || proved {
+                    routes[input.source_index] = SelectorRoute {
+                        whole_series: proved,
+                        keys_survive_metadata_drop: keys_survive_metadata_drop(
+                            // A discovered source names its metric separately; that synthetic
+                            // name is not one of its stored key tags.
+                            tags.iter()
+                                .map(String::as_str)
+                                .filter(|tag| *tag != METRIC_NAME),
+                        ),
+                    };
                 }
+            }
+            let candidates = single_bare_scan && subquery_root.is_none();
+            if routes.iter().any(|route| route.whole_series) {
+                regional_placement(&tree, &routes, &runtime_source_tags, candidates)
+                    .context(DataFusionPlanningSnafu)?
             } else {
                 None
-            };
+            }
+        } else {
+            None
+        };
         let window_on_regions = single_bare_scan
             && !required_placement
             && placement.as_ref().is_some_and(RegionalPlacement::at_root);
@@ -2074,18 +2081,23 @@ impl PromPlanner {
                 if format == FusedOutputFormat::SeriesFrame && frame_metadata.is_none() {
                     return Ok(declined("frame_operand_needs_an_evaluated_layout"));
                 }
-                let inputs = match discovered {
-                    Some(inputs) if partial_on_regions => inputs,
-                    _ => {
-                        let Some(rawinput) = children.into_iter().next() else {
-                            return Ok(declined("split_aggregate_has_no_input"));
-                        };
-                        vec![segment::DiscoveredRawSource {
-                            input: rawinput,
-                            tags: tags.clone(),
-                            metric: metric.clone(),
-                        }]
-                    }
+                let inputs = if split_discovered
+                    && let Some(sources) =
+                        children.first().and_then(segment::discovered_raw_sources)
+                {
+                    sources
+                        .into_iter()
+                        .map(segment::DiscoveredRawSource::from)
+                        .collect()
+                } else {
+                    let Some(rawinput) = children.into_iter().next() else {
+                        return Ok(declined("split_aggregate_has_no_input"));
+                    };
+                    vec![segment::DiscoveredRawSource {
+                        input: rawinput,
+                        tags: tags.clone(),
+                        metric: metric.clone(),
+                    }]
                 };
                 let node = plan_split_aggregate(
                     Arc::from(expression.as_str()),
