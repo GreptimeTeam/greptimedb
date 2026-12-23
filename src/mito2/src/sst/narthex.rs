@@ -707,6 +707,9 @@ async fn write_samples_inner(
     let SstWriteContext {
         guard,
         cancellation,
+        // Narthex parts are written directly; the bypass hook covers Parquet.
+        #[cfg(feature = "enterprise")]
+            remote_write: _,
     } = options.context;
     if options.op_type == OperationType::Compact {
         source = crate::series_index::samples::writer::coalesce_compaction_batches(source);
@@ -1886,6 +1889,7 @@ mod sidecar_tests {
                         events: Arc::clone(&events),
                     })),
                     cancellation: None,
+                    ..Default::default()
                 },
                 cache: None,
             },
