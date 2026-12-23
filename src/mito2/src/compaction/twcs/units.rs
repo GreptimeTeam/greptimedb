@@ -54,7 +54,7 @@
 //! - A split only starts a new file once the current one reaches the size
 //!   threshold, and outputs are not larger than inputs in total, so
 //!   [`PickLimits::predicted_outputs`] bounds the output count.
-//! - Narthex never splits, so every merge has exactly one output.
+//! - Narthex never splits, so every merge has at most one output.
 //!
 //! # Rewrite cost without output splits
 //!
@@ -62,8 +62,9 @@
 //! bounded by a number of output files. A Narthex file grows with every merge.
 //! Its reductions instead require that no input outweighs the others together.
 //! Each such merge moves a byte into a merge at least twice the size of the file
-//! it came from, so growing files of size `s` into a window of size `S` rewrites
-//! a byte at most `log2(S / s)` times. Overlap resolution keeps its own limits.
+//! it came from. If merges do not shrink the data, growing files of size `s` into
+//! a window of size `S` rewrites a byte at most `log2(S / s)` times. Overlap
+//! resolution, mixed L0/L1 merges and LastNonNull closures have their own limits.
 //!
 //! `test_closed_merges_terminate` and `test_active_l1_picks_terminate` replay
 //! random windows with outputs written under these rules.
@@ -409,6 +410,16 @@ fn pick_closed_merge_candidates(
             && limits.within_reduction_cost(stats, reduction);
         if (stats.conflicts > 0 && !options.allow_conflicts)
             || (!reduces_files && stats.conflicts == 0)
+        {
+            return;
+        }
+        // With a single output, a unit without conflicts would join an overlap
+        // merge at any size: it neither adds outputs nor unbalances a component.
+        if !reduces_files
+            && !limits.splits_output
+            && range.clone().any(|p| {
+                units[p].conflicts == 0 && !pairs[p].iter().any(|other| range.contains(other))
+            })
         {
             return;
         }
@@ -2230,6 +2241,24 @@ mod tests {
             |files| (files.len(), 0),
         );
         assert!(steps > 200);
+    }
+
+    #[rstest::rstest]
+    fn test_single_output_overlap_merge_skips_conflict_free_files(
+        #[values(false, true)] allow_unbalanced: bool,
+    ) {
+        let files = [
+            file(0, 10, b"a", b"z", 100 * MAX_OUTPUT),
+            file(20, 30, b"a", b"z", 1),
+            file(20, 30, b"a", b"z", 1),
+        ];
+        let mut options = closed_merge_options(MAX_OUTPUT);
+        options.limits.splits_output = false;
+        options.allow_unbalanced = allow_unbalanced;
+        let [reducing, overlap] =
+            pick_closed_merge_by_class(&files, &primary_key_mapper_for_test(), options);
+        assert_eq!(ids(&files[1..]), ids(&reducing.unwrap().inputs));
+        assert!(overlap.is_none());
     }
 
     #[test]

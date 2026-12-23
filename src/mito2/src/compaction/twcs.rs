@@ -454,7 +454,7 @@ impl TwcsPicker {
         // Filter out large files in append mode - they won't benefit from compaction
         // when the output is split back into files of the same size.
         if self.append_mode
-            && let Some(max_size) = self.max_output_file_size
+            && let Some(max_size) = self.split_size()
         {
             let (kept_files, ignored_files) = files
                 .into_iter()
@@ -4976,7 +4976,6 @@ mod tests {
             peer,
         ];
         let output = TwcsPicker {
-            splits_output: true,
             append_mode,
             ..priority_test_picker(2)
         }
@@ -5022,7 +5021,6 @@ mod tests {
         });
         for append_mode in [false, true] {
             let picker = TwcsPicker {
-                splits_output: true,
                 append_mode,
                 ..priority_test_picker(1)
             };
@@ -5930,9 +5928,9 @@ mod tests {
         assert_eq!(5, output[0].inputs.len());
     }
 
-    /// Picks from an L1-only window `[0, 1h)` with the default options, while
+    /// Picks from files of the window `[0, 1h)` with the default options, while
     /// the region writes to `active_window`.
-    async fn pick_default_l1_window(
+    async fn pick_with_default_options(
         sst_format: FormatType,
         append_mode: bool,
         active_window: i64,
@@ -5956,20 +5954,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_narthex_merges_l1_files_above_max_output_size() {
+    async fn test_narthex_merges_files_above_max_output_size() {
         const GB: u64 = 1 << 30;
         const MINUTE: i64 = 60_000;
-        let l1_file = |start, end, size| {
+        let new_file = |level, start, end, size| {
             new_file_handle_with_size_sequence_and_primary_key_range(
                 FileId::random(),
                 start,
                 end,
-                1,
+                level,
                 1,
                 size,
                 pk_range(b"a", b"z"),
             )
         };
+        let l1_file = |start, end, size| new_file(1, start, end, size);
+        let l0_files: Vec<_> = (0..4)
+            .map(|i| new_file(0, 15 * i * MINUTE, 15 * (i + 1) * MINUTE - 1, GB))
+            .collect();
+        let active_l1_files: Vec<_> = (0..16)
+            .map(|i| l1_file(3 * i * MINUTE, 3 * (i + 1) * MINUTE - 1, GB))
+            .collect();
         let quarters: Vec<_> = (0..4)
             .map(|i| l1_file(15 * i * MINUTE, 15 * (i + 1) * MINUTE - 1, 3 * GB / 2))
             .collect();
@@ -5982,8 +5987,11 @@ mod tests {
             l1_file(0, 60 * MINUTE - 1, GB),
         ];
 
-        let (settling, inactive) = (3600, 7200);
+        let (active, settling, inactive) = (0, 3600, 7200);
         for (case, files, append_mode, active_window, expected) in [
+            ("active L0", &l0_files, false, active, 4),
+            ("active L1", &active_l1_files, false, active, 16),
+            ("inactive L0", &l0_files, false, inactive, 4),
             ("disjoint files", &quarters, false, inactive, 4),
             ("append mode", &quarters, true, inactive, 4),
             ("spanning late file", &with_late_file, false, inactive, 5),
@@ -5992,12 +6000,13 @@ mod tests {
             ("dominant overlap", &dominated_overlap, false, inactive, 0),
         ] {
             let narthex =
-                pick_default_l1_window(FormatType::Narthex, append_mode, active_window, files)
+                pick_with_default_options(FormatType::Narthex, append_mode, active_window, files)
                     .await;
             assert_eq!(expected, narthex, "{case}");
             // Parquet would split the output back into as many files.
             let parquet =
-                pick_default_l1_window(FormatType::Flat, append_mode, active_window, files).await;
+                pick_with_default_options(FormatType::Flat, append_mode, active_window, files)
+                    .await;
             assert_eq!(0, parquet, "{case}");
         }
     }
