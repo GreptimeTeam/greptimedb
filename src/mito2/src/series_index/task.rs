@@ -771,7 +771,15 @@ impl SeriesIndexTask {
         // An earlier pass may have parked the queue on the local slot. Retry it once and
         // park again if the slot is still busy.
         self.waits_for_local_slot = false;
-        while self.resources.state.is_running() {
+        // Regions whose attempt must run locally while this worker's only slot is busy.
+        // They are set aside so remote work queued behind them still starts, and go back
+        // in front of the queue when the pass ends.
+        let mut parked = Vec::new();
+        // One pass looks at the regions queued when it started. Anything it requeues waits
+        // for the next pass, so a busy slot cannot spin here.
+        let mut budget = self.ready.len();
+        while self.resources.state.is_running() && budget > 0 {
+            budget -= 1;
             let Some(region_id) = self.ready.pop_front() else {
                 break;
             };
@@ -905,9 +913,8 @@ impl SeriesIndexTask {
                             );
                         }
                         drop(dispatch_permit);
-                        self.requeue(region_id, wake);
-                        self.waits_for_local_slot = true;
-                        break;
+                        parked.push((region_id, wake));
+                        continue;
                     }
                 }
             } else {
@@ -916,6 +923,13 @@ impl SeriesIndexTask {
             let manual = self.next_pending_manual(region_id);
             self.spawn_attempt(region, selected, dispatch_permit, local_permit, manual);
         }
+        let parked_local_work = !parked.is_empty();
+        for (region_id, wake) in parked.into_iter().rev() {
+            self.requeue(region_id, wake);
+        }
+        // Only the local driver can resume these regions. Awaiting a dispatch permit for
+        // them would re-acquire and drop it without making progress.
+        self.waits_for_local_slot = parked_local_work;
     }
 
     fn spawn_attempt(
@@ -2119,6 +2133,23 @@ mod tests {
         region
     }
 
+    /// Creates a region whose own compaction options are authoritative and leave remote
+    /// merging disabled, so its attempts always run in the worker's local slot.
+    async fn create_local_only_series_region(
+        engine: &MitoEngine,
+        region_id: RegionId,
+    ) -> MitoRegionRef {
+        let mut create = sparse_metric_create_request("narthex");
+        create
+            .options
+            .insert("compaction.type".to_string(), "twcs".to_string());
+        engine
+            .handle_request(region_id, RegionRequest::Create(create))
+            .await
+            .unwrap();
+        engine.get_region(region_id).unwrap()
+    }
+
     async fn create_empty_series_region(engine: &MitoEngine, region_id: RegionId) -> MitoRegionRef {
         engine
             .handle_request(
@@ -2474,6 +2505,99 @@ mod tests {
             QUEUED_REGIONS as usize,
             "every ready region is still either dispatched or queued"
         );
+        let _ = tokio::time::timeout(Duration::from_secs(10), task.drivers.next()).await;
+        engine.stop().await.unwrap();
+    }
+
+    /// A local-only region parked on the busy local slot must not hold back a
+    /// remote-capable region queued behind it.
+    #[tokio::test]
+    async fn test_mixed_queue_dispatches_remote_work_past_a_busy_local_slot() {
+        let (job_tx, mut job_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (result_tx, result_rx) = oneshot::channel();
+        let plugins = remote_plugins(Arc::new(HoldingMerger {
+            jobs: job_tx,
+            result: std::sync::Mutex::new(Some(result_rx)),
+        }));
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine_with_plugins(
+                MitoConfig {
+                    experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                    schedule_compaction_after_edit: false,
+                    ..Default::default()
+                },
+                plugins.clone(),
+            )
+            .await;
+        let local_id = RegionId::new(1024, 0);
+        let local_region = create_local_only_series_region(&engine, local_id).await;
+        seed_series_indexes(
+            &local_region,
+            local_id,
+            (0..MERGE_FAN_IN).map(|_| (0, 0, 1024)),
+        )
+        .await;
+        let remote_id = RegionId::new(1024, 1);
+        create_series_region(&engine, remote_id, Some(true)).await;
+        let remote_region = engine.get_region(remote_id).unwrap();
+        seed_series_indexes(
+            &remote_region,
+            remote_id,
+            (0..MERGE_FAN_IN).map(|_| (0, 0, 1024)),
+        )
+        .await;
+
+        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
+        let regions = Arc::new(RegionMap::default());
+        regions.insert_region(local_region);
+        regions.insert_region(remote_region);
+        let resources = Arc::new(SeriesTaskResources {
+            worker_id: 0,
+            write_cache: None,
+            regions,
+            schema_metadata_manager: env.get_schema_metadata_manager(),
+            state: Arc::new(state),
+            plugins,
+            unknown_file_lingering_time: Duration::from_secs(24 * 60 * 60),
+            local_semaphore: Arc::new(Semaphore::new(1)),
+            periodic_maintenance_runs: AtomicUsize::new(0),
+        });
+        let mut task =
+            test_series_index_task(resources.clone(), receiver, Duration::from_secs(3600));
+
+        // The worker's only slot is busy, so the local-only region cannot start. The
+        // remote-capable region behind it still has to be dispatched.
+        let busy = resources
+            .local_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        task.enqueue_ready(local_id, MaintenanceTrigger::Periodic);
+        task.enqueue_ready(remote_id, MaintenanceTrigger::Periodic);
+        task.try_schedule_ready(None);
+
+        let job = tokio::time::timeout(Duration::from_secs(10), job_rx.recv())
+            .await
+            .expect("the remote-capable region must not wait for the busy local slot")
+            .expect("the remote merge job");
+        assert_eq!(job.merge_input.inputs.len(), MERGE_FAN_IN);
+        assert_eq!(task.drivers.len(), 1);
+        assert!(
+            task.ready.contains(&local_id),
+            "the local-only region stays queued for the local slot"
+        );
+        assert!(!task.ready.contains(&remote_id));
+        assert_eq!(
+            task.dispatch_semaphore.available_permits(),
+            0,
+            "only the dispatched remote attempt holds a node-wide permit"
+        );
+        assert!(task.waits_for_local_slot);
+
+        drop(busy);
+        drop(result_tx);
         let _ = tokio::time::timeout(Duration::from_secs(10), task.drivers.next()).await;
         engine.stop().await.unwrap();
     }
