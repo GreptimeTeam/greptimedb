@@ -2540,7 +2540,7 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case(2)]
+    #[case(3)]
     #[case(DEFAULT_MERGE_FAN_IN)]
     #[case(8)]
     fn test_many_series_groups_match_repeated_picks(#[case] fan_in: usize) {
@@ -2580,6 +2580,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The smallest fan-in still merges a bucket whose files never repeat a size, which a
+    /// pair cannot do under the balance rule.
+    #[test]
+    fn test_smallest_fan_in_merges_distinct_sizes() {
+        let files = [1024u64, 1025, 1026].map(|size| {
+            let mut meta = timed_file(1, 0, 0).meta_ref().clone();
+            meta.file_id = FileId::from_bytes([size as u8; 16]);
+            meta.file_size = size;
+            FileHandle::new(meta, crate::test_util::new_noop_file_purger())
+        });
+        let rank = pick_index_merge(files.iter(), None, 3).expect("a group of three");
+        assert_eq!(rank.file_ids.len(), 3);
+        assert_eq!(rank.total_bytes, 1024 + 1025 + 1026);
     }
 
     #[test]
@@ -3416,11 +3431,12 @@ mod tests {
             Some("invalid"),
             Some("0"),
             Some("1"),
+            Some("2"),
             Some("65"),
         ] {
             assert_eq!(parse_merge_fan_in(invalid), 4);
         }
-        for fan_in in [2, 3, 8, 64] {
+        for fan_in in [3, 4, 8, 64] {
             assert_eq!(parse_merge_fan_in(Some(&fan_in.to_string())), fan_in);
         }
     }

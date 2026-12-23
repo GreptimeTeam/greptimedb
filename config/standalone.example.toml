@@ -851,7 +851,7 @@ compress_manifest = false
 
 ## Interval for periodic series-index maintenance. Zero uses the default of 30 minutes.
 ## Set `GREPTIMEDB_SERIES_INDEX_MERGE_FAN_IN` before startup to choose how many files
-## each regular Narthex series-index merge combines (2–64, default 4). Invalid values
+## each regular Narthex series-index merge combines (3–64, default 4). Invalid values
 ## use the default. Upgrade remote executors before changing the fan-in from 4.
 #+ experimental_series_index_maintenance_interval = "30m"
 
