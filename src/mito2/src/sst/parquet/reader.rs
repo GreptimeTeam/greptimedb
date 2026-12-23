@@ -37,8 +37,11 @@ use datatypes::arrow::datatypes::{DataType as ArrowDataType, Int64Type};
 use datatypes::arrow::datatypes::{Field, Schema as ArrowSchema, SchemaRef};
 use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::data_type::ConcreteDataType;
-use datatypes::extension::json::{Json2ExtensionType, is_json2_extension_type};
+use datatypes::extension::json::{
+    Json2ExtensionType, is_json2_extension_type, json2_string_schema,
+};
 use datatypes::prelude::DataType;
+use datatypes::types::json_type::JsonStringEncoding;
 use datatypes::vectors::json::json2_physical_data_type;
 use futures::StreamExt;
 use mito_codec::row_converter::build_primary_key_codec;
@@ -603,6 +606,10 @@ impl ParquetReaderBuilder {
             parquet_to_arrow_schema(parquet_schema_desc, file_metadata.key_value_metadata())
                 .context(ParquetToArrowSchemaSnafu { file: &file_path })?,
         );
+        // Flush can preserve either Utf8 or Utf8View in the Arrow schema.
+        // Decode both directly as views, including reads for compaction.
+        let view_schema = json2_string_schema(&file_schema, JsonStringEncoding::Utf8View);
+        let file_schema = view_schema.as_ref().unwrap_or(&file_schema);
         let mut read_format = FlatReadFormat::new(
             region_meta.clone(),
             read_cols,
@@ -653,7 +660,7 @@ impl ParquetReaderBuilder {
         // Computes the projection mask.
         let parquet_read_cols = read_format.parquet_read_columns();
         let projection_plan =
-            build_projection_plan(parquet_read_cols, parquet_schema_desc, &file_schema)?;
+            build_projection_plan(parquet_read_cols, parquet_schema_desc, file_schema)?;
         let has_nested_projection = parquet_read_cols.has_nested();
         let selection = self
             .row_groups_to_read(&read_format, &parquet_meta, &mut metrics.filter_metrics)
@@ -731,7 +738,9 @@ impl ParquetReaderBuilder {
 
         // Create ArrowReaderMetadata for async stream building.
         let mut arrow_reader_options = ArrowReaderOptions::new();
-        if !read_format
+        if let Some(schema) = view_schema {
+            arrow_reader_options = arrow_reader_options.with_schema(schema);
+        } else if !read_format
             .arrow_schema()
             .fields()
             .iter()
@@ -2882,6 +2891,7 @@ mod tests {
     use std::fmt::{Debug, Formatter};
     use std::sync::{Arc, LazyLock};
 
+    use crate::sst::parquet::PARQUET_METADATA_KEY;
     use api::v1::OpType;
     use common_error::ext::WhateverResult;
     use common_function::scalars::json::json_get::JsonGetWithType;
@@ -2902,18 +2912,21 @@ mod tests {
         Volatility, col, lit,
     };
     use datatypes::arrow::array::{
-        ArrayRef, BinaryDictionaryBuilder, Int64Array, StringArray, StructArray,
+        ArrayRef, AsArray, BinaryDictionaryBuilder, Int64Array, StringArray, StructArray,
         TimestampMillisecondArray, UInt8Array, UInt64Array,
     };
+    use datatypes::arrow::compute::cast;
     use datatypes::arrow::datatypes::{Fields, Schema, UInt32Type};
     use datatypes::arrow::record_batch::RecordBatch;
     use datatypes::extension::json::Json2ExtensionType;
+    use datatypes::json::JsonSettings;
     use datatypes::prelude::ConcreteDataType;
     use datatypes::schema::ColumnSchema;
     use object_store::layers::mock::MockLayerBuilder;
     use object_store::services::Memory;
     use parquet::arrow::ArrowWriter;
     use parquet::arrow::arrow_reader::RowSelector;
+    use parquet::file::metadata::KeyValue;
     use parquet::file::properties::WriterProperties;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use store_api::codec::PrimaryKeyEncoding;
@@ -2932,7 +2945,8 @@ mod tests {
     use crate::sst::parquet::read_columns::{ParquetReadColumn, ParquetReadColumns};
     use crate::sst::parquet::row_group::ParquetFetchMetrics;
     use crate::test_util::sst_util::{
-        new_record_batch_with_custom_sequence, sst_file_handle, sst_region_metadata,
+        new_json2_record_batch_with_settings, new_record_batch_with_custom_sequence,
+        sst_file_handle, sst_region_metadata,
     };
 
     #[rstest::rstest]
@@ -2948,7 +2962,6 @@ mod tests {
         #[case] padding: usize,
         #[case] expected_reads: usize,
     ) {
-        use parquet::file::metadata::KeyValue;
         use parquet::file::properties::EnabledStatistics;
         use tokio::sync::Semaphore;
 
@@ -2959,10 +2972,7 @@ mod tests {
             .set_statistics_enabled(EnabledStatistics::Chunk)
             .set_offset_index_disabled(!has_index)
             .set_key_value_metadata(Some(vec![
-                KeyValue::new(
-                    crate::sst::parquet::PARQUET_METADATA_KEY.to_string(),
-                    source.to_json().unwrap(),
-                ),
+                KeyValue::new(PARQUET_METADATA_KEY.to_string(), source.to_json().unwrap()),
                 KeyValue::new("padding".to_string(), "x".repeat(padding)),
             ]))
             .build();
@@ -3317,7 +3327,7 @@ mod tests {
         );
         let props = WriterProperties::builder()
             .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new(
-                crate::sst::parquet::PARQUET_METADATA_KEY.to_string(),
+                PARQUET_METADATA_KEY.to_string(),
                 source.to_json().unwrap(),
             )]))
             .build();
@@ -4273,6 +4283,58 @@ mod tests {
             PhysicalFilterContext::new_opt(&file_metadata, Some(&expected), &format, &between)
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn test_json2_utf8_sst_decodes_as_views() -> Result<(), Box<dyn std::error::Error>> {
+        let text = "a string longer than twelve bytes";
+        let root = StructArray::from(vec![(
+            Arc::new(Field::new("message", DataType::Utf8, true)),
+            Arc::new(StringArray::from(vec![text, "short"])) as ArrayRef,
+        )]);
+        let (metadata, batch) =
+            new_json2_record_batch_with_settings(JsonSettings::default(), root)?;
+        let schema = json2_string_schema(batch.schema_ref(), JsonStringEncoding::Utf8)
+            .ok_or("expected a JSON2 string field")?;
+        let mut columns = batch.columns().to_vec();
+        columns[0] = cast(batch.column(0), schema.field(0).data_type())?;
+        let batch = RecordBatch::try_new(schema, columns)?;
+        assert_eq!(
+            batch.column(0).as_struct()["message"]
+                .as_string::<i32>()
+                .value(0),
+            text
+        );
+        let props = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![KeyValue::new(
+                PARQUET_METADATA_KEY.to_string(),
+                metadata.to_json()?,
+            )]))
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props))?;
+        writer.write(&batch)?;
+        let store = ObjectStore::new(Memory::default())?;
+        let handle = sst_file_handle(1, 2);
+        let path = handle.file_path("json2", PathType::Bare);
+        store.write(&path, writer.into_inner()?).await?;
+
+        for compaction in [false, true] {
+            let mut reader = ParquetReaderBuilder::new(
+                "json2".into(),
+                PathType::Bare,
+                handle.clone(),
+                store.clone(),
+            )
+            .compaction(compaction)
+            .build()
+            .await?
+            .ok_or("missing SST reader")?;
+            let decoded = reader.next_record_batch().await?.ok_or("missing batch")?;
+            let messages = decoded.column(0).as_struct()["message"].as_string_view();
+            assert_eq!(messages.value(0), text);
+            assert_eq!(messages.value(1), "short");
+        }
+        Ok(())
     }
 
     #[tokio::test]

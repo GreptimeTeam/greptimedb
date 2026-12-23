@@ -860,7 +860,7 @@ fn frozen_shuffled_float_byte_planes() {
         .collect::<Vec<_>>();
     let bits = [0x0123_4567_89ab_cdef, 0x7ff8_0000_0000_0042, 1 << 63];
     let mut encoded = vec![42];
-    codec::append_shuffled_float(&bits.map(Some), &mut encoded);
+    codec::append_shuffled_float(&bits.map(f64::from_bits), &mut encoded);
     assert_eq!(encoded[0], 42);
     assert_eq!(encoded[1..], bytes);
     let decoded = codec::decode_shuffled_float(&bytes, bits.len(), 0..bits.len()).unwrap();
@@ -883,11 +883,15 @@ fn shuffled_float_transpose_preserves_clipped_values_and_tail() {
     let bits: Vec<_> = (1..=267u64)
         .map(|i| 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(i))
         .collect();
-    let mut encoded = Vec::new();
+    let mut encoded = vec![42];
     codec::append_shuffled_float(
-        &bits.iter().copied().map(Some).collect::<Vec<_>>(),
+        &bits.iter().copied().map(f64::from_bits).collect::<Vec<_>>(),
         &mut encoded,
     );
+    assert_eq!(encoded.remove(0), 42);
+    // The decoder shares the encoder's transpose, so check the planes without it.
+    let planes = (0..8).flat_map(|byte| bits.iter().map(move |v| v.to_le_bytes()[byte]));
+    assert!(planes.eq(encoded.iter().copied()));
     for selected in [0..267, 1..129, 4..131, 5..150, 5..37, 9..40, 267..267] {
         let decoded = codec::decode_shuffled_float(&encoded, bits.len(), selected.clone()).unwrap();
         assert!(
@@ -3533,6 +3537,132 @@ async fn aligned_payload_cache_reuses_gap_bytes_across_readers() {
     let mut request = full_request();
     request.memory_pool = Some(pool.clone());
     assert!(reader.read(request).unwrap().try_next().await.is_err());
+    assert_eq!(0, pool.reserved());
+}
+
+/// Scan partitions select different series from the same small IPC page.
+#[tokio::test]
+async fn concurrent_ipc_reads_share_cached_pages() {
+    use crate::cache::{CacheManager, CacheStrategy};
+    use crate::read::scan_util::PartitionMetrics;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    let store = store();
+    let m = metadata();
+    let input = (0..16)
+        .flat_map(|id| (0..3).map(move |t| (1, id, t, 1, 1, Some(t as u64))))
+        .collect::<Vec<_>>();
+    let format = ColumnarSamplesFormat {
+        ipc_pages: true,
+        ..Default::default()
+    };
+    let handle = build(&format, &store, m.clone(), &[batch(&m, &input, false)]).await;
+    let bytes = store.read(&sample_part_path(&handle, 0)).await.unwrap();
+    let [group]: [Group; 1] = part_groups(&bytes.to_bytes()).try_into().unwrap();
+    let metrics = || {
+        PartitionMetrics::new(
+            m.region_id,
+            0,
+            "test",
+            std::time::Instant::now(),
+            true,
+            &Default::default(),
+        )
+    };
+    // Without a time filter, one series reads its whole group in a single window.
+    let whole_group = || {
+        let mut request = full_request();
+        request.selection = select_ids(1, [0]);
+        request
+    };
+    let direct = reader::SamplesReader::open(store.clone(), handle.clone(), REGION_DIR)
+        .await
+        .unwrap();
+    let direct_metrics = metrics();
+    let mut request = whole_group();
+    request.metrics = Some(direct_metrics.clone());
+    let rows = direct.read(request).unwrap().try_collect::<Vec<_>>();
+    assert_eq!(collect_rows(&rows.await.unwrap()), input[..3]);
+    let report = format!("{direct_metrics:?}");
+    let payload = group.root.payload.offset - group.start;
+    assert!(
+        report.contains(&format!("\"fetched\": {payload}")),
+        "{payload} {report}"
+    );
+
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let store = store.layer(
+        MockLayerBuilder::default()
+            .reader_factory(Arc::new(move |path, _, inner| {
+                Box::new(RecordingRead {
+                    inner,
+                    path: path.into(),
+                    reads: observed.clone(),
+                })
+            }))
+            .build()
+            .unwrap(),
+    );
+    let strategy = CacheStrategy::EnableAll(Arc::new(
+        CacheManager::builder()
+            .page_cache_size(1024 * 1024)
+            .sst_meta_cache_size(1024 * 1024)
+            .build(),
+    ));
+    let reader =
+        reader::SamplesReader::open_cached(store, handle, REGION_DIR, strategy.columnar_metadata())
+            .await
+            .unwrap();
+    reads.lock().unwrap().clear();
+    let pool = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+    for expected_reads in [1, 0] {
+        let round = metrics();
+        let partitions = (0..4).map(|partition| {
+            let mut request = full_request();
+            request.selection = select_ids(1, [partition, partition + 8]);
+            request.start = Some(1);
+            request.memory_pool = Some(pool.clone());
+            request.metrics = Some(round.clone());
+            let rows = reader.read(request).unwrap().try_collect::<Vec<_>>();
+            async move { (partition, rows.await.unwrap()) }
+        });
+        for (partition, rows) in futures::future::join_all(partitions).await {
+            assert_eq!(
+                collect_rows(&rows),
+                input
+                    .iter()
+                    .copied()
+                    .filter(|r| r.1 % 8 == partition && r.1 / 8 < 2 && r.2 >= 1)
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(expected_reads, reads.lock().unwrap().len());
+        reads.lock().unwrap().clear();
+        // One directory read loads the page with every sample, so the payload only hits it.
+        let report = format!("{round:?}");
+        let directory = group.root.payload.end().unwrap() - group.root.payload.offset;
+        let fetched = format!("\"fetched\": {}", bytes.len() as u64 - directory);
+        assert_eq!(expected_reads == 1, report.contains(&fetched), "{report}");
+        assert_eq!(
+            expected_reads == 1,
+            report.contains("\"payload_cache_misses\""),
+            "{report}"
+        );
+        assert!(report.contains("\"payload_cache_hits\""), "{report}");
+    }
+
+    let warm = metrics();
+    let mut request = whole_group();
+    request.memory_pool = Some(pool.clone());
+    request.metrics = Some(warm.clone());
+    let rows = reader.read(request).unwrap().try_collect::<Vec<_>>();
+    assert_eq!(collect_rows(&rows.await.unwrap()), input[..3]);
+    let report = format!("{warm:?}");
+    assert!(report.contains("\"payload_cache_hits\""), "{report}");
+    for loaded in ["payload_cache_misses", "payload_reads", "fetched"] {
+        assert!(!report.contains(&format!("\"{loaded}\"")), "{report}");
+    }
     assert_eq!(0, pool.reserved());
 }
 

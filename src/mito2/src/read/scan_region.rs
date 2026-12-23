@@ -20,7 +20,7 @@ pub(crate) use aggr::StatisticsSplitPlan;
 #[cfg(any(test, feature = "test", feature = "testing"))]
 pub use aggr::overlap as metadata_aggr_overlap;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::{Arc, LazyLock, OnceLock};
@@ -485,6 +485,11 @@ impl ScanRegion {
                 .read_cols
                 .column_ids_iter()
                 .any(|id| id == input.region_metadata().time_index_column().column_id);
+        // Each part reads a subset of the columns of `input`.
+        if let Some(plan) = &mut input.term_selection {
+            plan.proven.skip_fixed_columns = input.skip_fixed_columns;
+            plan.residual.skip_fixed_columns = input.skip_fixed_columns;
+        }
         let query_start = input.query_start.unwrap_or_else(Instant::now);
         let ranges = RangeMeta::unordered_scan_ranges(&input).await;
         READ_SST_COUNT.observe(input.num_files() as f64);
@@ -504,18 +509,22 @@ impl ScanRegion {
         // We use unordered scan when:
         // 1. The region is in append mode.
         // 2. There is no series row selector.
-        // 3. The request neither counts rows nor selects rows that term
-        //    postings can prove: only seq scan holds such a split.
-        // 4. The required distribution is None or TimeSeriesDistribution::TimeWindowed.
+        // 3. The required distribution is None or TimeSeriesDistribution::TimeWindowed.
         //
         // We still use seq scan in compaction.
         self.version.options.append_mode
             && self.request.series_row_selector.is_none()
-            && !(self.experimental_metadata_aggr
-                && (aggr::term_column(&self.version.metadata, &self.request).is_some()
-                    || aggr::counts_term_rows(&self.version.metadata, &self.request)))
             && (self.request.distribution.is_none()
                 || self.request.distribution == Some(TimeSeriesDistribution::TimeWindowed))
+    }
+
+    /// Returns true if the request is a row count that the term postings of
+    /// an append-mode region's files may answer.
+    fn may_split_term_count(&self) -> bool {
+        self.use_unordered_scan()
+            && self.experimental_metadata_aggr
+            && !self.ignore_fulltext_index
+            && aggr::counts_term_rows(&self.version.metadata, &self.request)
     }
 
     /// Returns true if the region can use series scan for current request.
@@ -584,9 +593,11 @@ impl ScanRegion {
                 .fail();
             }
         }
-        // Only SeqScan consumes a split. Other scanners can still use a
-        // full count when every source is covered.
-        let allow_partial = !self.use_unordered_scan() && !self.use_series_scan();
+        // Only SeqScan, and UnorderedScan for term counts, consume a split.
+        // Other scanners can still use a full count when every source is
+        // covered.
+        let allow_partial =
+            (!self.use_unordered_scan() || self.may_split_term_count()) && !self.use_series_scan();
         let metadata = &self.version.metadata;
         let sst_min_sequence = self.request.sst_min_sequence.and_then(NonZeroU64::new);
         let time_range = self.build_time_range_predicate();
@@ -609,7 +620,7 @@ impl ScanRegion {
             mapper
         };
         let proven_reader = match aggr::term_column(metadata, &self.request) {
-            Some(column_id) if self.experimental_metadata_aggr && !self.use_unordered_scan() => {
+            Some(column_id) if self.experimental_metadata_aggr && !self.ignore_fulltext_index => {
                 self.proven_reader(column_id)?
             }
             _ => None,
@@ -2304,7 +2315,8 @@ impl ScanInput {
             .with_append_mode(self.append_mode)
             .with_total_rows(rows.unwrap_or(usize::MAX))
             .with_total_rows_is_exact(exact)
-            .with_metadata_aggr_stats(self.metadata_aggr_stats.clone());
+            .with_metadata_aggr_stats(self.metadata_aggr_stats.clone())
+            .with_num_sst_files(self.num_files());
         if let Some(counters) = self.query_stat_counters.clone() {
             properties.set_query_stat_counters(counters);
         }
@@ -2640,6 +2652,23 @@ pub struct StreamContext {
     pub(crate) query_start: Instant,
 }
 
+/// Properties of a scanner that reads part of the sources of `parent`, such as
+/// the residual of a statistics split: its rows are no longer the whole result,
+/// and it keeps the region identity of `parent`.
+pub(crate) fn residual_properties(
+    residual: ScannerProperties,
+    parent: &ScannerProperties,
+) -> ScannerProperties {
+    let mut properties = residual
+        .with_total_rows_is_exact(false)
+        .with_metadata_aggr_stats(None);
+    properties.set_logical_region(parent.is_logical_region());
+    if let Some(region_id) = parent.query_load_region_id() {
+        properties.set_query_load_region_id(region_id);
+    }
+    properties
+}
+
 impl StreamContext {
     /// See [RegionScanner::time_range_fingerprints].
     ///
@@ -2799,6 +2828,48 @@ impl StreamContext {
             .enumerate()
             .map(|(idx, range_meta)| range_meta.new_partition_range(idx))
             .collect()
+    }
+
+    /// Returns a context that reads the memtables and only the files at
+    /// `remaining_file_indices`, keeping the current grouping of their ranges.
+    pub(crate) fn residual(&self, remaining_file_indices: &[usize]) -> Option<Self> {
+        let files = remaining_file_indices
+            .iter()
+            .map(|&index| self.input.files[index].clone())
+            .collect();
+        let residual = self
+            .input
+            .with_sources(files, self.input.memtables.clone())?;
+        Some(self.with_part(residual))
+    }
+
+    /// Returns a context that reads `part`, keeping the current grouping of
+    /// its ranges. The sources of `part` must be some files of this context
+    /// and either all or none of its memtables.
+    pub(crate) fn with_part(&self, part: ScanInput) -> Self {
+        let input = &self.input;
+        debug_assert!(part.num_memtables() == 0 || part.num_memtables() == input.num_memtables());
+        let part_files: HashMap<_, _> = part
+            .files
+            .iter()
+            .enumerate()
+            .map(|(index, file)| (file.file_id(), part.num_memtables() + index))
+            .collect();
+        let mapping: Vec<_> = (0..input.num_memtables())
+            .map(|index| (index < part.num_memtables()).then_some(index))
+            .chain(
+                input
+                    .files
+                    .iter()
+                    .map(|file| part_files.get(&file.file_id()).copied()),
+            )
+            .collect();
+        let ranges = self
+            .ranges
+            .iter()
+            .filter_map(|range| range.remap_sources(&mapping, &part))
+            .collect();
+        Self::with_ranges(part, ranges, self.query_start)
     }
 
     /// Formats a region scanner for an EXPLAIN plan.
@@ -3030,11 +3101,16 @@ impl StreamContext {
 
         impl fmt::Debug for InputWrapper<'_> {
             fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                if !self.input.files.is_empty() {
-                    write!(f, ", \"files\": ")?;
-                    f.debug_list()
-                        .entries(self.input.files.iter().map(|file| FileWrapper { file }))
-                        .finish()?;
+                for (name, files) in [
+                    ("files", &self.input.files),
+                    ("series_files", &self.input.narthex_series_indexes),
+                ] {
+                    if !files.is_empty() {
+                        write!(f, ", \"{name}\": ")?;
+                        f.debug_list()
+                            .entries(files.iter().map(|file| FileWrapper { file }))
+                            .finish()?;
+                    }
                 }
                 write!(f, ", \"flat_format\": {}", self.input.explain_flat_format)?;
                 #[cfg(feature = "enterprise")]

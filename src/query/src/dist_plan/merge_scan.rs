@@ -65,7 +65,9 @@ use session::context::{
     SUPPORT_FLIGHT_METRICS_BEFORE_BATCH_EXTENSION_KEY,
 };
 use store_api::metric_engine_consts::DATA_SCHEMA_TABLE_ID_COLUMN_NAME;
-use store_api::metrics::{REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES};
+use store_api::metrics::{
+    REGION_QUERY_CPU_TIME, REGION_QUERY_SCANNED_BYTES, region_query_load_label,
+};
 use store_api::storage::{RegionId, RegionNumber, ScanReadPolicy, TableId};
 use table::table_name::TableName;
 use tokio::sync::OnceCell;
@@ -652,6 +654,8 @@ pub struct MergeScanExec {
     captured_remote_dyn_filters: Arc<Mutex<[Vec<CapturedDynFilter>; 2]>>,
     target_partition: usize,
     enable_per_region_metrics: bool,
+    /// Row bound and scan cost for this occurrence, separate from DataFusion statistics.
+    resolved_scan_bounds: Option<store_api::region_engine::RegionScanBounds>,
     /// The local build side when this stage is a materialized broadcast join.
     broadcast: Option<MergeScanBroadcast>,
     /// The route layout this stage selected its regions from.
@@ -766,10 +770,25 @@ impl MergeScanExec {
             captured_remote_dyn_filters: Arc::default(),
             target_partition,
             enable_per_region_metrics,
+            resolved_scan_bounds: None,
             broadcast: None,
             route_layout: None,
             table_progress,
         })
+    }
+
+    /// Attaches planning-time row bound and scan cost resolved for this occurrence.
+    pub fn with_resolved_scan_bounds(
+        mut self,
+        bounds: Option<store_api::region_engine::RegionScanBounds>,
+    ) -> Self {
+        self.resolved_scan_bounds = bounds;
+        self
+    }
+
+    /// Returns the planning-time row bound and scan cost resolved for this occurrence.
+    pub fn resolved_scan_bounds(&self) -> Option<store_api::region_engine::RegionScanBounds> {
+        self.resolved_scan_bounds
     }
 
     /// Declares that this stage ships a materialized build side to its regions.
@@ -1632,7 +1651,7 @@ fn region_scan_load(metrics: &RecordBatchMetrics) -> ReadItem {
 }
 
 fn report_region_query_load(region_id: RegionId, load: &ReadItem) {
-    let region_id = region_id.to_string();
+    let region_id = region_query_load_label(region_id);
     REGION_QUERY_CPU_TIME
         .with_label_values(&[&region_id])
         .inc_by(load.cpu_time);

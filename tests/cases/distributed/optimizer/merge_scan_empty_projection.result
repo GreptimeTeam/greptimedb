@@ -80,11 +80,11 @@ EXPLAIN ANALYZE SELECT COUNT(1), FIRST_VALUE(2) IGNORE NULLS FROM p WHERE v >= 3
 |_|_|_MergeScanExec: REDACTED
 |_|_|_|
 | 1_| 0_|_FilterExec: v@0 >= 30, projection=[] REDACTED
-|_|_|_CooperativeExec REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_UnorderedScan: REDACTED,"projection": ["v"], "filters": ["v >= Int64(30)", "k < Utf8(\"m\") OR k IS NULL"]REDACTED
 |_|_|_|
 | 1_| 1_|_FilterExec: v@0 >= 30, projection=[] REDACTED
-|_|_|_CooperativeExec REDACTED
+|_|_|_RepartitionExec: partitioning=REDACTED
 |_|_|_UnorderedScan: REDACTED,"projection": ["v"], "filters": ["v >= Int64(30)", "k >= Utf8(\"m\")"]REDACTED
 |_|_|_|
 |_|_| Total rows: 1_|
