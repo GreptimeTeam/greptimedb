@@ -682,7 +682,7 @@ impl FileCache {
                 async move {
                     // The entry left the index in every case, so its bytes leave the count here.
                     bytes
-                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
                             Some(held.saturating_sub(value.file_size))
                         })
                         .ok();
@@ -1992,7 +1992,7 @@ mod tests {
                 metric
                     .get_label()
                     .iter()
-                    .any(|pair| pair.get_name() == "type" && pair.get_value() == label)
+                    .any(|pair| pair.name() == "type" && pair.value() == label)
             })
             .map(|metric| metric.get_gauge().value())
             .sum()
