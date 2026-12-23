@@ -1215,13 +1215,16 @@ impl SeriesIndexTask {
                 self.planned.remove(&region_id);
             }
             if !reserved.is_empty() && !parallel {
-                // The wake waits with the active group instead of being dropped: the last
-                // completion of that group requeues it, so a retry blocked by its own
-                // siblings still runs without spinning on dispatch permits.
-                if let Some(active) = self.active_by_region.get_mut(&region_id) {
-                    active.defer(&region, wake);
-                } else {
-                    self.enqueue_wake(region_id, wake);
+                // A retry has no other owner, so it waits with the active group: the last
+                // completion requeues it and it does not spin on dispatch permits. A fresh
+                // wake was already recorded on those siblings, and their completion brings
+                // it back, so keeping a second copy here would replay it twice.
+                if wake.replayed {
+                    if let Some(active) = self.active_by_region.get_mut(&region_id) {
+                        active.defer(&region, wake);
+                    } else {
+                        self.enqueue_wake(region_id, wake);
+                    }
                 }
                 continue;
             }
@@ -5138,6 +5141,54 @@ mod tests {
             .expect("the manual pass starts");
         assert!(record.manual.is_some());
         assert_eq!(record.woken_during, None, "a refill is not an owed wake");
+        engine.stop().await.unwrap();
+    }
+
+    /// A fresh background wake blocked by an exclusive candidate is already recorded on
+    /// the running siblings, so a second copy must not outlive their retries.
+    #[tokio::test]
+    async fn test_blocked_fresh_wake_is_not_kept_a_second_time() {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        let region = create_mergeable_series_region(&engine, region_id).await;
+        let regions = Arc::new(RegionMap::default());
+        regions.insert_region(region.clone());
+        let resources = series_task_resources(&env, regions, Plugins::new());
+        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
+        drop(state);
+        let mut task = test_series_index_task_with_dispatch(
+            resources.clone(),
+            receiver,
+            Duration::from_secs(3600),
+            Arc::new(Semaphore::new(4)),
+        );
+
+        track_parallel_attempt(&mut task, &region, 51);
+        track_parallel_attempt(&mut task, &region, 52);
+        task.enqueue_ready(region_id, MaintenanceTrigger::Flush);
+        task.try_schedule_ready(None);
+
+        assert_eq!(
+            task.attempts[&51].woken_during,
+            Some(MaintenanceTrigger::Flush),
+            "the running siblings own the fresh wake"
+        );
+        assert_eq!(
+            task.attempts[&52].woken_during,
+            Some(MaintenanceTrigger::Flush)
+        );
+        assert!(
+            task.active_by_region[&region_id].deferred.is_none(),
+            "a fresh wake must not be kept a second time on the group"
+        );
+        assert!(task.drivers.is_empty());
         engine.stop().await.unwrap();
     }
 
