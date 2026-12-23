@@ -40,6 +40,7 @@ use crate::access_layer::TempFileCleaner;
 use crate::cache::cache_size::{
     disk_cache_bytes_per_unit, disk_cache_metric_bytes, disk_cache_weight,
 };
+use crate::cache::local::LocalLedger;
 use crate::cache::preload::{EditPreloadPermit, PACED_PRELOAD_CHUNK};
 use crate::cache::{
     CachedSstMeta, FILE_TYPE, INDEX_TYPE, SstMetaPreparation, decode_sst_meta, prepare_sst_meta,
@@ -57,7 +58,7 @@ use crate::sst::parquet::reader::MetadataCacheMetrics;
 /// Subdirectory of cached files for write.
 ///
 /// This must contain three layers, corresponding to [`build_prometheus_metrics_layer`](object_store::layers::build_prometheus_metrics_layer).
-const FILE_DIR: &str = "cache/object/write/";
+pub(crate) const FILE_DIR: &str = "cache/object/write/";
 
 /// Default percentage for index (puffin) cache (20% of total capacity).
 pub(crate) const DEFAULT_INDEX_CACHE_PERCENT: u8 = 20;
@@ -88,6 +89,8 @@ struct FileCacheInner {
     puffin_index: FileCacheIndex,
     /// Downloads currently running, shared by every download path.
     downloads: Arc<Mutex<HashSet<IndexKey>>>,
+    /// Exact disk accounting, present only for a cache that owns its directory.
+    ledger: Option<Arc<LocalLedger>>,
 }
 
 /// Keeps a download registered until it finishes or is cancelled.
@@ -129,14 +132,24 @@ impl FileCacheIndex {
     }
 
     /// Accounts for the file before inserting, since Moka may evict during insertion.
-    async fn insert(&self, key: IndexKey, value: IndexValue, store: &ObjectStore) {
+    async fn insert(
+        &self,
+        key: IndexKey,
+        value: IndexValue,
+        store: &ObjectStore,
+        ledger: Option<&LocalLedger>,
+    ) {
         CACHE_BYTES
             .with_label_values(&[key.file_type.metric_label()])
             .add(disk_cache_metric_bytes(value.file_size));
         // Moka skips insertion and notification when its capacity is zero.
         if self.cache.policy().max_capacity() == Some(0) {
-            delete_cached_file(store, key, value).await;
+            delete_cached_file(store, key, value, ledger).await;
         } else {
+            // Charge the disk before the index can evict this file while inserting it.
+            if let Some(ledger) = ledger {
+                ledger.occupied(key, value.file_size);
+            }
             self.cache.insert(key, value).await;
         }
     }
@@ -163,7 +176,9 @@ impl FileCacheInner {
     /// Registers a file already written to its final cache path.
     async fn put(&self, key: IndexKey, value: IndexValue) {
         let index = self.index(key.file_type);
-        index.insert(key, value, &self.local_store).await;
+        index
+            .insert(key, value, &self.local_store, self.ledger.as_deref())
+            .await;
         index.cache.run_pending_tasks().await;
     }
 
@@ -202,7 +217,12 @@ impl FileCacheInner {
             }
             let file_size = metadata.content_length();
             index
-                .insert(key, IndexValue { file_size }, &self.local_store)
+                .insert(
+                    key,
+                    IndexValue { file_size },
+                    &self.local_store,
+                    self.ledger.as_deref(),
+                )
                 .await;
             total_size += u128::from(file_size);
             total_keys += 1;
@@ -432,8 +452,8 @@ impl FileCache {
             ReadableSize(puffin_capacity)
         );
 
-        let parquet_index = Self::build_cache(local_store.clone(), parquet_capacity, ttl);
-        let puffin_index = Self::build_cache(local_store.clone(), puffin_capacity, ttl);
+        let parquet_index = Self::build_cache(local_store.clone(), parquet_capacity, ttl, None);
+        let puffin_index = Self::build_cache(local_store.clone(), puffin_capacity, ttl, None);
 
         // Create inner cache shared with background worker
         let inner = Arc::new(FileCacheInner {
@@ -441,6 +461,7 @@ impl FileCache {
             parquet_index,
             puffin_index,
             downloads: Arc::new(Mutex::new(HashSet::new())),
+            ledger: None,
         });
 
         // Only create channel and spawn worker if background download is enabled
@@ -492,11 +513,46 @@ impl FileCache {
         });
     }
 
+    /// Creates a cache that serves whole data files and owns an independent directory.
+    ///
+    /// Only Parquet files are admitted: every other file type has no capacity, so a write of that
+    /// type is rejected before a byte is staged. Background downloads stay out of this instance.
+    /// The byte gauge of the shared cache still follows the insertions and evictions here.
+    pub(crate) fn new_data_only(
+        local_store: ObjectStore,
+        capacity: ReadableSize,
+        ttl: Option<Duration>,
+        ledger: Arc<LocalLedger>,
+    ) -> FileCache {
+        let parquet_index = Self::build_cache(
+            local_store.clone(),
+            capacity.as_bytes(),
+            ttl,
+            Some(ledger.clone()),
+        );
+        let puffin_index = Self::build_cache(local_store.clone(), 0, ttl, Some(ledger.clone()));
+        info!(
+            "Initializing a data-only file cache with capacity {}",
+            capacity
+        );
+        FileCache {
+            inner: Arc::new(FileCacheInner {
+                local_store,
+                parquet_index,
+                puffin_index,
+                downloads: Arc::new(Mutex::new(HashSet::new())),
+                ledger: Some(ledger),
+            }),
+            download_task_tx: None,
+        }
+    }
+
     /// Builds a cache for a specific file type.
     fn build_cache(
         local_store: ObjectStore,
         capacity: u64,
         ttl: Option<Duration>,
+        ledger: Option<Arc<LocalLedger>>,
     ) -> FileCacheIndex {
         let bytes_per_unit = disk_cache_bytes_per_unit(capacity);
         let mut builder = Cache::builder()
@@ -507,13 +563,14 @@ impl FileCache {
             .max_capacity(capacity / bytes_per_unit)
             .async_eviction_listener(move |key, value, cause| {
                 let store = local_store.clone();
+                let ledger = ledger.clone();
                 async move {
                     if cause == RemovalCause::Replaced {
                         CACHE_BYTES
                             .with_label_values(&[key.file_type.metric_label()])
                             .sub(disk_cache_metric_bytes(value.file_size));
                     } else {
-                        delete_cached_file(&store, *key, value).await;
+                        delete_cached_file(&store, *key, value, ledger.as_deref()).await;
                     }
                 }
                 .boxed()
@@ -532,6 +589,53 @@ impl FileCache {
     /// The `WriteCache` should ensure the file is in the correct path.
     pub(crate) async fn put(&self, key: IndexKey, value: IndexValue) {
         self.inner.put(key, value).await
+    }
+
+    /// Registers a file that was written directly to its final cache path.
+    pub(crate) async fn register_file(&self, key: IndexKey, file_size: u64) {
+        self.inner.put(key, IndexValue { file_size }).await
+    }
+
+    /// Returns the indexed length of `key` and restarts its idle timer.
+    pub(crate) async fn file_size(&self, key: IndexKey) -> Option<u64> {
+        self.inner
+            .memory_index(key.file_type)
+            .get(&key)
+            .await
+            .map(|value| value.file_size)
+    }
+
+    /// Drops a generation whose file disappeared, removing the file if it is still there.
+    pub(crate) async fn forget_file(&self, key: IndexKey) {
+        self.remove(key).await
+    }
+
+    /// Returns whether this cache serves files of `file_type`.
+    pub(crate) fn is_file_type_enabled(&self, file_type: FileType) -> bool {
+        self.inner
+            .index(file_type)
+            .cache
+            .policy()
+            .max_capacity()
+            .is_some_and(|capacity| capacity > 0)
+    }
+
+    /// Returns whether one file of `size` bytes fits in the index of its file type.
+    pub(crate) fn can_retain_file(&self, key: IndexKey, size: u64) -> bool {
+        self.can_retain(key, size)
+    }
+
+    /// Processes pending evictions, including expired entries.
+    pub(crate) async fn run_pending_tasks(&self) {
+        self.inner.parquet_index.cache.run_pending_tasks().await;
+        self.inner.puffin_index.cache.run_pending_tasks().await;
+    }
+
+    /// Recovers the index from the local files and reports a failed scan.
+    ///
+    /// The caller gets an error instead of an open cache that misses files it should serve.
+    pub(crate) async fn recover_files(&self) -> Result<()> {
+        self.inner.recover(None).await
     }
 
     pub(crate) async fn get(&self, key: IndexKey) -> Option<IndexValue> {
@@ -1146,13 +1250,27 @@ pub(crate) struct IndexValue {
 }
 
 /// Removes an evicted file and accounts for its bytes when deletion succeeds.
-async fn delete_cached_file(store: &ObjectStore, key: IndexKey, value: IndexValue) {
+async fn delete_cached_file(
+    store: &ObjectStore,
+    key: IndexKey,
+    value: IndexValue,
+    ledger: Option<&LocalLedger>,
+) {
     let file_path = cache_file_path(FILE_DIR, key);
     match store.delete(&file_path).await {
         Ok(()) => {
             CACHE_BYTES
                 .with_label_values(&[key.file_type.metric_label()])
                 .sub(disk_cache_metric_bytes(value.file_size));
+            if let Some(ledger) = ledger {
+                ledger.unlinked(key);
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            // The file is already gone, so its name is free without a second removal.
+            if let Some(ledger) = ledger {
+                ledger.unlinked(key);
+            }
         }
         Err(error) => {
             warn!(error; "Failed to delete cached file {} for region {}", file_path, key.region_id);

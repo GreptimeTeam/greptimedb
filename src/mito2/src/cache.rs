@@ -19,6 +19,7 @@ pub(crate) mod columnar;
 
 pub(crate) mod file_cache;
 pub(crate) mod index;
+pub(crate) mod local;
 pub(crate) mod manifest_cache;
 pub(crate) mod parquet_page;
 pub(crate) mod preload;
@@ -63,7 +64,6 @@ pub use write_cache::{WriteCacheUploadStoreWrapper, WriteCacheUploadStoreWrapper
 
 use crate::cache::cache_size::parquet_meta_size;
 use crate::cache::columnar::{COLUMNAR_META, DecodedValue, MetadataIdentity};
-use crate::cache::file_cache::{FileType, IndexKey};
 use crate::cache::index::inverted_index::{InvertedIndexCache, InvertedIndexCacheRef};
 use crate::cache::parquet_page::ParquetPageCache;
 use crate::cache::range_cache::RangeScanCacheValue;
@@ -81,6 +81,11 @@ use crate::sst::file::{RegionFileId, RegionIndexId};
 use crate::sst::parquet::PARQUET_METADATA_KEY;
 use crate::sst::parquet::read_columns::ParquetReadColumns;
 use crate::sst::parquet::reader::MetadataCacheMetrics;
+pub use file_cache::{FileType, IndexKey};
+pub use local::{
+    LocalFileCache, LocalFileCacheOptions, LocalFileError, LocalFileEvents, LocalFileReader,
+    LocalFileUsage, LocalFileWriter,
+};
 
 /// Finds a typed shared error through the range-reader I/O wrappers.
 pub(crate) fn find_shared_page_source<E: std::error::Error + Send + Sync + 'static>(
