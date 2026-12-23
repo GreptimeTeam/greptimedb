@@ -75,8 +75,8 @@ cargo nextest run -p common-recordbatch -E 'test(test_table_watermark_wire)'
 ```
 
 The [Flight `GetFlightInfo` batch scan-bounds fixtures](wire/flight_scan_bounds/README.md) check
-the versioned `FlightDescriptor::cmd` request (`LogicalExprNode` predicates + Arrow IPC column
-bindings) and `FlightInfo::app_metadata` response payloads:
+the versioned Protobuf envelope, the Arrow IPC schema and DataFusion predicates in
+`FlightDescriptor::cmd`, and required work accounting in `FlightInfo::app_metadata`.
 
 ```shell
 cargo nextest run -p common-query -E 'test(scan_bounds)'

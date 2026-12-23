@@ -34,10 +34,7 @@ use common_error::status_code::StatusCode;
 use common_grpc::flight::{FlightDecoder, FlightMessage};
 use common_meta::error::{self as meta_error, Result as MetaResult};
 use common_meta::node_manager::Datanode;
-use common_query::request::{
-    BatchScanBoundsRequest, BatchScanBoundsResponse, BatchScanBoundsWireRequest,
-    BatchScanBoundsWireResponse, QueryRequest,
-};
+use common_query::request::{BatchScanBoundsRequest, BatchScanBoundsResponse, QueryRequest};
 use common_recordbatch::error::ExternalSnafu;
 use common_recordbatch::{RecordBatch, RecordBatchStreamWrapper, SendableRecordBatchStream};
 use common_telemetry::tracing::Span;
@@ -162,10 +159,7 @@ impl RegionRequester {
         if request.region_ids.is_empty() || Instant::now() >= request.deadline {
             return fallback();
         }
-        let Ok(wire_req) = BatchScanBoundsWireRequest::try_from_request(&request) else {
-            return fallback();
-        };
-        let Ok(cmd_bytes) = wire_req.to_bytes() else {
+        let Ok(cmd_bytes) = request.encode_flight_cmd() else {
             return fallback();
         };
         let remaining = request.deadline.saturating_duration_since(Instant::now());
@@ -189,7 +183,7 @@ impl RegionRequester {
         {
             Ok(Ok(response)) => {
                 let info = response.into_inner();
-                match BatchScanBoundsWireResponse::decode_response(&info.app_metadata) {
+                match BatchScanBoundsResponse::decode_flight_metadata(info.app_metadata) {
                     Ok(decoded) => decoded,
                     Err(err) => {
                         debug!(
@@ -2076,7 +2070,7 @@ mod tests {
             Action, ActionType, Criteria, Empty, FlightData, FlightInfo, HandshakeRequest,
             HandshakeResponse, PollInfo, PutResult, SchemaResult,
         };
-        use common_query::request::RegionScanBoundsEntry;
+        use common_query::request::{BatchScanBoundsWireRequest, RegionScanBoundsEntry};
         use store_api::region_engine::RegionScanBounds;
         use store_api::storage::RegionId;
 
@@ -2084,8 +2078,10 @@ mod tests {
             Pin<Box<dyn futures_util::Stream<Item = std::result::Result<T, Status>> + Send>>;
 
         #[derive(Clone)]
-        struct TestFlightBoundsService {
-            unimplemented: bool,
+        enum TestFlightBoundsService {
+            Upgraded,
+            Legacy,
+            Metadata(&'static [u8]),
         }
 
         #[tonic::async_trait]
@@ -2116,11 +2112,15 @@ mod tests {
                 &self,
                 request: Request<FlightDescriptor>,
             ) -> std::result::Result<Response<FlightInfo>, Status> {
-                if self.unimplemented {
-                    return Err(Status::unimplemented("pre-upgrade datanode"));
+                match self {
+                    Self::Legacy => return Err(Status::unimplemented("pre-upgrade datanode")),
+                    Self::Metadata(bytes) => {
+                        return Ok(Response::new(FlightInfo::new().with_app_metadata(*bytes)));
+                    }
+                    Self::Upgraded => {}
                 }
                 let wire_req =
-                    BatchScanBoundsWireRequest::from_slice(&request.into_inner().cmd).unwrap();
+                    BatchScanBoundsWireRequest::from_cmd(request.into_inner().cmd).unwrap();
                 let req = wire_req.into_request(Instant::now()).unwrap();
                 let resp = BatchScanBoundsResponse {
                     regions: req
@@ -2136,9 +2136,7 @@ mod tests {
                         .collect(),
                     consumed_work_units: 7,
                 };
-                let bytes = BatchScanBoundsWireResponse::from_response(&resp)
-                    .to_bytes()
-                    .unwrap();
+                let bytes = resp.encode_flight_metadata();
                 Ok(Response::new(FlightInfo::new().with_app_metadata(bytes)))
             }
 
@@ -2192,14 +2190,14 @@ mod tests {
             }
         }
 
-        async fn start_flight(unimplemented: bool) -> (RegionRequester, JoinHandle<()>) {
+        async fn start_flight(
+            service: TestFlightBoundsService,
+        ) -> (RegionRequester, JoinHandle<()>) {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap().to_string();
             let task = tokio::spawn(async move {
                 tonic::transport::Server::builder()
-                    .add_service(FlightServiceServer::new(TestFlightBoundsService {
-                        unimplemented,
-                    }))
+                    .add_service(FlightServiceServer::new(service))
                     .serve_with_incoming(TcpListenerStream::new(listener))
                     .await
                     .unwrap();
@@ -2219,7 +2217,8 @@ mod tests {
         let r1 = RegionId::new(77, 1);
 
         // 1. Upgraded datanode returns real bounds and consumed_work_units.
-        let (upgraded_client, upgraded_task) = start_flight(false).await;
+        let (upgraded_client, upgraded_task) =
+            start_flight(TestFlightBoundsService::Upgraded).await;
         let resp = upgraded_client
             .handle_scan_bounds(BatchScanBoundsRequest::empty_for_test(
                 77,
@@ -2239,20 +2238,31 @@ mod tests {
         );
         upgraded_task.abort();
 
-        // 2. Pre-upgrade datanode returning `Status::unimplemented` degrades silently to None bounds.
-        let (legacy_client, legacy_task) = start_flight(true).await;
-        let legacy_resp = legacy_client
-            .handle_scan_bounds(BatchScanBoundsRequest::empty_for_test(
-                77,
-                vec![r0, r1],
-                Duration::from_secs(2),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(
-            legacy_resp,
-            BatchScanBoundsResponse::unknown_for_regions(&[r0, r1])
+        // A valid estimate without work accounting must degrade just like an unsupported peer.
+        let missing_work = include_bytes!(
+            "../../../tests/compatibility/wire/flight_scan_bounds/response_v1_missing_consumed_work_units.pb"
         );
-        legacy_task.abort();
+        let region_id = RegionId::new(1024, 0);
+        for service in [
+            TestFlightBoundsService::Legacy,
+            TestFlightBoundsService::Metadata(missing_work),
+            // Future envelope version with an opaque payload.
+            TestFlightBoundsService::Metadata(&[0x08, 0x02, 0x12, 0x01, 0xff]),
+        ] {
+            let (client, task) = start_flight(service).await;
+            let response = client
+                .handle_scan_bounds(BatchScanBoundsRequest::empty_for_test(
+                    1024,
+                    vec![region_id],
+                    Duration::from_secs(2),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                response,
+                BatchScanBoundsResponse::unknown_for_regions(&[region_id])
+            );
+            task.abort();
+        }
     }
 }

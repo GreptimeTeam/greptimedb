@@ -773,7 +773,7 @@ mod tests {
         use std::time::Duration;
 
         use api::v1::greptime_request::Request as ApiRequest;
-        use common_query::request::{BatchScanBoundsRequest, BatchScanBoundsWireRequest};
+        use common_query::request::BatchScanBoundsRequest;
         use futures::stream::{self, BoxStream};
         use store_api::storage::RegionId;
 
@@ -808,10 +808,7 @@ mod tests {
             vec![RegionId::new(1024, 0)],
             Duration::from_secs(2),
         );
-        let wire_bytes = BatchScanBoundsWireRequest::try_from_request(&scan_bounds_req)
-            .unwrap()
-            .to_bytes()
-            .unwrap();
+        let wire_bytes = scan_bounds_req.encode_flight_cmd().unwrap();
         let descriptor = FlightDescriptor::new_cmd(wire_bytes);
 
         let direct_err = FlightService::get_flight_info(

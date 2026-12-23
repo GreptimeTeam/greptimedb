@@ -1889,7 +1889,7 @@ pub struct ExpectedScanColumn {
 }
 
 /// Row bound and scan cost for the sources inspected at planning time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RegionScanBounds {
     /// Upper bound on physical rows across non-disjoint SSTs and time-intersecting memtables.
     pub max_rows: u64,
@@ -1898,7 +1898,7 @@ pub struct RegionScanBounds {
 }
 
 /// Outcome of a memory-only metadata inspection on one region.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RegionScanBoundsOutcome {
     /// An estimate is available only when every selected source was accounted for.
     pub bounds: Option<RegionScanBounds>,

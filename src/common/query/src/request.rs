@@ -20,8 +20,7 @@ pub mod remote_membership_test_support;
 
 pub use self::batch_scan_bounds::{
     BATCH_SCAN_BOUNDS_WIRE_VERSION, BatchScanBoundsRequest, BatchScanBoundsResponse,
-    BatchScanBoundsWireRequest, BatchScanBoundsWireResponse, RegionScanBoundsEntry,
-    WireRegionScanBoundsEntry,
+    BatchScanBoundsWireRequest, RegionScanBoundsEntry,
 };
 
 use std::cell::Cell;

@@ -21,7 +21,7 @@ use arrow_flight::flight_descriptor::DescriptorType;
 use arrow_flight::{FlightDescriptor, FlightInfo};
 use common_query::request::{
     BatchScanBoundsRequest, BatchScanBoundsResponse, BatchScanBoundsWireRequest,
-    BatchScanBoundsWireResponse, RegionScanBoundsEntry,
+    RegionScanBoundsEntry,
 };
 use common_telemetry::debug;
 use query::dist_plan::query_context_has_read_fences;
@@ -173,7 +173,7 @@ impl RegionServer {
         }
 
         let received_at = Instant::now();
-        let wire_request = BatchScanBoundsWireRequest::from_slice(descriptor.cmd.as_ref())
+        let wire_request = BatchScanBoundsWireRequest::from_cmd(descriptor.cmd)
             .map_err(TonicStatus::invalid_argument)?;
         let fallback_regions: Vec<_> = wire_request
             .region_ids
@@ -188,8 +188,7 @@ impl RegionServer {
                 BatchScanBoundsResponse::unknown_for_regions(&fallback_regions)
             }
         };
-        let wire_response = BatchScanBoundsWireResponse::from_response(&response);
-        let metadata = wire_response.to_bytes().map_err(TonicStatus::internal)?;
+        let metadata = response.encode_flight_metadata();
         Ok(Response::new(FlightInfo::new().with_app_metadata(metadata)))
     }
 }
@@ -282,40 +281,38 @@ mod tests {
             .await
             .unwrap();
 
-        let req =
+        let fetch = async |req: &BatchScanBoundsRequest| {
+            let cmd = req.encode_flight_cmd().unwrap();
+            let info = server
+                .get_flight_info(Request::new(FlightDescriptor::new_cmd(cmd)))
+                .await
+                .unwrap()
+                .into_inner();
+            BatchScanBoundsResponse::decode_flight_metadata(info.app_metadata).unwrap()
+        };
+        let mut req =
             BatchScanBoundsRequest::empty_for_test(500, vec![region_id], Duration::from_secs(2));
-        let wire_bytes = BatchScanBoundsWireRequest::try_from_request(&req)
-            .unwrap()
-            .to_bytes()
-            .unwrap();
-        let flight_info = server
-            .get_flight_info(Request::new(FlightDescriptor::new_cmd(wire_bytes)))
-            .await
-            .unwrap()
-            .into_inner();
-        let decoded =
-            BatchScanBoundsWireResponse::decode_response(&flight_info.app_metadata).unwrap();
+        let decoded = fetch(&req).await;
         assert_eq!(decoded.regions.len(), 1);
         assert_eq!(decoded.regions[0].bounds.map(|b| b.max_rows), Some(2));
         assert!(decoded.regions[0].bounds.unwrap().scan_cost_bytes > 0);
 
-        // Snapshot fence in header degrades to None bounds.
+        // The snapshot fence must survive the Flight command round trip.
         let fenced_ctx = QueryContext::arc();
         fenced_ctx.set_snapshot(region_id.as_u64(), 1);
-        let mut fenced_req =
-            BatchScanBoundsRequest::empty_for_test(500, vec![region_id], Duration::from_secs(2));
-        fenced_req.header = Some(RegionRequestHeader {
+        req.header = Some(RegionRequestHeader {
             tracing_context: Default::default(),
             dbname: "public".to_string(),
-            query_context: Some(fenced_ctx.as_ref().clone().into()),
+            query_context: Some(fenced_ctx.as_ref().into()),
         });
-        let fenced_resp = server.handle_scan_bounds(fenced_req).await;
+        let fenced_resp = fetch(&req).await;
         assert_eq!(fenced_resp.regions[0].bounds, None::<RegionScanBounds>);
 
         // Unknown request wire versions are rejected cleanly before v1 schema decoding.
         let unknown_version_err = server
             .get_flight_info(Request::new(FlightDescriptor::new_cmd(
-                br#"{"version":2,"future_field":true}"#.to_vec(),
+                // version = 2, payload = [0xff] (invalid in v1).
+                vec![0x08, 0x02, 0x12, 0x01, 0xff],
             )))
             .await
             .unwrap_err();
