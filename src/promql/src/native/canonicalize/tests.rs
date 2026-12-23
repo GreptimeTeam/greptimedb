@@ -304,38 +304,8 @@ fn info_over(base: NativeNode, info: NativeNode) -> NativeNode {
 
 fn merges(tree: &NativeTree) -> usize {
     fn visit(node: &NativeNode) -> usize {
-        let children = match &node.expr {
-            NativeExpr::Input(_)
-            | NativeExpr::Scalar(_)
-            | NativeExpr::EvalTime { .. }
-            | NativeExpr::VectorOf { .. } => Vec::new(),
-            NativeExpr::Instant { input, .. }
-            | NativeExpr::Window { input, .. }
-            | NativeExpr::Map { input, .. }
-            | NativeExpr::ParameterizedMap { input, .. }
-            | NativeExpr::ParameterizedTopK { input, .. }
-            | NativeExpr::ParameterizedHistogram { input, .. }
-            | NativeExpr::ScalarOf { input }
-            | NativeExpr::Timestamp { input }
-            | NativeExpr::Merge { input }
-            | NativeExpr::Aggregate { input, .. }
-            | NativeExpr::Vector { input, .. } => vec![input.as_ref()],
-            NativeExpr::ParameterizedAggregate {
-                input, parameter, ..
-            }
-            | NativeExpr::ParameterizedWindow {
-                input, parameter, ..
-            } => vec![input.as_ref(), parameter.as_ref()],
-            NativeExpr::Binary { left, right, .. }
-            | NativeExpr::Set { left, right, .. }
-            | NativeExpr::Info {
-                base: left,
-                info: right,
-                ..
-            } => vec![left.as_ref(), right.as_ref()],
-        };
         usize::from(matches!(node.expr, NativeExpr::Merge { .. }))
-            + children.into_iter().map(visit).sum::<usize>()
+            + node.expr.children().into_iter().map(visit).sum::<usize>()
     }
     visit(tree.root())
 }

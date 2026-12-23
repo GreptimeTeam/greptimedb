@@ -133,12 +133,11 @@ fn decode_batches<T: Sync, U: Send, E: serde::de::Error>(
 }
 
 pub(crate) mod file_map {
-    use std::collections::HashMap;
     use std::fmt;
 
     use serde::de::{MapAccess, Visitor};
     use serde::ser::SerializeMap;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{Deserializer, Serializer};
     use serde_json::value::{RawValue, to_raw_value};
     use store_api::storage::FileId;
 
@@ -147,20 +146,21 @@ pub(crate) mod file_map {
         is_parallel_codec_enabled,
     };
     use crate::sst::file::FileMetaRef;
+    use crate::sst::file_map::FileMap;
 
-    type Files = HashMap<FileId, FileMetaRef>;
+    type Files = FileMap<FileMetaRef>;
 
     pub(crate) fn serialize<S: Serializer>(
         files: &Files,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         if files.len() < MIN_PARALLEL_FILES || !is_parallel_codec_enabled() {
-            return files.serialize(serializer);
+            return serializer.collect_map(files.iter());
         }
         let mut map = serializer.serialize_map(Some(files.len()))?;
-        let mut iter = files.iter();
+        let mut iter = files.iter().peekable();
         let mut batch = Vec::with_capacity(FILE_BATCH_SIZE.min(files.len()));
-        while iter.len() != 0 {
+        while iter.peek().is_some() {
             batch.extend(iter.by_ref().take(FILE_BATCH_SIZE));
             convert_batch(
                 &batch,
@@ -174,9 +174,6 @@ pub(crate) mod file_map {
     }
 
     pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Files, D::Error> {
-        if !is_parallel_codec_enabled() {
-            return Files::deserialize(d);
-        }
         d.deserialize_map(FileMapVisitor)
     }
 
@@ -187,7 +184,13 @@ pub(crate) mod file_map {
             f.write_str("a map of file IDs to file metadata")
         }
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Files, A::Error> {
-            let mut files = Files::new();
+            let mut files = Files::default();
+            if !is_parallel_codec_enabled() {
+                while let Some((id, file)) = map.next_entry()? {
+                    files.insert(id, file);
+                }
+                return Ok(files);
+            }
             // Insert in wire order: the last occurrence of a duplicate key wins.
             decode_batches(
                 || map.next_entry::<FileId, &RawValue>(),

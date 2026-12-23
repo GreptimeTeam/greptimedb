@@ -425,14 +425,24 @@ pub fn convert_month_day_nano_to_duration(
 
 /// Parses submission options, accepting only scalar `wait` and `timeout` values.
 pub(crate) fn parse_ddl_options(parser: &mut Parser) -> Result<OptionMap> {
-    parse_with_options_inner(parser, true)
+    parse_with_options_inner(parser, OptionScope::Ddl)
 }
 
 pub fn parse_with_options(parser: &mut Parser) -> Result<OptionMap> {
-    parse_with_options_inner(parser, false)
+    parse_with_options_inner(parser, OptionScope::Table)
 }
 
-fn parse_with_options_inner(parser: &mut Parser, ddl_only: bool) -> Result<OptionMap> {
+pub(crate) fn parse_create_options(parser: &mut Parser) -> Result<OptionMap> {
+    parse_with_options_inner(parser, OptionScope::CreateTable)
+}
+
+enum OptionScope {
+    Ddl,
+    Table,
+    CreateTable,
+}
+
+fn parse_with_options_inner(parser: &mut Parser, scope: OptionScope) -> Result<OptionMap> {
     let options = parser
         .parse_options(Keyword::WITH)
         .context(SyntaxSnafu)?
@@ -455,7 +465,7 @@ fn parse_with_options_inner(parser: &mut Parser, ddl_only: bool) -> Result<Optio
     }
     // Validate before OptionMap can discard non-scalar secret options.
     for (key, value) in &options {
-        if ddl_only {
+        if matches!(scope, OptionScope::Ddl) {
             ensure!(
                 VALID_DDL_OPTION_KEYS.contains(&key.as_str()) && value.as_string().is_some(),
                 InvalidSqlSnafu {
@@ -471,7 +481,13 @@ fn parse_with_options_inner(parser: &mut Parser, ddl_only: bool) -> Result<Optio
                 InvalidTableOptionSnafu { key }
             );
         } else {
-            ensure!(validate_table_option(key), InvalidTableOptionSnafu { key });
+            ensure!(
+                validate_table_option(key)
+                    || (matches!(scope, OptionScope::CreateTable)
+                        && key == table::requests::METRIC_TABLE_PARTITIONS_KEY
+                        && value.as_string().is_some()),
+                InvalidTableOptionSnafu { key }
+            );
         }
     }
     Ok(OptionMap::new(options))

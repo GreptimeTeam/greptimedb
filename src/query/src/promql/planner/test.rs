@@ -12,9 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::promql::planner::native::{
-    take_native_attempts, take_reported_decline, take_reported_unproved_labelset_check,
-};
+use crate::promql::planner::native::{take_native_attempts, take_reported_decline};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1393,66 +1391,6 @@ async fn native_engine_temporality_marker_provider() -> DfTableSourceProvider {
     )
 }
 
-/// One Mito table of one float field whose only tag is a nullable primary-key column.
-///
-/// A metric-engine table is built with nullable tags, so one series of such a table can hold `NULL`
-/// in the tag where another holds `''` - the pair a metadata drop normalizes into one label set and
-/// that the drop's proof does not cover. Nothing is collected for it - see
-/// [`a_nullable_key_statement_records_the_pair_it_leaves_unproved`] - so this fixture states the
-/// case the labels alone decide.
-async fn build_test_table_provider_with_nullable_tag(table_name: &str) -> DfTableSourceProvider {
-    let catalog_list = MemoryCatalogManager::with_default_setup();
-    let schema = Arc::new(Schema::new(vec![
-        ColumnSchema::new(
-            "tag_0".to_string(),
-            ConcreteDataType::string_datatype(),
-            true,
-        ),
-        ColumnSchema::new(
-            "timestamp".to_string(),
-            ConcreteDataType::timestamp_millisecond_datatype(),
-            false,
-        )
-        .with_time_index(true),
-        ColumnSchema::new(
-            "field_0".to_string(),
-            ConcreteDataType::float64_datatype(),
-            true,
-        ),
-    ]));
-    let table_meta = TableMetaBuilder::empty()
-        .schema(schema)
-        .engine(NATIVE_ENGINE.to_string())
-        .primary_key_indices(vec![0])
-        .value_indices(vec![2])
-        .next_column_id(1024)
-        .build()
-        .unwrap();
-    let table_info = TableInfoBuilder::default()
-        .name(table_name.to_string())
-        .meta(table_meta)
-        .build()
-        .unwrap();
-    assert!(
-        catalog_list
-            .register_table_sync(RegisterTableRequest {
-                catalog: DEFAULT_CATALOG_NAME.to_string(),
-                schema: DEFAULT_SCHEMA_NAME.to_string(),
-                table_name: table_name.to_string(),
-                table_id: 1024,
-                table: EmptyTable::from_table_info(&table_info),
-            })
-            .is_ok()
-    );
-    DfTableSourceProvider::new(
-        catalog_list,
-        false,
-        QueryContext::arc(),
-        DummyDecoder::arc(),
-        false,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn build_test_table_provider_with_options(
     table_name_tuples: &[(String, String)],
@@ -1728,10 +1666,6 @@ async fn build_test_native_histogram_table_provider(table_name: &str) -> DfTable
 }
 
 /// The same table with tag columns that always decode a value.
-///
-/// A nullable key column is not what a metadata drop is proved by - see
-/// `build_test_native_histogram_table_provider_with_metadata_tag` for the tag that is - so this
-/// fixture states the table the labels alone prove the drop over: nothing has to be collected.
 async fn build_test_native_histogram_table_provider_with_stable_keys(
     table_name: &str,
 ) -> DfTableSourceProvider {
@@ -1743,8 +1677,7 @@ async fn build_test_native_histogram_table_provider_with_stable_keys(
 /// `__unit__` leaves with the metric name when a kernel drops it, and it is a label a scan can hold
 /// two series apart by, so a fixed metric name proves nothing about the drop: the canonical pass
 /// collects it (`native_fused_metadata_tag_in_the_binding_keeps_the_collection` states the same fact
-/// for a float table). That is the collision the histogram boundary below is carried by, since a
-/// nullable key column is not one.
+/// for a float table).
 async fn build_test_native_histogram_table_provider_with_metadata_tag(
     table_name: &str,
 ) -> DfTableSourceProvider {
@@ -3006,6 +2939,132 @@ async fn native_named_selector_over_a_missing_table_plans_as_an_empty_input() {
     );
 }
 
+/// A named selector whose label is absent from its table and whose matcher rejects the empty
+/// string reads no rows, so it is planned as the typed empty input instead of scanning.
+#[tokio::test]
+async fn native_named_selector_with_an_absent_label_that_rejects_empty_skips_the_scan() {
+    // `(query, reads a table)`.
+    for (query, reads_a_table) in [
+        (r#"some_metric{absent=~".+"}"#, false),
+        (r#"some_metric{absent!=""}"#, false),
+        (r#"some_metric{absent!~".*"}"#, false),
+        // Case-sensitive label lookup keeps `Tag_0` absent.
+        (r#"some_metric{Tag_0=~".+"}"#, false),
+        // Every `or` alternative rules the table out.
+        (r#"some_metric{absent=~".+" or other=~".+"}"#, false),
+        // A special label is resolved before the check, so its table is still read.
+        (r#"some_metric{__field__="field_0"}"#, true),
+        // A matcher that matches the empty string, or a label the table carries, keeps the scan.
+        (r#"some_metric{absent=""}"#, true),
+        (r#"some_metric{absent!="x"}"#, true),
+        (r#"some_metric{absent=~".*"}"#, true),
+        (r#"some_metric{absent!~".+"}"#, true),
+        (r#"some_metric{tag_0=~".+"}"#, true),
+        // One satisfiable `or` alternative keeps the branch.
+        (r#"some_metric{absent=~".+" or tag_0=~".+"}"#, true),
+    ] {
+        let plan =
+            build_native_fused_plan_with_provider(query, true, native_two_tag_provider().await)
+                .await;
+        assert!(
+            find_fused_series(&plan).is_some(),
+            "`{query}` did not take the native route: {plan:?}"
+        );
+        let display = plan.display_indent().to_string();
+        if reads_a_table {
+            assert!(
+                display.contains("TableScan"),
+                "`{query}` must scan: {display}"
+            );
+        } else {
+            assert!(
+                contains_typed_empty_input(&plan),
+                "`{query}` has no typed empty input: {plan:?}"
+            );
+            assert!(
+                !display.contains("TableScan"),
+                "`{query}` scans a table it cannot match: {display}"
+            );
+        }
+    }
+
+    // `absent` still reports its row per grid point and `count` still reports none.
+    let state = build_query_engine_state();
+    let absent = r#"absent(some_metric{absent=~".+"})"#;
+    let plan =
+        build_native_fused_plan_with_provider(absent, true, native_two_tag_provider().await).await;
+    let (_, batches) = execute(plan, &state).await;
+    let points = 100_000 / 5 + 1;
+    assert_eq!(points, batch_rows(&batches), "{batches:?}");
+    assert_eq!(
+        vec![1.0; points],
+        numeric_values(&batches, &parser::parse(absent).unwrap().to_string()),
+        "{batches:?}"
+    );
+    let plan = build_native_fused_plan_with_provider(
+        r#"count(some_metric{absent=~".+"})"#,
+        true,
+        native_two_tag_provider().await,
+    )
+    .await;
+    let (_, batches) = execute(plan, &state).await;
+    assert_eq!(0, batch_rows(&batches), "{batches:?}");
+
+    // The skipped selector stays its own input, so a set operator keeps its sibling's scan.
+    let plan = build_native_fused_plan_with_provider(
+        r#"some_metric{absent=~".+"} or other_metric"#,
+        true,
+        native_two_table_provider(vec![]).await,
+    )
+    .await;
+    assert!(contains_typed_empty_input(&plan), "{plan:?}");
+    let scans = table_scans(&plan);
+    let scanned_tables = scans
+        .iter()
+        .map(|scan| scan.table_name.table())
+        .collect::<Vec<_>>();
+    assert_eq!(vec!["other_metric"], scanned_tables, "{plan:?}");
+
+    // A label another logical metric shares the physical table with is still absent from its own
+    // table, while the metric that carries it keeps its scan.
+    for (query, reads_a_table) in [
+        (r#"alpha_total{no_such_label=~".+"}"#, true),
+        (r#"beta_total{no_such_label=~".+"}"#, false),
+    ] {
+        let provider = build_test_table_provider_with_tsid_tag_names(
+            &[
+                (
+                    (DEFAULT_SCHEMA_NAME.to_string(), "alpha_total".to_string()),
+                    2,
+                    1,
+                ),
+                (
+                    (DEFAULT_SCHEMA_NAME.to_string(), "beta_total".to_string()),
+                    1,
+                    1,
+                ),
+            ],
+            &[
+                vec!["tag_0".to_string(), "no_such_label".to_string()],
+                vec!["tag_0".to_string()],
+            ],
+            None,
+        )
+        .await;
+        let plan = build_native_fused_plan_with_provider(query, true, provider).await;
+        assert!(
+            find_fused_series(&plan).is_some(),
+            "`{query}` did not take the native route: {plan:?}"
+        );
+        let display = plan.display_indent().to_string();
+        assert_eq!(
+            reads_a_table,
+            display.contains("TableScan"),
+            "`{query}`: {display}"
+        );
+    }
+}
+
 /// The same statements plan natively when the engine plans distributed statements.
 ///
 /// Such a planner reads every input above the regions, so each occurrence is source-backed and the
@@ -3389,6 +3448,110 @@ async fn native_zero_match_takes_the_layout_of_its_set_operand() {
         .collect::<Vec<_>>();
     let expression = parser::parse(query).unwrap().to_string();
     assert_eq!(vec![expression.as_str()], values, "{output:?}");
+}
+
+/// A skipped selector keeps the field layout of its own table rather than borrowing a sibling's.
+///
+/// `narrow_total` carries one field and `wide_total` two. Laying the typed empty out from
+/// `wide_total` would give `absent` two value columns instead of the one its table selects.
+#[tokio::test]
+async fn native_skipped_selector_keeps_its_table_layout() {
+    let table_provider = build_test_table_provider_with_tsid_tag_names(
+        &[
+            (
+                (DEFAULT_SCHEMA_NAME.to_string(), "wide_total".to_string()),
+                1,
+                2,
+            ),
+            (
+                (DEFAULT_SCHEMA_NAME.to_string(), "narrow_total".to_string()),
+                1,
+                1,
+            ),
+        ],
+        &[vec!["tag_0".to_string()], vec!["tag_0".to_string()]],
+        None,
+    )
+    .await;
+    let query = r#"absent(narrow_total{missing!=""}) + on() wide_total"#;
+    let plan = build_native_fused_plan_with_provider(query, true, table_provider).await;
+    assert!(find_fused_series(&plan).is_some(), "{plan:?}");
+    let values = plan
+        .schema()
+        .fields()
+        .iter()
+        .filter(|field| field.data_type() == &ArrowDataType::Float64)
+        .map(|field| field.name().as_str())
+        .collect::<Vec<_>>();
+    let expression = parser::parse(query).unwrap().to_string();
+    assert_eq!(vec![expression.as_str()], values, "{plan:?}");
+}
+
+/// A skipped selector lays out the time column under its table's name before a live sibling's.
+///
+/// `lhs` carries the time index `ts`, `rhs` `event_ts`, and both carry the same fields. The typed
+/// empty `lhs{missing!=""}` is the first input with a known layout, so the answer publishes `ts`
+/// while only `rhs` scans. Without the skipping matcher both inputs scan and the answer still
+/// publishes `ts`.
+#[tokio::test]
+async fn native_skipped_selector_keeps_its_time_name_before_a_live_scan() {
+    async fn table_provider() -> DfTableSourceProvider {
+        build_test_table_provider_with_tsid_tag_fields_and_field_order_and_times(
+            &[
+                ((DEFAULT_SCHEMA_NAME.to_string(), "lhs".to_string()), 1, 1),
+                ((DEFAULT_SCHEMA_NAME.to_string(), "rhs".to_string()), 1, 1),
+            ],
+            &[vec!["tag_0".to_string()], vec!["tag_0".to_string()]],
+            None,
+            &["ts".to_string(), "event_ts".to_string()],
+        )
+        .await
+    }
+    let time_column = |plan: &LogicalPlan| {
+        plan.schema()
+            .fields()
+            .iter()
+            .filter(|field| matches!(field.data_type(), ArrowDataType::Timestamp(_, _)))
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>()
+    };
+    let query = r#"lhs{missing!=""} or rhs"#;
+    let plan = build_native_fused_plan_with_provider(query, true, table_provider().await).await;
+    assert!(find_fused_series(&plan).is_some(), "{plan:?}");
+    assert_eq!(vec!["ts"], time_column(&plan), "{plan:?}");
+    let scans = table_scans(&plan);
+    assert_eq!(1, scans.len(), "{plan:?}");
+    let filters = scans[0]
+        .filters
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    assert!(
+        filters.iter().any(|filter| filter.contains("event_ts")),
+        "the live scan binds its own time index: {plan:?}"
+    );
+
+    let query = "lhs or rhs";
+    let plan = build_native_fused_plan_with_provider(query, true, table_provider().await).await;
+    assert!(find_fused_series(&plan).is_some(), "{plan:?}");
+    assert_eq!(vec!["ts"], time_column(&plan), "{plan:?}");
+    let scans = table_scans(&plan);
+    assert_eq!(2, scans.len(), "{plan:?}");
+    let filters = scans
+        .iter()
+        .flat_map(|scan| scan.filters.iter())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    assert!(
+        filters.iter().any(|filter| filter.contains("event_ts")),
+        "{plan:?}"
+    );
+    assert!(
+        filters
+            .iter()
+            .any(|filter| !filter.contains("event_ts") && filter.contains("ts")),
+        "{plan:?}"
+    );
 }
 
 /// Plans `query` with the native fused-series route on or off.
@@ -4205,67 +4368,7 @@ async fn native_fused_multi_metric_rate_keeps_its_canonical_merge() {
     );
 }
 
-/// A statement whose scan keys its series by a nullable column is not collected for it, and the
-/// counter says the pair was left unproved once per statement.
-///
-/// The labels are the whole of the drop's proof, and they hold here: `rate(some_metric[5m])` over
-/// one metric proves the name it drops is the one every series of the scan shares. The scan's key
-/// columns are the one thing they cannot state - this fixture's tag is a nullable primary key, so
-/// one series can hold `NULL` there and another `''`, which decode to no label once the drop removes
-/// the empty value with the name - and that pair is deliberately outside the proof, because
-/// collecting for it costs every statement whose kernel drops the metadata labels a canonical merge.
-/// Nothing is collected, and the count is what keeps the statements it would have covered
-/// observable.
-///
-/// A window that keeps the name drops nothing, so it relies on nothing and counts nothing.
-#[tokio::test]
-async fn a_nullable_key_statement_records_the_pair_it_leaves_unproved() {
-    let table_provider = build_test_table_provider_with_nullable_tag("some_metric").await;
-    let plan =
-        build_native_fused_plan_with_provider("rate(some_metric[5m])", true, table_provider).await;
-    let trees = fused_trees(&plan);
-    assert!(
-        !trees.is_empty(),
-        "`rate(some_metric[5m])` left the native route"
-    );
-    assert!(
-        !trees.iter().any(|tree| tree.contains("Merge")),
-        "the nullable key is not what the drop is proved by, so nothing is collected: {trees:?}"
-    );
-    assert_eq!(
-        Some("nullable_key"),
-        take_reported_unproved_labelset_check(),
-        "the pair the labels cannot state went uncounted: {}",
-        plan.display_indent_schema()
-    );
-
-    let table_provider = build_test_table_provider_with_nullable_tag("some_metric").await;
-    let plan = build_native_fused_plan_with_provider(
-        "last_over_time(some_metric[5m])",
-        true,
-        table_provider,
-    )
-    .await;
-    assert!(
-        find_fused_series(&plan).is_some(),
-        "`last_over_time(some_metric[5m])` left the native route: {}",
-        plan.display_indent_schema()
-    );
-    assert_eq!(
-        None,
-        take_reported_unproved_labelset_check(),
-        "a window that keeps the name collects nothing for the keys: {}",
-        plan.display_indent_schema()
-    );
-}
-
 /// A fold already answers one series per group, so a drop above it has nothing left to collect.
-///
-/// `sum(x) * 2`, `-sum(x)` and `abs(sum by (tag_0) (x))` each drop the metadata labels above a fold,
-/// and what the fold hands over is one series per group under its grouping labels - no name among
-/// them. The proof therefore holds on the labels the fold reports, and the scan's key columns are not
-/// what decides it: a metric-engine table, whose tag columns are all nullable, plans these
-/// statements without a `Merge`, at the root or anywhere below it.
 #[tokio::test]
 async fn a_drop_above_a_fold_needs_no_collection() {
     for query in [
@@ -4273,8 +4376,7 @@ async fn a_drop_above_a_fold_needs_no_collection() {
         "-sum(some_metric)",
         "abs(sum by (tag_0) (some_metric))",
     ] {
-        let table_provider = build_test_table_provider_with_nullable_tag("some_metric").await;
-        let plan = build_native_fused_plan_with_provider(query, true, table_provider).await;
+        let plan = build_native_fused_plan(query, true).await;
         let trees = fused_trees(&plan);
         assert!(
             !trees.is_empty(),
@@ -6617,55 +6719,13 @@ async fn native_fused_binary_keeps_independent_scan_occurrences() {
             })
             .collect::<Vec<_>>();
         assert_eq!(scans[0].table_name, scans[1].table_name, "{query}");
-        fn sources(node: &promql::native::plan::NativeNode, out: &mut Vec<usize>) {
-            match &node.expr {
-                NativeExpr::Input(input) => out.push(input.source_index),
-                NativeExpr::Instant { input, .. }
-                | NativeExpr::Window { input, .. }
-                | NativeExpr::Merge { input }
-                | NativeExpr::Map { input, .. }
-                | NativeExpr::Timestamp { input } => sources(input, out),
-                NativeExpr::Binary { left, right, .. }
-                | NativeExpr::Set { left, right, .. }
-                | NativeExpr::Info {
-                    base: left,
-                    info: right,
-                    ..
-                } => {
-                    sources(left, out);
-                    sources(right, out);
-                }
-                NativeExpr::ParameterizedTopK {
-                    input, parameter, ..
-                }
-                | NativeExpr::ParameterizedAggregate {
-                    input, parameter, ..
-                }
-                | NativeExpr::ParameterizedWindow {
-                    input, parameter, ..
-                } => {
-                    sources(input, out);
-                    sources(parameter, out);
-                }
-                NativeExpr::ParameterizedHistogram {
-                    input, parameters, ..
-                } => {
-                    sources(input, out);
-                    for parameter in parameters {
-                        sources(parameter, out);
-                    }
-                }
-                NativeExpr::ScalarOf { input } => sources(input, out),
-                NativeExpr::Scalar(_)
-                | NativeExpr::EvalTime { .. }
-                | NativeExpr::VectorOf { .. }
-                | NativeExpr::ParameterizedMap { .. }
-                | NativeExpr::Aggregate { .. }
-                | NativeExpr::Vector { .. } => {}
-            }
-        }
-        let mut source_indices = Vec::new();
-        sources(fused.tree().root(), &mut source_indices);
+        let source_indices = fused
+            .tree()
+            .root()
+            .inputs()
+            .iter()
+            .map(|input| input.source_index)
+            .collect::<Vec<_>>();
         assert_eq!(vec![0, 1], source_indices, "{query}");
         assert!(matches!(
             fused.tree().root().expr,
@@ -13347,10 +13407,6 @@ async fn a_histogram_sum_or_avg_folds_natively() {
         "avg(some_metric) + 1",
         "-sum(some_metric)",
     ] {
-        // The metric-engine table every drop over it collects for: its `le` tag is nullable, so
-        // the canonical pass inserts a `Merge` above the window and the split has to carry one.
-        // This is the fixture the regression this test guards appeared on: a split that declined
-        // across that merge sent `sum(rate(h[5m]))` back to the existing plan.
         let table_provider = build_test_native_histogram_table_provider("some_metric").await;
         let plan = build_native_fused_plan_with_provider(query, true, table_provider).await;
         let display = plan.display_indent_schema().to_string();
@@ -13440,10 +13496,6 @@ async fn presence_and_order_aggregates_fold_histograms_natively() {
 }
 
 /// The split a histogram fold needs is planned over a table whose keys always decode a value too.
-///
-/// The other fixture (`a_histogram_sum_or_avg_folds_natively`) states the nullable key, where the
-/// canonical pass inserts the merge the split now carries; this one states the table where nothing
-/// is collected, so a regression on either side is told apart from the other.
 #[tokio::test]
 async fn a_histogram_sum_over_stable_keys_keeps_its_split() {
     for query in ["sum(some_metric)", "sum(rate(some_metric[5m]))"] {

@@ -351,7 +351,19 @@ impl ErrorExt for Error {
             | Error::ListRegionStats { source, .. }
             | Error::ConvertProtoData { source, .. } => source.status_code(),
 
-            Error::DecodePlan { source, .. } => source.status_code(),
+            Error::DecodePlan { source, .. } => {
+                // Substrait reports denied view dependencies as unexpected decode failures.
+                if snafu::ChainCompat::new(source).any(|e| {
+                    matches!(
+                        e.downcast_ref::<Self>(),
+                        Some(Self::QueryAccessDenied { .. })
+                    )
+                }) {
+                    StatusCode::AccessDenied
+                } else {
+                    source.status_code()
+                }
+            }
 
             Error::Internal { source, .. } => source.status_code(),
 

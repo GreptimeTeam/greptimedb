@@ -48,7 +48,10 @@ writes SSTs via `access_layer.rs` and appends a `RegionEdit` to the manifest
 (`manifest/manager.rs`).
 
 The worker keeps a submitted batch in flight (`InFlightWrites` in `worker/handle_write.rs`) until
-its WAL append completes, then writes the memtables in submission order and answers the waiters.
+its WAL append completes. A round applies the completed writes at the front of the queue: it answers
+the waiters of the `RegionWriteCtx`s that failed, then merges the others of each region, including
+those that skip the WAL, into one. Each of its waiters gets the result of its own write after the
+memtable writes finish.
 Every region state or schema change the worker makes drains the writes in flight first
 (`drain_writes`). Of the worker's own changes, only a memtable freeze may happen while a write is in
 flight, so a write applies to the region's current mutable memtable. Ending staging runs outside the
