@@ -4288,7 +4288,7 @@ mod tests {
         new_index.indexes.clear();
         new_index.json_path_index_skips.clear();
         new_index.index_file_size = 0;
-        new_index.partition_expr = Some(scope);
+        new_index.partition_expr = Some(scope.clone());
         assert!(
             crate::series_index::validate_merged_series_index(
                 &manifest,
@@ -4307,6 +4307,44 @@ mod tests {
                 &inputs,
             )
             .is_ok()
+        );
+
+        // A partitioned manifest has to accept the scope it declares on both inputs and
+        // output, otherwise valid merges of partitioned regions would be rejected.
+        let mut partitioned = manifest.clone();
+        let mut partitioned_metadata = (*manifest.metadata).clone();
+        partitioned_metadata.partition_expr =
+            Some(col("shard").lt(Value::UInt32(1)).as_json_str().unwrap());
+        partitioned.metadata = partitioned_metadata.into();
+        let mut partitioned_inputs = inputs.clone();
+        for meta in &mut partitioned_inputs {
+            meta.partition_expr = Some(scope.clone());
+            partitioned
+                .series_indexes
+                .insert(meta.file_id, meta.clone().into());
+        }
+        let mut partitioned_input = input.clone();
+        partitioned_input.inputs = partitioned_inputs.clone();
+        assert!(
+            crate::series_index::remote::validate_merge_input(
+                &partitioned,
+                region_id,
+                &partitioned_input
+            )
+            .is_ok(),
+            "inputs that carry the manifest's partition scope must validate"
+        );
+        let mut partitioned_output = new_index.clone();
+        partitioned_output.partition_expr = Some(scope.clone());
+        assert!(
+            crate::series_index::validate_merged_series_index(
+                &partitioned,
+                &partitioned_output,
+                None,
+                &partitioned_inputs,
+            )
+            .is_ok(),
+            "an output that carries the manifest's partition scope must validate"
         );
         engine.stop().await.unwrap();
     }
