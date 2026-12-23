@@ -1414,21 +1414,9 @@ async fn last_row_tail_skips_earlier_block_value_payloads() {
         })
         .collect();
 
-    let reads = Arc::new(Mutex::new(Vec::new()));
-    let observed = reads.clone();
-    let layer = MockLayerBuilder::default()
-        .reader_factory(Arc::new(move |path, _, inner| {
-            Box::new(RecordingRead {
-                inner,
-                path: path.into(),
-                reads: observed.clone(),
-            })
-        }))
-        .build()
-        .unwrap();
     // The reader runs without a cache, so the mock records the direct half-open
     // reads; metadata and tail reads fall outside the value payload ranges.
-    let recorded = store.clone().layer(layer);
+    let (recorded, reads) = record_reads(store);
     let path = sample_part_path(&handle, 0);
     let overlaps = |range: &mock::BytesRange, payload: &std::ops::Range<u64>| {
         let start = range.offset();
@@ -1443,7 +1431,7 @@ async fn last_row_tail_skips_earlier_block_value_payloads() {
         .reader(recorded.clone(), handle.clone())
         .await
         .unwrap();
-    reads.lock().unwrap().clear();
+    reads.clear();
     let narrowed = reader
         .read(hinted.clone())
         .unwrap()
@@ -1462,7 +1450,7 @@ async fn last_row_tail_skips_earlier_block_value_payloads() {
         "{narrowed_rows:?}"
     );
     {
-        let reads = reads.lock().unwrap();
+        let reads = reads.take();
         assert!(
             reads
                 .iter()
@@ -1482,7 +1470,7 @@ async fn last_row_tail_skips_earlier_block_value_payloads() {
         .reader(recorded.clone(), handle.clone())
         .await
         .unwrap();
-    reads.lock().unwrap().clear();
+    reads.clear();
     let mut request = hinted.clone();
     request.last_row_block_tail = false;
     let all = control
@@ -1493,7 +1481,7 @@ async fn last_row_tail_skips_earlier_block_value_payloads() {
         .unwrap();
     assert_eq!(collect_rows(&all), rows);
     {
-        let reads = reads.lock().unwrap();
+        let reads = reads.take();
         for payload in &value_ranges[..BLOCKS - 1] {
             assert!(
                 reads.iter().any(|(_, range)| overlaps(range, payload)),
@@ -1508,7 +1496,7 @@ async fn last_row_tail_skips_earlier_block_value_payloads() {
     let mut clipped = hinted;
     clipped.end = Some(clipped_end);
     let clipped_reader = format.reader(recorded, handle.clone()).await.unwrap();
-    reads.lock().unwrap().clear();
+    reads.clear();
     let clipped = clipped_reader
         .read(clipped)
         .unwrap()
@@ -1526,7 +1514,7 @@ async fn last_row_tail_skips_earlier_block_value_payloads() {
         clipped_rows.iter().all(|row| clipped_tail.contains(row)),
         "{clipped_rows:?}"
     );
-    let reads = reads.lock().unwrap();
+    let reads = reads.take();
     assert!(
         reads
             .iter()
@@ -1729,33 +1717,20 @@ async fn last_row_tail_single_selected_block_per_series_keeps_prefetch_coalescin
         .max()
         .unwrap();
     let path = sample_part_path(&handle, 0);
-    let reads = Arc::new(Mutex::new(Vec::new()));
-    let observed = reads.clone();
-    let recorded = store.layer(
-        MockLayerBuilder::default()
-            .reader_factory(Arc::new(move |path, _, inner| {
-                Box::new(RecordingRead {
-                    inner,
-                    path: path.into(),
-                    reads: observed.clone(),
-                })
-            }))
-            .build()
-            .unwrap(),
-    );
+    let (recorded, reads) = record_reads(store);
     let reader = format.reader(recorded, handle).await.unwrap();
     let mut hinted = full_request();
     hinted.selection = select_ids(1, IDS);
     hinted.start = Some(BLOCK_ROWS as i64);
     hinted.last_row_block_tail = true;
-    reads.lock().unwrap().clear();
+    reads.clear();
     let hinted_batches = reader
         .read(hinted.clone())
         .unwrap()
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
-    let hinted_reads = reads.lock().unwrap().clone();
+    let hinted_reads = reads.take();
     assert_eq!(IDS.len(), hinted_batches.len());
     assert_eq!(
         4,
@@ -1767,14 +1742,14 @@ async fn last_row_tail_single_selected_block_per_series_keeps_prefetch_coalescin
 
     let mut control = hinted;
     control.last_row_block_tail = false;
-    reads.lock().unwrap().clear();
+    reads.clear();
     let control_batches = reader
         .read(control)
         .unwrap()
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
-    let control_reads = reads.lock().unwrap().clone();
+    let control_reads = reads.take();
     assert_eq!(
         IDS.len() * BLOCK_ROWS,
         control_batches
@@ -1860,24 +1835,12 @@ async fn last_row_tail_unsupported_descriptor_keeps_normal_prefetch() {
         })
         .collect();
 
-    let reads = Arc::new(Mutex::new(Vec::new()));
-    let observed = reads.clone();
-    let layer = MockLayerBuilder::default()
-        .reader_factory(Arc::new(move |path, _, inner| {
-            Box::new(RecordingRead {
-                inner,
-                path: path.into(),
-                reads: observed.clone(),
-            })
-        }))
-        .build()
-        .unwrap();
-    let recorded = store.clone().layer(layer);
+    let (recorded, reads) = record_reads(store);
     let reader = format.reader(recorded, handle).await.unwrap();
     let mut request = full_request();
     request.selection = select_ids(1, [7]);
     request.last_row_block_tail = true;
-    reads.lock().unwrap().clear();
+    reads.clear();
     let batches = reader
         .read(request)
         .unwrap()
@@ -1891,7 +1854,7 @@ async fn last_row_tail_unsupported_descriptor_keeps_normal_prefetch() {
     }
     expected.extend_from_slice(&rows[(BLOCKS - 1) * BLOCK_ROWS..]);
     assert_eq!(collect_rows(&batches), expected);
-    let reads = reads.lock().unwrap();
+    let reads = reads.take();
     for payload in &value_ranges {
         assert_eq!(
             1,
