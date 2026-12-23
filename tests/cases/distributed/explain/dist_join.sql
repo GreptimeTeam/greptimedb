@@ -211,6 +211,20 @@ WHERE p.p_id < 200
 GROUP BY b.b_id
 ORDER BY b.b_id;
 
+-- A nested TopK: the two probe regions hold the tied `p_key = 10` rows `p_id` 2 and 101, the
+-- inner `LIMIT 2` returns one from each, and the outer sort breaks the tie on `p_id` descending.
+-- SQLNESS PROTOCOL MYSQL
+SELECT p_key, p_id
+FROM (
+    SELECT p.p_key, p.p_id
+    FROM dist_join_probe p INNER JOIN dist_join_build b
+    ON p.p_key = b.b_key
+    WHERE p.p_id IN (2, 101) AND b.b_id = 1
+    ORDER BY p.p_key ASC
+    LIMIT 2
+) t
+ORDER BY p_key ASC, p_id DESC;
+
 
 
 -- A left outer join keeps the rows of the probe table, i.e. of the side the regions hold, so the

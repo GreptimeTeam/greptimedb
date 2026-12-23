@@ -750,7 +750,11 @@ impl DatafusionQueryEngine {
                     return None;
                 }
 
-                let (projection, node) = match sort.input.as_ref() {
+                let (alias, input) = match sort.input.as_ref() {
+                    LogicalPlan::SubqueryAlias(alias) => (Some(alias), alias.input.as_ref()),
+                    input => (None, input),
+                };
+                let (projection, node) = match input {
                     LogicalPlan::Extension(extension) => (
                         None,
                         extension
@@ -777,6 +781,9 @@ impl DatafusionQueryEngine {
                 }
 
                 let remote_schema = node.remote_input().schema();
+                if node.schema().as_ref() != remote_schema.as_ref() {
+                    return None;
+                }
                 let projection_sources = match projection {
                     Some(projection) => {
                         let mut sources = Vec::with_capacity(projection.expr.len());
@@ -819,7 +826,7 @@ impl DatafusionQueryEngine {
                 // region decodes it as a limit over the sort.
                 let remote_input = node.remote_input();
                 let sorted_remote = LogicalPlan::Sort(datafusion_expr::Sort {
-                    expr: exprs,
+                    expr: exprs.clone(),
                     input: Arc::new(remote_input.clone()),
                     fetch: Some(fetch),
                 });
@@ -828,18 +835,29 @@ impl DatafusionQueryEngine {
                     node.build_input().clone(),
                     node.probe_routing().clone(),
                 );
-                let updated = updated.into_logical_plan();
+                let merge = crate::dist_plan::MergeSortLogicalPlan::new(
+                    Arc::new(updated.into_logical_plan()),
+                    exprs,
+                    Some(fetch),
+                )
+                .into_logical_plan();
                 let input = match projection {
                     Some(projection) => {
                         let mut projection = projection.clone();
-                        projection.input = Arc::new(updated);
+                        projection.input = Arc::new(merge);
                         LogicalPlan::Projection(projection)
                     }
-                    None => updated,
+                    None => merge,
                 };
-                let mut sort = sort.clone();
-                sort.input = Arc::new(input);
-                Some(LogicalPlan::Sort(sort))
+                let input = match alias {
+                    Some(alias) => {
+                        let mut alias = alias.clone();
+                        alias.input = Arc::new(input);
+                        LogicalPlan::SubqueryAlias(alias)
+                    }
+                    None => input,
+                };
+                Some(input)
             }
 
             let broadcast = MaterializeBroadcastJoin::new(
@@ -6511,14 +6529,24 @@ mod tests {
             "the rewrite keeps the output schema of the sorted join"
         );
 
-        let LogicalPlan::Sort(front_sort) = &materialized else {
+        let LogicalPlan::Extension(merge) = &materialized else {
             panic!(
-                "the frontend sort stays above the broadcast stage, got:\n{}",
+                "the frontend sort is the merge sort of the broadcast stage, got:\n{}",
                 materialized.display_indent()
             )
         };
-        assert_eq!(Some(5), front_sort.fetch);
-        assert_eq!(direct_keys, front_sort.expr);
+        let merge_sort = merge
+            .node
+            .as_any()
+            .downcast_ref::<crate::dist_plan::MergeSortLogicalPlan>()
+            .unwrap_or_else(|| {
+                panic!(
+                    "the frontend sort is the merge sort of the broadcast stage, got:\n{}",
+                    materialized.display_indent()
+                )
+            });
+        assert_eq!(Some(5), merge_sort.fetch);
+        assert_eq!(direct_keys, merge_sort.expr);
 
         let LogicalPlan::Sort(remote_sort) = broadcast.remote_input() else {
             panic!(
@@ -6555,27 +6583,19 @@ mod tests {
             .unwrap();
         let projected_keys = vec![col("h").sort(true, true), col("n").sort(false, false)];
         let projected_sort = LogicalPlanBuilder::from(projected.clone())
-            .sort_with_limit(projected_keys.clone(), Some(5))
+            .sort_with_limit(projected_keys, Some(5))
             .unwrap()
             .build()
             .unwrap();
         let materialized = query_engine
-            .maybe_materialize_broadcast(projected_sort.clone(), &ctx, Some(&stats))
+            .maybe_materialize_broadcast(projected_sort, &ctx, Some(&stats))
             .await
             .unwrap();
         let broadcast = assert_materialized_broadcast(&materialized);
         let LogicalPlan::Projection(original_projection) = &projected else {
             panic!("the fixture projects the join")
         };
-        let LogicalPlan::Sort(front_sort) = &materialized else {
-            panic!(
-                "the frontend sort stays above the projection, got:\n{}",
-                materialized.display_indent()
-            )
-        };
-        assert_eq!(Some(5), front_sort.fetch);
-        assert_eq!(projected_keys, front_sort.expr);
-        let LogicalPlan::Projection(front_projection) = front_sort.input.as_ref() else {
+        let LogicalPlan::Projection(front_projection) = &materialized else {
             panic!(
                 "the frontend projection stays above the broadcast stage, got:\n{}",
                 materialized.display_indent()
@@ -6583,6 +6603,23 @@ mod tests {
         };
         assert_eq!(original_projection.expr, front_projection.expr);
         assert_eq!(original_projection.schema, front_projection.schema);
+        let LogicalPlan::Extension(merge) = front_projection.input.as_ref() else {
+            panic!(
+                "the frontend projection sits above the merge sort, got:\n{}",
+                materialized.display_indent()
+            )
+        };
+        let merge_sort = merge
+            .node
+            .as_any()
+            .downcast_ref::<crate::dist_plan::MergeSortLogicalPlan>()
+            .unwrap_or_else(|| {
+                panic!(
+                    "the frontend projection sits above the merge sort, got:\n{}",
+                    materialized.display_indent()
+                )
+            });
+        assert_eq!(Some(5), merge_sort.fetch);
 
         let LogicalPlan::Sort(remote_sort) = broadcast.remote_input() else {
             panic!(
@@ -6591,6 +6628,7 @@ mod tests {
             )
         };
         assert_eq!(Some(5), remote_sort.fetch);
+        assert_eq!(merge_sort.expr, remote_sort.expr);
         assert!(remote_sort.expr[0].asc && remote_sort.expr[0].nulls_first);
         assert!(!remote_sort.expr[1].asc && !remote_sort.expr[1].nulls_first);
         let remote_columns = remote_sort.input.schema().columns();

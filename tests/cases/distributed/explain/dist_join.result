@@ -406,6 +406,27 @@ ORDER BY b.b_id;
 | 101  | 1          | 1              |
 +------+------------+----------------+
 
+-- A nested TopK: the two probe regions hold the tied `p_key = 10` rows `p_id` 2 and 101, the
+-- inner `LIMIT 2` returns one from each, and the outer sort breaks the tie on `p_id` descending.
+-- SQLNESS PROTOCOL MYSQL
+SELECT p_key, p_id
+FROM (
+    SELECT p.p_key, p.p_id
+    FROM dist_join_probe p INNER JOIN dist_join_build b
+    ON p.p_key = b.b_key
+    WHERE p.p_id IN (2, 101) AND b.b_id = 1
+    ORDER BY p.p_key ASC
+    LIMIT 2
+) t
+ORDER BY p_key ASC, p_id DESC;
+
++-------+------+
+| p_key | p_id |
++-------+------+
+| 10    | 101  |
+| 10    | 2    |
++-------+------+
+
 -- A left outer join keeps the rows of the probe table, i.e. of the side the regions hold, so the
 -- build table is the side that is materialized and broadcast. The probe rows of key 30 and of the
 -- NULL key have no build partner: the region that holds them null-extends them exactly once,
@@ -575,7 +596,7 @@ LIMIT 10 OFFSET 2;
 | stage | node | plan_|
 +-+-+-+
 | 0_| 0_|_GlobalLimitExec: skip=2, fetch=10 REDACTED
-|_|_|_SortPreservingMergeExec: [b_id@3 ASC, p_val@2 ASC NULLS LAST, p_id@0 ASC NULLS LAST], fetch=12 REDACTED
+|_|_|_MergeSortExec: [b_id@3 ASC, p_val@2 ASC NULLS LAST, p_id@0 ASC NULLS LAST], fetch=12 REDACTED
 |_|_|_MergeScanExec: REDACTED
 |_|_|_MaterializeExec REDACTED
 |_|_|_CoalescePartitionsExec REDACTED
