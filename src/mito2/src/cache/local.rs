@@ -474,8 +474,8 @@ fn prepare_root(root: PathBuf) -> Result<Arc<Directory>, LocalFileError> {
 
 /// Removes the staging files this cache wrote before it was stopped.
 ///
-/// Only `<uuid>.tmp` regular files are ours. Everything else below the root stays untouched, so a
-/// root that also holds other data cannot lose it at startup.
+/// Only the names [`staged_file_name`] produces are ours. Everything else below the root stays
+/// untouched, so a root that also holds other data cannot lose it at startup.
 async fn clean_staged_files(root: &Path) -> Result<(), LocalFileError> {
     let dir = root.join(ATOMIC_WRITE_DIR);
     let mut entries = match tokio::fs::read_dir(&dir).await {
@@ -485,10 +485,10 @@ async fn clean_staged_files(root: &Path) -> Result<(), LocalFileError> {
     };
     while let Some(entry) = entries.next_entry().await.context(IoSnafu)? {
         let name = entry.file_name();
-        let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".tmp")) else {
+        let Some(name) = name.to_str() else {
             continue;
         };
-        if Uuid::parse_str(stem).is_err() || !entry.file_type().await.context(IoSnafu)?.is_file() {
+        if !is_staged_name(name) || !entry.file_type().await.context(IoSnafu)?.is_file() {
             continue;
         }
         tokio::fs::remove_file(entry.path())
@@ -496,6 +496,29 @@ async fn clean_staged_files(root: &Path) -> Result<(), LocalFileError> {
             .context(IoSnafu)?;
     }
     Ok(())
+}
+
+/// Prefix of the staging files this cache writes.
+const STAGED_PREFIX: &str = "local-cache-";
+
+/// Returns the name of one staged file.
+fn staged_file_name() -> String {
+    format!("{STAGED_PREFIX}{}.tmp", Uuid::new_v4())
+}
+
+/// Returns whether `name` is a staged file this cache wrote.
+///
+/// Creation and cleanup both go through [`staged_file_name`], so a `<uuid>.tmp` of another
+/// component, including one whose stem merely parses as a UUID, is not ours to remove.
+fn is_staged_name(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_prefix(STAGED_PREFIX)
+        .and_then(|name| name.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    // `Uuid::parse_str` accepts forms this cache never writes; compare the canonical name.
+    Uuid::parse_str(stem).is_ok_and(|uuid| format!("{STAGED_PREFIX}{uuid}.tmp") == name)
 }
 
 /// Removes the files of names whose deletion failed earlier.
@@ -813,7 +836,7 @@ impl StagedFile {
     fn new(directory: Arc<Directory>) -> Result<Self, LocalFileError> {
         let dir = directory.root.join(ATOMIC_WRITE_DIR);
         fs::create_dir_all(&dir).context(IoSnafu)?;
-        let path = dir.join(format!("{}.tmp", Uuid::new_v4()));
+        let path = dir.join(staged_file_name());
         let file = File::options()
             .write(true)
             .create_new(true)
@@ -1628,7 +1651,7 @@ mod tests {
         // A staging file this cache wrote and a foreign name are not indexed.
         let staging = dir.path().join(ATOMIC_WRITE_DIR);
         std::fs::create_dir_all(&staging).unwrap();
-        let abandoned = staging.join(format!("{}.tmp", Uuid::new_v4()));
+        let abandoned = staging.join(staged_file_name());
         std::fs::write(&abandoned, b"partial").unwrap();
         let foreign = dir.path().join(FILE_DIR).join("not-a-cache-name");
         std::fs::write(&foreign, b"ignored").unwrap();
@@ -2216,10 +2239,15 @@ mod tests {
         let dir = create_temp_dir("local-file-cache-own-stage");
         let staging = dir.path().join(ATOMIC_WRITE_DIR);
         std::fs::create_dir_all(&staging).unwrap();
-        let ours = staging.join(format!("{}.tmp", Uuid::new_v4()));
+        let ours = staging.join(staged_file_name());
         std::fs::write(&ours, b"partial").unwrap();
-        let foreign = staging.join("keep.tmp");
-        std::fs::write(&foreign, b"other").unwrap();
+        // Another component's UUID-shaped staging files are not this cache's to remove.
+        let foreign_uuid = staging.join(format!("{}.tmp", Uuid::new_v4()));
+        std::fs::write(&foreign_uuid, b"other").unwrap();
+        let foreign_hex = staging.join("0123456789abcdef0123456789abcdef.tmp");
+        std::fs::write(&foreign_hex, b"hex").unwrap();
+        let keep = staging.join("keep.tmp");
+        std::fs::write(&keep, b"keep").unwrap();
         let legacy = dir.path().join(".tmp");
         std::fs::create_dir_all(&legacy).unwrap();
         std::fs::write(legacy.join("legacy.tmp"), b"legacy").unwrap();
@@ -2231,7 +2259,9 @@ mod tests {
 
         // Only the file this cache left behind is removed; the other staging areas stay.
         assert!(!ours.exists());
-        assert!(foreign.exists());
+        assert!(foreign_uuid.exists());
+        assert!(foreign_hex.exists());
+        assert!(keep.exists());
         assert!(legacy.join("legacy.tmp").exists());
         assert!(narthex.join("part-0.samples").exists());
     }
