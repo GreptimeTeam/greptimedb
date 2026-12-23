@@ -452,7 +452,6 @@ struct ScanHintRewriter {
     fused_series_input_stack: Vec<FusedSeriesInputHint>,
 }
 
-/// State carried from a fused-series plan node to its direct input edge.
 #[derive(Clone, Copy, Default)]
 struct FusedSeriesInputHint {
     /// The input is read by a fused-series node and asks for per-series scan distribution.
@@ -461,7 +460,6 @@ struct FusedSeriesInputHint {
     instant: Option<NativeInstantSelection>,
 }
 
-/// The instant timestamp and raw input time unit of an eligible direct instant selection.
 #[derive(Clone, Copy)]
 struct NativeInstantSelection {
     instant_ms: i64,
@@ -2417,7 +2415,6 @@ mod test {
         for filters in [
             vec![bounds.clone(), col("k0").eq(lit("tag"))],
             vec![bounds.clone(), bounds.clone()],
-            vec![bounds.clone(), safe_upper.clone()],
             vec![safe_upper.clone(), ms_bounds(-1000, 0), ms_bounds(-1000, 5)],
             vec![bounds, safe_upper],
         ] {
