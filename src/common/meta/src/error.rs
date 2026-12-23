@@ -810,16 +810,6 @@ pub enum Error {
     #[snafu(display("Failed to get cache"))]
     GetCache { source: Arc<Error> },
 
-    #[snafu(display(
-        "Failed to get latest cache value after {} attempts due to concurrent invalidation",
-        attempts
-    ))]
-    GetLatestCacheRetryExceeded {
-        attempts: usize,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[cfg(feature = "pg_kvbackend")]
     #[snafu(display("Failed to execute via Postgres, sql: {}", sql))]
     PostgresExecution {
@@ -1343,7 +1333,6 @@ impl ErrorExt for Error {
             | MoveValues { .. }
             | TombstoneTargetAlreadyExists { .. }
             | GetCache { .. }
-            | GetLatestCacheRetryExceeded { .. }
             | SerializeToJson { .. }
             | DeserializeFromJson { .. }
             | ElectionNoLeader { .. }
@@ -1523,8 +1512,7 @@ impl ErrorExt for Error {
                 RetryHint::RetryAfterRouteRefresh => RetryHint::RetryAfterRouteRefresh,
                 RetryHint::Retryable | RetryHint::NonRetryable => RetryHint::Retryable,
             },
-            GetLatestCacheRetryExceeded { .. }
-            | NoLeader { .. }
+            NoLeader { .. }
             | ElectionNoLeader { .. }
             | ElectionLeaderLeaseExpired { .. }
             | ElectionLeaderLeaseChanged { .. } => RetryHint::Retryable,
@@ -1615,10 +1603,7 @@ impl Error {
 
     /// Determine whether it is a retry later type through [StatusCode]
     pub fn is_retry_later(&self) -> bool {
-        matches!(
-            self,
-            Error::RetryLater { .. } | Error::GetLatestCacheRetryExceeded { .. }
-        )
+        matches!(self, Error::RetryLater { .. })
     }
 
     /// Determine whether it needs to clean poisons.
@@ -1657,13 +1642,6 @@ mod retry_hint_tests {
     #[test]
     fn test_retry_later_hint_is_retryable() {
         let err = Error::retry_later(MockError::new(StatusCode::Internal));
-
-        assert_eq!(err.retry_hint(), RetryHint::Retryable);
-    }
-
-    #[test]
-    fn test_latest_cache_retry_exceeded_hint_is_retryable() {
-        let err = GetLatestCacheRetryExceededSnafu { attempts: 3_usize }.build();
 
         assert_eq!(err.retry_hint(), RetryHint::Retryable);
     }
