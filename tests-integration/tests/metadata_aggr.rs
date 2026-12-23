@@ -688,8 +688,9 @@ async fn check_fulltext_term_counts(frontend: &Instance) {
         );
     }
 
-    // Shapes whose filter or aggregate the postings cannot answer must still
-    // match the unindexed table.
+    // Shapes whose filter or aggregate the postings cannot answer are not
+    // counted from postings and match the unindexed table. Some return the
+    // same number either way on this data, so the plan is checked too.
     for query in [
         "SELECT count(*), min(ts) FROM {t} WHERE matches_term(lower(msg), 'error')",
         "SELECT count(msg) FROM {t} WHERE matches_term(lower(msg), 'error')",
@@ -714,6 +715,8 @@ async fn check_fulltext_term_counts(frontend: &Instance) {
             output.replace(table, "{t}")
         };
         assert_eq!(run("ft_count").await, run("ft_truth").await, "{query}");
+        let plan = explain_count(frontend, &query.replace("{t}", "ft_count")).await;
+        assert!(!plan.contains("PartialStatAggrExec"), "{query}: {plan}");
     }
 
     // Postings count overwritten rows, so tables that deduplicate don't count.

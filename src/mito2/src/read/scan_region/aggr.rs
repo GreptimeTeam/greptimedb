@@ -513,12 +513,15 @@ impl Classification {
 /// Returns `None` for scans whose visible rows can differ from the sources'
 /// rows for reasons other than the files themselves.
 /// Native indexes are newer than per-column index records, so a file whose
-/// manifest lists none of the column holds no postings for it.
+/// manifest lists none of the column, or a Bloom index for it, holds no
+/// postings for it.
 fn has_column_fulltext_index(file: &FileHandle, column_id: ColumnId) -> bool {
     file.meta_ref().indexes.iter().any(|index| {
         index.column_id == column_id
             && index.json_path.is_none()
             && index.created_indexes.contains(&IndexType::FulltextIndex)
+            // Only Bloom indexes record a version.
+            && index.fulltext_bloom_version == 0
     })
 }
 
@@ -914,8 +917,7 @@ impl AggrFilters {
             if terms.positives.is_empty() || !column.column_schema.data_type.is_string() {
                 return None;
             }
-            // Only lowered native postings can count, and counting forces a
-            // sequential scan, so don't ask for it without them.
+            // Only lowered native postings can count.
             let options = column.column_schema.fulltext_options().ok()??;
             if !options.enable
                 || options.backend == FulltextBackend::Bloom
@@ -1654,6 +1656,13 @@ mod tests {
             (vec![index(2, None, IndexType::FulltextIndex)], false),
             (vec![index(1, Some("a"), IndexType::FulltextIndex)], false),
             (vec![index(1, None, IndexType::InvertedIndex)], false),
+            (
+                vec![ColumnIndexMetadata {
+                    fulltext_bloom_version: 2,
+                    ..index(1, None, IndexType::FulltextIndex)
+                }],
+                false,
+            ),
             (vec![index(1, None, IndexType::FulltextIndex)], true),
         ] {
             assert_eq!(
