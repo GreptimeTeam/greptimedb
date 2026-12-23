@@ -134,6 +134,11 @@ pub struct RegionStat {
     /// when false.
     #[serde(default, skip_serializing_if = "store_api::is_false")]
     pub has_pending_tails: bool,
+    /// Share of the region's visible sample SST bytes that already sit in level 1,
+    /// in `[0.0, 1.0]`. Absent from a datanode that predates the field and from
+    /// engines that do not report compaction progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_progress: Option<datatypes::value::OrderedF64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,6 +230,8 @@ impl RegionStat {
         std::mem::size_of::<i64>() * 4 +
         // memtable_size, manifest_size, sst_size, sst_num, index_size
         std::mem::size_of::<u64>() * 5 +
+        // compaction_progress
+        std::mem::size_of::<Option<datatypes::value::OrderedF64>>() +
         // engine
         std::mem::size_of::<String>() + self.engine.capacity() +
         // region_manifest
@@ -352,6 +359,7 @@ impl From<&api::v1::meta::RegionStat> for RegionStat {
             min_timestamp: region_stat.min_timestamp,
             max_timestamp: region_stat.max_timestamp,
             has_pending_tails: region_stat.has_pending_tails,
+            compaction_progress: region_stat.compaction_progress.map(Into::into),
         }
     }
 }
@@ -618,6 +626,7 @@ mod tests {
                 min_timestamp: None,
                 max_timestamp: None,
                 has_pending_tails: false,
+                compaction_progress: None,
             }],
             ..Default::default()
         };
@@ -831,6 +840,45 @@ mod tests {
         let stored: RegionStat =
             serde_json::from_slice(&serde_json::to_vec(&stat).unwrap()).unwrap();
         assert_eq!(stored, stat);
+    }
+
+    #[test]
+    fn test_compaction_progress_wire() {
+        // A statistic written before the field existed decodes as unknown and
+        // keeps its exact encoding.
+        let legacy_statistic: &[u8] = include_bytes!(
+            "../../../../tests/compatibility/wire/region_statistic_pending_tails/legacy_region_statistic.json"
+        );
+        let legacy_stat: &[u8] = include_bytes!(
+            "../../../../tests/compatibility/wire/region_statistic_pending_tails/legacy_region_stat.json"
+        );
+        let statistic: RegionStatistic = serde_json::from_slice(legacy_statistic).unwrap();
+        assert_eq!(None, statistic.compaction_progress);
+        assert_eq!(serde_json::to_vec(&statistic).unwrap(), legacy_statistic);
+        let stat: RegionStat = serde_json::from_slice(legacy_stat).unwrap();
+        assert_eq!(None, stat.compaction_progress);
+        assert_eq!(serde_json::to_vec(&stat).unwrap(), legacy_stat);
+
+        // A known value, including zero and one, survives the heartbeat
+        // extension and the stored statistic.
+        for progress in [0.0_f64, 0.375, 1.0] {
+            let mut statistic =
+                serde_json::from_slice::<RegionStatistic>(legacy_statistic).unwrap();
+            statistic.compaction_progress = Some(progress);
+            let mut region = api::v1::meta::RegionStat::default();
+            region.extensions.insert(
+                REGION_STATISTIC_KEY.to_string(),
+                serde_json::to_vec(&statistic).unwrap(),
+            );
+            let stat = RegionStat::from(&region);
+            assert_eq!(
+                Some(datatypes::value::OrderedF64::from(progress)),
+                stat.compaction_progress
+            );
+            let stored: RegionStat =
+                serde_json::from_slice(&serde_json::to_vec(&stat).unwrap()).unwrap();
+            assert_eq!(stat, stored);
+        }
     }
 
     #[test]
