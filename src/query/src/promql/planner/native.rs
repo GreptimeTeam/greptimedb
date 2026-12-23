@@ -1703,14 +1703,11 @@ impl PromPlanner {
                     };
                     let redeclare = redeclare.map(|wrapper| Arc::clone(&wrapper.node));
                     let source_extension = Arc::clone(&extension.node);
-                    let Some(source) = source_extension.as_any().downcast_ref::<RawSeriesSource>()
-                    else {
-                        return Err(DataFusionError::Internal(format!(
-                            "Union child at {index} is not a RawSeriesSource for time-bound pushdown"
-                        )))
-                        .context(DataFusionPlanningSnafu);
-                    };
-                    let mut inputs = source.inputs().into_iter().cloned().collect::<Vec<_>>();
+                    let mut inputs = source_extension
+                        .inputs()
+                        .into_iter()
+                        .cloned()
+                        .collect::<Vec<_>>();
                     let Some(LogicalPlan::TableScan(table_scan)) = inputs.first_mut() else {
                         return Err(DataFusionError::Internal(format!(
                             "RawSeriesSource child at {index} is not backed by a TableScan"
