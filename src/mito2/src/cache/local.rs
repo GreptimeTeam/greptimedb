@@ -253,6 +253,8 @@ impl LocalFileCache {
                     size: len,
                     _pin: handle_pin,
                     _cache: inner,
+                    #[cfg(test)]
+                    gate: Mutex::new(None),
                 });
                 // From here the lease protects the bytes; the name may be reused again.
                 drop(claim);
@@ -709,6 +711,43 @@ struct ReaderState {
     /// Keeps the generation charged, and its directory locked, while the handle is open.
     _pin: LeasePin,
     _cache: Arc<LocalCacheInner>,
+    /// Parks the next read inside its blocking task so a test can abandon it.
+    #[cfg(test)]
+    gate: Mutex<Option<Arc<ReadGate>>>,
+}
+
+/// Holds one blocking read until a test releases it.
+#[cfg(test)]
+#[derive(Default)]
+struct ReadGate {
+    started: std::sync::atomic::AtomicBool,
+    released: Mutex<bool>,
+    wake: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl ReadGate {
+    /// Signals that the read started and waits for the release.
+    fn enter(&self) {
+        self.started
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut released = lock(&self.released);
+        while !*released {
+            released = self
+                .wake
+                .wait(released)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn release(&self) {
+        *lock(&self.released) = true;
+        self.wake.notify_all();
+    }
+
+    fn is_started(&self) -> bool {
+        self.started.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 impl ReaderState {
@@ -718,6 +757,12 @@ impl ReaderState {
     /// another, possibly cancelled, task still holds, so retries cannot pile up readers on the
     /// blocking pool.
     fn read(&self, start: u64, len: usize) -> Result<Bytes, LocalFileError> {
+        // A test parks the next read here to exercise a caller that stops waiting.
+        #[cfg(test)]
+        if let Some(gate) = { lock(&self.gate).take() } {
+            // The block drops its guard before the read parks, so a retry is not held behind it.
+            gate.enter();
+        }
         let mut buffer = vec![0; len];
         let mut filled = 0;
         while filled < len {
@@ -1834,28 +1879,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cancelled_read_leaves_the_reader_usable() {
-        let dir = create_temp_dir("local-file-cache-cancelled-read");
-        let cache = open_cache(dir.path(), 4 * 1024 * 1024).await;
-        let object = key(1, 25);
-        let source: Vec<u8> = (0..(READ_CHUNK_BYTES + 32))
-            .map(|i| (i % 251) as u8)
-            .collect();
-        write_file(&cache, object, &source).await.unwrap();
+    async fn a_cancelled_read_does_not_block_a_retry() {
+        let dir = create_temp_dir("local-file-cache-cancel-read");
+        let cache = open_cache(dir.path(), 1024 * 1024).await;
+        let object = key(1, 27);
+        write_file(&cache, object, b"payload!").await.unwrap();
         let mut reader = cache.open(object).await.unwrap().unwrap();
 
-        // A read that the caller stops waiting for holds no lock a retry must queue behind.
-        for _ in 0..16 {
-            let _ = timeout(Duration::ZERO, reader.read_range(0..4)).await;
-        }
-        assert_eq!(
-            reader
-                .read_range(0..source.len() as u64)
-                .await
-                .unwrap()
-                .as_ref(),
-            &source[..]
-        );
+        // Park the first read on its own thread, then stop waiting for it.
+        let gate = Arc::new(ReadGate::default());
+        *lock(&reader.state.gate) = Some(gate.clone());
+        let state = reader.state.clone();
+        let first = std::thread::spawn(move || state.read(0, 8));
+        wait_until(|| gate.is_started()).await;
+
+        // The retry is served while the first read is still parked: they share no lock.
+        assert_eq!(reader.read_range(0..8).await.unwrap().as_ref(), b"payload!");
+
+        // Releasing the parked read lets it finish on its own.
+        gate.release();
+        let parked = first.join().expect("the parked read panicked");
+        assert_eq!(parked.unwrap().as_ref(), b"payload!");
     }
 
     #[tokio::test]
