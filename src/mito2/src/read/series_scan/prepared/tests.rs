@@ -299,6 +299,35 @@ async fn write_primary_key(
         .unwrap();
 }
 
+async fn write_nullable_tags(
+    engine: &MitoEngine,
+    region: &MitoRegionRef,
+    tsid: u64,
+    timestamp: i64,
+    value: f64,
+    tags: &[(u32, Option<&str>)],
+) {
+    let metadata = region.version().metadata.clone();
+    let codec = SparsePrimaryKeyCodec::new(&metadata);
+    let mut key = Vec::new();
+    codec.encode_internal(10, tsid, &mut key).unwrap();
+    codec
+        .encode_to_vec(
+            tags.iter().map(|&(column_id, value)| {
+                (
+                    column_id,
+                    match value {
+                        Some(value) => datatypes::value::ValueRef::String(value),
+                        None => datatypes::value::ValueRef::Null,
+                    },
+                )
+            }),
+            &mut key,
+        )
+        .unwrap();
+    write_primary_key(engine, region, key, timestamp, Some(value)).await;
+}
+
 fn verbose_metrics(scanner: &dyn RegionScanner) -> Vec<serde_json::Value> {
     let display = std::fmt::from_fn(|f| {
         scanner.fmt_as(datafusion::physical_plan::DisplayFormatType::Verbose, f)
@@ -2100,6 +2129,234 @@ async fn narthex_samples_require_a_readable_series_index(#[case] stream_failure:
         "{error}"
     );
     assert!(failures.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn explicit_ipc_pages_keep_per_row_labels() {
+    use futures::StreamExt;
+
+    struct PageRecordingReader {
+        inner: Arc<dyn SamplesFormatReader>,
+        requested: Arc<Mutex<Vec<bool>>>,
+        pages: Arc<Mutex<usize>>,
+    }
+
+    impl SamplesFormatReader for PageRecordingReader {
+        fn supports_page_batches(&self) -> bool {
+            self.inner.supports_page_batches()
+        }
+
+        fn schema(&self) -> SchemaRef {
+            self.inner.schema()
+        }
+
+        fn read(
+            &self,
+            request: SamplesReadRequest,
+        ) -> Result<BoxStream<'static, Result<SamplesBatch>>> {
+            self.inner.read(request)
+        }
+
+        fn read_for_merge(
+            &self,
+            request: SamplesReadRequest,
+            allow_float_put: bool,
+        ) -> Result<BoxStream<'static, Result<MergeSamples>>> {
+            self.requested.lock().unwrap().push(request.page_batches);
+            let pages = self.pages.clone();
+            let stream = self.inner.read_for_merge(request, allow_float_put)?;
+            Ok(Box::pin(stream.map(move |item| {
+                if matches!(
+                    &item,
+                    Ok(MergeSamples::Batch(SamplesBatch::Page(_)))
+                ) {
+                    *pages.lock().unwrap() += 1;
+                }
+                item
+            })))
+        }
+    }
+
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    let tags = [
+        (1, Some("east")),
+        (2, Some("")),
+        (3, None),
+    ];
+    let mut value = 1.0;
+    for (tsid, tag_1) in tags {
+        for timestamp in [1000, 2000] {
+            write_nullable_tags(
+                &engine,
+                &region,
+                tsid,
+                timestamp,
+                value,
+                &[(0, Some("a")), (1, tag_1)],
+            )
+            .await;
+            value += 1.0;
+        }
+    }
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+
+    let scan = scanner(&region);
+    let ctx = QueryScanContext::default();
+    let ranges = scan
+        .properties()
+        .partitions
+        .iter()
+        .flatten()
+        .copied()
+        .collect::<Vec<_>>();
+    let prepare_metrics_set = ExecutionPlanMetricsSet::new();
+    let prepare_metrics = crate::read::series_scan::new_partition_metrics(
+        &scan.stream_ctx,
+        false,
+        &prepare_metrics_set,
+        0,
+        &scan.metrics_list,
+    );
+    let source = scan
+        .prepared
+        .prepare_batches(
+            scan.stream_ctx.clone(),
+            ranges,
+            prepare_metrics,
+            ctx.memory_pool.clone(),
+        )
+        .await
+        .unwrap();
+    let requested = Arc::new(Mutex::new(Vec::new()));
+    let pages = Arc::new(Mutex::new(0));
+    let prepared = source.data.clone();
+    let data = PreparedData {
+        samples: Arc::new(
+            prepared
+                .samples
+                .iter()
+                .map(|sample| PreparedSamplesSource {
+                    reader: Arc::new(PageRecordingReader {
+                        inner: sample.reader.clone(),
+                        requested: requested.clone(),
+                        pages: pages.clone(),
+                    }),
+                    file_id: sample.file_id,
+                })
+                .collect(),
+        ),
+        ..prepared.as_ref().clone()
+    };
+    let output_metrics_set = ExecutionPlanMetricsSet::new();
+    let output_metrics = crate::read::series_scan::new_partition_metrics(
+        &scan.stream_ctx,
+        false,
+        &output_metrics_set,
+        0,
+        &scan.metrics_list,
+    );
+    let source = ColumnarPreparedSource {
+        data: Arc::new(data),
+        metrics: output_metrics,
+    };
+    let batches = source
+        .read_batches(0..source.num_series())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert!(
+        requested.lock().unwrap().iter().any(|&page| page),
+        "explicit batch scans must request IPC page batches"
+    );
+    assert!(
+        *pages.lock().unwrap() > 0,
+        "the IPC reader must return at least one page"
+    );
+    let schema = batches.first().expect("prepared output rows").schema();
+    assert_eq!(
+        vec![
+            DATA_SCHEMA_TABLE_ID_COLUMN_NAME,
+            DATA_SCHEMA_TSID_COLUMN_NAME,
+            "tag_0",
+            "tag_1",
+            "field_0",
+            "ts",
+            PRIMARY_KEY_COLUMN_NAME,
+            SEQUENCE_COLUMN_NAME,
+            "__op_type",
+        ],
+        schema
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>()
+    );
+    let dictionary = DataType::Dictionary(
+        Box::new(DataType::UInt32),
+        Box::new(DataType::Utf8),
+    );
+    assert_eq!(
+        &dictionary,
+        schema.field_with_name("tag_0").unwrap().data_type()
+    );
+    assert_eq!(
+        &dictionary,
+        schema.field_with_name("tag_1").unwrap().data_type()
+    );
+    let mut actual = Vec::new();
+    for batch in &batches {
+        let table = batch
+            .column_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt32Array>()
+            .unwrap();
+        let tsid = batch
+            .column_by_name(DATA_SCHEMA_TSID_COLUMN_NAME)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<UInt64Array>()
+            .unwrap();
+        let tag_0 = batch.column_by_name("tag_0").unwrap();
+        let tag_1 = batch.column_by_name("tag_1").unwrap();
+        let field = batch
+            .column_by_name("field_0")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<datatypes::arrow::array::Float64Array>()
+            .unwrap();
+        let time = batch
+            .column_by_name("ts")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<datatypes::arrow::array::TimestampMillisecondArray>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            actual.push((
+                table.value(row),
+                tsid.value(row),
+                time.value(row),
+                field.value(row),
+                string_array_value_at_index(tag_0, row).map(str::to_owned),
+                tag_1.is_null(row),
+                string_array_value_at_index(tag_1, row).map(str::to_owned),
+            ));
+        }
+    }
+    assert_eq!(
+        vec![
+            (10, 1, 1000, 1.0, Some("a".to_string()), false, Some("east".to_string())),
+            (10, 1, 2000, 2.0, Some("a".to_string()), false, Some("east".to_string())),
+            (10, 2, 1000, 3.0, Some("a".to_string()), false, Some("".to_string())),
+            (10, 2, 2000, 4.0, Some("a".to_string()), false, Some("".to_string())),
+            (10, 3, 1000, 5.0, Some("a".to_string()), true, None),
+            (10, 3, 2000, 6.0, Some("a".to_string()), true, None),
+        ],
+        actual
+    );
     engine.stop().await.unwrap();
 }
 
