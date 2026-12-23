@@ -753,9 +753,10 @@ impl ReadGate {
 impl ReaderState {
     /// Reads `len` bytes at `start` without moving the file position.
     ///
-    /// Positional reads keep concurrent tasks independent: none of them waits on a lock that
-    /// another, possibly cancelled, task still holds, so retries cannot pile up readers on the
-    /// blocking pool.
+    /// Every read names its own offset, so concurrent tasks stay independent: none of them waits
+    /// on a lock that another, possibly cancelled, task still holds, and retries cannot pile up
+    /// readers on the blocking pool. The file cursor is irrelevant here, including on Windows
+    /// where `seek_read` moves it.
     fn read(&self, start: u64, len: usize) -> Result<Bytes, LocalFileError> {
         // A test parks the next read here to exercise a caller that stops waiting.
         #[cfg(test)]
@@ -780,13 +781,14 @@ impl ReaderState {
     }
 }
 
-/// Reads at an absolute offset, leaving the shared file position untouched.
+/// Reads at an absolute offset without moving the shared file position.
 #[cfg(unix)]
 fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
     std::os::unix::fs::FileExt::read_at(file, buffer, offset)
 }
 
-/// Reads at an absolute offset, leaving the shared file position untouched.
+/// Reads at an absolute offset. Windows moves the file cursor, which no reader depends on because
+/// each call names its own offset.
 #[cfg(windows)]
 fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
     std::os::windows::fs::FileExt::seek_read(file, buffer, offset)
