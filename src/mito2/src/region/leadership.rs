@@ -24,12 +24,10 @@ use store_api::region_engine::RegionRole;
 use store_api::region_request::StagingPartitionDirective;
 use store_api::storage::RegionId;
 
-use crate::error::{RegionLeaseNotReceivedSnafu, RegionStateSnafu, Result, UnexpectedSnafu};
+use crate::error::{RegionLeaseNotReceivedSnafu, RegionStateSnafu, Result};
 use crate::lease::{Deadline, NodeLease, lease_nanos};
 use crate::region::state::{self, AtomicRegionState, RoleTransition};
-use crate::region::{
-    LeaderState, RegionOperation, RegionState, StagingPartitionInfo, StagingReentry,
-};
+use crate::region::{LeaderState, RegionState, StagingPartitionInfo, StagingReentry};
 
 /// Owns the state and promotion fence of one open region. Callers perform
 /// manifest I/O outside the fence and report its result to this instance.
@@ -166,22 +164,42 @@ impl RegionLeadership {
 
     /// Starts an alter on an idle normal leader.
     pub(crate) fn begin_alter(&self) -> Result<()> {
-        self.begin_operation(RegionOperation::Alter).map(|_| ())
+        self.compare_exchange_state(
+            LeaderState::NORMAL,
+            RegionState::Leader(LeaderState::ALTERING),
+        )
     }
 
     /// Starts a truncate on an idle normal leader.
     pub(crate) fn begin_truncate(&self) -> Result<()> {
-        self.begin_operation(RegionOperation::Truncate).map(|_| ())
+        self.compare_exchange_state(
+            LeaderState::NORMAL,
+            RegionState::Leader(LeaderState::TRUNCATING),
+        )
     }
 
-    /// Records the source mode until the drop marker is durable.
+    /// Preserves the idle mode to restore if writing the drop marker fails.
     pub(crate) fn begin_drop(&self) -> Result<LeaderState> {
-        self.begin_operation(RegionOperation::Drop)
+        let (expected, dropping) =
+            if self.current_state() == RegionState::Leader(LeaderState::STAGING) {
+                (LeaderState::STAGING, LeaderState::DROPPING_IN_STAGING)
+            } else {
+                (LeaderState::NORMAL, LeaderState::DROPPING)
+            };
+        self.compare_exchange_state(expected, RegionState::Leader(dropping))?;
+        Ok(dropping)
     }
 
-    /// Carries the acquired state through publication and completion.
+    /// Captures the mode that selects the manifest for this edit.
     pub(crate) fn begin_edit(&self) -> Result<LeaderState> {
-        self.begin_operation(RegionOperation::Edit)
+        let (expected, editing) =
+            if self.current_state() == RegionState::Leader(LeaderState::STAGING) {
+                (LeaderState::STAGING, LeaderState::EDITING_IN_STAGING)
+            } else {
+                (LeaderState::NORMAL, LeaderState::EDITING)
+            };
+        self.compare_exchange_state(expected, RegionState::Leader(editing))?;
+        Ok(editing)
     }
 
     /// Sets the entering staging state. A Leader lease from a heartbeat sent before this point
@@ -638,30 +656,6 @@ impl RegionLeadership {
     /// Prevents further promotions before replay cancellation.
     pub(crate) fn mark_stopped(&self) {
         self.promotion_fence.lock().unwrap().stopped = true;
-    }
-
-    /// Only edits and drops can start in staging. An edit publishes to the staged
-    /// manifest, and a failed drop marker write must preserve the staging session.
-    fn begin_operation(&self, operation: RegionOperation) -> Result<LeaderState> {
-        let expected = match operation {
-            RegionOperation::Edit | RegionOperation::Drop => {
-                if self.current_state() == RegionState::Leader(LeaderState::STAGING) {
-                    LeaderState::STAGING
-                } else {
-                    LeaderState::NORMAL
-                }
-            }
-            RegionOperation::Alter | RegionOperation::Truncate => LeaderState::NORMAL,
-            RegionOperation::EnterStaging | RegionOperation::EndStaging => {
-                return UnexpectedSnafu {
-                    reason: format!("{operation:?} requires a staging transition"),
-                }
-                .fail();
-            }
-        };
-        let active = expected.with_operation(operation);
-        self.compare_exchange_state(expected, RegionState::Leader(active))?;
-        Ok(active)
     }
 
     /// Sets the state of the region to given state if the current state equals to

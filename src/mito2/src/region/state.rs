@@ -74,28 +74,17 @@ impl LeaderState {
     pub(crate) const STAGING: Self = Self::idle(LeaderMode::Staging);
     pub(crate) const DOWNGRADING: Self = Self::idle(LeaderMode::Downgrading);
 
+    pub(crate) const EDITING: Self = Self::NORMAL.with_operation(RegionOperation::Edit);
+    pub(crate) const EDITING_IN_STAGING: Self = Self::STAGING.with_operation(RegionOperation::Edit);
+    pub(crate) const DROPPING: Self = Self::NORMAL.with_operation(RegionOperation::Drop);
+    pub(crate) const DROPPING_IN_STAGING: Self =
+        Self::STAGING.with_operation(RegionOperation::Drop);
     pub(crate) const ALTERING: Self = Self::NORMAL.with_operation(RegionOperation::Alter);
     pub(crate) const TRUNCATING: Self = Self::NORMAL.with_operation(RegionOperation::Truncate);
     pub(crate) const ENTERING_STAGING: Self =
         Self::NORMAL.with_operation(RegionOperation::EnterStaging);
     pub(crate) const ENDING_STAGING: Self =
         Self::STAGING.with_operation(RegionOperation::EndStaging);
-
-    /// Creates a leader with no operation in progress.
-    const fn idle(mode: LeaderMode) -> Self {
-        Self {
-            mode,
-            operation: None,
-        }
-    }
-
-    /// Returns the state with this operation in the same leader mode.
-    pub(crate) const fn with_operation(self, operation: RegionOperation) -> Self {
-        Self {
-            operation: Some(operation),
-            ..self
-        }
-    }
 
     /// Returns the underlying leader mode.
     pub(crate) fn mode(self) -> LeaderMode {
@@ -125,6 +114,20 @@ impl LeaderState {
             | RegionOperation::Alter
             | RegionOperation::Truncate => Some(Self::idle(self.mode)),
             RegionOperation::EnterStaging | RegionOperation::EndStaging => None,
+        }
+    }
+
+    const fn idle(mode: LeaderMode) -> Self {
+        Self {
+            mode,
+            operation: None,
+        }
+    }
+
+    const fn with_operation(self, operation: RegionOperation) -> Self {
+        Self {
+            operation: Some(operation),
+            ..self
         }
     }
 
@@ -224,23 +227,14 @@ impl RegionState {
 
     /// Returns whether an edit belongs to the staging session.
     pub(crate) fn is_staged_edit(self) -> bool {
-        matches!(
-            self,
-            Self::Leader(LeaderState {
-                mode: LeaderMode::Staging,
-                operation: Some(RegionOperation::Edit)
-            })
-        )
+        self == Self::Leader(LeaderState::EDITING_IN_STAGING)
     }
 
     /// Allows series index maintenance only on an idle or editing normal leader.
     pub(crate) fn can_run_series_index_maintenance(self) -> bool {
         matches!(
             self,
-            Self::Leader(LeaderState {
-                mode: LeaderMode::Normal,
-                operation: None | Some(RegionOperation::Edit)
-            })
+            Self::Leader(LeaderState::NORMAL | LeaderState::EDITING)
         )
     }
 
@@ -451,23 +445,20 @@ mod tests {
                 [follower, keep, keep, refuse],
             ),
             (
-                leader(LeaderState::NORMAL.with_operation(RegionOperation::Drop)),
+                leader(LeaderState::DROPPING),
                 [follower, keep, keep, refuse],
             ),
             (
-                leader(LeaderState::STAGING.with_operation(RegionOperation::Drop)),
+                leader(LeaderState::DROPPING_IN_STAGING),
                 [follower, keep, keep, refuse],
             ),
             (
                 leader(LeaderState::TRUNCATING),
                 [follower, keep, keep, refuse],
             ),
+            (leader(LeaderState::EDITING), [follower, keep, keep, refuse]),
             (
-                leader(LeaderState::NORMAL.with_operation(RegionOperation::Edit)),
-                [follower, keep, keep, refuse],
-            ),
-            (
-                leader(LeaderState::STAGING.with_operation(RegionOperation::Edit)),
+                leader(LeaderState::EDITING_IN_STAGING),
                 [follower, keep, keep, refuse],
             ),
             (
@@ -527,22 +518,22 @@ mod tests {
                 RegionRole::Leader,
             ),
             (
-                LeaderState::NORMAL.with_operation(RegionOperation::Edit),
+                LeaderState::EDITING,
                 WriteAdmission::Stall(RegionOperation::Edit),
                 RegionRole::Leader,
             ),
             (
-                LeaderState::STAGING.with_operation(RegionOperation::Edit),
+                LeaderState::EDITING_IN_STAGING,
                 WriteAdmission::Stall(RegionOperation::Edit),
                 RegionRole::Leader,
             ),
             (
-                LeaderState::NORMAL.with_operation(RegionOperation::Drop),
+                LeaderState::DROPPING,
                 WriteAdmission::Reject,
                 RegionRole::Leader,
             ),
             (
-                LeaderState::STAGING.with_operation(RegionOperation::Drop),
+                LeaderState::DROPPING_IN_STAGING,
                 WriteAdmission::Reject,
                 RegionRole::Leader,
             ),

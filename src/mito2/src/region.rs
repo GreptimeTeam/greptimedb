@@ -3194,22 +3194,10 @@ mod tests {
             (LeaderState::ENDING_STAGING, "EndingStaging"),
             (LeaderState::ALTERING, "Altering"),
             (LeaderState::TRUNCATING, "Truncating"),
-            (
-                LeaderState::NORMAL.with_operation(RegionOperation::Edit),
-                "Editing",
-            ),
-            (
-                LeaderState::STAGING.with_operation(RegionOperation::Edit),
-                "Editing",
-            ),
-            (
-                LeaderState::NORMAL.with_operation(RegionOperation::Drop),
-                "Dropping",
-            ),
-            (
-                LeaderState::STAGING.with_operation(RegionOperation::Drop),
-                "Dropping",
-            ),
+            (LeaderState::EDITING, "Editing"),
+            (LeaderState::EDITING_IN_STAGING, "Editing"),
+            (LeaderState::DROPPING, "Dropping"),
+            (LeaderState::DROPPING_IN_STAGING, "Dropping"),
         ] {
             let state = RegionState::Leader(leader);
             assert_eq!(label, format!("{leader:?}"));
@@ -3556,8 +3544,7 @@ mod tests {
         let region = build_test_region(&env).await;
         let ctx = &region.manifest_ctx;
         let ordinary = region.leadership().begin_edit().unwrap();
-        let staged =
-            RegionState::Leader(LeaderState::STAGING.with_operation(RegionOperation::Edit));
+        let staged = RegionState::Leader(LeaderState::EDITING_IN_STAGING);
         ctx.leadership.store_state_for_test(staged);
         let actions =
             RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit::default()));
@@ -3649,10 +3636,7 @@ mod tests {
         let input = FileHandle::new(input_meta.clone(), crate::test_util::new_noop_file_purger());
         let input_id = input.file_id();
         region.leadership().begin_edit().unwrap();
-        assert_eq!(
-            region.state(),
-            RegionState::Leader(LeaderState::NORMAL.with_operation(RegionOperation::Edit))
-        );
+        assert_eq!(region.state(), RegionState::Leader(LeaderState::EDITING));
         assert!(region.can_run_series_index_maintenance());
         assert!(!region.in_staging_session());
 
@@ -3665,7 +3649,7 @@ mod tests {
         region
             .manifest_ctx
             .update_manifest_for_edit(
-                LeaderState::NORMAL.with_operation(RegionOperation::Edit),
+                LeaderState::EDITING,
                 RegionMetaActionList::with_action(RegionMetaAction::Edit(RegionEdit {
                     series_indexes_to_add: vec![ingested.clone().into()],
                     ..Default::default()
@@ -3720,7 +3704,7 @@ mod tests {
         region.leadership().begin_edit().unwrap();
         assert_eq!(
             region.state(),
-            RegionState::Leader(LeaderState::STAGING.with_operation(RegionOperation::Edit))
+            RegionState::Leader(LeaderState::EDITING_IN_STAGING)
         );
         // The edit kind is recorded with the state, even without staging partition info.
         assert!(region.in_staging_session());
@@ -4219,9 +4203,8 @@ mod tests {
         let ctx = env
             .mock_manifest_context(version_control.current().version.metadata.clone())
             .await;
-        ctx.leadership.store_state_for_test(RegionState::Leader(
-            LeaderState::STAGING.with_operation(RegionOperation::Edit),
-        ));
+        ctx.leadership
+            .store_state_for_test(RegionState::Leader(LeaderState::EDITING_IN_STAGING));
         assert!(ctx.leadership.current_state().in_staging_session());
         ctx.leadership
             .set_staging_partition_info(StagingPartitionInfo::from_partition_directive(

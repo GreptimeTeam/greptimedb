@@ -81,7 +81,7 @@ use crate::manifest::storage::delta_file;
 use crate::region::catchup::TakeoverPrepared;
 use crate::region::opener::RegionLoadCacheTask;
 use crate::region::version::VersionRef;
-use crate::region::{LeaderState, MitoRegion, RegionOperation, RegionState};
+use crate::region::{LeaderState, MitoRegion, RegionState};
 use crate::request::{BackgroundNotify, WorkerRequest};
 use crate::sst::file::RegionFileId;
 use crate::sst::location::region_dir_from_table_dir;
@@ -1878,7 +1878,7 @@ fn set_busy(region: &MitoRegion, busy: LeaderState) {
 
 #[rstest]
 #[case::altering(LeaderState::ALTERING)]
-#[case::editing(LeaderState::NORMAL.with_operation(RegionOperation::Edit))]
+#[case::editing(LeaderState::EDITING)]
 #[tokio::test]
 async fn test_replay_backs_off_while_busy(#[case] busy: LeaderState) {
     let region = TestRegion::new("tail-replay-busy", false, None).await;
@@ -1924,7 +1924,7 @@ async fn test_replay_round_keeps_no_flushed_memtables() {
 
 #[rstest]
 #[case::altering(LeaderState::ALTERING)]
-#[case::editing(LeaderState::NORMAL.with_operation(RegionOperation::Edit))]
+#[case::editing(LeaderState::EDITING)]
 #[tokio::test]
 async fn test_promotion_replays_tails_of_region_busy_meanwhile(#[case] busy: LeaderState) {
     let region = TestRegion::new("tail-replay-promote-busy", false, None).await;
@@ -2631,7 +2631,7 @@ async fn test_discard_after_unapplied_replay_commit_is_busy() {
 #[rstest]
 #[case::follower(None)]
 #[case::altering(Some(LeaderState::ALTERING))]
-#[case::editing(Some(LeaderState::NORMAL.with_operation(RegionOperation::Edit)))]
+#[case::editing(Some(LeaderState::EDITING))]
 #[tokio::test]
 async fn test_discard_on_unwritable_region_changes_nothing(#[case] busy: Option<LeaderState>) {
     let region = TestRegion::new("tail-discard-unwritable", false, None).await;
@@ -5461,7 +5461,7 @@ async fn test_other_migration_preserves_in_flight_edit() {
     let guard = ctx.manifest_manager.write().await;
     let engine = region.engine.clone();
     let edit = tokio::spawn(async move { engine.edit_region(id, edit).await });
-    let editing = RegionState::Leader(LeaderState::NORMAL.with_operation(RegionOperation::Edit));
+    let editing = RegionState::Leader(LeaderState::EDITING);
     wait_until(|| owner.state() == editing).await;
 
     let catchup = region.spawn_catchup_of(region.entries[1], None, CANDIDATE_LEASE_ID + 1);

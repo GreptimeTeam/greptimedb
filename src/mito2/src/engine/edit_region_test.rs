@@ -42,7 +42,7 @@ use crate::config::MitoConfig;
 use crate::engine::MitoEngine;
 use crate::engine::listener::EventListener;
 use crate::manifest::action::RegionEdit;
-use crate::region::{LeaderState, MitoRegionRef, RegionOperation, RegionState};
+use crate::region::{LeaderState, MitoRegionRef, RegionState};
 use crate::request::{RegionEditRequest, WorkerRequest};
 use crate::sst::file::{ColumnIndexMetadata, FileMeta, IndexType};
 use crate::sst::location;
@@ -1213,10 +1213,7 @@ async fn test_failed_region_edit_preserves_sequence() {
             .await
             .is_err()
     );
-    assert_eq!(
-        region.state(),
-        RegionState::Leader(LeaderState::NORMAL.with_operation(RegionOperation::Edit))
-    );
+    assert_eq!(region.state(), RegionState::Leader(LeaderState::EDITING));
     assert_eq!(region.version_control.current().last_sequence, 3);
     assert_eq!(region.version_control.committed_sequence(), 0);
     region.set_role(RegionRole::Follower);
@@ -1414,9 +1411,7 @@ async fn test_reimport_of_own_l0_meta_keeps_the_visible_proof() {
 
 async fn wait_until_region_is_in_editing(region: &MitoRegionRef) {
     tokio::time::timeout(Duration::from_secs(3), async {
-        while region.state()
-            != RegionState::Leader(LeaderState::NORMAL.with_operation(RegionOperation::Edit))
-        {
+        while region.state() != RegionState::Leader(LeaderState::EDITING) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
