@@ -3474,13 +3474,12 @@ async fn test_narthex_flush_builds_samples_sketch(
         let crate::memtable::EncodedData::Narthex(part) = &input.data else {
             panic!("expected encoded samples");
         };
-        // One attempt owns both artifacts, so a retry can reuse exactly this pair.
-        let outputs = part.flush_outputs().unwrap();
-        assert_eq!(
-            outputs.series_index.unwrap().file_id,
-            series_file.meta_ref().file_id
+        // The edit that references these artifacts is published, so the retry record of the
+        // encoded part is gone: it never outlives the files it names.
+        assert!(
+            part.flush_outputs().is_none(),
+            "a published edit leaves no retry record behind"
         );
-        assert_eq!(outputs.samples_index.unwrap().entries.len(), 1);
     }
     assert_sketch_rows(&region.access_layer, samples.index_id(), 2).await;
     engine.stop().await.unwrap();
