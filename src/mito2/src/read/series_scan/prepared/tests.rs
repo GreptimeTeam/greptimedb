@@ -308,30 +308,31 @@ fn verbose_metrics(scanner: &dyn RegionScanner) -> Vec<serde_json::Value> {
     serde_json::from_str(metrics.strip_suffix('}').unwrap()).unwrap()
 }
 
-fn narthex_count(reported: &[serde_json::Value], name: &str) -> u64 {
+fn narthex_metric(reported: &[serde_json::Value], group: &str, name: &str) -> u64 {
     reported
         .iter()
         .map(|partition| {
             partition
-                .pointer(&format!("/metrics/narthex_metrics/counts/{name}"))
+                .pointer(&format!("/metrics/narthex_metrics/{group}/{name}"))
                 .and_then(|value| value.as_u64())
                 .unwrap_or_default()
         })
         .sum()
 }
 
-async fn last_row_scan(
+fn narthex_count(reported: &[serde_json::Value], name: &str) -> u64 {
+    narthex_metric(reported, "counts", name)
+}
+
+fn narthex_bytes(reported: &[serde_json::Value], name: &str) -> u64 {
+    narthex_metric(reported, "bytes", name)
+}
+
+async fn scan_rows(
     engine: &MitoEngine,
     region_id: store_api::storage::RegionId,
-    filters: Vec<datafusion_expr::Expr>,
-    configure: impl FnOnce(&mut ScanRequest),
-) -> (Vec<(i64, f64)>, Vec<serde_json::Value>) {
-    let mut request = ScanRequest {
-        filters,
-        series_row_selector: Some(TimeSeriesRowSelector::LastRow { after_merge: true }),
-        ..Default::default()
-    };
-    configure(&mut request);
+    request: ScanRequest,
+) -> (Vec<(u32, u64, i64, f64)>, Vec<serde_json::Value>) {
     let scan = engine.handle_query(region_id, request).await.unwrap();
     let ctx = QueryScanContext {
         explain_verbose: true,
@@ -346,6 +347,18 @@ async fn last_row_scan(
         .await
         .unwrap();
         for batch in batches.iter() {
+            let table_id = batch
+                .column_by_name(DATA_SCHEMA_TABLE_ID_COLUMN_NAME)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<datatypes::arrow::array::UInt32Array>()
+                .unwrap();
+            let tsid = batch
+                .column_by_name(DATA_SCHEMA_TSID_COLUMN_NAME)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<datatypes::arrow::array::UInt64Array>()
+                .unwrap();
             let time = batch
                 .column_by_name("ts")
                 .unwrap()
@@ -358,11 +371,49 @@ async fn last_row_scan(
                 .as_any()
                 .downcast_ref::<datatypes::arrow::array::Float64Array>()
                 .unwrap();
-            rows.extend((0..batch.num_rows()).map(|row| (time.value(row), field.value(row))));
+            rows.extend((0..batch.num_rows()).map(|row| {
+                (
+                    table_id.value(row),
+                    tsid.value(row),
+                    time.value(row),
+                    field.value(row),
+                )
+            }));
         }
     }
     let reported = verbose_metrics(scan.as_ref());
     (rows, reported)
+}
+
+async fn last_row_scan_with_identities(
+    engine: &MitoEngine,
+    region_id: store_api::storage::RegionId,
+    filters: Vec<datafusion_expr::Expr>,
+    configure: impl FnOnce(&mut ScanRequest),
+) -> (Vec<(u32, u64, i64, f64)>, Vec<serde_json::Value>) {
+    let mut request = ScanRequest {
+        filters,
+        series_row_selector: Some(TimeSeriesRowSelector::LastRow { after_merge: true }),
+        ..Default::default()
+    };
+    configure(&mut request);
+    scan_rows(engine, region_id, request).await
+}
+
+async fn last_row_scan(
+    engine: &MitoEngine,
+    region_id: store_api::storage::RegionId,
+    filters: Vec<datafusion_expr::Expr>,
+    configure: impl FnOnce(&mut ScanRequest),
+) -> (Vec<(i64, f64)>, Vec<serde_json::Value>) {
+    let (rows, reported) =
+        last_row_scan_with_identities(engine, region_id, filters, configure).await;
+    (
+        rows.into_iter()
+            .map(|(_, _, time, field)| (time, field))
+            .collect(),
+        reported,
+    )
 }
 
 async fn disjoint_last_row_fixture() -> (TestEnv, MitoEngine, MitoRegionRef) {
@@ -388,10 +439,124 @@ async fn disjoint_last_row_fixture() -> (TestEnv, MitoEngine, MitoRegionRef) {
 #[tokio::test]
 async fn last_row_disjoint_flushes_reduce_block_decode() {
     let (_env, engine, region) = disjoint_last_row_fixture().await;
-    let (rows, reported) = last_row_scan(&engine, region.region_id, Vec::new(), |_| {}).await;
-    assert_eq!(rows, vec![(3031, 3031.25)]);
-    assert_eq!(8, narthex_count(&reported, "output_rows"));
-    assert_eq!(128, narthex_count(&reported, "decoded_rows"));
+    let (full_rows, full_reported) =
+        scan_rows(&engine, region.region_id, ScanRequest::default()).await;
+    assert_eq!(full_rows.len(), 128);
+    let full_requested = narthex_bytes(&full_reported, "requested");
+    let full_blocks = narthex_count(&full_reported, "blocks");
+    assert!(full_requested > 0);
+    assert!(full_blocks > 0);
+
+    use datafusion_common::ScalarValue;
+    let timestamp = |value| lit(ScalarValue::TimestampMillisecond(Some(value), None));
+    let (control_rows, control_reported) = last_row_scan_with_identities(
+        &engine,
+        region.region_id,
+        vec![
+            col("ts").gt_eq(timestamp(3000)),
+            col("ts").lt(timestamp(3032)),
+        ],
+        |_| {},
+    )
+    .await;
+    assert_eq!(control_rows, vec![(10, 7, 3031, 3031.25)]);
+    let control_requested = narthex_bytes(&control_reported, "requested");
+    let control_blocks = narthex_count(&control_reported, "blocks");
+    assert!(control_requested > 0);
+    assert!(control_blocks > 0);
+    assert!(control_requested < full_requested);
+    assert!(control_blocks < full_blocks);
+
+    let (rows, reported) =
+        last_row_scan_with_identities(&engine, region.region_id, Vec::new(), |_| {}).await;
+    assert_eq!(rows, vec![(10, 7, 3031, 3031.25)]);
+    let requested = narthex_bytes(&reported, "requested");
+    let blocks = narthex_count(&reported, "blocks");
+    assert!(requested > 0);
+    assert!(blocks > 0);
+    assert!(
+        requested < full_requested,
+        "latest-only read must request fewer sample payload bytes than a full scan: {requested} >= {full_requested}"
+    );
+    assert!(
+        requested <= control_requested,
+        "latest-only read must not request more sample payload bytes than the time-bounded latest-block control: {requested} > {control_requested}"
+    );
+    assert!(
+        blocks < full_blocks,
+        "latest-only read must visit fewer sample blocks than a full scan: {blocks} >= {full_blocks}"
+    );
+    assert!(
+        blocks <= control_blocks,
+        "latest-only read must not visit more sample blocks than the time-bounded latest-block control: {blocks} > {control_blocks}"
+    );
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn last_row_disjoint_flushes_keep_older_only_series() {
+    let (_env, engine, region) = authoritative_fixture("last_row").await;
+    for offset in 0..32 {
+        let timestamp = 1000 + offset;
+        write_with_tags(
+            &engine,
+            &region,
+            1,
+            timestamp,
+            Some(1000.0 + offset as f64),
+            &["a", "x"],
+        )
+        .await;
+        write_with_tags(
+            &engine,
+            &region,
+            2,
+            timestamp,
+            Some(2000.0 + offset as f64),
+            &["b", "y"],
+        )
+        .await;
+    }
+    flush_region(&engine, region.region_id, None).await;
+    for offset in 0..32 {
+        let timestamp = 2000 + offset;
+        write_with_tags(
+            &engine,
+            &region,
+            1,
+            timestamp,
+            Some(3000.0 + offset as f64),
+            &["a", "x"],
+        )
+        .await;
+    }
+    flush_region(&engine, region.region_id, None).await;
+    build(&engine, &region).await;
+
+    let (full_rows, full_reported) =
+        scan_rows(&engine, region.region_id, ScanRequest::default()).await;
+    assert_eq!(full_rows.len(), 96);
+    let full_requested = narthex_bytes(&full_reported, "requested");
+    let full_blocks = narthex_count(&full_reported, "blocks");
+    assert!(full_requested > 0);
+    assert!(full_blocks > 0);
+
+    let (mut rows, reported) =
+        last_row_scan_with_identities(&engine, region.region_id, Vec::new(), |_| {}).await;
+    rows.sort_unstable_by_key(|(table_id, tsid, time, _)| (*table_id, *tsid, *time));
+    assert_eq!(rows, vec![(10, 1, 2031, 3031.0), (10, 2, 1031, 2031.0)]);
+    let requested = narthex_bytes(&reported, "requested");
+    let blocks = narthex_count(&reported, "blocks");
+    assert!(requested > 0);
+    assert!(blocks > 0);
+    assert!(
+        requested < full_requested,
+        "latest-only read must request fewer sample payload bytes than a full scan while keeping the older-only series: {requested} >= {full_requested}"
+    );
+    assert!(
+        blocks < full_blocks,
+        "latest-only read must visit fewer sample blocks than a full scan while keeping the older-only series: {blocks} >= {full_blocks}"
+    );
     engine.stop().await.unwrap();
 }
 
@@ -2301,7 +2466,7 @@ async fn authoritative_fixture(merge_mode: &str) -> (TestEnv, MitoEngine, MitoRe
     let engine = env
         .create_engine(MitoConfig {
             schedule_compaction_after_edit: false,
-
+            min_compaction_interval: Duration::from_secs(3600),
             ..Default::default()
         })
         .await;

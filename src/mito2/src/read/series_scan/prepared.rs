@@ -24,14 +24,14 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
-use api::v1::SemanticType;
+use api::v1::{OpType, SemanticType};
 use common_error::ext::BoxedError;
 use common_recordbatch::filter::SimpleFilterEvaluator;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion_expr::{Expr, utils::split_conjunction};
 use datatypes::arrow::array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, StringArray, UInt32Array,
-    UInt64Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, DictionaryArray, StringArray, UInt8Array,
+    UInt32Array, UInt64Array,
 };
 
 use datatypes::arrow::compute::{cast, filter_record_batch, max, min, take_record_batch};
@@ -51,7 +51,9 @@ use store_api::metric_engine_consts::{
 use store_api::region_engine::{
     PartitionRange, PreparedSeriesSource, RawLabelSource, SendableRawSeriesStream, SeriesInfo,
 };
-use store_api::storage::consts::{ReservedColumnId, SEQUENCE_COLUMN_NAME};
+use store_api::storage::consts::{
+    OP_TYPE_COLUMN_NAME, PRIMARY_KEY_COLUMN_NAME, ReservedColumnId, SEQUENCE_COLUMN_NAME,
+};
 use store_api::storage::{SequenceRange, TimeSeriesRowSelector};
 use table::predicate::Predicate;
 use tokio::sync::OnceCell;
@@ -788,6 +790,149 @@ impl ColumnarPreparedSource {
     }
 }
 
+const CROSS_SOURCE_SKIP_BUFFER_LIMIT: usize = 1 << 20;
+
+enum WitnessOutcome {
+    Complete {
+        items: Vec<(RawInput, usize)>,
+        all_put: HashMap<MetricSeriesId, bool>,
+        supported: bool,
+    },
+    Fallback(RawInputStream),
+}
+
+fn raw_input_memory(input: &RawInput) -> usize {
+    match input {
+        RawInput::Flat(batch) | RawInput::Dense { batch, .. } => batch.get_array_memory_size(),
+        RawInput::FloatPut { block, .. } => {
+            let sequence_bytes = match &block.sequence {
+                format::PutSequence::Constant(_) => 0,
+                format::PutSequence::PerRow(values) => values.inner().capacity(),
+            };
+            block
+                .time
+                .buffer_capacity()
+                .saturating_add(block.values.inner().capacity())
+                .saturating_add(sequence_bytes)
+        }
+    }
+}
+
+fn observe_witness_batch(input: &RawInput, all_put: &mut HashMap<MetricSeriesId, bool>) -> bool {
+    match input {
+        RawInput::Flat(batch) => {
+            if batch.num_rows() == 0 {
+                return true;
+            }
+            let Some(keys) = batch.column_by_name(PRIMARY_KEY_COLUMN_NAME) else {
+                return false;
+            };
+            let Some(operations) = batch.column_by_name(OP_TYPE_COLUMN_NAME) else {
+                return false;
+            };
+            let Some(operations) = operations.as_any().downcast_ref::<UInt8Array>() else {
+                return false;
+            };
+            let Ok(ids) = SampleIds::new(keys.as_ref()) else {
+                return false;
+            };
+            let rows = batch.num_rows();
+            let mut row = 0;
+            while row < rows {
+                let Ok((id, end)) = ids.run(row, rows) else {
+                    return false;
+                };
+                let run_all_put = (row..end).all(|index| {
+                    !operations.is_null(index) && operations.value(index) == OpType::Put as u8
+                });
+                all_put
+                    .entry(id)
+                    .and_modify(|all_put| *all_put &= run_all_put)
+                    .or_insert(run_all_put);
+                row = end;
+            }
+            true
+        }
+        RawInput::Dense {
+            batch,
+            key,
+            columns,
+        } => {
+            let Some(operations) = batch.columns().get(columns[3]) else {
+                return false;
+            };
+            let Some(operations) = operations.as_any().downcast_ref::<UInt8Array>() else {
+                return false;
+            };
+            if operations.len() != batch.num_rows() {
+                return false;
+            }
+            let all = operations.null_count() == 0
+                && operations
+                    .values()
+                    .iter()
+                    .all(|&op| op == OpType::Put as u8);
+            all_put
+                .entry(*key)
+                .and_modify(|all_put| *all_put &= all)
+                .or_insert(all);
+            true
+        }
+        RawInput::FloatPut { key, .. } => {
+            all_put.entry(*key).or_insert(true);
+            true
+        }
+    }
+}
+
+fn replay_buffered(
+    items: Vec<(RawInput, usize)>,
+    reservation: Arc<MemoryReservation>,
+) -> RawInputStream {
+    Box::pin(async_stream::stream! {
+        for (item, bytes) in items {
+            yield Ok::<RawInput, Error>(item);
+            let _ = reservation.try_shrink(bytes);
+        }
+    })
+}
+
+async fn consume_witness_stream(
+    mut stream: RawInputStream,
+    reservation: Arc<MemoryReservation>,
+    used_bytes: &mut usize,
+) -> Result<WitnessOutcome> {
+    let mut items = Vec::new();
+    let mut all_put = HashMap::new();
+    let mut supported = true;
+    loop {
+        let Some(input) = stream.try_next().await? else {
+            return Ok(WitnessOutcome::Complete {
+                items,
+                all_put,
+                supported,
+            });
+        };
+        let bytes =
+            raw_input_memory(&input).saturating_add(std::mem::size_of::<(RawInput, usize)>());
+        if (*used_bytes).saturating_add(bytes) > CROSS_SOURCE_SKIP_BUFFER_LIMIT
+            || reservation.try_grow(bytes).is_err()
+        {
+            let replay: RawInputStream = Box::pin(
+                replay_buffered(items, reservation)
+                    .chain(futures::stream::iter([Ok::<RawInput, Error>(input)]))
+                    .chain(stream),
+            );
+            return Ok(WitnessOutcome::Fallback(replay));
+        }
+        *used_bytes += bytes;
+        if supported {
+            supported = observe_witness_batch(&input, &mut all_put);
+        }
+        items.push((input, bytes));
+    }
+}
+
 impl PreparedData {
     fn direct_raw_output(&self) -> bool {
         let input = &self.context.input;
@@ -940,21 +1085,29 @@ impl PreparedData {
             let selection_bytes = sample_candidates.len()
                 * std::mem::size_of::<MetricSeriesId>();
             reservation.try_grow(selection_bytes).context(crate::error::ScanMemoryExhaustedSnafu)?;
-            let selection = SampleSelection::from_sorted_ids(sample_candidates.iter().map(|candidate| candidate.key));
-            let mut sources = Vec::<RawInputStream>::new();
-            for source in samples.iter() {
+            let mut remaining = SampleSelection::from_sorted_ids(sample_candidates.iter().map(|candidate| candidate.key));
+            let make_source = {
+                let context = context.clone();
                 let candidates = candidates.clone();
                 let range = range.clone();
-                let context = context.clone();
-                let reader = source.reader.clone();
-                let file_id = source.file_id;
-                let partition = metrics.clone();
                 let sample_schema = sample_schema.clone();
                 let scan_pool = scan_pool.clone();
                 let sample_partition = sample_partition.clone();
                 let time_filters = time_filters.clone();
-                let selection = selection.clone();
-                sources.push(Box::pin(async_stream::try_stream! {
+                move |source: &PreparedSamplesSource,
+                      selection: SampleSelection,
+                      partition: PartitionMetrics|
+                 -> RawInputStream {
+                    let context = context.clone();
+                    let candidates = candidates.clone();
+                    let range = range.clone();
+                    let sample_schema = sample_schema.clone();
+                    let scan_pool = scan_pool.clone();
+                    let sample_partition = sample_partition.clone();
+                    let time_filters = time_filters.clone();
+                    let reader = source.reader.clone();
+                    let file_id = source.file_id;
+                    Box::pin(async_stream::try_stream! {
                     let reservation = MemoryConsumer::new("ColumnarSamplesRead").register(&scan_pool);
                     let mut reporter = SamplesReadMetrics::for_scan(Some(&partition));
                     let stage_metrics = &mut reporter.data;
@@ -1097,8 +1250,140 @@ impl PreparedData {
                         yield RawInput::Flat(flat);
                         reservation.shrink(bytes);
                     }
-                }));
+                    })
+                }
+            };
+            let mut cross_order = None;
+            if last_row_block_tail && samples.len() > 1 {
+                let mut file_ranges = HashMap::new();
+                for file in &context.input.files {
+                    file_ranges.insert(file.file_id(), file.time_range());
+                }
+                let mut order = Vec::with_capacity(samples.len());
+                let mut eligible = true;
+                for (index, source) in samples.iter().enumerate() {
+                    let Some(file_id) = source.file_id else {
+                        eligible = false;
+                        break;
+                    };
+                    let Some(range) = file_ranges.get(&file_id) else {
+                        eligible = false;
+                        break;
+                    };
+                    let (_, _, exact) = sample_bounds(&source.reader.schema(), &context)?;
+                    if !exact || source.reader.supports_page_batches() {
+                        eligible = false;
+                        break;
+                    }
+                    order.push((index, *range));
+                }
+                if eligible && order.len() == samples.len() {
+                    order.sort_unstable_by(|left, right| right.1.0.cmp(&left.1.0));
+                    cross_order = Some(order.into_iter().map(|(index, _)| index).collect::<Vec<_>>());
+                }
             }
+            let sources: Vec<RawInputStream> = if let Some(order) = cross_order {
+                let mut source_slots: Vec<Option<RawInputStream>> =
+                    (0..samples.len()).map(|_| None).collect();
+                let buffer_reservation = Arc::new(
+                    MemoryConsumer::new("ColumnarCrossSourceTail").register(&scan_pool),
+                );
+                let mut buffered_bytes = 0usize;
+                let mut next_position = 0;
+                while next_position < order.len() {
+                    if remaining.ids().is_some_and(|ids| ids.is_empty()) {
+                        break;
+                    }
+                    let position = next_position;
+                    let index = order[position];
+                    if position + 1 == order.len() {
+                        break;
+                    }
+                    let source_stream = make_source(
+                        &samples[index],
+                        remaining.clone(),
+                        metrics.clone(),
+                    );
+                    match consume_witness_stream(
+                        source_stream,
+                        buffer_reservation.clone(),
+                        &mut buffered_bytes,
+                    ).await? {
+                        WitnessOutcome::Fallback(replay) => {
+                            source_slots[index] = Some(replay);
+                            next_position = position + 1;
+                            break;
+                        }
+                        WitnessOutcome::Complete { items, all_put, supported } => {
+                            if !items.is_empty() {
+                                source_slots[index] = Some(replay_buffered(
+                                    items,
+                                    buffer_reservation.clone(),
+                                ));
+                            }
+                            next_position = position + 1;
+                            if !supported {
+                                continue;
+                            }
+                            let old_len = remaining.ids().map_or(0, |ids| ids.len());
+                            let kept_len = remaining
+                                .ids()
+                                .map(|ids| {
+                                    ids.iter()
+                                        .filter(|id| {
+                                            !all_put.get(*id).copied().unwrap_or(false)
+                                        })
+                                        .count()
+                                })
+                                .unwrap_or_default();
+                            if kept_len == old_len {
+                                continue;
+                            }
+                            let new_bytes =
+                                kept_len * std::mem::size_of::<MetricSeriesId>();
+                            if reservation.try_grow(new_bytes).is_err() {
+                                break;
+                            }
+                            let collected: Arc<[MetricSeriesId]> = remaining
+                                .ids()
+                                .into_iter()
+                                .flatten()
+                                .copied()
+                                .filter(|id| !all_put.get(id).copied().unwrap_or(false))
+                                .collect();
+                            let old = std::mem::replace(
+                                &mut remaining,
+                                SampleSelection::SelectedIds(collected),
+                            );
+                            drop(old);
+                            let _ = reservation.try_shrink(
+                                old_len * std::mem::size_of::<MetricSeriesId>(),
+                            );
+                        }
+                    }
+                }
+                if !remaining.ids().is_some_and(|ids| ids.is_empty()) {
+                    for &index in &order[next_position..] {
+                        source_slots[index] = Some(make_source(
+                            &samples[index],
+                            remaining.clone(),
+                            metrics.clone(),
+                        ));
+                    }
+                }
+                drop(buffer_reservation);
+                source_slots.into_iter().flatten().collect()
+            } else {
+                let mut sources = Vec::with_capacity(samples.len());
+                for source in samples.iter() {
+                    sources.push(make_source(
+                        source,
+                        remaining.clone(),
+                        metrics.clone(),
+                    ));
+                }
+                sources
+            };
             if direct_raw {
                 let start = Instant::now();
                 let mut merged =

@@ -1228,17 +1228,16 @@ async fn last_row_tail_reduces_strict_shuffled_blocks() {
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
-    let mut expected = Vec::with_capacity(6);
-    for block in 0..3 {
-        expected.extend_from_slice(&rows[block * 32 + 30..block * 32 + 32]);
-    }
-    assert_eq!(collect_rows(&narrowed), expected);
-    assert_eq!(
-        narrowed
-            .iter()
-            .map(|batch| batch.num_rows())
-            .collect::<Vec<_>>(),
-        vec![2, 2, 2]
+    let narrowed_rows = collect_rows(&narrowed);
+    assert!(
+        !narrowed_rows.is_empty() && narrowed_rows.len() <= 2,
+        "only the final tail may remain: {narrowed_rows:?}"
+    );
+    let tail = &rows[rows.len() - 2..];
+    assert_eq!(narrowed_rows.last(), tail.last());
+    assert!(
+        narrowed_rows.iter().all(|row| tail.contains(row)),
+        "{narrowed_rows:?}"
     );
     let all = reader
         .read(request)
@@ -1247,6 +1246,202 @@ async fn last_row_tail_reduces_strict_shuffled_blocks() {
         .await
         .unwrap();
     assert_eq!(collect_rows(&all), rows);
+}
+
+#[tokio::test]
+async fn last_row_tail_skips_earlier_block_value_payloads() {
+    let store = store();
+    let meta = metadata();
+    const BLOCK_ROWS: usize = 40;
+    const BLOCKS: usize = 4;
+    let format = ColumnarSamplesFormat {
+        block_rows: BLOCK_ROWS,
+        ..Default::default()
+    };
+    let bits = |index: usize| -> u64 {
+        [
+            1,
+            f64::INFINITY.to_bits(),
+            0,
+            1 << 63,
+            0x7ff8_0000_0000_0042,
+        ][index % 5]
+    };
+    let rows: Vec<Sample> = (0..BLOCK_ROWS * BLOCKS)
+        .map(|index| {
+            (
+                1,
+                7,
+                index as i64,
+                1,
+                api::v1::OpType::Put as u8,
+                Some(bits(index)),
+            )
+        })
+        .collect();
+    let handle = build(&format, &store, meta.clone(), &[batch(&meta, &rows, true)]).await;
+    let (_, _, page, _) = root_page(&store, &handle).await;
+    let Page::Leaf(blocks) = page else {
+        panic!("expected a leaf");
+    };
+    assert_eq!(BLOCKS, blocks.len());
+    for (ordinal, block) in blocks.iter().enumerate() {
+        assert_eq!(
+            block.id,
+            MetricSeriesId {
+                table_id: 1,
+                tsid: 7,
+            }
+        );
+        assert_eq!(block.ordinal, ordinal as u64);
+        assert_eq!(block.rows, BLOCK_ROWS as u32);
+        assert_eq!(block.min, (ordinal * BLOCK_ROWS) as i64);
+        assert_eq!(block.max, ((ordinal + 1) * BLOCK_ROWS - 1) as i64);
+        assert_eq!(block.columns.len(), 4);
+        assert_eq!(block.columns[1].payload.encoding, 3);
+        assert_eq!(block.columns[2].payload.encoding, 6);
+        assert_eq!(block.columns[3].nulls, 0);
+        assert_eq!(block.columns[3].payload.encoding, SHUFFLED_FLOAT64_ENCODING);
+    }
+    let value_ranges: Vec<_> = blocks
+        .iter()
+        .map(|block| {
+            let payload = &block.columns[3].payload;
+            payload.offset..payload.end().unwrap()
+        })
+        .collect();
+
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let observed = reads.clone();
+    let layer = MockLayerBuilder::default()
+        .reader_factory(Arc::new(move |path, _, inner| {
+            Box::new(RecordingRead {
+                inner,
+                path: path.into(),
+                reads: observed.clone(),
+            })
+        }))
+        .build()
+        .unwrap();
+    // The reader runs without a cache, so the mock records the direct half-open
+    // reads; metadata and tail reads fall outside the value payload ranges.
+    let recorded = store.clone().layer(layer);
+    let path = sample_part_path(&handle, 0);
+    let overlaps = |range: &mock::BytesRange, payload: &std::ops::Range<u64>| {
+        let start = range.offset();
+        let end = start + range.size().expect("bounded read");
+        start < payload.end && end > payload.start
+    };
+
+    let mut hinted = full_request();
+    hinted.selection = select_ids(1, [7]);
+    hinted.last_row_block_tail = true;
+    let reader = format
+        .reader(recorded.clone(), handle.clone())
+        .await
+        .unwrap();
+    reads.lock().unwrap().clear();
+    let narrowed = reader
+        .read(hinted.clone())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let narrowed_rows = collect_rows(&narrowed);
+    assert!(
+        !narrowed_rows.is_empty() && narrowed_rows.len() <= 2,
+        "only the final tail may remain: {narrowed_rows:?}"
+    );
+    let final_tail = &rows[rows.len() - 2..];
+    assert_eq!(narrowed_rows.last(), final_tail.last());
+    assert!(
+        narrowed_rows.iter().all(|row| final_tail.contains(row)),
+        "{narrowed_rows:?}"
+    );
+    {
+        let reads = reads.lock().unwrap();
+        assert!(
+            reads
+                .iter()
+                .any(|(file, range)| file == &path
+                    && overlaps(range, value_ranges.last().unwrap())),
+            "the final value payload must be read: {reads:?}"
+        );
+        for payload in &value_ranges[..BLOCKS - 1] {
+            assert!(
+                !reads.iter().any(|(_, range)| overlaps(range, payload)),
+                "earlier value payload {payload:?} must not be read: {reads:?}"
+            );
+        }
+    }
+
+    let control = format
+        .reader(recorded.clone(), handle.clone())
+        .await
+        .unwrap();
+    reads.lock().unwrap().clear();
+    let mut request = hinted.clone();
+    request.last_row_block_tail = false;
+    let all = control
+        .read(request)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(collect_rows(&all), rows);
+    {
+        let reads = reads.lock().unwrap();
+        for payload in &value_ranges[..BLOCKS - 1] {
+            assert!(
+                reads.iter().any(|(_, range)| overlaps(range, payload)),
+                "the full scan must read earlier value payload {payload:?}: {reads:?}"
+            );
+        }
+    }
+
+    // A clipped range drops future blocks and rows; the last selected block still
+    // supplies the tail without reading earlier blocks' value payloads.
+    let clipped_end = rows[2 * BLOCK_ROWS + 7].2;
+    let mut clipped = hinted;
+    clipped.end = Some(clipped_end);
+    let clipped_reader = format.reader(recorded, handle.clone()).await.unwrap();
+    reads.lock().unwrap().clear();
+    let clipped = clipped_reader
+        .read(clipped)
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let clipped_rows = collect_rows(&clipped);
+    assert!(
+        !clipped_rows.is_empty() && clipped_rows.len() <= 2,
+        "only the clipped tail may remain: {clipped_rows:?}"
+    );
+    let clipped_tail = &rows[2 * BLOCK_ROWS + 5..2 * BLOCK_ROWS + 7];
+    assert_eq!(clipped_rows.last(), clipped_tail.last());
+    assert!(
+        clipped_rows.iter().all(|row| clipped_tail.contains(row)),
+        "{clipped_rows:?}"
+    );
+    let reads = reads.lock().unwrap();
+    assert!(
+        reads
+            .iter()
+            .any(|(_, range)| overlaps(range, &value_ranges[BLOCKS - 2])),
+        "the clipped tail value payload must be read: {reads:?}"
+    );
+    for payload in &value_ranges[..2] {
+        assert!(
+            !reads.iter().any(|(_, range)| overlaps(range, payload)),
+            "clipped earlier value payload {payload:?} must not be read: {reads:?}"
+        );
+    }
+    assert!(
+        !reads
+            .iter()
+            .any(|(_, range)| overlaps(range, &value_ranges[BLOCKS - 1])),
+        "the clipped future block must not be read: {reads:?}"
+    );
 }
 
 #[tokio::test]
