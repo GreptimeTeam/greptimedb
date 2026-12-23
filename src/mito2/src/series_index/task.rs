@@ -408,6 +408,8 @@ struct DeferredWake {
 struct ReadyWake {
     background: Option<MaintenanceTrigger>,
     manual: bool,
+    /// This wake is the single retry of a wake whose attempt did not finish it.
+    replayed: bool,
 }
 
 impl ReadyWake {
@@ -416,12 +418,24 @@ impl ReadyWake {
         Self {
             manual,
             background: (!manual).then_some(trigger),
+            replayed: false,
+        }
+    }
+
+    /// The single retry an attempt may start after it failed to finish its own wake.
+    fn replay(trigger: MaintenanceTrigger) -> Self {
+        Self {
+            manual: false,
+            background: Some(trigger),
+            replayed: true,
         }
     }
 
     fn merge(&mut self, other: Self) {
         self.manual |= other.manual;
         self.background = self.background.max(other.background);
+        // A fresh external wake replaces a retry, so it is owed again.
+        self.replayed &= other.replayed;
     }
 
     fn trigger(self) -> Option<MaintenanceTrigger> {
@@ -432,15 +446,24 @@ impl ReadyWake {
         }
     }
 
-    /// A refill only looks for disjoint inputs alongside a running attempt. It
-    /// never starts a new batch or requests another pass after completion.
-    fn follow_up(self) -> Option<MaintenanceTrigger> {
+    /// The background pass this wake asks for, whether it is fresh or a retry.
+    fn batch_trigger(self) -> Option<MaintenanceTrigger> {
         self.background.filter(|trigger| {
             matches!(
                 trigger,
                 MaintenanceTrigger::Flush | MaintenanceTrigger::Periodic
             )
         })
+    }
+
+    /// The wake a started attempt still owes when it ends.
+    ///
+    /// A refill only looks for disjoint inputs alongside a running attempt, and a retry is
+    /// already the second chance of an earlier wake, so neither is owed again. Without that
+    /// second rule one skipped attempt would hand the wake to its siblings and let a single
+    /// external flush keep starting remote merges for as long as publication keeps failing.
+    fn follow_up(self) -> Option<MaintenanceTrigger> {
+        (!self.replayed).then(|| self.batch_trigger()).flatten()
     }
 }
 
@@ -911,7 +934,7 @@ impl SeriesIndexTask {
     fn route_wake(&mut self, region: &MitoRegionRef, wake: ReadyWake) -> Option<HashSet<FileId>> {
         let id = region.region_id;
         let follow_up = wake.follow_up();
-        let can_start_batch = wake.manual || follow_up.is_some();
+        let can_start_batch = wake.manual || wake.batch_trigger().is_some();
         let Some(active) = self.active_by_region.get_mut(&id) else {
             return can_start_batch.then(HashSet::new);
         };
@@ -974,9 +997,7 @@ impl SeriesIndexTask {
     /// completion. Awaiting the dispatch permit for it would only re-acquire and drop
     /// that permit in a loop without making progress.
     fn awaits_dispatch_permit(&self) -> bool {
-        self.reserved_dispatch.is_none()
-            && !self.ready.is_empty()
-            && !self.waits_for_local_slot
+        self.reserved_dispatch.is_none() && !self.ready.is_empty() && !self.waits_for_local_slot
     }
 
     /// Whether the event loop awaits this worker's only local execution slot.
@@ -1513,7 +1534,9 @@ impl SeriesIndexTask {
                     && self.resources.state.is_running()
                     && !self.is_suppressed(&region)
                 {
-                    self.enqueue_ready(region_id, wake);
+                    // The wake gets one retry. That retry is not a new wake for the
+                    // siblings still running, so it cannot be handed on again.
+                    self.enqueue_wake(region_id, ReadyWake::replay(wake));
                 }
             }
         }
@@ -3918,28 +3941,21 @@ mod tests {
         let stale = Arc::new(stale);
         drop(version);
         let edit = RegionEdit {
-            series_indexes_to_add: vec![FileMeta {
-                region_id,
-                file_id: FileId::random(),
-                file_size: 1024,
-                ..Default::default()
-            }
-            .into()],
+            series_indexes_to_add: vec![
+                FileMeta {
+                    region_id,
+                    file_id: FileId::random(),
+                    file_size: 1024,
+                    ..Default::default()
+                }
+                .into(),
+            ],
             series_indexes_to_remove: inputs.iter().map(FileHandle::file_id).collect(),
             ..Default::default()
         };
         let result = region
             .manifest_ctx
-            .publish_series_indexes(
-                &edit,
-                truncated,
-                &stale,
-                &inputs,
-                false,
-                None,
-                None,
-                None,
-            )
+            .publish_series_indexes(&edit, truncated, &stale, &inputs, false, None, None, None)
             .await;
         let Err(SeriesIndexPublishFailure::Rejected(error)) = result else {
             panic!("a stale snapshot must be rejected");
@@ -3963,7 +3979,10 @@ mod tests {
             ),
             AttemptOutcome::Failed(_)
         ));
-        assert_eq!(region.version().ssts.series_indexes().len(), DEFAULT_MERGE_FAN_IN);
+        assert_eq!(
+            region.version().ssts.series_indexes().len(),
+            DEFAULT_MERGE_FAN_IN
+        );
         engine.stop().await.unwrap();
     }
 
@@ -4799,6 +4818,83 @@ mod tests {
             .expect("the manual pass starts");
         assert!(record.manual.is_some());
         assert_eq!(record.woken_during, None, "a refill is not an owed wake");
+        engine.stop().await.unwrap();
+    }
+
+    /// A skipped attempt retries its wake once. The retry is not a new wake for the
+    /// siblings still running and does not retry itself, so one external flush cannot keep
+    /// remote merges starting for as long as publication keeps failing.
+    #[tokio::test]
+    async fn test_skipped_attempt_replays_its_wake_only_once() {
+        let mut env = TestEnv::new().await;
+        let engine = env
+            .create_engine(MitoConfig {
+                experimental_series_index_maintenance_interval: Duration::from_secs(3600),
+                schedule_compaction_after_edit: false,
+                ..Default::default()
+            })
+            .await;
+        let region_id = RegionId::new(1024, 0);
+        let region = create_mergeable_series_region(&engine, region_id).await;
+        let regions = Arc::new(RegionMap::default());
+        regions.insert_region(region.clone());
+        let resources = series_task_resources(&env, regions, Plugins::new());
+        let (state, receiver) = SeriesIndexTaskState::new(0, 8);
+        drop(state);
+        let mut task = test_series_index_task_with_dispatch(
+            resources.clone(),
+            receiver,
+            Duration::from_secs(3600),
+            Arc::new(Semaphore::new(4)),
+        );
+
+        // Two attempts ran for the region and only the first one owed the flush.
+        track_parallel_attempt(&mut task, &region, 41);
+        track_parallel_attempt(&mut task, &region, 42);
+        task.attempts.get_mut(&41).unwrap().woken_during = Some(MaintenanceTrigger::Flush);
+        let skipped = || AttemptOutcome::Skipped(RegionBusySnafu { region_id }.build());
+        task.handle_completion(DriverCompletion {
+            attempt_id: 41,
+            region_id,
+            outcome: skipped(),
+        });
+        assert_eq!(
+            task.attempts[&42].woken_during, None,
+            "a retry must not become a new wake for a sibling"
+        );
+        assert_eq!(
+            task.ready_wakes.get(&region_id).map(|wake| wake.replayed),
+            Some(true),
+            "the skipped wake is queued once as a retry"
+        );
+
+        // An exclusive candidate cannot run next to its siblings, so the retry waits for
+        // the last of them to finish while the wake stays queued.
+        task.handle_completion(DriverCompletion {
+            attempt_id: 42,
+            region_id,
+            outcome: skipped(),
+        });
+        task.try_schedule_ready(None);
+        let retry_id = *task.active_by_region[&region_id]
+            .ids
+            .first()
+            .expect("the retry starts once the siblings are gone");
+        assert_ne!(retry_id, 42);
+        assert_eq!(
+            task.attempts[&retry_id].woken_during, None,
+            "the retry owes nothing when it ends"
+        );
+
+        task.handle_completion(DriverCompletion {
+            attempt_id: retry_id,
+            region_id,
+            outcome: skipped(),
+        });
+        assert!(
+            !task.ready_wakes.contains_key(&region_id),
+            "one wake gets exactly one retry"
+        );
         engine.stop().await.unwrap();
     }
 
