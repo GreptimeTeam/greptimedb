@@ -4859,13 +4859,24 @@ async fn native_fused_label_rewrite_lowers_canonical_boundary() {
 
 /// A metric provider whose physical table is stored in Narthex when `narthex` is set.
 async fn count_narthex_metric_provider(narthex: bool) -> DfTableSourceProvider {
+    count_projection_metric_provider(&["tag_0"], narthex).await
+}
+
+/// A one-field metric provider with `tags` in source order, stored in Narthex when `narthex` is
+/// set.
+async fn count_projection_metric_provider(tags: &[&str], narthex: bool) -> DfTableSourceProvider {
+    let tag_names = vec![
+        tags.iter()
+            .map(|tag| (*tag).to_string())
+            .collect::<Vec<_>>(),
+    ];
     build_test_table_provider_with_tsid_tag_fields_and_ctx_and_format(
         &[(
             (DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string()),
-            1,
+            tags.len(),
             1,
         )],
-        &[vec!["tag_0".to_string()]],
+        &tag_names,
         None,
         &["timestamp".to_string()],
         QueryContext::arc(),
@@ -5013,44 +5024,38 @@ async fn native_direct_aggregate_over_narthex_projects_only_grouping_tags() {
     }
 }
 
-/// Other aggregate shapes, grouping forms and tables keep their full scan projection and binding;
-/// a route without the complete-series proof keeps a raw source.
+/// The `Partial` split is placed by the complete-series route proof, so a table without the
+/// verified Narthex rewrite keeps its full scan projection. A two-field table splits while pruning
+/// tags the ungrouped count does not read, and an unproven route keeps a raw source with complete
+/// tags.
 #[tokio::test]
-async fn native_group_projection_requires_the_direct_narthex_by_shape() {
+async fn native_group_projection_follows_partial_label_dependencies() {
     let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
-    for (query, narthex) in [
-        ("count(some_metric)", false),
-        ("count(rate(some_metric[5m]))", true),
-        ("count without (tag_0) (some_metric)", true),
-        ("count by (__name__) (some_metric)", true),
-    ] {
-        let plan = build_dist_count_projection_plan(
-            query,
-            count_narthex_metric_provider(narthex).await,
-            &state,
-        )
-        .await;
-        let display = plan.display_indent_schema().to_string();
-        let partial = find_final_split(&plan)
-            .and_then(partial_below)
-            .unwrap_or_else(|| panic!("`{query}` must split: {display}"));
-        assert!(
-            partial.binding().tags.contains(&"tag_0".to_string()),
-            "`{query}` keeps its bound tags: {display}"
-        );
-        let [LogicalPlan::TableScan(scan)] = partial.inputs()[..] else {
-            panic!("`{query}` keeps the bare scan: {display}");
-        };
-        assert!(
-            scan.projected_schema
-                .fields()
-                .iter()
-                .any(|field| field.name() == "tag_0"),
-            "`{query}` keeps the tag projection: {display}"
-        );
-    }
+    let query = "count(rate(some_metric[5m]))";
+    let plan =
+        build_dist_count_projection_plan(query, count_narthex_metric_provider(false).await, &state)
+            .await;
+    let display = plan.display_indent_schema().to_string();
+    let partial = find_final_split(&plan)
+        .and_then(partial_below)
+        .unwrap_or_else(|| panic!("`{query}` must split: {display}"));
+    assert!(
+        partial.binding().tags.contains(&"tag_0".to_string()),
+        "`{query}` keeps its bound tags: {display}"
+    );
+    let [LogicalPlan::TableScan(scan)] = partial.inputs()[..] else {
+        panic!("`{query}` keeps the bare scan: {display}");
+    };
+    assert!(
+        scan.projected_schema
+            .fields()
+            .iter()
+            .any(|field| field.name() == "tag_0"),
+        "`{query}` without the verified Narthex rewrite keeps the full scan projection: {display}"
+    );
 
-    // Two value fields are not the single-Float shape the optimization admits.
+    // Two value fields are one Partial state with two accumulator columns; they keep their value
+    // projection and prune tags the ungrouped count does not read.
     let two_fields = build_test_table_provider_with_tsid_tag_fields_and_ctx_and_format(
         &[(
             (DEFAULT_SCHEMA_NAME.to_string(), "some_metric".to_string()),
@@ -5077,12 +5082,16 @@ async fn native_group_projection_requires_the_direct_narthex_by_shape() {
         panic!("the two-field count keeps the bare scan: {display}");
     };
     assert!(
-        scan.projected_schema
+        !scan
+            .projected_schema
             .fields()
             .iter()
             .any(|field| field.name() == "tag_0"),
-        "a two-field count keeps the tag projection: {display}"
+        "a two-field count drops an unrelated tag: {display}"
     );
+    let mut fields = scan_projected_field_names(&plan).unwrap_or_default();
+    fields.sort_unstable();
+    assert_eq!(vec!["field_0", "field_1"], fields, "{display}");
 
     // Without a complete-series route proof the count reads through a RawSeriesSource, whose own
     // tags remain complete.
@@ -5113,6 +5122,163 @@ async fn native_group_projection_requires_the_direct_narthex_by_shape() {
         "the raw source keeps complete tags: {display}"
     );
     assert!(!source.merges_label_sets(), "{display}");
+}
+
+/// The `Partial` split is placed by the complete-series route proof; projection pruning only
+/// narrows that already-placed producer's scan. Beyond grouping tags, the projection keeps filter
+/// columns and labels the admitted aggregate kinds, windows, maps and scalar binaries read.
+#[tokio::test]
+async fn native_partial_projection_keeps_dependencies_and_drops_unrelated_tags() {
+    let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
+    for (query, expected) in [
+        ("count(rate(some_metric[5m]))", vec![]),
+        ("sum by (tag_0) (rate(some_metric[5m]))", vec!["tag_0"]),
+        ("sum by (__name__) (some_metric)", vec![]),
+        ("count by (__name__) (some_metric)", vec![]),
+        ("sum by (missing) (some_metric)", vec![]),
+        (
+            r#"sum by (tag_0) (rate(some_metric{tag_1="x"}[5m]))"#,
+            vec!["tag_0", "tag_1"],
+        ),
+        ("sum without (tag_0) (some_metric)", vec!["tag_1", "tag_2"]),
+        (
+            "count without (tag_0) (some_metric)",
+            vec!["tag_1", "tag_2"],
+        ),
+        ("sum without (tag_0, tag_1) (some_metric)", vec!["tag_2"]),
+        (
+            "sum without (missing) (some_metric)",
+            vec!["tag_0", "tag_1", "tag_2"],
+        ),
+        ("avg by (tag_0) (rate(some_metric[5m]))", vec!["tag_0"]),
+        ("min by (tag_0) (some_metric)", vec!["tag_0"]),
+        ("max by (tag_0) (some_metric)", vec!["tag_0"]),
+        ("group by (tag_0) (some_metric)", vec!["tag_0"]),
+        ("stddev by (tag_0) (some_metric)", vec!["tag_0"]),
+        ("stdvar by (tag_0) (some_metric)", vec!["tag_0"]),
+        ("sum by (tag_0) (abs(rate(some_metric[5m])))", vec!["tag_0"]),
+        ("sum by (tag_0) (rate(some_metric[5m]) * 2)", vec!["tag_0"]),
+        ("sum by (tag_0) (2 - rate(some_metric[5m]))", vec!["tag_0"]),
+        (
+            "sum by (tag_0) (last_over_time(some_metric[5m]))",
+            vec!["tag_0"],
+        ),
+        ("sum by (tag_0) (timestamp(some_metric))", vec!["tag_0"]),
+        (
+            r#"sum by (tag_0) (label_replace(some_metric, "dst", "$1", "tag_1", "(.*)"))"#,
+            vec!["tag_0", "tag_1"],
+        ),
+        (
+            r#"sum by (dst) (label_replace(some_metric, "dst", "$1", "tag_0", "(.*)"))"#,
+            vec!["tag_0"],
+        ),
+        (
+            r#"sum without (tag_1) (label_replace(some_metric, "dst", "x", "tag_0", "(.*)"))"#,
+            vec!["tag_0", "tag_2"],
+        ),
+    ] {
+        let plan = build_dist_count_projection_plan(
+            query,
+            count_projection_metric_provider(&["tag_0", "tag_1", "tag_2"], true).await,
+            &state,
+        )
+        .await;
+        let display = plan.display_indent_schema().to_string();
+        let partial = find_final_split(&plan)
+            .and_then(partial_below)
+            .unwrap_or_else(|| panic!("`{query}` must split: {display}"));
+        let [LogicalPlan::TableScan(scan)] = partial.inputs()[..] else {
+            panic!("`{query}` keeps the bare scan: {display}");
+        };
+        let mut kept: Vec<String> = ["tag_0", "tag_1", "tag_2"]
+            .iter()
+            .filter(|tag| {
+                scan.projected_schema
+                    .fields()
+                    .iter()
+                    .any(|field| field.name() == **tag)
+            })
+            .map(|tag| (*tag).to_string())
+            .collect();
+        kept.sort();
+        let mut expected: Vec<String> = expected.iter().map(|tag| (*tag).to_string()).collect();
+        expected.sort();
+        assert_eq!(kept, expected, "`{query}` projected tags: {display}");
+        assert_eq!(
+            Some(vec!["field_0"]),
+            scan_projected_field_names(&plan),
+            "`{query}` keeps its value field: {display}"
+        );
+    }
+}
+
+/// A range kernel that reads the OTLP temporality label needs it projected when the binding
+/// carries the tag, while one that does not read it drops the label; a binding without the tag
+/// needs no such dependency.
+#[tokio::test]
+async fn native_partial_projection_tracks_temporality_dependency() {
+    let state = build_dist_proven_state(COUNT_PROJECTION_PHYSICAL_TABLE_ID).await;
+    let temporality = OTLP_AGGREGATION_TEMPORALITY_LABEL;
+    for (query, tags, expected) in [
+        (
+            "sum(rate(some_metric[5m]))",
+            &["tag_0", temporality][..],
+            vec![temporality],
+        ),
+        (
+            "sum by (tag_0) (increase(some_metric[5m]))",
+            &["tag_0", temporality][..],
+            vec!["tag_0", temporality],
+        ),
+        (
+            "sum(irate(some_metric[5m]))",
+            &["tag_0", temporality][..],
+            vec![],
+        ),
+        (
+            "sum(avg_over_time(some_metric[5m]))",
+            &["tag_0", temporality][..],
+            vec![],
+        ),
+        (
+            "sum(rate(some_metric[5m]))",
+            &["tag_0", "tag_1"][..],
+            vec![],
+        ),
+        (
+            "sum by (tag_0) (increase(some_metric[5m]))",
+            &["tag_0", "tag_1"][..],
+            vec!["tag_0"],
+        ),
+    ] {
+        let plan = build_dist_count_projection_plan(
+            query,
+            count_projection_metric_provider(tags, true).await,
+            &state,
+        )
+        .await;
+        let display = plan.display_indent_schema().to_string();
+        let partial = find_final_split(&plan)
+            .and_then(partial_below)
+            .unwrap_or_else(|| panic!("`{query}` must split: {display}"));
+        let [LogicalPlan::TableScan(scan)] = partial.inputs()[..] else {
+            panic!("`{query}` keeps the bare scan: {display}");
+        };
+        let mut kept: Vec<String> = tags
+            .iter()
+            .filter(|tag| {
+                scan.projected_schema
+                    .fields()
+                    .iter()
+                    .any(|field| field.name() == **tag)
+            })
+            .map(|tag| (*tag).to_string())
+            .collect();
+        kept.sort();
+        let mut expected: Vec<String> = expected.iter().map(|tag| (*tag).to_string()).collect();
+        expected.sort();
+        assert_eq!(kept, expected, "`{query}` projected tags: {display}");
+    }
 }
 
 /// A label rewrite collects the label set it collapses before the aggregate above answers, so the

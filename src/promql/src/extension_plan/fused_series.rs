@@ -111,9 +111,9 @@ use crate::histogram_eval::HISTOGRAM_ROUTING_EXCLUDED_LABELS;
 use crate::native::execute::{InputId, NativeExecutionState, NativeExecutor, SourceFacts};
 use crate::native::metrics::NodeMetricsSnapshot;
 use crate::native::plan::{
-    AggregateKind, AggregateStage, AggregateStateSchema, BoundInput, BoundMap, Grouping,
-    InstantValue, MapOp, NativeExpr, NativeNode, NativeTree, NativeType,
-    isolated_candidate_ranking, reads_across_series,
+    AggregateStage, AggregateStateSchema, BoundInput, BoundMap, Grouping, InstantValue, MapOp,
+    NativeExpr, NativeNode, NativeTree, NativeType, isolated_candidate_ranking,
+    reads_across_series,
 };
 use crate::native::state::{StateChunk, state_row_from_frame_row};
 use crate::raw_time::RawTimeUnit;
@@ -357,6 +357,9 @@ pub struct FusedSeries {
     /// That a node is the producer cannot be read off its tree - the merge is at its root - so it is
     /// stated here by the caller that built the boundary.
     canonical_producer: bool,
+    /// Whether this locally built `Partial` producer may declare its read columns to DataFusion's
+    /// projection optimizer. This is local to the planning process and is not serialized.
+    local_partial_projection: bool,
 }
 
 /// FusedSeries envelope version. The format is not persisted, but a frontend and a datanode on
@@ -380,6 +383,37 @@ struct FusedSeriesPayload {
     /// identity, not of where it may be placed.
     #[serde(default)]
     canonical_producer: bool,
+}
+
+/// Collects the tags an admitted local `Partial` prefix reads, or `None` when `tree` is not one.
+fn local_partial_reads<'a>(
+    tree: &'a NativeTree,
+    tags: &'a [String],
+    needed: &mut HashSet<&'a str>,
+) -> Option<()> {
+    let NativeExpr::Aggregate { input, op } = &tree.root().expr else {
+        return None;
+    };
+    if op.stage != AggregateStage::Partial || op.field_kind != FieldKind::Float {
+        return None;
+    }
+    match &op.group {
+        Grouping::By(labels) => {
+            needed.extend(labels.iter().map(AsRef::as_ref));
+        }
+        Grouping::Without(dropped) => {
+            for tag in tags {
+                if tag != METRIC_NAME && !dropped.iter().any(|label| label.as_ref() == tag.as_str())
+                {
+                    needed.insert(tag.as_str());
+                }
+            }
+        }
+    }
+    crate::native::split::admit_prefix_with(input, |label| {
+        needed.insert(label);
+    })
+    .ok()
 }
 
 impl FusedSeries {
@@ -664,7 +698,15 @@ impl FusedSeries {
             output_schema,
             format,
             canonical_producer: false,
+            local_partial_projection: false,
         })
+    }
+
+    /// Allows this locally built `Partial` producer to declare the source columns its tree reads
+    /// to DataFusion's projection optimizer. The opt-in is not serialized.
+    pub fn with_local_partial_projection(mut self) -> Self {
+        self.local_partial_projection = true;
+        self
     }
 
     /// Creates a producer whose terminal canonical merge is answered per input partition.
@@ -702,6 +744,7 @@ impl FusedSeries {
             output_schema,
             format: FusedOutputFormat::SeriesFrame,
             canonical_producer: true,
+            local_partial_projection: false,
         })
     }
 
@@ -749,62 +792,17 @@ impl FusedSeries {
         &self.binding
     }
 
-    /// The source-ordered tags a validated regional `Partial` count/sum over one raw
-    /// instant-sample field reads, or `None` when the tree is any other shape.
+    /// The source-ordered tags an admitted regional `Partial` aggregate over this tree reads, or
+    /// `None` when the tree is another shape or its prefix cannot be admitted.
     ///
-    /// The grouping may be empty; every group label must be an ordinary table tag. The returned
-    /// list preserves `tags`' source order rather than the grouping label order, so a scan
-    /// narrows its projected labels without reordering the source columns.
+    /// The grouping may be empty, `by(...)` or `without(...)`; the returned list preserves `tags`'
+    /// source order so a scan narrows its projection without reordering the source columns.
     pub fn local_partial_aggregate_projection(
         tree: &NativeTree,
         tags: &[String],
     ) -> Option<Vec<String>> {
-        let NativeExpr::Aggregate { input, op } = &tree.root().expr else {
-            return None;
-        };
-        if op.stage != AggregateStage::Partial
-            || !matches!(op.kind, AggregateKind::Count | AggregateKind::Sum)
-            || op.field_kind != FieldKind::Float
-            || !matches!(&tree.root().output, NativeType::AggregateState(_))
-        {
-            return None;
-        }
-        let Grouping::By(labels) = &op.group else {
-            return None;
-        };
-        if !keys_survive_metadata_drop(tags.iter().map(String::as_str)) {
-            return None;
-        }
-        let mut needed = HashSet::with_capacity(labels.len());
-        for label in labels.iter() {
-            let label = label.as_ref();
-            if !needed.insert(label)
-                || !keys_survive_metadata_drop([label])
-                || !tags.iter().any(|tag| tag.as_str() == label)
-            {
-                return None;
-            }
-        }
-        let NativeExpr::Instant {
-            input: selected,
-            op,
-        } = &input.expr
-        else {
-            return None;
-        };
-        if op.value != InstantValue::Sample {
-            return None;
-        }
-        let NativeExpr::Input(bound) = &selected.expr else {
-            return None;
-        };
-        if bound.source_index != 0 || bound.ordering == SeriesOrdering::Interleaved {
-            return None;
-        }
-        let schema = bound.output.samples()?;
-        if schema.eval_grid.is_some() || schema.fields.len() != 1 {
-            return None;
-        }
+        let mut needed = HashSet::with_capacity(tags.len());
+        local_partial_reads(tree, tags, &mut needed)?;
         Some(
             tags.iter()
                 .filter(|tag| needed.contains(tag.as_str()))
@@ -1138,6 +1136,34 @@ impl UserDefinedLogicalNodeCore for FusedSeries {
         Vec::new()
     }
 
+    fn necessary_children_exprs(&self, _output_columns: &[usize]) -> Option<Vec<Vec<usize>>> {
+        if !self.local_partial_projection {
+            return None;
+        }
+        if self.children.len() != 1 {
+            return None;
+        }
+        let LogicalPlan::TableScan(scan) = &self.children[0] else {
+            return None;
+        };
+        let mut needed = HashSet::with_capacity(self.binding.tags.len());
+        local_partial_reads(&self.tree, &self.binding.tags, &mut needed)?;
+        for filter in &scan.filters {
+            for column in filter.column_refs() {
+                needed.insert(column.name.as_str());
+            }
+        }
+        let bound_labels: HashSet<&str> = self.binding.tags.iter().map(String::as_str).collect();
+        let mut required = Vec::new();
+        for (index, field) in scan.projected_schema.fields().iter().enumerate() {
+            let name = field.name().as_str();
+            if !bound_labels.contains(name) || needed.contains(name) {
+                required.push(index);
+            }
+        }
+        Some(vec![required])
+    }
+
     fn fmt_for_explain(&self, f: &mut Formatter) -> fmt::Result {
         write!(f, "FusedSeries")?;
         let mut has_params = false;
@@ -1178,6 +1204,7 @@ impl UserDefinedLogicalNodeCore for FusedSeries {
             output_schema: Arc::clone(&self.output_schema),
             format: self.format,
             canonical_producer: self.canonical_producer,
+            local_partial_projection: false,
         })
     }
 }
@@ -1801,11 +1828,6 @@ fn validate_binding(
     children: &[LogicalPlan],
 ) -> DataFusionResult<()> {
     let schemas = collect_source_schemas(tree)?;
-    // A tree built without its constructor carries no proof of its contracts, and one without an
-    // input has no scan to refuse it later.
-    if schemas.is_empty() {
-        tree.root().validate()?;
-    }
     if schemas.len() != children.len() {
         return Err(DataFusionError::Plan(
             "FusedSeries source indexes must densely match its children".into(),
@@ -2699,7 +2721,7 @@ impl FusedSeriesExec {
                 if !valid {
                     return Err(DataFusionError::Plan(
                         "a local projected series scan is only valid for one validated regional \
-                         Partial count/sum over a single raw instant-sample field"
+                         Partial over a single raw source whose label dependencies this node proves"
                             .into(),
                     ));
                 }

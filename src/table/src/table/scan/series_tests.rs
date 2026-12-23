@@ -1580,14 +1580,21 @@ async fn local_projected_scan_validates_chunks_and_records_metrics() {
 }
 
 #[tokio::test]
-async fn local_projected_scan_rejects_malformed_chunk() {
-    let malformed = chunk(&series_schema());
-    let (plan, _) = projected_named_scan(vec![malformed]);
+async fn local_projected_scan_rejects_missing_projected_label() {
+    let mut unlabeled = named_raw_chunk(&named_series_schema(), vec![]);
+    unlabeled.metric = None;
+    let (plan, _) = projected_named_scan(vec![unlabeled]);
     let mut stream = plan
         .execute_local_projected_series(0, &context())
         .unwrap()
         .unwrap();
-    assert!(stream.next().await.unwrap().is_err());
+    let error = stream.next().await.unwrap().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("projected chunk is missing its partial labels"),
+        "{error}"
+    );
     assert!(stream.next().await.is_none());
 }
 

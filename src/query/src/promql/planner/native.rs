@@ -26,7 +26,7 @@
 //! scan.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -44,6 +44,8 @@ use datafusion::logical_expr::{
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::Expr as DfExpr;
 use datafusion_expr::Expr;
+use datafusion_optimizer::optimize_projections::OptimizeProjections;
+use datafusion_optimizer::{OptimizerContext, OptimizerRule};
 use datatypes::data_type::DataType as _;
 use datatypes::series::SeriesOrdering;
 use datatypes::series::samples::{FieldSpec, SeriesSchema};
@@ -1934,22 +1936,15 @@ impl PromPlanner {
             } else {
                 None
             };
-        if partial_on_regions
+        // Projection pruning narrows the scan of the already-placed `Partial` producer; it does
+        // not place the split or relax the complete-series route proof above.
+        let local_partial_projection = partial_on_regions
             && statement_kind == Some(FieldKind::Float)
             && prepared.len() == 1
-            && let Some((partial, _)) = &split
-        {
-            let (scan, _, _, _, tags, _, split_series, verified_narthex) = &mut prepared[0];
-            let tags: &[String] = tags;
-            if *verified_narthex
-                && !*split_series
-                && matches!(scan, LogicalPlan::TableScan(_))
-                && let Some(projected_tags) =
-                    FusedSeries::local_partial_aggregate_projection(partial, tags)
-            {
-                narrow_scan_tag_projection(scan, tags, &projected_tags)?;
-            }
-        }
+            && {
+                let (scan, _, _, _, _, _, split_series, verified_narthex) = &prepared[0];
+                *verified_narthex && !*split_series && matches!(scan, LogicalPlan::TableScan(_))
+            };
         let window_on_regions = single_bare_scan
             && !required_placement
             && placement.as_ref().is_some_and(RegionalPlacement::at_root);
@@ -2080,6 +2075,7 @@ impl PromPlanner {
                     rawinput,
                     value_schema,
                     format,
+                    local_partial_projection,
                 )?;
                 let plan = LogicalPlan::Extension(Extension {
                     node: Arc::new(node),
@@ -2655,56 +2651,6 @@ fn epoch_millis(millis: i64) -> Option<SystemTime> {
     }
 }
 
-/// Drops logical tag columns neither the grouping nor a scan filter reads from a table scan's
-/// projection.
-///
-/// Only call this when raw series identity comes from the full storage identity, not decoded
-/// labels: the scan keeps its value fields, time index, internal key columns and every grouping
-/// tag, and predicates still read any tag column they name.
-fn narrow_scan_tag_projection(
-    plan: &mut LogicalPlan,
-    tags: &[String],
-    projected_tags: &[String],
-) -> Result<()> {
-    let LogicalPlan::TableScan(scan) = plan else {
-        return Ok(());
-    };
-    let Some(projection) = scan.projection.as_ref() else {
-        return Ok(());
-    };
-    let schema = scan.source.schema();
-    let narrowed = {
-        let mut kept: HashSet<&str> = projected_tags.iter().map(String::as_str).collect();
-        for filter in &scan.filters {
-            for column in filter.column_refs() {
-                kept.insert(column.name.as_str());
-            }
-        }
-        let dropped: HashSet<&str> = tags
-            .iter()
-            .filter(|tag| !kept.contains(tag.as_str()))
-            .map(String::as_str)
-            .collect();
-        if dropped.is_empty() {
-            return Ok(());
-        }
-        projection
-            .iter()
-            .copied()
-            .filter(|index| !dropped.contains(schema.field(*index).name().as_str()))
-            .collect::<Vec<_>>()
-    };
-    if narrowed.len() == projection.len() {
-        return Ok(());
-    }
-    let scan = TableScanBuilder::from((*scan).clone())
-        .with_projection(Some(narrowed))
-        .build()
-        .context(DataFusionPlanningSnafu)?;
-    *plan = LogicalPlan::TableScan(scan);
-    Ok(())
-}
-
 /// `tree` with its root instant selection reporting the selected rows as stored, `None` when the
 /// root is not a selection of samples. The existing planner answers a selected row whose fields
 /// are all null with that row; a selection of samples drops it. See [`InstantValue::Row`] for the
@@ -2894,6 +2840,7 @@ fn plan_split_aggregate(
     rawinput: LogicalPlan,
     value_schema: DFSchemaRef,
     format: FusedOutputFormat,
+    local_projection: bool,
 ) -> Result<FusedSeries> {
     let state_accumulators = match &partial.root().output {
         NativeType::AggregateState(state) => state.accumulators.len(),
@@ -2935,6 +2882,21 @@ fn plan_split_aggregate(
         vec![rawinput],
     )
     .context(DataFusionPlanningSnafu)?;
+    let partial = if local_projection {
+        OptimizeProjections::new()
+            .rewrite(
+                LogicalPlan::Extension(Extension {
+                    node: Arc::new(partial.with_local_partial_projection()),
+                }),
+                &OptimizerContext::new(),
+            )
+            .context(DataFusionPlanningSnafu)?
+            .data
+    } else {
+        LogicalPlan::Extension(Extension {
+            node: Arc::new(partial),
+        })
+    };
     let output_schema = match format {
         FusedOutputFormat::PlainRows => value_schema,
         FusedOutputFormat::SeriesFrame => {
@@ -2947,9 +2909,7 @@ fn plan_split_aggregate(
         promql,
         final_tree,
         binding,
-        vec![LogicalPlan::Extension(Extension {
-            node: Arc::new(partial),
-        })],
+        vec![partial],
         output_schema,
         format,
     )

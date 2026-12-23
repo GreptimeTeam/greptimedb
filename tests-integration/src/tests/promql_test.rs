@@ -24041,4 +24041,58 @@ async fn distributed_native_promql_narthex_count_projects_only_its_labels() {
         projected,
         "{grouped_sum}: a grouped sum keeps only `job`: {projected:?}"
     );
+
+    let rate = 1.0_f64 / 60.0;
+    let labels = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|&(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    };
+    for (query, projected_tags, groups) in [
+        (
+            "sum by (job) (rate(narthex_count{instance=~\"a|b\"}[2m]))",
+            &["job"][..],
+            [
+                (labels(&[("job", "api")]), 3.0),
+                (labels(&[("job", "web")]), 1.0),
+            ],
+        ),
+        (
+            "sum by (job, instance) (rate(narthex_count{job=\"api\", instance=~\"a|b\"}[2m]))",
+            &["instance", "job"][..],
+            [
+                (labels(&[("job", "api"), ("instance", "a")]), 2.0),
+                (labels(&[("job", "api"), ("instance", "b")]), 1.0),
+            ],
+        ),
+    ] {
+        let projected: Vec<String> = projected_tags.iter().map(|tag| tag.to_string()).collect();
+        for (start, end, timestamps) in [
+            ("60", "180", &[60_000, 120_000, 180_000][..]),
+            ("180", "180", &[180_000][..]),
+        ] {
+            clear();
+            let output = promql_output(&instance, query, start, end, "60s").await;
+            let plan = output.meta.plan.as_ref().expect("grouped rate plan");
+            assert_eq!(vec![1], merge_scan_region_counts(plan), "{query}: region");
+            let (_, rows) = native_labelled_rows(output).await;
+            assert_eq!(rows.len(), groups.len() * timestamps.len(), "{query}");
+            let expected = groups.iter().flat_map(|(group_labels, series)| {
+                timestamps
+                    .iter()
+                    .map(move |ts| (*ts, group_labels.clone(), *series * rate))
+            });
+            for (row, (ts, group_labels, expected)) in rows.iter().zip(expected) {
+                assert_eq!(row.0, ts, "{query}: timestamp {rows:#?}");
+                assert_eq!(row.1, group_labels, "{query}: labels {rows:#?}");
+                assert!(
+                    (row.2 - expected).abs() <= 1e-9 * expected.abs().max(1.0),
+                    "{query}: expected {expected}, got {row:?}"
+                );
+            }
+            let served = projected_labels(&region_plan());
+            assert_eq!(projected, served, "{query}: projected labels");
+        }
+    }
 }

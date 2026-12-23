@@ -2508,6 +2508,66 @@ fn fused_series_encoding_preserves_state_and_canonical_producer() {
 }
 
 #[test]
+fn deserialized_partial_projection_requires_an_admitted_prefix() {
+    let grid = grid();
+    let evaluated = evaluated_of(&raw_schema(), &grid);
+    let joined = NativeNode {
+        expr: NativeExpr::Map {
+            input: Box::new(instant_of(0, &grid)),
+            op: BoundMap {
+                ops: Arc::from([MapOp::Label(Arc::new(
+                    LabelRewrite::join("dst", "-", &[HOST, JOB]).unwrap(),
+                ))]),
+            },
+        },
+        output: evaluated.clone(),
+    };
+    let dependency = partial_tree(
+        NativeTree::try_new(NativeNode {
+            expr: NativeExpr::Timestamp {
+                input: Box::new(joined),
+            },
+            output: evaluated.clone(),
+        })
+        .unwrap(),
+        AggregateKind::Sum,
+        &["dst"],
+    );
+    let collision = partial_tree(
+        NativeTree::try_new(NativeNode {
+            expr: NativeExpr::Merge {
+                input: Box::new(instant_of(0, &grid)),
+            },
+            output: evaluated,
+        })
+        .unwrap(),
+        AggregateKind::Sum,
+        &["dst"],
+    );
+    for tree in [dependency, collision] {
+        let node = FusedSeries::try_new_state_export(
+            Arc::from(PROMQL),
+            tree.clone(),
+            binding_of(
+                &tree,
+                vec![HOST.to_string(), JOB.to_string(), "dst".to_string()],
+            ),
+            vec![input_plan(frame_schema())],
+        )
+        .unwrap();
+        let decoded = FusedSeries::deserialize(&node.serialize().unwrap()).unwrap();
+        assert_eq!(
+            None,
+            FusedSeries::local_partial_aggregate_projection(
+                decoded.tree(),
+                &decoded.binding().tags
+            ),
+            "{tree}"
+        );
+    }
+}
+
+#[test]
 fn fused_series_ordinary_encoding_round_trip_and_rejects_unsupported_payloads() {
     let node = frame_node(&rate_tree());
     let bytes = node.serialize().unwrap();
