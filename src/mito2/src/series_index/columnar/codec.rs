@@ -337,6 +337,7 @@ pub(crate) struct Dictionary {
     data: String,
     /// End offset in `data` of each non-null slot, in code order.
     ends: Vec<u32>,
+    max_value_bytes: usize,
     pub(crate) codes: Vec<u32>,
 }
 
@@ -353,6 +354,11 @@ impl Dictionary {
     /// Unlike `value`, does not read the label bytes in `data`.
     pub(crate) fn value_len(&self, code: u32) -> Option<usize> {
         self.range(code).map(|range| range.len())
+    }
+
+    /// UTF-8 byte length of the longest value; zero if every slot is null or empty.
+    pub(crate) fn max_value_len(&self) -> usize {
+        self.max_value_bytes
     }
 
     fn range(&self, code: u32) -> Option<std::ops::Range<usize>> {
@@ -519,7 +525,7 @@ pub(crate) fn decode_dictionary(bytes: &[u8], count: usize) -> Result<Dictionary
         count <= cursor.remaining(),
         "dictionary code count exceeds payload",
     )?;
-    let (data, ends) = decode_dictionary_values(dictionary, count)?;
+    let (data, ends, max_value_bytes) = decode_dictionary_values(dictionary, count)?;
     let slots = ends.len() as u64 + 1;
     let mut codes = Vec::with_capacity(count);
     for _ in 0..count {
@@ -531,10 +537,15 @@ pub(crate) fn decode_dictionary(bytes: &[u8], count: usize) -> Result<Dictionary
         codes.push(code as u32);
     }
     cursor.end()?;
-    Ok(Dictionary { data, ends, codes })
+    Ok(Dictionary {
+        data,
+        ends,
+        max_value_bytes,
+        codes,
+    })
 }
 
-fn decode_dictionary_values(bytes: &[u8], rows: usize) -> Result<(String, Vec<u32>)> {
+fn decode_dictionary_values(bytes: &[u8], rows: usize) -> Result<(String, Vec<u32>, usize)> {
     let mut dictionary = Cursor::new(bytes);
     let entries = dictionary.length()?;
     require(entries > 0, "invalid dictionary count")?;
@@ -549,6 +560,7 @@ fn decode_dictionary_values(bytes: &[u8], rows: usize) -> Result<(String, Vec<u3
     let mut data = String::with_capacity(dictionary.remaining() - string_count * ENTRY_OVERHEAD);
     let mut ends = Vec::with_capacity(string_count);
     let mut unique = hashbrown::HashSet::with_capacity(string_count);
+    let mut max_value_bytes = 0;
     for _ in 0..string_count {
         require(
             dictionary.u8()? == 1,
@@ -556,11 +568,12 @@ fn decode_dictionary_values(bytes: &[u8], rows: usize) -> Result<(String, Vec<u3
         )?;
         let value = dictionary.string()?;
         require(unique.insert(value), "duplicate dictionary value")?;
+        max_value_bytes = max_value_bytes.max(value.len());
         data.push_str(value);
         ends.push(u32::try_from(data.len()).map_err(|_| invalid("dictionary data overflow"))?);
     }
     dictionary.end()?;
-    Ok((data, ends))
+    Ok((data, ends, max_value_bytes))
 }
 
 #[cfg(test)]
@@ -580,6 +593,24 @@ mod tests {
         assert_eq!(builder.lookup.capacity(), capacity);
         assert_eq!(builder.append(capacity + 1, "new"), capacity as u32 + 1);
         assert!(builder.lookup.capacity() > capacity);
+    }
+
+    #[test]
+    fn decoded_dictionary_records_max_utf8_value_length() {
+        let values = [
+            None,
+            Some(""),
+            Some("abc"),
+            Some("é"),
+            Some("日本語"),
+            Some("abc"),
+            Some("é"),
+        ];
+        let bytes = encode_dictionary(&values).unwrap();
+        let dictionary = decode_dictionary(&bytes, values.len()).unwrap();
+        assert_eq!(dictionary.max_value_len(), "日本語".len());
+        let empty = encode_dictionary(&[None, Some("")]).unwrap();
+        assert_eq!(decode_dictionary(&empty, 2).unwrap().max_value_len(), 0);
     }
 
     #[test]

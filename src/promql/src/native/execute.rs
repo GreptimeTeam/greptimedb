@@ -2316,7 +2316,9 @@ fn histogram_output_bytes(series: &Series) -> usize {
 const HISTOGRAM_ROW_HEADER_BYTES: usize =
     7 * std::mem::size_of::<i64>() + 7 * std::mem::size_of::<u32>();
 
-/// The last (inclusive) timestamp of `spec`. [`GridSpec::try_new`] guarantees it fits `i64`.
+/// The last (inclusive) timestamp of `spec`, which must name at least one point.
+///
+/// A grid of no points has no last timestamp; callers never pass one here.
 fn grid_end_ms(spec: GridSpec) -> i64 {
     (i128::from(spec.start_ms) + i128::from(spec.step_ms) * (i128::from(spec.len) - 1)) as i64
 }

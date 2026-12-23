@@ -296,6 +296,10 @@ mod tests {
                 DatanodeInspectKind::CompactionTasks,
                 store_api::compaction_task::CompactionTaskEntry::schema(),
             ),
+            (
+                DatanodeInspectKind::CompactionProgress,
+                store_api::compaction_progress::CompactionProgressEntry::schema(),
+            ),
             (DatanodeInspectKind::SstManifest, ManifestSstEntry::schema()),
             (DatanodeInspectKind::SstStorage, StorageSstEntry::schema()),
             (
@@ -340,6 +344,78 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_inspect_request_drops_unencodable_filters() {
+        use datafusion::logical_expr::expr::Like;
+        use datafusion::logical_expr::{Expr, col, lit};
+
+        // `region_role` is a string column of this table, so the type check accepts
+        // both filters; only the Substrait encoding rejects them.
+        let schema = store_api::compaction_progress::CompactionProgressEntry::schema();
+        let filter = |negated, like_negated| {
+            let similar_to = |negated| {
+                Expr::SimilarTo(Like::new(
+                    negated,
+                    Box::new(col("region_role")),
+                    Box::new(lit("a%")),
+                    None,
+                    false,
+                ))
+            };
+            let expr = similar_to(like_negated);
+            if negated {
+                Expr::Not(Box::new(expr))
+            } else {
+                expr
+            }
+        };
+
+        let scan = ScanRequest {
+            projection: Some(vec![0]),
+            filters: vec![col("region_id").eq(lit(1_u64))],
+            limit: Some(1),
+            ..Default::default()
+        };
+
+        for negated in [false, true] {
+            let mut input = scan.clone();
+            input.filters.push(filter(negated, false));
+            let mut expected = scan.clone();
+            expected.limit = None;
+            assert_eq!(
+                utils::inspect_request(
+                    DatanodeInspectKind::CompactionProgress,
+                    &schema,
+                    input.clone()
+                )
+                .unwrap(),
+                DatanodeInspectRequest {
+                    kind: DatanodeInspectKind::CompactionProgress,
+                    scan: expected
+                }
+            );
+        }
+
+        // The remote limit truncates nothing once every remote filter is dropped.
+        let input = ScanRequest {
+            projection: Some(vec![0]),
+            filters: vec![filter(false, false)],
+            limit: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            utils::inspect_request(DatanodeInspectKind::CompactionProgress, &schema, input)
+                .unwrap(),
+            DatanodeInspectRequest {
+                kind: DatanodeInspectKind::CompactionProgress,
+                scan: ScanRequest {
+                    projection: Some(vec![0]),
+                    ..Default::default()
+                }
+            }
+        );
     }
 
     #[tokio::test]

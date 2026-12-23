@@ -18,7 +18,7 @@ use std::sync::{Arc, Weak};
 
 #[cfg(feature = "enterprise")]
 use common_meta::key::TableMetadataManagerRef;
-use common_query::logical_plan::is_lossless_substrait_type;
+use common_query::logical_plan::{is_lossless_substrait_type, is_substrait_encodable_expr};
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::ExprSchemable;
@@ -87,7 +87,8 @@ pub(crate) fn inspect_plan(
 }
 
 /// System table predicates are inexact: the frontend keeps a residual filter. Dropping
-/// an unsafe remote filter preserves correctness only if no remote limit truncates it.
+/// a filter the remote side cannot evaluate or encode preserves correctness only if no
+/// remote limit truncates the residual result.
 pub(crate) fn inspect_request(
     kind: DatanodeInspectKind,
     schema: &SchemaRef,
@@ -99,9 +100,10 @@ pub(crate) fn inspect_request(
     scan.filters.retain(|filter| {
         let mut supported = true;
         let visited = filter.apply(|expr| {
-            if !expr
-                .get_type(&schema)
-                .is_ok_and(|data_type| is_lossless_substrait_type(&data_type))
+            if !is_substrait_encodable_expr(expr)
+                || !expr
+                    .get_type(&schema)
+                    .is_ok_and(|data_type| is_lossless_substrait_type(&data_type))
             {
                 supported = false;
                 return Ok(TreeNodeRecursion::Stop);

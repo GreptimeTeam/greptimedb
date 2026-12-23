@@ -96,6 +96,7 @@ mod tests {
             query_cpu_time: 0,
             query_scanned_bytes: 0,
             has_pending_tails: false,
+            compaction_progress: None,
         }
     }
 
@@ -110,6 +111,7 @@ mod tests {
                 region_stats: vec![
                     RegionStat {
                         has_pending_tails: true,
+                        compaction_progress: None,
                         ..new_region_stat(RegionId::new(1, 1), 1, RegionRole::Leader)
                     },
                     new_region_stat(RegionId::new(1, 2), 2, RegionRole::Follower),

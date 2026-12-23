@@ -46,7 +46,6 @@ use crate::sst::parquet::parallel_writer::EncodeRuntime;
 pub mod file_range;
 pub mod flat_format;
 pub mod format;
-pub(crate) mod helper;
 pub(crate) mod json_align;
 pub mod metadata;
 pub mod parallel_writer;
@@ -1042,19 +1041,17 @@ mod tests {
 
         // Every byte block touched by the four row groups is retained. Blocks
         // are shared across row groups, while file identity remains isolated.
-        let pages = cache.parquet_page_cache().unwrap();
+        let pages = cache.sst_page_cache().unwrap();
         for i in 0..4 {
             for range in get_ranges(i) {
-                for page in range.start / crate::cache::parquet_page::PAGE_SIZE
-                    ..=(range.end - 1) / crate::cache::parquet_page::PAGE_SIZE
-                {
-                    assert!(pages.contains(handle.file_id(), page).await);
+                for page in range.start / pages.page_size()..=(range.end - 1) / pages.page_size() {
+                    assert!(pages.contains_parquet_page(handle.file_id(), page).await);
                 }
             }
         }
         let other =
             crate::sst::file::RegionFileId::new(handle.file_id().region_id(), FileId::random());
-        assert!(!pages.contains(other, 0).await);
+        assert!(!pages.contains_parquet_page(other, 0).await);
     }
 
     #[tokio::test]
@@ -4249,7 +4246,7 @@ mod tests {
         let footer = reader.metadata().await.unwrap();
         for key in [
             "greptime-fulltext-index-bloom-v2-1",
-            "greptime-fulltext-index-v1-2",
+            "greptime-fulltext-index-native-v1-2",
         ] {
             assert!(
                 footer
@@ -4336,8 +4333,8 @@ mod tests {
         assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 2);
         assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 100);
 
-        // Test 2: Tantivy blobs no longer prune, so every row group is kept. This
-        // is the form `matches(text_tantivy, 'lazy')` is planned into.
+        // Test 2: Native postings prune the tantivy-backend column. This is the
+        // form `matches(text_tantivy, 'lazy')` is planned into.
         let preds = vec![Expr::ScalarFunction(ScalarFunction {
             args: vec![
                 datafusion::functions::string::expr_fn::lower(col("text_tantivy")),
@@ -4376,9 +4373,13 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        assert!(fulltext_applier.is_none());
-        assert_eq!(selection.row_group_count(), 4);
-        assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 0);
+        // RG 2 and RG 3 hold "lazy dog".
+        assert!(fulltext_applier.is_some());
+        assert_eq!(selection.row_group_count(), 2);
+        assert_eq!(50, selection.get(2).unwrap().row_count());
+        assert_eq!(50, selection.get(3).unwrap().row_count());
+        assert_eq!(metrics.filter_metrics.rg_fulltext_filtered, 2);
+        assert_eq!(metrics.filter_metrics.rows_fulltext_filtered, 100);
     }
 
     /// Builds the fulltext bloom applier for `preds` and returns the row groups the reader

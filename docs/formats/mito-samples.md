@@ -85,6 +85,18 @@ when it is present, `preserve_row_sequence` is false, and **every part** declare
 admission sequence when present, regardless of the flag. Substitution precedes
 snapshot filtering and merging, including compaction.
 
+A region copy clears the file's admission sequence, which belongs to the source.
+When readers of the source substituted a sequence, the copy records it as
+`copied_row_sequence` in the file metadata, and readers substitute that one. Files
+admitted together by one import, group ingest or repartition share a sequence. If
+they hold versions of the same row, their order is undefined in the source and
+stays undefined in the copy.
+
+A producer outside the region must set `use_file_sequence: true` for a file it
+imports. Flush and compaction can give every row of a file the file's largest
+sequence, so imported rows that keep lower physical sequences would lose to
+older versions of the same rows.
+
 Prepared scans select samples by ID in all four layouts. They read labels from
 the series index even for legacy files with sparse keys. Keep the series
 indexes with their samples when copying or restoring data. Older binaries

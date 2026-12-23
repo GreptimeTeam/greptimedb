@@ -247,6 +247,7 @@ impl RemoteUnitScheduler {
                 ..self.region.clone()
             },
             picker_output: PickerOutput {
+                cache_window_start: unit.cache_window_start,
                 outputs: unit.outputs.clone(),
                 expired_ssts: if unit.outputs.is_empty() {
                     unit.inputs.clone()
@@ -256,6 +257,7 @@ impl RemoteUnitScheduler {
                 time_window_size: unit.time_window_size,
                 max_file_size: unit.max_file_size,
             },
+            cache_window_start: unit.cache_window_start,
             start_time: self.start_time,
             ttl: self.ttl,
             waiters: Vec::new(),
@@ -358,6 +360,7 @@ mod tests {
         request_sender: mpsc::Sender<WorkerRequestWithTime>,
     ) -> CompactionTask {
         let picked = PickerOutput {
+            cache_window_start: None,
             expired_ssts: vec![file],
             time_window_size: 3600,
             ..Default::default()
@@ -495,6 +498,22 @@ mod tests {
         }
     }
 
+    /// Captures the write authorization each submitted job carries.
+    struct AuthorizationScheduler(mpsc::UnboundedSender<Option<i64>>);
+
+    #[async_trait::async_trait]
+    impl RemoteJobScheduler for AuthorizationScheduler {
+        async fn schedule(
+            &self,
+            job: RemoteJob,
+            _notifier: Box<dyn Notifier>,
+        ) -> Result<JobId, RemoteJobSchedulerError> {
+            let RemoteJob::CompactionJob(job) = job;
+            self.0.send(job.cache_window_start).unwrap();
+            Ok(JobId::parse_str("00000000-0000-0000-0000-0000000000a2").unwrap())
+        }
+    }
+
     struct HoldingScheduler(mpsc::UnboundedSender<(CompactionRegion, Box<dyn Notifier>)>);
 
     #[async_trait::async_trait]
@@ -516,10 +535,12 @@ mod tests {
         request_sender: mpsc::Sender<WorkerRequestWithTime>,
     ) -> CompactionTask {
         let picked = PickerOutput {
+            cache_window_start: None,
             outputs: vec![CompactionOutput {
                 output_level: 1,
                 inputs: inputs.clone(),
                 filter_deleted: false,
+                flushed_sequence: 0,
                 output_time_range: None,
             }],
             time_window_size: 3600,
@@ -651,5 +672,48 @@ mod tests {
         );
         applied.send(()).unwrap();
         timeout(TIMEOUT, released).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_remote_job_carries_the_unit_write_authorization() {
+        const TIMEOUT: Duration = Duration::from_secs(10);
+        let env = SchedulerEnv::new().await;
+        let region = test_compaction_region_in(&env).await;
+        let file = FileMeta {
+            region_id: region.region_id,
+            file_id: FileId::random(),
+            level: 0,
+            ..Default::default()
+        };
+        let (tx, _worker) = mpsc::channel(2);
+        let mut task = merge_task(
+            &region,
+            vec![FileHandle::new(file, new_noop_file_purger())],
+            tx,
+        );
+        // The picker authorized the window the plan may write through.
+        task.unit.cache_window_start = Some(3600);
+
+        let (captured, mut jobs) = mpsc::unbounded_channel();
+        let remote = Arc::new(RemoteUnitScheduler::new(
+            region.clone(),
+            Arc::new(AuthorizationScheduler(captured)),
+            Instant::now(),
+            TimeToLive::default(),
+            0,
+        ));
+        let submit = tokio::spawn(async move {
+            remote.submit(
+                task,
+                |_, _| crate::error::InvalidSchedulerStateSnafu.fail(),
+                Box::pin(async {}),
+            );
+        });
+
+        assert_eq!(
+            Some(Some(3600)),
+            timeout(TIMEOUT, jobs.recv()).await.unwrap()
+        );
+        submit.abort();
     }
 }
